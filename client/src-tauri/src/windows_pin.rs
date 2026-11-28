@@ -7,31 +7,37 @@
 //! doublon, indéfiniment. Aucun changement côté app ne peut réparer un
 //! .lnk déjà épinglé — on le fait ici, une fois par démarrage, en posant
 //! la propriété sur les .lnk qui ciblent notre exe : pins taskbar +
-//! raccourcis bureau/menu Démarrer hérités d'installateurs anciens (un pin
-//! créé depuis eux resterait cassé sinon ; le match par nom de binaire
-//! peut aussi toucher un raccourci vers une autre installation du même
-//! exe — idempotent, sans conséquence).
+//! raccourcis bureau/menu Démarrer (utilisateur ET commun — le MSI
+//! per-machine pose le sien dans `%ProgramData%`) hérités
+//! d'installateurs anciens. Le match par nom de binaire peut aussi
+//! toucher un raccourci vers une autre installation du même exe —
+//! idempotent, sans conséquence.
 //!
 //! Repair v2 (#392) — le pinfix AUMID seul ne suffit PAS : le pin
 //! taskbar affiche une icône figée tant que l'explorateur n'a pas
 //! re-résolu le .lnk. Le script couvre donc en plus :
-//!   - `IconLocation` des .lnk épinglés → forcé sur notre exe (icône
-//!     embarquée, index 0) quand il diffère — un pin dont l'icône
-//!     pointait un chemin disparu affiche sinon le glyphe générique ;
+//!   - `IconLocation` des .lnk épinglés → forcé sur leur `TargetPath`
+//!     (index 0) quand il diffère — un pin dont l'icône pointait un
+//!     chemin disparu affiche sinon le glyphe générique ;
 //!   - détection des pins « tombstonés » (`TaskBar\Tombstones\*.lnk`
 //!     ciblant notre exe) : Windows a tué le pin (cible introuvable à
 //!     un moment) — la position/le pin ne peut pas être ressuscité
 //!     proprement par fichier, seule la re-création (unpin/repin)
 //!     répare ;
-//!   - rafraîchissement shell après toute mutation : `ie4uinit.exe
-//!     -show` (cache d'icônes) + `SHChangeNotify` (ASSOCCHANGED global,
-//!     UPDATEIMAGE par .lnk modifié).
+//!   - rafraîchissement shell : `SHChangeNotify` (ASSOCCHANGED +
+//!     UPDATEIMAGE par .lnk) à chaque passe avec pin, `ie4uinit.exe
+//!     -show` seulement si mutation/tombstone ou première passe de la
+//!     version (fichier stamp dans la base client).
 //! L'état est publié dans `pinfix-state.json` (base client) — lu par la
 //! commande `pinfix_status` qui alimente la ligne « Icône épinglée »
 //! des Réglages, et `pinfix_repair` qui tente un unpin/repin complet
-//! via les verbes `taskbarunpin`/`taskbarpin` du shell (best-effort :
-//! Windows 11 peut refuser le verbe — l'UI affiche alors la marche à
-//! suivre manuelle).
+//! via les verbes `taskbarunpin`/`taskbarpin` du shell. Les verbes sont
+//! non documentés et simplement ignorés (sans exception) sur certaines
+//! builds Windows 11 → le script VÉRIFIE que le pin a disparu avant de
+//! déclarer `unsupported`, et qu'un `.lnk` est bien revenu après
+//! repin (`ok`/`partial`/`fail`). La source de repin est toujours un
+//! raccourci indépendant (menu Démarrer utilisateur/commun, bureau) —
+//! à défaut, une copie %TEMP% du .lnk épinglé réparé.
 //!
 //! `WScript.Shell` ne sait pas écrire cette propriété (property store du
 //! fichier, pas un champ IShellLink) — il faut `IPropertyStore` en COM,
@@ -42,25 +48,31 @@
 //! `CoCreateInstance(CLSID_ShellLink)` → `IPersistFile::Load` →
 //! `QueryInterface(IPropertyStore)` → `SetValue`/`Commit` →
 //! `IPersistFile::Save`.
+//!
+//! Les paramètres (exe, AUMID, dossier d'état, version) passent par
+//! variables d'environnement `AGENTCONTROL_PINFIX_*` — jamais en
+//! littéral PowerShell : un chemin accentué ou à quote (y compris les
+//! smart quotes que le tokenizer PS accepte comme délimiteurs) ne peut
+//! ni corrompre le script ni changer la valeur lue.
 
 #![cfg(target_os = "windows")]
 
 use serde_json::{json, Value};
 use std::path::PathBuf;
 
-/// Fichier d'état lu par `pinfix_status` (commande Tauri) — dans la
-/// racine client (~/.agentcontrol), à côté de connections.json.
-fn state_path() -> PathBuf {
+/// Dossier de l'état pinfix (~/.agentcontrol — racine des fichiers
+/// client, même que connections.json).
+fn state_dir() -> PathBuf {
     client_core::config_path()
         .parent()
         .unwrap_or_else(|| std::path::Path::new("."))
-        .join("pinfix-state.json")
+        .to_path_buf()
 }
 
 /// État publié par la dernière passe pinfix (démarrage ou réparation
 /// manuelle). `None` = jamais exécuté / illisible.
 pub fn status() -> Option<Value> {
-    let text = std::fs::read_to_string(state_path()).ok()?;
+    let text = std::fs::read_to_string(state_dir().join("pinfix-state.json")).ok()?;
     serde_json::from_str(&text).ok()
 }
 
@@ -83,22 +95,16 @@ pub fn run_repair(aumid: &str) -> Result<Value, String> {
     run_script(REPAIR_SCRIPT, aumid, "repair")
 }
 
-/// Quote une valeur pour une chaîne littérale PowerShell ('...' avec ''
-/// pour échapper une quote).
-fn ps_quote(s: &str) -> String {
-    format!("'{}'", s.replace('\'', "''"))
-}
-
-/// Exécute un script pinfix : écriture du .ps1 (BOM UTF-8 — PS 5.1 lit
-/// l'ANSI sans), spawn `powershell -File` en CREATE_NO_WINDOW, chaque
-/// ligne de sortie journalisée `pinfix:` dans client.log. Les lignes
-/// `pinfix-state …` / `pinfix-tomb …` / `pinfix-repair …` sont relevées
-/// pour produire le JSON d'état persisté dans pinfix-state.json.
+/// Exécute un script pinfix : agrège les includes (`__PS_HEAD__`,
+/// `__HELPER_CS__`), passe les paramètres par env, écriture du .ps1
+/// (BOM UTF-8 — PS 5.1 lit l'ANSI sans), spawn `powershell -File` en
+/// CREATE_NO_WINDOW, chaque ligne de sortie journalisée `pinfix:` dans
+/// client.log. Les lignes `pinfix-state …` / `pinfix-tomb …` /
+/// `pinfix-repair …` sont relevées pour produire le JSON d'état
+/// persisté dans pinfix-state.json.
 fn run_script(script: &str, aumid: &str, kind: &str) -> Result<Value, String> {
     let exe = std::env::current_exe().map_err(|e| format!("current_exe: {e}"))?;
-    let script = assemble(script)
-        .replace("__EXE_PATH__", &ps_quote(&exe.to_string_lossy()))
-        .replace("__AUMID__", &ps_quote(aumid));
+    let script = assemble(script);
     // -File plutôt que -Command : pas de quoting à doubler, et le script
     // peut être relu dans %TEMP% pour debug si besoin.
     let ps1 = std::env::temp_dir().join(format!(
@@ -110,7 +116,10 @@ fn run_script(script: &str, aumid: &str, kind: &str) -> Result<Value, String> {
     // « René ») serait corrompu. Le script lui-même reste ASCII.
     let mut bytes = b"\xEF\xBB\xBF".to_vec();
     bytes.extend_from_slice(script.as_bytes());
-    std::fs::write(&ps1, &bytes).map_err(|e| format!("write {ps1:?}: {e}"))?;
+    if let Err(e) = std::fs::write(&ps1, &bytes) {
+        persist_state(kind, None, &[], None, Some(format!("write {ps1:?}: {e}")));
+        return Err(format!("write {ps1:?}: {e}"));
+    }
     let mut cmd = std::process::Command::new("powershell");
     cmd.args([
         "-NoProfile",
@@ -120,7 +129,13 @@ fn run_script(script: &str, aumid: &str, kind: &str) -> Result<Value, String> {
         "Hidden",
         "-File",
     ])
-    .arg(&ps1);
+    .arg(&ps1)
+    // Paramètres hors du script : env, pas littéraux — aux
+    // chemins exotiques (accents, quotes, smart quotes PS).
+    .env("AGENTCONTROL_PINFIX_EXE", exe.to_string_lossy().as_ref())
+    .env("AGENTCONTROL_PINFIX_AUMID", aumid)
+    .env("AGENTCONTROL_PINFIX_DIR", state_dir())
+    .env("AGENTCONTROL_PINFIX_VERSION", env!("CARGO_PKG_VERSION"));
     // App GUI : sans CREATE_NO_WINDOW une console cmd clignote à chaque
     // démarrage (-WindowStyle Hidden n'agit qu'après sa création).
     // client_core::hide_console n'accepte que tokio::process::Command —
@@ -177,9 +192,11 @@ fn run_script(script: &str, aumid: &str, kind: &str) -> Result<Value, String> {
 }
 
 /// Écrit pinfix-state.json (base client) et retourne l'objet état.
-/// `attention` = pin tombstoné, erreur de passe, ou erreur globale —
-/// l'UI propose alors la réparation guidée. Un simple « fixed » du run
-/// courant ne l'est pas : le refresh shell a suivi.
+/// `attention` = pin tombstoné, erreur de passe, erreur globale, ou
+/// réparation ayant échoué (`repair.result` fail/partial/unsupported)
+/// — l'UI propose alors la réparation guidée / les étapes manuelles.
+/// Un simple « fixed » du run courant ne l'est pas : le refresh shell
+/// a suivi.
 fn persist_state(
     kind: &str,
     state: Option<Value>,
@@ -194,19 +211,21 @@ fn persist_state(
     if !tombs.is_empty() {
         st["tombstones"] = json!(tombs);
     }
+    let rep_bad = repair
+        .as_ref()
+        .and_then(|r| r["result"].as_str())
+        .map(|s| matches!(s, "fail" | "partial" | "unsupported"))
+        .unwrap_or(false);
     if let Some(r) = repair {
         st["repair"] = r;
     }
     let err = st["err"].as_u64().unwrap_or(0);
-    st["attention"] = json!(err > 0 || !tombs.is_empty() || error.is_some());
+    st["attention"] = json!(err > 0 || !tombs.is_empty() || error.is_some() || rep_bad);
     if let Some(e) = error {
         st["error"] = json!(e);
     }
-    if let Some(dir) = client_core::config_path().parent() {
-        let _ = std::fs::write(
-            dir.join("pinfix-state.json"),
-            serde_json::to_string(&st).unwrap_or_else(|_| "{}".into()),
-        );
+    if let Ok(json) = serde_json::to_string(&st) {
+        let _ = std::fs::write(state_dir().join("pinfix-state.json"), json);
     }
     st
 }
@@ -230,7 +249,7 @@ fn parse_kv(s: &str) -> Value {
 }
 
 /// Corps C# partagé par les deux scripts : IPropertyStore (AUMID) +
-/// SHChangeNotify/ie4uinit (refresh). Injecté tel quel dans Add-Type.
+/// SHChangeNotify (refresh). Injecté tel quel dans Add-Type.
 const HELPER_CS: &str = r##"
 using System;
 using System.Runtime.InteropServices;
@@ -409,16 +428,21 @@ public static class LnkAumid
 }
 "##;
 
-/// En-tête PowerShell commun : params, chemins, helpers de scan et de
-/// notification shell. `__EXE_PATH__` / `__AUMID__` substitués en Rust.
+/// En-tête PowerShell commun : paramètres (env), chemins, helpers de
+/// scan et de notification shell.
 const PS_HEAD: &str = r##"
 $ErrorActionPreference = 'SilentlyContinue'
-$ExePath = __EXE_PATH__
-$Aumid   = __AUMID__
+$ExePath = $env:AGENTCONTROL_PINFIX_EXE
+$Aumid   = $env:AGENTCONTROL_PINFIX_AUMID
+$StateDir = $env:AGENTCONTROL_PINFIX_DIR
+$Version = $env:AGENTCONTROL_PINFIX_VERSION
 $ExeName = [IO.Path]::GetFileName($ExePath)
 $TaskBarDir = Join-Path $env:APPDATA 'Microsoft\Internet Explorer\Quick Launch\User Pinned\TaskBar'
 $TombDir    = Join-Path $TaskBarDir 'Tombstones'
-$StartPrograms = Join-Path ([Environment]::GetFolderPath([Environment+SpecialFolder]::StartMenu)) 'Programs'
+$StartUser    = Join-Path ([Environment]::GetFolderPath([Environment+SpecialFolder]::StartMenu)) 'Programs'
+$StartCommon  = Join-Path ([Environment]::GetFolderPath([Environment+SpecialFolder]::CommonStartMenu)) 'Programs'
+$DesktopUser  = [Environment]::GetFolderPath([Environment+SpecialFolder]::Desktop)
+$DesktopPublic = Join-Path $env:PUBLIC 'Desktop'
 
 $ws = New-Object -ComObject WScript.Shell
 $scanned = 0
@@ -431,12 +455,14 @@ function Find-Ours([string]$dir, [string]$kind) {
     Get-ChildItem -LiteralPath $dir -Filter *.lnk -Recurse -File -ErrorAction SilentlyContinue |
         ForEach-Object {
             $name = $_.FullName
-            # Le scan récursif de TaskBar descend dans Tombstones —
-            # ces .lnk sont classés 'tombstone' par leur propre passe,
-            # pas 'taskbar' : sinon un pin mort serait réparé comme
-            # vivant et compté deux fois. (if plutôt que return : dans
-            # un ForEach-Object, return quitterait la fonction.)
-            if (-not $name.StartsWith($TombDir)) {
+            # Le scan récursif de TaskBar descend dans Tombstones — ces
+            # .lnk sont classés 'tombstone' par leur propre passe, pas
+            # 'taskbar' : un pin mort ne doit ni être réparé comme vivant
+            # ni compté deux fois. L'exclusion ne s'applique PAS quand on
+            # scanne TombDir elle-même (sinon elle viderait le résultat).
+            # (if plutôt que return : dans un ForEach-Object, return
+            # quitterait la fonction.)
+            if (-not ($kind -ne 'tombstone' -and $name.StartsWith($TombDir))) {
             try {
                 $script:scanned++
                 $lnk = $ws.CreateShortcut($name)
@@ -444,7 +470,7 @@ function Find-Ours([string]$dir, [string]$kind) {
                 if ($target -and
                     (($target -ieq $ExePath) -or
                      ([IO.Path]::GetFileName($target) -ieq $ExeName))) {
-                    $found.Add([pscustomobject]@{ Path = $name; Kind = $kind })
+                    $found.Add([pscustomobject]@{ Path = $name; Kind = $kind; Target = $target })
                 }
             } catch { Write-Output ("pinfix-err scan " + $name + " -> " + $_.Exception.Message) }
             }
@@ -452,14 +478,17 @@ function Find-Ours([string]$dir, [string]$kind) {
     return $found
 }
 
-# Icône d'un .lnk épinglé : forcée sur notre exe (index 0) quand
+# Icône d'un .lnk épinglé : forcée sur SA cible (index 0) quand
 # IconLocation diffère — un pin dont l'icône pointait un chemin disparu
 # (ancienne install, %TEMP%, version précédente) affiche sinon le glyphe
-# générique ou une icône périmée même après update de l'exe.
-function Fix-IconLocation([string]$lnkPath) {
+# générique ou une icône périmée même après update de l'exe. On utilise
+# la cible du .lnk, pas l'exe courant : un pin peut viser une autre
+# installation du même binaire (nom identique).
+function Fix-IconLocation($lnkPath, [string]$target) {
+    if (-not $target) { return 'err' }
     try {
         $lnk = $ws.CreateShortcut($lnkPath)
-        $want = "$ExePath,0"
+        $want = "$target,0"
         if ($lnk.IconLocation -ne $want) {
             $lnk.IconLocation = $want
             $lnk.Save()
@@ -469,33 +498,47 @@ function Fix-IconLocation([string]$lnkPath) {
     } catch { return 'err' }
 }
 
-# Rafraîchit le cache d'icônes shell après mutation — sans lui,
-# l'explorateur continue d'afficher l'ancienne image.
-function Refresh-Shell([string[]]$changed) {
-    try { Start-Process -FilePath 'ie4uinit.exe' -ArgumentList '-show' -WindowStyle Hidden } catch {}
+# Rafraîchit le shell après mutation — sans lui, l'explorateur continue
+# d'afficher l'ancienne image. SHChangeNotify est gratuit ; ie4uinit
+# (rebuild partiel du cache d'icônes) n'est lancé que si $ie4 = $true
+# (mutation, tombstone, ou 1re passe de la version via le stamp).
+function Refresh-Shell([string[]]$changed, [bool]$ie4) {
+    if ($ie4) { try { Start-Process -FilePath 'ie4uinit.exe' -ArgumentList '-show' -WindowStyle Hidden } catch {} }
     try { [LnkAumid]::NotifyAssocChanged() } catch {}
     foreach ($p in $changed) {
         try { [LnkAumid]::NotifyUpdateImage($p) } catch {}
     }
 }
+
+# ie4uinit à lancer ? Oui si mutation/tombstone, sinon une fois par
+# version (stamp dans la base client — évite de rebuild le cache
+# d'icônes à chaque démarrage).
+function Test-NeedIe4([bool]$mutated) {
+    if ($mutated) { return $true }
+    $stamp = Join-Path $StateDir 'pinfix-refresh.stamp'
+    $old = ''
+    if (Test-Path $stamp) { $old = (Get-Content $stamp -Raw -ErrorAction SilentlyContinue) }
+    if ($old.Trim() -ne $Version) {
+        try { Set-Content -LiteralPath $stamp -Value $Version -NoNewline -ErrorAction Stop } catch {}
+        return $true
+    }
+    return $false
+}
 "##;
 
-/// Script de démarrage : scan + AUMID + IconLocation + refresh + état.
+/// Script de démarrage : scan + IconLocation + AUMID + refresh + état.
 const SCRIPT: &str = r##"
 __PS_HEAD__
 
 $candidates = New-Object System.Collections.Generic.List[object]
-foreach ($d in @($TaskBarDir, $TombDir,
-                 ([Environment]::GetFolderPath([Environment+SpecialFolder]::Desktop)),
-                 (Join-Path $env:PUBLIC 'Desktop'),
-                 $StartPrograms)) {
+foreach ($d in @($TaskBarDir, $TombDir, $DesktopUser, $DesktopPublic,
+                 $StartUser, $StartCommon)) {
     $kind = if ($d -eq $TombDir) { 'tombstone' } elseif ($d -eq $TaskBarDir) { 'taskbar' } else { 'other' }
     foreach ($f in (Find-Ours $d $kind)) { $candidates.Add($f) }
 }
 
-$taskbar  = @($candidates | Where-Object { $_.Kind -eq 'taskbar' })
+$taskbar    = @($candidates | Where-Object { $_.Kind -eq 'taskbar' })
 $tombstones = @($candidates | Where-Object { $_.Kind -eq 'tombstone' })
-$others   = @($candidates | Where-Object { $_.Kind -eq 'other' })
 
 foreach ($t in $tombstones) { Write-Output ("pinfix-tomb " + (Split-Path $t.Path -Leaf)) }
 
@@ -520,9 +563,11 @@ foreach ($c in $candidates) {
     # IconLocation AVANT l'AUMID : WScript.Shell.Save() réécrit le .lnk
     # par la voie IShellLink seule et peut perdre le property store —
     # la propriété System.AppUserModel.ID (posée par Ensure juste
-    # après) survivrait mal à l'inverse.
+    # après) survivrait mal à l'inverse. Uniquement sur les pins
+    # taskbar : sur les raccourcis bureau/démarrer, l'icône suit déjà
+    # la cible et la réécrire masquerait une icône .ico d'installateur.
     if ($c.Kind -eq 'taskbar') {
-        $ir = Fix-IconLocation $p
+        $ir = Fix-IconLocation $p $c.Target
         if ($ir -eq 'fixed') { $iconfix++; $changed.Add($p) }
         elseif ($ir -eq 'err') { $err++ }
     }
@@ -536,9 +581,11 @@ foreach ($c in $candidates) {
 
 # Refresh même sans mutation locale : un pin créé avant les fixes peut
 # porter une icône que seul un re-notify shell débloque (icônes figées
-# par l'explorateur — #392). Coût : ie4uinit + SHChangeNotify à chaque
-# démarrage, invisible pour l'utilisateur.
-if ($taskbar.Count -gt 0 -or $changed.Count -gt 0) { Refresh-Shell $changed }
+# par l'explorateur — #392). SHChangeNotify part à chaque passe avec
+# pin ; ie4uinit une fois par version ou sur mutation (Test-NeedIe4).
+if ($taskbar.Count -gt 0 -or $changed.Count -gt 0) {
+    Refresh-Shell -changed ([string[]]$changed) -ie4 (Test-NeedIe4 ($changed.Count -gt 0 -or $tombstones.Count -gt 0))
+}
 
 Write-Output ("pinfix-state scanned=" + $scanned + " ours=" + $candidates.Count +
               " taskbar=" + $taskbar.Count + " tomb=" + $tombstones.Count +
@@ -546,13 +593,16 @@ Write-Output ("pinfix-state scanned=" + $scanned + " ours=" + $candidates.Count 
               " err=" + $err)
 "##;
 
-/// Script de réparation guidée : après avoir re-posée AUMID +
-/// IconLocation, dépose le pin existant (taskbarunpin) puis le recrée
-/// depuis le meilleur raccourci source (menu Démarrer > bureau > le
-/// .lnk épinglé réparé) via taskbarpin — les verbes passent par
-/// l'explorateur, donc le pin recréé a la position « fin de barre »
-/// (Windows ne expose pas la position otherwise) et l'icône fraîche.
-/// Le résultat est vérifié par re-scan du dossier TaskBar.
+/// Script de réparation guidée : après avoir re-posée IconLocation +
+/// AUMID sur les pins existants, dépose le pin (taskbarunpin) puis le
+/// recrée depuis le meilleur raccourci source (menu Démarrer
+/// utilisateur > commun > bureau > copie %TEMP% du pin réparé) via
+/// taskbarpin — les verbes passent par l'explorateur, donc le pin
+/// recréé a l'icône fraîche. Windows ne préserve pas la position du
+/// pin (ordre non exposé) — il part en fin de barre. Les verbes sont
+/// ignorés SANS exception sur les builds qui les ont retirés : on
+/// vérifie la disparition effective du .lnk épinglé avant de conclure
+/// (`unsupported`), puis la réapparition d'un pin après repin.
 const REPAIR_SCRIPT: &str = r##"
 __PS_HEAD__
 
@@ -572,19 +622,22 @@ __HELPER_CS__
 '@
 if (-not ('LnkAumid' -as [type])) {
     Write-Output 'pinfix-repair result=fail detail=addtype'
+    Write-Output ("pinfix-state scanned=" + $scanned + " ours=" + $pinned.Count +
+                  " taskbar=" + $pinned.Count + " tomb=" + $tombstones.Count +
+                  " ok=0 fixed=0 iconfix=0 err=1")
     exit 1
 }
 
-# 1) Remettre le .lnk épinglé en état propre AVANT de le déposer :
-#    s'il servait de source de repin (dernier recours), il doit porter
-#    AUMID + la bonne icône.
+# 1) Remettre les .lnk épinglés en état propre AVANT de les déposer :
+#    la copie %TEMP% de secours (section 3) et un éventuel pin recréé
+#    depuis eux doivent porter IconLocation + AUMID.
 $changed = New-Object System.Collections.Generic.List[string]
 $ok = 0; $fixed = 0; $iconfix = 0; $err = 0
 foreach ($c in $pinned) {
     $p = $c.Path
     # IconLocation avant Ensure : WScript.Shell.Save() peut perdre le
     # property store — voir la passe de démarrage.
-    $ir = Fix-IconLocation $p
+    $ir = Fix-IconLocation $p $c.Target
     if ($ir -eq 'fixed') { $iconfix++; $changed.Add($p) }
     elseif ($ir -eq 'err') { $err++ }
     $r = [LnkAumid]::Ensure($p, $Aumid)
@@ -596,47 +649,92 @@ foreach ($c in $pinned) {
 }
 
 # 2) Source de repin : le raccourci le plus « officiel » — menu
-#    Démarrer (installateur, AUMID déjà posé) > bureau utilisateur >
-#    bureau public > le .lnk épinglé réparé.
+#    Démarrer utilisateur > commun (MSI per-machine) > bureau > bureau
+#    public. JAMAIS le .lnk épinglé lui-même : il va être déposé ; à
+#    défaut de source indépendante on en fait une copie %TEMP% (le
+#    property store AUMID survit à la copie binaire).
 $source = $null
-foreach ($d in @($StartPrograms,
-                 ([Environment]::GetFolderPath([Environment+SpecialFolder]::Desktop)),
-                 (Join-Path $env:PUBLIC 'Desktop'))) {
+foreach ($d in @($StartUser, $StartCommon, $DesktopUser, $DesktopPublic)) {
     $hits = @(Find-Ours $d 'other')
     if ($hits.Count -gt 0) { $source = $hits[0].Path; break }
 }
-if (-not $source) { $source = $pinned[0].Path }
+$tmpCopy = $null
+if (-not $source) {
+    $tmpCopy = Join-Path $env:TEMP 'AgentControl.lnk'
+    try {
+        Copy-Item -LiteralPath $pinned[0].Path -Destination $tmpCopy -Force -ErrorAction Stop
+        $source = $tmpCopy
+    } catch {
+        Refresh-Shell -changed ([string[]]$changed) -ie4 $true
+        Write-Output ("pinfix-repair result=fail detail=no_source")
+        Write-Output ("pinfix-state scanned=" + $scanned + " ours=" + ($pinned.Count + $tombstones.Count) +
+                      " taskbar=" + $pinned.Count + " tomb=" + $tombstones.Count +
+                      " ok=" + $ok + " fixed=" + $fixed + " iconfix=" + $iconfix +
+                      " err=" + ($err + 1))
+        exit 1
+    }
+}
 
 # 3) Déposer puis repiner via les verbes shell. taskbarunpin/
-#    taskbarpin sont des verbes de shell sur *.lnk — ils restent
-#    exposés par l'explorateur même si le menu contextuel « épingler »
-#    a été retiré de l'UI ; certaines builds Windows 11 récentes les
-#    refusent → on le détecte par le re-scan final.
+#    taskbarpin sont des verbes de shell sur *.lnk — non documentés,
+#    retirés de l'UI mais encore invoquables sur la plupart des builds ;
+#    sur les builds qui les ignorent (aucune exception, juste no-op),
+#    InvokeVerb ne fait rien → on le DÉTECTE en vérifiant que les .lnk
+#    épinglés ont réellement disparu avant de repiner.
 $shell = New-Object -ComObject Shell.Application
-$unpinErr = $false
+$verbErr = $false
 foreach ($c in $pinned) {
     try {
         $item = $shell.Namespace([IO.Path]::GetDirectoryName($c.Path)).ParseName([IO.Path]::GetFileName($c.Path))
         if ($item) { $item.InvokeVerb('taskbarunpin') }
-    } catch { $unpinErr = $true; Write-Output ("pinfix-err unpin " + $c.Path + " -> " + $_.Exception.Message) }
+        else { $verbErr = $true }
+    } catch { $verbErr = $true; Write-Output ("pinfix-err unpin " + $c.Path + " -> " + $_.Exception.Message) }
 }
-Start-Sleep -Milliseconds 800
-$pinErr = $false
-try {
-    $item = $shell.Namespace([IO.Path]::GetDirectoryName($source)).ParseName([IO.Path]::GetFileName($source))
-    if ($item) { $item.InvokeVerb('taskbarpin') } else { $pinErr = $true }
-} catch { $pinErr = $true; Write-Output ("pinfix-err pin " + $source + " -> " + $_.Exception.Message) }
-Start-Sleep -Seconds 2
+Start-Sleep -Milliseconds 1500
 
-# 4) Vérification : un .lnk à nous doit être de retour dans TaskBar.
-$after = @(Find-Ours $TaskBarDir 'taskbar')
-$result = if ($after.Count -gt 0) { 'ok' } elseif ($pinErr) { 'fail' } else { 'partial' }
-$detail = "source=" + (Split-Path $source -Leaf) + " unpin_err=" + $unpinErr + " pin_err=" + $pinErr + " repinned=" + $after.Count
+$stillThere = @($pinned | Where-Object { Test-Path -LiteralPath $_.Path })
+$result = $null; $detail = ''
+if ($stillThere.Count -eq $pinned.Count) {
+    # Aucun pin n'a bougé → verbes non supportés par cette build :
+    # repiner maintenant créerait un doublon. On garde le pin existant
+    # (déjà remis en état propre en section 1) et on invite à la
+    # marche manuelle.
+    $result = 'unsupported'
+    $detail = 'verbs_ignored source=' + (Split-Path $source -Leaf)
+} elseif ($stillThere.Count -gt 0) {
+    # Unpin partiel : repiner ajouterait un doublon à côté des pins
+    # restants — on s'arrête là, l'état reste `attention`.
+    $result = 'partial'
+    $detail = 'unpin_incomplete left=' + $stillThere.Count
+} else {
+    $pinErr = $false
+    try {
+        $item = $shell.Namespace([IO.Path]::GetDirectoryName($source)).ParseName([IO.Path]::GetFileName($source))
+        if ($item) { $item.InvokeVerb('taskbarpin') } else { $pinErr = $true }
+    } catch { $pinErr = $true; Write-Output ("pinfix-err pin " + $source + " -> " + $_.Exception.Message) }
+    Start-Sleep -Seconds 2
+    $after = @(Find-Ours $TaskBarDir 'taskbar')
+    if ($after.Count -gt 0) { $result = 'ok' } else { $result = 'fail'; $pinErr = $true }
+    $detail = 'source=' + (Split-Path $source -Leaf) + ' pin_err=' + $pinErr +
+              ' repinned=' + $after.Count + ' verb_err=' + $verbErr
+}
+if ($tmpCopy -and (Test-Path -LiteralPath $tmpCopy)) { Remove-Item -LiteralPath $tmpCopy -Force -ErrorAction SilentlyContinue }
+
 Write-Output ("pinfix-repair result=" + $result + " " + $detail)
+Refresh-Shell -changed ([string[]]$changed) -ie4 $true
 
-Refresh-Shell $changed
-Write-Output ("pinfix-state scanned=" + $scanned + " ours=" + ($pinned.Count + $after.Count) +
-              " taskbar=" + $after.Count + " tomb=" + $tombstones.Count +
+# Bilan : tous les .lnk « à nous » vus cette passe (pins d'origine
+# déposés + tombstones + pins recréés) — chemins distincts, pas de
+# double comptage.
+$ours = @{}
+foreach ($c in $pinned) { $ours[$c.Path] = $true }
+foreach ($t in $tombstones) { $ours[$t.Path] = $true }
+if ($result -eq 'ok' -or $result -eq 'fail') {
+    foreach ($a in @(Find-Ours $TaskBarDir 'taskbar')) { $ours[$a.Path] = $true }
+}
+Write-Output ("pinfix-state scanned=" + $scanned + " ours=" + $ours.Count +
+              " taskbar=" + (@(Find-Ours $TaskBarDir 'taskbar')).Count +
+              " tomb=" + $tombstones.Count +
               " ok=" + $ok + " fixed=" + $fixed + " iconfix=" + $iconfix +
               " err=" + $err)
 "##;
@@ -667,21 +765,21 @@ mod tests {
                 "{name}: here-string Add-Type déséquilibré"
             );
             assert!(s.contains("pinfix-state scanned="), "{name}: état manquant");
+            // Les paramètres passent par env — aucun littéral de chemin
+            // ne doit rester en placeholder.
+            assert!(
+                s.contains("$env:AGENTCONTROL_PINFIX_EXE"),
+                "{name}: EXE env"
+            );
+            assert!(
+                s.contains("$env:AGENTCONTROL_PINFIX_AUMID"),
+                "{name}: AUMID env"
+            );
         }
-        let fix = assemble(SCRIPT);
-        // Les placeholders __EXE_PATH__/__AUMID__ restent dans le
-        // script assemblé — run_script les substitue à l'exécution.
-        assert!(fix.contains("__EXE_PATH__"));
-        assert!(fix.contains("__AUMID__"));
         let repair = assemble(REPAIR_SCRIPT);
         assert!(repair.contains("taskbarunpin"));
         assert!(repair.contains("taskbarpin"));
-    }
-
-    #[test]
-    fn ps_quote_escapes_single_quotes() {
-        assert_eq!(ps_quote("l’école"), "'l''école'");
-        assert_eq!(ps_quote("simple"), "'simple'");
+        assert!(repair.contains("CommonStartMenu"));
     }
 
     #[test]

@@ -764,7 +764,7 @@ export const fr: Record<Key, string> = {
   pv_warn_prefix: "Les workers en cours gardent l'ancien nom et ne sont plus suivis.",
   pinfix_label: "Icône épinglée à la barre des tâches",
   pinfix_desc: "Vérifiée et réparée automatiquement au démarrage",
-  pinfix_steps: "Solution manuelle : désépitez l'app de la barre des tâches, puis épinglez-la à nouveau depuis son entrée du menu Démarrer — Windows recrée le raccourci avec l'icône actuelle.",
+  pinfix_steps: "Solution manuelle : désépinglez l'app de la barre des tâches, puis épinglez-la à nouveau depuis son entrée du menu Démarrer — Windows recrée le raccourci avec l'icône actuelle.",
   pinfix_repair: "Réparer…",
   pinfix_ok: "ok — vérifiée au démarrage",
   pinfix_none: "aucun raccourci épinglé trouvé",
