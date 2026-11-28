@@ -4,7 +4,7 @@
 
 use anyhow::Result;
 use client_core::{sanitize_ssh_args, Client, Level, Transport};
-use proto::ReqKind;
+use proto::{ClientIdentity, ReqKind};
 use serde_json::Value;
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -118,7 +118,22 @@ pub(crate) async fn connect(app: AppHandle, state: State<'_, AppState>, cfg: Con
             }
         }
     };
-    let c = Client::connect(&t)
+    // Identité client pour les logs démon : version = app_version()
+    // (CARGO_PKG_VERSION du shell + suffixe -rc.K des builds rc — pas la
+    // version de la lib client-core, qui ne porte pas ce suffixe).
+    let identity = ClientIdentity {
+        kind: Some(
+            if cfg!(target_os = "android") {
+                "android"
+            } else {
+                "desktop"
+            }
+            .to_string(),
+        ),
+        version: Some(crate::commands::system::app_version()),
+        platform: Some(crate::commands::system::platform().to_string()),
+    };
+    let c = Client::connect_with_identity(&t, &identity)
         .await
         .map_err(|e| client_core::classify_connect_stage1(&t, &format!("{e:#}")))?;
     let status = match c.call(ReqKind::DaemonStatus).await {

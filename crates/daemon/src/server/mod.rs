@@ -1283,6 +1283,7 @@ impl Daemon {
         stream: S,
         peer: &str,
         mut auth: Option<ConnAuth>,
+        meta: ConnMeta,
     ) -> Result<()>
     where
         S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send + 'static,
@@ -1400,12 +1401,22 @@ impl Daemon {
                     let good = match serde_json::from_value::<Request>(raw) {
                         Ok(Request {
                             req: ReqKind::Auth { token },
+                            client,
                             ..
                         }) => {
                             let ok =
                                 ct_eq(token.as_bytes(), gate.token.borrow_and_update().as_bytes());
                             if !ok {
                                 warn!("conn {peer}: token mismatch — closing");
+                            } else {
+                                // Métadonnées non sensibles seulement —
+                                // jamais le jeton ni la ligne brute.
+                                let identity = client.unwrap_or_default().sanitized();
+                                {
+                                    let mut slot = meta.lock().unwrap_or_else(|e| e.into_inner());
+                                    *slot = Some(identity.clone());
+                                }
+                                info!("conn {peer} auth ok {}", identity.describe());
                             }
                             ok
                         }
@@ -1463,6 +1474,9 @@ impl Daemon {
         // précédente (reap jusqu'à EXIT_GRACE) ne doit pas tuer un
         // reopen sous le même id.
         let mut next_gen = 0u64;
+        // Unix : l'identité arrive sur une requête `client` — on ne
+        // verrouille plus meta une fois connue (TCP/WS : déjà posé).
+        let mut client_note_pending = meta.lock().unwrap_or_else(|e| e.into_inner()).is_none();
 
         loop {
             tokio::select! {
@@ -1509,6 +1523,19 @@ impl Daemon {
                             continue;
                         }
                     };
+                    // Transports sans handshake auth (unix ; le pont WS
+                    // est déjà identifié côté HTTP) : la 1re requête
+                    // porte `client` — on mémorise l'identité pour le
+                    // close. TCP : déjà posé par la porte auth ci-dessus.
+                    if client_note_pending {
+                        if let Some(client) = &req.client {
+                            let identity = client.sanitized();
+                            *meta.lock().unwrap_or_else(|e| e.into_inner()) =
+                                Some(identity.clone());
+                            client_note_pending = false;
+                            info!("conn {peer} {}", identity.describe());
+                        }
+                    }
                     // Subscribe : traite différemment — bascule en push
                     if let ReqKind::Subscribe { ref session, after_seq } = req.req {
                         match self.get_session(session).await {
@@ -2051,11 +2078,17 @@ async fn next_bounded_line<R: tokio::io::AsyncBufRead + Unpin>(
 /// Cycle de vie d'une conn cliente : open → durée → raison de close.
 /// Le serveur ne logguait rien de tout ça — sous flap, impossible de
 /// corréler les reconnexions clientes avec ce que voit le démon.
-fn log_conn_close(peer: &str, t0: std::time::Instant, r: &Result<()>) {
+pub(crate) fn log_conn_close(peer: &str, t0: std::time::Instant, r: &Result<()>, meta: &ConnMeta) {
     let secs = t0.elapsed().as_secs();
+    let identity = meta
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .as_ref()
+        .map(|i| format!(" {}", i.describe()))
+        .unwrap_or_default();
     match r {
-        Ok(()) => info!("conn {peer} closed ({secs}s) — client gone"),
-        Err(e) => info!("conn {peer} close ({secs}s): {e:#}"),
+        Ok(()) => info!("conn {peer}{identity} closed ({secs}s) — client gone"),
+        Err(e) => info!("conn {peer}{identity} close ({secs}s): {e:#}"),
     }
 }
 
@@ -2066,6 +2099,15 @@ fn log_conn_close(peer: &str, t0: std::time::Instant, r: &Result<()>) {
 /// rotation (token_rotate) → la conn est révoquée.
 pub struct ConnAuth {
     pub token: watch::Receiver<std::sync::Arc<str>>,
+}
+
+/// Identité client connue de la connexion (auth TCP, 1re requête unix,
+/// pont WS) — partagée entre `serve_conn` et le log de fermeture pour
+/// que open/auth-ok/close citent la même identité.
+pub(crate) type ConnMeta = Arc<std::sync::Mutex<Option<proto::ClientIdentity>>>;
+
+pub(crate) fn conn_meta() -> ConnMeta {
+    Arc::new(std::sync::Mutex::new(None))
 }
 
 /// Égalité en temps constant — la comparaison du jeton ne doit pas
@@ -2099,8 +2141,11 @@ pub async fn accept_unix(daemon: Arc<Daemon>, listener: tokio::net::UnixListener
                     let s: UnixStream = stream;
                     // Socket 0600 = confiance par le FS — pas de gate
                     // auth (le canal token_rotate n'est pas souscrit).
-                    let r = d.serve_conn(s, &id, None).await;
-                    log_conn_close(&id, t0, &r);
+                    // L'identité client arrive sur la 1re requête
+                    // (`Request.client`) quand le pair l'envoie.
+                    let meta = conn_meta();
+                    let r = d.serve_conn(s, &id, None, Arc::clone(&meta)).await;
+                    log_conn_close(&id, t0, &r, &meta);
                 });
             }
             Err(e) => {
@@ -2128,8 +2173,11 @@ pub async fn accept_tcp(daemon: Arc<Daemon>, listener: tokio::net::TcpListener) 
                 tokio::spawn(async move {
                     let t0 = std::time::Instant::now();
                     let peer = format!("tcp {addr}");
-                    let r = d.serve_conn(stream, &peer, Some(ConnAuth { token })).await;
-                    log_conn_close(&peer, t0, &r);
+                    let meta = conn_meta();
+                    let r = d
+                        .serve_conn(stream, &peer, Some(ConnAuth { token }), Arc::clone(&meta))
+                        .await;
+                    log_conn_close(&peer, t0, &r, &meta);
                 });
             }
             Err(e) => {

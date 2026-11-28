@@ -769,11 +769,70 @@ pub const PR_UNRESOLVED_AFTER: u32 = 3;
 // Protocole client -> daemon : { "id": n, "req": "...", ... }
 // ---------------------------------------------------------------------------
 
+/// Identité non sensible du client, transportée dans l'enveloppe
+/// `Request.client` : kind (`desktop`/`android`/`web`/`acctl`/…),
+/// version réellement buildée et plateforme/OS. Additive — les vieux
+/// pairs ignorent le champ et les clients anciens arrivent avec `None`
+/// (journalisé `unknown`). Jamais de secret ici.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ClientIdentity {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub kind: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub version: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub platform: Option<String>,
+}
+
+impl ClientIdentity {
+    pub fn is_empty(&self) -> bool {
+        self.kind.is_none() && self.version.is_none() && self.platform.is_none()
+    }
+
+    /// Copie assainie pour les logs : ASCII borné, pas de contrôle ni
+    /// d'espace (une valeur cliente ne doit pas casser ni injecter de
+    /// lignes dans daemon.log). Tronquée à 64 caractères.
+    pub fn sanitized(&self) -> Self {
+        fn clean(v: &Option<String>) -> Option<String> {
+            let s = v.as_deref()?;
+            let out: String = s
+                .chars()
+                .filter(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-' | '+' | ':'))
+                .take(64)
+                .collect();
+            (!out.is_empty()).then_some(out)
+        }
+        Self {
+            kind: clean(&self.kind),
+            version: clean(&self.version),
+            platform: clean(&self.platform),
+        }
+    }
+
+    /// Libellé stable `client=<kind> v<version> os=<platform>` —
+    /// `unknown` par champ absent (vieux client ou transport sans
+    /// métadonnée).
+    pub fn describe(&self) -> String {
+        format!(
+            "client={} v{} os={}",
+            self.kind.as_deref().unwrap_or("unknown"),
+            self.version.as_deref().unwrap_or("unknown"),
+            self.platform.as_deref().unwrap_or("unknown")
+        )
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Request {
     pub id: u64,
     #[serde(flatten)]
     pub req: ReqKind,
+    /// Identité client (voir `ClientIdentity`) — lue par le démon pour
+    /// corréler les connexions dans ses logs. Sur TCP elle est portée
+    /// par la ligne `auth` d'ouverture ; sur Unix/acctl par la première
+    /// requête qui la porte. Absente chez les clients anciens.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub client: Option<ClientIdentity>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

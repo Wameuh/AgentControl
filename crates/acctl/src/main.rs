@@ -93,6 +93,16 @@ fn daemon_token_path() -> std::path::PathBuf {
     root.join("daemon.token")
 }
 
+/// Identité acctl pour les logs démon (`Request.client`) — version du
+/// binaire acctl, OS de build. Additive : les démons anciens ignorent.
+fn client_identity() -> proto::ClientIdentity {
+    proto::ClientIdentity {
+        kind: Some("acctl".into()),
+        version: Some(env!("CARGO_PKG_VERSION").into()),
+        platform: Some(std::env::consts::OS.into()),
+    }
+}
+
 /// Handshake d'ouverture TCP : `auth` en 1re ligne quand un jeton est
 /// disponible (le démon récent l'exige ; un vieux démon répond
 /// « unknown variant `auth` » → mode pré-auth, la conn reste ouverte).
@@ -168,6 +178,7 @@ impl Conn {
         let r = Request {
             id: self.next_id,
             req,
+            client: Some(client_identity()),
         };
         self.next_id += 1;
         let mut s = serde_json::to_string(&r)?;
@@ -201,6 +212,7 @@ impl Conn {
                 session: session.into(),
                 after_seq,
             },
+            client: Some(client_identity()),
         };
         self.next_id += 1;
         let mut s = serde_json::to_string(&r)?;

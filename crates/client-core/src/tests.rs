@@ -228,6 +228,7 @@ fn stub_client() -> Arc<Client> {
         dead_tx,
         last_rx_ms: AtomicU64::new(now_ms()),
         desc: "test".into(),
+        client_identity: None,
         closed: AtomicBool::new(false),
         reader_abort: std::sync::OnceLock::new(),
         dead_info: std::sync::Mutex::new(None),
@@ -481,6 +482,37 @@ async fn auth_handshake_ok_is_authed() {
     });
     let out = auth_handshake(&mut br, &mut w, "tok").await.unwrap();
     assert!(matches!(out, AuthOutcome::Authed));
+}
+
+/// La ligne `auth` porte `Request.client` (kind/version/platform) —
+/// métadonnées non sensibles, le jeton reste dans `req.token`.
+#[tokio::test]
+async fn auth_handshake_sends_client_identity() {
+    let (mut br, mut w, peer) = handshake_pair();
+    let (pr, mut pw) = tokio::io::split(peer);
+    let peer_task = tokio::spawn(async move {
+        let mut line = String::new();
+        BufReader::new(pr).read_line(&mut line).await.unwrap();
+        pw.write_all(b"{\"id\":0,\"ok\":true}\n").await.unwrap();
+        pw.flush().await.unwrap();
+        line
+    });
+    let identity = ClientIdentity {
+        kind: Some("desktop".into()),
+        version: Some("1.2.3-rc.1".into()),
+        platform: Some("linux".into()),
+    };
+    let out = auth_handshake_with_identity(&mut br, &mut w, "tok", &identity)
+        .await
+        .unwrap();
+    assert!(matches!(out, AuthOutcome::Authed));
+    let line = peer_task.await.unwrap();
+    let v: Value = serde_json::from_str(&line).unwrap();
+    assert_eq!(v["req"], "auth");
+    assert_eq!(v["token"], "tok");
+    assert_eq!(v["client"]["kind"], "desktop");
+    assert_eq!(v["client"]["version"], "1.2.3-rc.1");
+    assert_eq!(v["client"]["platform"], "linux");
 }
 
 /// Classification stage1 des marqueurs de silence : ssh -L EOF =

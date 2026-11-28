@@ -33,8 +33,16 @@ async fn daemon_call(req: proto::ReqKind) -> Result<Value, String> {
         .await
         .map_err(|e| format!("daemon connection ({}): {e}", sock_path()))?;
     let (r, mut w) = s.into_split();
-    let mut line =
-        serde_json::to_string(&proto::Request { id: 1, req }).map_err(|e| e.to_string())?;
+    let mut line = serde_json::to_string(&proto::Request {
+        id: 1,
+        req,
+        client: Some(proto::ClientIdentity {
+            kind: Some("mcp".into()),
+            version: Some(env!("CARGO_PKG_VERSION").into()),
+            platform: Some(std::env::consts::OS.into()),
+        }),
+    })
+    .map_err(|e| e.to_string())?;
     line.push('\n');
     w.write_all(line.as_bytes())
         .await

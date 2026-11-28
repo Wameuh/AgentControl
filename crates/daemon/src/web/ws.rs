@@ -15,7 +15,7 @@ use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::net::TcpStream;
 use tokio::sync::mpsc;
 
-use crate::server::Daemon;
+use crate::server::{conn_meta, log_conn_close, Daemon};
 use std::sync::Arc;
 
 /// Frame max acceptée — write_file ≈ 22 Mio base64 → marge généreuse.
@@ -80,6 +80,18 @@ pub async fn upgrade_and_serve(
     let (otx, orx) = mpsc::channel::<OutFrame>(OUTBOUND_CAP);
 
     tracing::info!("conn ws open {peer}");
+    // L'UI web est embarquée dans le démon (build.rs web-assets) : sa
+    // version = celle du démon qui la sert. Pas de « plateforme
+    // navigateur » inventée — os reste unknown.
+    let identity = proto::ClientIdentity {
+        kind: Some("web".into()),
+        version: Some(env!("CARGO_PKG_VERSION").into()),
+        platform: None,
+    }
+    .sanitized();
+    tracing::info!("conn ws {peer} auth ok {}", identity.describe());
+    let meta = conn_meta();
+    *meta.lock().unwrap_or_else(|e| e.into_inner()) = Some(identity);
     let d = Arc::clone(&daemon);
     let mut conn = tokio::spawn(async move {
         let t0 = std::time::Instant::now();
@@ -87,13 +99,14 @@ pub async fn upgrade_and_serve(
         // Pas de gate TCP : l'auth du pont WS est portée par le
         // handshake HTTP (web.token + vérification Origin) en amont.
         let r = d
-            .serve_conn(tokio::io::join(srv_in, srv_out), &peer_lbl, None)
+            .serve_conn(
+                tokio::io::join(srv_in, srv_out),
+                &peer_lbl,
+                None,
+                Arc::clone(&meta),
+            )
             .await;
-        let secs = t0.elapsed().as_secs();
-        match &r {
-            Ok(()) => tracing::info!("conn {peer_lbl} closed ({secs}s) — client gone"),
-            Err(e) => tracing::info!("conn {peer_lbl} close ({secs}s): {e:#}"),
-        }
+        log_conn_close(&peer_lbl, t0, &r, &meta);
         r
     });
     let mut reader = tokio::spawn(read_frames(rd, a_in, otx.clone()));

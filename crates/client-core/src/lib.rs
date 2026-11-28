@@ -4,7 +4,7 @@
 //! Le protocole est du NDJSON : Request -> Response, plus des Push en subscribe.
 
 use anyhow::{bail, Context, Result};
-use proto::{ReqKind, Request, Response};
+use proto::{ClientIdentity, ReqKind, Request, Response};
 use serde_json::Value;
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
@@ -960,16 +960,31 @@ const ERR_PREAUTH_TIMEOUT: &str = "preauth-timeout";
 /// spawn des tasks reader/writer du Client (aucune trame ne part avant).
 /// `token` vide = sonde d'ouverture (le démon refuse s'il exige auth —
 /// la réponse `unknown variant` d'un vieux démon est le signal compat).
+#[cfg(test)]
 async fn auth_handshake(
     br: &mut BufReader<BoxedStream>,
     w: &mut BoxedWriter,
     token: &str,
 ) -> Result<AuthOutcome> {
+    auth_handshake_with_identity(br, w, token, &ClientIdentity::default()).await
+}
+
+/// Variante identifiée : `Request.client` voyage sur la ligne `auth`
+/// (additive — un démon ancien ignore le champ, un client ancien est
+/// journalisé `unknown`).
+async fn auth_handshake_with_identity(
+    br: &mut BufReader<BoxedStream>,
+    w: &mut BoxedWriter,
+    token: &str,
+    identity: &ClientIdentity,
+) -> Result<AuthOutcome> {
+    let client = (!identity.is_empty()).then(|| identity.sanitized());
     let mut line = serde_json::to_string(&Request {
         id: 0,
         req: ReqKind::Auth {
             token: token.to_string(),
         },
+        client,
     })?;
     line.push('\n');
     w.write_all(line.as_bytes()).await?;
@@ -1610,6 +1625,10 @@ pub struct Client {
     last_rx_ms: AtomicU64,
     /// Libellé court du transport (sans secrets) pour le log de mort.
     desc: String,
+    /// Identité client répétée sur les requêtes (`Request.client`) —
+    /// utile aux transports sans handshake auth (unix) et inoffensive
+    /// ailleurs (le démon garde celle du handshake TCP).
+    client_identity: Option<ClientIdentity>,
     /// Positionné par `close()` — distingue une fermeture demandée
     /// (déconnexion/remplacement) d'une mort spontanée du transport.
     closed: AtomicBool,
@@ -1693,6 +1712,16 @@ fn io_death_kind(e: &std::io::Error) -> &'static str {
 
 impl Client {
     pub async fn connect(t: &Transport) -> Result<Arc<Self>> {
+        Self::connect_with_identity(t, &ClientIdentity::default()).await
+    }
+
+    /// `connect` avec identité client (`Request.client`) — le shell
+    /// Tauri y passe sa version réellement buildée (suffixe rc inclus)
+    /// pour que le démon journalise `client=desktop|android v… os…`.
+    pub async fn connect_with_identity(
+        t: &Transport,
+        identity: &ClientIdentity,
+    ) -> Result<Arc<Self>> {
         // Retry sur TOCTOU de free_port() : le port est relâché avant le
         // bind ssh -L → un autre tunnel/process peut le prendre entre-temps.
         let (r, w, guard) = open_transport(t).await?;
@@ -1708,7 +1737,14 @@ impl Client {
         if !matches!(t, Transport::Unix(_)) {
             for attempt in 0..2 {
                 let token = transport_token(t, guard.as_deref(), attempt > 0).await;
-                match auth_handshake(&mut br, &mut w, token.as_deref().unwrap_or("")).await? {
+                match auth_handshake_with_identity(
+                    &mut br,
+                    &mut w,
+                    token.as_deref().unwrap_or(""),
+                    identity,
+                )
+                .await?
+                {
                     AuthOutcome::Authed | AuthOutcome::PreAuth => break,
                     // Silence total : pas de réponse auth à juger —
                     // déterministe (endpoint absent/gelé), pas de retry.
@@ -1758,6 +1794,7 @@ impl Client {
             }
         }
         let (dead_tx, dead) = watch::channel(false);
+        let client_identity = (!identity.is_empty()).then(|| identity.sanitized());
         let client = Arc::new(Self {
             pending: Mutex::new(Inflight::default()),
             outq: std::sync::Mutex::new(OutQueue::default()),
@@ -1772,6 +1809,7 @@ impl Client {
             dead_tx,
             last_rx_ms: AtomicU64::new(now_ms()),
             desc: transport_desc(t),
+            client_identity,
             closed: AtomicBool::new(false),
             reader_abort: std::sync::OnceLock::new(),
             dead_info: std::sync::Mutex::new(None),
@@ -2214,7 +2252,11 @@ impl Client {
         let _pending_guard = self.pending_guard(wire_id, waiter);
         // La requête part en file : le writer dédié l'émet dans l'ordre
         // light→heavy — `call` n'attend plus le mutex d'écriture.
-        let mut s = serde_json::to_string(&Request { id: wire_id, req })?;
+        let mut s = serde_json::to_string(&Request {
+            id: wire_id,
+            req,
+            client: self.client_identity.clone(),
+        })?;
         s.push('\n');
         {
             let mut q = self.outq.lock().unwrap_or_else(|e| e.into_inner());
