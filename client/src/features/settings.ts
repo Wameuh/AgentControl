@@ -371,9 +371,9 @@ export class SettingsPanel {
 
   /** État du pinfix taskbar (Windows) — relu à chaque ouverture des
    *  Réglages : la passe de démarrage écrit pinfix-state.json, la
-   *  réparation manuelle le réécrit aussi. `attention` (pin tombstoné
-   *  ou erreur) → étapes manuelles affichées + toast à la prochaine
-   *  ouverture si l'utilisateur repare. */
+   *  réparation manuelle le réécrit aussi. `attention` (pin mort
+   *  tombstoné sans pin vivant, ou erreur) → étapes manuelles
+   *  affichées. */
   private async refreshPinfix() {
     const st = $("s-pinfix-state");
     const steps = $("s-pinfix-steps");
@@ -384,6 +384,7 @@ export class SettingsPanel {
         taskbar?: number;
         tombstones?: string[];
         err?: number;
+        repair?: { result?: string } | null;
       } | null;
     }>("pinfix_status").catch(() => null);
     const s = res?.available ? res.state : null;
@@ -392,12 +393,14 @@ export class SettingsPanel {
       steps.hidden = true;
       return;
     }
-    const pinned = (s.taskbar ?? 0) > 0 || (s.tombstones?.length ?? 0) > 0;
+    const repOk = s.repair?.result === "ok";
     st.textContent = s.attention
       ? t("pinfix_attention")
-      : pinned
-        ? t("pinfix_ok")
-        : t("pinfix_none");
+      : repOk
+        ? t("pinfix_repaired")
+        : (s.taskbar ?? 0) > 0
+          ? t("pinfix_ok")
+          : t("pinfix_none");
     steps.hidden = !s.attention;
   }
 

@@ -16,10 +16,7 @@ use serde_json::{json, Value};
 pub(crate) fn pinfix_status() -> Value {
     #[cfg(target_os = "windows")]
     {
-        match crate::windows_pin::status() {
-            Some(s) => json!({ "available": true, "state": s }),
-            None => json!({ "available": true, "state": null }),
-        }
+        json!({ "available": true, "state": crate::windows_pin::status() })
     }
     #[cfg(not(target_os = "windows"))]
     {

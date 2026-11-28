@@ -24,10 +24,12 @@
 //!     un moment) — la position/le pin ne peut pas être ressuscité
 //!     proprement par fichier, seule la re-création (unpin/repin)
 //!     répare ;
-//!   - rafraîchissement shell : `SHChangeNotify` (ASSOCCHANGED +
-//!     UPDATEIMAGE par .lnk) à chaque passe avec pin, `ie4uinit.exe
-//!     -show` seulement si mutation/tombstone ou première passe de la
-//!     version (fichier stamp dans la base client).
+//!   - rafraîchissement shell : `SHChangeNotify` (ASSOCCHANGED) +
+//!     `ie4uinit.exe -show` + UPDATEIMAGE par .lnk seulement si mutation
+//!     locale ou première passe de la version (fichier stamp dans la
+//!     base client) ; sans mutation, seul UPDATEIMAGE accompagne les
+//!     .lnk touchés — ASSOCCHANGED viderait les caches d'icônes du shell
+//!     et forcerait un redraw global à chaque lancement.
 //! L'état est publié dans `pinfix-state.json` (base client) — lu par la
 //! commande `pinfix_status` qui alimente la ligne « Icône épinglée »
 //! des Réglages, et `pinfix_repair` qui tente un unpin/repin complet
@@ -113,7 +115,8 @@ fn run_script(script: &str, aumid: &str, kind: &str) -> Result<Value, String> {
     ));
     // BOM UTF-8 : Windows PowerShell 5.1 lit un .ps1 sans BOM en ANSI —
     // un chemin utilisateur accentué (ex. LOCALAPPDATA d'un compte
-    // « René ») serait corrompu. Le script lui-même reste ASCII.
+    // « René ») serait corrompu. Le BOM couvre aussi les rares
+    // caractères accentués présents dans le script (« échoué »).
     let mut bytes = b"\xEF\xBB\xBF".to_vec();
     bytes.extend_from_slice(script.as_bytes());
     if let Err(e) = std::fs::write(&ps1, &bytes) {
@@ -192,11 +195,14 @@ fn run_script(script: &str, aumid: &str, kind: &str) -> Result<Value, String> {
 }
 
 /// Écrit pinfix-state.json (base client) et retourne l'objet état.
-/// `attention` = pin tombstoné, erreur de passe, erreur globale, ou
-/// réparation ayant échoué (`repair.result` fail/partial/unsupported)
-/// — l'UI propose alors la réparation guidée / les étapes manuelles.
-/// Un simple « fixed » du run courant ne l'est pas : le refresh shell
-/// a suivi.
+/// `attention` = pin vivant tombstoné (tombstone SANS pin vivant —
+/// Windows l'a tué), erreur de passe, erreur globale, ou réparation
+/// ayant échoué (`repair.result` fail/partial/unsupported) — l'UI
+/// propose alors la réparation guidée / les étapes manuelles.
+/// Un tombstone coexistant avec un pin vivant n'est que le résidu
+/// d'un ancien pin : les .lnk de Tombstones ne sont jamais supprimés,
+/// le compter garderait `attention` actif à jamais même après une
+/// réparation réussie.
 fn persist_state(
     kind: &str,
     state: Option<Value>,
@@ -220,7 +226,9 @@ fn persist_state(
         st["repair"] = r;
     }
     let err = st["err"].as_u64().unwrap_or(0);
-    st["attention"] = json!(err > 0 || !tombs.is_empty() || error.is_some() || rep_bad);
+    let taskbar = st["taskbar"].as_u64().unwrap_or(0);
+    let dead_pin = !tombs.is_empty() && taskbar == 0;
+    st["attention"] = json!(err > 0 || dead_pin || error.is_some() || rep_bad);
     if let Some(e) = error {
         st["error"] = json!(e);
     }
@@ -460,8 +468,8 @@ function Find-Ours([string]$dir, [string]$kind) {
             # 'taskbar' : un pin mort ne doit ni être réparé comme vivant
             # ni compté deux fois. L'exclusion ne s'applique PAS quand on
             # scanne TombDir elle-même (sinon elle viderait le résultat).
-            # (if plutôt que return : dans un ForEach-Object, return
-            # quitterait la fonction.)
+            # (if plutôt qu'un early-exit : la sémantique de return/
+            # continue/break dans un ForEach-Object prête à confusion.)
             if (-not ($kind -ne 'tombstone' -and $name.StartsWith($TombDir))) {
             try {
                 $script:scanned++
@@ -498,27 +506,33 @@ function Fix-IconLocation($lnkPath, [string]$target) {
     } catch { return 'err' }
 }
 
-# Rafraîchit le shell après mutation — sans lui, l'explorateur continue
-# d'afficher l'ancienne image. SHChangeNotify est gratuit ; ie4uinit
-# (rebuild partiel du cache d'icônes) n'est lancé que si $ie4 = $true
-# (mutation, tombstone, ou 1re passe de la version via le stamp).
-function Refresh-Shell([string[]]$changed, [bool]$ie4) {
-    if ($ie4) { try { Start-Process -FilePath 'ie4uinit.exe' -ArgumentList '-show' -WindowStyle Hidden } catch {} }
-    try { [LnkAumid]::NotifyAssocChanged() } catch {}
+# Rafraîchit le shell après mutation. UPDATEIMAGE par .lnk touché est
+# ciblé et quasi gratuit → toujours. Le refresh COMPLET (ie4uinit
+# rebuild partiel du cache + SHCNE_ASSOCCHANGED qui vide les caches
+# d'icônes du shell et force un redraw global) n'a lieu que si
+# $full = $true : mutation locale ou 1re passe de la version — le
+# relancer à chaque démarrage serait intrusif (bureau/Explorer
+# redessinés à chaque lancement de l'app).
+function Refresh-Shell([string[]]$changed, [bool]$full) {
+    if ($full) {
+        try { Start-Process -FilePath 'ie4uinit.exe' -ArgumentList '-show' -WindowStyle Hidden } catch {}
+        try { [LnkAumid]::NotifyAssocChanged() } catch {}
+    }
     foreach ($p in $changed) {
         try { [LnkAumid]::NotifyUpdateImage($p) } catch {}
     }
 }
 
-# ie4uinit à lancer ? Oui si mutation/tombstone, sinon une fois par
-# version (stamp dans la base client — évite de rebuild le cache
-# d'icônes à chaque démarrage).
-function Test-NeedIe4([bool]$mutated) {
+# Refresh complet à faire ? Oui si mutation locale (.lnk modifié),
+# sinon une fois par version (stamp dans la base client). Un pin
+# tombstoné n'est PAS une mutation : Windows l'a tué, pas nous — il
+# n'a rien à re-résoudre tant qu'aucun pin vivant n'existe.
+function Test-NeedFull([bool]$mutated) {
     if ($mutated) { return $true }
     $stamp = Join-Path $StateDir 'pinfix-refresh.stamp'
     $old = ''
     if (Test-Path $stamp) { $old = (Get-Content $stamp -Raw -ErrorAction SilentlyContinue) }
-    if ($old.Trim() -ne $Version) {
+    if ("$old".Trim() -ne $Version) {
         try { Set-Content -LiteralPath $stamp -Value $Version -NoNewline -ErrorAction Stop } catch {}
         return $true
     }
@@ -581,10 +595,11 @@ foreach ($c in $candidates) {
 
 # Refresh même sans mutation locale : un pin créé avant les fixes peut
 # porter une icône que seul un re-notify shell débloque (icônes figées
-# par l'explorateur — #392). SHChangeNotify part à chaque passe avec
-# pin ; ie4uinit une fois par version ou sur mutation (Test-NeedIe4).
+# par l'explorateur — #392). Le refresh complet (ie4uinit +
+# ASSOCCHANGED) part une fois par version ou sur mutation ; les
+# UPDATEIMAGE ciblés accompagnent toujours les .lnk touchés.
 if ($taskbar.Count -gt 0 -or $changed.Count -gt 0) {
-    Refresh-Shell -changed ([string[]]$changed) -ie4 (Test-NeedIe4 ($changed.Count -gt 0 -or $tombstones.Count -gt 0))
+    Refresh-Shell -changed ([string[]]$changed) -full (Test-NeedFull ($changed.Count -gt 0))
 }
 
 Write-Output ("pinfix-state scanned=" + $scanned + " ours=" + $candidates.Count +
@@ -610,10 +625,9 @@ $pinned = @(Find-Ours $TaskBarDir 'taskbar')
 $tombstones = @(Find-Ours $TombDir 'tombstone')
 foreach ($t in $tombstones) { Write-Output ("pinfix-tomb " + (Split-Path $t.Path -Leaf)) }
 
-if ($pinned.Count -eq 0) {
+if ($pinned.Count -eq 0 -and $tombstones.Count -eq 0) {
     Write-Output ("pinfix-repair result=none detail=no_pin")
-    Write-Output ("pinfix-state scanned=" + $scanned + " ours=" + $tombstones.Count +
-                  " taskbar=0 tomb=" + $tombstones.Count + " ok=0 fixed=0 iconfix=0 err=0")
+    Write-Output ("pinfix-state scanned=" + $scanned + " ours=0 taskbar=0 tomb=0 ok=0 fixed=0 iconfix=0 err=0")
     exit 0
 }
 
@@ -622,7 +636,7 @@ __HELPER_CS__
 '@
 if (-not ('LnkAumid' -as [type])) {
     Write-Output 'pinfix-repair result=fail detail=addtype'
-    Write-Output ("pinfix-state scanned=" + $scanned + " ours=" + $pinned.Count +
+    Write-Output ("pinfix-state scanned=" + $scanned + " ours=" + ($pinned.Count + $tombstones.Count) +
                   " taskbar=" + $pinned.Count + " tomb=" + $tombstones.Count +
                   " ok=0 fixed=0 iconfix=0 err=1")
     exit 1
@@ -651,8 +665,11 @@ foreach ($c in $pinned) {
 # 2) Source de repin : le raccourci le plus « officiel » — menu
 #    Démarrer utilisateur > commun (MSI per-machine) > bureau > bureau
 #    public. JAMAIS le .lnk épinglé lui-même : il va être déposé ; à
-#    défaut de source indépendante on en fait une copie %TEMP% (le
-#    property store AUMID survit à la copie binaire).
+#    défaut de source indépendante, on copie le pin (ou le tombstone
+#    si plus aucun pin vivant) dans %TEMP% et on remet la copie en
+#    état propre (IconLocation sur sa propre cible + AUMID) — le
+#    property store survit à la copie binaire mais les props écrites
+#    via WScript peuvent être perdues.
 $source = $null
 foreach ($d in @($StartUser, $StartCommon, $DesktopUser, $DesktopPublic)) {
     $hits = @(Find-Ours $d 'other')
@@ -660,12 +677,15 @@ foreach ($d in @($StartUser, $StartCommon, $DesktopUser, $DesktopPublic)) {
 }
 $tmpCopy = $null
 if (-not $source) {
+    $fallback = if ($pinned.Count -gt 0) { $pinned[0] } else { $tombstones[0] }
     $tmpCopy = Join-Path $env:TEMP 'AgentControl.lnk'
     try {
-        Copy-Item -LiteralPath $pinned[0].Path -Destination $tmpCopy -Force -ErrorAction Stop
+        Copy-Item -LiteralPath $fallback.Path -Destination $tmpCopy -Force -ErrorAction Stop
+        [void](Fix-IconLocation $tmpCopy $fallback.Target)
+        [void]([LnkAumid]::Ensure($tmpCopy, $Aumid))
         $source = $tmpCopy
     } catch {
-        Refresh-Shell -changed ([string[]]$changed) -ie4 $true
+        Refresh-Shell -changed ([string[]]$changed) -full $true
         Write-Output ("pinfix-repair result=fail detail=no_source")
         Write-Output ("pinfix-state scanned=" + $scanned + " ours=" + ($pinned.Count + $tombstones.Count) +
                       " taskbar=" + $pinned.Count + " tomb=" + $tombstones.Count +
@@ -675,12 +695,14 @@ if (-not $source) {
     }
 }
 
-# 3) Déposer puis repiner via les verbes shell. taskbarunpin/
-#    taskbarpin sont des verbes de shell sur *.lnk — non documentés,
-#    retirés de l'UI mais encore invoquables sur la plupart des builds ;
-#    sur les builds qui les ignorent (aucune exception, juste no-op),
-#    InvokeVerb ne fait rien → on le DÉTECTE en vérifiant que les .lnk
-#    épinglés ont réellement disparu avant de repiner.
+# 3) Déposer puis repiner via les verbes shell — ou repiner directement
+#    quand le pin est mort (tombstone sans pin vivant : Windows l'a
+#    supprimé, il n'y a rien à déposer). taskbarunpin/taskbarpin sont
+#    des verbes de shell sur *.lnk — non documentés, retirés de l'UI
+#    mais encore invoquables sur la plupart des builds ; sur les builds
+#    qui les ignorent (aucune exception, juste no-op), InvokeVerb ne
+#    fait rien → on le DÉTECTE en vérifiant que les .lnk épinglés ont
+#    réellement disparu avant de repiner.
 $shell = New-Object -ComObject Shell.Application
 $verbErr = $false
 foreach ($c in $pinned) {
@@ -690,18 +712,18 @@ foreach ($c in $pinned) {
         else { $verbErr = $true }
     } catch { $verbErr = $true; Write-Output ("pinfix-err unpin " + $c.Path + " -> " + $_.Exception.Message) }
 }
-Start-Sleep -Milliseconds 1500
+if ($pinned.Count -gt 0) { Start-Sleep -Milliseconds 1500 }
 
 $stillThere = @($pinned | Where-Object { Test-Path -LiteralPath $_.Path })
 $result = $null; $detail = ''
-if ($stillThere.Count -eq $pinned.Count) {
+if ($pinned.Count -gt 0 -and $stillThere.Count -eq $pinned.Count) {
     # Aucun pin n'a bougé → verbes non supportés par cette build :
     # repiner maintenant créerait un doublon. On garde le pin existant
     # (déjà remis en état propre en section 1) et on invite à la
     # marche manuelle.
     $result = 'unsupported'
     $detail = 'verbs_ignored source=' + (Split-Path $source -Leaf)
-} elseif ($stillThere.Count -gt 0) {
+} elseif ($pinned.Count -gt 0 -and $stillThere.Count -gt 0) {
     # Unpin partiel : repiner ajouterait un doublon à côté des pins
     # restants — on s'arrête là, l'état reste `attention`.
     $result = 'partial'
@@ -721,7 +743,7 @@ if ($stillThere.Count -eq $pinned.Count) {
 if ($tmpCopy -and (Test-Path -LiteralPath $tmpCopy)) { Remove-Item -LiteralPath $tmpCopy -Force -ErrorAction SilentlyContinue }
 
 Write-Output ("pinfix-repair result=" + $result + " " + $detail)
-Refresh-Shell -changed ([string[]]$changed) -ie4 $true
+Refresh-Shell -changed ([string[]]$changed) -full $true
 
 # Bilan : tous les .lnk « à nous » vus cette passe (pins d'origine
 # déposés + tombstones + pins recréés) — chemins distincts, pas de
