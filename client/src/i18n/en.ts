@@ -762,6 +762,16 @@ export const en = {
   pv_warn_plan_review: "Plans under review go straight to implementation.",
   pv_warn_enabled: "The orchestrator stops now and at the next daemon start.",
   pv_warn_prefix: "Running workers keep the old name and are no longer tracked.",
+  pinfix_label: "Pinned taskbar icon",
+  pinfix_desc: "Checked and repaired automatically at startup",
+  pinfix_steps: "Manual fallback: unpin the app from the taskbar, then pin it again from the Start menu entry — Windows recreates the shortcut with the current icon.",
+  pinfix_repair: "Repair…",
+  pinfix_ok: "ok — checked at startup",
+  pinfix_none: "no pinned shortcut found",
+  pinfix_attention: "a pinned shortcut may show a stale icon",
+  pinfix_repairing: "repairing…",
+  pinfix_repaired: "repair done — the pin may have moved to the end of the taskbar",
+  pinfix_repair_failed: "repair failed — use the manual steps below",
 } as const;
 
 export type Key = keyof typeof en;

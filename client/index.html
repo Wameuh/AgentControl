@@ -217,6 +217,15 @@
                       <small class="s-desc" data-i18n="update_desc2">Versions of this app and of the connected daemon</small></span>
                     <button id="s-checkupdate" type="button" class="s-test" data-i18n="check_update">Check for updates</button>
                   </div>
+                  <div class="s-row s-col" id="s-pinfix-row" hidden>
+                    <span class="s-txt"><span data-i18n="pinfix_label">Pinned taskbar icon</span>
+                      <small class="s-desc" id="s-pinfix-desc" data-i18n="pinfix_desc">Checked and repaired automatically at startup</small></span>
+                    <div class="s-row">
+                      <button id="s-pinfix-go" type="button" class="s-test" data-i18n="pinfix_repair">Repair…</button>
+                      <span class="s-desc" id="s-pinfix-state"></span>
+                    </div>
+                    <small class="s-desc" id="s-pinfix-steps" data-i18n="pinfix_steps" hidden>Manual fallback: unpin the app from the taskbar, then pin it again from the Start menu entry — Windows recreates the shortcut with the current icon.</small>
+                  </div>
                 </div>
               </details>
               <details class="s-sec" id="s-sec-appearance" data-scope="app" data-rail-icon="palette">

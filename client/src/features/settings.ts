@@ -8,7 +8,7 @@
 import { invoke, getVersion, isWeb } from "../core/bridge";
 import { $, esc, notify } from "../core/dom";
 import { bindLogView } from "../core/logview";
-import { applyTheme, themePref, applyAccent, stageAccent, accentPref, applyAccentStrong, accentStrongPref, applyBgAnim, bgAnimPrefOn, isAndroid, type Accent } from "../core/chrome";
+import { applyTheme, themePref, applyAccent, stageAccent, accentPref, applyAccentStrong, accentStrongPref, applyBgAnim, bgAnimPrefOn, isAndroid, isWindows, type Accent } from "../core/chrome";
 import { defaultEncoding } from "../core/encoding";
 import { imgMode, imgTrustedHosts, refreshImgPolicy } from "../core/format";
 import { connKeyOf, connLabel } from "../core/conn";
@@ -249,6 +249,10 @@ export class SettingsPanel {
     $("s-sec-conn").hidden = isWeb;
     $("s-autoconn-row").hidden = isWeb;
     $("s-rcchan-row").hidden = isWeb;
+    // Icône épinglée taskbar : Windows desktop seulement — la commande
+    // pinfix_status n'existe pas ailleurs (et le pin n'y a pas de sens).
+    $("s-pinfix-row").hidden = !(isWindows() && !isWeb);
+    if (!$("s-pinfix-row").hidden) void this.refreshPinfix();
     // Voix on-device : Android natif uniquement (modèles dans filesDir
     // de l'app — ni desktop ni web SPA). STT + TTS partagent le gate.
     const voiceOk = isAndroid() && !isWeb;
@@ -363,6 +367,58 @@ export class SettingsPanel {
     $("s-pacc").hidden = none;
     this.syncSecStates();
     void this.refreshPairAccess();
+  }
+
+  /** État du pinfix taskbar (Windows) — relu à chaque ouverture des
+   *  Réglages : la passe de démarrage écrit pinfix-state.json, la
+   *  réparation manuelle le réécrit aussi. `attention` (pin tombstoné
+   *  ou erreur) → étapes manuelles affichées + toast à la prochaine
+   *  ouverture si l'utilisateur repare. */
+  private async refreshPinfix() {
+    const st = $("s-pinfix-state");
+    const steps = $("s-pinfix-steps");
+    const res = await invoke<{
+      available: boolean;
+      state: {
+        attention?: boolean;
+        taskbar?: number;
+        tombstones?: string[];
+        err?: number;
+      } | null;
+    }>("pinfix_status").catch(() => null);
+    const s = res?.available ? res.state : null;
+    if (!s) {
+      st.textContent = "";
+      steps.hidden = true;
+      return;
+    }
+    const pinned = (s.taskbar ?? 0) > 0 || (s.tombstones?.length ?? 0) > 0;
+    st.textContent = s.attention
+      ? t("pinfix_attention")
+      : pinned
+        ? t("pinfix_ok")
+        : t("pinfix_none");
+    steps.hidden = !s.attention;
+  }
+
+  /** « Réparer » : unpin/repin complet côté Windows (verbes shell
+   *  taskbarunpin/taskbarpin) — l'explorateur recrée le pin avec
+   *  l'icône courante. Peut échouer sur les builds qui retirent les
+   *  verbes → la marche à suivre manuelle reste affichée. */
+  private async repairPinfix() {
+    const btn = $("s-pinfix-go") as HTMLButtonElement;
+    btn.disabled = true;
+    $("s-pinfix-state").textContent = t("pinfix_repairing");
+    const res = await invoke<{
+      state?: { attention?: boolean } | null;
+      repair?: { result?: string } | null;
+    }>("pinfix_repair").catch(() => null);
+    btn.disabled = false;
+    const r = res?.repair?.result;
+    if (r === "ok") notify("success", t("pinfix_repaired"));
+    else if (r === "none") notify("info", t("pinfix_none"));
+    else notify("warn", t("pinfix_repair_failed"));
+    await this.refreshPinfix();
   }
 
   /** Liste « Accès appairés » du serveur choisi dans le select — relue à
@@ -764,6 +820,8 @@ export class SettingsPanel {
     });
     ($("s-checkupdate") as HTMLButtonElement).onclick = (e) =>
       this.openUpdates(e.currentTarget as HTMLElement);
+    ($("s-pinfix-go") as HTMLButtonElement).onclick = () =>
+      void this.repairPinfix();
     // Journal client (section Diagnostic) : la visionneuse client.log
     // partagée — la télémétrie update (check → install) y est lisible.
     bindLogView($("s-logs") as HTMLDetailsElement);
