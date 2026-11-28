@@ -107,7 +107,9 @@ pub fn run() {
     set_app_user_model_id(context.config().identifier.as_str());
     // Pins taskbar créés avant l'AUMID explicite : .lnk sans
     // System.AppUserModel.ID → icône « sautée » à chaque update.
-    // Réparation one-shot en arrière-plan (PowerShell + IPropertyStore).
+    // Réparation one-shot en arrière-plan (PowerShell + IPropertyStore,
+    // + IconLocation/refresh shell depuis #392) — l'état alimente la
+    // ligne « Icône épinglée » des Réglages (pinfix_status/repair).
     #[cfg(target_os = "windows")]
     windows_pin::spawn_fix(context.config().identifier.as_str());
     let builder = tauri::Builder::default()
@@ -200,6 +202,8 @@ pub fn run() {
             commands::update::check_update,
             commands::update::update_client,
             commands::update::update_last_status,
+            commands::pinfix::pinfix_status,
+            commands::pinfix::pinfix_repair,
         ]);
     // Chiffrement au repos des secrets (clé app ed25519, clés appairées,
     // connections.json) via Android Keystore — desktop inchangé.

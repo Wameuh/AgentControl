@@ -7,6 +7,7 @@ pub mod ensure_daemon;
 pub mod files;
 pub mod open_url;
 pub mod pair;
+pub mod pinfix;
 pub mod saved;
 pub mod session;
 pub mod system;
