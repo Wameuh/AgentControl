@@ -226,7 +226,10 @@ async fn serve_conn_ferme_sur_http() {
     let (client, server) = tokio::io::duplex(64 * 1024);
     let serve = {
         let d = Arc::clone(&d);
-        tokio::spawn(async move { d.serve_conn(server, "tcp 127.0.0.1:9", None).await })
+        tokio::spawn(async move {
+            d.serve_conn(server, "tcp 127.0.0.1:9", None, super::conn_meta())
+                .await
+        })
     };
     let (mut rd, mut wr) = tokio::io::split(client);
     wr.write_all(b"POST / HTTP/1.1\r\nHost: x\r\n\r\n{\"id\":1,\"req\":\"daemon_status\"}\n")
@@ -261,7 +264,10 @@ async fn serve_conn_req_inconnue_reste_ouverte() {
     let (client, server) = tokio::io::duplex(64 * 1024);
     let serve = {
         let d = Arc::clone(&d);
-        tokio::spawn(async move { d.serve_conn(server, "unix#1", None).await })
+        tokio::spawn(async move {
+            d.serve_conn(server, "unix#1", None, super::conn_meta())
+                .await
+        })
     };
     let (rd, mut wr) = tokio::io::split(client);
     let mut rd = BufReader::new(rd);
@@ -370,7 +376,10 @@ async fn pr_list_page_pagination_and_version() {
     let (client, server) = tokio::io::duplex(4 * 1024 * 1024);
     let mut serve = {
         let d = Arc::clone(&d);
-        tokio::spawn(async move { d.serve_conn(server, "unix#prpage", None).await })
+        tokio::spawn(async move {
+            d.serve_conn(server, "unix#prpage", None, super::conn_meta())
+                .await
+        })
     };
     let (rd, mut wr) = tokio::io::split(client);
     let mut rd = BufReader::new(rd);
@@ -470,7 +479,10 @@ async fn serve_conn_ligne_non_json_ferme() {
     let (client, server) = tokio::io::duplex(64 * 1024);
     let serve = {
         let d = Arc::clone(&d);
-        tokio::spawn(async move { d.serve_conn(server, "tcp 127.0.0.1:10", None).await })
+        tokio::spawn(async move {
+            d.serve_conn(server, "tcp 127.0.0.1:10", None, super::conn_meta())
+                .await
+        })
     };
     let (rd, mut wr) = tokio::io::split(client);
     let mut rd = BufReader::new(rd);

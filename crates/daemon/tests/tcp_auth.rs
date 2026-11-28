@@ -7,7 +7,7 @@
 #![cfg(unix)]
 
 use serde_json::{json, Value};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::time::{Duration, Instant};
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
@@ -187,6 +187,49 @@ impl Drop for TestDaemon {
     }
 }
 
+/// Contenu concaténé des `daemon.log*` du home de test (le fichier
+/// courant peut tourner à minuit — on lit tous les datés présents).
+fn daemon_log_text(home: &Path) -> String {
+    let mut out = String::new();
+    let Ok(rd) = std::fs::read_dir(home.join("logs")) else {
+        return out;
+    };
+    let mut paths: Vec<PathBuf> = rd
+        .filter_map(|e| e.ok())
+        .map(|e| e.path())
+        .filter(|p| {
+            p.file_name()
+                .map(|n| n.to_string_lossy().starts_with("daemon.log"))
+                .unwrap_or(false)
+        })
+        .collect();
+    paths.sort();
+    for p in paths {
+        if let Ok(s) = std::fs::read_to_string(&p) {
+            out.push_str(&s);
+        }
+    }
+    out
+}
+
+/// Poll le journal du démon jusqu'à la sous-chaîne attendue — le writer
+/// tracing non-bloquant peut prendre quelques ms à flusher.
+async fn wait_log_contains(home: &Path, needle: &str) -> String {
+    let deadline = Instant::now() + Duration::from_secs(10);
+    loop {
+        let text = daemon_log_text(home);
+        if text.contains(needle) {
+            return text;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "daemon.log missing {needle:?}\n--- tail ---\n{}",
+            &text[text.len().saturating_sub(2000)..]
+        );
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn tcp_auth_gate() {
     let d = TestDaemon::spawn("gate").await;
@@ -313,6 +356,102 @@ async fn tcp_auth_gate() {
     assert!(
         elapsed >= Duration::from_secs(9) && elapsed <= Duration::from_secs(15),
         "auth timeout ≈10 s, got {elapsed:?}"
+    );
+}
+
+/// Handshake TCP avec `Request.client` : le démon journalise
+/// `auth ok client=… v… os=…`, le close reprend la même identité, le
+/// jeton ne fuite jamais dans daemon.log — et `daemon_log_tail` sert
+/// la ligne au client.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn tcp_auth_logs_client_identity() {
+    let d = TestDaemon::spawn("ident").await;
+    let token = d.token();
+    let (mut r, mut w) = d.tcp().await;
+    let auth = json!({
+        "id": 1,
+        "req": "auth",
+        "token": token,
+        "client": {
+            "kind": "desktop",
+            "version": "9.9.9-test",
+            "platform": "testos"
+        }
+    })
+    .to_string();
+    let v = TestDaemon::tcp_roundtrip(&mut r, &mut w, &auth)
+        .await
+        .unwrap();
+    assert_eq!(v["ok"], true, "auth with client identity: {v}");
+
+    let ident = "client=desktop v9.9.9-test os=testos";
+    let log = wait_log_contains(&d.home, &format!("auth ok {ident}")).await;
+    assert!(
+        log.contains("conn tcp"),
+        "auth line should name the tcp conn:\n{log}"
+    );
+    assert!(
+        !log.contains(&token),
+        "daemon.log must never contain the token"
+    );
+
+    // Même visibilité via le RPC du panneau logs.
+    let v = d
+        .unix_call(r#"{"id":1,"req":"daemon_log_tail","limit":262144}"#)
+        .await;
+    assert_eq!(v["ok"], true, "daemon_log_tail: {v}");
+    let data = v["result"]["data"].as_str().unwrap_or_default();
+    assert!(
+        data.contains(&format!("auth ok {ident}")),
+        "log tail missing auth line:\n{data}"
+    );
+    assert!(
+        !data.contains(&token),
+        "daemon_log_tail must not expose the token"
+    );
+
+    // Fermeture : la ligne de close reprend l'identité connue.
+    drop(w);
+    drop(r);
+    let close_log = wait_log_contains(&d.home, &format!("{ident} closed")).await;
+    assert!(
+        close_log.contains("conn tcp"),
+        "close line should name the tcp conn:\n{close_log}"
+    );
+    assert!(
+        !close_log.contains(&token),
+        "daemon.log must never contain the token"
+    );
+}
+
+/// Sans handshake TCP (socket unix), la 1re requête porte `client` :
+/// le démon mémorise l'identité pour le close (`conn unix#n client …`).
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn unix_client_identity_logged() {
+    let d = TestDaemon::spawn("unixid").await;
+    let line = json!({
+        "id": 1,
+        "req": "daemon_status",
+        "client": {
+            "kind": "acctl",
+            "version": "1.2.3",
+            "platform": "linux"
+        }
+    })
+    .to_string();
+    let v = d.unix_call(&line).await;
+    assert_eq!(v["ok"], true, "daemon_status: {v}");
+
+    let ident = "client=acctl v1.2.3 os=linux";
+    let log = wait_log_contains(&d.home, ident).await;
+    assert!(
+        log.contains("conn unix"),
+        "unix conn should carry the client identity:\n{log}"
+    );
+    let close_log = wait_log_contains(&d.home, &format!("{ident} closed")).await;
+    assert!(
+        close_log.contains("conn unix"),
+        "close line should name the unix conn:\n{close_log}"
     );
 }
 
