@@ -96,12 +96,13 @@ pub(crate) const KNOWN_ADAPTERS: &[AdapterSpec] = &[
         install: &[],
         // Catalogue claude (#305) : les alias nus absents de
         // l'annonce npm claude-code-acp (qui ne rapporte que
-        // default/sonnet/haiku) + les uid versionnés relevés par
-        // probe acp-claude — session/set_model les accepte en
-        // pass-through CLI même via l'adaptateur npm. Les alias
-        // (opus, fable) sont les pointeurs stables « dernière
-        // génération » ; les uid claude-* figent une version —
-        // liste à ajuster quand le CLI en publie de nouveaux.
+        // default/sonnet/haiku) + les uid versionnés. acp-claude
+        // annonce désormais les resolvedModel du contrôle initialize
+        // en plus des alias (#395) — cette liste statique ne sert plus
+        // qu'au repli npm et peut périmer : les valeurs sont de toute
+        // façon validées par le CLI via session/set_model.
+        // Les alias (opus, fable) sont les pointeurs stables « dernière
+        // génération » ; les uid claude-* figent une version.
         // acp-claude les annonce déjà tous → dédup par value au
         // handshake, rien de visible en double.
         extra_models: &[

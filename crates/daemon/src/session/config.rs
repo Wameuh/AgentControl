@@ -61,49 +61,15 @@ impl Session {
     /// configId « model » inventé).
     fn option_values(&self, config_id: &str) -> Vec<(String, String)> {
         let m = self.meta.lock().unwrap();
-        m.config_options
-            .iter()
-            .find(|o| o.id == config_id || o.category == config_id)
-            .map(|o| {
-                o.options
-                    .iter()
-                    .map(|x| (x.value.clone(), x.name.clone()))
-                    .collect()
-            })
-            .unwrap_or_default()
+        option_values_of(&m, config_id)
     }
 
-    /// Résout `want` contre les valeurs annoncées de `config_id` (exact,
-    /// casse, préfixe univoque) puis applique `set_config_option`.
-    /// `Ok(Some(v))` valeur résolue (peut différer de `want`), `Ok(None)`
-    /// configId non annoncé → à router ailleurs (session/set_model…),
-    /// `Err` rien n'a été émis.
-    async fn resolve_then_set(
-        self: &Arc<Self>,
-        config_id: &str,
-        want: &str,
-    ) -> Result<Option<String>> {
-        let known = self.option_values(config_id);
-        if known.is_empty() {
-            return Ok(None);
-        }
-        let v = match resolve_config_value(&known, want) {
-            Resolve::Hit(v) => v,
-            Resolve::Ambiguous(c) => {
-                anyhow::bail!(
-                    "ambiguous {config_id} « {want} » — candidates: {}",
-                    c.join(", ")
-                )
-            }
-            Resolve::Unknown => {
-                anyhow::bail!(
-                    "unknown {config_id} « {want} » — values: {}",
-                    join_known(&known)
-                )
-            }
-        };
-        self.set_config_option(config_id, &v).await?;
-        Ok(Some(v))
+    /// Vrai si `config_id` désigne l'option modèle : id/catégorie
+    /// « model » littéral, ou alias d'une configOption model (id ou
+    /// catégorie « model ») — même règle que le comptage meta.model.
+    fn is_model_config_id(&self, config_id: &str) -> bool {
+        let m = self.meta.lock().unwrap();
+        config_is_model(&m, config_id)
     }
 
     /// Accusé de changement de modèle — mentionne la résolution quand la
@@ -119,8 +85,11 @@ impl Session {
 
     /// Change de modèle. Route ACP selon ce que l'agent expose :
     /// config_option "model" annoncée → `session/set_config_option`
-    /// (Devin) ; sinon `session/set_model` (champ ACP `models`), avec
-    /// fallback sur la slash command "/model <m>".
+    /// pour ses options (Devin) ; valeurs `available_models` hors
+    /// options (extras du profil, ids résolus) et agents sans
+    /// config_option → `session/set_model` (champ ACP `models`), avec
+    /// fallback sur la slash command "/model <m>" si la méthode est
+    /// absente.
     /// La valeur est résolue contre la liste annoncée AVANT envoi :
     /// préfixe/nom univoque accepté ("swe-2" → "swe-2-high"), ambigu →
     /// candidats listés, inconnu → erreur avec les valeurs valides —
@@ -144,26 +113,17 @@ impl Session {
             return Ok(());
         }
         // Garde-fou + routage. Une config_option "model" annoncée impose
-        // set_config_option ; available_models seuls → chaîne legacy
-        // (un configId non annoncé est interdit par la spec). Liste vide
-        // (agent sans annonce) → passthrough, l'agent fait foi.
+        // set_config_option pour SES options ; mais la liste applicable
+        // est l'union options ACP ∪ available_models — exactement ce que
+        // l'UI propose (meta_config_values) : les extras du profil et
+        // les ids résolus n'ont pas vocation à être refusés côté démon,
+        // le backend (session/set_model) fait foi. Sans config_option
+        // "model" → chaîne legacy (un configId non annoncé est interdit
+        // par la spec). Liste vide (agent sans annonce) → passthrough,
+        // l'agent fait foi.
         let wanted = model;
-        let has_opt = !self.option_values("model").is_empty();
-        let model = if has_opt {
-            match self.resolve_then_set("model", model).await {
-                Ok(Some(v)) => {
-                    self.emit_model_applied(&v, model);
-                    return Ok(());
-                }
-                Ok(None) => unreachable!("non-empty option"),
-                Err(e) => {
-                    self.emit(EventKind::Error {
-                        message: format!("{e:#}"),
-                    });
-                    return Err(e);
-                }
-            }
-        } else {
+        let opts = self.option_values("model");
+        let model = if opts.is_empty() {
             let known = self.known_config_values("model");
             if known.is_empty() {
                 model.to_string()
@@ -188,8 +148,56 @@ impl Session {
                     }
                 }
             }
+        } else {
+            let known = self.known_config_values("model");
+            match resolve_config_value(&known, model) {
+                Resolve::Hit(v) => {
+                    if opts.iter().any(|(x, _)| x == &v) {
+                        // Option officielle → canal config_option.
+                        match self.set_config_option("model", &v).await {
+                            Ok(()) => {
+                                self.emit_model_applied(&v, wanted);
+                                return Ok(());
+                            }
+                            Err(e) => {
+                                self.emit(EventKind::Error {
+                                    message: format!("{e:#}"),
+                                });
+                                return Err(e);
+                            }
+                        }
+                    }
+                    // Hors options ACP mais dans available_models →
+                    // session/set_model (canal des availableModels).
+                    v
+                }
+                Resolve::Ambiguous(c) => {
+                    let msg = format!("ambiguous model « {model} » — candidates: {}", c.join(", "));
+                    self.emit(EventKind::Error {
+                        message: msg.clone(),
+                    });
+                    anyhow::bail!("{msg}")
+                }
+                Resolve::Unknown => {
+                    let msg = format!("unknown model « {model} » — values: {}", join_known(&known));
+                    self.emit(EventKind::Error {
+                        message: msg.clone(),
+                    });
+                    anyhow::bail!("{msg}")
+                }
+            }
         };
-        let model = model.as_str();
+        self.send_set_model(&model, wanted).await
+    }
+
+    /// Envoi `session/set_model` d'une valeur déjà résolue, avec repli
+    /// « /model » quand l'agent ne connaît pas la méthode. Partagé par
+    /// `set_model` et le chemin `set_config_option` « model » (valeurs
+    /// `available_models` hors options ACP — extras du profil, ids
+    /// résolus). Une erreur backend (modèle refusé, auth expirée,
+    /// validation impossible) est propagée avec sa cause : le repli
+    /// /model n'est tenté que sur method-not-found.
+    async fn send_set_model(&self, model: &str, wanted: &str) -> Result<()> {
         let sid = self
             .meta_snapshot()
             .native_session_id
@@ -219,7 +227,13 @@ impl Session {
                 self.config_rejected.lock().unwrap().remove("model");
                 Ok(())
             }
-            Err(_) => {
+            Err(e) => {
+                let msg = format!("{e:#}").to_lowercase();
+                if !msg.contains("method not found") && !msg.contains("unknown method") {
+                    let m = format!("session/set_model « {model} »: {e:#}");
+                    self.emit(EventKind::Error { message: m.clone() });
+                    return Err(e).with_context(|| m);
+                }
                 // Fallback : beaucoup d'agents exposent /model en slash command.
                 // meta.model écrit AVANT l'envoi : la valeur relue par
                 // h_set_model reflète la demande même si le prompt part en file.
@@ -614,11 +628,7 @@ impl Session {
                 }
                 // L'option modèle peut être adressée par id ACP ou
                 // catégorie « model » — même règle que le chemin live.
-                let modelish = config_id == "model"
-                    || m.config_options.iter().any(|o| {
-                        (o.id == config_id || o.category == config_id)
-                            && (o.id == "model" || o.category == "model")
-                    });
+                let modelish = config_is_model(&m, config_id);
                 match config_id {
                     "mode" => m.mode = Some(value.into()),
                     "model" => {
@@ -652,7 +662,21 @@ impl Session {
         // spec interdit un configId inventé, la liste persistée peut être
         // périmée après une maj de l'agent — l'agent fait foi (les
         // valeurs connues enrichissent alors un éventuel refus).
-        let known = self.option_values(config_id);
+        // Exception « model » (action explicite, report=true) : la liste
+        // applicable est l'union options ACP ∪ available_models — la
+        // même que l'UI propose ; une valeur hors options mais dans
+        // available_models (extras du profil, ids résolus) est routée
+        // vers session/set_model, son canal naturel. Les rejeux internes
+        // (report=false) gardent la liste stricte des options : leurs
+        // chaînes de repli (set_model…) gèrent déjà l'union.
+        let opts = self.option_values(config_id);
+        let modelish = report && self.is_model_config_id(config_id);
+        let known = if modelish {
+            self.known_config_values("model")
+        } else {
+            opts.clone()
+        };
+        let wanted = value;
         let value = if known.is_empty() {
             value.to_string()
         } else {
@@ -684,6 +708,11 @@ impl Session {
                 }
             }
         };
+        // Modèle résolu via available_models mais absent des options ACP
+        // → session/set_model (send_set_model gère meta + repli /model).
+        if modelish && !opts.iter().any(|(x, _)| x == &value) {
+            return self.send_set_model(&value, wanted).await;
+        }
         let value = value.as_str();
         let known: Vec<String> = known.into_iter().map(|(v, _)| v).collect();
         match self.push_config_option(config_id, value).await {
@@ -804,11 +833,7 @@ impl Session {
             }
             // L'option peut être adressée par son id ACP ou sa catégorie
             // (« model ») — les deux comptent pour meta.model/source.
-            let modelish = config_id == "model"
-                || m.config_options.iter().any(|o| {
-                    (o.id == config_id || o.category == config_id)
-                        && (o.id == "model" || o.category == "model")
-                });
+            let modelish = config_is_model(&m, config_id);
             match config_id {
                 "mode" => m.mode = Some(value.into()),
                 "model" => {
@@ -1102,6 +1127,32 @@ impl Session {
     }
 }
 
+/// Options `(value, name)` de la configOption matchant `config_id`
+/// (`id` ou `category`), sur une méta déjà verrouillée.
+fn option_values_of(m: &proto::SessionMeta, config_id: &str) -> Vec<(String, String)> {
+    m.config_options
+        .iter()
+        .find(|o| o.id == config_id || o.category == config_id)
+        .map(|o| {
+            o.options
+                .iter()
+                .map(|x| (x.value.clone(), x.name.clone()))
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+/// Vrai si `config_id` désigne l'option modèle : id/catégorie
+/// « model » littéral, ou alias d'une configOption model (id ou
+/// catégorie « model ») — même règle que le comptage meta.model.
+fn config_is_model(m: &proto::SessionMeta, config_id: &str) -> bool {
+    config_id == "model"
+        || m.config_options.iter().any(|o| {
+            (o.id == config_id || o.category == config_id)
+                && (o.id == "model" || o.category == "model")
+        })
+}
+
 /// Résolution tolérante d'une valeur de config contre la liste annoncée
 /// par l'agent (`(value, name affiché)`). Ordre : exact sur `value` →
 /// égalité insensible à la casse sur `value`/`name` → préfixe insensible
@@ -1335,13 +1386,13 @@ mod tests {
         assert_eq!(resolve_config_value(&[], "x"), Resolve::Unknown);
     }
 
-    /// Garde héritée au replay : une session morte dont l'agent avait
-    /// annoncé ses options résout la valeur mémorisée ("swe-2" →
-    /// "swe-2-high") ; inconnu → erreur explicite, rien n'est rejoué
-    /// tel quel vers l'agent (chemins agent-mort : la mémorisation
-    /// brute reste permissive, la résolution intervient au replay).
+    /// Session morte : la mémorisation pending reste permissive — la
+    /// valeur demandée est stockée BRUTE même si les options de
+    /// l'agent sont annoncées (la liste peut être périmée tant que
+    /// l'agent n'a pas re-parlé) ; la résolution contre les options
+    /// fraîches intervient au replay, pas au store.
     #[tokio::test]
-    async fn dead_session_pending_replay_guard() {
+    async fn dead_session_pending_stays_raw() {
         let (s, _dir) = crate::session::tests::tmp_session("resolve-pending");
         {
             let mut m = s.meta.lock().unwrap();
@@ -1362,19 +1413,20 @@ mod tests {
                 ..Default::default()
             }];
         }
-        let r = s.resolve_then_set("model", "swe-2").await.unwrap();
-        assert_eq!(r.as_deref(), Some("swe-2-high"));
+        s.set_model("swe-2").await.unwrap();
         let m = s.meta_snapshot();
-        assert_eq!(m.model.as_deref(), Some("swe-2-high"));
         assert_eq!(
             m.pending_config.get("model").map(|x| x.as_str()),
-            Some("swe-2-high")
+            Some("swe-2")
         );
-        assert!(s.resolve_then_set("model", "gpt-9").await.is_err());
+        // Id inconnu de la liste annoncée : même permissivité à mort —
+        // c'est le replay (agent vivant, options fraîches) qui fera la
+        // garde, pas le store.
+        s.set_config_option("model", "gpt-9").await.unwrap();
         let m = s.meta_snapshot();
         assert_eq!(
             m.pending_config.get("model").map(|x| x.as_str()),
-            Some("swe-2-high")
+            Some("gpt-9")
         );
     }
 

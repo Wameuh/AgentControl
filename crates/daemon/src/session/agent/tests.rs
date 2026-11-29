@@ -177,6 +177,75 @@ for line in sys.stdin:
     script
 }
 
+/// Faux agent « claude-like » (#395) : session/load annonce une
+/// configOption « model » PARTIELLE (default/opus/sonnet) + des
+/// availableModels réduits — les extras du profil (hints.extra_models)
+/// complètent available_models côté démon, comme les uid/alias hors
+/// annonce ACP. session/set_model refuse « claude-bad-backend » pour
+/// couvrir la propagation de la cause backend. Chaque requête est
+/// loguée dans req.log.
+fn fake_agent_models(dir: &Path) -> PathBuf {
+    let script = dir.join("fake-agent-models.py");
+    let log = dir.join("req.log");
+    std::fs::write(
+        &script,
+        format!(
+            r#"import sys, json
+
+LOG = {log:?}
+
+def ok(mid, result):
+    print(json.dumps({{"jsonrpc": "2.0", "id": mid, "result": result}}), flush=True)
+
+def err(mid, message):
+    print(json.dumps({{"jsonrpc": "2.0", "id": mid,
+        "error": {{"code": -32000, "message": message}}}}), flush=True)
+
+for line in sys.stdin:
+    line = line.strip()
+    if not line:
+        continue
+    msg = json.loads(line)
+    mid = msg.get("id")
+    method = msg.get("method")
+    params = msg.get("params") or {{}}
+    if mid is None:
+        continue
+    with open(LOG, "a") as f:
+        f.write(json.dumps({{"method": method, "params": params}}) + "\n")
+    if method == "initialize":
+        ok(mid, {{"protocolVersion": 1,
+                 "agentCapabilities": {{"loadSession": True}}}})
+    elif method == "session/load":
+        ok(mid, {{"sessionId": params.get("sessionId"),
+                 "models": {{"currentModelId": "default",
+                            "availableModels": [
+                                {{"modelId": "default"}},
+                                {{"modelId": "opus"}},
+                                {{"modelId": "sonnet"}}]}},
+                 "configOptions": [
+                     {{"id": "model", "name": "Model", "category": "model",
+                       "currentValue": "default",
+                       "options": [{{"value": "default", "name": "Default"}},
+                                   {{"value": "opus", "name": "Opus"}},
+                                   {{"value": "sonnet", "name": "Sonnet"}}]}}]}})
+    elif method == "session/set_model":
+        if params.get("modelId") == "claude-bad-backend":
+            err(mid, "Unable to validate model: unknown model id")
+        else:
+            ok(mid, {{}})
+    elif method in ("session/set_config_option", "session/set_mode"):
+        ok(mid, {{}})
+    elif method == "session/prompt":
+        ok(mid, {{"stopReason": "end_turn"}})
+"#,
+            log = log.display().to_string()
+        ),
+    )
+    .unwrap();
+    script
+}
+
 fn script_texts(dir: &Path) -> Vec<String> {
     let j = Journal::open(dir).unwrap();
     j.read_page(dir, None, 200)
@@ -397,6 +466,118 @@ async fn lost_binding_kills_process() {
         texts.iter().any(|t| t.contains("prompt failed")),
         "prompt failure not journaled: {texts:?}"
     );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// #395 : session claude avec configOptions « model » partielles +
+/// extras available_models → sélectionner un extra ne produit plus
+/// « set_config_option model unknown » : la valeur est routée vers
+/// session/set_model (canal des availableModels). Un id hors des deux
+/// listes garde une erreur explicite ; un refus backend est propagé
+/// avec sa cause, sans repli « /model » (réservé à method-not-found).
+#[tokio::test]
+async fn model_extras_route_to_set_model() {
+    let Some(py) = python() else {
+        eprintln!("python missing — test skipped");
+        return;
+    };
+    let (s, dir) = tmp_session("modelextra", "native-models");
+    let agent = fake_agent_models(&dir);
+    let cmd = vec![py, agent.display().to_string()];
+    let hints = SpawnHints {
+        extra_models: vec![
+            "claude-opus-5".into(),
+            "claude-sonnet-5".into(),
+            "claude-bad-backend".into(),
+        ],
+        ..Default::default()
+    };
+    let ok = s
+        .spawn_agent(
+            &cmd,
+            &Default::default(),
+            Some("native-models".into()),
+            true,
+            json!([]),
+            None,
+            hints,
+        )
+        .await
+        .unwrap();
+    assert!(ok && s.is_alive());
+    // Sanity : extras bien fusionnés dans available_models, absents
+    // des options de la configOption « model ».
+    {
+        let m = s.meta_snapshot();
+        assert!(m.available_models.iter().any(|v| v == "claude-opus-5"));
+        let opts = m
+            .config_options
+            .iter()
+            .find(|o| o.id == "model")
+            .map(|o| {
+                o.options
+                    .iter()
+                    .map(|x| x.value.clone())
+                    .collect::<Vec<_>>()
+            })
+            .unwrap_or_default();
+        assert!(opts.contains(&"opus".to_string()) && !opts.contains(&"claude-opus-5".to_string()));
+    }
+    // Extra via le chemin set_config_option (celui du bug) → set_model.
+    s.set_config_option("model", "claude-opus-5").await.unwrap();
+    // Extra via set_model → set_model aussi.
+    s.set_model("claude-sonnet-5").await.unwrap();
+    // Options officielles → canal set_config_option.
+    s.set_config_option("model", "opus").await.unwrap();
+    s.set_model("sonnet").await.unwrap();
+    // Id hors des deux listes → erreur explicite des deux côtés.
+    assert!(s.set_config_option("model", "no-such-model").await.is_err());
+    assert!(s.set_model("no-such-model").await.is_err());
+    // Refus backend propagé avec sa cause — pas de repli /model.
+    let e = s.set_model("claude-bad-backend").await.unwrap_err();
+    assert!(
+        format!("{e:#}").contains("Unable to validate model"),
+        "backend cause lost: {e:#}"
+    );
+    let log = std::fs::read_to_string(dir.join("req.log")).unwrap();
+    let entries: Vec<serde_json::Value> = log
+        .lines()
+        .filter_map(|l| serde_json::from_str(l).ok())
+        .collect();
+    let set_model_ids: Vec<&str> = entries
+        .iter()
+        .filter(|e| e["method"] == "session/set_model")
+        .filter_map(|e| e["params"]["modelId"].as_str())
+        .collect();
+    for v in ["claude-opus-5", "claude-sonnet-5", "claude-bad-backend"] {
+        assert!(
+            set_model_ids.contains(&v),
+            "{v} not sent via set_model: {log}"
+        );
+    }
+    // Jamais de set_config_option pour une valeur hors options.
+    for e in &entries {
+        if e["method"] == "session/set_config_option" {
+            let v = e["params"]["value"].as_str().unwrap_or("");
+            assert!(
+                !v.starts_with("claude-"),
+                "extra via set_config_option: {e}"
+            );
+        }
+    }
+    // Aucun prompt « /model » : le repli est réservé à method-not-found.
+    assert!(
+        !entries.iter().any(|e| e["method"] == "session/prompt"),
+        "unexpected /model fallback: {log}"
+    );
+    // Erreur de garde explicite journalisée pour l'id inconnu.
+    assert!(
+        script_texts(&dir)
+            .iter()
+            .any(|t| t.contains("unknown") && t.contains("no-such-model")),
+        "missing unknown-model error"
+    );
+    s.kill().await;
     let _ = std::fs::remove_dir_all(&dir);
 }
 
