@@ -189,7 +189,7 @@ class DevicePlugin(private val activity: Activity): Plugin(activity) {
         invoke.reject("installApk: install already in progress")
         return
       }
-      armPending(file)
+      armPending(file, title, text)
       if (!canInstallPackages()) {
         if (isForeground()) {
           updatePrefs().edit().putBoolean("permission_prompted", true).apply()
@@ -219,6 +219,14 @@ class DevicePlugin(private val activity: Activity): Plugin(activity) {
           // correspondant est déjà parti — la réponse « launched » reste
           // exacte côté protocole (le flux install est engagé).
           markLaunched(mode, sessionId)
+          // Session commitée alors que l'app est repartie au second
+          // plan : une confirmation système peut être requise — la
+          // notification garde un chemin de reprise visible (sauf si un
+          // statut précoce vient de solder le pending).
+          if (!isForeground() && updatePrefs()
+              .getString("apk_path", "").orEmpty().isNotEmpty()) {
+            postUpdateNotification(title, text)
+          }
           invoke.resolve(statusObject("launched", mode))
         } else {
           clearPending()
@@ -348,10 +356,12 @@ class DevicePlugin(private val activity: Activity): Plugin(activity) {
     return validApkFile(prefs.getString("apk_path", "").orEmpty())
   }
 
-  private fun armPending(file: File) {
+  private fun armPending(file: File, notifyTitle: String, notifyText: String) {
     cancelUpdateNotification()
     updatePrefs().edit()
       .putString("apk_path", file.absolutePath)
+      .putString("notify_title", notifyTitle)
+      .putString("notify_text", notifyText)
       .putLong("baseline_version_code", currentVersionCode())
       .putLong("created_at", System.currentTimeMillis())
       .putBoolean("launched", false)
@@ -523,7 +533,10 @@ class DevicePlugin(private val activity: Activity): Plugin(activity) {
   // Confirmation système requise : relance l'Intent conservé par le
   // receiver ; s'il a été perdu (process recréé entre le broadcast et
   // le retour), on recrée la session UNE fois pour en obtenir un
-  // nouveau — confirmation_retried borne la boucle.
+  // nouveau — confirmation_retried borne la boucle. Si même la session
+  // recréée perd sa confirmation (seconde mort de process), on
+  // abandonne proprement et on retombe sur le flux VIEW : l'installeur
+  // système affichera sa propre confirmation — jamais de pending bloqué.
   private fun recoverPendingUserAction(prefs: android.content.SharedPreferences) {
     val action = InstallStatusBus.pendingUserAction
     if (action != null) {
@@ -534,10 +547,9 @@ class DevicePlugin(private val activity: Activity): Plugin(activity) {
       }
       return
     }
-    if (prefs.getBoolean("confirmation_retried", false)) return
-    val file = validApkFile(prefs.getString("apk_path", "").orEmpty())
-      ?: return
-    prefs.edit().putBoolean("confirmation_retried", true).apply()
+    val apkPath = prefs.getString("apk_path", "").orEmpty()
+    val file = validApkFile(apkPath)
+    if (file == null) return
     // La vieille session est soldée : la désolidariser des statuts
     // encore en vol (map par sessionId — ses entrées seront ignorées)
     // puis l'abandonner pour ne pas laisser une session pending orpheline.
@@ -551,7 +563,27 @@ class DevicePlugin(private val activity: Activity): Plugin(activity) {
       } catch (_: Exception) {
       }
     }
-    launchPendingInstall(file)
+    if (!prefs.getBoolean("confirmation_retried", false)) {
+      prefs.edit().putBoolean("confirmation_retried", true).apply()
+      launchPendingInstall(file)
+      return
+    }
+    // Récupération épuisée : repli VIEW — même permission, même UX
+    // que le flux historique, et le versionCode reprend le suivi.
+    prefs.edit()
+      .putBoolean(InstallStatusStore.KEY_PENDING_USER_ACTION, false)
+      .apply()
+    InstallStatusBus.setPendingUserAction(null)
+    val err = launchInstallIntent(file)
+    if (err == null) {
+      if (!markLaunched(INSTALL_MODE_VIEW_INTENT, -1)) {
+        cancelUpdateNotification()
+        triggerState("launched", installPath = INSTALL_MODE_VIEW_INTENT)
+      }
+    } else {
+      clearPending()
+      triggerState("error", err)
+    }
   }
 
   private fun installSessionExists(sessionId: Int): Boolean {
@@ -684,17 +716,35 @@ class DevicePlugin(private val activity: Activity): Plugin(activity) {
     }
   }
 
+  // Notification de reprise avec les textes persistés par armPending —
+  // le callback de startInstall ne connaît pas les arguments d'origine.
+  private fun postStoredUpdateNotification() {
+    val p = updatePrefs()
+    postUpdateNotification(
+      p.getString("notify_title", "").orEmpty(),
+      p.getString("notify_text", "").orEmpty())
+  }
+
   private fun launchPendingInstall(file: File) {
     startInstall(file) { err, mode, sessionId ->
       if (err == null) {
         // Repli VIEW non lancé (arrière-plan pendant la copie) : l'APK
-        // reste armé, onResume relancera — ne rien marquer.
+        // reste armé — notification + onResume, comme installApk.
         if (mode == INSTALL_MODE_VIEW_INTENT && !isForeground()) {
+          postStoredUpdateNotification()
           return@startInstall
         }
         // Statut précoce déjà soldé par markLaunched → ne pas émettre
         // un second « launched » par-dessus l'événement réel.
-        if (!markLaunched(mode, sessionId)) {
+        val handled = markLaunched(mode, sessionId)
+        // Session commitée au second plan : une confirmation système
+        // peut être requise — notification de reprise (sauf si un
+        // statut précoce vient de solder le pending).
+        if (!isForeground() && updatePrefs()
+            .getString("apk_path", "").orEmpty().isNotEmpty()) {
+          postStoredUpdateNotification()
+        }
+        if (!handled) {
           cancelUpdateNotification()
           triggerState("launched", installPath = mode)
         }
