@@ -514,7 +514,12 @@ async fn model_extras_route_to_set_model() {
             .config_options
             .iter()
             .find(|o| o.id == "model")
-            .map(|o| o.options.iter().map(|x| x.value.clone()).collect::<Vec<_>>())
+            .map(|o| {
+                o.options
+                    .iter()
+                    .map(|x| x.value.clone())
+                    .collect::<Vec<_>>()
+            })
             .unwrap_or_default();
         assert!(opts.contains(&"opus".to_string()) && !opts.contains(&"claude-opus-5".to_string()));
     }
@@ -545,13 +550,19 @@ async fn model_extras_route_to_set_model() {
         .filter_map(|e| e["params"]["modelId"].as_str())
         .collect();
     for v in ["claude-opus-5", "claude-sonnet-5", "claude-bad-backend"] {
-        assert!(set_model_ids.contains(&v), "{v} not sent via set_model: {log}");
+        assert!(
+            set_model_ids.contains(&v),
+            "{v} not sent via set_model: {log}"
+        );
     }
     // Jamais de set_config_option pour une valeur hors options.
     for e in &entries {
         if e["method"] == "session/set_config_option" {
             let v = e["params"]["value"].as_str().unwrap_or("");
-            assert!(!v.starts_with("claude-"), "extra via set_config_option: {e}");
+            assert!(
+                !v.starts_with("claude-"),
+                "extra via set_config_option: {e}"
+            );
         }
     }
     // Aucun prompt « /model » : le repli est réservé à method-not-found.
@@ -561,7 +572,9 @@ async fn model_extras_route_to_set_model() {
     );
     // Erreur de garde explicite journalisée pour l'id inconnu.
     assert!(
-        script_texts(&dir).iter().any(|t| t.contains("unknown") && t.contains("no-such-model")),
+        script_texts(&dir)
+            .iter()
+            .any(|t| t.contains("unknown") && t.contains("no-such-model")),
         "missing unknown-model error"
     );
     s.kill().await;

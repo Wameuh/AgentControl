@@ -172,16 +172,14 @@ impl Session {
                     v
                 }
                 Resolve::Ambiguous(c) => {
-                    let msg =
-                        format!("ambiguous model « {model} » — candidates: {}", c.join(", "));
+                    let msg = format!("ambiguous model « {model} » — candidates: {}", c.join(", "));
                     self.emit(EventKind::Error {
                         message: msg.clone(),
                     });
                     anyhow::bail!("{msg}")
                 }
                 Resolve::Unknown => {
-                    let msg =
-                        format!("unknown model « {model} » — values: {}", join_known(&known));
+                    let msg = format!("unknown model « {model} » — values: {}", join_known(&known));
                     self.emit(EventKind::Error {
                         message: msg.clone(),
                     });
@@ -233,9 +231,7 @@ impl Session {
                 let msg = format!("{e:#}").to_lowercase();
                 if !msg.contains("method not found") && !msg.contains("unknown method") {
                     let m = format!("session/set_model « {model} »: {e:#}");
-                    self.emit(EventKind::Error {
-                        message: m.clone(),
-                    });
+                    self.emit(EventKind::Error { message: m.clone() });
                     return Err(e).with_context(|| m);
                 }
                 // Fallback : beaucoup d'agents exposent /model en slash command.
