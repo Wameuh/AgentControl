@@ -177,6 +177,36 @@ fn apply_init_info(shared: &Arc<claude::Shared>, init: &Value) {
         }
     }
     models.retain(|m| !m.value.is_empty());
+    // Ids résolus (uids versionnés, ex. claude-opus-5-5) annoncés en
+    // plus des alias : le CLI les accepte tels quels via set_model, et
+    // les exposer évite que la liste statique extra_models du démon ne
+    // périme à chaque nouvelle génération (#395). Dédup par value ;
+    // `resolved` est rempli pour que pick_model/settings matchent
+    // aussi bien l'alias que l'uid.
+    let mut resolved_extras: Vec<ModelInfo> = Vec::new();
+    for m in &models {
+        if m.resolved.is_empty() || m.resolved == m.value {
+            continue;
+        }
+        if models
+            .iter()
+            .chain(resolved_extras.iter())
+            .any(|x| x.value == m.resolved)
+        {
+            continue;
+        }
+        resolved_extras.push(ModelInfo {
+            value: m.resolved.clone(),
+            name: if m.name.is_empty() {
+                m.resolved.clone()
+            } else {
+                format!("{} ({})", m.name, m.resolved)
+            },
+            description: m.description.clone(),
+            resolved: m.resolved.clone(),
+        });
+    }
+    models.extend(resolved_extras);
     let commands = init
         .get("commands")
         .and_then(Value::as_array)
