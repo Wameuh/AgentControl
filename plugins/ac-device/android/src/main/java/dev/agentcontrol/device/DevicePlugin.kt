@@ -737,15 +737,18 @@ class DevicePlugin(private val activity: Activity): Plugin(activity) {
         // Statut précoce déjà soldé par markLaunched → ne pas émettre
         // un second « launched » par-dessus l'événement réel.
         val handled = markLaunched(mode, sessionId)
-        // Session commitée au second plan : une confirmation système
-        // peut être requise — notification de reprise (sauf si un
-        // statut précoce vient de solder le pending).
-        if (!isForeground() && updatePrefs()
-            .getString("apk_path", "").orEmpty().isNotEmpty()) {
-          postStoredUpdateNotification()
+        if (!isForeground()) {
+          // Session commitée au second plan : une confirmation système
+          // peut être requise — la notification de reprise reste en
+          // place (le broadcast pending peut arriver après ce callback).
+          if (updatePrefs().getString("apk_path", "")
+              .orEmpty().isNotEmpty()) {
+            postStoredUpdateNotification()
+          }
+        } else if (!handled) {
+          cancelUpdateNotification()
         }
         if (!handled) {
-          cancelUpdateNotification()
           triggerState("launched", installPath = mode)
         }
       } else {
