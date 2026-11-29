@@ -29,6 +29,7 @@ import {
   initWindowChrome,
   initExternalLinks,
   shellOpen,
+  appInForeground,
 } from "./core/chrome";
 import { nav } from "./ui/nav";
 import { hydrateIcons } from "./ui/icons";
@@ -249,7 +250,7 @@ renderer.bind({
 // seul — en arrière-plan c'est la notif OS qui porte le signal).
 stateDiff.onTransition((kind) => sounds.alert(kind));
 stateDiff.onTransition((kind) => {
-  if (kind === "question" && document.hasFocus()) tick("alert");
+  if (kind === "question" && appInForeground()) tick("alert");
 });
 stateDiff.onTransition((kind, s) => notifications.alert(kind, s));
 // Annulation des notifs OS quand leur condition se résout (#184) :
