@@ -16,11 +16,11 @@ sujet nettoyé est repris et un avertissement est émis sur stderr
 (visible dans les logs du workflow).
 
 Version affichée = prochaine release calculée comme release-bump
-(version.yml) : borne = dernier commit `chore: bump version` dont le tag
-vX.Y.Z existe, sinon dernier tag semver ; niveau = mot-clé parenthésé le
-plus fort du range `(major)` > `(sync)` > patch — `(minor)` déprécié =
-patch. La règle vit dans bump_version.detect_level (source de vérité
-partagée avec release-bump).
+(version.yml) : borne = `bump_version.py --bound` (dernier bump déjà
+release, marqueur `(reset`/revert de bump, sinon dernier tag semver) ;
+niveau = mot-clé parenthésé le plus fort du range `(major)` > `(sync)`
+> patch — `(minor)` déprécié = patch. La règle vit dans
+bump_version.detect_level (source de vérité partagée avec release-bump).
 
 Le bloc généré est encadré de marqueurs `release-notes:start/end` : en
 mode --merge-into, seule la zone entre marqueurs est remplacée — tout
@@ -106,8 +106,11 @@ def semver_tags():
 
 
 def find_bound(ref):
-    """Dernier bump DEJA RELEASE = commit `chore: bump version` dont le
-    tag vX.Y.Z existe ; sinon dernier tag semver ; sinon None (racine)."""
+    """Dernier point DEJA RELEASE = commit `chore: bump version` dont le
+    tag vX.Y.Z existe ; sinon dernier tag semver ; sinon None (racine).
+    Borne des notes : tout ce qui n'est pas encore sorti doit être
+    documenté — les marqueurs `(reset`/revert de bump ne coupent PAS la
+    plage (un cycle annulé garde ses changements dans la release)."""
     for c in git("rev-list", "--grep=^chore: bump version", ref).split():
         # Dernière occurrence X.Y.Z du sujet — comme `tail -1` de
         # version.yml, les deux implémentations restent synchrones.
@@ -116,6 +119,20 @@ def find_bound(ref):
             return c
     tags = semver_tags()
     return tags[0] if tags else None
+
+
+def scan_bound(ref):
+    """Borne du scan de mots-clés = `bump_version.py --bound` — même
+    règle que release-bump (version.yml) : dernier bump déjà release,
+    marqueur `(reset`/revert de bump, sinon dernier tag semver. Un bump
+    annulé ne doit pas faire remonter le niveau au cycle précédent
+    (incident #435/#436). Sortie vide → None (racine)."""
+    out = subprocess.run(
+        [sys.executable,
+         os.path.join(os.path.dirname(os.path.abspath(__file__)),
+                      "bump_version.py"), "--bound", ref],
+        check=True, capture_output=True, text=True, cwd=ROOT).stdout
+    return out.strip() or None
 
 
 def bump_level(rev_range):
@@ -285,9 +302,16 @@ def main():
                          "préserve le contenu hors marqueurs")
     a = ap.parse_args()
 
+    # Deux plages distinctes : les notes couvrent tout ce qui n'est pas
+    # encore release (borne = dernier point réellement sorti), tandis
+    # que le niveau de version suit la borne de release-bump — un
+    # marqueur `(reset`/revert de bump borne le scan des mots-clés sans
+    # tronquer les notes.
     bound = find_bound(a.ref)
-    rev_range = f"{bound}..{a.ref}" if bound else a.ref
-    body = render(next_version(rev_range), a.date, entries(rev_range))
+    notes_range = f"{bound}..{a.ref}" if bound else a.ref
+    kw_bound = scan_bound(a.ref)
+    kw_range = f"{kw_bound}..{a.ref}" if kw_bound else a.ref
+    body = render(next_version(kw_range), a.date, entries(notes_range))
     if a.merge_into:
         body = merge_into(open(a.merge_into).read(), body)
     if a.out:
