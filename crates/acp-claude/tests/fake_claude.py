@@ -24,6 +24,16 @@ turns = list(scenario.get("turns", []))
 default_turn = scenario.get("default_turn", [])
 on_interrupt = scenario.get("on_interrupt", [])
 pending_users = []
+# État session factice : effortLevel posé par apply_flag_settings,
+# relu par get_settings (comme le vrai claude).
+_state = {"effortLevel": None}
+_dump = os.environ.get("FAKE_DUMP")
+
+
+def dump(obj):
+    if _dump:
+        with open(_dump, "a") as f:
+            f.write(json.dumps(obj) + "\n")
 
 
 def emit(evt):
@@ -123,6 +133,35 @@ for line in input_lines():
             for evt in on_interrupt:
                 emit(evt)
             ctrl_response(rid, {})
+        elif sub == "apply_flag_settings":
+            settings = req.get("settings") or {}
+            dump({"apply_flag_settings": settings})
+            if scenario.get("effort_reject"):
+                sys.stdout.write(
+                    json.dumps(
+                        {
+                            "type": "control_response",
+                            "response": {
+                                "subtype": "error",
+                                "request_id": rid,
+                                "error": "effort rejected",
+                            },
+                        }
+                    )
+                    + "\n"
+                )
+                sys.stdout.flush()
+            else:
+                lvl = settings.get("effortLevel")
+                if isinstance(lvl, str):
+                    _state["effortLevel"] = lvl
+                ctrl_response(rid, {})
+        elif sub == "get_settings":
+            eff = _state["effortLevel"]
+            if eff is None:
+                eff = scenario.get("default_effort")
+            resp = {"applied": {"effort": eff}} if eff else {}
+            ctrl_response(rid, resp)
         elif sub in (
             "set_permission_mode",
             "set_model",

@@ -159,6 +159,20 @@ fn apply_init_info(shared: &Arc<claude::Shared>, init: &Value) {
                     .and_then(Value::as_str)
                     .unwrap_or("")
                     .to_string(),
+                supports_effort: m
+                    .get("supportsEffort")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(false),
+                effort_levels: m
+                    .get("supportedEffortLevels")
+                    .and_then(Value::as_array)
+                    .map(|a| {
+                        a.iter()
+                            .filter_map(Value::as_str)
+                            .map(String::from)
+                            .collect()
+                    })
+                    .unwrap_or_default(),
             });
         }
     }
@@ -308,6 +322,9 @@ async fn handle_new(app: &Arc<App>, params: &Value) -> Result<Value, RpcError> {
         }
     };
     apply_init_info(&shared, &init);
+    // Niveau d'effort courant (get_settings) — silencieux : la
+    // config_options partira avec la valeur réelle dans la réponse.
+    shared.poll_effort().await;
 
     let mut resp = session_caps(&shared);
     resp["sessionId"] = json!(acp_id);
@@ -365,6 +382,7 @@ async fn handle_load(app: &Arc<App>, params: &Value) -> Result<Value, RpcError> 
         }
     };
     apply_init_info(&shared, &init);
+    shared.poll_effort().await;
 
     // Replay AVANT la réponse : les updates de l'historique
     // précèdent strictement celles du premier prompt.
@@ -520,6 +538,56 @@ async fn handle_set_model(app: &Arc<App>, params: &Value) -> Result<Value, RpcEr
         .ctrl_call(json!({"subtype": "set_model", "model": model}))
         .await?;
     session.shared.set_model_announced(&model);
+    // Le défaut d'effort est par-modèle : relire la valeur résolue.
+    session.shared.refresh_effort().await;
+    Ok(json!({}))
+}
+
+/// session/set_config_option `thought_level` : niveau d'effort via
+/// `apply_flag_settings` (session-scoped — rejoué par le démon via
+/// desired_config comme les autres config_options). La valeur est
+/// validée contre les niveaux annoncés par le modèle courant :
+/// apply_flag_settings répond success même pour une valeur ignorée,
+/// donc la garde locale est la seule fiable.
+async fn handle_set_effort(app: &Arc<App>, params: &Value) -> Result<Value, RpcError> {
+    let (session, effort) = {
+        let sid = params
+            .get("sessionId")
+            .and_then(Value::as_str)
+            .unwrap_or("");
+        let session = app
+            .sessions
+            .read()
+            .await
+            .get(sid)
+            .cloned()
+            .ok_or_else(|| RpcError::invalid_params(format!("unknown session: {sid}")))?;
+        let effort = params.get("value").and_then(Value::as_str).unwrap_or("");
+        if effort.is_empty() {
+            return Err(RpcError::invalid_params("value required"));
+        }
+        (session, effort.to_string())
+    };
+    let levels = session.shared.current_effort_levels();
+    if levels.is_empty() {
+        return Err(RpcError::invalid_params(
+            "current model does not support effort levels",
+        ));
+    }
+    if !levels.iter().any(|l| l == &effort) {
+        return Err(RpcError::invalid_params(format!(
+            "unknown effort level « {effort} » — values: {}",
+            levels.join(", ")
+        )));
+    }
+    session
+        .shared
+        .ctrl_call(json!({
+            "subtype": "apply_flag_settings",
+            "settings": {"effortLevel": effort},
+        }))
+        .await?;
+    session.shared.set_effort_announced(&effort);
     Ok(json!({}))
 }
 
@@ -565,6 +633,7 @@ async fn handle_set_config(app: &Arc<App>, params: &Value) -> Result<Value, RpcE
             p["modelId"] = json!(value);
             handle_set_model(app, &p).await
         }
+        "thought_level" => handle_set_effort(app, params).await,
         _ => Err(RpcError::invalid_params(format!(
             "unknown configId: {config_id}"
         ))),
