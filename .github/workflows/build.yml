@@ -401,6 +401,15 @@ jobs:
           find src-tauri/gen/android/app/build/intermediates \
             -name "AndroidManifest.xml" -path "*merged*" \
             -exec grep -l "RECORD_AUDIO" {} \; | grep -q .
+          # Self-update silencieux (PackageInstaller USER_ACTION_NOT_REQUIRED)
+          # : la permission normale et le receiver de statut viennent du
+          # manifest du plugin ac-device — vérifier le manifest mergé.
+          find src-tauri/gen/android/app/build/intermediates \
+            -name "AndroidManifest.xml" -path "*merged*" \
+            -exec grep -l "UPDATE_PACKAGES_WITHOUT_USER_ACTION" {} \; | grep -q .
+          find src-tauri/gen/android/app/build/intermediates \
+            -name "AndroidManifest.xml" -path "*merged*" \
+            -exec grep -l "InstallStatusReceiver" {} \; | grep -q .
           # allowBackup="false" doit survivre au manifest merger.
           find src-tauri/gen/android/app/build/intermediates \
             -name "AndroidManifest.xml" -path "*merged*" \

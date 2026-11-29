@@ -39,11 +39,13 @@ impl<R: Runtime> Device<R> {
 
     /// Lance l'installeur système sur l'APK `path` (déjà téléchargé et
     /// vérifié côté client — `update_client` Android) — `@Command
-    /// installApk` Kotlin : FileProvider + intent VIEW, permission
-    /// « apps inconnues » et reprise après retour gérées par le plugin.
-    /// `notify_*` = texte localisé de la notification de secours quand
-    /// l'app est en arrière-plan. Retour brut
-    /// `{"status": "launched"|"pending"|"permission_required"}`.
+    /// installApk` Kotlin : session PackageInstaller
+    /// (USER_ACTION_NOT_REQUIRED sur API 31+) avec repli intent VIEW +
+    /// FileProvider ; permission « apps inconnues », statut session et
+    /// reprise après retour gérés par le plugin. `notify_*` = texte
+    /// localisé de la notification de secours quand l'app est en
+    /// arrière-plan. Retour brut
+    /// `{"status": "launched"|"pending"|"permission_required", "install_path"?}`.
     pub fn install_apk(
         &self,
         path: &str,
