@@ -488,7 +488,7 @@ class DevicePlugin(private val activity: Activity): Plugin(activity) {
     }
     val apkPath = prefs.getString("apk_path", "").orEmpty()
     val mode = prefs.getString("install_mode", "")
-      .ifEmpty { INSTALL_MODE_PACKAGE_INSTALLER }
+      .orEmpty().ifEmpty { INSTALL_MODE_PACKAGE_INSTALLER }
     val message = prefs.getString(InstallStatusStore.KEY_STATUS_MESSAGE, "")
       .orEmpty()
     clearPending()
