@@ -11,6 +11,7 @@
 // ---------------------------------------------------------------------------
 
 import { logUi } from "../core/dom";
+import { appInForeground } from "../core/chrome";
 import { PRESETS, playPreset, type SoundKind } from "./sound-presets";
 
 export type { SoundKind };
@@ -32,8 +33,10 @@ export const sndVolume = () => {
   const v = parseInt(localStorage.getItem("ac-snd-vol") ?? "", 10);
   return (Number.isFinite(v) ? Math.min(100, Math.max(0, v)) : 60) / 100;
 };
+/** « Seulement hors de l'app » — même bascule que les notifications OS
+ *  (#398) : défaut = silencieux au premier plan, "0" explicite = opt-out. */
 export const sndOnlyUnfocused = () =>
-  localStorage.getItem("ac-snd-unfocused") === "1";
+  localStorage.getItem("ac-snd-unfocused") !== "0";
 /** Preset choisi pour un événement — id inconnu ou absent → premier de la
  *  liste (« classic », équivalent des wav historiques). */
 export const sndPresetId = (k: SoundKind) => {
@@ -70,7 +73,7 @@ class SoundAlerts {
 
   private play(kind: SoundKind) {
     if (!sndEnabled() || !sndTypeOn(kind)) return;
-    if (sndOnlyUnfocused() && document.hasFocus()) return;
+    if (sndOnlyUnfocused() && appInForeground()) return;
     const now = Date.now();
     if (now - (this.lastPlay.get(kind) ?? -COOLDOWN_MS) < COOLDOWN_MS) return;
     this.lastPlay.set(kind, now);

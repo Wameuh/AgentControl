@@ -87,6 +87,11 @@ const played = () => ev(() => window.__played.map((x) => x.f0));
 const lastVol = () => ev(() => window.__played.at(-1)?.gain);
 const countKind = async (k) => (await played()).filter((f) => near(f, F0[k])).length;
 const lsSet = (k, v) => ev(({ k, v }) => localStorage.setItem(k, v), { k, v });
+// Nouveau défaut « seulement hors de l'app » (#398) : la clé absente
+// suffirait à couper les sons au focus — on force l'opt-out « 0 » pour
+// que les sections A–F jouent comme avant ; la section G teste les
+// trois cas (défaut, opt-out, sans focus).
+await lsSet("ac-snd-unfocused", "0");
 
 // ---------- A. Seed silencieux ----------
 // États initiaux du mock : s1 working, s2 idle, s3 dead, s4 waiting_input —
@@ -145,16 +150,30 @@ await setState("s2", "idle"); await emitState("s2", "idle"); await sleep(600);
 ok(Math.abs((await lastVol()) - 0.3) < 0.001, "F1 volume 30 % honoré");
 await lsSet("ac-snd-vol", "60");
 
-// ---------- G. « Seulement sans le focus » ----------
-await lsSet("ac-snd-unfocused", "1");
+// ---------- G. « Seulement hors de l'app » (#398 : défaut = actif) ----------
+await sleep(2100); // cooldown « done » (dernier played en F)
+const doneN = await countKind("done");
+// Clé absente → défaut « seulement hors de l'app » : focus = silence.
+await ev(() => localStorage.removeItem("ac-snd-unfocused"));
 await ev(() => { document.hasFocus = () => true; });
-await setState("s3", "dead"); await emitState("s3", "dead"); await sleep(600);
-ok((await countKind("error")) === 1, "G1 focus + option → silence");
-await ev(() => { document.hasFocus = () => false; });
-// interrupted → waiting_input = sortie de la famille erreur → « question ».
-await setState("s4", "waiting_input"); await emitState("s4", "waiting_input"); await sleep(600);
-ok((await countKind("question")) === 3, "G2 sans focus → son joué");
+await setState("s3", "working"); await emitState("s3", "working"); await sleep(400);
+await setState("s3", "idle"); await emitState("s3", "idle"); await sleep(600);
+ok((await countKind("done")) === doneN, "G1 défaut (clé absente) + focus → silence");
+// Opt-out explicite « 0 » → les sons partent même au premier plan.
 await lsSet("ac-snd-unfocused", "0");
+await setState("s3", "working"); await emitState("s3", "working"); await sleep(400);
+await setState("s3", "idle"); await emitState("s3", "idle"); await sleep(600);
+ok((await countKind("done")) === doneN + 1, "G2 opt-out « 0 » → son au premier plan");
+// Réglage actif + pas de focus → son joué (comportement historique).
+await sleep(2100);
+await lsSet("ac-snd-unfocused", "1");
+await ev(() => { document.hasFocus = () => false; });
+await setState("s3", "working"); await emitState("s3", "working"); await sleep(400);
+await setState("s3", "idle"); await emitState("s3", "idle"); await sleep(600);
+ok((await countKind("done")) === doneN + 2, "G3 sans focus → son joué");
+await ev(() => { delete document.hasFocus; });
+await lsSet("ac-snd-unfocused", "0");
+await sleep(2100); // cooldown « done » avant la section I (preset bell)
 
 // ---------- H. Boutons « Tester » (jouent même master off) ----------
 await p.evaluate(() => document.querySelector("#tb-settings")?.click());

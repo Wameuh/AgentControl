@@ -284,6 +284,17 @@ export const isAndroid = () => android;
 let windows = /Windows/i.test(navigator.userAgent);
 export const isWindows = () => windows;
 
+/** L'app est-elle au premier plan ? Canal « seulement hors de l'app »
+ *  (sons, notifications OS) et tick haptique. Desktop : le focus de la
+ *  fenêtre — une fenêtre visible mais non focusée notifie quand même.
+ *  Android : document.hasFocus() n'est pas fiable dans la WebView —
+ *  visibilityState « visible » est le signal de foreground correct
+ *  (hidden = arrière-plan). */
+export const appInForeground = () =>
+  android
+    ? document.visibilityState === "visible"
+    : document.hasFocus();
+
 export function applyAndroidChrome() {
   // Pas de fenêtre à minimizer/drag sous Android : ⋮ seulement — le ☰
   // reste masqué depuis la phase 3 (le drawer a disparu : accueil plein

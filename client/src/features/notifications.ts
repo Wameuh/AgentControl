@@ -11,7 +11,7 @@
 // ---------------------------------------------------------------------------
 
 import { invoke, isWeb } from "../core/bridge";
-import { isAndroid } from "../core/chrome";
+import { appInForeground, isAndroid } from "../core/chrome";
 import { connLabel } from "../core/conn";
 import { logUi } from "../core/dom";
 import { isConnLost } from "../core/rpc";
@@ -57,8 +57,13 @@ const PENDING_READ_MS = 3_000;
 export const notifEnabled = () => localStorage.getItem("ac-notif") !== "0";
 export const notifTypeOn = (k: AlertKind) =>
   localStorage.getItem(`ac-notif-${k}`) !== "0";
+/** « Seulement hors de l'app » — défaut depuis #398 : pas de notif OS
+ *  quand l'app est au premier plan (opt-out = décocher la case, qui
+ *  écrit "0"). Migration : clé absente → nouveau comportement ; un
+ *  "0" explicite (défaut historique décoché) garde les notifs dans
+ *  l'app, un "1" explicite reste identique au nouveau défaut. */
 export const notifOnlyUnfocused = () =>
-  localStorage.getItem("ac-notif-unfocused") === "1";
+  localStorage.getItem("ac-notif-unfocused") !== "0";
 
 const EV_KEY: Record<AlertKind, Key> = {
   done: "notif_ev_done",
@@ -174,7 +179,7 @@ class OsNotifications {
   /** Transition signalée par state-diff — gardes réglages + permission. */
   alert(kind: AlertKind, s: SessionMeta) {
     if (!this.ready || !notifEnabled() || !notifTypeOn(kind)) return;
-    if (notifOnlyUnfocused() && document.hasFocus()) return;
+    if (notifOnlyUnfocused() && appInForeground()) return;
     const key = `${s.conn ?? "default"}:${s.id}:${kind}`;
     const now = Date.now();
     if (now - (this.lastSent.get(key) ?? -COOLDOWN_MS) < COOLDOWN_MS) return;
