@@ -204,6 +204,10 @@ fn apply_init_info(shared: &Arc<claude::Shared>, init: &Value) {
             },
             description: m.description.clone(),
             resolved: m.resolved.clone(),
+            // Même modèle sous-jacent que l'alias : mêmes niveaux
+            // d'effort (thought_level est par-modèle, #482).
+            supports_effort: m.supports_effort,
+            effort_levels: m.effort_levels.clone(),
         });
     }
     models.extend(resolved_extras);
