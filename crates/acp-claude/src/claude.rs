@@ -24,6 +24,12 @@ pub struct ModelInfo {
     pub description: String,
     /// Id résolu (ex. claude-haiku-5-5) — pour mapper system/init.
     pub resolved: String,
+    /// Le modèle accepte un niveau d'effort (`/effort`, flag
+    /// `effortLevel`) — `supportedEffortLevels` de l'initialize.
+    pub supports_effort: bool,
+    /// Niveaux réellement supportés par ce modèle (low…max) — jamais
+    /// de liste codée en dur : elle est par-modèle.
+    pub effort_levels: Vec<String>,
 }
 
 /// État connu de la session Claude (mis à jour par system/init,
@@ -35,6 +41,9 @@ pub struct Info {
     pub model: String,
     pub models: Vec<ModelInfo>,
     pub commands: Vec<Value>,
+    /// Niveau d'effort courant (résolu par `get_settings` →
+    /// `applied.effort`, puis suivi des apply_flag_settings).
+    pub effort: String,
     pub usage_size: u64,
     pub cost_total: f64,
     pub dead: bool,
@@ -194,7 +203,73 @@ impl Shared {
         self.emit_config_options();
     }
 
-    /// configOptions ACP (mode + model) — listes canonical du backend.
+    /// Niveaux d'effort du modèle courant — vide si le modèle ne les
+    /// annonce pas (supportsEffort faux ou absent de la liste).
+    pub fn current_effort_levels(&self) -> Vec<String> {
+        let i = self.info.lock().unwrap();
+        i.models
+            .iter()
+            .find(|m| m.value == i.model)
+            .filter(|m| m.supports_effort)
+            .map(|m| m.effort_levels.clone())
+            .unwrap_or_default()
+    }
+
+    /// Le modèle courant annonce-t-il un contrôle d'effort ?
+    pub fn effort_supported(&self) -> bool {
+        !self.current_effort_levels().is_empty()
+    }
+
+    /// Relit le niveau d'effort résolu via `get_settings`
+    /// (`applied.effort`, `effective.effortLevel` en repli) — met à
+    /// jour l'info SANS émettre (le caller décide de l'annonce : avant
+    /// session/new la config_options partira dans la réponse).
+    /// Best-effort : un échec laisse la valeur courante inchangée.
+    /// Retourne vrai si la valeur a changé.
+    pub async fn poll_effort(&self) -> bool {
+        if !self.effort_supported() {
+            return false;
+        }
+        let Ok(resp) = self.ctrl_call(json!({"subtype": "get_settings"})).await else {
+            return false;
+        };
+        let effort = resp
+            .pointer("/applied/effort")
+            .and_then(Value::as_str)
+            .or_else(|| {
+                resp.pointer("/effective/effortLevel")
+                    .and_then(Value::as_str)
+            })
+            .unwrap_or("")
+            .to_string();
+        let mut i = self.info.lock().unwrap();
+        if i.effort == effort {
+            return false;
+        }
+        i.effort = effort;
+        true
+    }
+
+    /// poll_effort + ré-émission des configOptions si la valeur a
+    /// changé — à appeler après un set_model (le défaut d'effort est
+    /// par-modèle).
+    pub async fn refresh_effort(&self) {
+        if self.poll_effort().await {
+            self.emit_config_options();
+        }
+    }
+
+    /// Effort appliqué via apply_flag_settings + annonce.
+    pub fn set_effort_announced(&self, effort: &str) {
+        {
+            let mut i = self.info.lock().unwrap();
+            i.effort = effort.to_string();
+        }
+        self.emit_config_options();
+    }
+
+    /// configOptions ACP (mode + model + effort éventuel) — listes
+    /// canonical du backend.
     pub fn config_options(&self) -> Vec<Value> {
         let i = self.info.lock().unwrap();
         let mode_opts: Vec<Value> = [
@@ -212,7 +287,7 @@ impl Shared {
             .iter()
             .map(|m| json!({"value": m.value, "name": m.name, "description": m.description}))
             .collect();
-        vec![
+        let mut opts = vec![
             json!({
                 "id": "mode", "name": "Mode", "category": "mode",
                 "currentValue": i.mode, "options": mode_opts,
@@ -221,7 +296,27 @@ impl Shared {
                 "id": "model", "name": "Model", "category": "model",
                 "currentValue": i.model, "options": model_opts,
             }),
-        ]
+        ];
+        // Effort de raisonnement : annoncé uniquement quand le modèle
+        // courant le supporte, avec SES niveaux (par-modèle).
+        let effort_levels: Vec<String> = i
+            .models
+            .iter()
+            .find(|m| m.value == i.model)
+            .filter(|m| m.supports_effort)
+            .map(|m| m.effort_levels.clone())
+            .unwrap_or_default();
+        if !effort_levels.is_empty() {
+            let effort_opts: Vec<Value> = effort_levels
+                .iter()
+                .map(|l| json!({"value": l, "name": effort_label(l)}))
+                .collect();
+            opts.push(json!({
+                "id": "thought_level", "name": "Effort", "category": "thought_level",
+                "currentValue": i.effort, "options": effort_opts,
+            }));
+        }
+        opts
     }
 
     pub fn emit_config_options(&self) {
@@ -453,6 +548,7 @@ pub async fn spawn(
             model: String::new(),
             models: Vec::new(),
             commands: Vec::new(),
+            effort: String::new(),
             usage_size: 0,
             cost_total: 0.0,
             dead: false,
@@ -979,6 +1075,28 @@ fn result_with_context(msg: String, v: &Value) -> String {
         msg
     } else {
         format!("{msg} [{}]", ctx.join(" "))
+    }
+}
+
+/// Libellé affiché d'un niveau d'effort (valeur = id protocole).
+fn effort_label(level: &str) -> String {
+    match level {
+        "low" => "Low".to_string(),
+        "medium" => "Medium".to_string(),
+        "high" => "High".to_string(),
+        "xhigh" => "X-High".to_string(),
+        "max" => "Max".to_string(),
+        "minimal" => "Minimal".to_string(),
+        "none" => "Off".to_string(),
+        "auto" => "Auto".to_string(),
+        "default" => "Default".to_string(),
+        other => {
+            let mut c = other.chars();
+            match c.next() {
+                Some(f) => f.to_uppercase().collect::<String>() + c.as_str(),
+                None => other.to_string(),
+            }
+        }
     }
 }
 

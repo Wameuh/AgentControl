@@ -31,6 +31,7 @@ async fn start(scenario: Value) -> (Client, tempfile::TempDir) {
         .env("ACPD_CLAUDE_BIN", FAKE)
         .env("FAKE_SCENARIO", &scen)
         .env("FAKE_PIDFILE", dir.path().join("fake.pid"))
+        .env("FAKE_DUMP", dir.path().join("dump.jsonl"))
         .env("HOME", dir.path())
         .env("PATH", std::env::var("PATH").unwrap_or_default())
         .stdin(std::process::Stdio::piped())
@@ -70,6 +71,14 @@ impl Client {
     }
 
     async fn call(&mut self, method: &str, params: Value) -> Value {
+        match self.call_res(method, params).await {
+            Ok(v) => v,
+            Err(e) => panic!("RPC {method} error: {e}"),
+        }
+    }
+
+    /// call() qui rend l'erreur RPC au lieu de paniquer.
+    async fn call_res(&mut self, method: &str, params: Value) -> Result<Value, Value> {
         let id = self.next_id;
         self.next_id += 1;
         self.send(json!({"jsonrpc":"2.0","id":id,"method":method,"params":params}))
@@ -78,10 +87,11 @@ impl Client {
         loop {
             let v = self.recv(deadline).await;
             if v.get("id") == Some(&json!(id)) {
-                if let Some(e) = v.get("error") {
-                    panic!("RPC {method} error: {e}");
-                }
-                return v.get("result").cloned().unwrap_or(Value::Null);
+                return if let Some(e) = v.get("error") {
+                    Err(e.clone())
+                } else {
+                    Ok(v.get("result").cloned().unwrap_or(Value::Null))
+                };
             }
         }
     }
@@ -131,6 +141,31 @@ impl Client {
                     return u.clone();
                 }
             }
+        }
+    }
+
+    /// wait_update restreint aux notes reçues APRÈS `seen` (index dans
+    /// `notes`) et filtrées par `pred` — pour les enchaînements
+    /// d'annonces config_option_update.
+    async fn wait_update_scan(
+        &mut self,
+        kind: &str,
+        seen: usize,
+        pred: impl Fn(&Value) -> bool,
+    ) -> Value {
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(30);
+        loop {
+            {
+                let notes = self.notes.lock().unwrap();
+                for n in notes.iter().skip(seen) {
+                    if let Some(u) = update_of(n, kind) {
+                        if pred(u) {
+                            return u.clone();
+                        }
+                    }
+                }
+            }
+            let _ = self.recv(deadline).await;
         }
     }
 }
@@ -849,5 +884,201 @@ async fn ctrl_init_failure_kills_claude_no_orphan() {
         !alive,
         "claude orphelin : pid {} encore vivant",
         pid.unwrap()
+    );
+}
+
+// ---------------------------------------------------------------------------
+// thought_level : niveau d'effort par-modèle (supportedEffortLevels).
+// ---------------------------------------------------------------------------
+
+/// Scénario avec capacités d'effort par modèle : default/haiku en
+/// ont (niveaux DIFFÉRENTS), old non.
+fn effort_scenario() -> Value {
+    let mut s = init_scenario(json!([]));
+    s["init"]["models"] = json!([
+        {"value":"default","displayName":"Default","resolvedModel":"claude-opus-9",
+         "supportsEffort":true,"supportedEffortLevels":["low","medium","high","xhigh","max"]},
+        {"value":"haiku","displayName":"Haiku","resolvedModel":"claude-haiku-9",
+         "supportsEffort":true,"supportedEffortLevels":["low","medium","high"]},
+        {"value":"old","displayName":"Old","resolvedModel":"claude-old-1",
+         "supportsEffort":false}
+    ]);
+    s["default_effort"] = json!("medium");
+    s
+}
+
+/// Extrait l'option thought_level d'une liste de configOptions.
+fn thought_level_opt(opts: &Value) -> Option<&Value> {
+    opts.as_array()?
+        .iter()
+        .find(|o| o["id"] == "thought_level" || o["category"] == "thought_level")
+}
+
+fn opt_values(opt: &Value) -> Vec<String> {
+    opt["options"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|o| o["value"].as_str().map(String::from))
+        .collect()
+}
+
+#[tokio::test]
+async fn thought_level_exposed_with_per_model_levels() {
+    let (mut c, _d) = start(effort_scenario()).await;
+    let r = handshake(&mut c).await;
+    let opt =
+        thought_level_opt(&r["configOptions"]).expect("thought_level absent des configOptions");
+    // Niveaux du modèle COURANT (default), pas une liste globale.
+    assert_eq!(
+        opt_values(opt),
+        vec!["low", "medium", "high", "xhigh", "max"]
+    );
+    // currentValue = niveau résolu rapporté par get_settings.
+    assert_eq!(opt["currentValue"], "medium");
+    // mode/model toujours présents (pas de régression).
+    assert!(r["configOptions"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|o| o["id"] == "model"));
+}
+
+#[tokio::test]
+async fn thought_level_set_model_reemits_options() {
+    let (mut c, dir) = start(effort_scenario()).await;
+    let r = handshake(&mut c).await;
+    let sid = r["sessionId"].as_str().unwrap().to_string();
+
+    // Set effort → apply_flag_settings côté claude + annonce.
+    let seen = c.notes.lock().unwrap().len();
+    c.call(
+        "session/set_config_option",
+        json!({"sessionId":sid,"configId":"thought_level","value":"high"}),
+    )
+    .await;
+    let u = c
+        .wait_update_scan("config_option_update", seen, |u| {
+            thought_level_opt(&u["configOptions"])
+                .map(|o| o["currentValue"] == "high")
+                .unwrap_or(false)
+        })
+        .await;
+    let opt = thought_level_opt(&u["configOptions"]).expect("thought_level perdu");
+    assert_eq!(opt["currentValue"], "high");
+    // Le fake a bien reçu apply_flag_settings effortLevel=high.
+    let dump = std::fs::read_to_string(dir.path().join("dump.jsonl")).unwrap_or_default();
+    assert!(
+        dump.contains("\"effortLevel\": \"high\"") || dump.contains("\"effortLevel\":\"high\""),
+        "{dump}"
+    );
+
+    // Changement de modèle → options re-émises avec LES niveaux du
+    // nouveau modèle (haiku n'a pas xhigh/max). `seen` AVANT l'appel :
+    // l'update précède la réponse RPC et est déjà dans notes au retour.
+    let seen = c.notes.lock().unwrap().len();
+    c.call(
+        "session/set_config_option",
+        json!({"sessionId":sid,"configId":"model","value":"haiku"}),
+    )
+    .await;
+    // Il peut y avoir plusieurs config_option_update (model announce
+    // puis refresh effort) — on attend celle dont thought_level a les
+    // options haiku.
+    let u = c
+        .wait_update_scan("config_option_update", seen, |u| {
+            thought_level_opt(&u["configOptions"])
+                .map(|o| opt_values(o) == vec!["low", "medium", "high"])
+                .unwrap_or(false)
+        })
+        .await;
+    let opt = thought_level_opt(&u["configOptions"]).unwrap();
+    // L'effort session (high) est toujours valide pour haiku.
+    assert_eq!(opt["currentValue"], "high");
+}
+
+#[tokio::test]
+async fn thought_level_rejects_bad_values_and_unsupported_models() {
+    let (mut c, _d) = start(effort_scenario()).await;
+    let r = handshake(&mut c).await;
+    let sid = r["sessionId"].as_str().unwrap().to_string();
+
+    // Valeur hors liste → refus local explicite (apply_flag_settings
+    // répondrait success même pour du bruit — la garde est ici).
+    let e = c
+        .call_res(
+            "session/set_config_option",
+            json!({"sessionId":sid,"configId":"thought_level","value":"ludicrous"}),
+        )
+        .await
+        .expect_err("valeur invalide acceptée");
+    assert!(
+        e["message"].as_str().unwrap_or("").contains("ludicrous"),
+        "{e}"
+    );
+
+    // Modèle sans support effort → l'option disparaît et le set est refusé.
+    let seen = c.notes.lock().unwrap().len();
+    c.call(
+        "session/set_config_option",
+        json!({"sessionId":sid,"configId":"model","value":"old"}),
+    )
+    .await;
+    c.wait_update_scan("config_option_update", seen, |u| {
+        thought_level_opt(&u["configOptions"]).is_none()
+    })
+    .await;
+    let e = c
+        .call_res(
+            "session/set_config_option",
+            json!({"sessionId":sid,"configId":"thought_level","value":"high"}),
+        )
+        .await
+        .expect_err("effort accepté sur modèle sans support");
+    assert!(
+        e["message"]
+            .as_str()
+            .unwrap_or("")
+            .contains("does not support"),
+        "{e}"
+    );
+}
+
+#[tokio::test]
+async fn thought_level_backend_error_propagates() {
+    let mut scen = effort_scenario();
+    scen["effort_reject"] = json!(true);
+    let (mut c, _d) = start(scen).await;
+    let r = handshake(&mut c).await;
+    let sid = r["sessionId"].as_str().unwrap().to_string();
+    let e = c
+        .call_res(
+            "session/set_config_option",
+            json!({"sessionId":sid,"configId":"thought_level","value":"high"}),
+        )
+        .await
+        .expect_err("refus backend non propagé");
+    assert!(
+        e["message"]
+            .as_str()
+            .unwrap_or("")
+            .contains("effort rejected"),
+        "{e}"
+    );
+    // currentValue inchangé (medium) — pas d'annonce menteuse.
+}
+
+#[tokio::test]
+async fn thought_level_absent_without_effort_capability() {
+    // Régression : modèles sans champs effort → pas d'option, et
+    // get_settings n'est même pas interrogé (fake ne répondrait pas
+    // mais le test vérifie surtout l'absence d'option).
+    let (mut c, _d) = start(init_scenario(json!([]))).await;
+    let r = handshake(&mut c).await;
+    assert!(thought_level_opt(&r["configOptions"]).is_none());
+    assert_eq!(
+        r["configOptions"].as_array().unwrap().len(),
+        2,
+        "configOptions devrait rester mode+model"
     );
 }
