@@ -5,15 +5,16 @@ import android.app.NotificationChannel
 import android.app.NotificationManager
 import android.app.PendingIntent
 import android.content.ActivityNotFoundException
-import android.content.Context
 import android.content.Intent
 import android.content.pm.ApplicationInfo
+import android.content.pm.PackageInstaller
 import android.content.pm.PackageManager
 import android.net.Uri
 import android.os.Build
 import android.os.Handler
 import android.os.Looper
 import android.provider.Settings
+import android.webkit.WebView
 import androidx.appcompat.app.AppCompatActivity
 import androidx.core.app.NotificationCompat
 import androidx.core.app.NotificationManagerCompat
@@ -42,12 +43,24 @@ import java.security.MessageDigest
 class DevicePlugin(private val activity: Activity): Plugin(activity) {
 
   companion object {
-    private const val UPDATE_PREFS = "agentcontrol_update"
     private const val NOTIFICATION_ID = 3751
     private const val NOTIFICATION_CHANNEL = "agentcontrol-updates"
     private const val PENDING_INTENT_REQUEST = 3751
     private const val PENDING_TTL_MS = 24L * 60 * 60 * 1000
     private const val LAUNCH_CHECK_MS = 4000L
+    private const val INSTALL_STATUS_ACTION =
+      "dev.agentcontrol.device.INSTALL_STATUS"
+    private const val INSTALL_MODE_PACKAGE_INSTALLER = "package_installer"
+    private const val INSTALL_MODE_VIEW_INTENT = "view_intent"
+  }
+
+  override fun load(webView: WebView) {
+    InstallStatusBus.setHandler { handleBroadcastInstallStatus() }
+  }
+
+  @Deprecated("Deprecated in base Plugin")
+  override fun onDestroy() {
+    InstallStatusBus.setHandler(null)
   }
 
   // État du cycle d'install : l'APK reste dans le cache privé entre les
@@ -56,9 +69,11 @@ class DevicePlugin(private val activity: Activity): Plugin(activity) {
   @Volatile private var resumed = false
   @Volatile private var installLaunched = false
   @Volatile private var installSawPause = false
+  @Volatile private var installMode = ""
   private val mainHandler = Handler(Looper.getMainLooper())
   private val launchCheck = Runnable {
-    if (installLaunched && resumed && !installSawPause) {
+    if (installLaunched && installMode == INSTALL_MODE_VIEW_INTENT &&
+        resumed && !installSawPause) {
       clearPending()
       triggerState("launch_blocked")
     }
@@ -144,13 +159,17 @@ class DevicePlugin(private val activity: Activity): Plugin(activity) {
 
   // Update APK : `path` = APK déjà téléchargé dans
   // <cache>/agentcontrol-update/ et vérifié côté Rust (SHA256SUMS signé
-  // minisign + sha256, I1 — update_client). L'installeur n'est lancé que
-  // si l'activité est resumed : un startActivity depuis l'arrière-plan
-  // est silencieusement bloqué par Android 10+. Sinon l'APK est armé en
-  // SharedPreferences + notification PendingIntent ; onResume reprend
-  // (permission accordée → installeur, sinon réglages une fois). Le
-  // retour de l'installeur est détecté par comparaison du versionCode —
-  // "unchanged" = install annulée/installeur jamais affiché.
+  // minisign + sha256, I1 — update_client). Sur API 31+ une session
+  // PackageInstaller demande USER_ACTION_NOT_REQUIRED : après le premier
+  // grant « apps inconnues » l'update self-install ne redemande rien
+  // (UPDATE_PACKAGES_WITHOUT_USER_ACTION, permission normale). Le
+  // statut session (InstallStatusReceiver) remplace l'heuristique
+  // versionCode ; si le système exige encore une action, son
+  // PendingIntent ouvre la confirmation — même issue que l'ancien flux
+  // ACTION_VIEW, qui reste le repli <31 / en cas d'échec de session.
+  // L'installeur ne part que si l'activité est resumed : sinon l'APK est
+  // armé en SharedPreferences + notification PendingIntent ; onResume
+  // reprend (permission accordée → install, sinon réglages une fois).
   @Command
   fun installApk(invoke: Invoke) {
     try {
@@ -179,10 +198,21 @@ class DevicePlugin(private val activity: Activity): Plugin(activity) {
         invoke.resolve(statusObject("pending"))
         return
       }
-      startInstall(file) { err ->
+      startInstall(file) { err, mode, sessionId ->
         if (err == null) {
-          markLaunched()
-          invoke.resolve(statusObject("launched"))
+          if (mode == INSTALL_MODE_VIEW_INTENT && !isForeground()) {
+            // Repli VIEW non lancé (retour arrière-plan pendant la
+            // copie) : l'APK reste armé — notification + onResume.
+            postUpdateNotification(title, text)
+            invoke.resolve(statusObject("pending"))
+            return@startInstall
+          }
+          // Un statut précoce (échec/PENDING_USER_ACTION) a pu être
+          // consommé par markLaunched : l'événement update_install_state
+          // correspondant est déjà parti — la réponse « launched » reste
+          // exacte côté protocole (le flux install est engagé).
+          markLaunched(mode, sessionId)
+          invoke.resolve(statusObject("launched", mode))
         } else {
           clearPending()
           invoke.reject("installApk: $err")
@@ -216,17 +246,40 @@ class DevicePlugin(private val activity: Activity): Plugin(activity) {
     val prefs = updatePrefs()
     val apkPath = prefs.getString("apk_path", "").orEmpty()
     if (apkPath.isEmpty()) return
-    // Install déjà lancée : le versionCode tranche — pas besoin du
-    // fichier (ni du TTL) pour savoir si l'APK a été remplacé.
+    // Statut terminal de session PackageInstaller prioritaire : il est
+    // exact là où le versionCode reste une heuristique (et couvre le
+    // process tué puis relancé par le broadcast).
+    if (handleStoredInstallStatus()) return
+    // Install déjà lancée : le versionCode tranche en filet — pas besoin
+    // du fichier (ni du TTL) pour savoir si l'APK a été remplacé.
     if (prefs.getBoolean("launched", false)) {
       val baseline = prefs.getLong("baseline_version_code", -1)
       val current = currentVersionCode()
+      val mode = prefs.getString("install_mode", "").orEmpty()
+      if (mode == INSTALL_MODE_PACKAGE_INSTALLER) {
+        if (baseline >= 0 && current != baseline) {
+          validApkFile(apkPath)?.delete()
+          clearPending()
+          triggerState("installed", installPath = mode)
+          return
+        }
+        // Action utilisateur exigée ou session encore vivante : ne pas
+        // conclure « unchanged » pendant que l'installeur attend.
+        if (prefs.getBoolean(InstallStatusStore.KEY_PENDING_USER_ACTION, false)) {
+          return
+        }
+        val sessionId = prefs.getInt(InstallStatusStore.KEY_SESSION_ID, -1)
+        if (sessionId >= 0 && installSessionExists(sessionId)) return
+        clearPending()
+        triggerState("unchanged", installPath = mode)
+        return
+      }
       clearPending()
       if (baseline >= 0 && current != baseline) {
         validApkFile(apkPath)?.delete()
-        triggerState("installed")
+        triggerState("installed", installPath = mode.ifEmpty { null })
       } else {
-        triggerState("unchanged")
+        triggerState("unchanged", installPath = mode.ifEmpty { null })
       }
       return
     }
@@ -250,8 +303,7 @@ class DevicePlugin(private val activity: Activity): Plugin(activity) {
     launchPendingInstall(file)
   }
 
-  private fun updatePrefs() =
-    activity.getSharedPreferences(UPDATE_PREFS, Context.MODE_PRIVATE)
+  private fun updatePrefs() = InstallStatusStore.prefs(activity)
 
   private fun isUpdateFile(f: File): Boolean {
     return try {
@@ -293,26 +345,43 @@ class DevicePlugin(private val activity: Activity): Plugin(activity) {
       .putBoolean("launched", false)
       .putBoolean("permission_prompted", false)
       .putBoolean("resume_notified", false)
+      .putString("install_mode", "")
+      .putInt(InstallStatusStore.KEY_SESSION_ID, -1)
+      .putInt(InstallStatusStore.KEY_STATUS_SESSION_ID, Int.MIN_VALUE)
+      .putInt(InstallStatusStore.KEY_STATUS, Int.MIN_VALUE)
+      .putString(InstallStatusStore.KEY_STATUS_MESSAGE, "")
+      .putBoolean(InstallStatusStore.KEY_PENDING_USER_ACTION, false)
       .apply()
     installLaunched = false
     installSawPause = false
+    installMode = ""
     mainHandler.removeCallbacks(launchCheck)
   }
 
-  private fun markLaunched() {
+  // Retourne true quand un statut session a déjà été consommé : le
+  // broadcast a pu être enregistré par InstallStatusReceiver entre le
+  // commit (thread dédié) et l'écriture du sessionId — handleStored
+  // le solde tout de suite pour ne pas laisser un échec silencieux
+  // jusqu'au prochain onResume.
+  private fun markLaunched(mode: String, sessionId: Int = -1): Boolean {
     updatePrefs().edit()
       .putBoolean("launched", true)
+      .putString("install_mode", mode)
+      .putInt(InstallStatusStore.KEY_SESSION_ID, sessionId)
       .apply()
     installLaunched = true
     installSawPause = false
+    installMode = mode
     mainHandler.removeCallbacks(launchCheck)
     mainHandler.postDelayed(launchCheck, LAUNCH_CHECK_MS)
+    return handleStoredInstallStatus()
   }
 
   private fun clearPending() {
     updatePrefs().edit().clear().apply()
     installLaunched = false
     installSawPause = false
+    installMode = ""
     mainHandler.removeCallbacks(launchCheck)
     cancelUpdateNotification()
   }
@@ -334,14 +403,19 @@ class DevicePlugin(private val activity: Activity): Plugin(activity) {
   private fun canInstallPackages() =
     Build.VERSION.SDK_INT < 26 || activity.packageManager.canRequestPackageInstalls()
 
-  private fun statusObject(status: String): JSObject {
+  private fun statusObject(status: String, installPath: String? = null): JSObject {
     val ret = JSObject()
     ret.put("status", status)
+    if (installPath != null) ret.put("install_path", installPath)
     return ret
   }
 
-  private fun triggerState(status: String, message: String? = null) {
-    triggerStateWhenReady(status, message, 0)
+  private fun triggerState(
+    status: String,
+    message: String? = null,
+    installPath: String? = null,
+  ) {
+    triggerStateWhenReady(status, message, installPath, 0)
   }
 
   // Un process relancé (install réussie → l'APK a remplacé l'app) émet
@@ -350,17 +424,152 @@ class DevicePlugin(private val activity: Activity): Plugin(activity) {
   private fun triggerStateWhenReady(
     status: String,
     message: String?,
+    installPath: String?,
     attempt: Int,
   ) {
     val ret = JSObject()
     ret.put("status", status)
     if (message != null) ret.put("message", message)
+    if (installPath != null) ret.put("install_path", installPath)
     if (hasListener("update_install_state") || attempt >= 20) {
       trigger("update_install_state", ret)
       return
     }
     mainHandler.postDelayed(
-      { triggerStateWhenReady(status, message, attempt + 1) }, 500)
+      { triggerStateWhenReady(status, message, installPath, attempt + 1) }, 500)
+  }
+
+  // Broadcast vivant : pending-user-action est toujours mémorisé pour
+  // la reprise ; les échecs sont notifiés tout de suite seulement au
+  // premier plan (sinon onResume les reprendra). STATUS_SUCCESS reste
+  // persisté : le process meurt avec le remplacement de l'APK et c'est
+  // la prochaine ouverture qui doit émettre « installed ».
+  private fun handleBroadcastInstallStatus() {
+    val prefs = updatePrefs()
+    val sessionId = prefs.getInt(InstallStatusStore.KEY_SESSION_ID, -1)
+    val statusSessionId =
+      prefs.getInt(InstallStatusStore.KEY_STATUS_SESSION_ID, Int.MIN_VALUE)
+    val status = prefs.getInt(InstallStatusStore.KEY_STATUS, Int.MIN_VALUE)
+    if (sessionId < 0 || statusSessionId != sessionId ||
+        status == Int.MIN_VALUE) {
+      return
+    }
+    if (status == PackageInstaller.STATUS_SUCCESS) return
+    if (status != PackageInstaller.STATUS_PENDING_USER_ACTION &&
+        !isForeground()) {
+      return
+    }
+    handleStoredInstallStatus()
+  }
+
+  // Consomme le dernier statut session persisté par InstallStatusReceiver.
+  // Retourne true quand un statut concerne la session courante (même
+  // pending-user-action : la reprise ne doit pas conclure « unchanged »).
+  private fun handleStoredInstallStatus(): Boolean {
+    val prefs = updatePrefs()
+    val sessionId = prefs.getInt(InstallStatusStore.KEY_SESSION_ID, -1)
+    val statusSessionId =
+      prefs.getInt(InstallStatusStore.KEY_STATUS_SESSION_ID, Int.MIN_VALUE)
+    val status = prefs.getInt(InstallStatusStore.KEY_STATUS, Int.MIN_VALUE)
+    if (sessionId < 0 || statusSessionId != sessionId ||
+        status == Int.MIN_VALUE) {
+      return false
+    }
+    if (status == PackageInstaller.STATUS_PENDING_USER_ACTION) {
+      val already = prefs.getBoolean(
+        InstallStatusStore.KEY_PENDING_USER_ACTION, false)
+      prefs.edit()
+        .putBoolean(InstallStatusStore.KEY_PENDING_USER_ACTION, true)
+        .apply()
+      if (!already) {
+        triggerState("install_path", installPath = "pending_user_action")
+      }
+      return true
+    }
+    val apkPath = prefs.getString("apk_path", "").orEmpty()
+    val mode = prefs.getString("install_mode", "")
+      .ifEmpty { INSTALL_MODE_PACKAGE_INSTALLER }
+    val message = prefs.getString(InstallStatusStore.KEY_STATUS_MESSAGE, "")
+      .orEmpty()
+    clearPending()
+    when (status) {
+      PackageInstaller.STATUS_SUCCESS -> {
+        validApkFile(apkPath)?.delete()
+        triggerState("installed", installPath = mode)
+      }
+      PackageInstaller.STATUS_FAILURE_ABORTED -> {
+        triggerState("unchanged", installPath = mode)
+      }
+      else -> {
+        val detail = if (message.isEmpty()) "status=$status" else message
+        triggerState("error", "package installer $detail", mode)
+      }
+    }
+    return true
+  }
+
+  private fun installSessionExists(sessionId: Int): Boolean {
+    return try {
+      activity.packageManager.packageInstaller
+        .getSessionInfo(sessionId) != null
+    } catch (e: Exception) {
+      false
+    }
+  }
+
+  // Commit une session PackageInstaller pour l'APK déjà vérifié.
+  // USER_ACTION_NOT_REQUIRED demande l'absence de dialogue quand les
+  // conditions Android 12+ sont remplies (self-update + permission
+  // UPDATE_PACKAGES_WITHOUT_USER_ACTION + targetSdk de l'APK assez
+  // récent) ; sinon le système répond STATUS_PENDING_USER_ACTION et le
+  // receiver ouvre le PendingIntent de confirmation. Retourne le
+  // sessionId commité, jette en cas d'échec avant commit (session
+  // abandonnée).
+  private fun commitPackageInstallerSession(file: File): Int {
+    if (Build.VERSION.SDK_INT < Build.VERSION_CODES.S) {
+      throw IllegalStateException("PackageInstaller session requires API 31")
+    }
+    val installer = activity.packageManager.packageInstaller
+    val params = PackageInstaller.SessionParams(
+      PackageInstaller.SessionParams.MODE_FULL_INSTALL)
+    params.setAppPackageName(activity.packageName)
+    params.setSize(file.length())
+    params.setRequireUserAction(
+      PackageInstaller.SessionParams.USER_ACTION_NOT_REQUIRED)
+    val sessionId = installer.createSession(params)
+    var session: PackageInstaller.Session? = null
+    var committed = false
+    try {
+      val active = installer.openSession(sessionId)
+      session = active
+      file.inputStream().use { input ->
+        active.openWrite("package", 0, file.length()).use { output ->
+          input.copyTo(output)
+          active.fsync(output)
+        }
+      }
+      val statusIntent = Intent(activity, InstallStatusReceiver::class.java)
+        .setAction(INSTALL_STATUS_ACTION)
+      val pending = PendingIntent.getBroadcast(
+        activity, sessionId, statusIntent,
+        PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_MUTABLE)
+      active.commit(pending.intentSender)
+      committed = true
+      return sessionId
+    } catch (e: Exception) {
+      if (!committed) {
+        try {
+          installer.abandonSession(sessionId)
+        } catch (_: Exception) {
+        }
+      }
+      throw e
+    } finally {
+      try {
+        session?.close()
+      } catch (_: Exception) {
+      }
+    }
   }
 
   // startActivity exige le thread UI ; le contexte Activity n'a pas besoin
@@ -384,16 +593,58 @@ class DevicePlugin(private val activity: Activity): Plugin(activity) {
     }
   }
 
-  private fun startInstall(file: File, onResult: (String?) -> Unit) {
-    activity.runOnUiThread { onResult(launchInstallIntent(file)) }
+  private fun startInstall(
+    file: File,
+    onResult: (String?, String, Int) -> Unit,
+  ) {
+    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+      // Le stream de l'APK dans la session peut peser des dizaines de
+      // Mo : hors thread UI, puis retour main pour le callback.
+      Thread {
+        val sessionId = try {
+          commitPackageInstallerSession(file)
+        } catch (e: Exception) {
+          -1
+        }
+        activity.runOnUiThread {
+          if (sessionId >= 0) {
+            onResult(null, INSTALL_MODE_PACKAGE_INSTALLER, sessionId)
+          } else if (resumed) {
+            // Session impossible (OEM, APK atypique…) : le flux VIEW
+            // historique reste le repli — même permission, même UX.
+            onResult(launchInstallIntent(file), INSTALL_MODE_VIEW_INTENT, -1)
+          } else {
+            // Retour arrière-plan pendant la copie : un startActivity
+            // serait bloqué — l'APK reste armé, onResume relancera.
+            onResult(null, INSTALL_MODE_VIEW_INTENT, -1)
+          }
+        }
+      }.start()
+      return
+    }
+    activity.runOnUiThread {
+      if (resumed) {
+        onResult(launchInstallIntent(file), INSTALL_MODE_VIEW_INTENT, -1)
+      } else {
+        onResult(null, INSTALL_MODE_VIEW_INTENT, -1)
+      }
+    }
   }
 
   private fun launchPendingInstall(file: File) {
-    startInstall(file) { err ->
+    startInstall(file) { err, mode, sessionId ->
       if (err == null) {
-        markLaunched()
-        cancelUpdateNotification()
-        triggerState("launched")
+        // Repli VIEW non lancé (arrière-plan pendant la copie) : l'APK
+        // reste armé, onResume relancera — ne rien marquer.
+        if (mode == INSTALL_MODE_VIEW_INTENT && !isForeground()) {
+          return@startInstall
+        }
+        // Statut précoce déjà soldé par markLaunched → ne pas émettre
+        // un second « launched » par-dessus l'événement réel.
+        if (!markLaunched(mode, sessionId)) {
+          cancelUpdateNotification()
+          triggerState("launched", installPath = mode)
+        }
       } else {
         clearPending()
         triggerState("error", err)

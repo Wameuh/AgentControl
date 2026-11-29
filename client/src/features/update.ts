@@ -85,7 +85,11 @@ type UpdateProgressPayload = {
   total?: number | null;
   percent?: number | null;
 };
-type AndroidInstallState = { status?: string; message?: string };
+type AndroidInstallState = {
+  status?: string;
+  message?: string;
+  install_path?: string;
+};
 
 // Le tag est persisté : un kill du process pendant l'install (cas
 // nominal — l'APK remplace l'app) recharge le module à zéro, et le
@@ -152,6 +156,12 @@ function hideUpdateProgress() {
 
 async function onAndroidInstallState(p: AndroidInstallState) {
   const tag = androidUpdateTag;
+  // Traçabilité OEM : le plugin dit quel chemin d'install a été pris
+  // (package_installer silencieux, pending_user_action, view_intent).
+  if (p.install_path) {
+    logUi("info", `android install path=${p.install_path}`);
+  }
+  if (p.status === "install_path") return;
   if (p.status === "launched") {
     notify("info", t("update_android_reopen"));
     return;
@@ -187,18 +197,18 @@ async function onAndroidInstallState(p: AndroidInstallState) {
 /// (`update_client`) ; Android = `update_client` aussi — le backend
 /// télécharge l'APK dans le cache de l'app, vérifie l'intégrité de la
 /// release (SHA256SUMS signé minisign + sha256, I1) puis le plugin
-/// ac-device lance l'installeur système (FileProvider + intent ; la
-/// permission « apps inconnues » peut être demandée par Android —
-/// statut `permission_required`). « Install unknown apps » devient
-/// une permission de l'APP (plus du navigateur) : Android la demande
-/// une fois, un refus = échec côté installeur invisible pour nous —
-/// d'où le toast « rouvrez l'app » (le process peut être tué par le
-/// remplacement, Android ne relance jamais l'app). L'APK release est
-/// signé par l'upload keystore (#200) → update in-place possible
-/// UNIQUEMENT si l'app installée porte la même signature ; un
-/// appareil sur build debug-signé (rc pré-#200 ou build --debug) ne
-/// peut pas upgrader → uninstall → perte des accès (Keystore non
-/// exportables, #160) → re-pairing QR obligatoire.
+/// ac-device passe par une session PackageInstaller (USER_ACTION_NOT_REQUIRED
+/// sur API 31+ — self-update après le premier grant « apps inconnues » ;
+/// sinon PendingIntent de confirmation système, repli intent VIEW <31).
+/// « Install unknown apps » devient une permission de l'APP (plus du
+/// navigateur) : Android la demande une fois, un refus = échec côté
+/// installeur invisible pour nous — d'où le toast « rouvrez l'app »
+/// (le process peut être tué par le remplacement, Android ne relance
+/// jamais l'app). L'APK release est signé par l'upload keystore (#200)
+/// → update in-place possible UNIQUEMENT si l'app installée porte la
+/// même signature ; un appareil sur build debug-signé (rc pré-#200 ou
+/// build --debug) ne peut pas upgrader → uninstall → perte des accès
+/// (Keystore non exportables, #160) → re-pairing QR obligatoire.
 export async function performClientUpdate(tag: string) {
   if (isAndroid()) {
     ensureAndroidUpdateListeners();

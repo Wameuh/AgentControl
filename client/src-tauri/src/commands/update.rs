@@ -455,13 +455,14 @@ fn fetch_release_asset(
 /// Update en un clic (Android) : télécharge l'APK de la release dans
 /// le cache de l'app et prouve son intégrité (I1 — SHA256SUMS signé
 /// minisign + sha256, `verify_release_integrity`), puis demande au
-/// plugin ac-device de lancer l'installeur système (intent VIEW sur
-/// l'URI FileProvider du cache — la permission « installer des
-/// applications inconnues » et la reprise après retour sont gérées par
-/// le Kotlin : foreground seul pour startActivity, sinon APK armé +
-/// notification PendingIntent). Le process meurt avec le remplacement
-/// de l'APK — pas de statut post-install, l'utilisateur est sur l'écran
-/// de l'installeur.
+/// plugin ac-device de lancer l'installeur système. Sur API 31+ c'est
+/// une session PackageInstaller (USER_ACTION_NOT_REQUIRED quand les
+/// conditions self-update sont remplies, sinon le PendingIntent de
+/// confirmation système) ; <31 ou échec de session → repli intent VIEW
+/// + FileProvider. La permission « apps inconnues », les statuts de
+/// session et la reprise après retour sont gérés par le Kotlin :
+/// foreground seul pour démarrer, sinon APK armé + notification
+/// PendingIntent. Le process peut mourir avec le remplacement de l'APK.
 /// Retour : "launched" | "pending" | "permission_required".
 #[cfg(target_os = "android")]
 #[tauri::command]
@@ -483,9 +484,12 @@ pub(crate) async fn update_client(
             notify_text.as_deref().unwrap_or(""),
         )
         .map_err(|e| e.to_string())?;
+    let install_path = v["install_path"].as_str().unwrap_or("unknown");
     match v["status"].as_str() {
         Some("launched") => {
-            ulog(format!("install v{tag} : installeur système ouvert"));
+            ulog(format!(
+                "install v{tag} : installeur système ouvert (path={install_path})"
+            ));
             Ok("launched".into())
         }
         Some("pending") => {

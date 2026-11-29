@@ -680,10 +680,12 @@ Manual off-PR: `python3 client/tools/bump_version.py [major|minor|patch|x.y.z]`.
   `update_client` downloads the release APK into the app cache,
   verifies it like the other platforms (`SHA256SUMS` minisign +
   sha256, I1) then hands the path to the ac-device plugin, which
-  launches the system installer via FileProvider + intent
-  (`REQUEST_INSTALL_PACKAGES` is the app's own permission — the
-  « unknown apps » settings screen is opened when missing and the
-  command returns `permission_required`).
+  commits a `PackageInstaller` session (`USER_ACTION_NOT_REQUIRED`
+  on API 31+ after the one-time « unknown apps » grant,
+  `REQUEST_INSTALL_PACKAGES` is the app's own permission — the
+  settings screen is opened when missing and the command returns
+  `permission_required`) with the legacy FileProvider + intent VIEW
+  flow as the <31/session-error fallback.
 - CI APK: aarch64 signed by the CI release keystore when the
   `ANDROID_KEYSTORE_*` secrets exist, `--debug` fallback otherwise —
   `v*` tags fail without them (cf. § Releases → Android APK signing).
