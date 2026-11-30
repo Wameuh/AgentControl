@@ -99,10 +99,8 @@ async fn flow_claude_fake_process() {
     // argv 'static requis par la signature du driver — fuite
     // assumée en test.
     let argv: &'static [&'static str] = Box::leak(
-        vec![Box::leak(
-            script.to_string_lossy().into_owned().into_boxed_str(),
-        ) as &'static str]
-        .into_boxed_slice(),
+        vec![Box::leak(script.to_string_lossy().into_owned().into_boxed_str()) as &'static str]
+            .into_boxed_slice(),
     );
     let driver = AuthDriver {
         tool: "fake",
@@ -115,7 +113,9 @@ async fn flow_claude_fake_process() {
     let events = Arc::new(Mutex::new(Vec::<(String, Value)>::new()));
     let ev = Arc::clone(&events);
     let sink: AuthSink = Arc::new(move |e| {
-        ev.lock().unwrap().push((e.kind.to_string(), e.fields.clone()));
+        ev.lock()
+            .unwrap()
+            .push((e.kind.to_string(), e.fields.clone()));
     });
     let flow = AuthFlow::start(
         "a-test".into(),
@@ -154,7 +154,9 @@ async fn flow_claude_fake_process() {
     let evs = events.lock().unwrap();
     assert!(evs.iter().any(|(k, _)| k == "url"));
     assert!(evs.iter().any(|(k, _)| k == "prompt"));
-    assert!(evs.iter().any(|(k, v)| k == "state" && v["state"] == "done"));
+    assert!(evs
+        .iter()
+        .any(|(k, v)| k == "state" && v["state"] == "done"));
     let _ = std::fs::remove_dir_all(&dir);
 }
 
@@ -177,9 +179,7 @@ fn fake_driver(body: String, mode: LoginMode) -> (AuthDriver, std::path::PathBuf
         use std::os::unix::fs::PermissionsExt;
         std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
     }
-    let path: &'static str = Box::leak(
-        script.to_string_lossy().into_owned().into_boxed_str(),
-    );
+    let path: &'static str = Box::leak(script.to_string_lossy().into_owned().into_boxed_str());
     let argv: &'static [&'static str] = Box::leak(vec![path].into_boxed_slice());
     (
         AuthDriver {
@@ -198,7 +198,9 @@ fn test_sink() -> (AuthSink, Arc<Mutex<Vec<(String, Value)>>>) {
     let events = Arc::new(Mutex::new(Vec::<(String, Value)>::new()));
     let ev = Arc::clone(&events);
     let sink: AuthSink = Arc::new(move |e| {
-        ev.lock().unwrap().push((e.kind.to_string(), e.fields.clone()));
+        ev.lock()
+            .unwrap()
+            .push((e.kind.to_string(), e.fields.clone()));
     });
     (sink, events)
 }

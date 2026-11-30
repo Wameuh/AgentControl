@@ -3,8 +3,6 @@
 //! domaine : sessions.rs (cycle de vie des sessions), files.rs (workspace
 //! + blobs), peers.rs (agent↔agent), prs.rs (registre PR), misc.rs.
 
-/// Handlers RPC `auth_agent_*` — auth guidée des agents (item #402).
-pub(crate) mod auth;
 /// Auto-découverte des adaptateurs ACP connus sur le PATH
 /// (`via:auto` dans list_agents — item #261).
 pub(crate) mod agents_auto;
@@ -14,6 +12,8 @@ pub(crate) mod agents_cfg;
 /// Provisioning à la demande des adaptateurs du registre
 /// (`install_agent_adapter` — npm i -g côté démon, #277).
 mod agents_install;
+/// Handlers RPC `auth_agent_*` — auth guidée des agents (item #402).
+pub(crate) mod auth;
 mod cfg;
 mod components;
 /// Watch FS de l'explorateur (auto-refresh) — cycle de vie borné à la
@@ -1007,9 +1007,7 @@ impl Daemon {
                 self.h_auth_agent_login(agent, method, None).await
             }
             ReqKind::AuthAgentStatus { agent } => self.h_auth_agent_status(agent).await,
-            ReqKind::AuthAgentInput { auth, input } => {
-                self.h_auth_agent_input(auth, input).await
-            }
+            ReqKind::AuthAgentInput { auth, input } => self.h_auth_agent_input(auth, input).await,
             ReqKind::AuthAgentGet { auth } => self.h_auth_agent_get(auth).await,
             ReqKind::AuthAgentCancel { auth } => self.h_auth_agent_cancel(auth).await,
             ReqKind::ModelCosts { agent } => self.h_model_costs(agent).await,

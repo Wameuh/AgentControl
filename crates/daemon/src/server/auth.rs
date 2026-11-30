@@ -249,10 +249,7 @@ impl Daemon {
         }
         // Borne la saisie : un collage géant ne doit pas écrire des
         // Mo dans le stdin du CLI. Le code OAuth tient en <2 Kio.
-        anyhow::ensure!(
-            input.len() <= 8192,
-            "auth input too large (max 8 Kio)"
-        );
+        anyhow::ensure!(input.len() <= 8192, "auth input too large (max 8 Kio)");
         flow.feed(input.trim()).await?;
         Ok(json!({ "auth": auth, "state": flow.snapshot()["state"] }))
     }
@@ -343,11 +340,10 @@ impl Daemon {
             // L'env du profil accompagne la sonde — le badge reflète
             // le compte que les sessions utilisent réellement.
             for (name, drv, env) in stale {
-                let status = tokio::task::spawn_blocking(move || {
-                    crate::auth::probe_status(&drv, &env)
-                })
-                .await
-                .unwrap_or(AuthStatus::Unknown("probe join".into()));
+                let status =
+                    tokio::task::spawn_blocking(move || crate::auth::probe_status(&drv, &env))
+                        .await
+                        .unwrap_or(AuthStatus::Unknown("probe join".into()));
                 d.auth_status_cache
                     .lock()
                     .unwrap()
@@ -381,12 +377,7 @@ fn profile_env(p: &crate::server::cfg::AgentProfile) -> HashMap<String, String> 
 /// du profil, pas la structure complète sous la main).
 fn profile_env_map(raw: HashMap<String, String>) -> HashMap<String, String> {
     raw.into_iter()
-        .map(|(k, v)| {
-            (
-                k,
-                v.replace("{model}", "").replace("{mode}", ""),
-            )
-        })
+        .map(|(k, v)| (k, v.replace("{model}", "").replace("{mode}", "")))
         .filter(|(_, v)| !v.is_empty())
         .collect()
 }

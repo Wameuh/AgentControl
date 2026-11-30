@@ -162,7 +162,9 @@ pub fn driver_for(agent_id: &str, commands: &[Vec<String>]) -> Option<AuthDriver
     for (tool, names) in aliases {
         let hit = agent_id == *tool
             || commands.iter().any(|c| {
-                c.first().map(|a0| names.contains(&base(a0).as_str())).unwrap_or(false)
+                c.first()
+                    .map(|a0| names.contains(&base(a0).as_str()))
+                    .unwrap_or(false)
             });
         if hit {
             return Some(if *tool == "claude" {
@@ -348,7 +350,10 @@ impl FlowState {
         }
     }
     pub fn is_terminal(&self) -> bool {
-        matches!(self, Self::Done { .. } | Self::Failed { .. } | Self::Cancelled)
+        matches!(
+            self,
+            Self::Done { .. } | Self::Failed { .. } | Self::Cancelled
+        )
     }
 }
 
@@ -581,9 +586,7 @@ impl AuthFlow {
 
     /// Sonde de statut en `spawn_blocking` — la closure est synchrone
     /// et bornée (≤ STATUS_TIMEOUT) mais ne doit pas geler l'executor.
-    async fn probe_async(
-        probe: &Arc<dyn Fn() -> AuthStatus + Send + Sync>,
-    ) -> AuthStatus {
+    async fn probe_async(probe: &Arc<dyn Fn() -> AuthStatus + Send + Sync>) -> AuthStatus {
         let p = Arc::clone(probe);
         tokio::task::spawn_blocking(move || p())
             .await
@@ -640,10 +643,7 @@ impl AuthFlow {
                 self.emit("url", json!({"url": url}));
                 if self.inner.lock().unwrap().state == FlowState::Starting {
                     self.set_state(FlowState::AwaitingInput { kind: "code" });
-                    self.emit(
-                        "prompt",
-                        json!({"prompt": self.driver.mode.prompt_kind()}),
-                    );
+                    self.emit("prompt", json!({"prompt": self.driver.mode.prompt_kind()}));
                     saw_input_prompt = true;
                 }
                 continue;
@@ -730,12 +730,14 @@ impl AuthFlow {
                 });
                 self.emit("state", json!({"state": "done"}));
             }
-            Some(false) => self
-                .finish_failed("login reported success but status check failed".into())
-                .await,
-            None => self
-                .finish_failed("login reported success but status check inconclusive".into())
-                .await,
+            Some(false) => {
+                self.finish_failed("login reported success but status check failed".into())
+                    .await
+            }
+            None => {
+                self.finish_failed("login reported success but status check inconclusive".into())
+                    .await
+            }
         }
     }
 }
@@ -806,9 +808,7 @@ fn extract_url(line: &str) -> Option<String> {
         [(8usize, "https://"), (7, "http://")]
             .iter()
             .find(|(n, pat)| {
-                s.len() >= *n
-                    && s.is_char_boundary(*n)
-                    && s[..*n].eq_ignore_ascii_case(pat)
+                s.len() >= *n && s.is_char_boundary(*n) && s[..*n].eq_ignore_ascii_case(pat)
             })
             .map(|_| i)
     })?;
