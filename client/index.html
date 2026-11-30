@@ -93,6 +93,7 @@
             <button id="btn-files" hidden data-icon="folder" data-i18n-title="files_title" title="Files"></button>
             <button id="btn-refresh" data-icon="refresh" data-i18n-title="refresh_title" title="Reload"></button>
             <button id="btn-resume" hidden data-i18n="resume">Resume</button>
+            <button id="btn-auth" hidden data-i18n="auth_btn" data-i18n-title="auth_btn_title" title="Re-authenticate">Sign in</button>
             <button id="btn-fresh" hidden data-i18n="fresh_ctx" data-i18n-title="fresh_ctx_title" title="New context">New context</button>
             <button id="btn-sleep" hidden data-i18n="ctx_sleep">Sleep</button>
             <button id="btn-cancel" hidden data-i18n="stop">Stop</button>
@@ -874,6 +875,36 @@
         <menu>
           <button type="button" id="ac-refresh" data-i18n="comp_refresh">Refresh</button>
           <button id="ac-close" value="cancel" data-i18n="close">Close</button>
+        </menu>
+      </form>
+    </dialog>
+
+    <dialog id="dlg-auth">
+      <form method="dialog">
+        <h3 data-i18n="auth_h">Agent sign-in</h3>
+        <label id="auth-conn-wrap"><span data-i18n="server_label">Server</span> <select id="auth-conn"></select></label>
+        <div id="auth-agent" class="auth-agent-line"></div>
+        <div id="auth-state" class="auth-state" data-state=""></div>
+        <div id="auth-url-wrap" hidden>
+          <a id="auth-url" target="_blank" rel="noopener noreferrer"></a>
+          <button type="button" id="auth-copy" data-i18n="auth_copy">Copy</button>
+        </div>
+        <pre id="auth-out" class="auth-out" hidden></pre>
+        <div id="auth-input-wrap" hidden>
+          <input id="auth-input" autocomplete="off" spellcheck="false" />
+          <button type="button" id="auth-submit" data-i18n="auth_submit">Submit</button>
+        </div>
+        <div id="auth-manual" class="auth-manual" hidden></div>
+        <div id="auth-done" class="auth-done" hidden data-i18n="auth_done">Signed in successfully.</div>
+        <div id="auth-failed" class="auth-failed" hidden>
+          <span data-i18n="auth_failed">Sign-in failed</span>
+        </div>
+        <div id="auth-err" class="dlg-err" role="alert" hidden></div>
+        <menu>
+          <button type="button" id="auth-retry" hidden data-i18n="auth_retry">Retry</button>
+          <button type="button" id="auth-resume" hidden data-i18n="auth_resume">Resume session</button>
+          <button type="button" id="auth-cancel-flow" data-i18n="auth_cancel_flow">Cancel sign-in</button>
+          <button id="auth-close" value="cancel" data-i18n="close">Close</button>
         </menu>
       </form>
     </dialog>

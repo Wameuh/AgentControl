@@ -404,7 +404,9 @@ class WsClient {
               ? "term-exit"
               : v.push === "dir_changed"
                 ? "dir-changed"
-                : null;
+                : v.push === "auth_event"
+                  ? "auth-event"
+                  : null;
       if (ev) this.emit(ev, v);
       return;
     }

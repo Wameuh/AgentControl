@@ -758,6 +758,13 @@ export class Composer {
   /** Capability `queue_clear` du démon — le bouton « tout vider » de
    *  l'en-tête du panneau est masqué sur les vieux démons. */
   private qClearCapable: (conn: string | undefined) => boolean = () => false;
+  /** Ouvre le dialogue d'auth guidée (item #402) — injecté depuis
+   *  main.ts (AuthDialog.open). No-op tant que non câblé. */
+  openAuth: (opts: {
+    conn?: string;
+    agent: string;
+    sessionId?: string;
+  }) => void = () => {};
   /** Timer de désarmement du « tout vider » (confirm armé 2.5 s). */
   private qClearTimer: ReturnType<typeof setTimeout> | undefined;
   /** Rebuild du panneau en cours : le blur d'une textarea détachée par
@@ -1452,6 +1459,15 @@ export class Composer {
     this.qClearCapable = capable;
   }
 
+  /** Dialogue d'auth guidée (item #402) — câblé dans main.ts. */
+  bindOpenAuth(open: (opts: {
+    conn?: string;
+    agent: string;
+    sessionId?: string;
+  }) => void) {
+    this.openAuth = open;
+  }
+
   init() {
     this.attach.init();
     this.draftSid = app.current?.id ?? null;
@@ -1668,6 +1684,17 @@ export class Composer {
         freshBtn.disabled = false;
         freshBtn.classList.remove("spin");
       }
+    };
+
+    const authBtn = $("btn-auth") as HTMLButtonElement;
+    authBtn.onclick = () => {
+      const s = app.current;
+      if (!s) return;
+      this.openAuth({
+        conn: s.conn,
+        agent: s.agent,
+        sessionId: s.id,
+      });
     };
 
     // 💤 = endort la session (libère le process ; réveil auto au prochain

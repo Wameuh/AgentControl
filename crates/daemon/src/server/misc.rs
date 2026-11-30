@@ -71,6 +71,9 @@ impl Daemon {
             // Idem pour ReqKind::SessionSetSteps (étapes de
             // tâche publiées par l'agent — panneau du client).
             "steps": true,
+            // Idem pour les RPC auth guidée (auth_agent_* —
+            // re-login claude/codex depuis le client, item #402).
+            "auth_agents": true,
             // Idem pour ReqKind::PluginViewToken + la route
             // /plugin/<name>/ (vues plugin en iframe
             // sandboxée — option B).
@@ -208,9 +211,19 @@ impl Daemon {
                         a,
                         &command_available,
                     ),
+                    // Santé auth (item #402) : dernier statut sondé
+                    // `{state:"ok"|"expired"|"unknown", checked_at}`
+                    // ou null tant que rien n'a été sondé — badge
+                    // « auth expirée » du client. Le refresh tourne
+                    // en tâche de fond (auth_status_refresh), jamais
+                    // dans ce chemin de lecture.
+                    "auth": self.auth_status_json(k),
                 })
             })
             .collect();
+        // Sonde les statuts auth périmés en tâche de fond — la
+        // prochaine lecture de list_agents verra le badge.
+        self.auth_status_refresh();
         Ok(json!(list))
     }
 

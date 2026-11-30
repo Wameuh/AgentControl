@@ -486,6 +486,13 @@ pub(crate) async fn subscribe(
                     let _ = app.emit("dir-changed", v);
                     continue;
                 }
+                // Flux d'auth guidée (item #402) : les events
+                // `auth_event` partagent le broadcast pushes — les
+                // relayer tels quels, le frontend filtre par `auth`.
+                Some("auth_event") => {
+                    let _ = app.emit("auth-event", v);
+                    continue;
+                }
                 Some("event") => {}
                 _ => continue,
             }

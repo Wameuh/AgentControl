@@ -28,6 +28,10 @@ export interface SessionSheetDeps {
   firstPostCapable: (conn: string) => boolean;
   pinCapable: (conn: string) => boolean;
   stepsCapable: (conn: string) => boolean;
+  /** Capability `auth_agents` du démon (item #402 — auth guidée). */
+  authCapable: (conn: string) => boolean;
+  /** Ouvre le dialogue d'auth guidée pour la session (item #402). */
+  openAuth: (s: SessionMeta) => void;
   /** Titre renommé → resync barre session + liste sidebar. */
   onRenamed: () => void;
   /** kill_session appliqué → refresh de la liste (Sidebar.refresh). */
@@ -296,6 +300,11 @@ function actionItems(s: SessionMeta): SheetItem[] {
   items.push({ icon: "search", label: t("qo_open_path"), fn: () => deps.openPath() });
   if (!app.alive && s.state !== "starting")
     items.push({ icon: "play", label: t("resume"), fn: () => $("btn-resume").click() });
+  // « Ré-authentifier » (item #402) : le header desktop cache ses
+  // boutons sur Android — l'entrée vit dans cette feuille, même
+  // condition (error:auth + capability auth_agents).
+  if (s.last_error?.kind === "auth" && deps.authCapable(c))
+    items.push({ icon: "key", label: t("auth_btn"), fn: () => deps.openAuth(s) });
   if (s.state === "starting" && s.native_session_id)
     items.push({ icon: "refresh", label: t("fresh_ctx"), fn: () => $("btn-fresh").click() });
   if (app.alive)

@@ -221,6 +221,9 @@ export class ChatView {
     /** Bouton refresh mode/modèle — capability `agent_caps` du démon
      *  (champ `caps` de list_agents + RPC refresh_agent_caps). */
     capsCapable: (_conn: string) => false,
+    /** Bouton « Ré-authentifier » — capability `auth_agents` du
+     *  démon (RPC auth_agent_* — auth guidée, item #402). */
+    authCapable: (_conn: string) => false,
     /** agent_text live réellement rendu en queue (ni trou comblé ni
      *  replay) → candidat à la lecture auto TTS (#138). */
     onAgentText: (_ev: AcEvent) => {},
@@ -781,7 +784,8 @@ export class ChatView {
     this.unseenBelow = 0;
     $("btn-bottom").hidden = true;
     $("chat-gem").hidden = true;
-    for (const b of ["btn-resume", "btn-fresh", "btn-cancel", "btn-alt"]) $(b).hidden = true;
+    for (const b of ["btn-resume", "btn-fresh", "btn-cancel", "btn-alt", "btn-auth"])
+      $(b).hidden = true;
     const st = $("chat-state");
     st.textContent = "gone";
     st.className = "badge st-dead";
@@ -843,6 +847,13 @@ export class ChatView {
       !app.current || !this.deps.termCapable(app.current?.conn ?? "default");
     $("btn-caps-refresh").hidden =
       !app.current || !this.deps.capsCapable(app.current?.conn ?? "default");
+    // « Ré-authentifier » (item #402) : session morte sur un échec
+    // d'auth — le dialogue guidé rejoue le login de l'agent sur SON
+    // hôte de démon puis propose de reprendre la session.
+    $("btn-auth").hidden =
+      !app.current ||
+      app.current.last_error?.kind !== "auth" ||
+      !this.deps.authCapable(app.current?.conn ?? "default");
     if (!app.current) {
       $("chat-ctx").hidden = true;
       $("chat-opts").hidden = true;
