@@ -205,6 +205,23 @@ pub fn probe_status(driver: &AuthDriver, env: &HashMap<String, String>) -> AuthS
         Ok(c) => c,
         Err(e) => return AuthStatus::Unknown(format!("spawn: {e}")),
     };
+    // Les pipes sont drainées PENDANT l'attente : un CLI qui émet
+    // plus que le buffer pipe (~64 Kio) bloquerait en écriture et la
+    // sonde attendrait le timeout complet pour rien.
+    let out_h = child.stdout.take().map(|mut p| {
+        std::thread::spawn(move || {
+            let mut b = Vec::new();
+            let _ = std::io::Read::read_to_end(&mut p, &mut b);
+            b
+        })
+    });
+    let err_h = child.stderr.take().map(|mut p| {
+        std::thread::spawn(move || {
+            let mut b = Vec::new();
+            let _ = std::io::Read::read_to_end(&mut p, &mut b);
+            b
+        })
+    });
     let deadline = Instant::now() + STATUS_TIMEOUT;
     let status = loop {
         match child.try_wait() {
@@ -221,18 +238,16 @@ pub fn probe_status(driver: &AuthDriver, env: &HashMap<String, String>) -> AuthS
         }
     };
     let mut out = String::new();
-    if let Some(mut p) = child.stdout.take() {
-        use std::io::Read;
-        let mut buf = Vec::new();
-        let _ = p.read_to_end(&mut buf);
-        out.push_str(&String::from_utf8_lossy(&buf));
+    if let Some(h) = out_h {
+        if let Ok(b) = h.join() {
+            out.push_str(&String::from_utf8_lossy(&b));
+        }
     }
-    if let Some(mut p) = child.stderr.take() {
-        use std::io::Read;
-        let mut buf = Vec::new();
-        let _ = p.read_to_end(&mut buf);
-        out.push('\n');
-        out.push_str(&String::from_utf8_lossy(&buf));
+    if let Some(h) = err_h {
+        if let Ok(b) = h.join() {
+            out.push('\n');
+            out.push_str(&String::from_utf8_lossy(&b));
+        }
     }
     if !status.success() && out.trim().is_empty() {
         return AuthStatus::Unknown(format!("exit {}", status.code().unwrap_or(-1)));
@@ -486,6 +501,11 @@ impl AuthFlow {
             "auth": self.id,
             "agent": self.agent,
             "state": inner.state.as_str(),
+            // mode + manual : une réponse `already_running` (snapshot
+            // brut) garde le repli manuel et le type de saisie —
+            // le client n'a pas besoin de les re-demander.
+            "mode": self.driver.mode.as_str(),
+            "manual": self.driver.manual,
         });
         if let Some(u) = &inner.url {
             v["url"] = json!(u);
@@ -778,8 +798,20 @@ fn sanitize_line(s: &str) -> String {
 
 /// Extrait la première URL http(s) d'une ligne de sortie.
 fn extract_url(line: &str) -> Option<String> {
-    let l = line.to_lowercase();
-    let idx = l.find("https://").or_else(|| l.find("http://"))?;
+    // Recherche insensible à la casse SAINEMENT : eq_ignore_ascii_case
+    // sur des positions byte — `to_lowercase()` peut changer la
+    // longueur en octets (ex. « İ ») et désaligner la slice.
+    let idx = line.char_indices().find_map(|(i, _)| {
+        let s = &line[i..];
+        [(8usize, "https://"), (7, "http://")]
+            .iter()
+            .find(|(n, pat)| {
+                s.len() >= *n
+                    && s.is_char_boundary(*n)
+                    && s[..*n].eq_ignore_ascii_case(pat)
+            })
+            .map(|_| i)
+    })?;
     let rest = &line[idx..];
     let end = rest
         .find(|c: char| c.is_whitespace() || matches!(c, ')' | ']' | '>' | '"' | '\'' | ','))

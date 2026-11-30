@@ -254,6 +254,9 @@ export class AuthDialog {
         return;
       }
       this.authId = r.auth ?? "";
+      // Le flux est vivant : proposer l'annulation explicite (en
+      // plus du retry/Échap-fermeture).
+      $("auth-cancel-flow").hidden = false;
       if (r.already_running) {
         // Un flux vivait déjà (autre client) : on s'y rattache par
         // auth_get — les pushes continuent d'arriver.
