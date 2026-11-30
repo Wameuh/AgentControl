@@ -42,11 +42,15 @@ impl Daemon {
             }));
         };
         let usable = crate::auth::driver_usable(&driver);
+        // Env du profil : `CLAUDE_CONFIG_DIR`/`CODEX_HOME`… visent le
+        // compte de CE profil, pas celui par défaut du démon — même
+        // substitution de templates que le spawn de session.
+        let env = profile_env(&profile);
         let status = if usable {
             // Sonde synchrone bornée (≤20 s) — spawn_blocking pour ne
             // pas geler l'executor async.
             let d = driver.clone();
-            tokio::task::spawn_blocking(move || crate::auth::probe_status(&d))
+            tokio::task::spawn_blocking(move || crate::auth::probe_status(&d, &env))
                 .await
                 .unwrap_or(AuthStatus::Unknown("probe join".into()))
         } else {
@@ -155,10 +159,15 @@ impl Daemon {
         };
         // Sonde de statut injectée dans le flux : closure synchrone
         // bornée (probe_status ≤ STATUS_TIMEOUT) — le flux l'exécute
-        // via spawn_blocking, jamais sur l'executor async.
+        // via spawn_blocking, jamais sur l'executor async. L'env du
+        // profil accompagne la sonde ET le process de login : le
+        // compte validé est celui que les sessions du profil
+        // utilisent (ex. CODEX_HOME dédié).
+        let env = profile_env(&profile);
         let d = driver.clone();
+        let e = env.clone();
         let status_probe: Arc<dyn Fn() -> AuthStatus + Send + Sync> =
-            Arc::new(move || crate::auth::probe_status(&d));
+            Arc::new(move || crate::auth::probe_status(&d, &e));
         // Single-flight + création + insertion sous UN verrou :
         // AuthFlow::start est synchrone (fork/exec, pas d'AIO) — deux
         // auth_agent_login concurrents pour le même agent ne peuvent
@@ -179,6 +188,7 @@ impl Daemon {
             flow_id.clone(),
             agent.clone(),
             driver.clone(),
+            env,
             sink,
             status_probe,
         )
@@ -304,18 +314,18 @@ impl Daemon {
         }
         let d = Arc::clone(self);
         tokio::spawn(async move {
-            let agents: Vec<(String, Vec<Vec<String>>)> = {
+            let agents: Vec<(String, Vec<Vec<String>>, HashMap<String, String>)> = {
                 let map = d.agents.read().await;
                 map.iter()
-                    .map(|(k, a)| (k.clone(), a.commands.clone()))
+                    .map(|(k, a)| (k.clone(), a.commands.clone(), a.env.clone()))
                     .collect()
             };
             let now = proto::now_unix();
-            let stale: Vec<(String, crate::auth::AuthDriver)> = {
+            let stale: Vec<(String, crate::auth::AuthDriver, HashMap<String, String>)> = {
                 let cache = d.auth_status_cache.lock().unwrap();
                 agents
                     .into_iter()
-                    .filter_map(|(name, cmds)| {
+                    .filter_map(|(name, cmds, raw_env)| {
                         let drv = crate::auth::driver_for(&name, &cmds)?;
                         if !crate::auth::driver_usable(&drv) {
                             return None;
@@ -324,15 +334,17 @@ impl Daemon {
                             .get(&name)
                             .map(|(_, t)| now - *t < AUTH_CACHE_TTL_SECS)
                             .unwrap_or(false);
-                        (!fresh).then_some((name, drv))
+                        (!fresh).then_some((name, drv, profile_env_map(raw_env)))
                     })
                     .collect()
             };
             // Séquentiel et borné : une sonde ≤20 s par agent, jamais
             // en parallèle (un spawn par agent suffirait à saturer).
-            for (name, drv) in stale {
+            // L'env du profil accompagne la sonde — le badge reflète
+            // le compte que les sessions utilisent réellement.
+            for (name, drv, env) in stale {
                 let status = tokio::task::spawn_blocking(move || {
-                    crate::auth::probe_status(&drv)
+                    crate::auth::probe_status(&drv, &env)
                 })
                 .await
                 .unwrap_or(AuthStatus::Unknown("probe join".into()));
@@ -354,6 +366,29 @@ impl Daemon {
         let mut flows = self.auth_flows.lock().unwrap();
         flows.retain(|_, f| f.ended_secs_ago().map(|s| s < 120).unwrap_or(true));
     }
+}
+
+/// Env d'exécution d'un profil agent pour les commandes d'auth :
+/// mêmes substitutions `{model}`/`{mode}` que le spawn de session
+/// (vides ici — pas de modèle en contexte de login), valeurs vides
+/// omises. `CLAUDE_CONFIG_DIR`, `CODEX_HOME`… déterminent le compte
+/// sondé/écrit : sans elles le CLI viserait le compte par défaut.
+fn profile_env(p: &crate::server::cfg::AgentProfile) -> HashMap<String, String> {
+    profile_env_map(p.env.clone())
+}
+
+/// Variante map nue (utilisée par le refresh qui n'a que l'env brute
+/// du profil, pas la structure complète sous la main).
+fn profile_env_map(raw: HashMap<String, String>) -> HashMap<String, String> {
+    raw.into_iter()
+        .map(|(k, v)| {
+            (
+                k,
+                v.replace("{model}", "").replace("{mode}", ""),
+            )
+        })
+        .filter(|(_, v)| !v.is_empty())
+        .collect()
 }
 
 /// Instruction de repli générique quand aucun driver ne correspond.

@@ -61,6 +61,11 @@ export class AuthDialog {
   private conn = "";
   private sessionId = "";
   private manual = "";
+  /** Génération d'ouverture/tentative : incrémentée à chaque open,
+   *  fermeture et nouvelle tentative — les réponses async (login,
+   *  sonde, polling) d'une tentative périmée sont ignorées, et un
+   *  flux créé par une réponse tardive est annulé sur SA connexion. */
+  private gen = 0;
   private pollTimer: ReturnType<typeof setInterval> | null = null;
   private unlisten: (() => void) | null = null;
   private submitting = false;
@@ -75,7 +80,10 @@ export class AuthDialog {
     });
     $("auth-close").onclick = () => this.close();
     $("auth-cancel-flow").onclick = () => void this.cancelFlow();
-    $("auth-retry").onclick = () => void this.startFlow();
+    $("auth-retry").onclick = () => {
+      this.gen++;
+      void this.startFlow();
+    };
     $("auth-submit").onclick = () => void this.submit();
     $("auth-input").addEventListener("keydown", (e) => {
       if (e.key === "Enter") {
@@ -108,6 +116,7 @@ export class AuthDialog {
   open(opts: AuthOpenOpts) {
     const dlg = $("dlg-auth") as HTMLDialogElement;
     if (dlg.open) return;
+    this.gen++; // invalide les réponses du dialogue précédent
     this.agent = opts.agent;
     this.sessionId = opts.sessionId ?? "";
     this.authId = "";
@@ -145,6 +154,7 @@ export class AuthDialog {
 
   /** Arrêt propre : polling + flux distant annulé si vivant. */
   private teardown() {
+    this.gen++; // toute réponse async encore en vol devient obsolète
     this.stopPoll();
     this.setConnLocked(false);
     if (this.authId) {
@@ -188,6 +198,7 @@ export class AuthDialog {
    *  flux (l'état courant de l'agent est utile même si le login
    *  repart de zéro). */
   private async probeStatus() {
+    const g = this.gen;
     try {
       const r = (await callBg("auth_agent_status", {
         agent: this.agent,
@@ -198,6 +209,7 @@ export class AuthDialog {
         state?: string;
         manual?: string;
       };
+      if (g !== this.gen) return; // sonde d'une tentative périmée
       if (!r.supported) {
         // Aucun driver : le flux n'a aucune chance — instructions
         // manuelles directes.
@@ -219,16 +231,19 @@ export class AuthDialog {
   /** Démarre (ou relance) le flux de login côté démon. */
   private async startFlow() {
     this.resetView();
-    // La connexion est capturée au départ : si l'utilisateur la
-    // change pendant que le RPC est en vol, la réponse appartient à
-    // l'ancienne — on annule le flux orphelin au lieu de l'attacher.
+    // La connexion et la génération sont capturées au départ : si
+    // l'utilisateur les change (ou ferme/réouvre le dialogue) pendant
+    // que le RPC est en vol, la réponse appartient à une tentative
+    // périmée — on annule le flux orphelin sur SA connexion au lieu
+    // de l'attacher au dialogue courant.
     const conn = this.conn;
+    const g = this.gen;
     try {
       const r = (await call("auth_agent_login", {
         agent: this.agent,
         conn,
       })) as AuthSnapshot;
-      if (conn !== this.conn) {
+      if (g !== this.gen || conn !== this.conn) {
         if (r.auth) {
           void call("auth_agent_cancel", { auth: r.auth, conn }).catch(() => {});
         }
@@ -253,6 +268,7 @@ export class AuthDialog {
       // d'hôte à la prochaine tentative).
       this.setConnLocked(true);
     } catch (e) {
+      if (g !== this.gen) return; // erreur d'une tentative périmée
       dlgErr("auth-err", String(e));
       this.setStateText("failed");
     }
@@ -276,8 +292,11 @@ export class AuthDialog {
     this.stopPoll();
     this.pollTimer = setInterval(() => {
       if (!this.authId) return;
+      const g = this.gen;
       void callBg("auth_agent_get", { auth: this.authId, conn: this.conn })
-        .then((r) => this.applySnapshot(r as AuthSnapshot))
+        .then((r) => {
+          if (g === this.gen) this.applySnapshot(r as AuthSnapshot);
+        })
         .catch(() => {});
     }, POLL_MS);
   }

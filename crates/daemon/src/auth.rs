@@ -24,6 +24,7 @@
 
 use anyhow::{Context, Result};
 use serde_json::{json, Value};
+use std::collections::HashMap;
 use std::process::Stdio;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -188,9 +189,15 @@ pub fn driver_usable(driver: &AuthDriver) -> bool {
 /// Exécute `status_argv` hors-TTY avec timeout — sortie bornée,
 /// jamais de stdin (un `login status` ne doit rien lire). Bloquant :
 /// à appeler sous `spawn_blocking`.
-pub fn probe_status(driver: &AuthDriver) -> AuthStatus {
+///
+/// `env` = env du profil agent (`[agents.*].env`, templates déjà
+/// substitués) : `CLAUDE_CONFIG_DIR`, `CODEX_HOME`… déterminent QUEL
+/// compte est sondé — sans elle la sonde lirait le compte par défaut
+/// du démon et validerait le mauvais auth.
+pub fn probe_status(driver: &AuthDriver, env: &HashMap<String, String>) -> AuthStatus {
     let mut cmd = std::process::Command::new(driver.status_argv[0]);
     cmd.args(&driver.status_argv[1..])
+        .envs(env)
         .stdin(std::process::Stdio::null())
         .stdout(std::process::Stdio::piped())
         .stderr(std::process::Stdio::piped());
@@ -376,16 +383,22 @@ impl AuthFlow {
     /// même verrou que le check single-flight — deux `auth_agent_login`
     /// concurrents ne peuvent pas créer deux flux pour un agent.
     /// Renvoie le flux ou l'erreur de spawn.
+    /// `env` = env du profil agent (templates substitués) — le login
+    /// doit écrire les credentials dans le MÊME contexte que les
+    /// sessions du profil (ex. `CLAUDE_CONFIG_DIR`, `CODEX_HOME`).
+    /// Sans elle le CLI écrirait sur le compte par défaut du démon.
     pub fn start(
         id: String,
         agent: String,
         driver: AuthDriver,
+        env: HashMap<String, String>,
         sink: AuthSink,
         status_probe: Arc<dyn Fn() -> AuthStatus + Send + Sync>,
     ) -> Result<Arc<Self>> {
         let argv = driver.login_argv;
         let mut cmd = Command::new(argv[0]);
         cmd.args(&argv[1..])
+            .envs(&env)
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
@@ -913,6 +926,7 @@ mod tests {
             "a-test".into(),
             "claude".into(),
             driver,
+            HashMap::new(),
             sink,
             Arc::new(|| AuthStatus::LoggedIn),
         )
@@ -1029,6 +1043,7 @@ mod tests {
             "a-test".into(),
             "codex".into(),
             driver,
+            HashMap::new(),
             sink,
             Arc::new(|| AuthStatus::LoggedIn),
         )
@@ -1065,6 +1080,7 @@ mod tests {
             "a-test".into(),
             "claude".into(),
             driver,
+            HashMap::new(),
             sink,
             Arc::new(|| AuthStatus::LoggedIn),
         )
@@ -1080,6 +1096,89 @@ mod tests {
             .find(|(k, _)| k == "url")
             .map(|(_, v)| v["url"].as_str().unwrap().to_string());
         assert_eq!(url_ev.as_deref(), Some(long_url.as_str()));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Écrit un script status executable et retourne un driver dont
+    /// status_argv le pointe (login inutilisé — sonde seule).
+    fn status_driver(body: String) -> (AuthDriver, std::path::PathBuf) {
+        let (mut d, dir) = fake_driver("#!/bin/sh\nexit 0\n".into(), LoginMode::PasteCode);
+        let script = dir.join("fake-status.sh");
+        std::fs::write(&script, body).unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        let p: &'static str = Box::leak(script.to_string_lossy().into_owned().into_boxed_str());
+        let sa: &'static [&'static str] = Box::leak(vec![p].into_boxed_slice());
+        d.status_argv = sa;
+        d.status_parse = StatusParse::ClaudeJson;
+        (d, dir)
+    }
+
+    /// L'env du profil détermine QUEL compte la sonde lit : deux
+    /// profils (deux `*_CONFIG_DIR`/`*_HOME` distincts) ne doivent pas
+    /// partager le verdict — sinon le badge et la validation
+    /// confondraient les comptes.
+    #[test]
+    fn probe_status_uses_profile_env() {
+        let (driver, dir) = status_driver(
+            "#!/bin/sh\n\
+             if [ \"$FAKE_CFG\" = \"/profiles/b\" ]; then\n\
+             \x20 echo '{\"loggedIn\":true}'\n\
+             else\n\
+             \x20 echo '{\"loggedIn\":false}'\n\
+             fi\n"
+                .into(),
+        );
+        let mut env_b = HashMap::new();
+        env_b.insert("FAKE_CFG".to_string(), "/profiles/b".to_string());
+        assert_eq!(
+            probe_status(&driver, &env_b),
+            AuthStatus::LoggedIn,
+            "profil B (env dédié) doit être vu connecté"
+        );
+        assert_eq!(
+            probe_status(&driver, &HashMap::new()),
+            AuthStatus::LoggedOut,
+            "sans env du profil, le compte par défaut est déconnecté"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Le process de login reçoit lui aussi l'env du profil : un
+    /// `CLAUDE_CONFIG_DIR` dédié doit voir ses credentials écrits dans
+    /// le bon répertoire — le fake affiche la variable reçue.
+    #[tokio::test]
+    async fn flow_login_receives_profile_env() {
+        let (driver, dir) = fake_driver(
+            "#!/bin/sh\n\
+             echo \"cfg:$FAKE_CFG\"\n\
+             echo 'Login successful'\n"
+                .into(),
+            LoginMode::PasteCode,
+        );
+        let (sink, events) = test_sink();
+        let mut env = HashMap::new();
+        env.insert("FAKE_CFG".to_string(), "/profiles/b".to_string());
+        let flow = AuthFlow::start(
+            "a-test".into(),
+            "claude".into(),
+            driver,
+            env,
+            sink,
+            Arc::new(|| AuthStatus::LoggedIn),
+        )
+        .unwrap();
+        wait_state(&flow, "done").await;
+        let evs = events.lock().unwrap();
+        assert!(
+            evs.iter().any(|(k, v)| {
+                k == "output" && v["text"].as_str().unwrap_or("").contains("cfg:/profiles/b")
+            }),
+            "le login n'a pas reçu l'env du profil : {evs:?}"
+        );
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
