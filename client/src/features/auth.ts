@@ -126,6 +126,7 @@ export class AuthDialog {
     }
     cs.value = opts.conn && conns.includes(opts.conn) ? opts.conn : (conns[0] ?? "");
     this.conn = cs.value;
+    cs.disabled = false; // ré-armé à chaque ouverture (verrou flux)
     cs.onchange = () => {
       this.conn = cs.value;
       void this.probeStatus();
@@ -145,6 +146,7 @@ export class AuthDialog {
   /** Arrêt propre : polling + flux distant annulé si vivant. */
   private teardown() {
     this.stopPoll();
+    this.setConnLocked(false);
     if (this.authId) {
       const id = this.authId;
       // Flux déjà terminal → l'annulation est un no-op côté démon
@@ -217,11 +219,21 @@ export class AuthDialog {
   /** Démarre (ou relance) le flux de login côté démon. */
   private async startFlow() {
     this.resetView();
+    // La connexion est capturée au départ : si l'utilisateur la
+    // change pendant que le RPC est en vol, la réponse appartient à
+    // l'ancienne — on annule le flux orphelin au lieu de l'attacher.
+    const conn = this.conn;
     try {
       const r = (await call("auth_agent_login", {
         agent: this.agent,
-        conn: this.conn,
+        conn,
       })) as AuthSnapshot;
+      if (conn !== this.conn) {
+        if (r.auth) {
+          void call("auth_agent_cancel", { auth: r.auth, conn }).catch(() => {});
+        }
+        return;
+      }
       if (r.supported === false) {
         this.showManual(r.manual ?? "");
         return;
@@ -234,10 +246,20 @@ export class AuthDialog {
       if (r.manual) this.manual = r.manual;
       this.applySnapshot(r);
       this.startPoll();
+      // Le flux appartient à la connexion qui l'a démarré : tant
+      // qu'il vit, input/get/cancel doivent viser le même démon —
+      // le sélecteur est verrouillé (re-déverrouillé à l'état
+      // terminal ou à la fermeture pour permettre un changement
+      // d'hôte à la prochaine tentative).
+      this.setConnLocked(true);
     } catch (e) {
       dlgErr("auth-err", String(e));
       this.setStateText("failed");
     }
+  }
+
+  private setConnLocked(locked: boolean) {
+    ($("auth-conn") as HTMLSelectElement).disabled = locked;
   }
 
   private async cancelFlow(silent = false) {
@@ -271,6 +293,7 @@ export class AuthDialog {
     else if (s.state === "cancelled") {
       this.setStateText("cancelled");
       this.stopPoll();
+      this.setConnLocked(false);
     } else if (s.state) {
       const st = $("auth-state") as HTMLElement;
       st.textContent = t("auth_waiting");
@@ -311,6 +334,7 @@ export class AuthDialog {
       else if (st === "cancelled") {
         this.setStateText("cancelled");
         this.stopPoll();
+        this.setConnLocked(false);
       }
     }
   }
@@ -362,6 +386,7 @@ export class AuthDialog {
 
   private onDone() {
     this.stopPoll();
+    this.setConnLocked(false);
     const st = $("auth-state") as HTMLElement;
     st.textContent = t("auth_done");
     st.dataset.state = "done";
@@ -373,6 +398,7 @@ export class AuthDialog {
 
   private onFailed(detail?: string) {
     this.stopPoll();
+    this.setConnLocked(false);
     const st = $("auth-state") as HTMLElement;
     st.textContent = t("auth_failed");
     st.dataset.state = "failed";

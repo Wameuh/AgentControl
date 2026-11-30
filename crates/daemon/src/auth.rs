@@ -505,6 +505,14 @@ impl AuthFlow {
             .context("write login stdin")?;
         stdin.write_all(b"\n").await?;
         stdin.flush().await?;
+        // `codex login --with-api-key` lit stdin jusqu'à EOF
+        // (read_to_string) : un saut de ligne ne suffit pas, il
+        // attendrait indéfiniment. On ferme stdin pour livrer EOF —
+        // le ChildStdin droppé émet la fermeture côté process.
+        // PasteCode garde stdin ouvert (le CLI peut re-demander).
+        if self.driver.mode == LoginMode::ApiKeyStdin {
+            g.take();
+        }
         Ok(())
     }
 
@@ -573,10 +581,17 @@ impl AuthFlow {
         let mut saw_input_prompt = false;
         while let Some(line) = rx.recv().await {
             *self.last_output.lock().unwrap() = Instant::now();
-            let clean = sanitize_line(&line);
-            if clean.is_empty() {
+            // Deux représentations : `raw` = ligne ANSI-stripée NON
+            // tronquée (détection URL/prompts — une URL OAuth complète
+            // doit survivre entière), `clean` = bornée pour l'affichage
+            // et le tail. L'URL extraite de `raw` est conservée à part
+            // (borne propre 2048) — jamais le `clean` amputé.
+            let raw = strip_ansi(&line);
+            let raw = raw.trim();
+            if raw.is_empty() {
                 continue;
             }
+            let clean = bound(raw, OUT_LINE_MAX).to_string();
             {
                 let mut inner = self.inner.lock().unwrap();
                 inner.tail.push_back(clean.clone());
@@ -587,7 +602,7 @@ impl AuthFlow {
             self.emit("output", json!({"text": clean}));
 
             // URL OAuth → event dédié (cliquable côté client) + état.
-            if let Some(url) = extract_url(&clean) {
+            if let Some(url) = extract_url(raw) {
                 self.inner.lock().unwrap().url = Some(url.clone());
                 self.emit("url", json!({"url": url}));
                 if self.inner.lock().unwrap().state == FlowState::Starting {
@@ -601,7 +616,7 @@ impl AuthFlow {
                 continue;
             }
             {
-                let low = clean.to_lowercase();
+                let low = raw.to_lowercase();
                 if (low.contains("paste code") || low.contains("paste the code"))
                     && !saw_input_prompt
                 {
@@ -706,8 +721,9 @@ where
     }
 }
 
-/// Retire les séquences ANSI et borne la ligne.
-fn sanitize_line(s: &str) -> String {
+/// Retire les séquences ANSI d'une ligne (sans troncature — la borne
+/// d'affichage est appliquée par l'appelant via `bound`).
+fn strip_ansi(s: &str) -> String {
     // ANSI CSI/OSC : ESC [ … letter, ESC ] … BEL/ST.
     let mut out = String::with_capacity(s.len());
     let mut chars = s.chars().peekable();
@@ -736,8 +752,15 @@ fn sanitize_line(s: &str) -> String {
         }
         out.push(c);
     }
-    let t = out.trim();
-    bound(t, OUT_LINE_MAX).to_string()
+    out.trim().to_string()
+}
+
+/// Ligne affichable : ANSI retiré + borne d'affichage. Utilisée par
+/// les tests (la supervision inline `strip_ansi` + `bound` pour
+/// garder l'URL complète hors de la troncature).
+#[cfg(test)]
+fn sanitize_line(s: &str) -> String {
+    bound(strip_ansi(s).trim(), OUT_LINE_MAX).to_string()
 }
 
 /// Extrait la première URL http(s) d'une ligne de sortie.
@@ -923,6 +946,140 @@ mod tests {
         assert!(evs.iter().any(|(k, _)| k == "url"));
         assert!(evs.iter().any(|(k, _)| k == "prompt"));
         assert!(evs.iter().any(|(k, v)| k == "state" && v["state"] == "done"));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Écrit un script exécutable temporaire et fuit son argv en
+    /// 'static (signature du driver) — pattern du test claude.
+    fn fake_driver(body: String, mode: LoginMode) -> (AuthDriver, std::path::PathBuf) {
+        let dir = std::env::temp_dir().join(format!(
+            "ac-auth-test-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let script = dir.join("fake-login.sh");
+        std::fs::write(&script, body).unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        let path: &'static str = Box::leak(
+            script.to_string_lossy().into_owned().into_boxed_str(),
+        );
+        let argv: &'static [&'static str] = Box::leak(vec![path].into_boxed_slice());
+        (
+            AuthDriver {
+                tool: "fake",
+                status_argv: &["true"],
+                login_argv: argv,
+                mode,
+                manual: "manual",
+                status_parse: StatusParse::ClaudeJson,
+            },
+            dir,
+        )
+    }
+
+    fn test_sink() -> (AuthSink, Arc<Mutex<Vec<(String, Value)>>>) {
+        let events = Arc::new(Mutex::new(Vec::<(String, Value)>::new()));
+        let ev = Arc::clone(&events);
+        let sink: AuthSink = Arc::new(move |e| {
+            ev.lock().unwrap().push((e.kind.to_string(), e.fields.clone()));
+        });
+        (sink, events)
+    }
+
+    async fn wait_state(flow: &AuthFlow, want: &str) {
+        let deadline = Instant::now() + Duration::from_secs(10);
+        loop {
+            let st = flow.snapshot()["state"].as_str().unwrap_or("").to_string();
+            if st == want {
+                return;
+            }
+            assert!(
+                Instant::now() < deadline && !TERMINAL_STATES.contains(&st.as_str()),
+                "flow stuck at {st}, wanted {want}"
+            );
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    }
+
+    const TERMINAL_STATES: &[&str] = &["done", "failed", "cancelled"];
+
+    /// Codex `login --with-api-key` lit stdin jusqu'à EOF : le fake
+    /// `cat` ne rend la main qu'à la fermeture — si feed() ne ferme
+    /// pas stdin le flux resterait bloqué (test en échec au deadline).
+    #[tokio::test]
+    async fn flow_codex_api_key_eof() {
+        let (driver, dir) = fake_driver(
+            "#!/bin/sh\n\
+             key=$(cat)\n\
+             echo \"key-len:${#key}\" >&2\n\
+             echo 'Login successful'\n"
+                .into(),
+            LoginMode::ApiKeyStdin,
+        );
+        let (sink, _events) = test_sink();
+        let flow = AuthFlow::start(
+            "a-test".into(),
+            "codex".into(),
+            driver,
+            sink,
+            Arc::new(|| AuthStatus::LoggedIn),
+        )
+        .unwrap();
+        // Le prompt api_key est émis dès le démarrage du flux.
+        wait_state(&flow, "awaiting_input").await;
+        flow.feed("sk-test-key").await.unwrap();
+        wait_state(&flow, "done").await;
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Une URL OAuth dont la ligne dépasse OUT_LINE_MAX doit arriver
+    /// INTACTE dans l'event `url` et le snapshot — la troncature
+    /// n'est que cosmétique (ligne `output`).
+    #[tokio::test]
+    async fn flow_long_url_not_truncated() {
+        let long_url = format!(
+            "https://claude.ai/oauth/authorize?state={}x=1",
+            "a".repeat(500)
+        );
+        assert!(long_url.len() > OUT_LINE_MAX);
+        let (driver, dir) = fake_driver(
+            format!(
+                "#!/bin/sh\n\
+                 echo 'visit: {long_url}'\n\
+                 printf 'Paste code here if prompted > '\n\
+                 read code\n\
+                 echo 'Login successful'\n"
+            ),
+            LoginMode::PasteCode,
+        );
+        let (sink, events) = test_sink();
+        let flow = AuthFlow::start(
+            "a-test".into(),
+            "claude".into(),
+            driver,
+            sink,
+            Arc::new(|| AuthStatus::LoggedIn),
+        )
+        .unwrap();
+        wait_state(&flow, "awaiting_input").await;
+        let snap_url = flow.snapshot()["url"].as_str().unwrap().to_string();
+        assert_eq!(snap_url, long_url);
+        flow.feed("code").await.unwrap();
+        wait_state(&flow, "done").await;
+        let evs = events.lock().unwrap();
+        let url_ev = evs
+            .iter()
+            .find(|(k, _)| k == "url")
+            .map(|(_, v)| v["url"].as_str().unwrap().to_string());
+        assert_eq!(url_ev.as_deref(), Some(long_url.as_str()));
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
