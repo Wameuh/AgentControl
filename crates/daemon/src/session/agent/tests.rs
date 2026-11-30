@@ -246,6 +246,62 @@ for line in sys.stdin:
     script
 }
 
+/// Faux agent dont session/prompt échoue TOUJOURS avec `err_msg`
+/// (erreur JSON-RPC) — couvre la remise en file à la livraison ratée
+/// et le signal `queue_changed` (#403). session/load et session/new
+/// répondent normalement pour permettre le spawn.
+fn fake_agent_prompt_err(dir: &Path, err_msg: &str) -> PathBuf {
+    let script = dir.join("fake-agent-err.py");
+    std::fs::write(
+        &script,
+        format!(
+            r#"import sys, json
+
+def ok(mid, result):
+    print(json.dumps({{"jsonrpc": "2.0", "id": mid, "result": result}}), flush=True)
+
+def err(mid, message):
+    print(json.dumps({{"jsonrpc": "2.0", "id": mid,
+        "error": {{"code": -32000, "message": message}}}}), flush=True)
+
+for line in sys.stdin:
+    line = line.strip()
+    if not line:
+        continue
+    msg = json.loads(line)
+    mid = msg.get("id")
+    method = msg.get("method")
+    params = msg.get("params") or {{}}
+    if mid is None:
+        continue
+    if method == "initialize":
+        ok(mid, {{"protocolVersion": 1,
+                 "agentCapabilities": {{"loadSession": True}}}})
+    elif method == "session/load":
+        ok(mid, {{"sessionId": params.get("sessionId")}})
+    elif method == "session/new":
+        ok(mid, {{"sessionId": "new-native-1"}})
+    elif method == "session/prompt":
+        err(mid, {err_msg:?})
+"#
+        ),
+    )
+    .unwrap();
+    script
+}
+
+/// Kinds du journal (même lecture que `kinds` de session/tests.rs —
+/// dupliquée : les helpers de tests ne sont pas partagés entre
+/// sous-modules).
+fn journal_kinds(dir: &Path) -> Vec<&'static str> {
+    let j = Journal::open(dir).unwrap();
+    j.read_page(dir, None, 200)
+        .unwrap()
+        .iter()
+        .map(|e| e.kind.type_tag())
+        .collect()
+}
+
 fn script_texts(dir: &Path) -> Vec<String> {
     let j = Journal::open(dir).unwrap();
     j.read_page(dir, None, 200)
@@ -576,6 +632,101 @@ async fn model_extras_route_to_set_model() {
             .iter()
             .any(|t| t.contains("unknown") && t.contains("no-such-model")),
         "missing unknown-model error"
+    );
+    s.kill().await;
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// #403 cause 1 : la livraison émet `queue_changed` — le client vide
+/// le bandeau de file sur ce signal, sans dépendre d'une transition
+/// d'état (un tour enchaîné peut ne produire aucun status_changed
+/// visible). Et cause 2, sémantique (a) : un tour qui échoue sur un
+/// kind terminal (auth) ne remet PAS le message en file — il reste
+/// journalisé comme envoyé, la file ne montre plus que l'attente
+/// réelle.
+#[tokio::test]
+async fn queue_delivery_and_terminal_failure() {
+    let Some(py) = python() else {
+        eprintln!("python missing — test skipped");
+        return;
+    };
+    let (s, dir) = tmp_session("qfail-auth", "native-auth");
+    let agent = fake_agent_prompt_err(&dir, "HTTP 401 unauthorized: token expired");
+    let cmd = vec![py, agent.display().to_string()];
+    let ok = s
+        .spawn_agent(
+            &cmd,
+            &Default::default(),
+            Some("native-auth".into()),
+            true,
+            json!([]),
+            None,
+            SpawnHints::default(),
+        )
+        .await
+        .unwrap();
+    assert!(ok && s.is_alive());
+    s.send_prompt("hello", false, false).await.unwrap();
+    tokio::time::sleep(std::time::Duration::from_millis(600)).await;
+    // Kind terminal (auth) : PAS de remise en file — la file est vide,
+    // le message reste journalisé comme un envoi échoué.
+    assert!(s.queue_snapshot().is_empty());
+    assert!(s.error_held());
+    assert_eq!(s.meta_snapshot().last_error.as_ref().unwrap().kind, "auth");
+    let ks = journal_kinds(&dir);
+    // enqueue + pop de livraison = 2 signaux ; pas de ré-enfilement.
+    assert_eq!(
+        ks.iter().filter(|k| **k == "queue_changed").count(),
+        2,
+        "{ks:?}"
+    );
+    assert!(ks.contains(&"user_message"), "{ks:?}");
+    assert!(ks.contains(&"error"), "{ks:?}");
+    s.kill().await;
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// #403 cause 2 : `rate_limit` GARDE la remise en file — le timer de
+/// retry du hold rejoue un vrai tour (ne pas casser le retry qui
+/// dépend de la remise en tête de file).
+#[tokio::test]
+async fn queue_rate_limit_still_requeued() {
+    let Some(py) = python() else {
+        eprintln!("python missing — test skipped");
+        return;
+    };
+    let (s, dir) = tmp_session("qfail-rl", "native-rl");
+    let agent = fake_agent_prompt_err(&dir, "HTTP 429 rate limit exceeded");
+    let cmd = vec![py, agent.display().to_string()];
+    let ok = s
+        .spawn_agent(
+            &cmd,
+            &Default::default(),
+            Some("native-rl".into()),
+            true,
+            json!([]),
+            None,
+            SpawnHints::default(),
+        )
+        .await
+        .unwrap();
+    assert!(ok && s.is_alive());
+    s.send_prompt("retry me", false, false).await.unwrap();
+    tokio::time::sleep(std::time::Duration::from_millis(600)).await;
+    // rate_limit : le message fautif est remis en tête — le retry
+    // programmé le rejouera.
+    assert_eq!(s.queue_snapshot(), vec!["retry me".to_string()]);
+    assert!(s.error_held());
+    assert_eq!(
+        s.meta_snapshot().last_error.as_ref().unwrap().kind,
+        "rate_limit"
+    );
+    let ks = journal_kinds(&dir);
+    // enqueue + pop + ré-enfilement = 3 signaux.
+    assert_eq!(
+        ks.iter().filter(|k| **k == "queue_changed").count(),
+        3,
+        "{ks:?}"
     );
     s.kill().await;
     let _ = std::fs::remove_dir_all(&dir);

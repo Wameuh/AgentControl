@@ -500,13 +500,19 @@ await listen<{ session: string; event: AcEvent }>("session-event", (msg) => {
   if (app.current && session === app.current.id) {
     chat.appendEvent(event, true);
   }
-  // Les events système « message en file » / « steer refusé — remis
-  // en file » / retenue compact changent la file sans status_changed :
-  // le bandeau de file resterait périmé jusqu'au prochain changement
-  // d'état — refresh immédiat, restreint aux textes liés à la file
-  // (un queue_list par event sinon, gratuit mais inutile).
-  if (event.type === "system" && app.current?.id === session
-      && /queue|steer|compact|file/i.test((event.text as string) ?? "")) {
+  // File de prompts : le démon émet `queue_changed` à chaque mutation
+  // (enqueue, pop de livraison, ré-enfilement sur échec, edit/drop/
+  // promote/clear, steer) — le bandeau/panneau se rafraîchit sans
+  // attendre une transition d'état qui peut ne jamais venir (#403 :
+  // « envoyé mais reste affiché dans la file »). Repli pour les vieux
+  // démons sans l'event : les syslines « queue/steer/compact/file »
+  // couvrent les chemins d'enfilement (jamais la livraison — d'où le
+  // signal dédié), restreint aux textes liés à la file (un queue_list
+  // par event sinon, gratuit mais inutile).
+  if (app.current?.id === session &&
+      (event.type === "queue_changed" ||
+       (event.type === "system" &&
+        /queue|steer|compact|file/i.test((event.text as string) ?? "")))) {
     void composer.refreshQueue();
   }
   if (event.type === "status_changed") void sidebar.refresh();

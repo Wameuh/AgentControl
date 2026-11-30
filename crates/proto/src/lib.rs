@@ -167,6 +167,16 @@ pub enum EventKind {
     Steps {
         steps: Vec<SessionStep>,
     },
+    /// La file de prompts a muté : enqueue, pop de livraison,
+    /// ré-enfilement sur échec, edit/drop/promote/clear, steer.
+    /// Signal léger SANS payload — le client recharge la file via
+    /// `queue_list`. Les transitions d'état ne suffisent pas : un pop
+    /// suivi d'un nouveau tour peut ne produire aucun status_changed
+    /// visible → le bandeau de file restait affiché pendant la
+    /// livraison (#403). Journalisé (rejoué au subscribe → resync
+    /// gratuit à la reconnexion) ; l'heuristique sysline côté client
+    /// reste en repli pour les vieux démons.
+    QueueChanged {},
     /// État du run : idle | working | waiting_input | dead
     StatusChanged {
         state: String,
@@ -229,6 +239,7 @@ impl EventKind {
             Self::ConfigOptions { .. } => "config_options",
             Self::UsageUpdate { .. } => "usage_update",
             Self::Steps { .. } => "steps",
+            Self::QueueChanged {} => "queue_changed",
             Self::StatusChanged { .. } => "status_changed",
             Self::Error { .. } => "error",
             Self::System { .. } => "system",
@@ -313,6 +324,7 @@ impl EventKind {
                 .join("\n"),
             Self::ConfigOptions { .. }
             | Self::UsageUpdate { .. }
+            | Self::QueueChanged {}
             | Self::ModeChanged { .. }
             | Self::StatusChanged { .. }
             | Self::PermissionResolved { .. }
