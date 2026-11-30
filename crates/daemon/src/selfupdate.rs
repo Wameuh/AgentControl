@@ -2,8 +2,10 @@
 //! release demandée, remplace le binaire courant (rename atomique —
 //! même FS, pas d'ETXTBSY) puis sort pour que le superviseur
 //! (systemd, supervisord) relance la nouvelle version. Sans
-//! superviseur détecté le binaire est remplacé mais le démon reste
-//! en vie (restart manuel — `restarting:false` dans la réponse).
+//! superviseur détecté, un restarter détaché (`/bin/sh`, session
+//! propre) attend la mort du pid puis exec le nouveau binaire avec
+//! le même argv/env/cwd — l'update reste autonome ; `restarting:false`
+//! n'est renvoyé que si même ce filet échoue (restart manuel).
 
 use anyhow::{bail, Context, Result};
 use serde_json::{json, Value};
@@ -36,8 +38,9 @@ impl Drop for UpdateGuard {
 /// Remplace le binaire courant par celui de la release `version`
 /// (accepte "0.5.0", "v0.5.0", ou "latest"/"" = dernière release
 /// publiée). Bloquant : appeler via `spawn_blocking`. En cas de
-/// succès supervisé, un exit différé est armé — l'appelant reçoit
-/// la réponse avant la mort du process.
+/// succès, un exit différé est armé — l'appelant reçoit la réponse
+/// avant la mort du process ; le redémarrage est assuré par le
+/// superviseur ou, à défaut, par le restarter détaché.
 pub fn self_update(version: &str) -> Result<Value> {
     if UPDATING
         .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
@@ -123,15 +126,34 @@ pub fn self_update(version: &str) -> Result<Value> {
     let _ = std::fs::remove_dir_all(&staging);
     res?;
 
-    let restarting = supervised();
-    if restarting {
-        // Exit différé : la réponse part avant la mort du process. La
-        // sortie saute le cleanup du marqueur pid → le boot suivant
-        // le lit comme un arrêt brutal → reprise auto des sessions.
+    // Trois issues après le swap :
+    // - "supervisor" : un superviseur (systemd, supervisord) relancera
+    //   le process à sa mort — sortie sèche ;
+    // - "helper" : pas de superviseur → restarter détaché armé, il
+    //   attend la mort du pid puis exec le binaire déjà remplacé avec
+    //   le même argv/env/cwd — update autonome sur les installs « à la
+    //   main » ;
+    // - "manual" : même le helper n'a pas pu être armé → le démon
+    //   reste en vie sur l'ancien code, l'appelant doit guider
+    //   l'utilisateur (`restarting:false`).
+    let mut restart = "manual";
+    if supervised() {
         // ⚠ `restarting:true` suppose que le superviseur relance
         // vraiment (supervisord autorestart / systemd Restart≠no) —
         // une unit Restart=no laisserait le démon mort : indétectable
         // de l'intérieur, à assumer.
+        restart = "supervisor";
+    } else {
+        match arm_restart_helper(&exe) {
+            Ok(()) => restart = "helper",
+            Err(e) => tracing::warn!("self-update: restart helper failed: {e:#}"),
+        }
+    }
+    let restarting = restart != "manual";
+    if restarting {
+        // Exit différé : la réponse part avant la mort du process. La
+        // sortie saute le cleanup du marqueur pid → le boot suivant
+        // le lit comme un arrêt brutal → reprise auto des sessions.
         std::thread::spawn(|| {
             std::thread::sleep(std::time::Duration::from_millis(400));
             std::process::exit(0);
@@ -141,7 +163,87 @@ pub fn self_update(version: &str) -> Result<Value> {
         "updated": ver,
         "path": exe.display().to_string(),
         "restarting": restarting,
+        "restart": restart,
     }))
+}
+
+/// Script POSIX du restarter : attend la mort du pid passé en $1 puis
+/// `exec` le binaire ($2) avec les arguments restants ($3… = argv
+/// exact du démon — flags `--bind-http` & co inclus). cwd et
+/// environnement sont hérités du démon via le `Command` spawnant.
+///
+/// Le test de mort gère le zombie : un process mort reste listé
+/// dans /proc tant que son parent ne l'a pas récolté — `kill -0`
+/// répondrait « vivant » et le helper bouclerait jusqu'au timeout
+/// sans jamais relancer. Sur Linux on lit l'état dans
+/// /proc/<pid>/stat (champ après la dernière `)`, insensible aux
+/// parenthèses de comm) ; ailleurs repli sur `kill -0`.
+///
+/// Borné à ~300 itérations (~60 s à `sleep 0.2`, ~300 s si le sleep
+/// fractionnaire n'existe pas) : si le démon ne meurt jamais (helper
+/// armé puis update avorté), le script abandonne au lieu de guetter
+/// indéfiniment — et si le pid est recyclé par un autre process, le
+/// pire cas est un exec refusé par le garde daemon.pid du nouveau
+/// venu, jamais deux démons.
+const RESTART_HELPER_SH: &str = r#"#!/bin/sh
+pid=$1; exe=$2; shift 2
+_ac_alive() {
+    if [ -d /proc ]; then
+        [ -e "/proc/$pid" ] || return 1
+        _st=$(cat "/proc/$pid/stat" 2>/dev/null) || return 1
+        _rest=${_st##*) }
+        [ "${_rest%% *}" = "Z" ] && return 1
+        return 0
+    fi
+    kill -0 "$pid" 2>/dev/null
+}
+_ac_i=0
+while _ac_alive; do
+    _ac_i=$((_ac_i + 1))
+    [ "$_ac_i" -ge 300 ] && exit 0
+    sleep 0.2 2>/dev/null || sleep 1
+done
+exec "$exe" "$@"
+"#;
+
+/// Arme le redémarrage autonome : `/bin/sh -c SCRIPT ac-restart <pid>
+/// <exe> <argv du démon…>` détaché (session propre via setsid —
+/// survit à la mort du démon et aux kills de groupe, ex. SIGHUP du
+/// terminal). Volontairement un script shell et non un sous-mode du
+/// binaire : à l'exécution le chemin `exe` porte déjà la NOUVELLE
+/// version — un downgrade vers une release sans le sous-mode
+/// laisserait le helper muet et le démon mort.
+///
+/// Arguments passés en paramètres positionnels (`$1`, `$2`, `$@`)
+/// → aucun quoting à gérer côté Rust. stderr hérité : une erreur
+/// d'exec reste visible là où le démon écrivait.
+fn arm_restart_helper(exe: &Path) -> Result<()> {
+    let pid = std::process::id().to_string();
+    let mut cmd = std::process::Command::new("/bin/sh");
+    cmd.arg("-c")
+        .arg(RESTART_HELPER_SH)
+        .arg("ac-restart")
+        .arg(&pid)
+        .arg(exe)
+        .args(std::env::args_os().skip(1))
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::inherit());
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::CommandExt;
+        // setsid : le helper devient leader de sa session — ni le
+        // SIGHUP du terminal ni un kill du groupe du démon ne
+        // l'emportent. Échec non bloquant : orphelin vers init suffit.
+        unsafe {
+            cmd.pre_exec(|| {
+                let _ = libc::setsid();
+                Ok(())
+            });
+        }
+    }
+    cmd.spawn().context("spawning restart helper")?;
+    Ok(())
 }
 
 /// Rattrapage au boot (item #289) : le swap des binaires livrés de
@@ -336,8 +438,9 @@ fn valid_version(v: &str) -> bool {
 
 /// Vrai si un superviseur relancera le process à sa mort :
 /// supervisord (SUPERVISOR_PROCESS_NAME) ou systemd
-/// (INVOCATION_ID / JOURNAL_STREAM).
-fn supervised() -> bool {
+/// (INVOCATION_ID / JOURNAL_STREAM). Exposé dans daemon_status pour
+/// la visibilité côté client.
+pub(crate) fn supervised() -> bool {
     ["SUPERVISOR_PROCESS_NAME", "INVOCATION_ID", "JOURNAL_STREAM"]
         .iter()
         .any(|k| std::env::var_os(k).is_some())
@@ -805,6 +908,56 @@ mod tests {
             );
         }
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// Le restarter détaché attend la mort du pid puis exec la cible
+    /// avec les arguments — bout en bout sur le vrai script shell.
+    #[cfg(unix)]
+    #[test]
+    fn restart_helper_exec_apres_mort_du_pid() {
+        use std::process::{Command, Stdio};
+        let marker = std::env::temp_dir().join(format!(
+            "ac-rh-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        // « Ancien démon » : un sleep tué après l'armement du helper.
+        let mut old = Command::new("sleep").arg("30").spawn().unwrap();
+        let pid = old.id().to_string();
+        // « Nouveau binaire » : /bin/sh -c 'echo ok > marker arg…'.
+        let script = format!("echo ok > {}", marker.display());
+        let mut helper = Command::new("/bin/sh")
+            .arg("-c")
+            .arg(RESTART_HELPER_SH)
+            .arg("ac-restart")
+            .arg(&pid)
+            .arg("/bin/sh")
+            .arg("-c")
+            .arg(&script)
+            .arg("extra-arg")
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .unwrap();
+        // Laisse la boucle de polling s'installer, puis tue le « démon ».
+        std::thread::sleep(std::time::Duration::from_millis(400));
+        old.kill().unwrap();
+        old.wait().unwrap();
+        // Le helper doit exec la cible : polling 0,2 s + spawn → marge.
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        while !marker.exists() && std::time::Instant::now() < deadline {
+            std::thread::sleep(std::time::Duration::from_millis(100));
+        }
+        assert!(
+            marker.exists(),
+            "restart helper n'a pas exec la cible après la mort du pid"
+        );
+        let _ = helper.wait();
+        let _ = std::fs::remove_file(&marker);
     }
 
     #[test]

@@ -21,6 +21,12 @@ impl Daemon {
             // démon plus vieux répondrait `parse: unknown variant`
             // avec id=0, droppé par le routage client → 60 s muet.
             "self_update": true,
+            // Vrai si un superviseur (systemd/supervisord) relancera
+            // le démon à sa mort — informatif : l'auto-update sait
+            // désormais se passer de superviseur (restarter détaché,
+            // selfupdate.rs), le client peut prévenir ou proposer
+            // l'installation d'une unit.
+            "supervised": crate::selfupdate::supervised(),
             // Idem pour ReqKind::FirstPost (bouton « premier post »).
             "first_post": true,
             // Même gate capacité : ReqKind::TermOpen connu →
