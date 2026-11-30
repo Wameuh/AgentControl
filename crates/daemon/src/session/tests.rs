@@ -553,6 +553,39 @@ async fn compact_setcfg_hot() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// #403 : chaque mutation de la file émet `queue_changed` — le client
+/// rafraîchit le bandeau/panneau sur ce signal, sans dépendre d'une
+/// transition d'état qui peut ne jamais venir (pop suivi d'un tour
+/// enchaîné, steer en vol…). Couvre enqueue, edit, promote, remove,
+/// clear ; les index invalides n'émettent rien.
+#[test]
+fn queue_changed_on_mutations() {
+    let (s, dir) = tmp_session("qchanged");
+    s.enqueue_prompt("m1", false, PromptSrc::User);
+    s.enqueue_prompt("m2", false, PromptSrc::User);
+    // Index invalides → pas de mutation, pas de signal.
+    assert!(!s.queue_edit(9, "x"));
+    assert!(!s.queue_remove(9));
+    assert!(!s.queue_promote(9));
+    assert_eq!(s.clear_queue(), 2); // vidé → 1 signal de plus
+                                    // clear sur file vide → rien à signaler.
+    assert_eq!(s.clear_queue(), 0);
+    let count = || {
+        kinds(&dir)
+            .iter()
+            .filter(|k| **k == "queue_changed")
+            .count()
+    };
+    assert_eq!(count(), 3, "{:?}", kinds(&dir));
+    s.enqueue_prompt("m3", false, PromptSrc::User);
+    assert!(s.queue_edit(0, "m3-edit"));
+    assert!(s.queue_promote(0));
+    assert!(s.queue_remove(0));
+    // 2 enqueue + clear + m3 + edit + promote + remove = 7
+    assert_eq!(count(), 7, "{:?}", kinds(&dir));
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 /// Classification des échecs session/prompt — pilote le retry :
 /// auth > quota > rate_limit > model > other.
 #[test]

@@ -225,6 +225,15 @@ export class EventRenderer {
         d.hidden = true;
         return d;
       }
+      case "queue_changed": {
+        // Mutation de la file de prompts — signal interne : le
+        // bandeau/panneau est rafraîchi en amont (main.ts →
+        // refreshQueue). Sysline masquée comme steps/usage_update :
+        // conservation du tracking par seq sans bruit dans le chat.
+        const d = mkEv("sysline", ev.seq);
+        d.hidden = true;
+        return d;
+      }
       case "steps": {
         // Étapes de tâche (skill ac-steps) : état interne — le panneau
         // est alimenté en amont (main.ts) et la reconstruction passe

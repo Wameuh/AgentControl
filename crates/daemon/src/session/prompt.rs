@@ -670,6 +670,19 @@ impl Session {
         self.enqueue_prompt(text, front, PromptSrc::User);
     }
 
+    /// Signal de mutation de la file pour les clients abonnés — émis à
+    /// CHAQUE mutation de `prompt_queue` (enqueue, pop de livraison,
+    /// ré-enfilement, edit/drop/promote/clear, steer). Les transitions
+    /// d'état ne suffisent pas : un pop suivi d'un nouveau tour peut ne
+    /// produire aucun `status_changed` visible (flicker working→idle→
+    /// working en microsecondes, ou steer en vol qui maintient
+    /// `active_prompts`) → le bandeau de file restait affiché pendant
+    /// la livraison du message (#403). Journalisé : rejoué au subscribe
+    /// → resync gratuit à la reconnexion.
+    fn emit_queue_changed(&self) {
+        self.emit(EventKind::QueueChanged {});
+    }
+
     /// push + busy.swap sous le lock de la file : sérialisé avec le
     /// pop/store du runner → aucun message coincé entre les deux.
     /// Retourne vrai si un runner existe déjà.
@@ -684,13 +697,17 @@ impl Session {
         if self.is_waking() {
             self.arm_wake_pending();
         }
-        let mut q = self.prompt_queue.lock().unwrap();
-        if front {
-            q.push_front((text.to_string(), src));
-        } else {
-            q.push_back((text.to_string(), src));
-        }
-        self.busy.swap(true, Ordering::SeqCst)
+        let already = {
+            let mut q = self.prompt_queue.lock().unwrap();
+            if front {
+                q.push_front((text.to_string(), src));
+            } else {
+                q.push_back((text.to_string(), src));
+            }
+            self.busy.swap(true, Ordering::SeqCst)
+        };
+        self.emit_queue_changed();
+        already
     }
 
     /// Lance le drain en tâche de fond (le runner libère `busy` à file
@@ -757,6 +774,10 @@ impl Session {
                     }
                 }
             };
+            // Livraison = mutation (pop + purge auto éventuelle) : le
+            // bandeau de file doit se vider même si le tour suivant ne
+            // produit aucune transition d'état visible (#403).
+            self.emit_queue_changed();
             if src == PromptSrc::User {
                 self.emit(EventKind::UserMessage {
                     text: next.clone(),
@@ -780,14 +801,24 @@ impl Session {
                             text: "compact done — command failed".into(),
                         });
                     }
-                    // Le prompt fautif retourne en tête de file :
-                    // le retry rate_limit rejoue alors un vrai tour
-                    // qui solde l'erreur au succès (sinon la retenue
-                    // retomberait sur une file vide → « error » collant
-                    // sans issue). Le src User devient UserJournaled —
-                    // le user_message est déjà dans le journal, un
-                    // second emit au drain le dupliquerait.
-                    {
+                    // Re-enfilement à la livraison ratée : SEULEMENT si
+                    // la file a une chance d'être retentée — kind
+                    // `rate_limit` (le timer de retry du hold rejoue un
+                    // vrai tour qui solde l'erreur au succès, sinon la
+                    // retenue retomberait sur une file vide → « error »
+                    // collant sans issue) ou agent mort (le respawn
+                    // drainera). Pour les kinds sans retry auto
+                    // (auth/model/quota/other) repousser le message en
+                    // tête le laissait affiché « en file » alors qu'il
+                    // était déjà journalisé comme envoyé — le
+                    // symptôme « envoyé mais reste dans la file »
+                    // (#403, sémantique (a) : le message reste
+                    // journalisé comme un envoi échoué, l'utilisateur
+                    // décide — forced send, set_model, resume). Quand
+                    // il est remis en file, son src User devient
+                    // UserJournaled : le user_message est déjà dans le
+                    // journal, un second emit au drain le dupliquerait.
+                    if kind == "rate_limit" || !self.is_alive() {
                         let src2 = if src == PromptSrc::User {
                             PromptSrc::UserJournaled
                         } else {
@@ -797,6 +828,7 @@ impl Session {
                             .lock()
                             .unwrap()
                             .push_front((next.clone(), src2));
+                        self.emit_queue_changed();
                     }
                     // Retenue d'erreur : suspendre la livraison (busy
                     // conservé comme pour compact) plutôt qu'enchaîner
@@ -982,6 +1014,7 @@ impl Session {
     pub fn clear_queue(&self) -> usize {
         let n = self.prompt_queue.lock().unwrap().drain(..).count();
         if n > 0 {
+            self.emit_queue_changed();
             self.emit(EventKind::System {
                 text: format!("{n} queued message(s) cancelled"),
             });
@@ -1000,35 +1033,51 @@ impl Session {
     }
 
     pub fn queue_edit(&self, idx: usize, text: &str) -> bool {
-        let mut q = self.prompt_queue.lock().unwrap();
-        if let Some(slot) = q.get_mut(idx) {
-            slot.0 = text.to_string();
-            // Le texte livré différera du user_message déjà journalisé
-            // (steer refusé) : le drain réémettra la version finale.
-            if slot.1 == PromptSrc::UserJournaled {
-                slot.1 = PromptSrc::User;
+        let ok = {
+            let mut q = self.prompt_queue.lock().unwrap();
+            if let Some(slot) = q.get_mut(idx) {
+                slot.0 = text.to_string();
+                // Le texte livré différera du user_message déjà journalisé
+                // (steer refusé) : le drain réémettra la version finale.
+                if slot.1 == PromptSrc::UserJournaled {
+                    slot.1 = PromptSrc::User;
+                }
+                true
+            } else {
+                false
             }
-            true
-        } else {
-            false
+        };
+        if ok {
+            self.emit_queue_changed();
         }
+        ok
     }
 
     pub fn queue_remove(&self, idx: usize) -> bool {
-        self.prompt_queue.lock().unwrap().remove(idx).is_some()
+        let ok = self.prompt_queue.lock().unwrap().remove(idx).is_some();
+        if ok {
+            self.emit_queue_changed();
+        }
+        ok
     }
 
     /// Passe en tête de file — combiné au cancel serveur = envoi forcé
     /// (contrairement à clear_queue, le reste de la file est préservé).
     pub fn queue_promote(&self, idx: usize) -> bool {
-        let mut q = self.prompt_queue.lock().unwrap();
-        match q.remove(idx) {
-            Some(t) => {
-                q.push_front(t);
-                true
+        let ok = {
+            let mut q = self.prompt_queue.lock().unwrap();
+            match q.remove(idx) {
+                Some(t) => {
+                    q.push_front(t);
+                    true
+                }
+                None => false,
             }
-            None => false,
+        };
+        if ok {
+            self.emit_queue_changed();
         }
+        ok
     }
 
     /// Promotion « steer » d'une entrée de file : la retire puis tente
@@ -1076,6 +1125,7 @@ impl Session {
                 None => return SteerOutcome::Gone,
             }
         };
+        self.emit_queue_changed();
         // Session libre (busy faux ⇒ file vide et aucun tour) : le steer
         // n'a pas d'objet — remise en file et drain relancé = livraison
         // immédiate par le chemin normal.
@@ -1093,6 +1143,7 @@ impl Session {
                 // busy posé sous le lock de la file.
                 self.busy.store(true, Ordering::SeqCst);
             }
+            self.emit_queue_changed();
             self.spawn_drain();
             return SteerOutcome::Sent;
         }
@@ -1108,6 +1159,8 @@ impl Session {
             let mut q = self.prompt_queue.lock().unwrap();
             let at = idx.min(q.len());
             q.insert(at, (text, src));
+            drop(q);
+            self.emit_queue_changed();
             return SteerOutcome::Held("compact");
         }
         // Génération capturée AVANT le spawn : une tâche schedulée après
@@ -1192,6 +1245,7 @@ impl Session {
                         q.insert(at, (text.clone(), src2));
                         s.busy.swap(true, Ordering::SeqCst)
                     };
+                    s.emit_queue_changed();
                     // ack APRÈS la réinsertion : la file renvoyée avec
                     // « requeued » contient déjà l'entrée restaurée.
                     let _ = ack_tx.send(Some(format!("{e}")));
