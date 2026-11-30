@@ -252,13 +252,15 @@ export class ConnView {
    *  timeout de 60 s pour rien. Le flag est immune à la numérotation
    *  de release (contrairement à un seuil de version codé en dur). */
   private async tryDaemonSelfUpdate(
-    conn: string, lv: string,
+    conn: string, dv: string, lv: string,
   ): Promise<boolean> {
     try {
-      const r = await call<{ restarting?: boolean }>(
+      const r = await call<{ restarting?: boolean; path?: string }>(
         "update_daemon", { conn, version: lv });
       if (r?.restarting) notify("success", t("dupdate_self_ok", { lv }));
-      else notify("warn", t("dupdate_self_manual", { lv }));
+      else notify("warn", t("dupdate_self_manual", {
+        lv, dv, path: r?.path || "?",
+      }));
       return true;
     } catch (e) {
       const msg = String(e);
@@ -454,11 +456,11 @@ export class ConnView {
               t("updating_daemon", { dv, lv }) + " — " + host, SELF_STEPS,
             );
             this.daemonStep("send");
-            selfDone = await this.tryDaemonSelfUpdate(conn, lv);
+            selfDone = await this.tryDaemonSelfUpdate(conn, dv, lv);
             if (selfDone) {
-              // Le démon sort sous son superviseur : la reconnexion est
-              // gérée par le backoff — la note l'explique, court délai
-              // pour laisser lire l'étape "restart" puis fermer.
+              // Le démon sort (superviseur ou restarter détaché) : la
+              // reconnexion est gérée par le backoff — la note
+              // l'explique, court délai pour lire "restart" puis fermer.
               this.daemonStep("restart");
               await new Promise((r) => setTimeout(r, 1200));
             }

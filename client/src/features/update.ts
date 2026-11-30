@@ -338,12 +338,15 @@ export async function performDaemonUpdate(o: {
         updated?: string;
         restarting?: boolean;
         noop?: boolean;
+        path?: string;
       }>("update_daemon", { conn: o.conn, version: o.target });
       if (r?.noop) notify("info", t("update_uptodate", { v: o.target }));
       else if (r?.restarting) {
         notify("success", t("dupdate_self_ok", { lv: o.target }));
       } else {
-        notify("warn", t("dupdate_self_manual", { lv: o.target }));
+        notify("warn", t("dupdate_self_manual", {
+          lv: o.target, dv: o.current, path: r?.path || "?",
+        }));
       }
     } catch (e) {
       const msg = String(e);
