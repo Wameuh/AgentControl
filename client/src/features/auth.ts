@@ -186,7 +186,7 @@ export class AuthDialog {
     $("auth-failed").hidden = true;
     $("auth-retry").hidden = true;
     $("auth-cancel-flow").hidden = true;
-    $("auth-resume").hidden = !this.sessionId;
+    $("auth-resume").hidden = true; // révélé par onDone seulement
     ($("auth-submit") as HTMLButtonElement).disabled = false;
     const st = $("auth-state") as HTMLElement;
     st.textContent = t("auth_waiting");
@@ -343,7 +343,9 @@ export class AuthDialog {
       return;
     }
     if (kind === "prompt") {
-      this.showInput(String(v.kind ?? v.prompt ?? "code"));
+      // Le type de saisie est dans `prompt` ("code"|"api_key") —
+      // `kind` vaut toujours la chaîne de frame "prompt".
+      this.showInput(String(v.prompt ?? "code"));
       return;
     }
     if (kind === "state") {
@@ -422,6 +424,11 @@ export class AuthDialog {
     st.textContent = t("auth_failed");
     st.dataset.state = "failed";
     $("auth-failed").hidden = false;
+    // onFailed peut être rejouée (push + polling) — une seule ligne
+    // de détail.
+    ($("auth-failed") as HTMLElement)
+      .querySelectorAll(".auth-fail-detail")
+      .forEach((n) => n.remove());
     if (detail) {
       const d = document.createElement("div");
       d.className = "auth-line auth-fail-detail";
