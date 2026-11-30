@@ -194,8 +194,11 @@ fn fake_driver(body: String, mode: LoginMode) -> (AuthDriver, std::path::PathBuf
     )
 }
 
-fn test_sink() -> (AuthSink, Arc<Mutex<Vec<(String, Value)>>>) {
-    let events = Arc::new(Mutex::new(Vec::<(String, Value)>::new()));
+/// Events collectés par le sink de test.
+type TestEvents = Arc<Mutex<Vec<(String, Value)>>>;
+
+fn test_sink() -> (AuthSink, TestEvents) {
+    let events: TestEvents = Arc::new(Mutex::new(Vec::new()));
     let ev = Arc::clone(&events);
     let sink: AuthSink = Arc::new(move |e| {
         ev.lock()

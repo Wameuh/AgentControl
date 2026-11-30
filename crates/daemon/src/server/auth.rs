@@ -24,6 +24,10 @@ pub(crate) const AUTH_CACHE_TTL_SECS: i64 = 600;
 
 pub(crate) type AuthCache = HashMap<String, (Option<bool>, i64)>;
 
+/// (nom du profil, commandes candidates, env brute) collectée pour
+/// le refresh des badges — alias pour lisibilité/clippy.
+type AgentAuthRow = (String, Vec<Vec<String>>, HashMap<String, String>);
+
 impl Daemon {
     /// `AuthAgentStatus` : sonde bornée du statut d'auth de l'agent.
     /// Réponse `{agent, supported, tool?, usable?, logged_in?,
@@ -311,7 +315,7 @@ impl Daemon {
         }
         let d = Arc::clone(self);
         tokio::spawn(async move {
-            let agents: Vec<(String, Vec<Vec<String>>, HashMap<String, String>)> = {
+            let agents: Vec<AgentAuthRow> = {
                 let map = d.agents.read().await;
                 map.iter()
                     .map(|(k, a)| (k.clone(), a.commands.clone(), a.env.clone()))
