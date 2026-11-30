@@ -238,7 +238,9 @@ fn login_shell() -> Option<String> {
 /// `EXIT_GRACE` (shell qui ignore SIGHUP, stdio détaché) → kill + wait.
 /// Le lock n'est tenu qu'un appel à la fois : `Drop` peut s'intercaler
 /// pour son `kill()` sans attendre la fin de la grâce.
-fn reap(child: &std::sync::Mutex<Box<dyn portable_pty::Child + Send + Sync>>) -> Option<i64> {
+pub(crate) fn reap(
+    child: &std::sync::Mutex<Box<dyn portable_pty::Child + Send + Sync>>,
+) -> Option<i64> {
     let t0 = std::time::Instant::now();
     loop {
         {
