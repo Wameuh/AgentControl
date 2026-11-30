@@ -1716,6 +1716,59 @@ pub enum ReqKind {
     /// futur panneau client. Extension additive : démons anciens →
     /// erreur « req inconnue ».
     ReviewQueueStatus {},
+    /// Santé d'auth d'un profil agent sur l'hôte du démon : sonde la
+    /// commande de statut du driver (`claude auth status --json`,
+    /// `codex login status`…) avec un timeout borné. Réponse :
+    /// `{agent, supported, tool?, logged_in?, detail?, manual?,
+    /// checked_at}` — `supported:false` + `manual` quand aucun driver
+    /// ne pilote ce CLI (repli : la commande exacte à taper dans le
+    /// terminal intégré). `logged_in` null = sonde muette (CLI absent
+    /// ou sortie imprévisible). Jamais de secret dans la réponse.
+    /// Extension additive : démons anciens → erreur « req inconnue ».
+    AuthAgentStatus {
+        agent: String,
+    },
+    /// Démarre un flux de login guidé pour un profil agent (item #402)
+    /// — le credential vit sur l'hôte du démon, strictement comme un
+    /// login manuel. Réponse immédiate : `{auth, agent, supported,
+    /// mode?, manual?}` — `supported:false` = rien de pilotable, le
+    /// client affiche `manual`. Ensuite le flux pousse des frames
+    /// `{push:"auth_event", auth, kind, …}` sur la connexion
+    /// demandeuse : `output` (ligne stdout/stderr assainie), `url`
+    /// (URL OAuth à ouvrir côté client), `prompt` (saisie attendue :
+    /// `code`|`api_key`), `state` (`done`|`failed`|`cancelled`,
+    /// `detail?`). `method` optionnel : "oauth" | "api_key" (pilote
+    /// le choix quand le driver expose plusieurs voies — codex).
+    /// Un seul flux vivant par agent : un second start répond
+    /// `already_running` avec l'id du flux existant.
+    /// Extension additive : démons anciens → erreur « req inconnue ».
+    AuthAgentLogin {
+        agent: String,
+        #[serde(default)]
+        method: Option<String>,
+    },
+    /// Soumet une saisie au flux d'auth (`auth` = id du start). Pour
+    /// claude : le code OAuth collé depuis le navigateur ; pour codex
+    /// : la clé API. La valeur n'est JAMAIS journalisée (ni journal
+    /// session, ni log démon) — elle part directement sur le stdin du
+    /// process de login. Réponse `{state}` = état après soumission.
+    /// Extension additive : démons anciens → erreur « req inconnue ».
+    AuthAgentInput {
+        auth: String,
+        input: String,
+    },
+    /// Instantané d'un flux d'auth (reconnexion / sondage) :
+    /// `{auth, agent, state, url?, prompt?, detail?, manual?}`.
+    /// Extension additive : démons anciens → erreur « req inconnue ».
+    AuthAgentGet {
+        auth: String,
+    },
+    /// Annule un flux d'auth (tue le process de login). Réponse
+    /// `{ok}`. Extension additive : démons anciens → erreur
+    /// « req inconnue ».
+    AuthAgentCancel {
+        auth: String,
+    },
     /// Lecture/édition à chaud de la config `review_queue`
     /// (section `[review_queue]` de config.toml — même mécanique que
     /// `OrchestratorConfig`) : `patch` absent = get → `{config,
@@ -1848,6 +1901,11 @@ impl ReqKind {
             Self::ReviewQueueStatus {} => "review_queue_status",
             Self::ReviewQueueConfig { .. } => "review_queue_config",
             Self::ReviewQueueReap {} => "review_queue_reap",
+            Self::AuthAgentStatus { .. } => "auth_agent_status",
+            Self::AuthAgentLogin { .. } => "auth_agent_login",
+            Self::AuthAgentInput { .. } => "auth_agent_input",
+            Self::AuthAgentGet { .. } => "auth_agent_get",
+            Self::AuthAgentCancel { .. } => "auth_agent_cancel",
         }
     }
 }

@@ -11,7 +11,7 @@ import "./mesh-bg.ts";
 import { invoke, listen, isWeb } from "./core/bridge";
 import { $, logUi, notify, copyText } from "./core/dom";
 import { app } from "./core/state";
-import { initRpc } from "./core/rpc";
+import { call, initRpc } from "./core/rpc";
 import { initModalGuard } from "./core/modal";
 import { connKeyOf, connLabel } from "./core/conn";
 import {
@@ -47,6 +47,7 @@ import { initFusionDialog, openFusion } from "./features/fusion-dialog";
 import { GroupStore } from "./features/groups";
 import { NewSessionDialog } from "./features/new-session";
 import { AgentCapsDialog } from "./features/agentcaps";
+import { AuthDialog } from "./features/auth";
 import { ConnectionManager } from "./features/connections";
 import { ConnView } from "./features/conn-view";
 import { EventRenderer } from "./features/event-renderers";
@@ -177,6 +178,7 @@ const term = new TermPanel();
 const connView = new ConnView();
 const newSess = new NewSessionDialog();
 const agentCaps = new AgentCapsDialog();
+const authDialog = new AuthDialog();
 const settings = new SettingsPanel();
 const tts = new Tts();
 const comps = new ComponentsPanel();
@@ -227,6 +229,7 @@ chat.bind(renderer, {
   pinCapable: (c) => conns.cap(c)?.pinned === true,
   stepsCapable: (c) => conns.cap(c)?.steps === true,
   capsCapable: (c) => conns.cap(c)?.agent_caps === true,
+  authCapable: (c) => conns.cap(c)?.auth_agents === true,
   pinsMark: (el) => pins.markNode(el),
   afterHeader: () => renderSessionBar(),
 });
@@ -300,6 +303,9 @@ settings.tts = tts;
 composer.bindAttachCapable((c) => conns.cap(c ?? "default")?.files === true);
 composer.bindQueueSteerCapable((c) => conns.cap(c ?? "default")?.queue_steer === true);
 composer.bindQueueClearCapable((c) => conns.cap(c ?? "default")?.queue_clear === true);
+// Bouton « Ré-authentifier » du header (error:auth — item #402).
+composer.bindOpenAuth((o) => authDialog.open(o));
+authDialog.init();
 conns.bind({
   refresh: () => sidebar.refresh(),
   reopenIfConn: (c) => chat.reopenIfConn(c),
@@ -399,6 +405,18 @@ newSess.openSession = (id, conn) => {
 };
 newSess.knownConns = () => conns.knownConns();
 agentCaps.knownConns = () => conns.knownConns();
+// Point d'entrée secondaire (item #402) : bouton « auth » de chaque
+// carte agent du dialogue capacités — le dialogue guidé sonde le
+// statut puis lance le flux de login sur la conn de la carte.
+agentCaps.openAuth = (agent, conn) =>
+  authDialog.open({ conn, agent });
+authDialog.knownConns = () => conns.knownConns();
+// Après un login validé, « Reprendre la session » refait le chemin
+// du bouton Reprendre : resume_session puis réouverture du journal.
+authDialog.resumeSession = async (id) => {
+  await call("resume_session", { session: id });
+  await chat.open(id);
+};
 groups.refresh = () => void sidebar.refresh();
 groups.deleteSession = (s) => sidebar.deleteSessionNow(s);
 files.bind({ sysline: (txt, ic) => chat.sysline(txt, ic) });
@@ -611,6 +629,9 @@ initSessionSheet({
   firstPostCapable: (c) => conns.cap(c)?.first_post === true,
   pinCapable: (c) => conns.cap(c)?.pinned === true,
   stepsCapable: (c) => conns.cap(c)?.steps === true,
+  authCapable: (c) => conns.cap(c)?.auth_agents === true,
+  openAuth: (s) =>
+    authDialog.open({ conn: s.conn, agent: s.agent, sessionId: s.id }),
   onRenamed: () => { chat.setChatTitle(); void sidebar.refresh(); },
   refreshSidebar: () => void sidebar.refresh(),
 });

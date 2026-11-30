@@ -3,6 +3,8 @@
 //! domaine : sessions.rs (cycle de vie des sessions), files.rs (workspace
 //! + blobs), peers.rs (agent↔agent), prs.rs (registre PR), misc.rs.
 
+/// Handlers RPC `auth_agent_*` — auth guidée des agents (item #402).
+pub(crate) mod auth;
 /// Auto-découverte des adaptateurs ACP connus sur le PATH
 /// (`via:auto` dans list_agents — item #261).
 pub(crate) mod agents_auto;
@@ -376,6 +378,19 @@ pub struct Daemon {
     /// ce moment, et un `send_replace` (token_rotate) révoque toutes
     /// les conns TCP ouvertes. Unix/WS n'y souscrivent pas.
     pub tcp_token: watch::Sender<std::sync::Arc<str>>,
+    /// Flux de login guidé en cours / récemment terminés (item #402,
+    /// auth.rs) — globaux au démon : l'auth vit sur SON hôte, pas dans
+    /// une session. Map bornée par TTL/idle côté flux + GC 2 min des
+    /// terminaux.
+    pub auth_flows: std::sync::Mutex<HashMap<String, Arc<crate::auth::AuthFlow>>>,
+    /// Dernier statut d'auth sondé par agent `(logged_in, checked_at)`
+    /// — badge « auth expirée » de list_agents ; sondes en tâche de
+    /// fond (AUTH_CACHE_TTL_SECS), jamais dans le chemin de lecture.
+    pub auth_status_cache: std::sync::Mutex<auth::AuthCache>,
+    /// Garde « un refresh auth en cours » pour auth_status_refresh —
+    /// list_agents est appelé souvent, on ne veut pas empiler les
+    /// sondes `auth status` des agents.
+    pub auth_refresh_running: std::sync::atomic::AtomicBool,
 }
 
 impl Daemon {
@@ -501,6 +516,9 @@ impl Daemon {
             catalogues,
             provision_skills,
             tcp_token: watch::channel(tcp_token).0,
+            auth_flows: std::sync::Mutex::new(HashMap::new()),
+            auth_status_cache: std::sync::Mutex::new(HashMap::new()),
+            auth_refresh_running: std::sync::atomic::AtomicBool::new(false),
         });
         d.pr_verify.spawn_worker();
         let mut resumable = Vec::new();
@@ -980,6 +998,20 @@ impl Daemon {
             ReqKind::UpdateDaemon { version } => self.h_update_daemon(version).await,
             ReqKind::TokenRotate => self.h_token_rotate().await,
             ReqKind::ListAgents => self.h_list_agents().await,
+            // Auth guidée (item #402) : `auth_agent_login` est routé
+            // inline dans serve_conn (outbox requis pour pousser
+            // `auth_event`) ; ce bras couvre les autres chemins
+            // (one-shot /rpc) — le flux tourne alors sans sink, le
+            // client suit par auth_get.
+            ReqKind::AuthAgentLogin { agent, method } => {
+                self.h_auth_agent_login(agent, method, None).await
+            }
+            ReqKind::AuthAgentStatus { agent } => self.h_auth_agent_status(agent).await,
+            ReqKind::AuthAgentInput { auth, input } => {
+                self.h_auth_agent_input(auth, input).await
+            }
+            ReqKind::AuthAgentGet { auth } => self.h_auth_agent_get(auth).await,
+            ReqKind::AuthAgentCancel { auth } => self.h_auth_agent_cancel(auth).await,
             ReqKind::ModelCosts { agent } => self.h_model_costs(agent).await,
             ReqKind::RefreshAgentCaps { agent } => self.h_refresh_agent_caps(agent).await,
             ReqKind::InstallAgentAdapter { agent } => self.h_install_agent_adapter(agent).await,
@@ -1617,6 +1649,15 @@ impl Daemon {
                     if let Some(resp) =
                         self.h_dir_watch(&mut dir_watches, &req, &outbox).await
                     {
+                        Self::send_resp(&outbox, &resp)?;
+                        continue;
+                    }
+                    // Auth guidée (item #402) : `auth_agent_login` a
+                    // besoin de l'outbox de CETTE connexion pour pousser
+                    // `auth_event` — traité inline comme le
+                    // terminal/dir_watch (le single-flight par agent
+                    // reste atomique avec la lecture des requêtes).
+                    if let Some(resp) = self.h_auth_agent_login_conn(&req, &outbox).await {
                         Self::send_resp(&outbox, &resp)?;
                         continue;
                     }

@@ -72,6 +72,9 @@ function fmtUpdated(at?: string): string {
 export class AgentCapsDialog {
   /** Connexions connues (clés) pour le select serveur (injecté). */
   knownConns: () => string[] = () => [];
+  /** Ouvre le dialogue d'auth guidée pour un profil (item #402 —
+   *  injecté depuis main.ts : AuthDialog.open). */
+  openAuth: (agent: string, conn: string) => void = () => {};
 
   private agents: AgentOpt[] = [];
   private conn = "";
@@ -132,6 +135,12 @@ export class AgentCapsDialog {
       if (a.available === false)
         badges.push(`<span class="badge warn">${esc(t("agent_missing"))}</span>`);
       if (a.via) badges.push(`<span class="badge">${esc(a.via)}</span>`);
+      // Santé auth sondée par le démon (item #402) : badge « auth
+      // expirée » avant que le prochain prompt ne meure en error:auth.
+      if (a.auth?.state === "expired")
+        badges.push(`<span class="badge warn">${esc(t("auth_badge_expired"))}</span>`);
+      else if (a.auth?.state === "unknown")
+        badges.push(`<span class="badge">${esc(t("auth_state_unknown"))}</span>`);
       const models = mergedModels(a);
       // Profil indisponible mais installable (registre agents_auto,
       // #277) : bouton « installer » — le démon exécute le npm i -g
@@ -145,6 +154,7 @@ export class AgentCapsDialog {
           ${badges.join(" ")}
           <span class="ac-sp"></span>
           ${installBtn}
+          <button type="button" class="ac-probe ac-authbtn">${esc(t("auth_btn"))}</button>
           <button type="button" class="ac-probe" ${this.probing.has(a.id) || a.available === false ? "disabled" : ""}>
             ${esc(this.probing.has(a.id) ? t("caps_probing") : t("caps_reprobe"))}
           </button>
@@ -157,7 +167,9 @@ export class AgentCapsDialog {
           </div>
           <div class="ac-co-wrap"><h5>${esc(t("caps_config"))}</h5>${fmtConfigOptions(caps?.config_options)}</div>
         </div>`;
-      const btn = card.querySelector<HTMLButtonElement>(".ac-probe:not(.ac-install)");
+      const abtn = card.querySelector<HTMLButtonElement>(".ac-authbtn");
+      if (abtn) abtn.onclick = () => this.openAuth(a.id, this.conn);
+      const btn = card.querySelector<HTMLButtonElement>(".ac-probe:not(.ac-install):not(.ac-authbtn)");
       if (btn) btn.onclick = () => void this.probe(a.id);
       const ibtn = card.querySelector<HTMLButtonElement>(".ac-install");
       if (ibtn)

@@ -473,6 +473,22 @@ fn req_from(method: &str, p: Value) -> Result<ReqKind, String> {
         // #277) — bouton « installer » du dialogue nouvelle session.
         "install_agent_adapter" => ReqKind::InstallAgentAdapter { agent: s("agent") },
         "model_catalog" => ReqKind::ModelCatalog { agent: s("agent") },
+        // Auth guidée des agents (item #402) : flux de login piloté
+        // par le démon — la saisie (code/clé) part en params.input,
+        // jamais journalisée côté client non plus (le champ password
+        // n'est pas tracé : seul method+agent le sont via TRACE_METHODS
+        // — auth_agent_input n'y figure pas volontairement).
+        "auth_agent_status" => ReqKind::AuthAgentStatus { agent: s("agent") },
+        "auth_agent_login" => ReqKind::AuthAgentLogin {
+            agent: s("agent"),
+            method: so("method"),
+        },
+        "auth_agent_input" => ReqKind::AuthAgentInput {
+            auth: s("auth"),
+            input: s("input"),
+        },
+        "auth_agent_get" => ReqKind::AuthAgentGet { auth: s("auth") },
+        "auth_agent_cancel" => ReqKind::AuthAgentCancel { auth: s("auth") },
         "list_sessions" => ReqKind::ListSessions,
         "session_info" => ReqKind::SessionInfo { session: s("session") },
         "new_session" => ReqKind::NewSession {

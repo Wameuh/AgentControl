@@ -1,4 +1,5 @@
 mod acp;
+mod auth;
 mod caps;
 mod catalogue;
 mod components;

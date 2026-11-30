@@ -27,6 +27,7 @@ body.android #chat-header #btn-term,
 body.android #chat-header #btn-files,
 body.android #chat-header #btn-refresh,
 body.android #chat-header #btn-resume,
+body.android #chat-header #btn-auth,
 body.android #chat-header #btn-fresh,
 body.android #chat-header #btn-search,
 body.android #chat-header #btn-pins { display: none !important; }

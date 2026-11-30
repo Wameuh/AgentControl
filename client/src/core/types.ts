@@ -193,6 +193,11 @@ export type AgentOpt = {
    *  capacités ; au spawn ils rejoignent available_models via le
    *  handshake (session/set_model les accepte tels quels). */
   extra_models?: { value: string; label?: string }[];
+  /** Santé auth sondée côté démon (item #402 — RPC auth_agent_*,
+   *  cache TTL 10 min rafraîchi en tâche de fond par list_agents) :
+   *  `state` = "ok" | "expired" | "unknown", `checked_at` epoch s.
+   *  null/absent = jamais sondé ou agent sans driver. */
+  auth?: { state: string; checked_at?: number } | null;
 };
 
 /** Coût catalogue d'un modèle (RPC model_costs) : `label` compact pour
