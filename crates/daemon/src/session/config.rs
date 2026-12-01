@@ -1043,7 +1043,15 @@ impl Session {
                         // prochain spawn (desired_config la rejouera de
                         // toute façon, pending couvre les valeurs
                         // ré-armées par revive_rejected_config).
-                        self.meta.lock().unwrap().pending_config.insert(k, v);
+                        // entry().or_insert : une intention externe plus
+                        // récente a pu parquer pour cette clé pendant le
+                        // RPC — ne pas l'écraser avec l'ancienne.
+                        self.meta
+                            .lock()
+                            .unwrap()
+                            .pending_config
+                            .entry(k)
+                            .or_insert(v);
                     }
                 }
             }

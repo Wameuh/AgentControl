@@ -715,7 +715,15 @@ impl Session {
                 self.settle_pending_entry(&k, &v, cfg_gen0).await,
                 PendingSettle::Retry
             ) {
-                self.meta.lock().unwrap().pending_config.insert(k, v);
+                // Une intention plus récente a pu parquer pour la même
+                // clé pendant le RPC : ne pas l'écraser avec l'ancienne
+                // valeur — la nouvelle sera soldée par le settle final.
+                self.meta
+                    .lock()
+                    .unwrap()
+                    .pending_config
+                    .entry(k)
+                    .or_insert(v);
             }
         }
         if !self.meta.lock().unwrap().pending_config.is_empty() {
@@ -837,13 +845,17 @@ impl Session {
     /// Solde les demandes de config EXTERNES parquées pendant la
     /// fenêtre de spawn (`config_parked` → pending_config) qui sont
     /// arrivées APRÈS le drain du handshake — pendant les RPC
-    /// d'apply_spawn_config ou entre deux entries du drain. `spawning`
-    /// est encore vrai : les nouveaux appels continuent de parquer et
-    /// la boucle les reprend tant qu'elles ne sont pas déjà tentées
-    /// (une paire en échec transitoire n'est PAS retentée — elle
-    /// attend le prochain spawn). Après chaque passe,
-    /// replay_model_scoped_config re-pousse les options par-modèle :
-    /// un set model de la passe les a remises à leur défaut.
+    /// d'apply_spawn_config, entre deux entries du drain, ou pendant
+    /// un replay. `spawning` est encore vrai : les nouveaux appels
+    /// continuent de parquer et chaque passe les reprend tant qu'elles
+    /// ne sont pas déjà tentées (une paire en échec transitoire n'est
+    /// PAS retentée — elle attend le prochain spawn). Le replay des
+    /// options par-modèle est DANS la boucle : un set model de la
+    /// passe les a remises à leur défaut, et ses propres RPC peuvent
+    /// laisser parquer de nouvelles demandes — on ne sort que quand
+    /// une passe complète (settle + replay) ne révèle plus de paire
+    /// non tentée, ce qui synchronise la fin du settle avec le
+    /// relâchement du flag `spawning` par l'appelant.
     async fn settle_spawn_window_config(self: &Arc<Self>, cfg_gen0: u64) {
         let mut attempted: std::collections::HashSet<(String, String)> =
             std::collections::HashSet::new();
@@ -866,9 +878,6 @@ impl Session {
                 });
                 v
             };
-            if batch.is_empty() {
-                break;
-            }
             for (k, v) in batch {
                 attempted.insert((k.clone(), v.clone()));
                 // Remplacée par une demande plus récente entre la
@@ -894,12 +903,25 @@ impl Session {
                     }
                 }
             }
+            // Le replay émet des RPC pendant que `spawning` est vrai :
+            // une demande externe peut parquer pendant l'attente —
+            // revérifier APRÈS et reprendre tant qu'il reste des paires
+            // non tentées (une paire en échec transitoire, déjà tentée,
+            // attend le prochain spawn). Sans ça une demande arrivée
+            // pendant le DERNIER replay restait pendante jusqu'au
+            // prochain spawn alors que le 1er prompt pouvait partir.
             self.replay_model_scoped_config().await;
+            let pending_left = {
+                let m = self.meta.lock().unwrap();
+                m.pending_config
+                    .iter()
+                    .map(|(k, x)| (k.clone(), x.clone()))
+                    .any(|p| !attempted.contains(&p))
+            };
+            if !pending_left {
+                break;
+            }
         }
-        // Le set model final (spawn_cfg ou dernière passe) a pu
-        // remettre les options par-modèle à défaut sans pending
-        // restant — une dernière ré-affirmation est due.
-        self.replay_model_scoped_config().await;
         if !self.meta.lock().unwrap().pending_config.is_empty() {
             self.save_meta();
         }
