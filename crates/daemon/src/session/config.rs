@@ -32,6 +32,17 @@ impl Session {
             || self.meta_snapshot().native_session_id.is_none()
     }
 
+    /// Une demande externe de mode/modèle parquée pendant le spawn en
+    /// cours prime sur la config de création (spawn_cfg) —
+    /// apply_spawn_config ne doit pas la ré-imposer. No-op hors
+    /// fenêtre de spawn (agent mort : le staging pending suffit, la
+    /// valeur de spawn_cfg reste la référence au prochain spawn).
+    pub(super) fn note_spawn_user_config(&self, key: &str) {
+        if self.is_spawning() {
+            self.spawn_user_cfg.lock().unwrap().insert(key.to_string());
+        }
+    }
+
     pub async fn set_mode(&self, mode: &str) -> Result<()> {
         if self.config_parked() {
             // Agent mort/en spawn : mémoriser, rejoué au prochain
@@ -40,6 +51,7 @@ impl Session {
             // le replay la retentera et l'event de drop sera réémis
             // (le geste utilisateur ne doit pas disparaître en silence).
             self.config_rejected.lock().unwrap().remove("mode");
+            self.note_spawn_user_config("mode");
             let mut m = self.meta.lock().unwrap();
             m.pending_config.insert("mode".into(), mode.into());
             m.mode = Some(mode.into());
@@ -133,6 +145,7 @@ impl Session {
             // Agent mort/en spawn : même mémorisation que avant —
             // rejouée par le drain pending_config du spawn en vol.
             self.config_rejected.lock().unwrap().remove("model");
+            self.note_spawn_user_config("model");
             let mut m = self.meta.lock().unwrap();
             m.pending_config.insert("model".into(), model.into());
             m.model = Some(model.into());
@@ -325,6 +338,13 @@ impl Session {
         for (id, want) in [("mode", mode), ("model", model)] {
             let Some(want) = want else { continue };
             if want.is_empty() {
+                continue;
+            }
+            // Une demande externe plus récente, parquée pendant ce
+            // spawn, prime sur la config de création : ne pas
+            // ré-imposer la valeur du spawn_cfg (le drain final de
+            // spawn_agent rejouera la valeur utilisateur).
+            if self.spawn_user_cfg.lock().unwrap().contains(id) {
                 continue;
             }
             if quiet {
@@ -672,7 +692,7 @@ impl Session {
             // Demande explicite → purge la marque de refus définitif
             // (le replay retentera et le drop réémettra son event).
             self.config_rejected.lock().unwrap().remove(config_id);
-            let opts = {
+            let (opts, modelish) = {
                 let mut m = self.meta.lock().unwrap();
                 m.pending_config.insert(config_id.into(), value.into());
                 if let Some(opt) = m.config_options.iter_mut().find(|o| o.id == config_id) {
@@ -698,8 +718,15 @@ impl Session {
                         m.desired_config.insert(config_id.into(), value.into());
                     }
                 }
-                m.config_options.clone()
+                (m.config_options.clone(), modelish)
             };
+            // Mode/modèle demandés pendant le spawn : apply_spawn_config
+            // ne doit pas ré-imposer la valeur de création par-dessus.
+            if config_id == "mode" {
+                self.note_spawn_user_config("mode");
+            } else if modelish {
+                self.note_spawn_user_config("model");
+            }
             self.save_meta();
             self.emit(EventKind::System {
                 text: format!("{config_id}={value} stored — applied on resume"),

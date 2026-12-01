@@ -389,6 +389,234 @@ fn config_option_calls(dir: &Path) -> Vec<(usize, String, String)> {
         .collect()
 }
 
+/// Faux agent pour #408 review : session/new annonce les configOptions
+/// « mode » (default|spawn-mode|user-mode) et « model »
+/// (default|spawn-model|user-model). Le set_config_option
+/// model=spawn-model (la valeur du spawn_cfg) BLOQUE ~1 s avant de
+/// répondre — la fenêtre où une demande externe peut arriver après le
+/// drain du handshake, pendant apply_spawn_config. req.log comme les
+/// autres fakes.
+fn fake_agent_blocking_spawn_cfg(dir: &Path) -> PathBuf {
+    let script = dir.join("fake-agent-block.py");
+    let log = dir.join("req.log");
+    std::fs::write(
+        &script,
+        format!(
+            r#"import sys, json, time
+
+LOG = {log:?}
+
+def ok(mid, result):
+    print(json.dumps({{"jsonrpc": "2.0", "id": mid, "result": result}}), flush=True)
+
+def config_options(model, mode):
+    return [
+        {{"id": "mode", "category": "mode", "currentValue": mode,
+          "options": [{{"value": "default"}}, {{"value": "spawn-mode"}},
+                      {{"value": "user-mode"}}]}},
+        {{"id": "model", "category": "model", "currentValue": model,
+          "options": [{{"value": "default"}}, {{"value": "spawn-model"}},
+                      {{"value": "user-model"}}]}}]
+
+for line in sys.stdin:
+    line = line.strip()
+    if not line:
+        continue
+    msg = json.loads(line)
+    mid = msg.get("id")
+    method = msg.get("method")
+    params = msg.get("params") or {{}}
+    if mid is None:
+        continue
+    with open(LOG, "a") as f:
+        f.write(json.dumps({{"method": method, "params": params}}) + "\n")
+    if method == "initialize":
+        ok(mid, {{"protocolVersion": 1,
+                 "agentCapabilities": {{"loadSession": True}}}})
+    elif method == "session/new":
+        time.sleep(0.8)
+        ok(mid, {{"sessionId": "new-native-1",
+                 "configOptions": config_options("default", "default")}})
+    elif method == "session/set_config_option":
+        cid = params.get("configId")
+        val = params.get("value")
+        if cid == "model" and val == "spawn-model":
+            time.sleep(1.0)
+            ok(mid, {{"configOptions": config_options("spawn-model", "default")}})
+        else:
+            ok(mid, {{}})
+    elif method in ("session/set_model", "session/set_mode"):
+        ok(mid, {{}})
+    elif method == "session/prompt":
+        ok(mid, {{"stopReason": "end_turn"}})
+"#,
+            log = log.display().to_string()
+        ),
+    )
+    .unwrap();
+    script
+}
+
+/// #408 review P1+P2 : spawn_cfg demande model=spawn-model +
+/// mode=spawn-mode ; PENDANT le RPC bloqué d'apply_spawn_config
+/// (post-handshake, spawning encore vrai) l'utilisateur change pour
+/// user-model/user-mode — plus récent, doit primer : les valeurs
+/// spawn-* ne doivent pas être ré-imposées par-dessus, et les
+/// demandes parquées après le drain du handshake doivent être
+/// soldées par le drain final (toutes clés, pas seulement les
+/// options par-modèle).
+#[tokio::test]
+async fn spawn_window_late_model_mode_win_over_spawn_cfg() {
+    let Some(py) = python() else {
+        eprintln!("python missing — test skipped");
+        return;
+    };
+    let (s, dir) = tmp_session_cfg("spawnlate", "native-old3", None, None);
+    let agent = fake_agent_blocking_spawn_cfg(&dir);
+    let cmd = vec![py, agent.display().to_string()];
+    let s2 = Arc::clone(&s);
+    let cmd2 = cmd.clone();
+    let spawn = tokio::spawn(async move {
+        s2.spawn_agent(
+            &cmd2,
+            &Default::default(),
+            None,
+            true,
+            json!([]),
+            Some(crate::session::SpawnCfg {
+                mode: Some("spawn-mode".into()),
+                model: Some("spawn-model".into()),
+                quiet: false,
+            }),
+            SpawnHints::default(),
+        )
+        .await
+    });
+    // Attendre que apply_spawn_config ait ENVOYÉ le set model
+    // spawn-model (logué à la réception — l'agent dort 1 s avant de
+    // répondre) : la demande utilisateur arrive pendant le blocage.
+    let log_path = dir.join("req.log");
+    let mut sent = false;
+    for _ in 0..400 {
+        if std::fs::read_to_string(&log_path)
+            .unwrap_or_default()
+            .contains("spawn-model")
+        {
+            sent = true;
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    }
+    assert!(sent, "spawn-model set_config_option never sent");
+    // Fenêtre post-handshake : spawning vrai, native_session_id frais.
+    assert!(s.is_spawning(), "expected still spawning");
+    s.set_model("user-model").await.expect("set_model during spawn");
+    s.set_mode("user-mode").await.expect("set_mode during spawn");
+    let ok = spawn.await.unwrap().unwrap();
+    assert!(ok && s.is_alive());
+    // La dernière intention utilisateur prime : meta + agent.
+    assert_eq!(s.meta_snapshot().model.as_deref(), Some("user-model"));
+    assert_eq!(s.meta_snapshot().mode.as_deref(), Some("user-mode"));
+    let calls = config_option_calls(&dir);
+    let model_calls: Vec<&str> = calls
+        .iter()
+        .filter(|(_, c, _)| c == "model")
+        .map(|(_, _, v)| v.as_str())
+        .collect();
+    let mode_calls: Vec<&str> = calls
+        .iter()
+        .filter(|(_, c, _)| c == "mode")
+        .map(|(_, _, v)| v.as_str())
+        .collect();
+    // spawn_cfg d'abord (apply_spawn_config), choix utilisateur
+    // ensuite (drain final) — jamais l'inverse.
+    assert_eq!(
+        model_calls,
+        vec!["spawn-model", "user-model"],
+        "model order wrong: {calls:?}"
+    );
+    assert_eq!(
+        mode_calls,
+        vec!["spawn-mode", "user-mode"],
+        "mode order wrong: {calls:?}"
+    );
+    // Rien de perdu en pending : tout a été soldé ce spawn.
+    assert!(
+        s.meta_snapshot().pending_config.is_empty(),
+        "pending_config not drained: {:?}",
+        s.meta_snapshot().pending_config
+    );
+    s.kill().await;
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// #408 review P2 : spawn_cfg demande spawn-model/spawn-mode ; les
+/// choix utilisateur user-model/user-mode sont parqués PENDANT le
+/// handshake (session/new lent) → drainés par le drain du handshake,
+/// PUIS apply_spawn_config ne doit PAS ré-imposer les valeurs de
+/// création par-dessus (spawn_user_cfg) : les spawn-* ne doivent
+/// jamais être envoyés.
+#[tokio::test]
+async fn spawn_window_user_choice_beats_spawn_cfg() {
+    let Some(py) = python() else {
+        eprintln!("python missing — test skipped");
+        return;
+    };
+    let (s, dir) = tmp_session_cfg("spawnbeat", "native-old4", None, None);
+    let agent = fake_agent_blocking_spawn_cfg(&dir);
+    let cmd = vec![py, agent.display().to_string()];
+    let s2 = Arc::clone(&s);
+    let cmd2 = cmd.clone();
+    let spawn = tokio::spawn(async move {
+        s2.spawn_agent(
+            &cmd2,
+            &Default::default(),
+            None,
+            true,
+            json!([]),
+            Some(crate::session::SpawnCfg {
+                mode: Some("spawn-mode".into()),
+                model: Some("spawn-model".into()),
+                quiet: false,
+            }),
+            SpawnHints::default(),
+        )
+        .await
+    });
+    // Fenêtre handshake : process vivant, spawning vrai, session/new
+    // encore en vol (0,8 s de sleep côté agent).
+    for _ in 0..200 {
+        if s.is_alive() && s.is_spawning() {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    }
+    s.set_model("user-model").await.expect("set_model during spawn");
+    s.set_mode("user-mode").await.expect("set_mode during spawn");
+    let ok = spawn.await.unwrap().unwrap();
+    assert!(ok && s.is_alive());
+    assert_eq!(s.meta_snapshot().model.as_deref(), Some("user-model"));
+    assert_eq!(s.meta_snapshot().mode.as_deref(), Some("user-mode"));
+    let log = std::fs::read_to_string(dir.join("req.log")).unwrap();
+    // Les valeurs de création ne sont JAMAIS parties : l'intention
+    // utilisateur plus récente a primé sur spawn_cfg.
+    assert!(
+        !log.contains("spawn-model") && !log.contains("spawn-mode"),
+        "spawn_cfg re-imposed over user choice: {log}"
+    );
+    let calls = config_option_calls(&dir);
+    assert!(
+        calls.iter().any(|(_, c, v)| c == "model" && v == "user-model"),
+        "user-model not applied: {calls:?}"
+    );
+    assert!(
+        calls.iter().any(|(_, c, v)| c == "mode" && v == "user-mode"),
+        "user-mode not applied: {calls:?}"
+    );
+    s.kill().await;
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 /// Kinds du journal (même lecture que `kinds` de session/tests.rs —
 /// dupliquée : les helpers de tests ne sont pas partagés entre
 /// sous-modules).

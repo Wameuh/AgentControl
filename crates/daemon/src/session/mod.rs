@@ -275,6 +275,12 @@ pub struct Session {
     /// avant la fin du handshake : les envois doivent s'enfiler, un drain
     /// livrerait un "Session not found" sur l'agent pas encore prêt.
     spawning: std::sync::atomic::AtomicBool,
+    /// Clés « mode »/« model » pour lesquelles un appel EXTERNE a été
+    /// parqué pendant le spawn en cours (config_parked → pending_config)
+    /// — apply_spawn_config ne doit pas ré-imposer la config de
+    /// création par-dessus une intention utilisateur plus récente.
+    /// Purgé à chaque spawn.
+    spawn_user_cfg: Mutex<std::collections::BTreeSet<String>>,
     /// Un runner drain_queue actif — singleton via CAS : spawn_drain peut
     /// être appelé libéralement (hook post-spawn, wake_done, end_compact)
     /// sans risque de deux runners livrant la file en parallèle.
@@ -442,6 +448,7 @@ impl Session {
             catalogue_override_active: std::sync::atomic::AtomicBool::new(false),
             catalogue_apply_lock: tokio::sync::Mutex::new(()),
             spawning: std::sync::atomic::AtomicBool::new(false),
+            spawn_user_cfg: Mutex::new(std::collections::BTreeSet::new()),
             runner_active: std::sync::atomic::AtomicBool::new(false),
             wake_pending: std::sync::atomic::AtomicBool::new(false),
             spawn_lock: tokio::sync::Mutex::new(()),
