@@ -27,9 +27,7 @@ impl Session {
     /// `set_config_option_quiet`, qui tournent précisément pendant que
     /// `spawning` est vrai avec un native_session_id frais.
     fn config_parked(&self) -> bool {
-        !self.is_alive()
-            || self.is_spawning()
-            || self.meta_snapshot().native_session_id.is_none()
+        !self.is_alive() || self.is_spawning() || self.meta_snapshot().native_session_id.is_none()
     }
 
     /// Une demande externe de mode/modèle parquée pendant le spawn en

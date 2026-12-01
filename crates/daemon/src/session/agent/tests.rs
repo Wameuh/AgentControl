@@ -510,8 +510,12 @@ async fn spawn_window_late_model_mode_win_over_spawn_cfg() {
     assert!(sent, "spawn-model set_config_option never sent");
     // Fenêtre post-handshake : spawning vrai, native_session_id frais.
     assert!(s.is_spawning(), "expected still spawning");
-    s.set_model("user-model").await.expect("set_model during spawn");
-    s.set_mode("user-mode").await.expect("set_mode during spawn");
+    s.set_model("user-model")
+        .await
+        .expect("set_model during spawn");
+    s.set_mode("user-mode")
+        .await
+        .expect("set_mode during spawn");
     let ok = spawn.await.unwrap().unwrap();
     assert!(ok && s.is_alive());
     // La dernière intention utilisateur prime : meta + agent.
@@ -591,8 +595,12 @@ async fn spawn_window_user_choice_beats_spawn_cfg() {
         }
         tokio::time::sleep(std::time::Duration::from_millis(20)).await;
     }
-    s.set_model("user-model").await.expect("set_model during spawn");
-    s.set_mode("user-mode").await.expect("set_mode during spawn");
+    s.set_model("user-model")
+        .await
+        .expect("set_model during spawn");
+    s.set_mode("user-mode")
+        .await
+        .expect("set_mode during spawn");
     let ok = spawn.await.unwrap().unwrap();
     assert!(ok && s.is_alive());
     assert_eq!(s.meta_snapshot().model.as_deref(), Some("user-model"));
@@ -606,11 +614,15 @@ async fn spawn_window_user_choice_beats_spawn_cfg() {
     );
     let calls = config_option_calls(&dir);
     assert!(
-        calls.iter().any(|(_, c, v)| c == "model" && v == "user-model"),
+        calls
+            .iter()
+            .any(|(_, c, v)| c == "model" && v == "user-model"),
         "user-model not applied: {calls:?}"
     );
     assert!(
-        calls.iter().any(|(_, c, v)| c == "mode" && v == "user-mode"),
+        calls
+            .iter()
+            .any(|(_, c, v)| c == "mode" && v == "user-mode"),
         "user-mode not applied: {calls:?}"
     );
     s.kill().await;
@@ -773,8 +785,12 @@ async fn spawn_window_park_during_replay_is_settled() {
     // La 2e poussée high est EN VOL (agent endormi) : parquer
     // model/mode maintenant — fenêtre du replay final.
     wait_config_calls(&dir, "thought_level", "high", 2).await;
-    s.set_model("late-model").await.expect("set_model during replay");
-    s.set_mode("late-mode").await.expect("set_mode during replay");
+    s.set_model("late-model")
+        .await
+        .expect("set_model during replay");
+    s.set_mode("late-mode")
+        .await
+        .expect("set_mode during replay");
     let ok = spawn.await.unwrap().unwrap();
     assert!(ok && s.is_alive());
     assert_eq!(s.meta_snapshot().model.as_deref(), Some("late-model"));
@@ -827,8 +843,16 @@ async fn spawn_window_retry_keeps_newer_intent() {
     let s2 = Arc::clone(&s);
     let cmd2 = cmd.clone();
     let spawn = tokio::spawn(async move {
-        s2.spawn_agent(&cmd2, &Default::default(), None, true, json!([]), None, SpawnHints::default())
-            .await
+        s2.spawn_agent(
+            &cmd2,
+            &Default::default(),
+            None,
+            true,
+            json!([]),
+            None,
+            SpawnHints::default(),
+        )
+        .await
     });
     for _ in 0..200 {
         if s.is_alive() && s.is_spawning() {
@@ -856,7 +880,11 @@ async fn spawn_window_retry_keeps_newer_intent() {
         .collect();
     // low tentée une seule fois (échec transitoire soldé) puis high —
     // jamais low ré-inséré par-dessus la demande plus récente.
-    assert_eq!(efforts, vec!["low", "high"], "effort order wrong: {calls:?}");
+    assert_eq!(
+        efforts,
+        vec!["low", "high"],
+        "effort order wrong: {calls:?}"
+    );
     assert!(
         s.meta_snapshot().pending_config.is_empty(),
         "stale pending_config: {:?}",
@@ -1353,14 +1381,19 @@ async fn spawn_window_config_is_parked_then_replayed() {
         .expect("set_config_option during spawn must be parked, not error");
     // Idem pour set_model/set_mode : plus d'erreur « no native
     // session id » — valeurs parquées pour le drain.
-    s.set_model("swe-2-high").await.expect("set_model during spawn");
+    s.set_model("swe-2-high")
+        .await
+        .expect("set_model during spawn");
     s.set_mode("bypass").await.expect("set_mode during spawn");
     let ok = spawn.await.unwrap().unwrap();
     assert!(ok && s.is_alive());
     // Les trois valeurs ont été rejouées après le handshake.
     let calls = config_option_calls(&dir);
     let has = |cid: &str, v: &str| calls.iter().any(|(_, c, x)| c == cid && x == v);
-    assert!(has("thought_level", "high"), "effort not replayed: {calls:?}");
+    assert!(
+        has("thought_level", "high"),
+        "effort not replayed: {calls:?}"
+    );
     assert!(has("model", "swe-2-high"), "model not replayed: {calls:?}");
     // mode n'est pas annoncé en configOption → drain via
     // set_config_option « mode » (ou repli set_mode).

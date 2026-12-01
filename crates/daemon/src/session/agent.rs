@@ -748,7 +748,12 @@ impl Session {
     /// pour le prochain spawn). N'émet jamais l'Error brut de
     /// set_config_option : l'échec est soldé ici avec son propre
     /// compte-rendu.
-    async fn settle_pending_entry(self: &Arc<Self>, k: &str, v: &str, cfg_gen0: u64) -> PendingSettle {
+    async fn settle_pending_entry(
+        self: &Arc<Self>,
+        k: &str,
+        v: &str,
+        cfg_gen0: u64,
+    ) -> PendingSettle {
         let r = match k {
             // model/mode : d'abord la config_option annoncée, puis le
             // setter dédié en repli. Le repli n'a pas toujours de
@@ -883,13 +888,7 @@ impl Session {
                 // Remplacée par une demande plus récente entre la
                 // lecture et l'application → l'ancienne est sautée,
                 // la nouvelle sera prise à la passe suivante.
-                let current = self
-                    .meta
-                    .lock()
-                    .unwrap()
-                    .pending_config
-                    .get(&k)
-                    .cloned();
+                let current = self.meta.lock().unwrap().pending_config.get(&k).cloned();
                 if current.as_deref() != Some(v.as_str()) {
                     continue;
                 }
