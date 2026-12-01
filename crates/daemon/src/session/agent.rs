@@ -140,15 +140,25 @@ impl Session {
             if let Some(cfg) = &spawn_cfg {
                 self.apply_spawn_config(cfg.mode.as_deref(), cfg.model.as_deref(), cfg.quiet)
                     .await;
-                // Le set model final fait retomber les options
-                // PAR-MODÈLE (thought_level…) à leur défaut chez certains
-                // agents — vérifié par sonde, même à valeur identique —
-                // ce qui écraserait le niveau rejoué par le drain
-                // pending_config plus haut. Les repousser après la
-                // valeur modèle finale.
-                if cfg.model.as_deref().is_some_and(|m| !m.is_empty()) {
-                    self.replay_model_scoped_config().await;
-                }
+            }
+            // Le set model final fait retomber les options
+            // PAR-MODÈLE (thought_level…) à leur défaut chez certains
+            // agents — vérifié par sonde, même à valeur identique —
+            // ce qui écraserait le niveau rejoué par le drain
+            // pending_config plus haut. Les repousser après la
+            // valeur modèle finale. Le replay tourne aussi sans
+            // spawn_cfg.model quand pending_config n'est pas vide :
+            // les appels externes de config arrivés PENDANT la fenêtre
+            // de spawn (config_parked → pending_config) mais après le
+            // drain du handshake y sont parqués — sans ce passage ils
+            // attendraient le spawn suivant.
+            let model_pushed = spawn_cfg
+                .as_ref()
+                .and_then(|c| c.model.as_deref())
+                .is_some_and(|m| !m.is_empty());
+            let pending_left = !self.meta.lock().unwrap().pending_config.is_empty();
+            if model_pushed || pending_left {
+                self.replay_model_scoped_config().await;
             }
         }
         self.spawning.store(false, Ordering::SeqCst);
@@ -632,6 +642,7 @@ impl Session {
                 if !want.is_empty()
                     && m.mode.as_deref() != Some(want.as_str())
                     && !self.config_rejected_has("mode", &want)
+                    && !m.pending_config.contains_key("mode")
                 {
                     m.pending_config.insert("mode".into(), want.clone());
                     m.mode = Some(want);
@@ -647,6 +658,7 @@ impl Session {
                     && m.model_source.as_deref() != Some("catalogue")
                     && m.model.as_deref() != Some(want.as_str())
                     && !self.config_rejected_has("model", &want)
+                    && !m.pending_config.contains_key("model")
                 {
                     m.pending_config.insert("model".into(), want.clone());
                     m.model = Some(want);
@@ -709,9 +721,9 @@ impl Session {
                         Err(e1) => {
                             let e1_res = config::is_resolution_error(&format!("{e1:#}"));
                             let fb = if id == "model" {
-                                self.set_model(&v).await.map(|_| ())
+                                self.set_model_live(&v).await.map(|_| ())
                             } else {
-                                self.set_mode(&v).await
+                                self.set_mode_live(&v).await
                             };
                             match fb {
                                 Ok(()) => Ok(()),

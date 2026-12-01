@@ -290,6 +290,105 @@ for line in sys.stdin:
     script
 }
 
+/// Faux agent « devin-like » au handshake LENT (#408) : session/new
+/// tarde ~1,2 s à répondre — la fenêtre où le process est vivant
+/// (is_alive, stdin posé) mais la session native pas encore liée.
+/// Annonce une configOption « model » (default|swe-2-high) et une
+/// « thought_level » PAR-MODÈLE (low|medium|high, défaut medium) ; le
+/// set model renvoie des configOptions fraîches où thought_level est
+/// RETOMBSTÉ à « medium » — comme Devin, qui réinitialise les options
+/// par-modèle à chaque changement de modèle. Chaque requête est
+/// loguée dans req.log (method + params).
+fn fake_agent_slow_config(dir: &Path) -> PathBuf {
+    let script = dir.join("fake-agent-slow.py");
+    let log = dir.join("req.log");
+    std::fs::write(
+        &script,
+        format!(
+            r#"import sys, json, time
+
+LOG = {log:?}
+
+def ok(mid, result):
+    print(json.dumps({{"jsonrpc": "2.0", "id": mid, "result": result}}), flush=True)
+
+def err(mid, message):
+    print(json.dumps({{"jsonrpc": "2.0", "id": mid,
+        "error": {{"code": -32000, "message": message}}}}), flush=True)
+
+def config_options(model, effort):
+    return [
+        {{"id": "model", "category": "model", "currentValue": model,
+          "options": [{{"value": "default"}}, {{"value": "swe-2-high"}}]}},
+        {{"id": "thought_level", "currentValue": effort,
+          "options": [{{"value": "low"}}, {{"value": "medium"}},
+                      {{"value": "high"}}]}}]
+
+CURRENT_MODEL = ["default"]
+
+for line in sys.stdin:
+    line = line.strip()
+    if not line:
+        continue
+    msg = json.loads(line)
+    mid = msg.get("id")
+    method = msg.get("method")
+    params = msg.get("params") or {{}}
+    if mid is None:
+        continue
+    with open(LOG, "a") as f:
+        f.write(json.dumps({{"method": method, "params": params}}) + "\n")
+    if method == "initialize":
+        ok(mid, {{"protocolVersion": 1,
+                 "agentCapabilities": {{"loadSession": True}}}})
+    elif method == "session/new":
+        time.sleep(1.2)
+        ok(mid, {{"sessionId": "new-native-1",
+                 "configOptions": config_options("default", "medium")}})
+    elif method == "session/set_config_option":
+        cid = params.get("configId")
+        val = params.get("value")
+        if cid == "model" and val == "swe-2-high":
+            # Changement de modèle : thought_level retombe à son
+            # défaut chez cet agent (options par-modèle).
+            CURRENT_MODEL[0] = "swe-2-high"
+            ok(mid, {{"configOptions": config_options("swe-2-high", "medium")}})
+        elif cid == "thought_level":
+            ok(mid, {{"configOptions": config_options(CURRENT_MODEL[0], val)}})
+        else:
+            ok(mid, {{}})
+    elif method in ("session/set_model", "session/set_mode"):
+        ok(mid, {{}})
+    elif method == "session/prompt":
+        ok(mid, {{"stopReason": "end_turn"}})
+"#,
+            log = log.display().to_string()
+        ),
+    )
+    .unwrap();
+    script
+}
+
+/// Parse req.log : (index de ligne, configId, value) pour les
+/// session/set_config_option, dans l'ordre d'arrivée.
+fn config_option_calls(dir: &Path) -> Vec<(usize, String, String)> {
+    let log = std::fs::read_to_string(dir.join("req.log")).unwrap_or_default();
+    log.lines()
+        .enumerate()
+        .filter_map(|(i, l)| {
+            let e = serde_json::from_str::<serde_json::Value>(l).ok()?;
+            if e["method"] != "session/set_config_option" {
+                return None;
+            }
+            Some((
+                i,
+                e["params"]["configId"].as_str().unwrap_or("").to_string(),
+                e["params"]["value"].as_str().unwrap_or("").to_string(),
+            ))
+        })
+        .collect()
+}
+
 /// Kinds du journal (même lecture que `kinds` de session/tests.rs —
 /// dupliquée : les helpers de tests ne sont pas partagés entre
 /// sous-modules).
@@ -728,6 +827,147 @@ async fn queue_rate_limit_still_requeued() {
         3,
         "{ks:?}"
     );
+    s.kill().await;
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// #408 : pendant la fenêtre de spawn (process vivant, handshake en
+/// vol), un set_config_option externe ne doit PLUS échouer en dur sur
+/// « no native session id » — la valeur est parquée dans
+/// pending_config et rejouée par le drain post-handshake.
+#[tokio::test]
+async fn spawn_window_config_is_parked_then_replayed() {
+    let Some(py) = python() else {
+        eprintln!("python missing — test skipped");
+        return;
+    };
+    let (s, dir) = tmp_session_cfg("spawnpark", "native-old", None, None);
+    let agent = fake_agent_slow_config(&dir);
+    let cmd = vec![py, agent.display().to_string()];
+    let s2 = Arc::clone(&s);
+    let cmd2 = cmd.clone();
+    let spawn = tokio::spawn(async move {
+        s2.spawn_agent(
+            &cmd2,
+            &Default::default(),
+            None,
+            true,
+            json!([]),
+            None,
+            SpawnHints::default(),
+        )
+        .await
+    });
+    // Attendre la fenêtre : process vivant + spawn en vol, session
+    // native pas encore liée (encore l'ancien id ou None).
+    let mut parked_during_spawn = false;
+    for _ in 0..200 {
+        if s.is_alive() && s.is_spawning() {
+            parked_during_spawn = true;
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    }
+    assert!(parked_during_spawn, "spawn window never observed");
+    // LE cas du bug : cette requête échouait « no native session id »
+    // et la valeur était perdue.
+    s.set_config_option("thought_level", "high")
+        .await
+        .expect("set_config_option during spawn must be parked, not error");
+    // Idem pour set_model/set_mode : plus d'erreur « no native
+    // session id » — valeurs parquées pour le drain.
+    s.set_model("swe-2-high").await.expect("set_model during spawn");
+    s.set_mode("bypass").await.expect("set_mode during spawn");
+    let ok = spawn.await.unwrap().unwrap();
+    assert!(ok && s.is_alive());
+    // Les trois valeurs ont été rejouées après le handshake.
+    let calls = config_option_calls(&dir);
+    let has = |cid: &str, v: &str| calls.iter().any(|(_, c, x)| c == cid && x == v);
+    assert!(has("thought_level", "high"), "effort not replayed: {calls:?}");
+    assert!(has("model", "swe-2-high"), "model not replayed: {calls:?}");
+    // mode n'est pas annoncé en configOption → drain via
+    // set_config_option « mode » (ou repli set_mode).
+    let log = std::fs::read_to_string(dir.join("req.log")).unwrap();
+    assert!(
+        has("mode", "bypass") || (log.contains("session/set_mode") && log.contains("bypass")),
+        "mode not replayed: {log}"
+    );
+    // Aucune erreur « no native session id » nulle part.
+    assert!(
+        !script_texts(&dir)
+            .iter()
+            .any(|t| t.contains("no native session id")),
+        "native-session-id error leaked: {:?}",
+        script_texts(&dir)
+    );
+    s.kill().await;
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// #408 suite : modèle non-défaut + effort — l'effort parqué doit
+/// être (re)poussé APRÈS le set model du spawn : chez cet agent le
+/// set model fait retomber thought_level à « medium », un replay
+/// avant lui serait écrasé (même symptôme final : effort perdu).
+#[tokio::test]
+async fn spawn_window_effort_applied_after_model() {
+    let Some(py) = python() else {
+        eprintln!("python missing — test skipped");
+        return;
+    };
+    let (s, dir) = tmp_session_cfg("spawneffort", "native-old2", None, None);
+    let agent = fake_agent_slow_config(&dir);
+    let cmd = vec![py, agent.display().to_string()];
+    let s2 = Arc::clone(&s);
+    let cmd2 = cmd.clone();
+    let spawn = tokio::spawn(async move {
+        s2.spawn_agent(
+            &cmd2,
+            &Default::default(),
+            None,
+            true,
+            json!([]),
+            Some(crate::session::SpawnCfg {
+                mode: None,
+                model: Some("swe-2-high".into()),
+                quiet: false,
+            }),
+            SpawnHints::default(),
+        )
+        .await
+    });
+    for _ in 0..200 {
+        if s.is_alive() && s.is_spawning() {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    }
+    s.set_config_option("thought_level", "high")
+        .await
+        .expect("set_config_option during spawn must be parked, not error");
+    let ok = spawn.await.unwrap().unwrap();
+    assert!(ok && s.is_alive());
+    assert_eq!(s.meta_snapshot().model.as_deref(), Some("swe-2-high"));
+    let calls = config_option_calls(&dir);
+    let model_idx = calls
+        .iter()
+        .position(|(_, c, v)| c == "model" && v == "swe-2-high")
+        .expect("model never pushed");
+    let last_effort_idx = calls
+        .iter()
+        .rposition(|(_, c, v)| c == "thought_level" && v == "high")
+        .expect("effort never replayed");
+    assert!(
+        last_effort_idx > model_idx,
+        "effort replayed before final model set — would be reset: {calls:?}"
+    );
+    // L'état rapporté final est bien l'effort demandé.
+    let effort_now = s
+        .meta_snapshot()
+        .config_options
+        .iter()
+        .find(|o| o.id == "thought_level")
+        .map(|o| o.current_value.clone());
+    assert_eq!(effort_now.as_deref(), Some("high"));
     s.kill().await;
     let _ = std::fs::remove_dir_all(&dir);
 }
