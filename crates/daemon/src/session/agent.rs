@@ -16,6 +16,16 @@ use tracing::{debug, error, info, warn};
 use crate::acp;
 use crate::journal;
 
+/// Issue d'une entrée `pending_config` soldée par
+/// `settle_pending_entry` : `Done` = appliquée ou refus définitif
+/// soldé (la paire sort de pending_config) ; `Retry` = échec
+/// transitoire (la garder pour le prochain spawn — le settle final
+/// de `spawn_agent` la retente une fois dans la même fenêtre).
+enum PendingSettle {
+    Done,
+    Retry,
+}
+
 /// Taille max d'une sortie inline dans un event — au-delà, le contenu
 /// part en blob sur disque et l'event ne garde qu'un extrait.
 const MAX_INLINE: usize = 32 * 1024;
@@ -107,6 +117,12 @@ impl Session {
         // Fenêtre "pas encore prêt" : stdin posé tôt mais session/load pas
         // terminé — drain_queue/envois directs doivent rester en file.
         self.spawning.store(true, Ordering::SeqCst);
+        // Nouvelles intentions externes de config pour CE spawn.
+        self.spawn_user_cfg.lock().unwrap().clear();
+        // Baseline de fraîcheur des annonces config_options pour le
+        // settle final (spawn_agent) — même rôle que cfg_gen0 par
+        // tentative dans spawn_agent_once.
+        let cfg_gen0_spawn = self.config_gen.load(Ordering::SeqCst);
         // Skills agents embarqués : sync gérée des répertoires scannés
         // par le provider AVANT le process — le premier scan de skills
         // de l'agent doit déjà les voir. Best-effort : warn seulement,
@@ -140,16 +156,13 @@ impl Session {
             if let Some(cfg) = &spawn_cfg {
                 self.apply_spawn_config(cfg.mode.as_deref(), cfg.model.as_deref(), cfg.quiet)
                     .await;
-                // Le set model final fait retomber les options
-                // PAR-MODÈLE (thought_level…) à leur défaut chez certains
-                // agents — vérifié par sonde, même à valeur identique —
-                // ce qui écraserait le niveau rejoué par le drain
-                // pending_config plus haut. Les repousser après la
-                // valeur modèle finale.
-                if cfg.model.as_deref().is_some_and(|m| !m.is_empty()) {
-                    self.replay_model_scoped_config().await;
-                }
             }
+            // Solde les demandes de config EXTERNES parquées pendant
+            // la fenêtre de spawn qui sont arrivées APRÈS le drain du
+            // handshake (attentes RPC d'apply_spawn_config, entrée
+            // tardive) — toutes les clés, ordre model → mode →
+            // options, puis re-affirmation des options par-modèle.
+            self.settle_spawn_window_config(cfg_gen0_spawn).await;
         }
         self.spawning.store(false, Ordering::SeqCst);
         // Drain post-spawn ici, flag retombé : lancé depuis
@@ -632,6 +645,7 @@ impl Session {
                 if !want.is_empty()
                     && m.mode.as_deref() != Some(want.as_str())
                     && !self.config_rejected_has("mode", &want)
+                    && !m.pending_config.contains_key("mode")
                 {
                     m.pending_config.insert("mode".into(), want.clone());
                     m.mode = Some(want);
@@ -647,6 +661,7 @@ impl Session {
                     && m.model_source.as_deref() != Some("catalogue")
                     && m.model.as_deref() != Some(want.as_str())
                     && !self.config_rejected_has("model", &want)
+                    && !m.pending_config.contains_key("model")
                 {
                     m.pending_config.insert("model".into(), want.clone());
                     m.model = Some(want);
@@ -693,54 +708,98 @@ impl Session {
             self.save_meta(); // persiste la map vidée même si les appels échouent
         }
         for (k, v) in pending {
-            let r = match k.as_str() {
-                // model/mode : d'abord la config_option annoncée, puis le
-                // setter dédié en repli. Le repli n'a pas toujours de
-                // garde-fou (set_mode envoie la valeur brute) — un refus
-                // de résolution au 1er essai sur liste fraîche reste
-                // définitif même si le repli échoue pour une autre raison.
-                id @ ("model" | "mode") => {
-                    // Essai silencieux : l'échec du 1er essai est enchaîné
-                    // par le setter dédié — un agent sans
-                    // session/set_config_option (claude-code-acp) ne doit
-                    // pas laisser d'erreur rouge quand le repli réussit.
-                    match self.set_config_option_quiet(id, &v).await {
-                        Ok(()) => Ok(()),
-                        Err(e1) => {
-                            let e1_res = config::is_resolution_error(&format!("{e1:#}"));
-                            let fb = if id == "model" {
-                                self.set_model(&v).await.map(|_| ())
-                            } else {
-                                self.set_mode(&v).await
-                            };
-                            match fb {
-                                Ok(()) => Ok(()),
-                                Err(e2) => {
-                                    let fresh = self.config_gen.load(Ordering::SeqCst) != cfg_gen0;
-                                    if fresh && e1_res {
-                                        Err(e1)
-                                    } else {
-                                        Err(e2)
-                                    }
+            // Retry = échec transitoire : la paire retourne en
+            // pending_config — retentée une fois par le settle final
+            // de spawn_agent dans la même fenêtre de spawn.
+            if matches!(
+                self.settle_pending_entry(&k, &v, cfg_gen0).await,
+                PendingSettle::Retry
+            ) {
+                // Une intention plus récente a pu parquer pour la même
+                // clé pendant le RPC : ne pas l'écraser avec l'ancienne
+                // valeur — la nouvelle sera soldée par le settle final.
+                self.meta
+                    .lock()
+                    .unwrap()
+                    .pending_config
+                    .entry(k)
+                    .or_insert(v);
+            }
+        }
+        if !self.meta.lock().unwrap().pending_config.is_empty() {
+            self.save_meta();
+        }
+        // Reset de cycle : un spawn réussi solde la trace d'erreur
+        // d'un éventuel cycle précédent (respawn, /clear, réveil) et
+        // lève la retenue — le drain post-spawn livrera la file.
+        self.take_error_hold();
+        self.clear_last_error();
+        self.set_state("idle");
+        Ok(true)
+    }
+
+    /// Solde une entrée `pending_config` `(k, v)` : applique la valeur
+    /// via le canal idoine (config_option annoncée puis setter dédié
+    /// pour model/mode) et classe l'issue — `Done` (appliquée, ou
+    /// refus DÉFINITIF soldé : la valeur est absente de la liste
+    /// fraîchement annoncée ce spawn, la re-pendre bouclerait le warn
+    /// à chaque spawn) ; `Retry` (transitoire : agent pas prêt,
+    /// transport, rate-limit — l'appelant la garde en pending_config
+    /// pour le prochain spawn). N'émet jamais l'Error brut de
+    /// set_config_option : l'échec est soldé ici avec son propre
+    /// compte-rendu.
+    async fn settle_pending_entry(
+        self: &Arc<Self>,
+        k: &str,
+        v: &str,
+        cfg_gen0: u64,
+    ) -> PendingSettle {
+        let r = match k {
+            // model/mode : d'abord la config_option annoncée, puis le
+            // setter dédié en repli. Le repli n'a pas toujours de
+            // garde-fou (set_mode envoie la valeur brute) — un refus
+            // de résolution au 1er essai sur liste fraîche reste
+            // définitif même si le repli échoue pour une autre raison.
+            id @ ("model" | "mode") => {
+                // Essai silencieux : l'échec du 1er essai est enchaîné
+                // par le setter dédié — un agent sans
+                // session/set_config_option (claude-code-acp) ne doit
+                // pas laisser d'erreur rouge quand le repli réussit.
+                match self.set_config_option_quiet(id, v).await {
+                    Ok(()) => Ok(()),
+                    Err(e1) => {
+                        let e1_res = config::is_resolution_error(&format!("{e1:#}"));
+                        let fb = if id == "model" {
+                            self.set_model_live(v).await.map(|_| ())
+                        } else {
+                            self.set_mode_live(v).await
+                        };
+                        match fb {
+                            Ok(()) => Ok(()),
+                            Err(e2) => {
+                                let fresh = self.config_gen.load(Ordering::SeqCst) != cfg_gen0;
+                                if fresh && e1_res {
+                                    Err(e1)
+                                } else {
+                                    Err(e2)
                                 }
                             }
                         }
                     }
                 }
-                // Rejeu interne : silencieux — l'échec est soldé par le
-                // bloc Err ci-dessous (re-pend ou refus définitif) avec
-                // son propre event ; l'Error de set_config_option serait
-                // un doublon.
-                _ => self.set_config_option_quiet(&k, &v).await,
-            };
-            if let Err(e) = r {
-                // Deux classes d'échec : un refus DÉFINITIF (la valeur
-                // est absente de la liste que l'agent vient d'annoncer
-                // pendant ce spawn — erreur de résolution du garde-fou,
-                // pas un Invalid params ACP) est soldé : re-pendre
-                // bouclerait le warn à chaque spawn à vie. Le transitoire
-                // (agent pas prêt, transport, rate-limit, liste périmée
-                // non rafraîchie ce spawn) garde le re-pending.
+            }
+            // Rejeu interne : silencieux — l'échec est soldé par le
+            // bloc Err ci-dessous (re-pend ou refus définitif) avec
+            // son propre event ; l'Error de set_config_option serait
+            // un doublon.
+            _ => self.set_config_option_quiet(k, v).await,
+        };
+        match r {
+            Ok(()) => {
+                self.config_rejected.lock().unwrap().remove(k);
+                PendingSettle::Done
+            }
+            Err(e) => {
                 let fresh = self.config_gen.load(Ordering::SeqCst) != cfg_gen0;
                 let definitive = fresh && config::is_resolution_error(&format!("{e:#}"));
                 if definitive {
@@ -767,8 +826,8 @@ impl Session {
                     }
                     self.save_meta();
                     let mut rej = self.config_rejected.lock().unwrap();
-                    if rej.get(&k).map(String::as_str) != Some(v.as_str()) {
-                        rej.insert(k.clone(), v.clone());
+                    if rej.get(k).map(String::as_str) != Some(v) {
+                        rej.insert(k.to_string(), v.to_string());
                         drop(rej);
                         self.emit(EventKind::System {
                             text: format!(
@@ -777,28 +836,94 @@ impl Session {
                             ),
                         });
                     }
+                    PendingSettle::Done
                 } else {
                     self.emit(EventKind::Error {
                         message: format!("deferred config {k}={v}: {e:#}"),
                     });
-                    // Re-mise en pending : un échec transitoire ne doit pas
-                    // perdre la condition voulue — retentée au prochain spawn.
-                    self.meta.lock().unwrap().pending_config.insert(k, v);
+                    PendingSettle::Retry
                 }
-            } else {
-                self.config_rejected.lock().unwrap().remove(&k);
+            }
+        }
+    }
+
+    /// Solde les demandes de config EXTERNES parquées pendant la
+    /// fenêtre de spawn (`config_parked` → pending_config) qui sont
+    /// arrivées APRÈS le drain du handshake — pendant les RPC
+    /// d'apply_spawn_config, entre deux entries du drain, ou pendant
+    /// un replay. `spawning` est encore vrai : les nouveaux appels
+    /// continuent de parquer et chaque passe les reprend tant qu'elles
+    /// ne sont pas déjà tentées (une paire en échec transitoire n'est
+    /// PAS retentée — elle attend le prochain spawn). Le replay des
+    /// options par-modèle est DANS la boucle : un set model de la
+    /// passe les a remises à leur défaut, et ses propres RPC peuvent
+    /// laisser parquer de nouvelles demandes — on ne sort que quand
+    /// une passe complète (settle + replay) ne révèle plus de paire
+    /// non tentée, ce qui synchronise la fin du settle avec le
+    /// relâchement du flag `spawning` par l'appelant.
+    async fn settle_spawn_window_config(self: &Arc<Self>, cfg_gen0: u64) {
+        let mut attempted: std::collections::HashSet<(String, String)> =
+            std::collections::HashSet::new();
+        loop {
+            // Ordre de rejeu : modèle D'ABORD (les options par-modèle
+            // sont évaluées contre lui), mode, puis le reste — même
+            // tri que le drain du handshake.
+            let batch: Vec<(String, String)> = {
+                let m = self.meta.lock().unwrap();
+                let mut v: Vec<(String, String)> = m
+                    .pending_config
+                    .iter()
+                    .map(|(k, x)| (k.clone(), x.clone()))
+                    .filter(|p| !attempted.contains(p))
+                    .collect();
+                v.sort_by_key(|(k, _)| match k.as_str() {
+                    "model" => 0,
+                    "mode" => 1,
+                    _ => 2,
+                });
+                v
+            };
+            for (k, v) in batch {
+                attempted.insert((k.clone(), v.clone()));
+                // Remplacée par une demande plus récente entre la
+                // lecture et l'application → l'ancienne est sautée,
+                // la nouvelle sera prise à la passe suivante.
+                let current = self.meta.lock().unwrap().pending_config.get(&k).cloned();
+                if current.as_deref() != Some(v.as_str()) {
+                    continue;
+                }
+                if matches!(
+                    self.settle_pending_entry(&k, &v, cfg_gen0).await,
+                    PendingSettle::Done
+                ) {
+                    let mut m = self.meta.lock().unwrap();
+                    if m.pending_config.get(&k).map(String::as_str) == Some(v.as_str()) {
+                        m.pending_config.remove(&k);
+                    }
+                }
+            }
+            // Le replay émet des RPC pendant que `spawning` est vrai :
+            // une demande externe peut parquer pendant l'attente —
+            // revérifier APRÈS et reprendre tant qu'il reste des paires
+            // non tentées (une paire en échec transitoire, déjà tentée,
+            // attend le prochain spawn). Sans ça une demande arrivée
+            // pendant le DERNIER replay restait pendante jusqu'au
+            // prochain spawn alors que le 1er prompt pouvait partir.
+            self.replay_model_scoped_config().await;
+            let pending_left = {
+                let m = self.meta.lock().unwrap();
+                m.pending_config
+                    .iter()
+                    .map(|(k, x)| (k.clone(), x.clone()))
+                    .any(|p| !attempted.contains(&p))
+            };
+            if !pending_left {
+                break;
             }
         }
         if !self.meta.lock().unwrap().pending_config.is_empty() {
             self.save_meta();
         }
-        // Reset de cycle : un spawn réussi solde la trace d'erreur
-        // d'un éventuel cycle précédent (respawn, /clear, réveil) et
-        // lève la retenue — le drain post-spawn livrera la file.
-        self.take_error_hold();
-        self.clear_last_error();
-        self.set_state("idle");
-        Ok(true)
     }
 
     /// Fin du session/load (succès, erreur ou kill) : sort du mode

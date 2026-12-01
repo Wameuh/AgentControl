@@ -290,6 +290,610 @@ for line in sys.stdin:
     script
 }
 
+/// Faux agent « devin-like » au handshake LENT (#408) : session/new
+/// tarde ~1,2 s à répondre — la fenêtre où le process est vivant
+/// (is_alive, stdin posé) mais la session native pas encore liée.
+/// Annonce une configOption « model » (default|swe-2-high) et une
+/// « thought_level » PAR-MODÈLE (low|medium|high, défaut medium) ; le
+/// set model renvoie des configOptions fraîches où thought_level est
+/// RETOMBSTÉ à « medium » — comme Devin, qui réinitialise les options
+/// par-modèle à chaque changement de modèle. Chaque requête est
+/// loguée dans req.log (method + params).
+fn fake_agent_slow_config(dir: &Path) -> PathBuf {
+    let script = dir.join("fake-agent-slow.py");
+    let log = dir.join("req.log");
+    std::fs::write(
+        &script,
+        format!(
+            r#"import sys, json, time
+
+LOG = {log:?}
+
+def ok(mid, result):
+    print(json.dumps({{"jsonrpc": "2.0", "id": mid, "result": result}}), flush=True)
+
+def err(mid, message):
+    print(json.dumps({{"jsonrpc": "2.0", "id": mid,
+        "error": {{"code": -32000, "message": message}}}}), flush=True)
+
+def config_options(model, effort):
+    return [
+        {{"id": "model", "category": "model", "currentValue": model,
+          "options": [{{"value": "default"}}, {{"value": "swe-2-high"}}]}},
+        {{"id": "thought_level", "currentValue": effort,
+          "options": [{{"value": "low"}}, {{"value": "medium"}},
+                      {{"value": "high"}}]}}]
+
+CURRENT_MODEL = ["default"]
+
+for line in sys.stdin:
+    line = line.strip()
+    if not line:
+        continue
+    msg = json.loads(line)
+    mid = msg.get("id")
+    method = msg.get("method")
+    params = msg.get("params") or {{}}
+    if mid is None:
+        continue
+    with open(LOG, "a") as f:
+        f.write(json.dumps({{"method": method, "params": params}}) + "\n")
+    if method == "initialize":
+        ok(mid, {{"protocolVersion": 1,
+                 "agentCapabilities": {{"loadSession": True}}}})
+    elif method == "session/new":
+        time.sleep(1.2)
+        ok(mid, {{"sessionId": "new-native-1",
+                 "configOptions": config_options("default", "medium")}})
+    elif method == "session/set_config_option":
+        cid = params.get("configId")
+        val = params.get("value")
+        if cid == "model" and val == "swe-2-high":
+            # Changement de modèle : thought_level retombe à son
+            # défaut chez cet agent (options par-modèle).
+            CURRENT_MODEL[0] = "swe-2-high"
+            ok(mid, {{"configOptions": config_options("swe-2-high", "medium")}})
+        elif cid == "thought_level":
+            ok(mid, {{"configOptions": config_options(CURRENT_MODEL[0], val)}})
+        else:
+            ok(mid, {{}})
+    elif method in ("session/set_model", "session/set_mode"):
+        ok(mid, {{}})
+    elif method == "session/prompt":
+        ok(mid, {{"stopReason": "end_turn"}})
+"#,
+            log = log.display().to_string()
+        ),
+    )
+    .unwrap();
+    script
+}
+
+/// Parse req.log : (index de ligne, configId, value) pour les
+/// session/set_config_option, dans l'ordre d'arrivée.
+fn config_option_calls(dir: &Path) -> Vec<(usize, String, String)> {
+    let log = std::fs::read_to_string(dir.join("req.log")).unwrap_or_default();
+    log.lines()
+        .enumerate()
+        .filter_map(|(i, l)| {
+            let e = serde_json::from_str::<serde_json::Value>(l).ok()?;
+            if e["method"] != "session/set_config_option" {
+                return None;
+            }
+            Some((
+                i,
+                e["params"]["configId"].as_str().unwrap_or("").to_string(),
+                e["params"]["value"].as_str().unwrap_or("").to_string(),
+            ))
+        })
+        .collect()
+}
+
+/// Faux agent pour #408 review : session/new annonce les configOptions
+/// « mode » (default|spawn-mode|user-mode) et « model »
+/// (default|spawn-model|user-model). Le set_config_option
+/// model=spawn-model (la valeur du spawn_cfg) BLOQUE ~1 s avant de
+/// répondre — la fenêtre où une demande externe peut arriver après le
+/// drain du handshake, pendant apply_spawn_config. req.log comme les
+/// autres fakes.
+fn fake_agent_blocking_spawn_cfg(dir: &Path) -> PathBuf {
+    let script = dir.join("fake-agent-block.py");
+    let log = dir.join("req.log");
+    std::fs::write(
+        &script,
+        format!(
+            r#"import sys, json, time
+
+LOG = {log:?}
+
+def ok(mid, result):
+    print(json.dumps({{"jsonrpc": "2.0", "id": mid, "result": result}}), flush=True)
+
+def config_options(model, mode):
+    return [
+        {{"id": "mode", "category": "mode", "currentValue": mode,
+          "options": [{{"value": "default"}}, {{"value": "spawn-mode"}},
+                      {{"value": "user-mode"}}]}},
+        {{"id": "model", "category": "model", "currentValue": model,
+          "options": [{{"value": "default"}}, {{"value": "spawn-model"}},
+                      {{"value": "user-model"}}]}}]
+
+for line in sys.stdin:
+    line = line.strip()
+    if not line:
+        continue
+    msg = json.loads(line)
+    mid = msg.get("id")
+    method = msg.get("method")
+    params = msg.get("params") or {{}}
+    if mid is None:
+        continue
+    with open(LOG, "a") as f:
+        f.write(json.dumps({{"method": method, "params": params}}) + "\n")
+    if method == "initialize":
+        ok(mid, {{"protocolVersion": 1,
+                 "agentCapabilities": {{"loadSession": True}}}})
+    elif method == "session/new":
+        time.sleep(0.8)
+        ok(mid, {{"sessionId": "new-native-1",
+                 "configOptions": config_options("default", "default")}})
+    elif method == "session/set_config_option":
+        cid = params.get("configId")
+        val = params.get("value")
+        if cid == "model" and val == "spawn-model":
+            time.sleep(1.0)
+            ok(mid, {{"configOptions": config_options("spawn-model", "default")}})
+        else:
+            ok(mid, {{}})
+    elif method in ("session/set_model", "session/set_mode"):
+        ok(mid, {{}})
+    elif method == "session/prompt":
+        ok(mid, {{"stopReason": "end_turn"}})
+"#,
+            log = log.display().to_string()
+        ),
+    )
+    .unwrap();
+    script
+}
+
+/// #408 review P1+P2 : spawn_cfg demande model=spawn-model +
+/// mode=spawn-mode ; PENDANT le RPC bloqué d'apply_spawn_config
+/// (post-handshake, spawning encore vrai) l'utilisateur change pour
+/// user-model/user-mode — plus récent, doit primer : les valeurs
+/// spawn-* ne doivent pas être ré-imposées par-dessus, et les
+/// demandes parquées après le drain du handshake doivent être
+/// soldées par le drain final (toutes clés, pas seulement les
+/// options par-modèle).
+#[tokio::test]
+async fn spawn_window_late_model_mode_win_over_spawn_cfg() {
+    let Some(py) = python() else {
+        eprintln!("python missing — test skipped");
+        return;
+    };
+    let (s, dir) = tmp_session_cfg("spawnlate", "native-old3", None, None);
+    let agent = fake_agent_blocking_spawn_cfg(&dir);
+    let cmd = vec![py, agent.display().to_string()];
+    let s2 = Arc::clone(&s);
+    let cmd2 = cmd.clone();
+    let spawn = tokio::spawn(async move {
+        s2.spawn_agent(
+            &cmd2,
+            &Default::default(),
+            None,
+            true,
+            json!([]),
+            Some(crate::session::SpawnCfg {
+                mode: Some("spawn-mode".into()),
+                model: Some("spawn-model".into()),
+                quiet: false,
+            }),
+            SpawnHints::default(),
+        )
+        .await
+    });
+    // Attendre que apply_spawn_config ait ENVOYÉ le set model
+    // spawn-model (logué à la réception — l'agent dort 1 s avant de
+    // répondre) : la demande utilisateur arrive pendant le blocage.
+    let log_path = dir.join("req.log");
+    let mut sent = false;
+    for _ in 0..400 {
+        if std::fs::read_to_string(&log_path)
+            .unwrap_or_default()
+            .contains("spawn-model")
+        {
+            sent = true;
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    }
+    assert!(sent, "spawn-model set_config_option never sent");
+    // Fenêtre post-handshake : spawning vrai, native_session_id frais.
+    assert!(s.is_spawning(), "expected still spawning");
+    s.set_model("user-model")
+        .await
+        .expect("set_model during spawn");
+    s.set_mode("user-mode")
+        .await
+        .expect("set_mode during spawn");
+    let ok = spawn.await.unwrap().unwrap();
+    assert!(ok && s.is_alive());
+    // La dernière intention utilisateur prime : meta + agent.
+    assert_eq!(s.meta_snapshot().model.as_deref(), Some("user-model"));
+    assert_eq!(s.meta_snapshot().mode.as_deref(), Some("user-mode"));
+    let calls = config_option_calls(&dir);
+    let model_calls: Vec<&str> = calls
+        .iter()
+        .filter(|(_, c, _)| c == "model")
+        .map(|(_, _, v)| v.as_str())
+        .collect();
+    let mode_calls: Vec<&str> = calls
+        .iter()
+        .filter(|(_, c, _)| c == "mode")
+        .map(|(_, _, v)| v.as_str())
+        .collect();
+    // spawn_cfg d'abord (apply_spawn_config), choix utilisateur
+    // ensuite (drain final) — jamais l'inverse.
+    assert_eq!(
+        model_calls,
+        vec!["spawn-model", "user-model"],
+        "model order wrong: {calls:?}"
+    );
+    assert_eq!(
+        mode_calls,
+        vec!["spawn-mode", "user-mode"],
+        "mode order wrong: {calls:?}"
+    );
+    // Rien de perdu en pending : tout a été soldé ce spawn.
+    assert!(
+        s.meta_snapshot().pending_config.is_empty(),
+        "pending_config not drained: {:?}",
+        s.meta_snapshot().pending_config
+    );
+    s.kill().await;
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// #408 review P2 : spawn_cfg demande spawn-model/spawn-mode ; les
+/// choix utilisateur user-model/user-mode sont parqués PENDANT le
+/// handshake (session/new lent) → drainés par le drain du handshake,
+/// PUIS apply_spawn_config ne doit PAS ré-imposer les valeurs de
+/// création par-dessus (spawn_user_cfg) : les spawn-* ne doivent
+/// jamais être envoyés.
+#[tokio::test]
+async fn spawn_window_user_choice_beats_spawn_cfg() {
+    let Some(py) = python() else {
+        eprintln!("python missing — test skipped");
+        return;
+    };
+    let (s, dir) = tmp_session_cfg("spawnbeat", "native-old4", None, None);
+    let agent = fake_agent_blocking_spawn_cfg(&dir);
+    let cmd = vec![py, agent.display().to_string()];
+    let s2 = Arc::clone(&s);
+    let cmd2 = cmd.clone();
+    let spawn = tokio::spawn(async move {
+        s2.spawn_agent(
+            &cmd2,
+            &Default::default(),
+            None,
+            true,
+            json!([]),
+            Some(crate::session::SpawnCfg {
+                mode: Some("spawn-mode".into()),
+                model: Some("spawn-model".into()),
+                quiet: false,
+            }),
+            SpawnHints::default(),
+        )
+        .await
+    });
+    // Fenêtre handshake : process vivant, spawning vrai, session/new
+    // encore en vol (0,8 s de sleep côté agent).
+    for _ in 0..200 {
+        if s.is_alive() && s.is_spawning() {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    }
+    s.set_model("user-model")
+        .await
+        .expect("set_model during spawn");
+    s.set_mode("user-mode")
+        .await
+        .expect("set_mode during spawn");
+    let ok = spawn.await.unwrap().unwrap();
+    assert!(ok && s.is_alive());
+    assert_eq!(s.meta_snapshot().model.as_deref(), Some("user-model"));
+    assert_eq!(s.meta_snapshot().mode.as_deref(), Some("user-mode"));
+    let log = std::fs::read_to_string(dir.join("req.log")).unwrap();
+    // Les valeurs de création ne sont JAMAIS parties : l'intention
+    // utilisateur plus récente a primé sur spawn_cfg.
+    assert!(
+        !log.contains("spawn-model") && !log.contains("spawn-mode"),
+        "spawn_cfg re-imposed over user choice: {log}"
+    );
+    let calls = config_option_calls(&dir);
+    assert!(
+        calls
+            .iter()
+            .any(|(_, c, v)| c == "model" && v == "user-model"),
+        "user-model not applied: {calls:?}"
+    );
+    assert!(
+        calls
+            .iter()
+            .any(|(_, c, v)| c == "mode" && v == "user-mode"),
+        "user-mode not applied: {calls:?}"
+    );
+    s.kill().await;
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Faux agent pour les tests de concurrence #408 round 2 : annonce
+/// mode/model/thought_level et suit l'état courant dans ses réponses
+/// configOptions. Comportements déclenchés par la VALEUR :
+/// - thought_level=low : dort 1 s puis répond une erreur transitoire
+///   (échec retentable, pas un refus de résolution) ;
+/// - thought_level=high : la 2e occurrence dort 1,2 s (la ré-affirmation
+///   du replay post-set-model — la fenêtre où une demande externe peut
+///   parquer) ;
+/// - model : change CURRENT_MODEL et remet thought_level à « medium »
+///   (options par-modèle remises à défaut à chaque set model).
+fn fake_agent_race_config(dir: &Path) -> PathBuf {
+    let script = dir.join("fake-agent-race.py");
+    let log = dir.join("req.log");
+    std::fs::write(
+        &script,
+        format!(
+            r#"import sys, json, time
+
+LOG = {log:?}
+STATE = {{"model": "default", "mode": "default",
+          "thought": "medium", "high_count": 0}}
+
+def ok(mid, result):
+    print(json.dumps({{"jsonrpc": "2.0", "id": mid, "result": result}}), flush=True)
+
+def err(mid, message):
+    print(json.dumps({{"jsonrpc": "2.0", "id": mid,
+        "error": {{"code": -32000, "message": message}}}}), flush=True)
+
+def config_options():
+    return [
+        {{"id": "mode", "category": "mode", "currentValue": STATE["mode"],
+          "options": [{{"value": "default"}}, {{"value": "late-mode"}}]}},
+        {{"id": "model", "category": "model", "currentValue": STATE["model"],
+          "options": [{{"value": "default"}}, {{"value": "spawn-model"}},
+                      {{"value": "late-model"}}]}},
+        {{"id": "thought_level", "currentValue": STATE["thought"],
+          "options": [{{"value": "low"}}, {{"value": "medium"}},
+                      {{"value": "high"}}]}}]
+
+for line in sys.stdin:
+    line = line.strip()
+    if not line:
+        continue
+    msg = json.loads(line)
+    mid = msg.get("id")
+    method = msg.get("method")
+    params = msg.get("params") or {{}}
+    if mid is None:
+        continue
+    with open(LOG, "a") as f:
+        f.write(json.dumps({{"method": method, "params": params}}) + "\n")
+    if method == "initialize":
+        ok(mid, {{"protocolVersion": 1,
+                 "agentCapabilities": {{"loadSession": True}}}})
+    elif method == "session/new":
+        time.sleep(1.2)
+        ok(mid, {{"sessionId": "new-native-1",
+                 "configOptions": config_options()}})
+    elif method == "session/set_config_option":
+        cid = params.get("configId")
+        val = params.get("value")
+        if cid == "thought_level" and val == "low":
+            time.sleep(1.0)
+            err(mid, "transient boom")
+        elif cid == "thought_level" and val == "high":
+            STATE["high_count"] += 1
+            if STATE["high_count"] == 2:
+                time.sleep(1.2)
+            STATE["thought"] = "high"
+            ok(mid, {{"configOptions": config_options()}})
+        elif cid == "model":
+            STATE["model"] = val
+            STATE["thought"] = "medium"
+            ok(mid, {{"configOptions": config_options()}})
+        elif cid == "mode":
+            STATE["mode"] = val
+            ok(mid, {{"configOptions": config_options()}})
+        else:
+            ok(mid, {{}})
+    elif method in ("session/set_model", "session/set_mode"):
+        ok(mid, {{}})
+    elif method == "session/prompt":
+        ok(mid, {{"stopReason": "end_turn"}})
+"#,
+            log = log.display().to_string()
+        ),
+    )
+    .unwrap();
+    script
+}
+
+/// Attend que req.log contienne `n` occurrences d'un set_config_option
+/// `(cid, val)` — le fake logue À LA RÉCEPTION, donc la ligne est là
+/// pendant que l'agent dort sur le RPC.
+async fn wait_config_calls(dir: &Path, cid: &str, val: &str, n: usize) {
+    for _ in 0..600 {
+        let count = config_option_calls(dir)
+            .iter()
+            .filter(|(_, c, v)| c == cid && v == val)
+            .count();
+        if count >= n {
+            return;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    }
+    panic!("timeout waiting for {n} call(s) {cid}={val}");
+}
+
+/// #408 review round 2 : une demande model/mode parquée PENDANT le
+/// replay final (RPC thought_level=high bloqué) doit être soldée dans
+/// la même fenêtre de spawn — sinon elle attend le prochain spawn et
+/// le 1er prompt peut partir sous l'ancien modèle.
+#[tokio::test]
+async fn spawn_window_park_during_replay_is_settled() {
+    let Some(py) = python() else {
+        eprintln!("python missing — test skipped");
+        return;
+    };
+    let (s, dir) = tmp_session_cfg("spawnreplay", "native-old5", None, None);
+    let agent = fake_agent_race_config(&dir);
+    let cmd = vec![py, agent.display().to_string()];
+    let s2 = Arc::clone(&s);
+    let cmd2 = cmd.clone();
+    let spawn = tokio::spawn(async move {
+        s2.spawn_agent(
+            &cmd2,
+            &Default::default(),
+            None,
+            true,
+            json!([]),
+            Some(crate::session::SpawnCfg {
+                mode: None,
+                model: Some("spawn-model".into()),
+                quiet: false,
+            }),
+            SpawnHints::default(),
+        )
+        .await
+    });
+    // Penser thought_level=high pendant le handshake (session/new
+    // dort 1,2 s) : drain l'applique, apply_spawn_config change le
+    // modèle → l'agent remet thought_level à medium → le replay de la
+    // boucle settle re-pousse high (2e occurrence = bloquée 1,2 s).
+    for _ in 0..200 {
+        if s.is_alive() && s.is_spawning() {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    }
+    s.set_config_option("thought_level", "high")
+        .await
+        .expect("park thought_level during spawn");
+    // La 2e poussée high est EN VOL (agent endormi) : parquer
+    // model/mode maintenant — fenêtre du replay final.
+    wait_config_calls(&dir, "thought_level", "high", 2).await;
+    s.set_model("late-model")
+        .await
+        .expect("set_model during replay");
+    s.set_mode("late-mode")
+        .await
+        .expect("set_mode during replay");
+    let ok = spawn.await.unwrap().unwrap();
+    assert!(ok && s.is_alive());
+    assert_eq!(s.meta_snapshot().model.as_deref(), Some("late-model"));
+    assert_eq!(s.meta_snapshot().mode.as_deref(), Some("late-mode"));
+    assert!(
+        s.meta_snapshot().pending_config.is_empty(),
+        "pending_config not drained: {:?}",
+        s.meta_snapshot().pending_config
+    );
+    let calls = config_option_calls(&dir);
+    // Les demandes arrivées pendant le replay ont été appliquées
+    // APRÈS lui (et pas au prochain spawn).
+    let replay_pos = calls
+        .iter()
+        .filter(|(_, c, v)| c == "thought_level" && v == "high")
+        .nth(1)
+        .map(|(i, _, _)| *i)
+        .expect("replay high missing");
+    let late_model_pos = calls
+        .iter()
+        .find(|(_, c, v)| c == "model" && v == "late-model")
+        .map(|(i, _, _)| *i)
+        .expect("late-model never sent");
+    let late_mode_pos = calls
+        .iter()
+        .find(|(_, c, v)| c == "mode" && v == "late-mode")
+        .map(|(i, _, _)| *i)
+        .expect("late-mode never sent");
+    assert!(
+        late_model_pos > replay_pos && late_mode_pos > replay_pos,
+        "late config not applied after replay: {calls:?}"
+    );
+    s.kill().await;
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// #408 review round 2 : le retry du drain du handshake ne doit pas
+/// ré-écraser une intention plus récente. low est drainé puis son RPC
+/// échoue transitoirement ; high est parqué PENDANT le RPC — high doit
+/// être appliquée, pas low.
+#[tokio::test]
+async fn spawn_window_retry_keeps_newer_intent() {
+    let Some(py) = python() else {
+        eprintln!("python missing — test skipped");
+        return;
+    };
+    let (s, dir) = tmp_session_cfg("spawnretry", "native-old6", None, None);
+    let agent = fake_agent_race_config(&dir);
+    let cmd = vec![py, agent.display().to_string()];
+    let s2 = Arc::clone(&s);
+    let cmd2 = cmd.clone();
+    let spawn = tokio::spawn(async move {
+        s2.spawn_agent(
+            &cmd2,
+            &Default::default(),
+            None,
+            true,
+            json!([]),
+            None,
+            SpawnHints::default(),
+        )
+        .await
+    });
+    for _ in 0..200 {
+        if s.is_alive() && s.is_spawning() {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    }
+    // Penser low pendant le handshake → drain du handshake le solde ;
+    // son RPC dort 1 s puis échoue.
+    s.set_config_option("thought_level", "low")
+        .await
+        .expect("park thought_level=low");
+    // Le RPC low est EN VOL : parquer high — intention plus récente.
+    wait_config_calls(&dir, "thought_level", "low", 1).await;
+    s.set_config_option("thought_level", "high")
+        .await
+        .expect("park thought_level=high");
+    let ok = spawn.await.unwrap().unwrap();
+    assert!(ok && s.is_alive());
+    let calls = config_option_calls(&dir);
+    let efforts: Vec<&str> = calls
+        .iter()
+        .filter(|(_, c, _)| c == "thought_level")
+        .map(|(_, _, v)| v.as_str())
+        .collect();
+    // low tentée une seule fois (échec transitoire soldé) puis high —
+    // jamais low ré-inséré par-dessus la demande plus récente.
+    assert_eq!(
+        efforts,
+        vec!["low", "high"],
+        "effort order wrong: {calls:?}"
+    );
+    assert!(
+        s.meta_snapshot().pending_config.is_empty(),
+        "stale pending_config: {:?}",
+        s.meta_snapshot().pending_config
+    );
+    s.kill().await;
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 /// Kinds du journal (même lecture que `kinds` de session/tests.rs —
 /// dupliquée : les helpers de tests ne sont pas partagés entre
 /// sous-modules).
@@ -728,6 +1332,152 @@ async fn queue_rate_limit_still_requeued() {
         3,
         "{ks:?}"
     );
+    s.kill().await;
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// #408 : pendant la fenêtre de spawn (process vivant, handshake en
+/// vol), un set_config_option externe ne doit PLUS échouer en dur sur
+/// « no native session id » — la valeur est parquée dans
+/// pending_config et rejouée par le drain post-handshake.
+#[tokio::test]
+async fn spawn_window_config_is_parked_then_replayed() {
+    let Some(py) = python() else {
+        eprintln!("python missing — test skipped");
+        return;
+    };
+    let (s, dir) = tmp_session_cfg("spawnpark", "native-old", None, None);
+    let agent = fake_agent_slow_config(&dir);
+    let cmd = vec![py, agent.display().to_string()];
+    let s2 = Arc::clone(&s);
+    let cmd2 = cmd.clone();
+    let spawn = tokio::spawn(async move {
+        s2.spawn_agent(
+            &cmd2,
+            &Default::default(),
+            None,
+            true,
+            json!([]),
+            None,
+            SpawnHints::default(),
+        )
+        .await
+    });
+    // Attendre la fenêtre : process vivant + spawn en vol, session
+    // native pas encore liée (encore l'ancien id ou None).
+    let mut parked_during_spawn = false;
+    for _ in 0..200 {
+        if s.is_alive() && s.is_spawning() {
+            parked_during_spawn = true;
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    }
+    assert!(parked_during_spawn, "spawn window never observed");
+    // LE cas du bug : cette requête échouait « no native session id »
+    // et la valeur était perdue.
+    s.set_config_option("thought_level", "high")
+        .await
+        .expect("set_config_option during spawn must be parked, not error");
+    // Idem pour set_model/set_mode : plus d'erreur « no native
+    // session id » — valeurs parquées pour le drain.
+    s.set_model("swe-2-high")
+        .await
+        .expect("set_model during spawn");
+    s.set_mode("bypass").await.expect("set_mode during spawn");
+    let ok = spawn.await.unwrap().unwrap();
+    assert!(ok && s.is_alive());
+    // Les trois valeurs ont été rejouées après le handshake.
+    let calls = config_option_calls(&dir);
+    let has = |cid: &str, v: &str| calls.iter().any(|(_, c, x)| c == cid && x == v);
+    assert!(
+        has("thought_level", "high"),
+        "effort not replayed: {calls:?}"
+    );
+    assert!(has("model", "swe-2-high"), "model not replayed: {calls:?}");
+    // mode n'est pas annoncé en configOption → drain via
+    // set_config_option « mode » (ou repli set_mode).
+    let log = std::fs::read_to_string(dir.join("req.log")).unwrap();
+    assert!(
+        has("mode", "bypass") || (log.contains("session/set_mode") && log.contains("bypass")),
+        "mode not replayed: {log}"
+    );
+    // Aucune erreur « no native session id » nulle part.
+    assert!(
+        !script_texts(&dir)
+            .iter()
+            .any(|t| t.contains("no native session id")),
+        "native-session-id error leaked: {:?}",
+        script_texts(&dir)
+    );
+    s.kill().await;
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// #408 suite : modèle non-défaut + effort — l'effort parqué doit
+/// être (re)poussé APRÈS le set model du spawn : chez cet agent le
+/// set model fait retomber thought_level à « medium », un replay
+/// avant lui serait écrasé (même symptôme final : effort perdu).
+#[tokio::test]
+async fn spawn_window_effort_applied_after_model() {
+    let Some(py) = python() else {
+        eprintln!("python missing — test skipped");
+        return;
+    };
+    let (s, dir) = tmp_session_cfg("spawneffort", "native-old2", None, None);
+    let agent = fake_agent_slow_config(&dir);
+    let cmd = vec![py, agent.display().to_string()];
+    let s2 = Arc::clone(&s);
+    let cmd2 = cmd.clone();
+    let spawn = tokio::spawn(async move {
+        s2.spawn_agent(
+            &cmd2,
+            &Default::default(),
+            None,
+            true,
+            json!([]),
+            Some(crate::session::SpawnCfg {
+                mode: None,
+                model: Some("swe-2-high".into()),
+                quiet: false,
+            }),
+            SpawnHints::default(),
+        )
+        .await
+    });
+    for _ in 0..200 {
+        if s.is_alive() && s.is_spawning() {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    }
+    s.set_config_option("thought_level", "high")
+        .await
+        .expect("set_config_option during spawn must be parked, not error");
+    let ok = spawn.await.unwrap().unwrap();
+    assert!(ok && s.is_alive());
+    assert_eq!(s.meta_snapshot().model.as_deref(), Some("swe-2-high"));
+    let calls = config_option_calls(&dir);
+    let model_idx = calls
+        .iter()
+        .position(|(_, c, v)| c == "model" && v == "swe-2-high")
+        .expect("model never pushed");
+    let last_effort_idx = calls
+        .iter()
+        .rposition(|(_, c, v)| c == "thought_level" && v == "high")
+        .expect("effort never replayed");
+    assert!(
+        last_effort_idx > model_idx,
+        "effort replayed before final model set — would be reset: {calls:?}"
+    );
+    // L'état rapporté final est bien l'effort demandé.
+    let effort_now = s
+        .meta_snapshot()
+        .config_options
+        .iter()
+        .find(|o| o.id == "thought_level")
+        .map(|o| o.current_value.clone());
+    assert_eq!(effort_now.as_deref(), Some("high"));
     s.kill().await;
     let _ = std::fs::remove_dir_all(&dir);
 }

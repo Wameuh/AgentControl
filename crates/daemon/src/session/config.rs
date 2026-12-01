@@ -12,13 +12,44 @@ use std::sync::Arc;
 use crate::acp;
 
 impl Session {
+    /// Vrai si une demande de config ne peut pas être adressée à
+    /// l'agent MAINTENANT : process mort, spawn en vol (le stdin est
+    /// posé avant la fin du handshake — `native_session_id` absent ou
+    /// encore celui de l'ancien cycle, un RPC partirait sur une
+    /// session pas liée) ou session jamais liée. La valeur est alors
+    /// parquée dans `pending_config` et rejouée par le drain
+    /// post-handshake — même chemin que la branche « agent mort », qui
+    /// sinon faisait échouer l'appel en dur (« no native session id »)
+    /// et perdait la valeur (ex. thought_level à la création).
+    /// Réservé aux appels EXTERNES : les rejeux internes
+    /// (drain pending_config, apply_spawn_config,
+    /// replay_model_scoped_config) passent par les variantes `_live` /
+    /// `set_config_option_quiet`, qui tournent précisément pendant que
+    /// `spawning` est vrai avec un native_session_id frais.
+    fn config_parked(&self) -> bool {
+        !self.is_alive() || self.is_spawning() || self.meta_snapshot().native_session_id.is_none()
+    }
+
+    /// Une demande externe de mode/modèle parquée pendant le spawn en
+    /// cours prime sur la config de création (spawn_cfg) —
+    /// apply_spawn_config ne doit pas la ré-imposer. No-op hors
+    /// fenêtre de spawn (agent mort : le staging pending suffit, la
+    /// valeur de spawn_cfg reste la référence au prochain spawn).
+    pub(super) fn note_spawn_user_config(&self, key: &str) {
+        if self.is_spawning() {
+            self.spawn_user_cfg.lock().unwrap().insert(key.to_string());
+        }
+    }
+
     pub async fn set_mode(&self, mode: &str) -> Result<()> {
-        if !self.is_alive() {
-            // Agent mort : mémoriser, rejoué au resume comme "mode".
+        if self.config_parked() {
+            // Agent mort/en spawn : mémoriser, rejoué au prochain
+            // drain comme "mode".
             // Demande explicite → purge la marque de refus définitif :
             // le replay la retentera et l'event de drop sera réémis
             // (le geste utilisateur ne doit pas disparaître en silence).
             self.config_rejected.lock().unwrap().remove("mode");
+            self.note_spawn_user_config("mode");
             let mut m = self.meta.lock().unwrap();
             m.pending_config.insert("mode".into(), mode.into());
             m.mode = Some(mode.into());
@@ -29,6 +60,15 @@ impl Session {
             });
             return Ok(());
         }
+        self.set_mode_live(mode).await
+    }
+
+    /// Corps live de `set_mode` : appelé par les rejeux internes
+    /// (drain pending_config, apply_spawn_config) pendant que
+    /// `spawning` est encore vrai — le handshake a déjà livré un
+    /// native_session_id frais, les RPC sont adressables. La barrière
+    /// « park » (config_parked) est réservée aux appels externes.
+    pub(super) async fn set_mode_live(&self, mode: &str) -> Result<()> {
         let sid = self
             .meta_snapshot()
             .native_session_id
@@ -99,8 +139,11 @@ impl Session {
     /// mémorisation reste permissive, la liste pouvant être périmée
     /// tant que l'agent n'a pas re-annoncé ses options).
     pub async fn set_model(self: &Arc<Self>, model: &str) -> Result<()> {
-        if !self.is_alive() {
+        if self.config_parked() {
+            // Agent mort/en spawn : même mémorisation que avant —
+            // rejouée par le drain pending_config du spawn en vol.
             self.config_rejected.lock().unwrap().remove("model");
+            self.note_spawn_user_config("model");
             let mut m = self.meta.lock().unwrap();
             m.pending_config.insert("model".into(), model.into());
             m.model = Some(model.into());
@@ -112,6 +155,13 @@ impl Session {
             });
             return Ok(());
         }
+        self.set_model_live(model).await
+    }
+
+    /// Corps live de `set_model` (résolution + routage) — voir
+    /// `set_mode_live` : les rejeux internes l'appellent pendant que
+    /// `spawning` est vrai, la barrière « park » est externe.
+    pub(super) async fn set_model_live(self: &Arc<Self>, model: &str) -> Result<()> {
         // Garde-fou + routage. Une config_option "model" annoncée impose
         // set_config_option pour SES options ; mais la liste applicable
         // est l'union options ACP ∪ available_models — exactement ce que
@@ -154,7 +204,10 @@ impl Session {
                 Resolve::Hit(v) => {
                     if opts.iter().any(|(x, _)| x == &v) {
                         // Option officielle → canal config_option.
-                        match self.set_config_option("model", &v).await {
+                        // _live : ce chemin peut tourner pendant le spawn
+                        // (rejeu drain/apply) — la barrière « park » est
+                        // déjà passée en amont.
+                        match self.set_config_option_live("model", &v, true).await {
                             Ok(()) => {
                                 self.emit_model_applied(&v, wanted);
                                 return Ok(());
@@ -285,6 +338,13 @@ impl Session {
             if want.is_empty() {
                 continue;
             }
+            // Une demande externe plus récente, parquée pendant ce
+            // spawn, prime sur la config de création : ne pas
+            // ré-imposer la valeur du spawn_cfg (le drain final de
+            // spawn_agent rejouera la valeur utilisateur).
+            if self.spawn_user_cfg.lock().unwrap().contains(id) {
+                continue;
+            }
             if quiet {
                 // Ré-affirmation catalogue : la valeur vit dans le store
                 // provider (model_override_cmd), pas dans les options
@@ -361,8 +421,8 @@ impl Session {
                 Ok(()) => Ok(()),
                 Err(e) => {
                     let r2 = match id {
-                        "mode" => self.set_mode(want).await,
-                        _ => self.set_model(want).await.map(|_| ()),
+                        "mode" => self.set_mode_live(want).await,
+                        _ => self.set_model_live(want).await.map(|_| ()),
                     };
                     r2.map_err(|e2| anyhow::anyhow!("{e:#} ; fallback: {e2:#}"))
                 }
@@ -616,11 +676,21 @@ impl Session {
         if let Some(key) = config_id.strip_prefix("ac.") {
             return self.set_daemon_option(key, value);
         }
-        if !self.is_alive() {
+        // Appels externes (report=true) : park aussi pendant le spawn —
+        // le process est vivant mais la session native n'est pas encore
+        // liée, un RPC échouerait en dur et la valeur serait perdue.
+        // Rejeux internes (report=false) : seule la mort de l'agent
+        // gare — ils tournent justement pendant `spawning`.
+        let parked = if report {
+            self.config_parked()
+        } else {
+            !self.is_alive()
+        };
+        if parked {
             // Demande explicite → purge la marque de refus définitif
             // (le replay retentera et le drop réémettra son event).
             self.config_rejected.lock().unwrap().remove(config_id);
-            let opts = {
+            let (opts, modelish) = {
                 let mut m = self.meta.lock().unwrap();
                 m.pending_config.insert(config_id.into(), value.into());
                 if let Some(opt) = m.config_options.iter_mut().find(|o| o.id == config_id) {
@@ -646,8 +716,15 @@ impl Session {
                         m.desired_config.insert(config_id.into(), value.into());
                     }
                 }
-                m.config_options.clone()
+                (m.config_options.clone(), modelish)
             };
+            // Mode/modèle demandés pendant le spawn : apply_spawn_config
+            // ne doit pas ré-imposer la valeur de création par-dessus.
+            if config_id == "mode" {
+                self.note_spawn_user_config("mode");
+            } else if modelish {
+                self.note_spawn_user_config("model");
+            }
             self.save_meta();
             self.emit(EventKind::System {
                 text: format!("{config_id}={value} stored — applied on resume"),
@@ -655,6 +732,19 @@ impl Session {
             self.emit(EventKind::ConfigOptions { options: opts });
             return Ok(());
         }
+        self.set_config_option_live(config_id, value, report).await
+    }
+
+    /// Corps live de `set_config_option` (garde-fou de résolution +
+    /// push) — voir `set_mode_live` : les rejeux internes et
+    /// `set_model_live` l'appellent pendant que `spawning` est vrai,
+    /// la barrière « park » est passée en amont.
+    pub(super) async fn set_config_option_live(
+        &self,
+        config_id: &str,
+        value: &str,
+        report: bool,
+    ) -> Result<()> {
         // Garde-fou : si le configId est annoncé dans config_options avec
         // une liste, la valeur est résolue contre elle (exact, casse,
         // préfixe univoque) — jamais de valeur absente de la liste envoyée
@@ -951,7 +1041,15 @@ impl Session {
                         // prochain spawn (desired_config la rejouera de
                         // toute façon, pending couvre les valeurs
                         // ré-armées par revive_rejected_config).
-                        self.meta.lock().unwrap().pending_config.insert(k, v);
+                        // entry().or_insert : une intention externe plus
+                        // récente a pu parquer pour cette clé pendant le
+                        // RPC — ne pas l'écraser avec l'ancienne.
+                        self.meta
+                            .lock()
+                            .unwrap()
+                            .pending_config
+                            .entry(k)
+                            .or_insert(v);
                     }
                 }
             }
