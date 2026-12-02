@@ -10,6 +10,106 @@ use proto::EventKind;
 /// (ni usage_update réduit, ni message "compacted", ni cancel).
 const COMPACT_TIMEOUT_SECS: u64 = 180;
 
+/// Auto-compacts AUTOMatiques consécutifs sans réduction de jauge
+/// constatée avant que le déclencheur ne se taise (#412) : un compact
+/// qui ne réduit pas le contexte ne doit pas être retenté en boucle —
+/// chaque essai coûte un tour bloqué et un « continue your task ».
+const MAX_COMPACT_FAILS: u32 = 2;
+
+/// Garde-fou anti-boucle de l'auto-compact (#412). La jauge seule ne
+/// suffit pas : un agent dont le compact ne réduit pas `context_used`
+/// (ou dont la jauge ne le reflète pas) ferait rejouer seuil → compact
+/// → « continue your task » → seuil sans fin — la session « figée »
+/// du symptôme. Ici on juge chaque auto-compact au franchissement
+/// SUIVANT : la plus basse jauge vue depuis son armement est comparée
+/// à sa valeur de départ — divisée par ~2 = le compact a mordu, sinon
+/// échec (un simple passage sous le seuil ne suffit pas : la
+/// compaction doit laisser une vraie marge, sinon le seuil est
+/// regagné au tour suivant et la boucle reprend). `MAX_COMPACT_FAILS`
+/// échecs d'affilée → `muted` : plus aucun déclenchement automatique
+/// jusqu'à preuve d'efficacité (compact manuel / action utilisateur /
+/// compact qui réduit).
+#[derive(Default)]
+pub(super) struct CompactGuard {
+    /// Plus basse jauge contexte observée depuis l'armement du
+    /// dernier auto-compact — None tant qu'aucun usage_update n'est
+    /// arrivé dans la fenêtre (compté alors comme non-réduction).
+    min_used: Option<u64>,
+    /// `used_at_start` du dernier auto-compact, en attente du verdict
+    /// qui sera rendu au prochain franchissement de seuil.
+    pending_u0: Option<u64>,
+    /// Auto-compacts automatiques inefficaces consécutifs.
+    fails: u32,
+    /// Déclenchement automatique suspendu (fails ≥ MAX_COMPACT_FAILS).
+    muted: bool,
+}
+
+/// Verdict de `CompactGuard::check` — `MutedNew` = la suspension vient
+/// d'être posée (le caller journalise l'événement une seule fois).
+pub(super) enum CompactGate {
+    Allow,
+    Muted,
+    MutedNew,
+}
+
+impl CompactGuard {
+    /// Plie une lecture de jauge dans le minimum glissant.
+    pub(super) fn note_used(&mut self, used: u64) {
+        self.min_used = Some(self.min_used.map_or(used, |m| m.min(used)));
+    }
+
+    /// Un compact AUTO vient d'être armé : nouvelle fenêtre de mesure
+    /// (le min repart de zéro — les lectures d'avant le compact ne
+    /// disent rien de son efficacité).
+    fn arm_auto(&mut self, used_at_start: Option<u64>) {
+        self.pending_u0 = used_at_start;
+        self.min_used = None;
+    }
+
+    /// Compact MANUEL ou message utilisateur : l'humain reprend la
+    /// main — budget d'échecs et suspension levés (un /compact manuel
+    /// qui réduit la jauge prouvera l'efficacité au prochain
+    /// franchissement via `pending_u0`, conservé tel quel).
+    fn user_takeover(&mut self) {
+        self.fails = 0;
+        self.muted = false;
+    }
+
+    /// Verdict au moment d'un (re)franchissement du seuil : plie la
+    /// lecture courante, juge le compact précédent le cas échéant et
+    /// dit si un nouvel auto-compact peut partir.
+    pub(super) fn check(&mut self, used: u64) -> CompactGate {
+        self.note_used(used);
+        let mut just_muted = false;
+        if let Some(u0) = self.pending_u0.take() {
+            // Efficace = la jauge est descendue sous la MOITIÉ de la
+            // valeur de départ : une compaction réelle laisse une
+            // marge franche (résumé + fenêtre récente), un « compact »
+            // cosmétique qui shave quelques k tokens referait franchir
+            // le seuil presque aussitôt — exactement la boucle #412.
+            if self.min_used.is_some_and(|m| m < u0 / 2) {
+                // Franche réduction de jauge → compact efficace :
+                // budget d'échecs soldé.
+                self.fails = 0;
+                self.muted = false;
+            } else {
+                self.fails = (self.fails + 1).min(MAX_COMPACT_FAILS);
+                if self.fails >= MAX_COMPACT_FAILS && !self.muted {
+                    self.muted = true;
+                    just_muted = true;
+                }
+            }
+        }
+        if just_muted {
+            CompactGate::MutedNew
+        } else if self.muted {
+            CompactGate::Muted
+        } else {
+            CompactGate::Allow
+        }
+    }
+}
+
 /// `/compact` (avec ou sans arguments) déclenche une compaction côté
 /// agent — le prompt rend la main immédiatement mais la compaction
 /// continue en arrière-plan.
@@ -102,6 +202,23 @@ impl Session {
         {
             return;
         }
+        // Garde-fou anti-boucle (#412) : juge le compact AUTO précédent
+        // sur la plus basse jauge vue depuis son armement — inefficace
+        // à répétition → déclenchement suspendu (muted) jusqu'à action
+        // utilisateur ou compact qui réduit.
+        match self.compact_guard.lock().unwrap().check(used) {
+            CompactGate::Allow => {}
+            CompactGate::Muted => return,
+            CompactGate::MutedNew => {
+                self.emit(EventKind::System {
+                    text: format!(
+                        "auto compact suspended — {} consecutive compacts without context reduction (send a message or run /compact to retry)",
+                        MAX_COMPACT_FAILS
+                    ),
+                });
+                return;
+            }
+        }
         self.emit(EventKind::System {
             text: format!(
                 "context threshold reached ({}) — automatic compact",
@@ -134,6 +251,28 @@ impl Session {
             timer,
             auto,
         });
+        // Garde anti-boucle : un armement AUTO ouvre la fenêtre de
+        // mesure (min de jauge + u0 en attente de verdict) ; un
+        // armement MANUEL lève la suspension — l'humain reprend la
+        // main sur la compaction.
+        let mut g = self.compact_guard.lock().unwrap();
+        if auto {
+            g.arm_auto(used_at_start);
+        } else {
+            g.user_takeover();
+        }
+    }
+
+    /// Plie une lecture de jauge dans la fenêtre de mesure du garde
+    /// anti-boucle — appelé sur chaque usage_update live.
+    pub(super) fn note_compact_used(&self, used: u64) {
+        self.compact_guard.lock().unwrap().note_used(used);
+    }
+
+    /// Message utilisateur délivré : même levée que le compact manuel —
+    /// l'utilisateur a repris la main, le budget d'échecs repart.
+    pub(super) fn note_user_turn(&self) {
+        self.compact_guard.lock().unwrap().user_takeover();
     }
 
     /// Retire la retenue et son garde-fou — renvoie le hold pour que

@@ -32,7 +32,7 @@ use tokio::process::Child;
 use tokio::sync::{broadcast, mpsc, oneshot};
 use tracing::error;
 
-use self::compact::compact_done_text;
+use self::compact::{compact_done_text, CompactGuard};
 use crate::caps::CapsRegistry;
 use crate::journal::{self, Journal};
 use crate::server::{CompactPartial, CompactPolicy, CompactSrc};
@@ -194,6 +194,8 @@ pub struct Session {
     /// jusqu'au signal de fin (contexte réduit, message, cancel,
     /// timeout) — un prompt livré pendant le compact l'annulerait.
     compacting: Mutex<Option<CompactHold>>,
+    /// Garde-fou anti-boucle de l'auto-compact (#412) — voir compact.rs.
+    compact_guard: Mutex<CompactGuard>,
     /// Dernier tour en échec : livraison suspendue — le runner a breaké
     /// en conservant `busy`. Levée par le timer de retry (`rate_limit`)
     /// ou une action explicite (send user, force, set_model, respawn,
@@ -431,6 +433,7 @@ impl Session {
             tool_inflight: Mutex::new(HashSet::new()),
             prompt_queue: Mutex::new(std::collections::VecDeque::new()),
             compacting: Mutex::new(None),
+            compact_guard: Mutex::new(CompactGuard::default()),
             error_hold: Mutex::new(None),
             caps,
             compact_base,

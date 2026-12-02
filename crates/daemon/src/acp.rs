@@ -160,6 +160,16 @@ pub enum Mapped {
         /// l'event tool_call pour l'affichage du bloc déplié.
         input: Option<String>,
     },
+    /// compaction_update à état terminal : `text` est journalisé en
+    /// System (comme avant) et la session solde sa retenue compact —
+    /// signal de fin explicite là où ni l'usage ni le texte agent ne
+    /// le trahissent (#412). `cancelled` = annulation (pas de
+    /// « continue your task »), `failed` = échec franc.
+    Compaction {
+        text: String,
+        cancelled: bool,
+        failed: bool,
+    },
     /// Rien à journaliser
     Ignore,
 }
@@ -343,18 +353,23 @@ pub fn map_update(update: &Value) -> Mapped {
             // place côté agent et polluraient le journal.
             let status = update.get("status").and_then(Value::as_str).unwrap_or("");
             match status {
-                "completed" | "done" => Mapped::Event(EventKind::System {
+                "completed" | "done" => Mapped::Compaction {
                     text: "context compacted".into(),
-                }),
+                    cancelled: false,
+                    failed: false,
+                },
                 "failed" | "cancelled" | "canceled" | "error" => {
                     let err = update.get("error").and_then(Value::as_str).unwrap_or("");
-                    Mapped::Event(EventKind::System {
+                    let cancelled = matches!(status, "cancelled" | "canceled");
+                    Mapped::Compaction {
                         text: if err.is_empty() {
                             format!("compact {status}")
                         } else {
                             format!("compact {status}: {err}")
                         },
-                    })
+                        cancelled,
+                        failed: !cancelled,
+                    }
                 }
                 _ => Mapped::Ignore,
             }

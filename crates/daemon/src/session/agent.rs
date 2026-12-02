@@ -1569,6 +1569,10 @@ impl Session {
                         m.context_size = Some(*size);
                         drop(m);
                         self.save_meta();
+                        // Fenêtre de mesure du garde anti-boucle compact :
+                        // le min de jauge depuis le dernier armement AUTO
+                        // jugera son efficacité au prochain franchissement.
+                        self.note_compact_used(*used);
                         // Fin de compact : l'occupation contexte est
                         // passée sous la valeur relevée au lancement.
                         if self
@@ -1629,6 +1633,33 @@ impl Session {
                     self.apply_tool_update(
                         call_id, status, text, diff, title, kind, locations, input,
                     );
+                }
+            }
+            acp::Mapped::Compaction {
+                text,
+                cancelled,
+                failed,
+            } => {
+                // compaction_update terminal : le texte reste journalisé
+                // en System (contrat historique) ET la retenue compact est
+                // soldée tout de suite — signal de fin explicite de
+                // l'agent, sans attendre l'usage réduit ni le timeout
+                // (#412). Sans hold armé (compact initié par l'agent
+                // lui-même) end_compact est un no-op.
+                if !self.loading_replay.load(Ordering::SeqCst) {
+                    let reason = if cancelled {
+                        "cancelled"
+                    } else if failed {
+                        "compaction failed"
+                    } else {
+                        "context compacted"
+                    };
+                    self.emit(EventKind::System { text });
+                    // Seule l'annulation explicite empêche la relance :
+                    // un échec laisse repartir « continue your task »
+                    // (comme le timeout) — le garde anti-boucle borne
+                    // les réessais si le compact ne réduit rien.
+                    self.end_compact(reason, cancelled);
                 }
             }
             acp::Mapped::Ignore => {}
