@@ -69,7 +69,9 @@ function stateAgeTip(s: SessionMeta): string {
  *  60 s au-delà → un rebuild de liste au plus par minute tant
  *  qu'au moins une session dort (#383). */
 function stateAgeBucket(s: SessionMeta): number {
-  if (s.state !== "asleep") return 0;
+  // « compacting » varie aussi avec l'âge écoulé (durée du compact
+  // affichée dans le tooltip, #412) — même cadence qu'« asleep ».
+  if (s.state !== "asleep" && s.state !== "compacting") return 0;
   const age = stateAgeSecs(s);
   if (age == null) return 0;
   return Math.floor(age / (age < 120 ? 5 : age < 3600 ? 30 : 60));
@@ -1303,7 +1305,9 @@ export class Sidebar {
             : "")
         : s.state === "asleep"
           ? `asleep${stateAgeTip(s)} · ${t("dot_asleep_tip")}`
-          : s.state === "wait-asleep"
+          : s.state === "compacting"
+            ? `compacting${stateAgeTip(s)}`
+            : s.state === "wait-asleep"
             ? `asleep · wait${waitTip(s)} · ${t("dot_wait_tip")}`
             : s.state === "wait"
               ? `wait${waitTip(s)} · ${t("dot_wait_tip")}`

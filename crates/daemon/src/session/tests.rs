@@ -420,6 +420,139 @@ async fn compact_auto_continue() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// compaction_update terminal (capacité "compaction" de l'agent) :
+/// solde la retenue compact immédiatement — ni usage réduit ni
+/// message « compacted » ni timeout nécessaires (#412). completed →
+/// relance auto ; cancelled → pas de relance ; sans hold → simple
+/// event System, end_compact no-op.
+#[tokio::test]
+async fn compact_update_ends_hold() {
+    let (s, dir) = tmp_session("compact-upd");
+    let cu = |status: &str| serde_json::json!({"update": {"sessionUpdate": "compaction_update", "status": status}});
+    // Hold auto + completed → « continue your task » en file.
+    s.arm_compact(true);
+    s.handle_session_update(&cu("completed")).await;
+    {
+        let q = s.prompt_queue.lock().unwrap();
+        assert_eq!(q.front().unwrap().0, "continue your task");
+    }
+    s.prompt_queue.lock().unwrap().clear();
+    assert!(s.compacting.lock().unwrap().is_none());
+    // Hold auto + cancelled → retenue soldée, PAS de relance.
+    s.arm_compact(true);
+    s.handle_session_update(&cu("cancelled")).await;
+    assert!(s.compacting.lock().unwrap().is_none());
+    assert!(s.prompt_queue.lock().unwrap().is_empty());
+    // Sans hold : event System seul, rien ne casse.
+    s.handle_session_update(&cu("completed")).await;
+    assert!(kinds(&dir).contains(&"system"));
+    // Échec franc → relance quand même (comme le timeout), raison
+    // « compaction failed ».
+    s.arm_compact(true);
+    s.handle_session_update(&cu("failed")).await;
+    assert_eq!(
+        s.prompt_queue.lock().unwrap().front().unwrap().0,
+        "continue your task"
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Garde anti-boucle (#412) : deux auto-compacts dont la jauge ne
+/// tombe jamais sous la moitié du départ → déclenchement suspendu
+/// (muted) ; une action utilisateur le réarme.
+#[tokio::test]
+async fn compact_auto_guard_mutes() {
+    let (s, dir) = tmp_session("compact-guard");
+    let usage = |used: u64| serde_json::json!({"update": {"sessionUpdate": "usage_update", "used": used, "size": 200_000}});
+    // Seuil = 90 % de 200k = 180k.
+    s.handle_session_update(&usage(100_000)).await;
+    // 1er franchissement → /compact en file ; le drain l'armerait —
+    // on arme à la main (pas d'agent dans le test).
+    s.handle_session_update(&usage(190_000)).await;
+    assert_eq!(
+        s.prompt_queue.lock().unwrap().front().unwrap().0,
+        "/compact"
+    );
+    s.prompt_queue.lock().unwrap().clear();
+    // Compact « cosmétique » : la jauge reste haute (190k→170k, bien
+    // au-dessus de la moitié de 190k) puis re-franchit le seuil.
+    s.arm_compact(true); // used_at_start = 190_000
+    s.end_compact("signal agent", false);
+    s.prompt_queue.lock().unwrap().clear(); // « continue your task »
+    s.handle_session_update(&usage(170_000)).await; // sous le seuil, pas sous 95k
+    s.handle_session_update(&usage(190_000)).await; // re-franchit → fails=1
+    assert_eq!(
+        s.prompt_queue.lock().unwrap().front().unwrap().0,
+        "/compact"
+    );
+    s.prompt_queue.lock().unwrap().clear();
+    // 2e compact aussi inefficace → muted : plus de /compact en file,
+    // event système d'annonce une seule fois.
+    s.arm_compact(true);
+    s.end_compact("signal agent", false);
+    s.prompt_queue.lock().unwrap().clear();
+    s.handle_session_update(&usage(170_000)).await;
+    s.handle_session_update(&usage(190_000)).await;
+    {
+        let q = s.prompt_queue.lock().unwrap();
+        assert!(!q.iter().any(|(t, _)| t == "/compact"));
+    }
+    let sys: Vec<String> = std::fs::read_to_string(dir.join("events.jsonl"))
+        .unwrap()
+        .lines()
+        .filter_map(|l| serde_json::from_str::<serde_json::Value>(l).ok())
+        .filter(|v| v["type"] == "system")
+        .filter_map(|v| v["text"].as_str().map(String::from))
+        .collect();
+    assert_eq!(
+        sys.iter()
+            .filter(|t| t.contains("auto compact suspended"))
+            .count(),
+        1
+    );
+    // Un nouvel essai de franchissement reste muet (pas de spam).
+    s.handle_session_update(&usage(170_000)).await;
+    s.handle_session_update(&usage(190_000)).await;
+    assert!(!s
+        .prompt_queue
+        .lock()
+        .unwrap()
+        .iter()
+        .any(|(t, _)| t == "/compact"));
+    // Message utilisateur → reprise en main : le budget repart.
+    s.note_user_turn();
+    s.handle_session_update(&usage(170_000)).await;
+    s.handle_session_update(&usage(190_000)).await;
+    assert_eq!(
+        s.prompt_queue.lock().unwrap().front().unwrap().0,
+        "/compact"
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Garde anti-boucle — verdict « efficace » : la jauge descend sous
+/// la moitié du départ pendant le compact → le budget d'échecs est
+/// soldé et le déclenchement reste armé.
+#[tokio::test]
+async fn compact_auto_guard_effective() {
+    let (s, dir) = tmp_session("compact-guard-ok");
+    let usage = |used: u64| serde_json::json!({"update": {"sessionUpdate": "usage_update", "used": used, "size": 200_000}});
+    s.handle_session_update(&usage(100_000)).await;
+    s.handle_session_update(&usage(190_000)).await;
+    s.prompt_queue.lock().unwrap().clear();
+    s.arm_compact(true); // u0 = 190_000
+    s.end_compact("context compacted", false);
+    s.prompt_queue.lock().unwrap().clear();
+    // Vraie compaction : la jauge tombe à 30k (< 95k) puis remonte.
+    s.handle_session_update(&usage(30_000)).await;
+    s.handle_session_update(&usage(190_000)).await;
+    assert_eq!(
+        s.prompt_queue.lock().unwrap().front().unwrap().0,
+        "/compact"
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 /// Ordre « /compact forcé → brief en file » du verdict approved
 /// (orch_plan::plan_apply_verdict) : le /compact envoyé en force
 /// passe devant les prompts déjà en attente, le brief normal reste

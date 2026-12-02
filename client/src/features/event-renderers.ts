@@ -261,6 +261,11 @@ export class EventRenderer {
         // d'une session morte → bouton Reprendre masqué).
         if (live && app.current) {
           app.current.state = ev.state as string;
+          // state_since n'est pas porté par l'event : le ts du journal
+          // date la transition aussi bien que la meta (session_info ne
+          // se rafraîchit pas à chaque changement d'état).
+          const sts = Date.parse(ev.ts as string);
+          if (!Number.isNaN(sts)) app.current.state_since = sts / 1000;
           app.alive = ev.state !== "dead" && ev.state !== "asleep" &&
             ev.state !== "interrupted";
           this.deps.metaChanged();

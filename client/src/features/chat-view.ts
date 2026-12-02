@@ -7,7 +7,7 @@
 
 import { invoke } from "../core/bridge";
 import { $, copyText, esc, showErr } from "../core/dom";
-import { expandImgPh, fmtTok } from "../core/format";
+import { expandImgPh, fmtDur, fmtTok } from "../core/format";
 import { bgErr, call, callBg, connOp } from "../core/rpc";
 import { app } from "../core/state";
 import type { AcEvent, SessionMeta } from "../core/types";
@@ -173,6 +173,9 @@ export class ChatView {
   private connectingHosts: string[] = [];
   /** Callback stable pour ensureCosts — dédupliqué côté modelcosts. */
   private readonly costsReady = () => this.updateHeader();
+  /** Tick 1 s de la durée « compacting » affichée dans le badge —
+   *  armé tant que la session courante est en compact, sinon null. */
+  private compactTick: number | undefined;
 
   private deps = {
     /** Marque la ligne de session active dans la sidebar. */
@@ -834,7 +837,38 @@ export class ChatView {
     this.deps.afterHeader();
   }
 
+  /** Âge du compact en cours pour le badge (« compacting · 34 s ») —
+   *  dérivé de state_since comme l'âge « asleep » de la sidebar. */
+  private compactAge(): string {
+    const since = app.current?.state_since;
+    if (since == null) return "…";
+    return fmtDur(Math.max(0, Date.now() / 1000 - since));
+  }
+
+  /** (D)arme le tick 1 s de la durée compacting — le compact peut
+   *  durer des minutes sans aucun event, le badge doit quand même
+   *  avancer (#412 : une session « morte » qui compacte doit se
+   *  voir comme telle). */
+  private syncCompactTick() {
+    const on = app.current?.state === "compacting";
+    if (on && this.compactTick == null) {
+      this.compactTick = window.setInterval(() => this.tickCompactBadge(), 1000);
+    } else if (!on && this.compactTick != null) {
+      window.clearInterval(this.compactTick);
+      this.compactTick = undefined;
+    }
+  }
+
+  private tickCompactBadge() {
+    if (app.current?.state !== "compacting") {
+      this.syncCompactTick();
+      return;
+    }
+    $("chat-state").textContent = `compacting · ${this.compactAge()}`;
+  }
+
   updateHeader() {
+    this.syncCompactTick();
     $("btn-files").hidden = !app.current;
     $("btn-search").hidden = !app.current;
     $("btn-first").hidden =
@@ -865,7 +899,13 @@ export class ChatView {
     this.deps.refreshQueue();
     this.updateCtx();
     const st = $("chat-state");
-    st.textContent = app.current.state;
+    // « compacting » porte sa durée en direct — la retenue peut
+    // durer jusqu'au timeout démon (3 min) sans event, sans ça la
+    // session paraît morte (#412).
+    st.textContent =
+      app.current.state === "compacting"
+        ? `compacting · ${this.compactAge()}`
+        : app.current.state;
     st.className = `badge st-${app.current.state}`;
     // Le gem tourne aussi pendant "compacting" (le démon retient les
     // envois en file jusqu'au signal de fin du compact) — en améthyste

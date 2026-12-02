@@ -446,6 +446,9 @@ impl Session {
                     origin: None,
                     spawn_prompt: false,
                 });
+                // Reprise en main utilisateur — même levée du garde
+                // anti-boucle compact que le drain.
+                s.note_user_turn();
                 match s.prompt_rpc(&text).await {
                     Ok(_) => {}
                     Err(e) => {
@@ -785,6 +788,12 @@ impl Session {
                     origin: None,
                     spawn_prompt: false,
                 });
+            }
+            // Message utilisateur réellement livré : l'humain reprend
+            // la main — le budget d'échecs de l'auto-compact repart
+            // (UserJournaled = même message, déjà journalé au steer).
+            if matches!(src, PromptSrc::User | PromptSrc::UserJournaled) {
+                self.note_user_turn();
             }
             let armed = is_compact_cmd(&next);
             if armed {
@@ -1195,6 +1204,11 @@ impl Session {
                     origin: None,
                     spawn_prompt: false,
                 });
+            }
+            // Même levée du garde compact que le drain : un message
+            // utilisateur remis à l'agent est une reprise en main.
+            if matches!(src, PromptSrc::User | PromptSrc::UserJournaled) {
+                s.note_user_turn();
             }
             match s.prompt_rpc(&text).await {
                 Ok(_) => {
