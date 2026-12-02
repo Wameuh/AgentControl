@@ -572,6 +572,67 @@ async fn compact_manual_full_loop() {
 }
 
 #[tokio::test]
+async fn usage_never_uses_turn_aggregate() {
+    // #410 : result.usage est un AGRÉGAT des appels du tour — la
+    // jauge ne doit refléter que le dernier snapshot par appel.
+    // Turn 1 : snapshots 60k → 62k, result annonce 500k (> size).
+    // Turn 2 : compact_boundary post=8k puis snapshot 9k, result 600k.
+    let asst = |used_in: u64, used_cr: u64, text: &str| {
+        json!({"type":"assistant","message":{"role":"assistant","content":[
+            {"type":"text","text":text}
+        ],"usage":{"input_tokens":used_in,"output_tokens":5,
+            "cache_read_input_tokens":used_cr,"cache_creation_input_tokens":0}}})
+    };
+    let turn1 = json!([
+        asst(1000, 59000, "a"),
+        asst(2000, 60000, "b"),
+        {"type":"result","subtype":"success","is_error":false,"stop_reason":"end_turn",
+         "usage":{"input_tokens":500000,"output_tokens":10,
+            "cache_read_input_tokens":0,"cache_creation_input_tokens":0},
+         "total_cost_usd":0.5,
+         "modelUsage":{"claude":{"contextWindow":200000,"costUSD":0.5}}}
+    ]);
+    let turn2 = json!([
+        {"type":"system","subtype":"compact_boundary","compact_metadata":{
+            "trigger":"auto","pre_tokens":62000,"post_tokens":8000,"duration_ms":10}},
+        asst(1000, 8000, "c"),
+        {"type":"result","subtype":"success","is_error":false,"stop_reason":"end_turn",
+         "usage":{"input_tokens":600000,"output_tokens":10,
+            "cache_read_input_tokens":0,"cache_creation_input_tokens":0},
+         "total_cost_usd":1.0,
+         "modelUsage":{"claude":{"contextWindow":200000,"costUSD":1.0}}}
+    ]);
+    let (mut c, _d) = start(init_scenario(json!([turn1, turn2]))).await;
+    let r = handshake(&mut c).await;
+    let sid = r["sessionId"].as_str().unwrap().to_string();
+
+    send_prompt(&mut c, &sid, "one").await;
+    send_prompt(&mut c, &sid, "two").await;
+
+    // Toutes les usage_update notées, dans l'ordre.
+    let useds: Vec<u64> = c
+        .notes
+        .lock()
+        .unwrap()
+        .iter()
+        .filter_map(|n| update_of(n, "usage_update"))
+        .filter_map(|u| u["used"].as_u64())
+        .collect();
+    assert!(!useds.is_empty(), "aucune usage_update");
+    // Jamais d'agrégat : rien au-dessus de la fenêtre, et les valeurs
+    // agrégées 500k/600k sont absentes par construction du filtre.
+    assert!(
+        useds.iter().all(|&u| u <= 200_000),
+        "used > contextWindow (agrégat ?) : {useds:?}"
+    );
+    // Le reset post-compaction (8k) a été émis…
+    assert!(useds.contains(&8000), "reset compact manquant: {useds:?}");
+    // …et la jauge finale = dernier snapshot du tour 2 (9k), pas
+    // l'agrégat 600k.
+    assert_eq!(*useds.last().unwrap(), 9000, "useds: {useds:?}");
+}
+
+#[tokio::test]
 async fn load_replays_transcript_in_order() {
     let (mut c, dir) = start(init_scenario(json!([]))).await;
     // Transcript factice dans le HOME isolé.

@@ -45,6 +45,10 @@ pub struct Info {
     /// `applied.effort`, puis suivi des apply_flag_settings).
     pub effort: String,
     pub usage_size: u64,
+    /// Dernière occupation contexte émise (snapshot par appel API ou
+    /// post-compaction) — JAMAIS dérivée de result.usage, qui est un
+    /// agrégat du tour et multi-compterait le préfixe partagé (#410).
+    pub context_used: u64,
     pub cost_total: f64,
     pub dead: bool,
 }
@@ -333,11 +337,18 @@ impl Shared {
         if used == 0 && size == 0 {
             return;
         }
+        // Canari : une jauge impossible (used > fenêtre) doit être
+        // visible dans les logs au lieu de passer en silence (#410).
+        let overflow = size > 0 && used > size;
+        if overflow {
+            tracing::warn!(used, size, "usage_update impossible: used > contextWindow");
+        }
         self.update(json!({
             "sessionUpdate": "usage_update",
             "used": used,
             "size": size,
             "cost": {"amount": cost, "currency": "USD"},
+            "contextOverflow": overflow,
         }));
     }
 
@@ -550,6 +561,7 @@ pub async fn spawn(
             commands: Vec::new(),
             effort: String::new(),
             usage_size: 0,
+            context_used: 0,
             cost_total: 0.0,
             dead: false,
         }),
@@ -740,6 +752,7 @@ async fn handle_system(shared: &Arc<Shared>, v: &Value) {
                         200_000
                     }
                 };
+                shared.info.lock().unwrap().context_used = post;
                 shared.emit_usage(post, size, shared.info.lock().unwrap().cost_total);
             }
         }
@@ -851,11 +864,21 @@ async fn handle_assistant(shared: &Arc<Shared>, v: &Value) {
             }
         }
     }
-    // usage par message → jauge live (régulière, pas seulement fin de tour).
-    if let Some(u) = usage_of(msg.get("usage")) {
-        let (used, size) = context_usage(shared, &u);
-        let cost = shared.info.lock().unwrap().cost_total;
-        shared.emit_usage(used, size, cost);
+    // usage par message → jauge live (régulière, pas seulement fin de
+    // tour). C'est un SNAPSHOT du contexte à cet appel API — le seul
+    // signal fiable pour la jauge. Les messages de sidechain (Task et
+    // autres sous-agents, parent_tool_use_id renseigné) ne font pas
+    // partie du contexte principal : exclus.
+    let sidechain = v
+        .get("parent_tool_use_id")
+        .is_some_and(|p| !p.is_null() && p.as_str() != Some(""));
+    if !sidechain {
+        if let Some(u) = usage_of(msg.get("usage")) {
+            let (used, size) = context_usage(shared, &u);
+            shared.info.lock().unwrap().context_used = used;
+            let cost = shared.info.lock().unwrap().cost_total;
+            shared.emit_usage(used, size, cost);
+        }
     }
 }
 
@@ -929,19 +952,29 @@ async fn handle_result(shared: &Arc<Shared>, v: &Value) {
             }
         }
     }
-    // usage/cost globaux du tour (total_cost_usd = cumul process).
-    if let Some(usage) = v.get("usage") {
-        if let Some(u) = usage_of(Some(usage)) {
-            let (used, size) = context_usage(shared, &u);
-            let cost = v
-                .get("total_cost_usd")
-                .and_then(Value::as_f64)
-                .unwrap_or_else(|| shared.info.lock().unwrap().cost_total);
-            if let Some(c) = v.get("total_cost_usd").and_then(Value::as_f64) {
-                shared.info.lock().unwrap().cost_total = c;
-            }
-            shared.emit_usage(used, size, cost);
-        }
+    // result.usage est un AGRÉGAT du tour (somme des appels API,
+    // voire cumul session) — il sert au coût mais JAMAIS à
+    // context_used : la somme multi-compte le préfixe partagé et la
+    // jauge affichait used > size (#410). On ré-émet le dernier
+    // snapshot connu (info.context_used) pour rafraîchir size
+    // (contextWindow du modelUsage ci-dessus) et le coût.
+    if let Some(c) = v.get("total_cost_usd").and_then(Value::as_f64) {
+        shared.info.lock().unwrap().cost_total = c;
+    }
+    let (used, size, cost) = {
+        let i = shared.info.lock().unwrap();
+        (
+            i.context_used,
+            if i.usage_size > 0 {
+                i.usage_size
+            } else {
+                200_000
+            },
+            i.cost_total,
+        )
+    };
+    if used > 0 {
+        shared.emit_usage(used, size, cost);
     }
 
     let subtype = v.get("subtype").and_then(Value::as_str).unwrap_or("");
