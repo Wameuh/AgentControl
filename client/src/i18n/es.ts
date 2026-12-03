@@ -399,6 +399,7 @@ export const es: Record<Key, string> = {
   file_search_trunc: "Resultados truncados — refine la búsqueda",
   file_search_local: "Daemon antiguo — buscando solo en carpetas abiertas",
   ctx_copy: "Copiar el contenido", ctx_copy_path: "Copiar la ruta absoluta",
+  ctx_copy_path_rel: "Copiar la ruta relativa",
   ctx_download: "Descargar", ctx_delete: "Eliminar", ctx_confirm: "¿confirmar la eliminación?",
   ctx_edit: "Editar", ctx_new_file: "Nuevo archivo", ctx_new_folder: "Nueva carpeta",
   new_file_ph: "nombre de archivo", new_folder_ph: "nombre de carpeta",

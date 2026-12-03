@@ -49,6 +49,46 @@ const CACHE_MAX = 6;
 const TAIL_KEEP = 50; // derniers events gardés par session
 const TAIL_MAX = 12; // sessions distinctes gardées (LRU)
 
+// ---------------------------------------------------------------------------
+// Résolution des chemins .flink du fil (menu « copier le chemin ») —
+// sémantique alignée sur le `norm` privé de FileExplorer.editable() :
+// les segments '.', '..' et '//' sont absorbés, '..' au-delà de la
+// racine est ignoré (bornage final côté démon).
+// ---------------------------------------------------------------------------
+
+/// Segments normalisés d'un chemin ('..' dépile, '.' et '' sautés).
+function pathSegs(p: string): string[] {
+  const out: string[] = [];
+  for (const s of p.split("/")) {
+    if (s === "..") out.pop();
+    else if (s !== "." && s !== "") out.push(s);
+  }
+  return out;
+}
+
+/// Chemin absolu d'un .flink : déjà absolu → normalisé ; relatif →
+/// préfixé du cwd de la session ; `~…` (home du démon inconnu côté
+/// client) ou cwd vide → null.
+function chatAbsPath(raw: string, cwd: string): string | null {
+  if (raw.startsWith("~")) return null;
+  const segs = pathSegs(raw);
+  if (raw.startsWith("/")) return "/" + segs.join("/");
+  if (!cwd) return null;
+  return "/" + [...pathSegs(cwd), ...segs].join("/");
+}
+
+/// Même fichier exprimé relativement au cwd ('..' si le chemin en
+/// sort) — null sans cwd. Sert la variante « copier le chemin relatif ».
+function chatRelPath(abs: string, cwd: string): string | null {
+  if (!cwd) return null;
+  const a = pathSegs(abs);
+  const c = pathSegs(cwd);
+  let i = 0;
+  while (i < a.length && i < c.length && a[i] === c[i]) i++;
+  const rel = [...Array<string>(c.length - i).fill(".."), ...a.slice(i)].join("/");
+  return rel || ".";
+}
+
 // Cache mémoire des conversations : le DOM détaché + l'état de rendu sont
 // conservés à la sortie d'une session → réaffichage instantané au retour,
 // puis subscribe(after_seq) rejoue le trou (read_after du journal démon).
@@ -1692,6 +1732,38 @@ export class ChatView {
     placeMenu(ctx, "evctx", x, y);
   }
 
+  /** Clic droit / appui long sur un chemin de fichier du fil (.flink —
+   *  lien [texte](path), chemin auto-linké, refs dans les messages) :
+   *  copie du chemin sans avoir à l'ouvrir ni le sélectionner. Deux
+   *  variantes quand le cwd de la session permet de résoudre :
+   *  absolu (ctx_copy_path, comme le menu de l'explorateur) puis
+   *  relatif au cwd. `~…` ou cwd inconnu → copie du chemin tel quel. */
+  private openFileLinkCtx(x: number, y: number, raw: string) {
+    const ctx = this.selCtx;
+    ctx.innerHTML = "";
+    const cwd = app.current?.cwd ?? "";
+    const abs = chatAbsPath(raw, cwd);
+    if (abs) {
+      menuBtn(ctx, t("ctx_copy_path"), "", () => {
+        hideMenu(ctx, "evctx");
+        void copyText(abs);
+      });
+      const rel = chatRelPath(abs, cwd);
+      if (rel) {
+        menuBtn(ctx, t("ctx_copy_path_rel"), "", () => {
+          hideMenu(ctx, "evctx");
+          void copyText(rel);
+        });
+      }
+    } else {
+      menuBtn(ctx, t("ctx_copy_path"), "", () => {
+        hideMenu(ctx, "evctx");
+        void copyText(raw);
+      });
+    }
+    placeMenu(ctx, "evctx", x, y);
+  }
+
   /** Ctrl+A scopé au fil (#370) — appelé par le handler global de
    *  main.ts : WebKitGTK n'exécute pas le select-all natif hors contenu
    *  éditable. Renvoie true si la sélection/le focus touche #events
@@ -1978,6 +2050,15 @@ export class ChatView {
         e.preventDefault();
         e.stopPropagation();
         this.openSelCtx(e.clientX, e.clientY, txt, msgEl ?? undefined);
+        return;
+      }
+      // Lien fichier du fil → menu « copier le chemin » (avant la branche
+      // Android : l'appui long dessus ouvre le même menu).
+      const flink = (e.target as HTMLElement).closest<HTMLElement>(".flink");
+      if (flink?.dataset.path) {
+        e.preventDefault();
+        e.stopPropagation();
+        this.openFileLinkCtx(e.clientX, e.clientY, flink.dataset.path);
         return;
       }
       if (isAndroid() && msgEl) {
