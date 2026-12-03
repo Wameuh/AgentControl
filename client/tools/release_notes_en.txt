@@ -284,3 +284,4 @@ sha:71fcbdf871390152ae3de8661e3fc1da87e2e3f7: ACP-only session modes (plan/smart
 493: fix compact loop — explicit compaction end signal, auto-compact anti-loop guard, live compacting duration in UI
 495: Fixed recurring multi-MB NDJSON frames saturating slow connections — every outbound daemon frame is now capped at 64 KiB (structural protocol budget: oversized responses become explicit errors, oversized event pushes a same-seq marker), and the heavy payloads that caused the re-download loop (list_sessions/pr_list/events pages, file/blob/query chunks) are bounded or paginated; clients loop the chunked reads and RPC giant-line warnings now name the method.
 494: [skip] internal CI pipeline fix (release retry safety net, e2e test alignment, audit ignore), no user-facing change
+496: Right-click (or long-press on Android) on a file link in the chat now offers "Copy absolute path" and "Copy relative path" — no more selecting the path by hand or opening the file first.

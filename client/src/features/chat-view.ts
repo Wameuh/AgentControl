@@ -8,6 +8,7 @@
 import { invoke } from "../core/bridge";
 import { $, copyText, esc, showErr } from "../core/dom";
 import { expandImgPh, fmtDur, fmtTok } from "../core/format";
+import { flinkAbsPath, flinkRelPath } from "../core/paths";
 import { bgErr, call, callBg, connOp } from "../core/rpc";
 import { app } from "../core/state";
 import type { AcEvent, SessionMeta } from "../core/types";
@@ -1692,6 +1693,38 @@ export class ChatView {
     placeMenu(ctx, "evctx", x, y);
   }
 
+  /** Clic droit / appui long sur un chemin de fichier du fil (.flink —
+   *  lien [texte](path), chemin auto-linké, refs dans les messages) :
+   *  copie du chemin sans avoir à l'ouvrir ni le sélectionner. Deux
+   *  variantes quand le cwd de la session permet de résoudre :
+   *  absolu (ctx_copy_path, comme le menu de l'explorateur) puis
+   *  relatif au cwd. `~…` ou cwd inconnu → copie du chemin tel quel. */
+  private openFileLinkCtx(x: number, y: number, raw: string) {
+    const ctx = this.selCtx;
+    ctx.innerHTML = "";
+    const cwd = app.current?.cwd ?? "";
+    const abs = flinkAbsPath(raw, cwd);
+    if (abs) {
+      menuBtn(ctx, t("ctx_copy_path"), "", () => {
+        hideMenu(ctx, "evctx");
+        void copyText(abs);
+      });
+      const rel = flinkRelPath(abs, cwd);
+      if (rel) {
+        menuBtn(ctx, t("ctx_copy_path_rel"), "", () => {
+          hideMenu(ctx, "evctx");
+          void copyText(rel);
+        });
+      }
+    } else {
+      menuBtn(ctx, t("ctx_copy_path"), "", () => {
+        hideMenu(ctx, "evctx");
+        void copyText(raw);
+      });
+    }
+    placeMenu(ctx, "evctx", x, y);
+  }
+
   /** Ctrl+A scopé au fil (#370) — appelé par le handler global de
    *  main.ts : WebKitGTK n'exécute pas le select-all natif hors contenu
    *  éditable. Renvoie true si la sélection/le focus touche #events
@@ -1978,6 +2011,15 @@ export class ChatView {
         e.preventDefault();
         e.stopPropagation();
         this.openSelCtx(e.clientX, e.clientY, txt, msgEl ?? undefined);
+        return;
+      }
+      // Lien fichier du fil → menu « copier le chemin » (avant la branche
+      // Android : l'appui long dessus ouvre le même menu).
+      const flink = (e.target as HTMLElement).closest<HTMLElement>(".flink");
+      if (flink?.dataset.path) {
+        e.preventDefault();
+        e.stopPropagation();
+        this.openFileLinkCtx(e.clientX, e.clientY, flink.dataset.path);
         return;
       }
       if (isAndroid() && msgEl) {

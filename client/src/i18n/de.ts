@@ -399,6 +399,7 @@ export const de: Record<Key, string> = {
   file_search_trunc: "Ergebnisse gekürzt — Suche verfeinern",
   file_search_local: "Älterer Daemon — suche nur in geöffneten Ordnern",
   ctx_copy: "Inhalt kopieren", ctx_copy_path: "Absoluten Pfad kopieren",
+  ctx_copy_path_rel: "Relativen Pfad kopieren",
   ctx_download: "Herunterladen", ctx_delete: "Löschen", ctx_confirm: "Löschen bestätigen?",
   ctx_edit: "Bearbeiten", ctx_new_file: "Neue Datei", ctx_new_folder: "Neuer Ordner",
   new_file_ph: "Dateiname", new_folder_ph: "Ordnername",

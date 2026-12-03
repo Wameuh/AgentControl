@@ -396,6 +396,7 @@ export const en = {
   file_search_trunc: "Results truncated — refine the search",
   file_search_local: "Older daemon — searching open folders only",
   ctx_copy: "Copy content", ctx_copy_path: "Copy absolute path",
+  ctx_copy_path_rel: "Copy relative path",
   ctx_download: "Download", ctx_delete: "Delete", ctx_confirm: "confirm delete?",
   ctx_edit: "Edit", ctx_new_file: "New file", ctx_new_folder: "New folder",
   new_file_ph: "file name", new_folder_ph: "folder name",
