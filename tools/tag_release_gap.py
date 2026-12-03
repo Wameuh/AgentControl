@@ -11,8 +11,9 @@ Règles :
   - borne de cycle : on ne regarde que les tags postérieurs à la
     dernière release STABLE publiée — les tags d'avant (holes
     historiques) ne doivent pas crier à chaque passage ;
-  - grâce de 4 h : un build de tag dure ~45 min et le filet retry
-    peut ajouter ~2 h — en deçà on laisse la mécanique finir.
+  - grâce (défaut 6 h, > durée totale du filet retry de
+    tag-release-guard.yml) : en deçà on laisse la récupération
+    automatique finir — l'alerte n'est qu'un dernier recours.
 
 Sortie : un tag par ligne sur stdout (rien si aucun écart) ; les
 diagnostics partent sur stderr. Appelle `gh` (GH_TOKEN requis).
@@ -76,7 +77,7 @@ def main():
         default=os.environ.get("GH_REPO")
         or os.environ.get("GITHUB_REPOSITORY"),
     )
-    ap.add_argument("--grace-hours", type=float, default=4.0)
+    ap.add_argument("--grace-hours", type=float, default=6.0)
     args = ap.parse_args()
     if not args.repo:
         sys.exit("--repo ou GH_REPO requis")

@@ -521,18 +521,20 @@ satisfy) → **the tag exists but no release is published, silently**
 
 - `retry-cancelled-jobs` (`workflow_run` on `build` completed): a tag
   `v*` build containing a job cancelled/failure **without
-  `runner_name`** (never assigned = platform cancellation, not a real
-  failure) gets `gh run rerun <id> --failed`, max 2 retries spaced
-  5/15 min — capacity returns in minutes. Real build failures are
+  `runner_name`** (never assigned = the ONLY retry criterion —
+  platform cancellation, not a real failure) gets
+  `gh run rerun <id> --failed`, capped at **3 retries** spaced
+  5/10/15 min — capacity returns in minutes. Real build failures are
   never auto-retried.
-- `tag-release-gap` (cron 3 h + dispatch, detection in
+- `tag-release-gap` (hourly cron + dispatch, detection in
   `tools/tag_release_gap.py` — current cycle only, max rc per
-  version, 4 h grace): any `v*` tag older than
-  4 h without an associated GitHub release opens/comments a
-  « tag sans release » issue and fails the run — the gap is never
-  silent. ⚠️ `workflow_run` and `schedule` only fire for workflows
-  present on the **default branch (`main`)** — both nets activate at
-  the next release merge; until then the rescue is manual.
+  version, 6 h grace > total retry window): any `v*` tag without an
+  associated GitHub release opens/comments a « tag sans release »
+  issue and fails the run — last-resort notification, the gap is
+  never silent. ⚠️ `workflow_run` and `schedule` only fire for
+  workflows present on the **default branch (`main`)** — both nets
+  activate at the next release merge; until then the rescue is
+  manual.
 
 **Manual rescue** when a tag build dies this way (or the auto-retry
 is exhausted):

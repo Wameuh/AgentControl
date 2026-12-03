@@ -10,30 +10,33 @@ name: tag-release-guard
 #
 # 1. retry-cancelled-jobs (workflow_run sur `build` terminé) : si le
 #    run d'un tag v* contient un job jamais pourvu de runner
-#    (conclusion cancelled/failure SANS runner_name — signature de
-#    l'annulation plateforme, capacité macOS arm64 :
+#    (conclusion cancelled/failure SANS runner_name — SEULE signature
+#    de retry : l'annulation plateforme, capacité macOS arm64,
 #    actions/runner#4833), on relance les jobs en échec via
-#    `gh run rerun --failed`. Borné à 2 re-runs espacés (la capacité
-#    revient en minutes) via run_attempt < 3. Un échec RÉEL de build
-#    (jobs passés sur un runner puis failed) n'est PAS relancé — il
-#    doit rester rouge.
+#    `gh run rerun --failed`. Plafond 3 re-runs espacés
+#    (5/10/15 min) via run_attempt <= 3 — la capacité revient en
+#    minutes. Un échec RÉEL de build (jobs passés sur un runner puis
+#    failed) n'est PAS relancé — il doit rester rouge.
 #
 #    ⚠️ workflow_run n'écoute que les workflows présents sur la
 #    branche par défaut (main) : ce filet ne s'active qu'une fois le
 #    fichier mergé sur main (prochaine release). D'ici là, le secours
 #    reste manuel : `gh run rerun <id> --failed` (docs/maintainer.md).
 #
-# 2. tag-release-gap (cron + dispatch) : détecte les tags v* de plus
-#    de 4 h sans release GitHub associée — l'écart « tag sans
-#    release » ne passe plus en silence : issue GitHub ouverte (ou
-#    commentée si déjà ouverte) + run en échec visible.
+# 2. tag-release-gap (cron horaire + dispatch) : détecte les tags v*
+#    de plus de 6 h sans release GitHub associée — fenêtre calibrée
+#    pour couvrir les 3 re-runs du filet ci-dessus : l'issue n'est
+#    ouverte qu'en DERNIER RECOURS, quand la récupération auto a eu
+#    tout loisir d'agir. L'écart « tag sans release » ne passe plus
+#    en silence : issue GitHub ouverte (ou commentée si déjà ouverte)
+#    + run en échec visible.
 
 on:
   workflow_run:
     workflows: ["build"]
     types: [completed]
   schedule:
-    - cron: "41 */3 * * *"
+    - cron: "41 * * * *"
   workflow_dispatch:
 
 permissions:
@@ -62,12 +65,12 @@ jobs:
         run: |
           set -euo pipefail
           # run_attempt via l'API (fait foi aussi après un rerun
-          # manuel) : tentative initiale + 2 re-runs max.
+          # manuel) : plafond 3 re-runs (attempts 1-3 → rerun).
           attempt=$(gh api "repos/$GH_REPO/actions/runs/$RUN_ID" \
             --jq '.run_attempt')
-          if [ "$attempt" -ge 3 ]; then
-            echo "run_attempt=$attempt — filet épuisé, l'écart reste"
-            echo "visible via le job tag-release-gap (cron)."
+          if [ "$attempt" -gt 3 ]; then
+            echo "run_attempt=$attempt — plafond de 3 re-runs atteint,"
+            echo "l'écart reste visible via le job tag-release-gap."
             exit 0
           fi
           # Signature « annulé sans runner » : job en cancelled/failure
@@ -84,9 +87,9 @@ jobs:
           echo "jobs jamais pourvus de runner :"
           echo "$stuck"
           # Espace la tentative : la capacité revient en minutes — un
-          # rerun immédiat retomberait sur la même pénurie. Le 2e
-          # essai attend plus longtemps (pénurie persistante possible).
-          delay=$([ "$attempt" -eq 1 ] && echo 300 || echo 900)
+          # rerun immédiat retomberait sur la même pénurie. Backoff
+          # progressif 5/10/15 min sur les 3 essais.
+          delay=$((attempt * 300))
           echo "sleep ${delay}s puis gh run rerun $RUN_ID --failed"
           sleep "$delay"
           gh run rerun "$RUN_ID" --failed
@@ -113,10 +116,11 @@ jobs:
           GH_REPO: ${{ github.repository }}
         # Détection dans tools/tag_release_gap.py : cycle courant
         # (postérieure à la dernière stable), rc max par version,
-        # grâce 4 h. Sortie : un tag par ligne.
+        # grâce 6 h (> durée totale du filet retry → dernier recours).
+        # Sortie : un tag par ligne.
         run: |
           set -euo pipefail
-          python3 tools/tag_release_gap.py > /tmp/gaps.txt
+          python3 tools/tag_release_gap.py --grace-hours 6 > /tmp/gaps.txt
           cat /tmp/gaps.txt
           if [ -s /tmp/gaps.txt ]; then
             echo "found=true" >> "$GITHUB_OUTPUT"
