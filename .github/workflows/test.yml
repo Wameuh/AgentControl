@@ -82,6 +82,7 @@ jobs:
           node tests/pair-parse-test.mjs
           node tests/errcode-test.mjs
           node tests/md-links-test.mjs
+          node tests/flink-path-test.mjs
           sh tests/pair-sh-test.sh
           python3 tests/ensure-daemon-e2e.py
           sh tests/bump-bound-test.sh
