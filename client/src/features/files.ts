@@ -10,7 +10,7 @@ import { invoke, isWeb, listen } from "../core/bridge";
 import { wsClient } from "../core/wsclient";
 import { save } from "@tauri-apps/plugin-dialog";
 import { appDataDir, downloadDir } from "@tauri-apps/api/path";
-import { $, copyText, esc, showErr } from "../core/dom";
+import { $, copyText, esc, notify, showErr } from "../core/dom";
 import { fmtSize, highlight, IMG_MIME, VID_MIME } from "../core/format";
 import {
   b64decode,
@@ -138,6 +138,9 @@ export class FileExplorer {
    *  reconstruire le chemin absolu des résultats de recherche. */
   private treeRootDir = "";
   private cur: CurFile | null = null;
+  /** Chemin complet affiché par #fv-path (et copié au clic) — le chemin
+   *  résolu par le démon quand il est connu, sinon le chemin demandé. */
+  private viewPath = "";
   private editOn = false;
   private dirty = false;
   /** Pile d'undo / redo de l'éditeur (états {valeur, sélection}). */
@@ -219,6 +222,7 @@ export class FileExplorer {
         this.treeReady = this.loadTreeRoot();
       }
     }
+    this.setViewPath(this.displayPath(path));
     // Android : le viewer glisse par-dessus la liste (navigation plein écran).
     if (isAndroid()) {
       $("file-viewer").classList.add("open");
@@ -236,7 +240,7 @@ export class FileExplorer {
     const ext = /\.([a-zA-Z0-9]+)$/.exec(path)?.[1]?.toLowerCase() ?? "";
     if (ext === "pdf") {
       // Rendu canvas pdf.js — module dédié (hors pipeline texte/image).
-      await this.pdf.open(path);
+      await this.pdf.open(path, (p) => this.setViewPath(p));
       return;
     }
     if (VID_MIME[ext]) {
@@ -265,6 +269,7 @@ export class FileExplorer {
         // n'existe plus. Plafond client = l'ancien CAP binaire (1,5 Mio).
         const r = await readFileBytes(app.current.id, app.current.conn, path, 1536 * 1024);
         $("file-path").title = r.path || path;
+        this.setViewPath(r.path || path);
         if (!r.truncated && r.bytes.length) {
           // Propriétés DOM — jamais injecté en markup.
           const img = document.createElement("img");
@@ -313,9 +318,30 @@ export class FileExplorer {
     }
   }
 
+  /** `path` demandé → chemin complet pour #fv-path : les chemins
+   *  relatifs (arbre, .flink md, récents relatifs) sont raccrochés à la
+   *  racine du workspace quand elle est connue ; le chemin résolu par
+   *  le démon prend le relais dès la première réponse (setViewPath). */
+  private displayPath(path: string): string {
+    if (/^(\/|~|\\\\|[a-zA-Z]:[\\/])/.test(path)) return path;
+    return this.treeRootDir ? `${this.treeRootDir}/${path}` : path;
+  }
+
+  /** Affiche/copie #fv-path : texte = chemin complet, title = chemin
+   *  entier + hint (l'ellipsis CSS masque le début des longs paths). */
+  private setViewPath(p: string) {
+    this.viewPath = p;
+    const el = $("fv-path");
+    el.textContent = p;
+    el.title = `${p}\n${t("fv_copy_path")}`;
+    el.hidden = !p;
+  }
+
   /** Ramène viewer + état d'édition à zéro (changement de fichier). */
   private resetView() {
     this.cur = null;
+    this.viewPath = "";
+    $("fv-path").hidden = true;
     this.editOn = false;
     this.dirty = false;
     this.clearEditHistory();
@@ -368,6 +394,7 @@ export class FileExplorer {
         // Première tranche : chemin résolu + BOM (vide → rien à sniffer).
         cur.abs = r.path;
         $("file-path").title = r.path;
+        if (r.path) this.setViewPath(r.path);
         const bomEnc = sniffBom(bytes);
         cur.bom = bomEnc != null;
         if (bomEnc) cur.enc = bomEnc;
@@ -1793,6 +1820,12 @@ export class FileExplorer {
       stopVideo();
       nav.close("fileview");
       $("file-viewer").classList.remove("open");
+    };
+    // Chemin du fichier ouvert dans la barre du viewer : clic = copie
+    // du chemin complet (même geste que le menu contextuel « copier »).
+    $("fv-path").onclick = () => {
+      if (!this.viewPath) return;
+      void copyText(this.viewPath).then(() => notify("success", t("copied")));
     };
     // Redimensionnement du panneau par son bord gauche
     const panel = $("file-panel");

@@ -91,6 +91,13 @@ body.android #fv-name {
   display: block;
   font-size: 15px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
 }
+/* Chemin complet sous le nom : plus discret (dim), tronqué à gauche —
+   la fin du path (fichier + dossier proche) reste visible. Clic = copie. */
+body.android #fv-path {
+  font-size: 12px; color: var(--dim);
+}
+body.android #fv-bar { overflow-x: auto; scrollbar-width: none; }
+body.android #fv-bar::-webkit-scrollbar { display: none; }
 body.android #fv-bar button { min-width: 44px; min-height: 44px; }
 body.android #fv-bar select { min-height: 44px; font-size: 13px; }
 body.android #fv-enc { max-width: 96px; }

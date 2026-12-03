@@ -105,8 +105,10 @@ export class PdfView {
   private size = 0;
 
   /** Ouvre un .pdf dans #file-view — cycle complet : lecture binaire,
-   *  rendu lazy, statut, erreurs affichées en place. Ne jette pas. */
-  async open(rel: string) {
+   *  rendu lazy, statut, erreurs affichées en place. Ne jette pas.
+   *  `onPath` reçoit le chemin absolu résolu par le démon (en-tête
+   *  #fv-path du viewer). */
+  async open(rel: string, onPath?: (abs: string) => void) {
     this.detach();
     if (!app.current) return;
     const gen = ++this.gen;
@@ -128,6 +130,7 @@ export class PdfView {
       const r = await readFileBytes(this.sid, this.conn, rel, PDF_MAX);
       if (gen !== this.gen) return;
       $("file-path").title = r.path;
+      if (r.path) onPath?.(r.path);
       this.size = r.size;
       if (!r.bytes.length || this.size > PDF_MAX) {
         this.tooBig();

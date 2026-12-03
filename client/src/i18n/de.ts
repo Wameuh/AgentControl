@@ -426,6 +426,7 @@ export const de: Record<Key, string> = {
   video_error: "Video kann nicht abgespielt werden — nicht unterstützter Codec oder Daemon zu alt für Streaming",
   fv_edit_title: "Diese Datei bearbeiten", fv_save_title: "Speichern ({mod}+S)",
   fv_loadall: "alles laden", fv_dirty: "geändert", fv_saved: "gespeichert",
+  fv_copy_path: "Klicken, um den Pfad zu kopieren",
   md_view: "Gerenderte Ansicht", md_source: "Quelltext ansehen",
   binary_file: "Binärdatei ({size}) — nicht editierbar",
   enc_label: "Datei-Encoding",
