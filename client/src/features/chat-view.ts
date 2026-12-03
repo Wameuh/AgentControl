@@ -35,6 +35,8 @@ import { notifications } from "./notifications";
 import { catalogFor, ensureCatalog } from "./modelcatalog";
 import type { EventRenderer } from "./event-renderers";
 import { probeDomFlush, telemetryActive } from "./telemetry";
+import { TailCache } from "./tail-cache";
+import { SessionPrefetch } from "./session-prefetch";
 
 const MAX_RENDERED = 400;
 const PAGE = 50; // paquets au scroll
@@ -47,8 +49,6 @@ const JUMP_AFTER = 40; // … et après
 const REPLAY_WINDOW = 500;
 const CACHE_TTL = 10 * 60_000;
 const CACHE_MAX = 6;
-const TAIL_KEEP = 50; // derniers events gardés par session
-const TAIL_MAX = 12; // sessions distinctes gardées (LRU)
 
 // Cache mémoire des conversations : le DOM détaché + l'état de rendu sont
 // conservés à la sortie d'une session → réaffichage instantané au retour,
@@ -115,12 +115,11 @@ export class ChatView {
 
   private openSeq = 0;
   private convCache = new Map<string, ConvCache>();
-  // Queue brute des N derniers events par session — filet de secours du
-  // stash DOM : expiré/évincé → la réouverture réaffiche la queue
-  // instantanément, puis subscribe(after_seq) rejoue le trou borné. Les
-  // pushes n'arrivent que pour la session ouverte → seules les sessions
-  // visitées remplissent leur queue.
-  private tailCache = new Map<string, { conn: string; evs: AcEvent[]; nativeId?: string }>();
+  // Queue brute des derniers events par session — alimentée par le rendu
+  // live ET par le prefetch d'arrière-plan (sessions jamais visitées
+  // comprises, #419) ; voir tail-cache.ts.
+  private tails = new TailCache();
+  private prefetch = new SessionPrefetch(this.tails);
   private minRendered = Number.MAX_SAFE_INTEGER;
   private maxRendered = 0;
   private renderedCount = 0;
@@ -166,6 +165,10 @@ export class ChatView {
   private opening = false;
   private unseenBelow = 0;
   private convLoadingEl: HTMLElement | null = null;
+  /** Indicateur « historique en cours » sous une queue préfetchée —
+   *  distinct de la gemme plein écran : la queue est déjà rendue, la
+   *  fenêtre d'historique se complète en arrière-plan (#419). */
+  private histLoadingEl: HTMLElement | null = null;
   /** Échos optimistes par session (FIFO — l'ordre d'envoi est celui de
    *  la file du démon). Voir EchoPending. */
   private pendingEchoes = new Map<string, EchoPending[]>();
@@ -259,6 +262,21 @@ export class ChatView {
       this.eventsEl.appendChild(this.convLoadingEl);
     } else {
       this.convLoadingEl.remove();
+    }
+  }
+
+  /** Ligne « chargement de l'historique… » visible tant qu'une fenêtre
+   *  d'historique se complète derrière une queue déjà rendue. */
+  private showHistLoading(v: boolean) {
+    if (!this.histLoadingEl) {
+      this.histLoadingEl = document.createElement("div");
+      this.histLoadingEl.className = "ev sysline hist-loading";
+      this.histLoadingEl.innerHTML = `${icon("loader")} ${esc(t("history_loading"))}`;
+    }
+    if (v) {
+      if (!this.histLoadingEl.isConnected) this.eventsEl.appendChild(this.histLoadingEl);
+    } else {
+      this.histLoadingEl.remove();
     }
   }
 
@@ -395,7 +413,7 @@ export class ChatView {
     const atBottom = this.stickBottom;
     const scroll = this.eventsEl.scrollTop; // lu avant détachement (clamp après)
     for (const n of [...this.eventsEl.children]) {
-      if (this.isDecor(n) || n === this.convLoadingEl) continue;
+      if (this.isDecor(n) || n === this.convLoadingEl || n === this.histLoadingEl) continue;
       const s = Number((n as HTMLElement).dataset.seq ?? 0);
       if (s > lastSeq) lastSeq = s;
       frag.appendChild(n);
@@ -475,7 +493,7 @@ export class ChatView {
    *  démon : plus rien ne les réconciliera). */
   dropConv(id: string) {
     this.convCache.delete(id);
-    this.tailCache.delete(id);
+    this.tails.delete(id);
     for (const e of this.pendingEchoes.get(id) ?? []) e.node?.remove();
     this.pendingEchoes.delete(id);
   }
@@ -483,7 +501,7 @@ export class ChatView {
   /** Purge les conversations cachées des sessions d'une connexion. */
   dropConvsForConn(conn: string) {
     for (const [k, c] of this.convCache) if (c.conn === conn) this.convCache.delete(k);
-    for (const [k, tc] of this.tailCache) if (tc.conn === conn) this.tailCache.delete(k);
+    this.tails.deleteConn(conn);
   }
 
   /** La session affichée vivait sur `conn` (supprimée) → zone vidée. */
@@ -668,19 +686,32 @@ export class ChatView {
     // ne doit PAS tuer le subscribe ni la vue live derrière.
     let afterSeq = fresh?.lastSeq ?? 0;
     if (!fresh) {
-      let tail = this.tailCache.get(id);
+      let tail = this.tails.get(id);
       const tailLastSeq = tail?.evs.length ? tail.evs[tail.evs.length - 1].seq : 0;
+      const wantConn = (app.current?.conn ?? connHint) || "default";
+      if (tail && tail.conn !== wantConn) {
+        this.tails.delete(id);
+        tail = undefined;
+      }
       if (tail && staleCache({ nativeId: tail.nativeId, lastSeq: tailLastSeq })) {
-        this.tailCache.delete(id);
+        this.tails.delete(id);
         tail = undefined;
         journalReset = true;
       }
       if (tail && tailLastSeq && info.last_seq - tailLastSeq <= REPLAY_WINDOW) {
         // Queue brute encore fraîche → réaffichage instantané ; le
         // subscribe rejoue le trou (borné) depuis le dernier seq connu.
+        // Une queue née du prefetch n'a jamais été rendue : on complète
+        // la fenêtre d'historique en arrière-plan derrière l'indicateur.
+        const fillOlder = tail.prefetchOnly === true;
+        const firstSeq = tail.evs[0]?.seq ?? 0;
         for (const ev of tail.evs) this.appendEvent(ev, false);
         afterSeq = tailLastSeq;
         this.showConvLoading(false);
+        if (fillOlder && firstSeq) {
+          this.showHistLoading(true);
+          this.fillInitialBefore(id, firstSeq, wantConn, seq);
+        }
         this.scrollBottom();
       } else {
         let page = { events: [] as AcEvent[], last_seq: 0 };
@@ -1263,7 +1294,14 @@ export class ChatView {
   private appendEventNow(ev: AcEvent, live: boolean) {
     // La queue enregistre aussi les updates (dedup par seq) — sinon une
     // réouverture via tail rend les tool_call sans leur output streamé.
-    if (app.current) this.pushTail(app.current.id, app.current.conn ?? "default", ev);
+    if (app.current) {
+      this.tails.push(
+        app.current.id,
+        app.current.conn ?? "default",
+        ev,
+        app.current.native_session_id,
+      );
+    }
     // Vue ancrée (saut de recherche) ou rechargement en vol (open) :
     // l'event live n'est pas contigu avec le rendu — il est tamponné
     // jusqu'au retour au présent ; le compteur du bouton ⇥ reflète ce
@@ -1425,35 +1463,6 @@ export class ChatView {
         this.eventsEl.querySelector<HTMLElement>(".ev")?.dataset.seq ?? Number.MAX_SAFE_INTEGER,
       );
     }
-  }
-
-  /** Alimente la queue brute de la session (les derniers TAIL_KEEP events
-   *  rendus) — dédup par seq, LRU bornée à TAIL_MAX sessions. */
-  private pushTail(id: string, conn: string, ev: AcEvent) {
-    let t = this.tailCache.get(id);
-    if (!t) {
-      t = { conn, evs: [], nativeId: app.current?.native_session_id ?? undefined };
-      this.tailCache.set(id, t);
-      while (this.tailCache.size > TAIL_MAX) {
-        this.tailCache.delete(this.tailCache.keys().next().value!);
-      }
-    }
-    // L'id natif peut être (ré)assigné après la création de l'entrée —
-    // toujours le recaler sur la méta courante pour refléter le cycle
-    // des events poussés.
-    t.nativeId = app.current?.native_session_id ?? undefined;
-    const evs = t.evs;
-    // Insertion triée : un replay hors-ordre (resync) prend sa place au
-    // lieu d'être droppé ; un seq déjà présent est ignoré. Les resets de
-    // cycle ne passent pas par ici — session_cleared vide l'entrée via
-    // dropConv.
-    let i = evs.length;
-    while (i > 0 && evs[i - 1].seq > ev.seq) i--;
-    // i pointe après le dernier élément ≤ ev.seq : le doublon éventuel
-    // est en i-1 (evs[i] est le premier strictement > ev.seq).
-    if (i > 0 && evs[i - 1].seq === ev.seq) return;
-    evs.splice(i, 0, ev);
-    if (evs.length > TAIL_KEEP) evs.splice(0, evs.length - TAIL_KEEP);
   }
 
   private prependEvents(events: AcEvent[]) {
@@ -1894,6 +1903,40 @@ export class ChatView {
     return s.bottom > r.top && s.top < r.bottom;
   }
 
+  /** Complète la fenêtre d'historique derrière une queue préfetchée :
+   *  `before_seq` = premier seq rendu, limite INITIAL_PAGE — mêmes
+   *  bornes que le chargement sans cache, mais sans bloquer le subscribe
+   *  ni masquer la queue déjà affichée. */
+  private fillInitialBefore(id: string, beforeSeq: number, conn: string, openSeq: number) {
+    const sid = id;
+    const os = openSeq;
+    const js = this.jumpSeq;
+    const ls = ++this.loadSeq;
+    this.loadingPage = true;
+    void callBg<{ events: AcEvent[]; more?: boolean }>("events", {
+      session: sid,
+      conn,
+      before_seq: beforeSeq,
+      limit: INITIAL_PAGE,
+    })
+      .then((page) => {
+        if (app.current?.id !== sid || os !== this.openSeq || js !== this.jumpSeq) return;
+        this.prependEvents(page.events);
+        if (page.events.length < INITIAL_PAGE && !page.more) this.hasMoreHistory = false;
+      })
+      .catch((e) => bgErr("events", e, conn))
+      .finally(() => {
+        if (ls !== this.loadSeq) return;
+        this.loadingPage = false;
+        this.showHistLoading(false);
+        // La sentinelle est restée visible pendant le remplissage
+        // (scroll-up anticipé) — ou le fill est devenu périmé au profit
+        // d'une autre session : reprendre la pagination là où elle
+        // s'était arrêtée sur le flag loadingPage.
+        if (this.hasMoreHistory && this.sentinelVisible()) void this.loadOlderPages();
+      });
+  }
+
   /** Charge les pages anciennes tant que la sentinelle reste visible.
    *  Une page peut ne produire AUCUN nœud — les rafales de
    *  tool_call_update (streaming d'outputs, ~50+ events d'affilée)
@@ -2055,5 +2098,8 @@ export class ChatView {
     });
     // Boot : écran d'accueil avant la première réponse de list_sessions.
     this.updateEmptyState();
+    // Prefetch des queues des sessions actives (#419) — intervalle
+    // réglable (ac-prefetch-ms, 0 = off), relu à chaque tick.
+    this.prefetch.start();
   }
 }

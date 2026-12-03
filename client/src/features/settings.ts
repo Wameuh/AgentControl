@@ -40,6 +40,7 @@ import { SttModelsPanel } from "./stt-models";
 import { DlModelsPanel } from "./dl-models";
 import type { Tts } from "./tts";
 import { setTelemetryPref, telemetryPref } from "./telemetry";
+import { PREFETCH_KEY, prefetchIntervalMs } from "./session-prefetch";
 
 /** Préférence d'envoi : "queue" (file FIFO, défaut) | "steer" (injection
  *  mid-turn quand l'agent tourne ; idle → envoi normal côté démon). */
@@ -207,6 +208,9 @@ export class SettingsPanel {
     ($("s-bganim") as HTMLInputElement).checked = bgAnimPrefOn();
     ($("s-lang") as HTMLSelectElement).value = getLang();
     ($("s-sendmode") as HTMLSelectElement).value = sendPref();
+    ($("s-prefetch") as HTMLSelectElement).value = String(
+      Math.round(prefetchIntervalMs() / 1000),
+    );
     ($("s-autoconn") as HTMLInputElement).checked =
       localStorage.getItem("ac-autoconnect") !== "0";
     if (!isWeb) void this.refreshPairConns();
@@ -571,6 +575,21 @@ export class SettingsPanel {
         ($("s-sendmode") as HTMLSelectElement).value = sendPref();
       },
     });
+    this.stage("s-prefetch", {
+      apply: () => {
+        const sec = Number(($("s-prefetch") as HTMLSelectElement).value);
+        localStorage.setItem(
+          PREFETCH_KEY,
+          String(Number.isFinite(sec) && sec >= 0 ? sec * 1000 : 0),
+        );
+        this.syncSecStates();
+      },
+      reset: () => {
+        ($("s-prefetch") as HTMLSelectElement).value = String(
+          Math.round(prefetchIntervalMs() / 1000),
+        );
+      },
+    });
     this.stage("s-autoconn", {
       apply: () => {
         localStorage.setItem(
@@ -849,7 +868,8 @@ export class SettingsPanel {
       .join(" · ");
     $("s-st-appearance").textContent =
       `${opt("s-theme")} · ${opt("s-accent")} · ${opt("s-accent-int")}`;
-    $("s-st-chat").textContent = `${opt("s-sendmode")} · ${opt("s-images")}`;
+    $("s-st-chat").textContent =
+      `${opt("s-sendmode")} · ${opt("s-images")} · ${opt("s-prefetch")}`;
     const sndOn = ($("s-snd") as HTMLInputElement).checked;
     const notifOn = !isWeb && ($("s-notif") as HTMLInputElement).checked;
     $("s-st-notif").textContent = [
