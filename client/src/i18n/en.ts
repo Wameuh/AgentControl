@@ -423,6 +423,7 @@ export const en = {
   video_error: "cannot play this video — unsupported codec or daemon too old for streaming",
   fv_edit_title: "Edit this file", fv_save_title: "Save ({mod}+S)",
   fv_loadall: "load all", fv_dirty: "modified", fv_saved: "saved",
+  fv_copy_path: "Click to copy path",
   md_view: "Rendered view", md_source: "View source",
   binary_file: "binary file ({size}) — cannot be edited",
   enc_label: "File encoding",

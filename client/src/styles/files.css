@@ -27,11 +27,25 @@
 }
 #fv-bar::-webkit-scrollbar { display: none; }
 #fv-back, #fv-name { display: none; }
+/* Titre du viewer : nom de fichier (Android) au-dessus du chemin
+   complet — #fv-path tronque à GAUCHE (direction: rtl + ellipsis),
+   la fin du path est la plus discriminante. Clic = copie du chemin. */
+#fv-titles {
+  flex: 1; min-width: 0; display: flex; flex-direction: column;
+  justify-content: center;
+}
+#fv-path {
+  font-family: Mono, ui-monospace, monospace; font-size: 11px;
+  color: var(--accent); overflow: hidden; text-overflow: ellipsis;
+  white-space: nowrap; cursor: pointer;
+  direction: rtl; text-align: left;
+}
+#fv-path:hover { color: var(--ink); }
 #fv-status {
   color: var(--dim); font-size: 11px; white-space: nowrap;
   min-width: 0; overflow: hidden; text-overflow: ellipsis;
+  flex: none;
 }
-.fv-spacer { flex: 1; }
 #fv-enc {
   background: transparent; color: var(--muted); border: 1px solid var(--line);
   border-radius: 4px; font-size: 11px; padding: 1px 3px;

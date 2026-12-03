@@ -423,6 +423,7 @@ export const fr: Record<Key, string> = {
   video_error: "lecture impossible — codec non supporté ou démon trop ancien pour le streaming",
   fv_edit_title: "Éditer ce fichier", fv_save_title: "Enregistrer ({mod}+S)",
   fv_loadall: "tout charger", fv_dirty: "modifié", fv_saved: "enregistré",
+  fv_copy_path: "Cliquer pour copier le chemin",
   md_view: "Vue rendue", md_source: "Voir la source",
   binary_file: "fichier binaire ({size}) — non éditable",
   enc_label: "Encodage des fichiers",

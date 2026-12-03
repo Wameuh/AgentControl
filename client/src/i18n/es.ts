@@ -426,6 +426,7 @@ export const es: Record<Key, string> = {
   video_error: "no se puede reproducir este vídeo — códec no soportado o daemon demasiado antiguo para el streaming",
   fv_edit_title: "Editar este archivo", fv_save_title: "Guardar ({mod}+S)",
   fv_loadall: "cargar todo", fv_dirty: "modificado", fv_saved: "guardado",
+  fv_copy_path: "Clic para copiar la ruta",
   md_view: "Vista renderizada", md_source: "Ver la fuente",
   binary_file: "archivo binario ({size}) — no editable",
   enc_label: "Codificación de archivos",
