@@ -16,9 +16,7 @@ impl Daemon {
     /// L'Arc<Session> accompagne la meta pour que les sérialisations
     /// puissent joindre `last_event_ts` sans re-scanner les sessions non
     /// retournées (la page n'en lit que la tranche servie).
-    async fn sorted_session_metas(
-        self: &Arc<Self>,
-    ) -> Result<Vec<(SessionMeta, Arc<Session>)>> {
+    async fn sorted_session_metas(self: &Arc<Self>) -> Result<Vec<(SessionMeta, Arc<Session>)>> {
         let sessions = self.sessions.read().await;
         let mut list: Vec<(SessionMeta, Arc<Session>)> = sessions
             .values()
