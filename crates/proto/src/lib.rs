@@ -1371,9 +1371,9 @@ pub enum ReqKind {
         #[serde(default)]
         session: Option<String>,
         /// Taille de page indicative (défaut côté démon : 50, plafond
-        /// 200) — la page est aussi bornée en octets (~128 Kio) pour
-        /// rester sous le seuil « giant line » quelle que soit la
-        /// taille des entrées.
+        /// 200) — la page est aussi bornée en octets (~48 Kio) pour
+        /// rester sous le cap de frame protocole (#415) quelle que
+        /// soit la taille des entrées.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         limit: Option<u32>,
         /// Décalage dans la liste (plus récent d'abord).
@@ -1524,11 +1524,21 @@ pub enum ReqKind {
     /// `spec.queries[query]` en argv direct, jamais de shell (le
     /// composant expose ses données auditées : ex.
     /// `agentbacklog --list --json`). Réponse :
-    /// `{code, data(b64), size, truncated, stderr?(b64)}` ; absent =
-    /// composant ou query inconnue → erreur.
+    /// `{code, data(b64), offset, size, next_offset, truncated,
+    /// stderr?(b64)}` ; absent = composant ou query inconnue → erreur.
+    /// La sortie est paginée en tranches bornées (`offset`/`limit`,
+    /// chunk ~40 Kio) : au-delà de `QUERY_MAX` côté démon le stdout
+    /// reste tronqué (`truncated: true`, `next_offset: null`).
     ComponentQuery {
         name: String,
         query: String,
+        /// Fenêtre de stdout à renvoyer (défaut 0).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        offset: Option<u64>,
+        /// Taille de tranche (défaut et plafond côté démon : ~40 Kio —
+        /// une frame NDJSON reste sous le cap protocole #415).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        limit: Option<u64>,
     },
     /// Token de vue plugin éphémère (option B — vue en iframe
     /// sandboxée servie par le démon) : émis pour `name`, TTL ~5 min,
@@ -1991,6 +2001,14 @@ fn default_search_limit() -> u32 {
 fn default_blob_limit() -> u64 {
     65536
 }
+
+/// Budget dur d'une frame NDJSON sortante (réponse ou push) : au-delà,
+/// le démon la remplace par une erreur explicite ou la journalise —
+/// une ligne indivisible plus grosse monopolise le fil et affame les
+/// sondes sur les liens lents (head-of-line, item #415). Les charges
+/// utiles légitimes (fichiers, blobs, logs, pages) sont chunkées en
+/// dessous de cette borne côté handlers.
+pub const MAX_FRAME_BYTES: usize = 64 * 1024;
 
 // ---------------------------------------------------------------------------
 // Daemon -> client

@@ -590,7 +590,10 @@ impl Daemon {
     ) -> Result<Value> {
         const DEFAULT_PAGE: u64 = 50;
         const MAX_PAGE: u64 = 200;
-        const PAGE_BYTES: usize = 128 * 1024;
+        // 48 Kio : sous proto::MAX_FRAME_BYTES (64 Kio) avec l'enveloppe
+        // de réponse — la borne historique de 128 Kio laissait passer
+        // des frames au-dessus du cap protocole (#415).
+        const PAGE_BYTES: usize = 48 * 1024;
         let (version, reviews, requests) = self.pr_list_version();
         if if_version.as_deref() == Some(version.as_str()) {
             return Ok(json!({ "unchanged": true, "version": version }));

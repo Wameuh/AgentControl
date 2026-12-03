@@ -8,6 +8,7 @@
 import { $, copyText, esc, mkEv, q, showErr } from "../core/dom";
 import { linkify, mdRender } from "../core/format";
 import { call } from "../core/rpc";
+import { blobAll } from "../core/filefetch";
 import { currentAccent, isAndroid } from "../core/chrome";
 import { app } from "../core/state";
 import type { AcEvent, CmdInfo, ConfigOption } from "../core/types";
@@ -441,13 +442,10 @@ export class EventRenderer {
       btn.addEventListener("click", async () => {
         btn.disabled = true;
         btn.textContent = t("loading");
-        const r = await call<{ data: string; total: number }>("get_blob", {
-          session: app.current!.id,
-          blob: ev.blob,
-          offset: 0,
-          limit: 1 << 20,
-        });
-        pre.textContent = r.data + (r.total > r.data.length ? `\n… (${r.total} o total)` : "");
+        // Le démon borne chaque tranche de get_blob sous le cap frame
+        // (#415) — boucle offset/size via blobAll.
+        const r = await blobAll(app.current!.id, app.current!.conn, ev.blob as string);
+        pre.textContent = r.data + (r.read < r.total ? `\n… (${r.total} o total)` : "");
         btn.remove();
       });
     }
@@ -460,26 +458,12 @@ export class EventRenderer {
         dbtn.disabled = true;
         dbtn.textContent = t("loading");
         try {
-          // Le blob peut faire plusieurs Mo — tranches de 1 Mio ;
-          // `size` = octets lus (data est du texte lossy, sa longueur
-          // ne mesure pas la tranche).
-          let out = "";
-          let off = 0;
-          let total = Infinity;
-          for (let i = 0; i < 16 && off < total; i++) {
-            const r = await call<{ data: string; total: number; size?: number }>("get_blob", {
-              session: app.current!.id,
-              blob: ev.diff_blob,
-              offset: off,
-              limit: 1 << 20,
-            });
-            total = r.total;
-            out += r.data;
-            off += r.size ?? r.data.length;
-            if (!r.data.length) break;
-          }
+          // Le blob peut faire plusieurs Mo — tranches bornées par le
+          // cap frame (#415) ; `read` = octets lus (data est du texte
+          // lossy, sa longueur ne mesure pas la tranche).
+          const r = await blobAll(app.current!.id, app.current!.conn, ev.diff_blob as string);
           diffPre.textContent =
-            out + (off < total ? `\n… (${total} o total)` : "");
+            r.data + (r.read < r.total ? `\n… (${r.total} o total)` : "");
         } catch (e) {
           showErr(String(e));
           dbtn.disabled = false;
@@ -582,13 +566,8 @@ export class EventRenderer {
         b.textContent = t("load_full");
         b.addEventListener("click", async () => {
           b.disabled = true;
-          const r = await call<{ data: string; total: number }>("get_blob", {
-            session: app.current!.id,
-            blob: ev.blob,
-            offset: 0,
-            limit: 1 << 20,
-          });
-          pre.textContent = r.data + (r.total > r.data.length ? `\n… (${r.total} o total)` : "");
+          const r = await blobAll(app.current!.id, app.current!.conn, ev.blob as string);
+          pre.textContent = r.data + (r.read < r.total ? `\n… (${r.total} o total)` : "");
           b.remove();
         });
         body.appendChild(b);

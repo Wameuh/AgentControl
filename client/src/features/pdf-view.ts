@@ -21,8 +21,8 @@ import { wsClient } from "../core/wsclient";
 import { appDataDir, join } from "@tauri-apps/api/path";
 import { $, esc, showErr } from "../core/dom";
 import { fmtSize } from "../core/format";
-import { b64decode } from "../core/encoding";
 import { call } from "../core/rpc";
+import { readFileBytes } from "../core/filefetch";
 import { app } from "../core/state";
 import { t } from "../i18n";
 import type { PDFDocumentProxy, PDFPageProxy, RenderTask } from "pdfjs-dist";
@@ -122,21 +122,20 @@ export class PdfView {
     this.conn = app.current.conn;
     const view = $("file-view");
     try {
-      const r = await call<{
-        data?: string; size?: number; truncated?: boolean; path: string;
-      }>("read_file", {
-        session: this.sid, conn: this.conn, path: rel, binary: true,
-      });
+      // Lecture par tranches : chaque frame read_file est bornée sous le
+      // cap protocole (#415) — l'ancienne réponse binaire ~2 Mio n'existe
+      // plus, on boucle offset/size jusqu'au cap d'aperçu.
+      const r = await readFileBytes(this.sid, this.conn, rel, PDF_MAX);
       if (gen !== this.gen) return;
       $("file-path").title = r.path;
-      this.size = r.size ?? 0;
-      if (r.data == null || this.size > PDF_MAX) {
+      this.size = r.size;
+      if (!r.bytes.length || this.size > PDF_MAX) {
         this.tooBig();
         return;
       }
       const pdf = await pdfLib();
       const doc = await pdf
-        .getDocument({ data: b64decode(r.data), ...assetUrls() })
+        .getDocument({ data: r.bytes, ...assetUrls() })
         .promise;
       if (gen !== this.gen) {
         void doc.loadingTask.destroy().catch(() => {});

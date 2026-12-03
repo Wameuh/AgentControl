@@ -40,6 +40,7 @@ const DEDUP_METHODS = new Set([
   "daemon_log_tail", "list_components", "component_info",
   "component_logs", "component_catalog", "component_query",
   "forge_list", "pr_list", "pr_list_page", "pr_sync", "backlog_metrics",
+  "list_sessions_page",
   "subscribe",
 ]);
 
@@ -279,13 +280,17 @@ class WsClient {
     }
     if ((method === "list_sessions" || method === "pr_list") && conn === undefined) {
       try {
-        // pr_list passe par la variante paginée (le registre complet
-        // dépassait 1,9 Mo en une ligne → saturation transport, item
-        // #367) ; repli automatique sur pr_list pour les vieux démons.
+        // Les deux listes passent par leurs variantes paginées : les
+        // réponses non paginées dépassaient le cap de frame protocole
+        // (64 Kio, #415 — avant : pr_list 1,9 Mo #367, list_sessions
+        // ~350 Kio+ selon le nombre de sessions) ; repli automatique
+        // sur les variantes unitaires pour les vieux démons.
         const arr =
           method === "pr_list"
             ? await this.prListAll(p)
-            : await this.callInner<Record<string, unknown>[]>(method, p);
+            : method === "list_sessions"
+              ? await this.listSessionsAll(p)
+              : await this.callInner<Record<string, unknown>[]>(method, p);
         return arr.map((x) => ({ ...x, conn: WEB_CONN })) as T;
       } catch (e) {
         console.error(`[ws] ${method}:`, e);
@@ -296,7 +301,7 @@ class WsClient {
   }
 
   /** `pr_list` paginé via `pr_list_page` — même contrat que le bridge
-   *  Tauri : pages bornées (~128 Kio côté démon), `next_offset` null =
+   *  Tauri : pages bornées (~48 Kio côté démon), `next_offset` null =
    *  fin ; repli sur `pr_list` (réponse unique) si le démon est trop
    *  vieux (`parse: unknown variant`). */
   private async prListAll(
@@ -333,6 +338,49 @@ class WsClient {
       }
     }
     console.warn("[ws] pr_list: borne de pages atteinte — liste tronquée");
+    return all;
+  }
+
+  /** `list_sessions` paginé via `list_sessions_page` — même motif que
+   *  prListAll : les SessionMeta (commandes, options, modèles) sont
+   *  lourdes et la réponse unique dépassait le cap de frame (#415).
+   *  Repli `list_sessions` pour les vieux démons. */
+  private async listSessionsAll(
+    params: Record<string, unknown>,
+  ): Promise<Record<string, unknown>[]> {
+    const all: Record<string, unknown>[] = [];
+    let offset = 0;
+    for (let i = 0; i < 40; i++) {
+      let v: {
+        sessions?: Record<string, unknown>[];
+        next_offset?: number | null;
+      };
+      try {
+        v = await this.callInner("list_sessions_page", {
+          ...params,
+          limit: 25,
+          offset,
+        });
+      } catch (e) {
+        const msg = e instanceof Error ? e.message : String(e);
+        if (msg.includes("list_sessions_page") || msg.includes("unknown variant")) {
+          return this.callInner<Record<string, unknown>[]>("list_sessions", params);
+        }
+        throw e;
+      }
+      const sessions = v.sessions;
+      if (!Array.isArray(sessions)) {
+        throw new Error("list_sessions_page: malformed response");
+      }
+      all.push(...sessions);
+      const next = v.next_offset;
+      if (typeof next === "number" && next > offset) {
+        offset = next;
+      } else {
+        return all;
+      }
+    }
+    console.warn("[ws] list_sessions: borne de pages atteinte — liste tronquée");
     return all;
   }
 
@@ -389,6 +437,14 @@ class WsClient {
       v = JSON.parse(data);
     } catch {
       return;
+    }
+    // Frame au-dessus du cap protocole (64 Kio, #415) : le démon
+    // n'en émet plus — sa présence signale un vieux démon ou un push
+    // non borné ; le warn nomme le genre sans re-parser.
+    if (data.length > 64 * 1024) {
+      console.warn(
+        `[ws] giant frame ${data.length} B — push=${String(v.push ?? "?")}`,
+      );
     }
     probe?.(data.length, performance.now() - t0);
     if (v.push) {

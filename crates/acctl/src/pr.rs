@@ -469,8 +469,8 @@ fn update_label(u: &forgesync::PrUpdate) -> String {
 }
 
 /// Résout un id de session vers "Titre (agent)" via list_sessions.
-fn session_label(sessions: &Value, sid: &str) -> String {
-    for s in sessions.as_array().map(|a| a.as_slice()).unwrap_or(&[]) {
+fn session_label(sessions: &[Value], sid: &str) -> String {
+    for s in sessions {
         if s["id"].as_str() == Some(sid) {
             return format!(
                 "{} ({})",
@@ -490,17 +490,16 @@ pub(crate) async fn run(args: &[String], c: &mut Conn) -> Result<()> {
         "ls" | "--all" | "--json" => {
             let all = args.iter().any(|a| a == "--all");
             let js = args.iter().any(|a| a == "--json");
-            let v = c.call(proto::ReqKind::PrList { session: None }).await?;
+            let v = crate::pr_list_all(c, None).await?;
             if js {
-                println!("{v}");
+                println!("{}", json!(v));
                 return Ok(());
             }
-            let sessions = c
-                .call(proto::ReqKind::ListSessions)
+            let sessions = crate::list_sessions_all(c)
                 .await
-                .unwrap_or(json!([]));
+                .unwrap_or_else(|_| json!([]).as_array().cloned().unwrap_or_default());
             let me = std::env::var("AGENTCONTROL_SESSION").ok();
-            for e in v.as_array().map(|a| a.as_slice()).unwrap_or(&[]) {
+            for e in &v {
                 let st = e["status"].as_str().unwrap_or("");
                 if !all && (st == "merged" || st == "closed") {
                     continue;
@@ -614,11 +613,9 @@ pub(crate) async fn run(args: &[String], c: &mut Conn) -> Result<()> {
                 .cloned()
                 .collect();
             anyhow::ensure!(!words.is_empty(), "pr note <N|I<cid>> <txt…> — empty text");
-            let v = c
-                .call(proto::ReqKind::PrList { session: None })
+            let entries = crate::pr_list_all(c, None)
                 .await
                 .context("registry unreadable (daemon too old for pr_list?)")?;
-            let entries = v.as_array().cloned().unwrap_or_default();
             let e =
                 resolve_in(&entries, &sel)?.context("no matching entry (cf. acctl pr ls --all)")?;
             c.call(proto::ReqKind::PrTrack {
@@ -646,11 +643,9 @@ pub(crate) async fn run(args: &[String], c: &mut Conn) -> Result<()> {
             // registre (clé complète forge+host+repo+numéro), pas
             // reconstruite par défaut github — `rm <N>` trouve les MR
             // GitLab et changes Gerrit comme les PR GitHub.
-            let v = c
-                .call(proto::ReqKind::PrList { session: None })
+            let entries = crate::pr_list_all(c, None)
                 .await
                 .context("registry unreadable (daemon too old for pr_list?)")?;
-            let entries = v.as_array().cloned().unwrap_or_default();
             match resolve_in(&entries, &sel)? {
                 Some(e) => {
                     println!(
@@ -677,8 +672,7 @@ pub(crate) async fn run(args: &[String], c: &mut Conn) -> Result<()> {
             // démon (crate forgesync) ; ici les updates repartent en
             // pr_track puisque acctl est un client du registre.
             let set = forge_set(c).await;
-            let v = c.call(proto::ReqKind::PrList { session: None }).await?;
-            let entries: Vec<Value> = v.as_array().cloned().unwrap_or_default();
+            let entries = crate::pr_list_all(c, None).await?;
             let out = forgesync::collect_updates(&set, &entries);
             // Compteur d'échecs du registre : vu live → 0, injoignable
             // → +1 (les updates sont des « vues » — Some(0) en même

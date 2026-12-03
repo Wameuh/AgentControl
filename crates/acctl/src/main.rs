@@ -508,14 +508,9 @@ async fn main() -> Result<()> {
             }
         }
         "list" => {
-            let v = c.call(proto::ReqKind::ListSessions).await?;
+            let v = Value::Array(list_sessions_all(&mut c).await?);
             // Registre PR (tolère un vieux démon qui n'a pas pr_list).
-            let prs = c
-                .call(proto::ReqKind::PrList { session: None })
-                .await
-                .ok()
-                .and_then(|v| v.as_array().cloned())
-                .unwrap_or_default();
+            let prs = pr_list_all(&mut c, None).await.unwrap_or_default();
             let rows: Vec<&Value> = v.as_array().map(|a| a.iter().collect()).unwrap_or_default();
             // Sous-agents : spawned_by pointant une ligne de la liste →
             // la session s'imprime sous sa créatrice, indentée (↳,
@@ -1150,18 +1145,30 @@ async fn main() -> Result<()> {
             );
         }
         "blob" => {
-            let offset = args.get(3).and_then(|s| s.parse().ok()).unwrap_or(0);
-            let limit = args.get(4).and_then(|s| s.parse().ok()).unwrap_or(65536);
-            let v = c
-                .call(proto::ReqKind::GetBlob {
-                    session: args[1].clone(),
-                    blob: args[2].clone(),
-                    offset,
-                    limit,
-                })
-                .await?;
-            print!("{}", v["data"].as_str().unwrap_or(""));
-            eprintln!("(total={} offset={})", v["total"], v["offset"]);
+            // Sortie paginée : le démon borne chaque tranche sous le cap
+            // de frame protocole (#415) — on boucle offset/size.
+            let mut offset: u64 = args.get(3).and_then(|s| s.parse().ok()).unwrap_or(0);
+            let limit: u64 = args.get(4).and_then(|s| s.parse().ok()).unwrap_or(65536);
+            let stop = offset.saturating_add(limit);
+            let mut total = u64::MAX;
+            while offset < stop {
+                let v = c
+                    .call(proto::ReqKind::GetBlob {
+                        session: args[1].clone(),
+                        blob: args[2].clone(),
+                        offset,
+                        limit: stop - offset,
+                    })
+                    .await?;
+                total = v["total"].as_u64().unwrap_or(total);
+                let size = v["size"].as_u64().unwrap_or(0);
+                print!("{}", v["data"].as_str().unwrap_or(""));
+                offset += size;
+                if size == 0 || offset >= total {
+                    break;
+                }
+            }
+            eprintln!("(total={total} offset={offset})");
         }
         "download" | "dl" => {
             // acctl download <session> <path> [dest] — dossier → zip côté démon
@@ -1436,6 +1443,85 @@ async fn main() -> Result<()> {
         ),
     }
     Ok(())
+}
+
+/// `list_sessions` complet via la variante paginée : les SessionMeta
+/// sont lourdes (~30 Ko/session) et la réponse non paginée dépasse le
+/// cap de frame protocole (64 Kio, #415) — le démon la remplace par
+/// une erreur. Repli sur `ListSessions` pour un vieux démon.
+pub(crate) async fn list_sessions_all(c: &mut Conn) -> Result<Vec<Value>> {
+    let mut all = Vec::new();
+    let mut offset = 0u64;
+    for _ in 0..64 {
+        match c
+            .call(proto::ReqKind::ListSessionsPage {
+                limit: Some(200),
+                offset: Some(offset),
+            })
+            .await
+        {
+            Ok(v) => {
+                let arr = v["sessions"].as_array().cloned().unwrap_or_default();
+                let n = arr.len();
+                all.extend(arr);
+                match v["next_offset"].as_u64() {
+                    Some(nx) if nx > offset && n > 0 => offset = nx,
+                    _ => return Ok(all),
+                }
+            }
+            Err(e) => {
+                if format!("{e:#}").contains("list_sessions_page") {
+                    let v = c.call(proto::ReqKind::ListSessions).await?;
+                    return Ok(v.as_array().cloned().unwrap_or_default());
+                }
+                return Err(e);
+            }
+        }
+    }
+    Ok(all)
+}
+
+/// `pr_list` complet via la variante paginée (pages bornées en octets
+/// côté démon — #367, durcies #415). Repli `PrList` pour vieux démon.
+pub(crate) async fn pr_list_all(c: &mut Conn, session: Option<String>) -> Result<Vec<Value>> {
+    let mut all = Vec::new();
+    let mut offset = 0u64;
+    for _ in 0..64 {
+        match c
+            .call(proto::ReqKind::PrListPage {
+                session: session.clone(),
+                limit: Some(200),
+                offset: Some(offset),
+                if_version: None,
+            })
+            .await
+        {
+            Ok(v) => {
+                if v["unchanged"].as_bool() == Some(true) {
+                    return Ok(all);
+                }
+                let arr = v["prs"].as_array().cloned().unwrap_or_default();
+                let n = arr.len();
+                all.extend(arr);
+                match v["next_offset"].as_u64() {
+                    Some(nx) if nx > offset && n > 0 => offset = nx,
+                    _ => return Ok(all),
+                }
+            }
+            Err(e) => {
+                if format!("{e:#}").contains("pr_list_page") {
+                    let v = c
+                        .call(proto::ReqKind::PrList {
+                            session: session.clone(),
+                        })
+                        .await?;
+                    return Ok(v.as_array().cloned().unwrap_or_default());
+                }
+                return Err(e);
+            }
+        }
+    }
+    Ok(all)
 }
 
 /// Spec effectif de `steps set` : les arguments positionnels sont des

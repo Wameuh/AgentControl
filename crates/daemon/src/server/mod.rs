@@ -124,10 +124,12 @@ use crate::forges::{ForgeCfg, ForgeLive};
 /// events ≤ 256 ko, aperçu binaire ~2 Mio — mais un cas non prévu
 /// resterait possible) est admise — sinon elle tuerait la conn à coup sûr.
 const WRITE_QUEUE_BYTES: usize = 8 << 20; // 8 Mio
-/// Seuil du warn « ligne géante » à l'enfilement outbox — le même ordre
-/// que la borne de page `events` : au-delà, la frame monopolise le fil
-/// assez longtemps pour timeout les RPC légers d'une connexion lente.
-const GIANT_LINE_BYTES: usize = 256 * 1024;
+/// Cap structurel des frames sortantes (#415) : `proto::MAX_FRAME_BYTES`
+/// est appliqué dans `Outbox::enqueue` — le point de passage unique de
+/// TOUTE sérialisation (réponses et pushes). Le bornage ne dépend plus
+/// de la vigilance de chaque handler : une frame trop grosse est
+/// remplacée par une erreur explicite (réponse) ou droppée (push).
+const GIANT_LINE_BYTES: usize = proto::MAX_FRAME_BYTES;
 /// Un flush qui ne s'écoule pas en 30 s = lien noir : la connexion meurt
 /// au lieu de rester zombie avec sa file qui gonfle.
 const WRITE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
@@ -190,47 +192,96 @@ impl Outbox {
     /// réponses). File pleine/fermée → la connexion est signalée morte
     /// (toute la boucle se démonte, lecteur inclus).
     fn line(&self, v: &impl serde::Serialize) -> Result<()> {
-        self.enqueue(&self.lo, v)
+        self.enqueue(&self.lo, v, None)
     }
 
     /// Enfile une réponse (voie prioritaire — drainée avant les pushes).
-    /// Mêmes conséquences que `line` en cas de saturation.
-    fn line_resp(&self, v: &impl serde::Serialize) -> Result<()> {
-        self.enqueue(&self.hi, v)
+    /// Mêmes conséquences que `line` en cas de saturation. `method` nomme
+    /// la méthode RPC : c'est elle qui identifie la frame quand le cap
+    /// la remplace par une erreur (l'id seul ne dit pas QUEL appel a
+    /// produit la charge — aveuglement corrigé par #415).
+    fn line_resp(&self, v: &impl serde::Serialize, method: &str) -> Result<()> {
+        self.enqueue(&self.hi, v, Some(method))
+    }
+
+    /// Enfile une ligne DÉJÀ sérialisée (voie pushes) — le producteur
+    /// a pu la caviarder avant envoi (push event remplacé par un
+    /// marqueur quand l'event historique dépasse le cap, #415).
+    fn line_raw(&self, s: String) -> Result<()> {
+        self.enqueue_serialized(&self.lo, s, None)
     }
 
     /// Enfile une ligne JSON terminée par '\n' sur `ch`.
-    fn enqueue(&self, ch: &mpsc::UnboundedSender<String>, v: &impl serde::Serialize) -> Result<()> {
+    fn enqueue(
+        &self,
+        ch: &mpsc::UnboundedSender<String>,
+        v: &impl serde::Serialize,
+        method: Option<&str>,
+    ) -> Result<()> {
+        self.enqueue_serialized(ch, serde_json::to_string(v)?, method)
+    }
+
+    /// Enfile une ligne JSON (sans '\n' final) terminée par '\n' sur `ch`.
+    fn enqueue_serialized(
+        &self,
+        ch: &mpsc::UnboundedSender<String>,
+        mut s: String,
+        method: Option<&str>,
+    ) -> Result<()> {
         use std::sync::atomic::Ordering;
-        let mut s = serde_json::to_string(v)?;
         s.push('\n');
+        // Cap structurel (#415) : AUCUNE frame sortante ne dépasse
+        // proto::MAX_FRAME_BYTES — une ligne indivisible géante monopolise
+        // le fil NDJSON et affame les sondes (head-of-line blocking sur
+        // lien lent : les réponses hi attendent derrière des Mo de data).
+        // Réponse trop grosse → remplacée par une Response::err routée
+        // par le même id (le client voit un échec explicite, pas un
+        // timeout) ; push → droppé (les handlers bornent leurs charges).
+        if s.len() > GIANT_LINE_BYTES {
+            match method {
+                Some(m) => {
+                    if self.giant_warn_allowed() {
+                        warn!(
+                            "outbox: frame over budget {} B ({}{}) — replacing with error",
+                            s.len(),
+                            m,
+                            giant_line_label(&s)
+                        );
+                    }
+                    let id = serde_json::from_str::<Value>(&s)
+                        .ok()
+                        .and_then(|v| v.get("id").and_then(Value::as_u64))
+                        .unwrap_or(0);
+                    s = serde_json::to_string(&Response::err(
+                        id,
+                        format!(
+                            "response too large: {m} frame is {} B (budget {} B)",
+                            s.len() - 1,
+                            proto::MAX_FRAME_BYTES
+                        ),
+                    ))?;
+                    s.push('\n');
+                }
+                None => {
+                    if self.giant_warn_allowed() {
+                        warn!(
+                            "outbox: push frame over budget {} B{} — dropped",
+                            s.len(),
+                            giant_line_label(&s)
+                        );
+                    }
+                    return Ok(());
+                }
+            }
+        }
         let len = s.len();
         // La borne couvre le BACKLOG (client durablement plus lent que la
-        // production), pas la frame isolée : une ligne unique > capacité
-        // est admise sur file quasi vide — sinon toute grosse réponse
-        // tuerait la connexion à coup sûr (le warn `giant line` ci-dessous
-        // la rend visible).
-        // fetch_add préalable = réservation atomique entre producteurs.
+        // production), pas la frame isolée : fetch_add préalable =
+        // réservation atomique entre producteurs.
         if self.queued.fetch_add(len, Ordering::Relaxed) >= WRITE_QUEUE_BYTES {
             self.queued.fetch_sub(len, Ordering::Relaxed);
             let _ = self.dead.send(true);
             anyhow::bail!("outbound queue saturated");
-        }
-        // Ligne géante enfilée : elle va monopoliser le fil pendant sa
-        // vidange (head-of-line — les réponses hi attendent derrière).
-        // Warn rate-limité 1/min/conn avec le type cheap à extraire —
-        // le diagnostic d'un incident de ce type ne doit plus coûter
-        // une analyse manuelle des compteurs rx/tx (#302).
-        if len > GIANT_LINE_BYTES && self.giant_warn_allowed() {
-            let lane = if ch.same_channel(&self.hi) {
-                "resp"
-            } else {
-                "push"
-            };
-            warn!(
-                "outbox: giant line {len} B ({lane}{})",
-                giant_line_label(&s)
-            );
         }
         if ch.send(s).is_err() {
             self.queued.fetch_sub(len, Ordering::Relaxed);
@@ -1233,7 +1284,12 @@ impl Daemon {
             ReqKind::ComponentSetParams { name, params } => {
                 self.h_component_set_params(name, params).await
             }
-            ReqKind::ComponentQuery { name, query } => self.h_component_query(name, query).await,
+            ReqKind::ComponentQuery {
+                name,
+                query,
+                offset,
+                limit,
+            } => self.h_component_query(name, query, offset, limit).await,
             ReqKind::PluginViewToken { name } => self.h_plugin_view_token(name).await,
             ReqKind::OrchestratorSet { enabled } => self.h_orch_set(enabled).await,
             ReqKind::OrchestratorConfig { patch } => self.h_orch_config(patch).await,
@@ -1417,7 +1473,11 @@ impl Daemon {
                         Ok(v) => v,
                         Err(_) => {
                             warn!("conn {peer}: malformed auth line — closing");
-                            Self::send_resp(&outbox, &Response::err(0, proto::ERR_AUTH_REQUIRED))?;
+                            Self::send_resp(
+                                &outbox,
+                                &Response::err(0, proto::ERR_AUTH_REQUIRED),
+                                "auth",
+                            )?;
                             Self::drain_outbox(&outbox).await;
                             return Ok(());
                         }
@@ -1464,11 +1524,15 @@ impl Daemon {
                         }
                     };
                     if !good {
-                        Self::send_resp(&outbox, &Response::err(id, proto::ERR_AUTH_REQUIRED))?;
+                        Self::send_resp(
+                            &outbox,
+                            &Response::err(id, proto::ERR_AUTH_REQUIRED),
+                            "auth",
+                        )?;
                         Self::drain_outbox(&outbox).await;
                         return Ok(());
                     }
-                    Self::send_resp(&outbox, &Response::ok(id, json!({"auth": "ok"})))?;
+                    Self::send_resp(&outbox, &Response::ok(id, json!({"auth": "ok"})), "auth")?;
                 }
             }
         }
@@ -1537,7 +1601,7 @@ impl Daemon {
                             // Autre ligne non-JSON : erreur parse (debug
                             // client) puis fermeture — voir doc serve_conn.
                             let resp = Response::err(0, format!("parse: {e}"));
-                            Self::send_resp(&outbox, &resp)?;
+                            Self::send_resp(&outbox, &resp, "parse")?;
                             // La réponse doit sortir avant la fermeture :
                             // la tâche d'écriture est avortée au retour.
                             Self::drain_outbox(&outbox).await;
@@ -1549,7 +1613,7 @@ impl Daemon {
                         Err(e) => {
                             let id = raw.get("id").and_then(Value::as_u64).unwrap_or(0);
                             let resp = Response::err(id, format!("parse: {e}"));
-                            Self::send_resp(&outbox, &resp)?;
+                            Self::send_resp(&outbox, &resp, "parse")?;
                             continue;
                         }
                     };
@@ -1620,7 +1684,7 @@ impl Daemon {
                                     "replay_events": backlog.len(),
                                     "replay_bytes": replay_bytes,
                                 }));
-                                Self::send_resp(&outbox, &resp)?;
+                                Self::send_resp(&outbox, &resp, "subscribe")?;
                                 // Le signal de reset part avant le
                                 // rattrapage du journal.
                                 if let Some(ev) = cleared {
@@ -1635,7 +1699,7 @@ impl Daemon {
                                 sub = Some((session.clone(), rx, last, gen));
                             }
                             Err(e) => {
-                                Self::send_resp(&outbox, &Response::err(req.id, format!("{e:#}")))?;
+                                Self::send_resp(&outbox, &Response::err(req.id, format!("{e:#}")), "subscribe")?;
                             }
                         }
                         continue;
@@ -1647,7 +1711,7 @@ impl Daemon {
                     if let Some(resp) =
                         self.h_dir_watch(&mut dir_watches, &req, &outbox).await
                     {
-                        Self::send_resp(&outbox, &resp)?;
+                        Self::send_resp(&outbox, &resp, req.req.kind_name())?;
                         continue;
                     }
                     // Auth guidée (item #402) : `auth_agent_login` a
@@ -1656,7 +1720,7 @@ impl Daemon {
                     // terminal/dir_watch (le single-flight par agent
                     // reste atomique avec la lecture des requêtes).
                     if let Some(resp) = self.h_auth_agent_login_conn(&req, &outbox).await {
-                        Self::send_resp(&outbox, &resp)?;
+                        Self::send_resp(&outbox, &resp, req.req.kind_name())?;
                         continue;
                     }
                     // Terminal : input/resize/close inline (l'ordre des
@@ -1674,7 +1738,7 @@ impl Daemon {
                         .await
                     {
                         term::TermReply::Resp(resp) => {
-                            Self::send_resp(&outbox, &resp)?;
+                            Self::send_resp(&outbox, &resp, req.req.kind_name())?;
                             continue;
                         }
                         term::TermReply::Spawned => {
@@ -1689,9 +1753,10 @@ impl Daemon {
                     // Les réponses sont démux côté client par id.
                     let d = Arc::clone(self);
                     let w = outbox.clone();
+                    let method = req.req.kind_name();
                     tokio::spawn(async move {
                         let resp = d.dispatch(req).await;
-                        let _ = Self::send_resp(&w, &resp);
+                        let _ = Self::send_resp(&w, &resp, method);
                     });
                 }
                 // La tâche d'écriture est morte (flush timeout, socket
@@ -1851,7 +1916,7 @@ impl Daemon {
                                             json!({"term": tid, "cwd": cwd}),
                                         )
                                     };
-                                    Self::send_resp(&outbox, &resp)?;
+                                    Self::send_resp(&outbox, &resp, "term_open")?;
                                 }
                                 Err(e) => {
                                     if let Some(h) = &sp.hint {
@@ -1860,6 +1925,7 @@ impl Daemon {
                                     Self::send_resp(
                                         &outbox,
                                         &Response::err(sp.id, e),
+                                        "term_open",
                                     )?;
                                 }
                             }
@@ -1880,8 +1946,9 @@ impl Daemon {
 
     /// Enfile une réponse RPC (voie haute — drainée avant les pushes :
     /// un appel ne piétine pas derrière un backlog de term_data/replay).
-    fn send_resp(w: &Outbox, v: &impl serde::Serialize) -> Result<()> {
-        w.line_resp(v)
+    /// `method` identifie la requête dans les warns du cap (#415).
+    fn send_resp(w: &Outbox, v: &impl serde::Serialize, method: &str) -> Result<()> {
+        w.line_resp(v, method)
     }
 
     /// Laisse à la tâche d'écriture un bref délai borné pour vider sa
@@ -1896,15 +1963,37 @@ impl Daemon {
         .await;
     }
 
+    /// Push `event` d'une session. Un event historique non borné
+    /// (journaux d'avant l'externalisation des grosses charges, #302)
+    /// produirait une frame > cap : plutôt que de la dropper et de
+    /// trouer la numérotation `seq` côté client, on la remplace par un
+    /// event `System` de MÊME seq signalant l'omission.
     fn send_push(w: &Outbox, session: &str, ev: &proto::Event) -> Result<()> {
-        Self::send_line(
-            w,
-            &Push {
+        let push = Push {
+            push: "event",
+            session: session.into(),
+            event: ev.clone(),
+        };
+        let mut s = serde_json::to_string(&push)?;
+        if s.len() + 1 > proto::MAX_FRAME_BYTES {
+            let marker = proto::Event {
+                seq: ev.seq,
+                ts: ev.ts.clone(),
+                kind: proto::EventKind::System {
+                    text: format!(
+                        "event omitted: serialized frame is {} B (budget {} B)",
+                        s.len(),
+                        proto::MAX_FRAME_BYTES
+                    ),
+                },
+            };
+            s = serde_json::to_string(&Push {
                 push: "event",
                 session: session.into(),
-                event: ev.clone(),
-            },
-        )
+                event: marker,
+            })?;
+        }
+        w.line_raw(s)
     }
 }
 

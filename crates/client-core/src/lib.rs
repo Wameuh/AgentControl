@@ -1326,6 +1326,10 @@ type WaiterTx = oneshot::Sender<Result<Arc<Value>, String>>;
 /// Une requête écrite sur le wire, partagée par N callers (dedup) —
 /// `waiters` = (waiter_id, sender) de chaque `call` en vol.
 struct InflightEntry {
+    /// Nom de la méthode RPC — nomme la frame dans les warns « giant
+    /// line » : une réponse géante sans méthode est un aveuglement
+    /// d'investigation (#415).
+    method: String,
     /// Clé dedup (req sérialisé sans id) — retire l'entrée `by_key` à
     /// la solde. None = appel non dédupliquable.
     dedup_key: Option<String>,
@@ -1453,17 +1457,18 @@ async fn dispatch_rx_line(c: &Client, line: &[u8]) {
     if line.iter().all(|b| b.is_ascii_whitespace()) {
         return;
     }
-    if line.len() > GIANT_RX_LINE_BYTES {
-        log(
-            Level::Warn,
-            format!("conn {}: giant line {} bytes", c.desc, line.len()),
-        );
-    }
     let probe: RxProbe = match serde_json::from_slice(line) {
         Ok(p) => p,
         Err(_) => return,
     };
+    let giant = line.len() > GIANT_RX_LINE_BYTES;
     if probe.push.is_some() {
+        if giant {
+            log(
+                Level::Warn,
+                format!("conn {}: giant push line {} bytes", c.desc, line.len()),
+            );
+        }
         // Push : le broadcast a besoin du Value complet — les events
         // sont bornés côté démon (excerpts ~4 Kio) et term_data a sa
         // propre pompe côté client.
@@ -1476,21 +1481,25 @@ async fn dispatch_rx_line(c: &Client, line: &[u8]) {
     let Some(id) = probe.id.filter(|_| probe.ok.is_some()) else {
         return;
     };
-    let entry = {
+    // Méthode RPC de l'appel en vol — nomme la frame dans les warns
+    // « giant line » (l'id seul ne dit pas QUEL rpc la porte, #415).
+    // Disponible tant que l'entrée vit : en vol ou orpheline en grace.
+    let (entry, method) = {
         let mut m = c.pending.lock().await;
+        let method = m.by_id.get(&id).map(|e| e.method.clone());
         let e = m.by_id.remove(&id);
         if let Some(e) = &e {
             if let Some(k) = &e.dedup_key {
                 m.by_key.remove(k);
             }
         }
-        e
+        (e, method)
     };
     let Some(e) = entry else {
         // Id inconnu : réponse tardive d'un appel soldé depuis longtemps
         // (entrée déjà retirée) — le `result` n'est PAS parsé.
         c.late_responses.fetch_add(1, Ordering::Relaxed);
-        if line.len() > GIANT_RX_LINE_BYTES {
+        if giant {
             log(
                 Level::Warn,
                 format!(
@@ -1502,22 +1511,33 @@ async fn dispatch_rx_line(c: &Client, line: &[u8]) {
         }
         return;
     };
+    let method = method.as_deref().unwrap_or("?");
     c.dec_open(e.class, e.written);
     if e.waiters.is_empty() {
         // Entrée orpheline en grace : la réponse arrive mais plus
         // personne n'attend — même traitement, pas de parse `result`.
         c.late_responses.fetch_add(1, Ordering::Relaxed);
-        if line.len() > GIANT_RX_LINE_BYTES {
+        if giant {
             log(
                 Level::Warn,
                 format!(
-                    "conn {}: late response id={id} {} bytes — orphan, result skipped",
+                    "conn {}: late response id={id} {} bytes (method={method}) — orphan, result skipped",
                     c.desc,
                     line.len()
                 ),
             );
         }
         return;
+    }
+    if giant {
+        log(
+            Level::Warn,
+            format!(
+                "conn {}: giant line {} bytes (method={method})",
+                c.desc,
+                line.len()
+            ),
+        );
     }
     c.parsed_responses.fetch_add(1, Ordering::Relaxed);
     let resp: Response = match serde_json::from_slice(line) {
@@ -2235,6 +2255,7 @@ impl Client {
             m.by_id.insert(
                 id,
                 InflightEntry {
+                    method: name.clone(),
                     dedup_key: key.clone(),
                     class,
                     written: false,
