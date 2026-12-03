@@ -316,8 +316,11 @@ impl Daemon {
     /// data, size}. `incremental` seulement si le fichier renvoyé est
     /// toujours le courant ET que l'offset tient dans sa taille —
     /// rotation jour ou troncature → dernière page du fichier courant.
-    /// Borné (défaut 64 Kio, cap 256 Kio) et en spawn_blocking : le
-    /// poll client tourne toutes les ~1,5 s sans gêner la boucle async.
+    /// Borné (défaut et cap 24 Kio) et en spawn_blocking : le poll
+    /// client tourne toutes les ~1,5 s sans gêner la boucle async.
+    /// Le cap est en OCTETS DE TEXTE : l'échappement JSON des `"`/`\`
+    /// double la taille — 24 Kio reste sous `proto::MAX_FRAME_BYTES`
+    /// (#415 ; l'ancien cap 256 Kio produisait des frames >300 Kio).
     pub(super) async fn h_daemon_log_tail(
         self: &Arc<Self>,
         file: Option<String>,
@@ -325,7 +328,7 @@ impl Daemon {
         limit: Option<u64>,
     ) -> Result<Value> {
         let root = self.root.clone();
-        let limit = limit.unwrap_or(64 * 1024).clamp(4 * 1024, 256 * 1024);
+        let limit = limit.unwrap_or(24 * 1024).clamp(4 * 1024, 24 * 1024);
         tokio::task::spawn_blocking(move || {
             let Some((name, path)) = crate::logging::current_log_file(&root) else {
                 return json!({ "file": "", "offset": 0, "data": "", "size": 0 });

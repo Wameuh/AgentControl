@@ -399,7 +399,7 @@ async fn pr_list_page_pagination_and_version() {
     assert!(!prs1.is_empty() && prs1.len() < 25, "{}", prs1.len());
     assert_eq!(p1["result"]["total"], 25);
     assert!(p1["result"]["version"].as_str().is_some());
-    // La ligne reste bornée (~128 Kio + enveloppe) — très sous giant.
+    // La ligne reste bornée (~48 Kio + enveloppe, #415) — très sous giant.
     assert!(len1 < 160 * 1024, "page1 = {len1} o");
     let version = p1["result"]["version"].as_str().unwrap().to_string();
     let off = p1["result"]["next_offset"].as_u64().unwrap();
@@ -413,7 +413,8 @@ async fn pr_list_page_pagination_and_version() {
     // Pages suivantes : on collecte tout le registre sans doublon.
     let mut seen: Vec<u64> = prs1.iter().map(|e| e["pr"].as_u64().unwrap()).collect();
     let mut offset = off;
-    for _ in 0..10 {
+    // ~2 entrées/page à la borne 48 Kio (#415) — 26 entrées ≈ 13 pages.
+    for _ in 0..40 {
         let (_, pg) = call!(&format!(
             r#""req":"pr_list_page","limit":50,"offset":{offset}"#
         ));
@@ -457,11 +458,25 @@ async fn pr_list_page_pagination_and_version() {
         "{p3}"
     );
     assert_eq!(p3["result"]["total"], 26);
-    // Filtre session + repli legacy pr_list (tableau brut, inchangé).
+    // Filtre session + repli legacy pr_list : ~26 entrées × 20 Kio de
+    // notes ≈ 520 Kio > proto::MAX_FRAME_BYTES — le cap structurel
+    // (#415) remplace la réponse par une erreur explicite bornée
+    // plutôt que d'émettre une frame géante indivisible.
     let (_, p4) = call!(r#""req":"pr_list_page","limit":50,"offset":0,"session":"nope""#);
     assert_eq!(p4["result"]["total"], 0);
-    let (_, p5) = call!(r#""req":"pr_list""#);
-    assert_eq!(p5["result"].as_array().unwrap().len(), 26);
+    let (len5, p5) = call!(r#""req":"pr_list""#);
+    assert_eq!(p5["ok"], false, "{p5}");
+    assert!(
+        p5["error"]
+            .as_str()
+            .unwrap_or_default()
+            .contains("response too large"),
+        "{p5}"
+    );
+    assert!(
+        len5 <= proto::MAX_FRAME_BYTES + 64,
+        "frame de remplacement = {len5} o"
+    );
     drop(wr);
     drop(rd);
     tokio::time::timeout(std::time::Duration::from_secs(5), serve)

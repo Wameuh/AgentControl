@@ -63,6 +63,45 @@ async fn daemon_call(req: proto::ReqKind) -> Result<Value, String> {
     }
 }
 
+/// `list_sessions` complet via la variante paginée : les SessionMeta
+/// sont lourdes (~30 Ko/session — commandes, options, modèles) et la
+/// réponse non paginée dépassait le cap de frame protocole (#415) —
+/// le démon la remplace par une erreur explicite. Repli sur
+/// `ListSessions` pour un démon plus vieux sans la variante.
+async fn list_sessions_all() -> Result<Vec<Value>, String> {
+    let mut all = Vec::new();
+    let mut offset = 0u64;
+    for _ in 0..64 {
+        match daemon_call(proto::ReqKind::ListSessionsPage {
+            limit: Some(200),
+            offset: Some(offset),
+        })
+        .await
+        {
+            Ok(v) => {
+                let arr = v["sessions"].as_array().cloned().unwrap_or_default();
+                let n = arr.len();
+                all.extend(arr);
+                match v["next_offset"].as_u64() {
+                    Some(nx) if nx > offset && n > 0 => offset = nx,
+                    _ => return Ok(all),
+                }
+            }
+            Err(e) => {
+                if e.contains("list_sessions_page") {
+                    let v = daemon_call(proto::ReqKind::ListSessions).await?;
+                    return v
+                        .as_array()
+                        .cloned()
+                        .ok_or_else(|| "list_sessions: unexpected response".to_string());
+                }
+                return Err(e);
+            }
+        }
+    }
+    Ok(all)
+}
+
 fn tool_result(v: Result<String, String>) -> Value {
     match v {
         Ok(text) => json!({"content": [{"type": "text", "text": text}]}),
@@ -246,8 +285,7 @@ async fn call_tool(name: &str, args: &Value) -> Result<String, String> {
     match name {
         "agentcontrol_list_sessions" => {
             let me = self_session();
-            let v = daemon_call(proto::ReqKind::ListSessions).await?;
-            let arr = v.as_array().ok_or("list_sessions: unexpected response")?;
+            let arr = list_sessions_all().await?;
             if arr.is_empty() {
                 return Ok("(no sessions)".into());
             }

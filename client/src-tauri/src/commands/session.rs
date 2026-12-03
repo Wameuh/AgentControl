@@ -658,7 +658,14 @@ fn req_from(method: &str, p: Value) -> Result<ReqKind, String> {
         // gate capability daemon_status.components côté frontend.
         "list_components" => ReqKind::ListComponents,
         "component_info" => ReqKind::ComponentInfo { name: s("name") },
-        "component_query" => ReqKind::ComponentQuery { name: s("name"), query: s("query") },
+        "component_query" => ReqKind::ComponentQuery {
+            name: s("name"),
+            query: s("query"),
+            // Pagination stdout (#415) — tranches bornées sous le cap
+            // de frame protocole ; absent = 1re tranche.
+            offset: p.get("offset").and_then(Value::as_u64),
+            limit: p.get("limit").and_then(Value::as_u64),
+        },
         // Token de vue plugin éphémère (iframe sandboxée + bridge
         // postMessage) — gate capability daemon_status.plugin_views.
         "plugin_view_token" => ReqKind::PluginViewToken { name: s("name") },

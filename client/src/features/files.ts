@@ -24,6 +24,7 @@ import {
   type Encoding,
 } from "../core/encoding";
 import { call, callBg } from "../core/rpc";
+import { readFileBytes } from "../core/filefetch";
 import { app } from "../core/state";
 import { pushRecentFile, recentsId } from "../core/recent-files";
 import { isAndroid, isWindows } from "../core/chrome";
@@ -259,24 +260,20 @@ export class FileExplorer {
     }
     try {
       if (IMG_MIME[ext]) {
-        const r = await callBg<{
-          data?: string; size?: number; truncated?: boolean;
-          content?: string; path: string;
-        }>("read_file", { session: app.current.id, path, binary: true });
-        $("file-path").title = r.path;
-        if (r.data != null) {
-          // Propriétés DOM — r.data (démon distant) jamais injecté en markup.
+        // Lecture par tranches : le démon borne chaque frame sous le
+        // cap protocole (#415) — l'ancienne réponse unitaire ~2 Mio
+        // n'existe plus. Plafond client = l'ancien CAP binaire (1,5 Mio).
+        const r = await readFileBytes(app.current.id, app.current.conn, path, 1536 * 1024);
+        $("file-path").title = r.path || path;
+        if (!r.truncated && r.bytes.length) {
+          // Propriétés DOM — jamais injecté en markup.
           const img = document.createElement("img");
           img.className = "fv-img";
-          img.src = `data:${IMG_MIME[ext]};base64,${r.data}`;
+          img.src = `data:${IMG_MIME[ext]};base64,${b64encode(r.bytes)}`;
           img.alt = path;
           const view = $("file-view");
           view.innerHTML = "";
           view.appendChild(img);
-        } else if (r.content != null) {
-          // Vieux démon sans mode binaire → affichage texte historique.
-          $("file-view").innerHTML =
-            highlight(r.content, ext) + (r.truncated ? "\n… (tronqué)" : "");
         } else {
           $("file-view").innerHTML =
             `<div class="fv-msg">${esc(t("img_too_big", { size: fmtSize(r.size ?? 0) }))}</div>`;
@@ -1408,8 +1405,9 @@ export class FileExplorer {
       });
       menuBtn(this.ctx, t("ctx_copy"), "", () => {
         this.hideFileCtx();
-        void call<{ content: string }>("read_file", { session: app.current!.id, path: rel })
-          .then((r) => copyText(r.content))
+        // Lecture par tranches (cap frame #415) — 512 Kio comme avant.
+        void readFileBytes(app.current!.id, app.current!.conn, rel, 512 * 1024)
+          .then((r) => copyText(new TextDecoder().decode(r.bytes)))
           .catch((e) => showErr(String(e)));
       });
     }

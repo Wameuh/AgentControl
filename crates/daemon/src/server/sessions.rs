@@ -56,6 +56,14 @@ impl Daemon {
     ) -> Result<Value> {
         const DEFAULT_PAGE: u64 = 25;
         const MAX_PAGE: u64 = 200;
+        /// Budget OCTETS d'une page en plus du count : les SessionMeta
+        /// (available_commands, config_options, modèles…) pèsent ~30 Ko
+        /// pièce — une page de 25 entrées faisait ~750 Ko de frame
+        /// NDJSON indivisible, re-téléchargée à chaque poll sur les
+        /// connexions lentes (#415). La borne en octets rend la
+        /// pagination robuste quelle que soit la corpulence des metas ;
+        /// toujours au moins une entrée par page.
+        const PAGE_BYTES: usize = 48 * 1024;
         let limit = limit
             .map(|l| l as u64)
             .unwrap_or(DEFAULT_PAGE)
@@ -64,10 +72,22 @@ impl Daemon {
         let list = self.sorted_session_metas().await?;
         let total = list.len() as u64;
         let start = (offset as usize).min(list.len());
-        let end = start.saturating_add(limit as usize).min(list.len());
+        let mut sessions: Vec<Value> = Vec::new();
+        let mut bytes = 0usize;
+        let mut end = start;
+        while end < list.len() && (sessions.len() as u64) < limit {
+            let v = serde_json::to_value(&list[end])?;
+            let sz = serde_json::to_string(&v)?.len();
+            if !sessions.is_empty() && bytes + sz > PAGE_BYTES {
+                break;
+            }
+            bytes += sz;
+            sessions.push(v);
+            end += 1;
+        }
         let next = (end < list.len()).then_some(end as u64);
         Ok(json!({
-            "sessions": list[start..end].to_vec(),
+            "sessions": sessions,
             "next_offset": next,
             "total": total,
         }))
@@ -1844,13 +1864,13 @@ fn derive_wait_state(
     }
 }
 
-/// Borne OCTETS d'une page `events` en plus du count (~256 ko de JSON) :
-/// le count seul laissait passer des pages de plusieurs Mo quand le
+/// Borne OCTETS d'une page `events` en plus du count (~48 ko de JSON,
+/// sous `proto::MAX_FRAME_BYTES` avec l'enveloppe de réponse) : le
+/// count seul laissait passer des pages de plusieurs Mo quand le
 /// journal contient de gros diffs/sorties — une réponse hi de cette
 /// taille monopolise le fil NDJSON et affame tous les autres RPC de la
-/// connexion (head-of-line blocking, #302). Toujours au moins un event
-/// (le plus proche du curseur) : une frame unique indivisible reste
-/// admise, comme pour le replay borné de subscribe.
+/// connexion (head-of-line blocking, #302, durci par le cap structurel
+/// #415). Toujours au moins un event (le plus proche du curseur).
 ///
 /// `asc` = page `after_seq` (ordre croissant vers le présent) : on garde
 /// le PRÉFIXE et la suite reste paginable via after_seq=dernier rendu.
@@ -1858,7 +1878,7 @@ fn derive_wait_state(
 /// le plus proche du curseur — l'amont omis reste paginable via
 /// before_seq=plus vieux seq rendu. Retourne (page, more).
 fn bound_events_page(events: Vec<proto::Event>, asc: bool) -> (Vec<proto::Event>, bool) {
-    const MAX_BYTES: usize = 256 * 1024;
+    const MAX_BYTES: usize = 48 * 1024;
     if events.len() <= 1 {
         return (events, false);
     }

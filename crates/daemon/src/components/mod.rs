@@ -44,8 +44,13 @@ const START_GRACE: std::time::Duration = std::time::Duration::from_secs(60);
 /// `ComponentQuery` : timeout d'une requête déclarée et plafonds de
 /// sortie (stdout tronqué, stderr en queue).
 const QUERY_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(15);
+/// Plafond de stdout récupérable — au-delà, `truncated: true`.
 const QUERY_MAX: usize = 512 * 1024;
-const QUERY_ERR_MAX: usize = 8 * 1024;
+/// Tranche stdout par réponse (~40 Kio brut → ~55 Kio de base64) :
+/// sous `proto::MAX_FRAME_BYTES` avec l'enveloppe et le stderr du
+/// premier chunk (#415). Le client pagine via `offset`/`next_offset`.
+const QUERY_CHUNK: u64 = 40 * 1024;
+const QUERY_ERR_MAX: usize = 4 * 1024;
 
 /// Token de vue plugin (route `/plugin/<name>/` + bootstrap du bridge
 /// postMessage) : TTL court, scopé au composant — éphémère par
@@ -913,7 +918,10 @@ impl Components {
             "« {name} » (kind={}) has no managed log",
             kind_name(spec.kind),
         );
-        let limit = limit.unwrap_or(64 * 1024).clamp(1, 256 * 1024);
+        // Tranche brute bornée : ~44 Kio → ~60 Kio de base64, sous le
+        // cap de frame protocole (#415 — l'ancienne borne 256 Kio
+        // produisait des frames de ~350 Kio).
+        let limit = limit.unwrap_or(64 * 1024).clamp(1, 44 * 1024);
         let path = self.dir.join(format!("{}.log", name));
         let data = tokio::fs::read(&path)
             .await
@@ -933,14 +941,23 @@ impl Components {
         }))
     }
 
-    /// `ComponentQuery{name, query}` — exécute `spec.queries[query]`
-    /// en argv direct (jamais de shell) : le composant expose ainsi
-    /// des données auditées (file AgentBacklog, stats…) sans ouvrir
-    /// un canal de commande libre au client. Bornes : timeout
-    /// `QUERY_TIMEOUT`, stdout plafonné `QUERY_MAX`, stderr réduit à
-    /// `QUERY_ERR_MAX` (diagnostic, pas un flux). `code` vaut null si
-    /// le process est tué par signal.
-    pub async fn query(&self, name: &str, query: &str) -> Result<Value> {
+    /// `ComponentQuery{name, query, offset?, limit?}` — exécute
+    /// `spec.queries[query]` en argv direct (jamais de shell) : le
+    /// composant expose ainsi des données auditées (file AgentBacklog,
+    /// stats…) sans ouvrir un canal de commande libre au client.
+    /// Bornes : timeout `QUERY_TIMEOUT`, stdout plafonné `QUERY_MAX`,
+    /// stderr réduit à `QUERY_ERR_MAX` (diagnostic, premier chunk
+    /// seulement). La sortie est servie par tranches `QUERY_CHUNK`
+    /// (`offset`/`next_offset`) — une frame NDJSON unique ne dépasse
+    /// jamais `proto::MAX_FRAME_BYTES` (#415). `code` vaut null si le
+    /// process est tué par signal.
+    pub async fn query(
+        &self,
+        name: &str,
+        query: &str,
+        offset: Option<u64>,
+        limit: Option<u64>,
+    ) -> Result<Value> {
         let spec = self
             .specs
             .read()
@@ -971,15 +988,24 @@ impl Components {
             .with_context(|| format!("query `{argv0}` : timeout {}s", QUERY_TIMEOUT.as_secs()))?
             .with_context(|| format!("query `{argv0}` : spawn failed"))?;
         let size = out.stdout.len() as u64;
-        let slice = &out.stdout[..(size as usize).min(QUERY_MAX)];
+        // Fenêtre de lecture bornée au chunk protocole (#415) — le
+        // client avance via `next_offset` jusqu'à `size`/`QUERY_MAX`.
+        let readable = (size as usize).min(QUERY_MAX);
+        let off = offset.unwrap_or(0).min(readable as u64) as usize;
+        let lim = limit.unwrap_or(QUERY_CHUNK).clamp(1, QUERY_CHUNK) as usize;
+        let end = (off + lim).min(readable);
         use base64::Engine;
         let mut resp = json!({
             "code": out.status.code(),
-            "data": base64::engine::general_purpose::STANDARD.encode(slice),
+            "data": base64::engine::general_purpose::STANDARD.encode(&out.stdout[off..end]),
+            "offset": off as u64,
             "size": size,
+            "next_offset": (end < readable).then_some(end as u64),
             "truncated": size as usize > QUERY_MAX,
         });
-        if !out.stderr.is_empty() {
+        // stderr = diagnostic de la 1re tranche seulement — il pèse
+        // ~5 Kio de base64 et ne changerait pas entre les chunks.
+        if off == 0 && !out.stderr.is_empty() {
             let tail = &out.stderr[out.stderr.len().saturating_sub(QUERY_ERR_MAX)..];
             resp["stderr"] = json!(base64::engine::general_purpose::STANDARD.encode(tail));
         }

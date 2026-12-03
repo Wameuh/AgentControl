@@ -172,15 +172,19 @@ impl Daemon {
         self.components.set_params(&name, &params).await
     }
 
-    /// `ComponentQuery{name, query}` — exécute la requête de données
-    /// déclarée `spec.queries[query]` (argv fixe, jamais de shell) →
-    /// {code, data(b64), size, truncated, stderr?(b64)}.
+    /// `ComponentQuery{name, query, offset?, limit?}` — exécute la
+    /// requête de données déclarée `spec.queries[query]` (argv fixe,
+    /// jamais de shell) → {code, data(b64), offset, size,
+    /// next_offset, truncated, stderr?(b64)} — sortie paginée sous le
+    /// cap de frame protocole (#415).
     pub(super) async fn h_component_query(
         self: &Arc<Self>,
         name: String,
         query: String,
+        offset: Option<u64>,
+        limit: Option<u64>,
     ) -> Result<Value> {
-        self.components.query(&name, &query).await
+        self.components.query(&name, &query, offset, limit).await
     }
 
     /// `PluginViewToken{name}` — émet un token de vue plugin éphémère

@@ -18,28 +18,16 @@
 
 import { $, notify } from "../core/dom";
 import { call, callBg, bgErr } from "../core/rpc";
-import { b64decode } from "../core/encoding";
+import { componentQueryAll } from "../core/filefetch";
 import { isWeb } from "../core/bridge";
 import { isAndroid, shellOpen } from "../core/chrome";
 import { t } from "../i18n";
 import { nav } from "../ui/nav";
 import type { ConnectionManager } from "./connections";
 
-/** Réponse `component_query` (miroir backlog.ts). */
-interface QueryResp {
-  code: number | null;
-  data?: string;
-  size?: number;
-  truncated?: boolean;
-  stderr?: string;
-}
-
 /** "default" = sentinelle mono-conn — la passerelle attend conn absent.
  *  (même convention que components.ts). */
 const apiConn = (c: string) => (c === "default" ? undefined : c);
-
-const b64text = (s: string | undefined) =>
-  s ? new TextDecoder().decode(b64decode(s)) : "";
 
 export class PluginView {
   private conns!: ConnectionManager;
@@ -263,13 +251,11 @@ export class PluginView {
       return;
     }
     try {
-      const r = await callBg<QueryResp>("component_query", {
-        name: this.name,
-        query: q,
-        conn: apiConn(this.connKey),
-      });
+      // component_query paginé (tranches bornées par le cap frame #415)
+      // — stdout/stderr déjà décodés par componentQueryAll.
+      const r = await componentQueryAll(apiConn(this.connKey), this.name, q);
       if (r.code !== 0) {
-        const tail = b64text(r.stderr).trim();
+        const tail = r.stderr.trim();
         reply(
           false,
           undefined,
@@ -277,7 +263,7 @@ export class PluginView {
         );
         return;
       }
-      reply(true, b64text(r.data));
+      reply(true, r.data);
     } catch (e) {
       reply(false, undefined, String(e).slice(0, 200));
     }

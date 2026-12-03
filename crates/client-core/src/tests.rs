@@ -249,6 +249,7 @@ fn stub_client() -> Arc<Client> {
 
 fn entry(waiters: Vec<(u64, WaiterTx)>, dedup_key: Option<&str>) -> InflightEntry {
     InflightEntry {
+        method: "test".into(),
         dedup_key: dedup_key.map(String::from),
         class: ReqClass::Heavy,
         written: true,

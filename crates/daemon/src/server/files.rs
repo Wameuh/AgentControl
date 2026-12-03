@@ -34,8 +34,9 @@ impl Daemon {
         if let Some(limit) = limit {
             // Lecture bornée (streaming vidéo + chargement progressif
             // de l'éditeur côté client) — tranche brute base64,
-            // plafonnée comme DL_CHUNK (~5,4 Mio JSON). `mtime_ms`
-            // alimente la garde anti-écrasement de write_file.
+            // plafonnée à DL_CHUNK pour rester sous le cap de frame
+            // protocole (#415). `mtime_ms` alimente la garde
+            // anti-écrasement de write_file.
             let (data, size) = read_slice(&full, offset, limit.min(DL_CHUNK))
                 .with_context(|| format!("{}", full.display()))?;
             return Ok(json!({
@@ -48,27 +49,31 @@ impl Daemon {
         }
         if binary {
             // Aperçu image : la réponse part en base64 sur le fil NDJSON —
-            // le plafond couvre le payload ENCODÉ (~2 Mio de base64 =
-            // ~1,5 Mio bruts). L'ancien cap de 12 Mio produisait des
-            // frames de ~16 Mio : une ligne NDJSON géante monopolise le
-            // lien des secondes et affame tous les RPC (head-of-line
-            // blocking, #302). `data` omis si tronqué (le client
-            // n'affiche que « trop grosse » — une image partielle ne se
-            // rendrait pas de toute façon).
-            const CAP: u64 = 1536 * 1024;
+            // le plafond est DL_CHUNK (~44 Kio brut → ~60 Kio de
+            // base64) : sous proto::MAX_FRAME_BYTES (#415). L'ancien
+            // cap de 1,5 Mio produisait des frames de ~2 Mio — le
+            // monstre re-téléchargé en boucle sur les liens lents.
+            // `data` omis si tronqué (le client n'affiche que « trop
+            // grosse » — une image partielle ne se rendrait pas de
+            // toute façon ; les gros fichiers passent par les tranches
+            // offset/limit ou download_path).
             let (data, size) =
-                read_slice(&full, 0, CAP).with_context(|| format!("{}", full.display()))?;
+                read_slice(&full, 0, DL_CHUNK).with_context(|| format!("{}", full.display()))?;
             let mut resp = json!({
                 "path": full.display().to_string(),
                 "size": size,
-                "truncated": size > CAP,
+                "truncated": size > DL_CHUNK,
             });
-            if size <= CAP {
+            if size <= DL_CHUNK {
                 resp["data"] = json!(b64(&data));
             }
             Ok(resp)
         } else {
-            const CAP: u64 = 512 * 1024;
+            // Lecture entière sans `limit` : texte borné à 24 Kio —
+            // l'échappement JSON des " / \ peut doubler la taille,
+            // reste sous proto::MAX_FRAME_BYTES (#415). Les gros
+            // fichiers se lisent par tranches (limit/offset).
+            const CAP: u64 = 24 * 1024;
             let (data, size) =
                 read_slice(&full, 0, CAP).with_context(|| format!("{}", full.display()))?;
             Ok(json!({
@@ -107,10 +112,22 @@ impl Daemon {
             b.0.cmp(&a.0)
                 .then_with(|| a.1.to_lowercase().cmp(&b.1.to_lowercase()))
         });
-        let entries: Vec<Value> = ents
-            .iter()
-            .map(|(d, n, sz)| json!({"name": n, "dir": d, "size": sz}))
-            .collect();
+        // Borne en octets sérialisés (~44 Kio) : 5000 entrées à noms
+        // longs dépassaient le cap de frame protocole (#415) — la
+        // réponse serait remplacée par une erreur. Toujours ≥1 entrée.
+        const LIST_DIR_BYTES: usize = 44 * 1024;
+        let mut entries: Vec<Value> = Vec::new();
+        let mut bytes = 0usize;
+        for (d, n, sz) in &ents {
+            let v = json!({"name": n, "dir": d, "size": sz});
+            let n = serde_json::to_string(&v).map(|s| s.len()).unwrap_or(0);
+            if !entries.is_empty() && bytes + n > LIST_DIR_BYTES {
+                truncated = true;
+                break;
+            }
+            bytes += n;
+            entries.push(v);
+        }
         Ok(json!({
             "dir": dir.display().to_string(),
             "entries": entries,
@@ -262,12 +279,13 @@ impl Daemon {
         limit: u64,
     ) -> Result<Value> {
         let s = self.get_session(&session).await?;
-        // Lecture disque (jusqu'à 4 Mio) hors de l'executor.
+        // Lecture disque bornée au chunk protocole (hors executor).
         let dir = s.dir.clone();
-        let (data, total) =
-            tokio::task::spawn_blocking(move || journal::read_blob(&dir, &blob, offset, limit))
-                .await
-                .context("reading blob")??;
+        let (data, total) = tokio::task::spawn_blocking(move || {
+            journal::read_blob(&dir, &blob, offset, limit.min(BLOB_CHUNK))
+        })
+        .await
+        .context("reading blob")??;
         // `size` = octets réellement lus (data est du texte lossy — sa
         // longueur ne permet pas de déduire la tranche couverte) : le
         // client avance son curseur offset dessus (#302, diff blobs).
@@ -310,6 +328,10 @@ fn find_files(cwd: &Path, root: &Path, q: &str, limit: usize) -> Result<Value> {
     let mut queue = std::collections::VecDeque::from([root.to_path_buf()]);
     let mut scanned = 0usize;
     let mut truncated = false;
+    // Borne en octets sérialisés (~44 Kio) en plus du compte `limit` :
+    // 1000 chemins longs dépassaient le cap de frame protocole (#415).
+    const FIND_BYTES: usize = 44 * 1024;
+    let mut mbytes = 0usize;
     'walk: while let Some(dir) = queue.pop_front() {
         let rd = match std::fs::read_dir(&dir) {
             Ok(r) => r,
@@ -337,7 +359,14 @@ fn find_files(cwd: &Path, root: &Path, q: &str, limit: usize) -> Result<Value> {
                     .to_string_lossy()
                     .replace('\\', "/");
                 let size = e.metadata().map(|m| m.len()).unwrap_or(0);
-                matches.push(json!({"path": rel, "dir": ft.is_dir(), "size": size}));
+                let v = json!({"path": rel, "dir": ft.is_dir(), "size": size});
+                let n = serde_json::to_string(&v).map(|s| s.len()).unwrap_or(0);
+                if !matches.is_empty() && mbytes + n > FIND_BYTES {
+                    truncated = true;
+                    break 'walk;
+                }
+                mbytes += n;
+                matches.push(v);
             }
             if ft.is_dir() {
                 queue.push_back(p);
@@ -437,8 +466,17 @@ fn splice_write(p: &std::path::Path, offset: u64, delete_len: u64, data: &[u8]) 
     Ok(())
 }
 
-/// Taille max d'une tranche download (le base64 enfle ~×1,34 sur le fil).
-const DL_CHUNK: u64 = 4 * 1024 * 1024;
+/// Taille max d'une tranche download (le base64 enfle ~×1,34 sur le
+/// fil). 44 Kio brut → ~60 Kio de JSON, sous `proto::MAX_FRAME_BYTES`
+/// (#415) : le chunk historique de 4 Mio produisait des frames de
+/// ~5,4 Mo — le monstre re-téléchargé en boucle sur les liens lents.
+/// Le client boucle déjà sur `offset`/`total`.
+const DL_CHUNK: u64 = 44 * 1024;
+
+/// Tranche `get_blob` : le contenu est du TEXTE (pas du base64) —
+/// l'échappement JSON peut gonfler les `"`/`\` ; 24 Kio laisse de la
+/// marge sous `proto::MAX_FRAME_BYTES` même avec un contenu pathologique.
+const BLOB_CHUNK: u64 = 24 * 1024;
 
 /// `limit` = 0 → métadonnées seules ; sinon tranche base64 à `offset`.
 /// Dossier → zippé une fois dans une archive unique sous blobs/dl-*.zip

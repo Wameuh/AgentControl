@@ -25,7 +25,7 @@
 import { $, esc, q } from "../core/dom";
 import { app } from "../core/state";
 import { call, callBg, isConnLost } from "../core/rpc";
-import { b64decode } from "../core/encoding";
+import { componentQueryAll } from "../core/filefetch";
 import { themeRgb } from "../core/chrome";
 import { icon } from "../ui/icons";
 import { nav } from "../ui/nav";
@@ -116,16 +116,6 @@ interface BacklogItem {
    *  taggé (legacy) : pas de badge affiché, un libellé inventé genre
    *  « défaut » induirait en erreur (aucun défaut n'est connu). */
   repo?: string | null;
-}
-
-interface QueryResp {
-  code: number | null;
-  /** stdout borné, base64. */
-  data: string;
-  size?: number;
-  truncated?: boolean;
-  /** stderr bornée, base64 — présente seulement si non vide. */
-  stderr?: string;
 }
 
 type State =
@@ -321,20 +311,18 @@ export class BacklogView {
       this.render();
       return;
     }
-    const r = await callBg<QueryResp>("component_query", {
-      conn,
-      name: comp.name,
-      query: QUERY,
-    }).catch((e: unknown) => ({ err: String(e) }));
+    // component_query paginé côté client (tranches bornées par le cap
+    // frame #415) — stdout complet décodé, stderr déjà en texte.
+    const r = await componentQueryAll(conn, comp.name, QUERY).catch(
+      (e: unknown) => ({ err: String(e) }),
+    );
     if ("err" in r) {
       this.state = { kind: "err", msg: r.err };
       this.render();
       return;
     }
     if (r.code !== 0) {
-      const tail = r.stderr
-        ? new TextDecoder().decode(b64decode(r.stderr)).trim()
-        : "";
+      const tail = r.stderr.trim();
       this.state = {
         kind: "err",
         msg: `${t("bl_q_err")} (code ${r.code ?? "?"})${tail ? ` — ${tail.slice(0, 140)}` : ""}`,
@@ -344,8 +332,7 @@ export class BacklogView {
     }
     let items: BacklogItem[] = [];
     try {
-      const raw = new TextDecoder().decode(b64decode(r.data ?? ""));
-      const parsed: unknown = JSON.parse(raw);
+      const parsed: unknown = JSON.parse(r.data);
       if (Array.isArray(parsed)) items = parsed as BacklogItem[];
     } catch {
       // Sortie tronquée côté démon (>512 Kio) → JSON cassé : message dédié.
