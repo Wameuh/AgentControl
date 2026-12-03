@@ -510,6 +510,43 @@ list + max semver. At merge, `release-on-merge` cleans up the cycle's
 `v<NEXT>-rc.*` releases+tags — and a release PR closed without merge
 triggers the same cleanup (`rc-cleanup` in version.yml).
 
+**Platform-cancelled tag builds (silent RC loss)**: a `client-macos`
+job that never acquires a hosted runner is cancelled by GitHub at
+~15 min (capacity incident, actions/runner#4833 — annotation « The
+job was not acquired by Runner of type hosted even after multiple
+attempts ») → the `release` job stays `skipped` (its `needs` never
+satisfy) → **the tag exists but no release is published, silently**
+(happened: rc.17 + rc.18, 2026-12-02). Two safety nets in
+`tag-release-guard.yml`:
+
+- `retry-cancelled-jobs` (`workflow_run` on `build` completed): a tag
+  `v*` build containing a job cancelled/failure **without
+  `runner_name`** (never assigned = platform cancellation, not a real
+  failure) gets `gh run rerun <id> --failed`, max 2 retries spaced
+  5/15 min — capacity returns in minutes. Real build failures are
+  never auto-retried.
+- `tag-release-gap` (cron 3 h + dispatch, detection in
+  `tools/tag_release_gap.py` — current cycle only, max rc per
+  version, 4 h grace): any `v*` tag older than
+  4 h without an associated GitHub release opens/comments a
+  « tag sans release » issue and fails the run — the gap is never
+  silent. ⚠️ `workflow_run` and `schedule` only fire for workflows
+  present on the **default branch (`main`)** — both nets activate at
+  the next release merge; until then the rescue is manual.
+
+**Manual rescue** when a tag build dies this way (or the auto-retry
+is exhausted):
+
+```bash
+gh run list --workflow build.yml --branch <tag>   # trouver le run du tag
+gh run rerun <run-id> --failed                    # relance les jobs failed/cancelled
+```
+
+`--failed` re-runs only the failed/cancelled jobs **and their
+dependents** — the skipped `release` job re-runs once the builds
+succeed, publishing the missing release. Wait for the run to finish
+green, then verify `gh release view v<tag>`.
+
 **Reconcile**: every nr→main merge is a squash → the `main` commit
 is never an ancestor of nr commits: without reconcile the next
 release would re-conflict on every retouched zone (happened: #23, #29),

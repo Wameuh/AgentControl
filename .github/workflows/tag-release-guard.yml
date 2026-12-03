@@ -1,0 +1,150 @@
+name: tag-release-guard
+
+# Filet de sécurité release (incident 2026-12-02 : tags v0.11.0-rc.17
+# et rc.18 créés par version.yml, AUCUNE release publiée — le job
+# client-macos n'a jamais acquis de runner, annulé par la plateforme
+# à 15 min, et le job `release` (needs: tous les builds) est resté
+# skipped : le pipeline échouait en silence).
+#
+# Deux mécanismes :
+#
+# 1. retry-cancelled-jobs (workflow_run sur `build` terminé) : si le
+#    run d'un tag v* contient un job jamais pourvu de runner
+#    (conclusion cancelled/failure SANS runner_name — signature de
+#    l'annulation plateforme, capacité macOS arm64 :
+#    actions/runner#4833), on relance les jobs en échec via
+#    `gh run rerun --failed`. Borné à 2 re-runs espacés (la capacité
+#    revient en minutes) via run_attempt < 3. Un échec RÉEL de build
+#    (jobs passés sur un runner puis failed) n'est PAS relancé — il
+#    doit rester rouge.
+#
+#    ⚠️ workflow_run n'écoute que les workflows présents sur la
+#    branche par défaut (main) : ce filet ne s'active qu'une fois le
+#    fichier mergé sur main (prochaine release). D'ici là, le secours
+#    reste manuel : `gh run rerun <id> --failed` (docs/maintainer.md).
+#
+# 2. tag-release-gap (cron + dispatch) : détecte les tags v* de plus
+#    de 4 h sans release GitHub associée — l'écart « tag sans
+#    release » ne passe plus en silence : issue GitHub ouverte (ou
+#    commentée si déjà ouverte) + run en échec visible.
+
+on:
+  workflow_run:
+    workflows: ["build"]
+    types: [completed]
+  schedule:
+    - cron: "41 */3 * * *"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  # -----------------------------------------------------------------
+  # Re-run automatique des builds de tag annulés par la plateforme
+  # -----------------------------------------------------------------
+  retry-cancelled-jobs:
+    if: >-
+      github.event_name == 'workflow_run'
+      && startsWith(github.event.workflow_run.head_branch, 'v')
+      && github.event.workflow_run.conclusion != 'success'
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    permissions:
+      actions: write
+      contents: read
+    steps:
+      - name: Re-run des jobs jamais pourvus de runner
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GH_REPO: ${{ github.repository }}
+          RUN_ID: ${{ github.event.workflow_run.id }}
+        run: |
+          set -euo pipefail
+          # run_attempt via l'API (fait foi aussi après un rerun
+          # manuel) : tentative initiale + 2 re-runs max.
+          attempt=$(gh api "repos/$GH_REPO/actions/runs/$RUN_ID" \
+            --jq '.run_attempt')
+          if [ "$attempt" -ge 3 ]; then
+            echo "run_attempt=$attempt — filet épuisé, l'écart reste"
+            echo "visible via le job tag-release-gap (cron)."
+            exit 0
+          fi
+          # Signature « annulé sans runner » : job en cancelled/failure
+          # sans runner_name = jamais assigné (capacité hôte). Un job
+          # qui a tourné puis échoué a un runner_name → échec réel,
+          # pas de re-run.
+          stuck=$(gh api "repos/$GH_REPO/actions/runs/$RUN_ID/jobs?per_page=100" \
+            --paginate \
+            --jq '.jobs[] | select((.conclusion == "cancelled" or .conclusion == "failure") and (.runner_name == null or .runner_name == "")) | .name')
+          if [ -z "$stuck" ]; then
+            echo "aucun job sans runner → échec réel de build, pas de re-run"
+            exit 0
+          fi
+          echo "jobs jamais pourvus de runner :"
+          echo "$stuck"
+          # Espace la tentative : la capacité revient en minutes — un
+          # rerun immédiat retomberait sur la même pénurie. Le 2e
+          # essai attend plus longtemps (pénurie persistante possible).
+          delay=$([ "$attempt" -eq 1 ] && echo 300 || echo 900)
+          echo "sleep ${delay}s puis gh run rerun $RUN_ID --failed"
+          sleep "$delay"
+          gh run rerun "$RUN_ID" --failed
+          echo "re-run #$((attempt + 1)) déclenché pour le run $RUN_ID"
+
+  # -----------------------------------------------------------------
+  # Détection « tag sans release » — notification visible
+  # -----------------------------------------------------------------
+  tag-release-gap:
+    if: >-
+      github.event_name == 'schedule'
+      || github.event_name == 'workflow_dispatch'
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: read
+      issues: write
+    steps:
+      - uses: actions/checkout@v4
+      - name: Tags v* sans release publiée
+        id: gaps
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GH_REPO: ${{ github.repository }}
+        # Détection dans tools/tag_release_gap.py : cycle courant
+        # (postérieure à la dernière stable), rc max par version,
+        # grâce 4 h. Sortie : un tag par ligne.
+        run: |
+          set -euo pipefail
+          python3 tools/tag_release_gap.py > /tmp/gaps.txt
+          cat /tmp/gaps.txt
+          if [ -s /tmp/gaps.txt ]; then
+            echo "found=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "found=false" >> "$GITHUB_OUTPUT"
+          fi
+      - name: Ouvrir ou commenter l'issue d'écart
+        if: steps.gaps.outputs.found == 'true'
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          echo "::error::tags sans release publiée :"
+          cat /tmp/gaps.txt
+          # Notification : une issue ouverte « tag sans release » est
+          # commentée à chaque passage tant que l'écart persiste —
+          # pas de doublon, pas de silence.
+          existing=$(gh issue list --state open \
+            --search '"tag sans release" in:title' \
+            --json number --jq '.[0].number // empty')
+          body="Des tags v* existent sans release GitHub associée — le job \`release\` de build.yml est resté skipped (probablement un job plateforme annulé sans runner, capacité macOS : actions/runner#4833, incident #414).\n\nTags en écart :\n\`\`\`\n$(cat /tmp/gaps.txt)\n\`\`\`\n\nSecours manuel : \`gh run list --workflow build.yml\` puis \`gh run rerun <id> --failed\` — cf. docs/maintainer.md § Releases."
+          if [ -n "$existing" ]; then
+            gh issue comment "$existing" --body "$body"
+            echo "issue #$existing commentée"
+          else
+            gh issue create \
+              --title "CI: tag sans release publiée" \
+              --body "$body"
+            echo "issue créée"
+          fi
+          exit 1

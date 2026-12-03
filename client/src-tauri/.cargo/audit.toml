@@ -1,0 +1,5 @@
+# Lockfile du workspace séparé client/src-tauri — voir
+# ../../.cargo/audit.toml pour le motif de l'ignore
+# (RUSTSEC-2026-0620, backend AVX-512 jamais activé).
+[advisories]
+ignore = ["RUSTSEC-2026-0620"]

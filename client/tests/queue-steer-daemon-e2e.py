@@ -365,19 +365,21 @@ def main():
               str(c.result("queue_list", session=sid)["queue"]))
         st = c.result("session_info", session=sid).get("meta", {}).get("state")
         check("état pas resté « compacting » fantôme", st != "compacting", st)
-        release()                  # /compact re-livré → erreur → requeue + error_hold
-        # Échec de tour : le prompt retourne en tête de file sous retenue
-        # d'erreur (le retry rate_limit rejouerait un vrai tour) — file
-        # conservée, état error, rien n'est orphelin.
-        q = wait_for(lambda: c.result("queue_list", session=sid)
-                     ["queue"] == ["/compact"], 5)
-        check("refus drain : /compact revenu en file sous error_hold", q,
-              str(c.result("queue_list", session=sid)["queue"]))
+        release()                  # /compact re-livré → erreur terminale
+        # Échec de tour terminal (kind « other » — stub -32000) : depuis
+        # #486 un échec sans retry auto (rate_limit / agent mort) n'est
+        # PLUS remis en file — le message reste journalisé comme envoi
+        # échoué, l'utilisateur décide (forced send, set_model, resume).
+        # La retenue d'erreur suspend la file jusqu'à action explicite.
+        ok = wait_for(lambda: c.result("session_info", session=sid)
+                      .get("meta", {}).get("state") == "error", 5)
         st = c.result("session_info", session=sid).get("meta", {}).get("state")
         check("refus drain : état error (retenue posée)", st == "error", st)
-        # Un envoi forcé lève la retenue ; le /compact requeué est retiré
-        # avant (le livrer ré-armerait la retenue compact).
-        c.result("queue_drop", session=sid, index=0)
+        q = c.result("queue_list", session=sid)["queue"]
+        check("refus drain : file vide (échec terminal non re-queué, #486)",
+              ok and q == [], f"state={st} queue={q}")
+        # Un envoi forcé lève la retenue — la file est déjà vide (le
+        # /compact fautif n'est pas re-queué : kind « other » sans retry).
         set_mode("accept")
         c.result("send", session=sid, text="flush2c", force=True)
         ok = wait_for(lambda: c.result("session_info", session=sid)
@@ -411,12 +413,14 @@ def main():
         ok = wait_for(lambda: prompts_count("/compact") >= n_cpt + 2, 10)
         check("send+steer : /compact remis en file ET re-livré", ok,
               f"prompts={prompts_count('/compact')} attendu>={n_cpt + 2}")
-        release()                     # /compact re-livré → erreur → requeue + error_hold
-        q = wait_for(lambda: c.result("queue_list", session=sid)
-                     ["queue"] == ["/compact"], 5)
-        check("send+steer : /compact revenu en file sous error_hold", q,
-              str(c.result("queue_list", session=sid)["queue"]))
-        c.result("queue_drop", session=sid, index=0)
+        release()                     # /compact re-livré → erreur terminale
+        ok = wait_for(lambda: c.result("session_info", session=sid)
+                      .get("meta", {}).get("state") == "error", 5)
+        st = c.result("session_info", session=sid).get("meta", {}).get("state")
+        check("send+steer : état error (retenue posée)", st == "error", st)
+        q = c.result("queue_list", session=sid)["queue"]
+        check("send+steer : file vide (échec terminal non re-queué, #486)",
+              ok and q == [], f"state={st} queue={q}")
         set_mode("accept")
         c.result("send", session=sid, text="flush2d", force=True)
         ok = wait_for(lambda: c.result("session_info", session=sid)
@@ -468,8 +472,12 @@ def main():
         ok = wait_for(lambda: c.result("session_info", session=sid2)
                       .get("meta", {}).get("state") == "idle", 20)
         check("session peer prête", ok)
-        n_user_before = len([e for e in c.result("events", session=sid, limit=80)["events"]
-                             if e["type"] == "user_message"])
+        # Fenêtre bornée par seq (last_seq avant le peer_send) : les
+        # events > marque sont comptés — la fenêtre « 80 derniers »
+        # débordait depuis #486 (queue_changed émis à chaque mutation
+        # de la file → les user_message les plus anciens sortaient de
+        # la page, le compte « après » devenait < « avant »).
+        seq_mark = c.result("events", session=sid, limit=1)["last_seq"]
         c.result("peer_send", **{"from": sid2, "session": sid,
                                  "text": "coucou du peer", "delivery": "queue"})
         q = wait_for(lambda: any("coucou du peer" in t for t in
@@ -479,13 +487,14 @@ def main():
         set_mode("accept")
         r = c.result("queue_steer", session=sid, index=0)
         check("peer → delivered=steer", r["delivered"] == "steer", str(r))
-        evs = c.result("events", session=sid, limit=80)["events"]
-        n_user_after = len([e for e in evs if e["type"] == "user_message"])
+        new_evs = c.result("events", session=sid, after_seq=seq_mark,
+                           limit=500)["events"]
         check("steer peer : aucun user_message ajouté",
-              n_user_after == n_user_before, f"{n_user_before}→{n_user_after}")
+              not any(e["type"] == "user_message" for e in new_evs),
+              str([e["type"] for e in new_evs]))
         check("steer peer : peer_message tracé",
               any(e["type"] == "peer_message" and "coucou" in (e.get("text") or "")
-                  for e in evs), str([e["type"] for e in evs]))
+                  for e in new_evs), str([e["type"] for e in new_evs]))
 
         release()                     # tout termine proprement
         clear_release()
