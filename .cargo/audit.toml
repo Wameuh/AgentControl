@@ -1,0 +1,12 @@
+# Ignorés cargo audit — chaque entrée exige un motif relisible.
+# RUSTSEC-2026-0620 (curve25519-dalek 5.0.0, via ed25519-dalek →
+# russh/ssh-key) : bug arithmétique du backend AVX-512 uniquement.
+# Le backend AVX-512 n'est JAMAIS activé ici — il exige
+# `--cfg curve25519_dalek_backend="avx512"` ou
+# `target_feature=+avx512ifma,+avx512vl` (ou `-C target-cpu=native`
+# sur cible AVX-512) : nos builds sont des cibles standard
+# (*-unknown-linux-musl, windows, macos aarch64) sans target-cpu
+# custom. Pas d'exposition → ignore justifié. À réévaluer si un jour
+# un build active le backend.
+[advisories]
+ignore = ["RUSTSEC-2026-0620"]
