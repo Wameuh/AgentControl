@@ -13,14 +13,20 @@ impl Daemon {
     /// Liste triée (created_at décroissant) des metas avec l'état « wait »
     /// dérivé — partagée par list_sessions et sa variante paginée : la
     /// pagination ne doit pas changer le contenu, seulement le découp.
-    async fn sorted_session_metas(self: &Arc<Self>) -> Result<Vec<SessionMeta>> {
+    /// L'Arc<Session> accompagne la meta pour que les sérialisations
+    /// puissent joindre `last_event_ts` sans re-scanner les sessions non
+    /// retournées (la page n'en lit que la tranche servie).
+    async fn sorted_session_metas(self: &Arc<Self>) -> Result<Vec<(SessionMeta, Arc<Session>)>> {
         let sessions = self.sessions.read().await;
-        let mut list: Vec<SessionMeta> = sessions.values().map(|s| s.meta_snapshot()).collect();
+        let mut list: Vec<(SessionMeta, Arc<Session>)> = sessions
+            .values()
+            .map(|s| (s.meta_snapshot(), s.clone()))
+            .collect();
         // Tie-break sur l'id : created_at a une résolution
         // millis — deux sessions de la même ms s'ordonnaient
         // selon l'itération du HashMap, et la pagination
         // (offset) exige un tri déterministe.
-        list.sort_by(|a, b| {
+        list.sort_by(|(a, _), (b, _)| {
             b.created_at
                 .cmp(&a.created_at)
                 .then_with(|| a.id.cmp(&b.id))
@@ -34,14 +40,19 @@ impl Daemon {
         // waiter (âge/nom/timeout, #189) voyage dans `meta.wait`.
         let waiting = super::orch::acwait_live_waiters();
         let now = super::orch::now_secs();
-        for m in &mut list {
+        for (m, _) in &mut list {
             derive_wait_state(m, &waiting, now);
         }
         Ok(list)
     }
 
     pub(super) async fn h_list_sessions(self: &Arc<Self>) -> Result<Value> {
-        Ok(serde_json::to_value(self.sorted_session_metas().await?)?)
+        let list = self.sorted_session_metas().await?;
+        let out = list
+            .iter()
+            .map(|(m, s)| session_meta_json(m, s))
+            .collect::<Result<Vec<_>>>()?;
+        Ok(json!(out))
     }
 
     /// Page de list_sessions : une réponse JSON est UNE ligne NDJSON
@@ -76,7 +87,8 @@ impl Daemon {
         let mut bytes = 0usize;
         let mut end = start;
         while end < list.len() && (sessions.len() as u64) < limit {
-            let v = serde_json::to_value(&list[end])?;
+            let (m, s) = &list[end];
+            let v = session_meta_json(m, s)?;
             let sz = serde_json::to_string(&v)?.len();
             if !sessions.is_empty() && bytes + sz > PAGE_BYTES {
                 break;
@@ -1862,6 +1874,21 @@ fn derive_wait_state(
             timeout: w.timeout,
         });
     }
+}
+
+/// Sérialisation d'une meta de liste : la meta persistée ne porte pas
+/// l'activité du journal — `last_event_ts` (dernier event, ISO-8601) est
+/// jointe ici pour le prefetch client (#419). Additif côté wire : les
+/// vieux clients l'ignorent, les vieux démons ne l'émettent pas.
+fn session_meta_json(m: &SessionMeta, s: &Arc<Session>) -> Result<Value> {
+    let mut v = serde_json::to_value(m)?;
+    let ts = last_event_ts(s);
+    if !ts.is_empty() {
+        if let Some(o) = v.as_object_mut() {
+            o.insert("last_event_ts".into(), json!(ts));
+        }
+    }
+    Ok(v)
 }
 
 /// Borne OCTETS d'une page `events` en plus du count (~48 ko de JSON,

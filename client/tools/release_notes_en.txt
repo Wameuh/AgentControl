@@ -286,3 +286,4 @@ sha:71fcbdf871390152ae3de8661e3fc1da87e2e3f7: ACP-only session modes (plan/smart
 494: [skip] internal CI pipeline fix (release retry safety net, e2e test alignment, audit ignore), no user-facing change
 496: Right-click (or long-press on Android) on a file link in the chat now offers "Copy absolute path" and "Copy relative path" — no more selecting the path by hand or opening the file first.
 497: File viewer toolbar now shows the open file's full path — left-truncated on narrow panels, click to copy — on desktop and in the Android overlay.
+498: Switching to a session no longer shows an empty view while history loads — the client now prefetches the last events of recently-active sessions in the background (bounded, configurable interval, off switch), renders the prefetched tail instantly on open while the full window completes behind a visible "loading history" indicator.

@@ -53,6 +53,10 @@ export interface SessionMeta {
    *  absent sur les vieux démons ; l'âge « asleep depuis … » en est
    *  dérivé côté client (#383). */
   state_since?: number;
+  /** Horodatage ISO du dernier event du journal — joint à la
+   *  sérialisation list_sessions (jamais persisté dans meta.json) ;
+   *  absent sur les vieux démons (#419, prefetch des queues). */
+  last_event_ts?: string;
 }
 
 /** Registre PR ↔ session du démon (prs.json) — badge sidebar. */
