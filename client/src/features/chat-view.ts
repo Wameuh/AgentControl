@@ -8,6 +8,7 @@
 import { invoke } from "../core/bridge";
 import { $, copyText, esc, showErr } from "../core/dom";
 import { expandImgPh, fmtDur, fmtTok } from "../core/format";
+import { flinkAbsPath, flinkRelPath } from "../core/paths";
 import { bgErr, call, callBg, connOp } from "../core/rpc";
 import { app } from "../core/state";
 import type { AcEvent, SessionMeta } from "../core/types";
@@ -48,46 +49,6 @@ const CACHE_TTL = 10 * 60_000;
 const CACHE_MAX = 6;
 const TAIL_KEEP = 50; // derniers events gardés par session
 const TAIL_MAX = 12; // sessions distinctes gardées (LRU)
-
-// ---------------------------------------------------------------------------
-// Résolution des chemins .flink du fil (menu « copier le chemin ») —
-// sémantique alignée sur le `norm` privé de FileExplorer.editable() :
-// les segments '.', '..' et '//' sont absorbés, '..' au-delà de la
-// racine est ignoré (bornage final côté démon).
-// ---------------------------------------------------------------------------
-
-/// Segments normalisés d'un chemin ('..' dépile, '.' et '' sautés).
-function pathSegs(p: string): string[] {
-  const out: string[] = [];
-  for (const s of p.split("/")) {
-    if (s === "..") out.pop();
-    else if (s !== "." && s !== "") out.push(s);
-  }
-  return out;
-}
-
-/// Chemin absolu d'un .flink : déjà absolu → normalisé ; relatif →
-/// préfixé du cwd de la session ; `~…` (home du démon inconnu côté
-/// client) ou cwd vide → null.
-function chatAbsPath(raw: string, cwd: string): string | null {
-  if (raw.startsWith("~")) return null;
-  const segs = pathSegs(raw);
-  if (raw.startsWith("/")) return "/" + segs.join("/");
-  if (!cwd) return null;
-  return "/" + [...pathSegs(cwd), ...segs].join("/");
-}
-
-/// Même fichier exprimé relativement au cwd ('..' si le chemin en
-/// sort) — null sans cwd. Sert la variante « copier le chemin relatif ».
-function chatRelPath(abs: string, cwd: string): string | null {
-  if (!cwd) return null;
-  const a = pathSegs(abs);
-  const c = pathSegs(cwd);
-  let i = 0;
-  while (i < a.length && i < c.length && a[i] === c[i]) i++;
-  const rel = [...Array<string>(c.length - i).fill(".."), ...a.slice(i)].join("/");
-  return rel || ".";
-}
 
 // Cache mémoire des conversations : le DOM détaché + l'état de rendu sont
 // conservés à la sortie d'une session → réaffichage instantané au retour,
@@ -1742,13 +1703,13 @@ export class ChatView {
     const ctx = this.selCtx;
     ctx.innerHTML = "";
     const cwd = app.current?.cwd ?? "";
-    const abs = chatAbsPath(raw, cwd);
+    const abs = flinkAbsPath(raw, cwd);
     if (abs) {
       menuBtn(ctx, t("ctx_copy_path"), "", () => {
         hideMenu(ctx, "evctx");
         void copyText(abs);
       });
-      const rel = chatRelPath(abs, cwd);
+      const rel = flinkRelPath(abs, cwd);
       if (rel) {
         menuBtn(ctx, t("ctx_copy_path_rel"), "", () => {
           hideMenu(ctx, "evctx");
