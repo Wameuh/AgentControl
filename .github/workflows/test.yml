@@ -87,6 +87,7 @@ jobs:
           sh tests/bump-bound-test.sh
           bash ../tools/pr-ci-status-test.sh
           bash ../tools/tag-release-gap-test.sh
+          bash ../tools/tag-build-retry-test.sh
       - name: Build client (vite preview des tests puppeteer)
         working-directory: client
         run: npm run build

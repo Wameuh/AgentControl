@@ -520,15 +520,17 @@ satisfy) → **the tag exists but no release is published, silently**
 `tag-release-guard.yml`:
 
 - `retry-cancelled-jobs` (`workflow_run` on `build` completed): a tag
-  `v*` build containing a job cancelled/failure **without
-  `runner_name`** (never assigned = the ONLY retry criterion —
-  platform cancellation, not a real failure) gets
-  `gh run rerun <id> --failed`, capped at **3 retries** spaced
-  5/10/15 min — capacity returns in minutes. Real build failures are
-  never auto-retried.
+  `v*` build gets `gh run rerun <id> --failed` **only if every
+  failed/cancelled job lacks `runner_name`** — never assigned =
+  platform cancellation (actions/runner#4833), the ONLY retry
+  criterion. The decision lives in `tools/tag_build_retry.sh`
+  (mixed capacity + real failure, a cancel on an acquired runner, or
+  real build failures are never auto-retried). Capped at **3
+  retries** spaced 5/10/15 min — capacity returns in minutes.
 - `tag-release-gap` (hourly cron + dispatch, detection in
-  `tools/tag_release_gap.py` — current cycle only, max rc per
-  version, 6 h grace > total retry window): any `v*` tag without an
+  `tools/tag_release_gap.py` — current cycle by **version**, max rc
+  per version, grace on the build run's `createdAt`, in-flight runs
+  skipped, 6 h grace > total retry window): any `v*` tag without an
   associated GitHub release opens/comments a « tag sans release »
   issue and fails the run — last-resort notification, the gap is
   never silent. ⚠️ `workflow_run` and `schedule` only fire for

@@ -8,17 +8,20 @@ Règles :
   - tags `vX.Y.Z-rc.N` : seul le plus grand N par version de base est
     pertinent — un rc.k plus ancien sans release est supplanté par
     rc.k+1 (le canal rc propose le max semver) ;
-  - borne de cycle : on ne regarde que les tags postérieurs à la
-    dernière release STABLE publiée — les tags d'avant (holes
-    historiques) ne doivent pas crier à chaque passage ;
+  - appartenance au cycle par VERSION (pas par date) : base
+    X.Y.Z > dernière release stable publiée — un tag du nouveau
+    cycle peut pointer un commit plus vieux que la publication de la
+    stable (commit créé pendant son build) et ne doit pas être
+    éliminé pour autant ;
   - grâce (défaut 6 h, > durée totale du filet retry de
-    tag-release-guard.yml) : en deçà on laisse la récupération
-    automatique finir — l'alerte n'est qu'un dernier recours.
+    tag-release-guard.yml) calculée sur la date de création du RUN
+    build du tag (`gh run list --branch <tag>`) — la vraie origine
+    temporelle ; repli sur la date du commit si aucun run n'existe.
 
 Sortie : un tag par ligne sur stdout (rien si aucun écart) ; les
 diagnostics partent sur stderr. Appelle `gh` (GH_TOKEN requis).
 Usage : GH_REPO=owner/name python3 tools/tag_release_gap.py
-        [--grace-hours 4] [--repo owner/name]
+        [--grace-hours 6] [--repo owner/name]
 """
 import argparse
 import json
@@ -60,14 +63,30 @@ def list_tags(repo):
     return out
 
 
+def parse_ts(s):
+    return datetime.fromisoformat(s.replace("Z", "+00:00"))
+
+
 def commit_date(repo, sha):
     return gh_json("api", f"repos/{repo}/commits/{sha}")["commit"][
         "committer"
     ]["date"]
 
 
-def parse_ts(s):
-    return datetime.fromisoformat(s.replace("Z", "+00:00"))
+def build_run(repo, tag):
+    """Dernier run build.yml pour ce tag ({createdAt,status}) ou
+    None — createdAt ≈ push du tag, status dit si la mécanique
+    (build ou re-run) est encore en cours."""
+    out = gh(
+        "run", "list", "--repo", repo, "--workflow", "build.yml",
+        "--branch", tag, "--json", "createdAt,status", "--limit", "1",
+        check=False,
+    )
+    try:
+        runs = json.loads(out)
+    except ValueError:
+        return None
+    return runs[0] if runs else None
 
 
 def main():
@@ -88,16 +107,33 @@ def main():
         "--json", "tagName,isPrerelease,publishedAt",
     )
     released = {r["tagName"] for r in releases}
-    # Borne de cycle = date de publication de la dernière release
-    # STABLE (non-prerelease) : tout tag plus vieux est de l'histoire,
-    # pas de l'écart courant. Sans stable publiée → pas de borne.
-    stables = [r["publishedAt"] for r in releases if not r["isPrerelease"]]
-    bound = max(stables) if stables else None
+    # Borne de cycle par VERSION : plus grand semver parmi les
+    # releases stables publiées. Tout tag dont la base X.Y.Z est
+    # supérieure appartient au cycle courant — indépendant des dates
+    # de commit (un tag rc peut pointer un commit antérieur à la
+    # publication de la stable, cf. review #494).
+    bound = None
+    for r in releases:
+        if r["isPrerelease"]:
+            continue
+        m = STABLE_RE.match(r["tagName"])
+        if not m:
+            continue
+        v = tuple(int(x) for x in m.groups())
+        if bound is None or v > bound:
+            bound = v
+
+    def in_cycle(name):
+        m = STABLE_RE.match(name) or RC_RE.match(name)
+        if not m:
+            return False
+        v = tuple(int(x) for x in m.groups()[:3])
+        return bound is None or v > bound
 
     tags = [
         (n, s)
         for n, s in list_tags(repo)
-        if STABLE_RE.match(n) or RC_RE.match(n)
+        if (STABLE_RE.match(n) or RC_RE.match(n)) and in_cycle(n)
     ]
 
     # RC : ne garder que le plus grand N par version de base.
@@ -120,13 +156,21 @@ def main():
     for name, sha in sorted(candidates):
         if name in released:
             continue
-        created = parse_ts(commit_date(repo, sha))
-        if bound and created <= parse_ts(bound):
+        run = build_run(repo, name)
+        # Build ou re-run encore en cours → la mécanique n'a pas fini,
+        # pas d'alerte (couvre aussi un rerun manuel tardif).
+        if run and run.get("status") in (
+            "queued", "in_progress", "waiting", "requested", "pending",
+        ):
             continue
-        if created > now - grace:
+        if run and run.get("createdAt"):
+            dt, origin = parse_ts(run["createdAt"]), "run"
+        else:
+            dt, origin = parse_ts(commit_date(repo, sha)), "commit"
+        if dt > now - grace:
             continue
         gaps.append(name)
-        print(f"{name}\t{created.isoformat()}", file=sys.stderr)
+        print(f"{name}\t{dt.isoformat()}\t{origin}", file=sys.stderr)
 
     for name in gaps:
         print(name)
