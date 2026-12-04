@@ -515,10 +515,17 @@ impl Session {
     /// Seuil compact effectif : base (global → agent) + override
     /// session (compact.json). Recalculé à chaque lecture — un setcfg
     /// `ac.compact_*` prend effet immédiatement.
-    fn compact_policy(&self) -> CompactPolicy {
+    pub(crate) fn compact_policy(&self) -> CompactPolicy {
         let mut p = self.compact_base.clone();
         self.compact_override.lock().unwrap().apply_to(&mut p);
         p
+    }
+
+    /// Override session brut (compact.json) — exposé à session_info
+    /// pour que le client distingue « réglé sur cette session »
+    /// d'« hérité » (agent/global) dans le sélecteur du header (#423).
+    pub(crate) fn compact_override_snapshot(&self) -> CompactPartial {
+        self.compact_override.lock().unwrap().clone()
     }
 
     // -----------------------------------------------------------------------

@@ -839,6 +839,27 @@ export class ChatView {
     }
   }
 
+  /** Tooltip du sélecteur auto-compact : état effectif, portée
+   *  (session vs hérité) et seuil effectif — la donnée vient de
+   *  session_info.meta.compact (politique déjà résolue côté démon). */
+  private compactTitle(c: NonNullable<SessionMeta["compact"]>): string {
+    const th =
+      [
+        c.at_tokens != null ? `≥ ${fmtTok(c.at_tokens)}` : null,
+        c.at_pct != null ? `≥ ${Math.round(c.at_pct * 100)} %` : null,
+      ]
+        .filter(Boolean)
+        .join(" · ") || "—";
+    return t("compact_title", {
+      state: c.enabled ? t("compact_opt_on") : t("compact_opt_off"),
+      scope:
+        c.override?.enabled !== undefined
+          ? t("compact_src_session")
+          : t("compact_src_inherit"),
+      threshold: th,
+    });
+  }
+
   /** Jauge de contexte dans le header : "53k/200k" + tooltip détaillé. */
   updateCtx() {
     const el = $("chat-ctx");
@@ -851,12 +872,22 @@ export class ChatView {
     const pct = Math.round((used / size) * 100);
     el.hidden = false;
     el.textContent = `${fmtTok(used)}/${fmtTok(size)}`;
-    el.title = t("ctx_title", {
-      used: used.toLocaleString(),
-      size: size.toLocaleString(),
-      pct,
-    });
-    el.classList.toggle("ctx-hot", pct >= 80);
+    // Seuil compact franchi alors que l'auto-compact est coupé : la
+    // jauge le signale — le démon n'enrôle plus /compact et
+    // l'utilisateur doit voir qu'il est dans la zone à risque (#423).
+    const cp = app.current?.compact;
+    const overOff =
+      !!cp &&
+      !cp.enabled &&
+      ((cp.at_tokens != null && used >= cp.at_tokens) ||
+        (cp.at_pct != null && used >= cp.at_pct * size));
+    el.title =
+      t("ctx_title", {
+        used: used.toLocaleString(),
+        size: size.toLocaleString(),
+        pct,
+      }) + (overOff ? ` — ${t("ctx_over_off")}` : "");
+    el.classList.toggle("ctx-hot", pct >= 80 || overOff);
   }
 
   /** "titre — agent" dans le header. La garde `tl` compte : un renommage
@@ -999,6 +1030,7 @@ export class ChatView {
     const md = $("model-select") as HTMLSelectElement;
     const es = $("effort-select") as HTMLSelectElement;
     const mf = $("model-free") as HTMLInputElement;
+    const cs = $("compact-select") as HTMLSelectElement;
     // config_option réellement bindée sur effort-select ce rendu (pensée
     // pour le saut dyn-opts — pas de doublon select générique dessous).
     let boundThought: (typeof copts)[number] | undefined;
@@ -1148,6 +1180,66 @@ export class ChatView {
       }
     }
 
+    // Auto-compact (#423) : réglage daemon `ac.compact_enabled` —
+    // override session persisté (compact.json) ; « inherit » rend le
+    // choix à la config agent/global. Tri-état : la valeur affichée
+    // reflète l'override session, le titre porte l'état effectif et
+    // le seuil. Caché sur les démons qui n'exposent pas meta.compact.
+    const cp = app.current.compact;
+    if (cp) {
+      cs.hidden = false;
+      cs.innerHTML = "";
+      for (const [v, key] of [
+        ["inherit", "compact_opt_inherit"],
+        ["on", "compact_opt_on"],
+        ["off", "compact_opt_off"],
+      ] as const) {
+        const o = document.createElement("option");
+        o.value = v;
+        o.textContent = t(key);
+        cs.appendChild(o);
+      }
+      cs.value =
+        cp.override?.enabled === undefined
+          ? "inherit"
+          : cp.override.enabled
+            ? "on"
+            : "off";
+      cs.title = this.compactTitle(cp);
+      cs.onchange = () => {
+        const v = cs.value;
+        const sid = app.current!.id;
+        const sconn = app.current!.conn;
+        call("set_config_option", {
+          session: sid,
+          config_id: "ac.compact_enabled",
+          value: v,
+        })
+          .then(() => {
+            // L'état effectif peut basculer (inherit → politique
+            // agent/global) : session_info relit la vérité complète.
+            void callBg<{ meta: SessionMeta }>("session_info", {
+              session: sid,
+              conn: sconn,
+            })
+              .then((i) => {
+                if (app.current?.id === sid && i.meta.compact) {
+                  app.current.compact = i.meta.compact;
+                  this.updateHeader();
+                  this.updateCtx();
+                }
+              })
+              .catch(() => {});
+          })
+          .catch((e) => {
+            showErr(String(e));
+            this.updateHeader();
+          });
+      };
+    } else {
+      cs.hidden = true;
+    }
+
     // Autres options de config exposées par l'agent (ex. Devin : thought_level,
     // speed) — rendues dynamiquement, aucun hardcode.
     const dyn = $("dyn-opts");
@@ -1175,7 +1267,7 @@ export class ChatView {
     // Aucun contrôle visible → masquer le groupe entier : sinon l'item
     // fantôme ajoute un gap dans le header et peut déclencher un wrap.
     $("chat-opts").hidden =
-      ms.hidden && md.hidden && es.hidden && mf.hidden &&
+      cs.hidden && ms.hidden && md.hidden && es.hidden && mf.hidden &&
       $("btn-fusion-edit").hidden && $("btn-caps-refresh").hidden &&
       dyn.children.length === 0;
     this.deps.afterHeader();

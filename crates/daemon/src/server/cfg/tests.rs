@@ -29,6 +29,12 @@ fn compact_exceeds() {
                                             // Désactivé → jamais de déclenchement.
     let p = policy(false, Some(1), Some(0.01));
     assert!(!p.exceeds(u64::MAX, u64::MAX));
+    // over_threshold ignore `enabled` — la traversée du seuil reste
+    // détectée (sysline « zone à risque ») auto-compact coupé (#423).
+    assert!(p.over_threshold(u64::MAX, u64::MAX));
+    let p = policy(false, Some(100), None);
+    assert!(p.over_threshold(100, 0));
+    assert!(!p.over_threshold(99, 0));
 }
 
 /// Merge par champ : l'override agent ne remplace que ce qu'il pose,

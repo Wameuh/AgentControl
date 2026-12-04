@@ -1596,11 +1596,17 @@ impl Session {
                         // « chaude » (le replay ne nourrit pas `was`).
                         if !replaying {
                             let pol = self.compact_policy();
-                            let over = pol.exceeds(*used, *size);
+                            // Franchissement = franchissement du SEUIL,
+                            // indépendamment de `enabled` : auto-compact
+                            // coupé, la traversée remonte quand même à
+                            // request_auto_compact qui signale la zone à
+                            // risque sans enrôler /compact (#423).
+                            let over = pol.over_threshold(*used, *size);
                             let seen = self.usage_seen.swap(true, Ordering::SeqCst);
                             let was = seen
-                                && prev_used
-                                    .is_some_and(|u| pol.exceeds(u, prev_size.unwrap_or(*size)));
+                                && prev_used.is_some_and(|u| {
+                                    pol.over_threshold(u, prev_size.unwrap_or(*size))
+                                });
                             if over && !was {
                                 auto_compact = Some((*used, *size));
                             }
