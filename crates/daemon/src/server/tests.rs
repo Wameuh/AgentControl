@@ -392,7 +392,12 @@ async fn pr_list_page_pagination_and_version() {
         }};
     }
     // Page 1 : ~6 entrées (borne octets), total=25, version posée.
-    let (len1, p1) = call!(r#""req":"pr_list_page","limit":50,"offset":0"#);
+    // `client.proto` = niveau cap (#421) : sans lui la connexion serait
+    // « pré-cap » et pr_list tolérerait la frame de 520 Kio — le test
+    // du cap strict (#415) exige un pair à jour.
+    let (len1, p1) = call!(
+        r#""req":"pr_list_page","limit":50,"offset":0,"client":{"kind":"t","proto":1}"#
+    );
     assert_eq!(p1["id"], 1);
     assert_eq!(p1["ok"], true, "{p1}");
     let prs1 = p1["result"]["prs"].as_array().unwrap();
@@ -521,6 +526,105 @@ async fn serve_conn_ligne_non_json_ferme() {
         .expect("timeout")
         .unwrap();
     assert_eq!(n, 0, "{line}");
+    tokio::time::timeout(std::time::Duration::from_secs(5), serve)
+        .await
+        .expect("serve_conn stuck")
+        .expect("serve_conn task")
+        .unwrap();
+}
+
+/// Fenêtre de versions mixtes (#421) : le cap `MAX_FRAME_BYTES` (#415)
+/// ne s'applique strictement qu'aux clients déclarant
+/// `ClientIdentity.proto >= CLIENT_PROTO_FRAME_CAP`. Un client pré-cap
+/// (identité absente — vieux pair — ou proto plus bas) reçoit les
+/// frames larges dans la limite legacy au lieu de l'erreur
+/// « response too large » qui le privait de toute donnée.
+#[tokio::test]
+async fn frame_cap_legacy_vs_proto_client() {
+    let d = daemon_test("framecap").await;
+    // ~5 × 20 Kio de notes ≈ 100 Kio de réponse : > cap strict 64 Kio,
+    // < plafond legacy 8 Mio — le cas exact des frames pré-cap.
+    for i in 0..5u64 {
+        d.prs
+            .track(crate::prs::TrackIn {
+                session: Some("s-x".into()),
+                repo: format!("o/r{i}"),
+                pr: i + 1,
+                forge: String::new(),
+                host: String::new(),
+                change_id: None,
+                url: None,
+                branch: None,
+                title: None,
+                status: None,
+                note: Some("n".repeat(20 * 1024)),
+                sync_fails: None,
+                review: None,
+                ci: None,
+            })
+            .unwrap();
+    }
+
+    // ── Client pré-cap : aucune identité → meta None → plafond legacy.
+    let (client, server) = tokio::io::duplex(4 * 1024 * 1024);
+    let mut serve = {
+        let d = Arc::clone(&d);
+        tokio::spawn(async move {
+            d.serve_conn(server, "unix#legacy", None, super::conn_meta())
+                .await
+        })
+    };
+    let (rd, mut wr) = tokio::io::split(client);
+    let mut rd = BufReader::new(rd);
+    let (len, v) = rpc_call(&mut rd, &mut wr, &mut serve, 1, r#""req":"pr_list""#).await;
+    assert_eq!(v["ok"], true, "{v}");
+    assert_eq!(v["result"].as_array().unwrap().len(), 5, "{v}");
+    assert!(
+        len > proto::MAX_FRAME_BYTES,
+        "frame legacy attendue > {} o, obtenue {len} o",
+        proto::MAX_FRAME_BYTES
+    );
+    drop(wr);
+    drop(rd);
+    tokio::time::timeout(std::time::Duration::from_secs(5), serve)
+        .await
+        .expect("serve_conn stuck")
+        .expect("serve_conn task")
+        .unwrap();
+
+    // ── Client proto à jour : même requête → erreur bornée explicite.
+    let (client, server) = tokio::io::duplex(4 * 1024 * 1024);
+    let mut serve = {
+        let d = Arc::clone(&d);
+        tokio::spawn(async move {
+            d.serve_conn(server, "unix#proto", None, super::conn_meta())
+                .await
+        })
+    };
+    let (rd, mut wr) = tokio::io::split(client);
+    let mut rd = BufReader::new(rd);
+    let (len, v) = rpc_call(
+        &mut rd,
+        &mut wr,
+        &mut serve,
+        1,
+        r#""req":"pr_list","client":{"kind":"t","proto":1}"#,
+    )
+    .await;
+    assert_eq!(v["ok"], false, "{v}");
+    assert!(
+        v["error"]
+            .as_str()
+            .unwrap_or_default()
+            .contains("response too large"),
+        "{v}"
+    );
+    assert!(
+        len <= proto::MAX_FRAME_BYTES + 64,
+        "frame de remplacement = {len} o"
+    );
+    drop(wr);
+    drop(rd);
     tokio::time::timeout(std::time::Duration::from_secs(5), serve)
         .await
         .expect("serve_conn stuck")

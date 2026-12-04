@@ -969,6 +969,21 @@ async fn auth_handshake(
     auth_handshake_with_identity(br, w, token, &ClientIdentity::default()).await
 }
 
+/// Identité telle qu'elle part sur le fil : assainie + niveau de
+/// protocole du code client-core (pas de l'appelant — il décrit ce
+/// que CE pair sait faire). Le démon s'en sert pour accommoder les
+/// clients pré-cap : cap de frame strict seulement au-delà de
+/// `CLIENT_PROTO_FRAME_CAP`, plafond legacy sinon (#421). Identité
+/// vide → `None` (comportement historique : pas de champ `client`).
+fn wire_identity(identity: &ClientIdentity) -> Option<ClientIdentity> {
+    if identity.is_empty() {
+        return None;
+    }
+    let mut i = identity.sanitized();
+    i.proto = Some(proto::CLIENT_PROTO_FRAME_CAP);
+    Some(i)
+}
+
 /// Variante identifiée : `Request.client` voyage sur la ligne `auth`
 /// (additive — un démon ancien ignore le champ, un client ancien est
 /// journalisé `unknown`).
@@ -978,7 +993,7 @@ async fn auth_handshake_with_identity(
     token: &str,
     identity: &ClientIdentity,
 ) -> Result<AuthOutcome> {
-    let client = (!identity.is_empty()).then(|| identity.sanitized());
+    let client = wire_identity(identity);
     let mut line = serde_json::to_string(&Request {
         id: 0,
         req: ReqKind::Auth {
@@ -1814,7 +1829,7 @@ impl Client {
             }
         }
         let (dead_tx, dead) = watch::channel(false);
-        let client_identity = (!identity.is_empty()).then(|| identity.sanitized());
+        let client_identity = wire_identity(identity);
         let client = Arc::new(Self {
             pending: Mutex::new(Inflight::default()),
             outq: std::sync::Mutex::new(OutQueue::default()),

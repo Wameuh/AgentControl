@@ -21,6 +21,12 @@ impl Daemon {
             // démon plus vieux répondrait `parse: unknown variant`
             // avec id=0, droppé par le routage client → 60 s muet.
             "self_update": true,
+            // Ce démon applique proto::MAX_FRAME_BYTES aux frames
+            // sortantes (#415) et annonce son niveau de protocole aux
+            // clients (#421). Absence = démon pré-cap : le client
+            // sait que les frames larges qu'il reçoit sont normales
+            // (vieil agneau, pas un incident) et propose l'update.
+            "frame_cap": true,
             // Vrai si un superviseur (systemd/supervisord) relancera
             // le démon à sa mort — informatif : l'auto-update sait
             // désormais se passer de superviseur (restarter détaché,

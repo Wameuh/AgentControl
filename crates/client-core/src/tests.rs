@@ -502,6 +502,7 @@ async fn auth_handshake_sends_client_identity() {
         kind: Some("desktop".into()),
         version: Some("1.2.3-rc.1".into()),
         platform: Some("linux".into()),
+        proto: None,
     };
     let out = auth_handshake_with_identity(&mut br, &mut w, "tok", &identity)
         .await
@@ -513,6 +514,12 @@ async fn auth_handshake_sends_client_identity() {
     assert_eq!(v["token"], "tok");
     assert_eq!(v["client"]["kind"], "desktop");
     assert_eq!(v["client"]["version"], "1.2.3-rc.1");
+    // Niveau protocole estampillé par le code fil — le démon l'utilise
+    // pour n'appliquer le cap de frame strict qu'aux clients à jour.
+    assert_eq!(
+        v["client"]["proto"].as_u64(),
+        Some(proto::CLIENT_PROTO_FRAME_CAP as u64)
+    );
     assert_eq!(v["client"]["platform"], "linux");
 }
 

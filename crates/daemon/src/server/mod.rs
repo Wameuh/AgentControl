@@ -130,6 +130,18 @@ const WRITE_QUEUE_BYTES: usize = 8 << 20; // 8 Mio
 /// de la vigilance de chaque handler : une frame trop grosse est
 /// remplacée par une erreur explicite (réponse) ou droppée (push).
 const GIANT_LINE_BYTES: usize = proto::MAX_FRAME_BYTES;
+/// Plafond des frames pour les connexions client PRÉ-CAP (#421) :
+/// `ClientIdentity.proto` absent ou < `CLIENT_PROTO_FRAME_CAP` → le
+/// pair ne connaît pas les variantes paginées/chunkées et ne peut
+/// rien faire d'une erreur « response too large » — le rejeter en dur
+/// le privait de TOUTE donnée (sessions, composants, coûts) pendant
+/// toute la fenêtre de versions mixtes (client auto-update rapide,
+/// démons distants non supervisés — #406). On conserve le comportement
+/// d'avant #415 (frames larges admises) borné à la taille de la file
+/// d'écriture : les charges légitimes historiques (pr_list ~1,9 Mo,
+/// list_sessions ~1,5 Mo+) passent, les frames pathologiques restent
+/// bloquées.
+const LEGACY_FRAME_BYTES: usize = WRITE_QUEUE_BYTES;
 /// Un flush qui ne s'écoule pas en 30 s = lien noir : la connexion meurt
 /// au lieu de rester zombie avec sa file qui gonfle.
 const WRITE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
@@ -185,6 +197,11 @@ pub(crate) struct Outbox {
     queued: Arc<std::sync::atomic::AtomicUsize>,
     /// Epoch (s) du dernier warn « ligne géante » — rate-limit 1/min/conn.
     giant_warn: Arc<std::sync::atomic::AtomicU64>,
+    /// Identité client de la connexion — son `proto` décide du plafond
+    /// de frame (strict vs legacy, #421). Partagée avec serve_conn :
+    /// remplie à l'auth (TCP) ou à la 1re requête (unix/WS), lue
+    /// uniquement quand une frame dépasse le cap strict.
+    meta: ConnMeta,
 }
 
 impl Outbox {
@@ -230,14 +247,25 @@ impl Outbox {
     ) -> Result<()> {
         use std::sync::atomic::Ordering;
         s.push('\n');
-        // Cap structurel (#415) : AUCUNE frame sortante ne dépasse
-        // proto::MAX_FRAME_BYTES — une ligne indivisible géante monopolise
-        // le fil NDJSON et affame les sondes (head-of-line blocking sur
-        // lien lent : les réponses hi attendent derrière des Mo de data).
-        // Réponse trop grosse → remplacée par une Response::err routée
-        // par le même id (le client voit un échec explicite, pas un
-        // timeout) ; push → droppé (les handlers bornent leurs charges).
-        if s.len() > GIANT_LINE_BYTES {
+        // Cap structurel (#415) : les frames sortantes vers un client
+        // proto ≥ CLIENT_PROTO_FRAME_CAP ne dépassent pas
+        // proto::MAX_FRAME_BYTES — une ligne indivisible géante
+        // monopolise le fil NDJSON et affame les sondes (head-of-line
+        // blocking sur lien lent). Réponse trop grosse → remplacée par
+        // une Response::err routée par le même id ; push → droppé.
+        //
+        // Clients PRÉ-CAP (#421) : plafond legacy élargi — ils ne
+        // connaissent pas les variantes paginées et une erreur
+        // « response too large » les prive de toute donnée sans issue
+        // (la frame est de toute façon reçue en entier avant tout
+        // rejet : le cap ne protège que le parse, pas le tuyau).
+        let over_strict = s.len() > GIANT_LINE_BYTES;
+        let budget = if over_strict && self.legacy_client() {
+            LEGACY_FRAME_BYTES
+        } else {
+            GIANT_LINE_BYTES
+        };
+        if s.len() > budget {
             match method {
                 Some(m) => {
                     if self.giant_warn_allowed() {
@@ -257,7 +285,7 @@ impl Outbox {
                         format!(
                             "response too large: {m} frame is {} B (budget {} B)",
                             s.len() - 1,
-                            proto::MAX_FRAME_BYTES
+                            budget
                         ),
                     ))?;
                     s.push('\n');
@@ -273,6 +301,15 @@ impl Outbox {
                     return Ok(());
                 }
             }
+        } else if over_strict && self.giant_warn_allowed() {
+            // Tolérée : client pré-cap entre le cap strict et le
+            // plafond legacy — warn rate-limité pour garder la trace.
+            warn!(
+                "outbox: frame over strict budget {} B (legacy client, budget {} B){}",
+                s.len(),
+                budget,
+                giant_line_label(&s)
+            );
         }
         let len = s.len();
         // La borne couvre le BACKLOG (client durablement plus lent que la
@@ -289,6 +326,16 @@ impl Outbox {
             anyhow::bail!("outbound queue closed");
         }
         Ok(())
+    }
+
+    /// Vrai si le client de cette connexion est pré-cap : identité
+    /// absente (vieux pair, transport sans métadonnée) ou `proto` sous
+    /// `CLIENT_PROTO_FRAME_CAP`. Lu seulement quand une frame dépasse
+    /// le cap strict — le mutex meta n'est jamais pris sur le chemin
+    /// nominal.
+    fn legacy_client(&self) -> bool {
+        let m = self.meta.lock().unwrap_or_else(|e| e.into_inner());
+        m.as_ref().and_then(|i| i.proto).unwrap_or(0) < proto::CLIENT_PROTO_FRAME_CAP
     }
 
     /// Rate-limit du warn « ligne géante » : 1/min/conn — au-delà, les
@@ -1395,6 +1442,7 @@ impl Daemon {
             dead: dead_tx.clone(),
             queued: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
             giant_warn: Arc::new(std::sync::atomic::AtomicU64::new(0)),
+            meta: Arc::clone(&meta),
         };
         // Guard : au retour de serve_conn (client parti, dead signalé,
         // erreur) le writer est avorté — dead = fermer maintenant, pas

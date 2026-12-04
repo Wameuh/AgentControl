@@ -300,11 +300,22 @@ export async function performDaemonUpdate(o: {
   cfg: SavedConn | null;
 }) {
   const host = connLabel(o.conn);
+  // Statut d'abord : `frame_cap` dit si le démon applique le cap de
+  // frames (#421) — sans lui, `list_sessions` répond « response too
+  // large » (frame > 64 Kio) et l'appel est voué à l'échec : on saute
+  // directement au compteur inconnu. Le reste du flux (daemon_status,
+  // update_daemon, ensure_daemon) n'utilise que de petites frames —
+  // la mise à jour reste déclenchable même quand tout le reste est cassé.
+  const st = await call<Record<string, unknown>>("daemon_status", {
+    conn: o.conn,
+  }).catch(() => null);
   // list_sessions agrège toutes les conns (params.conn ignoré côté Rust)
   // → filtre client sur s.conn. Même définition de « vivant » que
   // conn-view (ni dead ni interrupted ni asleep). Échec → compteur inconnu.
-  const sessions = await call<SessionMeta[]>("list_sessions", { conn: o.conn })
-    .catch(() => null);
+  const sessions = st?.frame_cap === true
+    ? await call<SessionMeta[]>("list_sessions", { conn: o.conn })
+        .catch(() => null)
+    : null;
   // Sessions sans champ conn (réponse brute mono-serveur, ex. web) ne
   // peuvent appartenir qu'à la conn "web" — les clés desktop sont
   // toujours préfixées ssh/tcp/local.
@@ -328,9 +339,7 @@ export async function performDaemonUpdate(o: {
   // annonce que le démon connaît ReqKind::UpdateDaemon — un plus vieux
   // répondrait `parse: unknown variant` en id=0, droppé par le routage
   // → 60 s muet. Sans le flag et hors ssh : pas d'exec possible.
-  const st = await call<Record<string, unknown>>("daemon_status", {
-    conn: o.conn,
-  }).catch(() => null);
+  // (`st` a été lu en tête de fonction pour le gate frame_cap.)
   if (st?.self_update === true) {
     notify("info", t("updating_daemon", { dv: o.current, lv: o.target }));
     try {

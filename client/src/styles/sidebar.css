@@ -464,3 +464,25 @@ button:disabled { opacity: .5; cursor: default; }
   padding: 2px 1px 4px; font-size: 11px; color: var(--gold);
 }
 .bl-m-err .ic { width: 12px; height: 12px; flex: none; }
+
+/* Bannière « démon obsolète » (#421) — sous la barre connexion :
+   protocole pré-cap détecté via daemon_status.frame_cap absent. */
+#daemon-stale.ds-bar {
+  display: flex; align-items: center; gap: 6px; flex: none;
+  margin: 4px 0 6px; padding: 6px 8px;
+  font-size: 11.5px; line-height: 1.3; color: var(--gold);
+  background: rgba(224, 201, 150, .08);
+  border: 1px solid rgba(224, 201, 150, .35); border-radius: 8px;
+}
+#daemon-stale .ds-msg { flex: 1; min-width: 0; }
+#daemon-stale .ds-go {
+  flex: none; padding: 3px 8px; font: inherit; font-size: 11px;
+  color: var(--ink); background: rgba(var(--accent-rgb), .18);
+  border: 1px solid var(--line); border-radius: 6px; cursor: pointer;
+}
+#daemon-stale .ds-go:disabled { opacity: .5; cursor: default; }
+#daemon-stale .ds-x {
+  flex: none; padding: 2px; background: none; border: none;
+  color: var(--dim); cursor: pointer; display: inline-flex;
+}
+#daemon-stale .ds-x .ic { width: 11px; height: 11px; display: block; }

@@ -224,8 +224,12 @@ export class ConnView {
     // → filtre client sur s.conn. "Vivant" = ni dead ni interrupted ni
     // asleep (idle inclus : le restart tue son process aussi ; une session
     // endormie n'a déjà plus de process). Échec → compteur inconnu.
-    const sessions = await call<SessionMeta[]>("list_sessions", { conn })
-      .catch(() => null);
+    // Gate `frame_cap` (#421) : sur un démon pré-cap la réponse dépasse
+    // MAX_FRAME_BYTES → « response too large » garanti — on saute
+    // l'appel de 1,5 Mo voué à l'échec, compteur inconnu direct.
+    const sessions = this.conns.cap(conn)?.frame_cap === true
+      ? await call<SessionMeta[]>("list_sessions", { conn }).catch(() => null)
+      : null;
     const n = sessions?.filter((s) =>
       s.conn === conn && s.state !== "dead" && s.state !== "interrupted" &&
       s.state !== "asleep" && s.state !== "wait-asleep").length;

@@ -781,6 +781,15 @@ pub const PR_UNRESOLVED_AFTER: u32 = 3;
 // Protocole client -> daemon : { "id": n, "req": "...", ... }
 // ---------------------------------------------------------------------------
 
+/// Niveau de protocole annoncé via `ClientIdentity.proto` : 1 = le
+/// client connaît le cap de frame `MAX_FRAME_BYTES` — il émet les
+/// variantes paginées/chunkées et son lecteur tolère les frames
+/// bornées. Le démon n'applique le cap strict qu'aux connexions
+/// déclarant ce niveau ; en dessous (absent ou plus vieux), un plafond
+/// legacy élargi laisse passer les frames pré-cap des vieux clients
+/// (item #421 — fenêtre de versions mixtes).
+pub const CLIENT_PROTO_FRAME_CAP: u32 = 1;
+
 /// Identité non sensible du client, transportée dans l'enveloppe
 /// `Request.client` : kind (`desktop`/`android`/`web`/`acctl`/…),
 /// version réellement buildée et plateforme/OS. Additive — les vieux
@@ -794,11 +803,19 @@ pub struct ClientIdentity {
     pub version: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub platform: Option<String>,
+    /// Niveau de protocole du client (voir `CLIENT_PROTO_FRAME_CAP`) —
+    /// fixés par le code fil (client-core, acctl, pont WS), pas par
+    /// l'appelant : il décrit ce que le pair sait faire sur le wire.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub proto: Option<u32>,
 }
 
 impl ClientIdentity {
     pub fn is_empty(&self) -> bool {
-        self.kind.is_none() && self.version.is_none() && self.platform.is_none()
+        self.kind.is_none()
+            && self.version.is_none()
+            && self.platform.is_none()
+            && self.proto.is_none()
     }
 
     /// Copie assainie pour les logs : ASCII borné, pas de contrôle ni
@@ -818,6 +835,9 @@ impl ClientIdentity {
             kind: clean(&self.kind),
             version: clean(&self.version),
             platform: clean(&self.platform),
+            // Niveau numérique — pas de texte à assainir, borné pour
+            // qu'une valeur délirante ne demande pas de migration.
+            proto: self.proto.map(|p| p.min(999)),
         }
     }
 
