@@ -1677,6 +1677,22 @@ pub enum ReqKind {
     UpdateDaemon {
         version: String,
     },
+    /// Rollback du démon vers un binaire MIS EN CACHE par les updates
+    /// précédentes (`agentcontrol-versions/<ver>/` à côté de l'exe —
+    /// les N dernières versions sont conservées, ~3). Zéro réseau :
+    /// la remise en place est un rename atomique puis la même sortie
+    /// supervisée que `update_daemon`. `version` absent/vide = la
+    /// plus récente version cachée STRICTEMENT inférieure à la
+    /// courante ; une version demandée absente du cache → erreur
+    /// listant les versions disponibles (pour une version jamais
+    /// vue localement, `update_daemon` avec son tag explicite reste
+    /// le chemin — il télécharge la release publiée). Réponse :
+    /// `{rolled_back, path, restarting}`. Extension additive : démons
+    /// anciens → erreur « req inconnue ».
+    RollbackDaemon {
+        #[serde(default)]
+        version: Option<String>,
+    },
     /// Régénère `daemon.token` (32 octets aléatoires, écriture atomique
     /// mode 0600) et révoque les connexions TCP ouvertes — elles
     /// devront se ré-authentifier avec le nouveau jeton. Réservé aux
@@ -1943,6 +1959,7 @@ impl ReqKind {
             Self::DaemonLogTail { .. } => "daemon_log_tail",
             Self::DaemonStatus => "daemon_status",
             Self::UpdateDaemon { .. } => "update_daemon",
+            Self::RollbackDaemon { .. } => "rollback_daemon",
             Self::TokenRotate => "token_rotate",
             Self::RefreshAgentCaps { .. } => "refresh_agent_caps",
             Self::InstallAgentAdapter { .. } => "install_agent_adapter",

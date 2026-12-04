@@ -10,7 +10,7 @@
 import { getVersion, isWeb } from "../core/bridge";
 import { $ } from "../core/dom";
 import { isAndroid, shellOpen } from "../core/chrome";
-import { cmpVer, connLabel } from "../core/conn";
+import { cmpVer, connLabel, sameVerCore } from "../core/conn";
 import { call } from "../core/rpc";
 import { t } from "../i18n";
 import { nav } from "../ui/nav";
@@ -19,7 +19,10 @@ import {
   performClientUpdate,
   performDaemonUpdate,
   rcChannel,
+  recentVersions,
   remoteVersion,
+  setUpdateFrozen,
+  updateFrozen,
 } from "./update";
 
 const RELEASES = "https://github.com/Wameuh/AgentControl/releases";
@@ -43,6 +46,12 @@ export class UpdatesPanel {
   init() {
     $("upd-close").onclick = () => this.close();
     $("upd-check").onclick = () => void this.refresh();
+    // Freeze d'update (#422) : coupe les propositions d'install —
+    // check boot muet, boutons d'update masqués dans ce panneau.
+    $("upd-freeze").onclick = () => {
+      setUpdateFrozen(!updateFrozen());
+      void this.refresh();
+    };
     $("upd-notes").onclick = () =>
       shellOpen(this.remote ? `${RELEASES}/tag/v${this.remote}` : RELEASES);
     $("upd-chan").addEventListener("click", (e) => {
@@ -117,20 +126,36 @@ export class UpdatesPanel {
     $("upd-app-row").hidden = isWeb;
     appGo.hidden = true;
     dGo.hidden = true;
+    this.syncFreeze();
     status.textContent = t("update_checking");
     status.classList.remove("ok", "err");
     const ck = this.connKey();
-    const [lv, remote, dst] = await Promise.all([
+    const [lv, remote, dst, recent] = await Promise.all([
       isWeb ? Promise.resolve("") : getVersion().catch(() => ""),
       remoteVersion().catch(() => ""),
       ck
         ? call<Record<string, unknown>>("daemon_status", { conn: ck }).catch(() => null)
         : Promise.resolve(null),
+      recentVersions(8),
     ]);
     if (my !== this.gen || !this.isOpen()) return;
     this.remote = remote;
     const v = (x: string) => (x ? `v${x}` : "—");
     const arrow = (a: string, b: string) => `${v(a)} → ${v(b)}`;
+    // Versions affichées même gelées — le freeze masque les actions,
+    // pas l'information.
+    const dvFrozen = typeof dst?.version === "string" ? dst.version : "";
+    $("upd-app-v").textContent = v(lv);
+    $("upd-daemon-v").textContent = ck ? v(dvFrozen) : "—";
+    // Freeze (#422) : versions affichées mais aucun bouton d'install —
+    // l'utilisateur a gelé les updates après une release cassée.
+    if (updateFrozen()) {
+      $("upd-rb-row").hidden = true;
+      status.textContent = t("upd_frozen");
+      status.classList.remove("err");
+      status.classList.add("ok");
+      return;
+    }
 
     // Application (desktop / Android — la SPA web suit le démon).
     const appNewer = !isWeb && !!(lv && remote && cmpVer(remote, lv) > 0);
@@ -171,6 +196,7 @@ export class UpdatesPanel {
               target,
               current: dv,
               cfg: await daemonCfgFor(ck),
+              clientVer: lv || undefined,
             });
           } finally {
             dGo.disabled = false;
@@ -179,6 +205,8 @@ export class UpdatesPanel {
         };
       }
     }
+
+    this.syncRollback({ lv, dv, ck, recent, cached: dst?.rollback_versions });
 
     if (!remote) {
       status.textContent = t("update_failed");
@@ -189,6 +217,95 @@ export class UpdatesPanel {
       status.textContent = t("update_uptodate", { v: lv || dv || remote });
       status.classList.add("ok");
     }
+  }
+
+  /** État du bouton freeze dans le pied du panneau. */
+  private syncFreeze() {
+    const b = $("upd-freeze") as HTMLButtonElement;
+    b.textContent = t(updateFrozen() ? "upd_unfreeze" : "upd_freeze");
+    b.classList.toggle("on", updateFrozen());
+  }
+
+  /** Section rollback (#422) : versions plus anciennes que les cibles
+   *  courantes — releases récentes GitHub ∪ cache local du démon
+   *  (rollback_versions). Chaque bouton n'apparaît que si la version
+   *  choisie est strictement plus vieille que SA cible. */
+  private syncRollback(o: {
+    lv: string;
+    dv: string;
+    ck: string | null;
+    recent: string[];
+    cached?: unknown;
+  }) {
+    const row = $("upd-rb-row");
+    const sel = $("upd-rb-sel") as HTMLSelectElement;
+    const appBtn = $("upd-rb-app") as HTMLButtonElement;
+    const dBtn = $("upd-rb-daemon") as HTMLButtonElement;
+    const cached = Array.isArray(o.cached)
+      ? (o.cached as unknown[]).filter((x): x is string => typeof x === "string")
+      : [];
+    // Plafond = la plus récente des versions courantes connues : une
+    // cible au-dessus de TOUTES les versions installées n'a pas de
+    // sens en rollback (c'est une update, couverte plus haut).
+    const top = [o.lv, o.dv].filter(Boolean).sort(cmpVer).pop() ?? "";
+    const cands = [...new Set([...o.recent, ...cached])]
+      .filter((x) => !top || cmpVer(x, top) < 0)
+      .sort((a, b) => cmpVer(b, a))
+      .slice(0, 6);
+    if (!cands.length) {
+      row.hidden = true;
+      return;
+    }
+    row.hidden = false;
+    sel.innerHTML = "";
+    for (const c of cands) {
+      const opt = document.createElement("option");
+      opt.value = c;
+      opt.textContent = `v${c}${cached.includes(c) ? " ·" : ""}`;
+      sel.appendChild(opt);
+    }
+    const sync = () => {
+      const target = sel.value;
+      // Android : PackageInstaller refuse un versionCode plus bas —
+      // le code dérive du X.Y.Z → rollback app possible seulement à
+      // cœur semver égal (rc.N → rc.N-1, cas #421). Entre cycles
+      // (0.11.x → 0.10.x) il faudrait désinstaller d'abord : pas
+      // proposé ici, le bouton démon reste disponible.
+      const appOk = !isWeb && !!o.lv && !!target && cmpVer(target, o.lv) < 0 &&
+        (!isAndroid() || sameVerCore(target, o.lv));
+      const dOk = !!o.ck && !!o.dv && !!target && cmpVer(target, o.dv) < 0;
+      appBtn.hidden = !appOk;
+      dBtn.hidden = !dOk;
+      row.hidden = !appOk && !dOk;
+    };
+    sel.onchange = sync;
+    appBtn.onclick = async () => {
+      appBtn.disabled = true;
+      try {
+        // Rollback = release exacte exigée : jamais de repli
+        // releases/latest côté backend (exactTag).
+        await performClientUpdate(sel.value, { exactTag: true });
+      } finally {
+        appBtn.disabled = false;
+      }
+    };
+    dBtn.onclick = async () => {
+      dBtn.disabled = true;
+      try {
+        await performDaemonUpdate({
+          conn: o.ck!,
+          target: sel.value,
+          current: o.dv,
+          cfg: await daemonCfgFor(o.ck!),
+          downgrade: true,
+          clientVer: o.lv || undefined,
+        });
+      } finally {
+        dBtn.disabled = false;
+      }
+      await this.waitDaemon(o.ck!);
+    };
+    sync();
   }
 
   /** Après un update démon : le restart coupe la socket — « redémarrage… »

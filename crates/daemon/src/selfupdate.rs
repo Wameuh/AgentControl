@@ -13,6 +13,10 @@ use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 
+/// Cache des versions + rollback (#422) — voir `selfupdate/versions.rs`.
+mod versions;
+pub use versions::{cached_versions, rollback};
+
 const REPO: &str = "Wameuh/AgentControl";
 
 /// Outils non-`acp-*` livrés à la racine du tarball et installés à
@@ -120,11 +124,23 @@ pub fn self_update(version: &str) -> Result<Value> {
         ),
         Err(e) => return Err(e).with_context(|| format!("integrity check of release v{ver}")),
     }
+    // Cache rollback (#422) : le binaire COURANT est archivé sous
+    // versions/<version> AVANT le swap — best effort, un cache raté ne
+    // fait jamais échouer un update.
+    if let Err(e) = versions::cache_binary(&dir, env!("CARGO_PKG_VERSION"), &exe) {
+        tracing::warn!("self-update: version cache of current failed: {e:#}");
+    }
     let staging = dir.join(format!(".ac-upd-{}", std::process::id()));
     std::fs::create_dir_all(&staging).context("staging")?;
     let res = swap_binaries(&tgz, &staging, &dir, &exe);
     let _ = std::fs::remove_dir_all(&staging);
     res?;
+
+    // Le NOUVEAU binaire est archivé à son tour : un rollback ultérieur
+    // pourra revenir à cette version sans réseau.
+    if let Err(e) = versions::cache_binary(&dir, &ver, &exe) {
+        tracing::warn!("self-update: version cache of v{ver} failed: {e:#}");
+    }
 
     // Trois issues après le swap :
     // - "supervisor" : un superviseur (systemd, supervisord) relancera
@@ -136,28 +152,10 @@ pub fn self_update(version: &str) -> Result<Value> {
     // - "manual" : même le helper n'a pas pu être armé → le démon
     //   reste en vie sur l'ancien code, l'appelant doit guider
     //   l'utilisateur (`restarting:false`).
-    let mut restart = "manual";
-    if supervised() {
-        // ⚠ `restarting:true` suppose que le superviseur relance
-        // vraiment (supervisord autorestart / systemd Restart≠no) —
-        // une unit Restart=no laisserait le démon mort : indétectable
-        // de l'intérieur, à assumer.
-        restart = "supervisor";
-    } else {
-        match arm_restart_helper(&exe) {
-            Ok(()) => restart = "helper",
-            Err(e) => tracing::warn!("self-update: restart helper failed: {e:#}"),
-        }
-    }
+    let restart = arm_restart(&exe);
     let restarting = restart != "manual";
     if restarting {
-        // Exit différé : la réponse part avant la mort du process. La
-        // sortie saute le cleanup du marqueur pid → le boot suivant
-        // le lit comme un arrêt brutal → reprise auto des sessions.
-        std::thread::spawn(|| {
-            std::thread::sleep(std::time::Duration::from_millis(400));
-            std::process::exit(0);
-        });
+        deferred_exit();
     }
     Ok(json!({
         "updated": ver,
@@ -165,6 +163,37 @@ pub fn self_update(version: &str) -> Result<Value> {
         "restarting": restarting,
         "restart": restart,
     }))
+}
+
+/// Choisit comment le démon meurt pour laisser sa remplaçante prendre
+/// la main : "supervisor" (systemd/supervisord relancent), "helper"
+/// (restarter détaché armé — installs « à la main »), "manual" (rien
+/// n'a pu être armé — l'appelant doit guilder l'utilisateur).
+fn arm_restart(exe: &Path) -> &'static str {
+    // ⚠ `restarting:true` suppose que le superviseur relance
+    // vraiment (supervisord autorestart / systemd Restart≠no) —
+    // une unit Restart=no laisserait le démon mort : indétectable
+    // de l'intérieur, à assumer.
+    if supervised() {
+        return "supervisor";
+    }
+    match arm_restart_helper(exe) {
+        Ok(()) => "helper",
+        Err(e) => {
+            tracing::warn!("self-update: restart helper failed: {e:#}");
+            "manual"
+        }
+    }
+}
+
+/// Sortie différée : la réponse RPC part avant la mort du process. La
+/// sortie saute le cleanup du marqueur pid → le boot suivant le lit
+/// comme un arrêt brutal → reprise auto des sessions.
+fn deferred_exit() {
+    std::thread::spawn(|| {
+        std::thread::sleep(std::time::Duration::from_millis(400));
+        std::process::exit(0);
+    });
 }
 
 /// Script POSIX du restarter : attend la mort du pid passé en $1 puis

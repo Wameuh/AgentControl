@@ -394,17 +394,21 @@ fn verify_release_integrity(
 /// Télécharge un asset de la release `tag` vers un dossier temporaire
 /// dédié (agentcontrol-update, purgé à l'appel) et rend son chemin.
 /// Tag exact d'abord (les rc sont des prereleases — latest renverrait
-/// la STABLE à la place), latest en repli. `pred` choisit l'asset par
-/// nom (`.deb`, `-setup.exe`, `.dmg`+arch…) — `name` sert au chemin de
-/// destination et au message d'erreur. L'intégrité est prouvée AVANT
-/// tout retour : bytes magiques (`verify_asset`, corruption) puis
-/// `SHA256SUMS` signé minisign (`verify_release_integrity`, origine —
-/// I1). Sync → spawn_blocking requis.
+/// la STABLE à la place), latest en repli SAUF `exact` (rollback #422 :
+/// installer la dernière stable à la place de la version demandée
+/// serait pire que l'échec — on remonte l'erreur). `pred` choisit
+/// l'asset par nom (`.deb`, `-setup.exe`, `.dmg`+arch…) — `name` sert
+/// au chemin de destination et au message d'erreur. L'intégrité est
+/// prouvée AVANT tout retour : bytes magiques (`verify_asset`,
+/// corruption) puis `SHA256SUMS` signé minisign
+/// (`verify_release_integrity`, origine — I1). Sync → spawn_blocking
+/// requis.
 #[cfg(not(target_os = "android"))]
 fn fetch_release_asset(
     tag: &str,
     name: &str,
     pred: impl Fn(&str) -> bool,
+    exact: bool,
 ) -> Result<PathBuf, String> {
     // `tag` vient de la release GitHub (tag_name → attacker-controlled
     // sous le modèle I1) : whitelist semver AVANT l'URL d'API et tout
@@ -415,7 +419,15 @@ fn fetch_release_asset(
     let rel = gh_get(&format!(
         "https://api.github.com/repos/Wameuh/AgentControl/releases/tags/v{tag}"
     ))
-    .or_else(|_| gh_get("https://api.github.com/repos/Wameuh/AgentControl/releases/latest"))?;
+    .or_else(|e| {
+        if exact {
+            Err(format!(
+                "update-failed:tag:v{tag} introuvable ({e}) — release exacte requise (rollback)"
+            ))
+        } else {
+            gh_get("https://api.github.com/repos/Wameuh/AgentControl/releases/latest")
+        }
+    })?;
     let (aname, url) = rel["assets"]
         .as_array()
         .and_then(|a| {
@@ -471,10 +483,11 @@ pub(crate) async fn update_client(
     tag: String,
     notify_title: Option<String>,
     notify_text: Option<String>,
+    exact_tag: Option<bool>,
 ) -> Result<String, String> {
     use tauri::Manager;
     ulog(format!("install v{tag} demandée (android)"));
-    let apk = apk::fetch_apk(&app, &tag).await?;
+    let apk = apk::fetch_apk(&app, &tag, exact_tag == Some(true)).await?;
     let dev = app.state::<tauri_plugin_ac_device::Device<tauri::Wry>>();
     let path = apk.to_string_lossy().to_string();
     let v = dev
@@ -516,7 +529,10 @@ pub(crate) async fn update_client(
 /// Chaque échec dit sa cause et cite le repli manuel — jamais de silence.
 #[cfg(target_os = "linux")]
 #[tauri::command]
-pub(crate) async fn update_client(tag: String) -> Result<(), String> {
+pub(crate) async fn update_client(
+    tag: String,
+    exact_tag: Option<bool>,
+) -> Result<(), String> {
     ulog(format!("install v{tag} demandée"));
     // Capturé AVANT dpkg -i : après le remplacement du binaire,
     // current_exe() peut rendre « …/agentcontrol (deleted) » — le
@@ -525,7 +541,10 @@ pub(crate) async fn update_client(tag: String) -> Result<(), String> {
     let exe_before = std::env::current_exe().ok();
     let deb = tokio::task::spawn_blocking({
         let tag = tag.clone();
-        move || fetch_release_asset(&tag, "agentcontrol.deb", |n| n.ends_with(".deb"))
+        let exact = exact_tag == Some(true);
+        move || {
+            fetch_release_asset(&tag, "agentcontrol.deb", |n| n.ends_with(".deb"), exact)
+        }
     })
     .await
     .map_err(|e| e.to_string())??;
@@ -622,7 +641,10 @@ pub(crate) async fn update_client(tag: String) -> Result<(), String> {
 /// d'install non inscriptible → Err → le frontend ouvre la page releases.
 #[cfg(target_os = "macos")]
 #[tauri::command]
-pub(crate) async fn update_client(tag: String) -> Result<(), String> {
+pub(crate) async fn update_client(
+    tag: String,
+    exact_tag: Option<bool>,
+) -> Result<(), String> {
     ulog(format!("install v{tag} demandée"));
     // <bundle>.app/Contents/MacOS/<exe> — le bundle courant est la cible.
     let exe = std::env::current_exe().map_err(|e| e.to_string())?;
@@ -634,6 +656,7 @@ pub(crate) async fn update_client(tag: String) -> Result<(), String> {
     tokio::task::spawn_blocking({
         let app = app.clone();
         let tag = tag.clone();
+        let exact = exact_tag == Some(true);
         move || -> Result<(), String> {
             let arch = if cfg!(target_arch = "aarch64") {
                 "aarch64"
@@ -642,7 +665,7 @@ pub(crate) async fn update_client(tag: String) -> Result<(), String> {
             };
             let dmg = fetch_release_asset(&tag, "agentcontrol.dmg", |n| {
                 n.ends_with(".dmg") && n.contains(arch)
-            })?;
+            }, exact)?;
             let dir = dmg.parent().ok_or("update-failed:install:unexpected dmg path")?;
             let run = |cmd: &mut std::process::Command| -> Result<(), String> {
                 let st = cmd.status().map_err(|e| e.to_string())?;
@@ -749,7 +772,10 @@ pub(crate) async fn update_client(tag: String) -> Result<(), String> {
 /// l'exe non inscriptible (portable) ou asset absent de la release.
 #[cfg(target_os = "windows")]
 #[tauri::command]
-pub(crate) async fn update_client(tag: String) -> Result<(), String> {
+pub(crate) async fn update_client(
+    tag: String,
+    exact_tag: Option<bool>,
+) -> Result<(), String> {
     ulog(format!("install v{tag} demandée"));
     let cur = std::env::current_exe().map_err(|e| e.to_string())?;
     // NSIS = exe sous le $INSTDIR = %LOCALAPPDATA%\<productName>\
@@ -763,6 +789,7 @@ pub(crate) async fn update_client(tag: String) -> Result<(), String> {
         .unwrap_or_default()
         .to_lowercase();
     let cur_l = cur.to_string_lossy().to_lowercase();
+    let exact = exact_tag == Some(true);
     // dl = fichier téléchargé (setup/msi/portable) ; action = ligne(s)
     // du .bat propres au chemin ; ok_dels / fail_dels = dels additionnels
     // en succès (le .ps1 du chemin msi) et en échec (le .new du portable
@@ -777,7 +804,7 @@ pub(crate) async fn update_client(tag: String) -> Result<(), String> {
                     // NSIS : AgentControl_<ver>_x64-setup.exe
                     fetch_release_asset(&tag, "agentcontrol-setup.exe", |n| {
                         n.ends_with("-setup.exe")
-                    })
+                    }, exact)
                 }
             })
             .await
@@ -797,7 +824,7 @@ pub(crate) async fn update_client(tag: String) -> Result<(), String> {
                     // MSI : AgentControl_<ver>_x64_en-US.msi
                     fetch_release_asset(&tag, "agentcontrol.msi", |n| {
                         n.ends_with("_en-US.msi")
-                    })
+                    }, exact)
                 }
             })
             .await
@@ -850,7 +877,7 @@ pub(crate) async fn update_client(tag: String) -> Result<(), String> {
                     // Portable : AgentControl_<ver>_x64-portable.exe
                     fetch_release_asset(&tag, "agentcontrol-portable.exe", |n| {
                         n.ends_with("-portable.exe")
-                    })
+                    }, exact)
                 }
             })
             .await

@@ -391,6 +391,7 @@ fn print_event(ev: &Value) {
 const COMMANDS: &[&str] = &[
     "status",
     "daemon-update",
+    "daemon-rollback",
     "agents",
     "list",
     "new",
@@ -467,7 +468,7 @@ fn suggest_command(input: &str) -> Option<&'static str> {
 async fn main() -> Result<()> {
     let args: Vec<String> = std::env::args().skip(1).collect();
     if args.is_empty() {
-        eprintln!("usage: acctl status|agents|list|new|send|msg|spawn|events|tail|search|find|create|resume|attach|fork|cancel|kill|clear|sleep|mode|respond|blob|download|write|pr|comp|orch|steps|cwd|token|daemon-update");
+        eprintln!("usage: acctl status|agents|list|new|send|msg|spawn|events|tail|search|find|create|resume|attach|fork|cancel|kill|clear|sleep|mode|respond|blob|download|write|pr|comp|orch|steps|cwd|token|daemon-update|daemon-rollback");
         std::process::exit(2);
     }
     let mut c = connect().await?;
@@ -483,6 +484,17 @@ async fn main() -> Result<()> {
             println!(
                 "{}",
                 c.call(proto::ReqKind::UpdateDaemon { version }).await?
+            );
+        }
+        // Rollback vers un binaire mis en cache par les updates
+        // précédentes (#422) — zéro réseau ; sans version = la plus
+        // récente version cachée inférieure à la courante. Un vieux
+        // démon répond « unknown variant `rollback_daemon` ».
+        "daemon-rollback" => {
+            let version = args.get(1).cloned();
+            println!(
+                "{}",
+                c.call(proto::ReqKind::RollbackDaemon { version }).await?
             );
         }
         // Rotation du jeton TCP : nouveau daemon.token côté démon +
