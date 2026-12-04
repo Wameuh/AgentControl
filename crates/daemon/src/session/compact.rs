@@ -171,6 +171,34 @@ impl Session {
         if self.compacting.lock().unwrap().is_some() {
             return; // un compact (manuel ou auto) tourne déjà
         }
+        // Déjà un /compact en attente (franchissement double — ex.
+        // baseline reset par un spawn entre trigger et drain) : un
+        // doublon relancerait un second compact juste après le premier.
+        if self
+            .prompt_queue
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|(t, _)| is_compact_cmd(t))
+        {
+            return;
+        }
+        // Auto-compact désactivé — `[compact] enabled = false` global,
+        // override `[agents.<id>.compact]` ou `ac.compact_enabled=off`
+        // session (#423) : jamais de /compact automatique, mais le
+        // franchissement du seuil reste signalé une fois — l'utilisateur
+        // doit voir qu'il est dans la zone à risque et garder la main
+        // sur le compact manuel. Le garde anti-boucle n'est pas jugé :
+        // il ne mesure que les compacts automatiques.
+        if !self.compact_policy().enabled {
+            self.emit(EventKind::System {
+                text: format!(
+                    "context threshold reached ({}) — auto compact disabled, run /compact manually if needed",
+                    describe_usage(used, size)
+                ),
+            });
+            return;
+        }
         // Agent qui annonce ses commandes sans y lister /compact : le
         // prompt tomberait dans le timeout de 180 s pour rien —
         // court-circuit. Liste vide = agent muet sur ses capacités →
@@ -189,18 +217,6 @@ impl Session {
                 });
                 return;
             }
-        }
-        // Déjà un /compact en attente (franchissement double — ex.
-        // baseline reset par un spawn entre trigger et drain) : un
-        // doublon relancerait un second compact juste après le premier.
-        if self
-            .prompt_queue
-            .lock()
-            .unwrap()
-            .iter()
-            .any(|(t, _)| is_compact_cmd(t))
-        {
-            return;
         }
         // Garde-fou anti-boucle (#412) : juge le compact AUTO précédent
         // sur la plus basse jauge vue depuis son armement — inefficace

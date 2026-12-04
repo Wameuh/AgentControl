@@ -1303,12 +1303,24 @@ impl CompactPolicy {
     /// `used` tokens a franchi le seuil : OU des deux règles — la
     /// première atteinte déclenche. Le % exige une fenêtre connue
     /// (`size > 0`, sinon seuls les tokens comptent).
+    /// `enabled` est inclus : le prédicat « déclenchement » complet —
+    /// la détection de franchissement live passe par `over_threshold`
+    /// (elle doit voir les traversées même auto-compact coupé, #423) ;
+    /// ce raccourci ne sert plus qu'aux tests.
+    #[allow(dead_code)]
     pub fn exceeds(&self, used: u64, size: u64) -> bool {
-        self.enabled
-            && (self.at_tokens.is_some_and(|t| used >= t)
-                || self
-                    .at_pct
-                    .is_some_and(|p| size > 0 && used as f64 >= p * size as f64))
+        self.enabled && self.over_threshold(used, size)
+    }
+
+    /// Franchissement du seuil SANS le filtre `enabled` — le passage
+    /// dans la zone à risque reste détecté quand l'auto-compact est
+    /// coupé : request_auto_compact signale alors la traversée sans
+    /// enrôler /compact (l'utilisateur garde la main, #423).
+    pub fn over_threshold(&self, used: u64, size: u64) -> bool {
+        self.at_tokens.is_some_and(|t| used >= t)
+            || self
+                .at_pct
+                .is_some_and(|p| size > 0 && used as f64 >= p * size as f64)
     }
 }
 

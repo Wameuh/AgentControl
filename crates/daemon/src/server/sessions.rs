@@ -1612,6 +1612,19 @@ impl Daemon {
         if split {
             elide_catalogs(&mut meta_v);
         }
+        // Politique compact effective (session > agent > global) +
+        // override session brut — additif : le client affiche
+        // l'état dans le sélecteur du header et teinte la jauge
+        // quand le seuil est franchi auto-compact coupé (#423).
+        {
+            let pol = s.compact_policy();
+            meta_v["compact"] = json!({
+                "enabled": pol.enabled,
+                "at_tokens": pol.at_tokens,
+                "at_pct": pol.at_pct,
+                "override": s.compact_override_snapshot(),
+            });
+        }
         let mut out = json!({
             "meta": meta_v,
             "pending": s.pending_requests(),

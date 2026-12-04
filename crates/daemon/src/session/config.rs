@@ -1059,7 +1059,7 @@ impl Session {
     /// Option daemon-side `ac.<key>` (préfixe déjà consommé) — override
     /// de session persisté en `compact.json`, effectif immédiatement
     /// (compact_policy relit l'override à chaque usage_update).
-    ///   `ac.compact_enabled`   on|off
+    ///   `ac.compact_enabled`   on|off|inherit (défaut|auto|vide = hérité)
     ///   `ac.compact_at_tokens` N|0 (règle off)|off (hérité)
     ///   `ac.compact_at_pct`    0<p≤1|0 (règle off)|off (hérité)
     /// Écriture disque AVANT la mutation mémoire : une erreur est un
@@ -1074,7 +1074,7 @@ impl Session {
         let mut guard = self.compact_override.lock().unwrap();
         let mut o = guard.clone();
         match key {
-            "compact_enabled" => o.enabled = Some(parse_on_off(value)?),
+            "compact_enabled" => o.enabled = parse_on_off_opt(value)?,
             "compact_at_tokens" => o.at_tokens = parse_opt_u64(value)?,
             "compact_at_pct" => o.at_pct = parse_opt_pct(value)?,
             _ => anyhow::bail!("unknown daemon option: ac.{key}"),
@@ -1321,6 +1321,22 @@ fn parse_on_off(v: &str) -> Result<bool> {
         "off" | "false" | "0" | "no" => Ok(false),
         _ => anyhow::bail!("expected boolean (on|off), got « {v} »"),
     }
+}
+
+/// `on|off` → Some(bool) ; `inherit|default|auto|` → None = retour à
+/// l'hérité (global/agent). Réservé à `ac.compact_enabled` : pour les
+/// seuils, « off » vaut déjà « hérité » via parse_opt_* et « 0 »
+/// décoche la règle — ici « off » doit rester « désactivé »
+/// (Some(false)), le retrait d'override passe par inherit.
+fn parse_on_off_opt(v: &str) -> Result<Option<bool>> {
+    let v = v.trim();
+    if matches!(
+        v.to_ascii_lowercase().as_str(),
+        "inherit" | "default" | "auto" | ""
+    ) {
+        return Ok(None);
+    }
+    parse_on_off(v).map(Some)
 }
 
 /// `off|none|` → None (retour à l'hérité) ; `0` → Some(0) = règle

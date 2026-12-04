@@ -625,6 +625,12 @@ async fn compact_session_override() {
     let s2 = Session::open(dir.clone(), &test_compact_src(), CapsRegistry::in_memory()).unwrap();
     let p = s2.compact_policy();
     assert!(!p.enabled && p.at_tokens == Some(50_000) && p.at_pct == Some(0.9));
+    // « inherit » = retrait de l'override enabled → retour à l'hérité
+    // (alors que « off » = désactivé explicite, Some(false)).
+    s.set_config_option("ac.compact_enabled", "inherit")
+        .await
+        .unwrap();
+    assert!(s.compact_policy().enabled);
     // Rejets : clé inconnue, booléen, borne %.
     assert!(s2.set_config_option("ac.nope", "1").await.is_err());
     assert!(s2
@@ -679,6 +685,72 @@ async fn compact_setcfg_hot() {
         .await
         .unwrap();
     s.handle_session_update(&usage(95_500)).await;
+    assert_eq!(
+        s.prompt_queue.lock().unwrap().front().unwrap().0,
+        "/compact"
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Auto-compact désactivé (#423) : le franchissement du seuil ne
+/// enrôle JAMAIS /compact, mais reste signalé une fois par
+/// franchissement — le sysline « auto compact disabled » garde
+/// l'utilisateur informé de la zone à risque. « inherit » rend le
+/// réglage à la config agent/global.
+#[tokio::test]
+async fn compact_disabled_warns_on_crossing() {
+    let (s, dir) = tmp_session("compact-off-warn");
+    let sys_texts = || -> Vec<String> {
+        Journal::open(&dir)
+            .unwrap()
+            .read_page(&dir, None, 200)
+            .unwrap()
+            .iter()
+            .filter_map(|e| match &e.kind {
+                EventKind::System { text } => Some(text.clone()),
+                _ => None,
+            })
+            .collect()
+    };
+    let usage = |used: u64| serde_json::json!({"update": {"sessionUpdate": "usage_update", "used": used, "size": 100_000}});
+    s.set_config_option("ac.compact_enabled", "off")
+        .await
+        .unwrap();
+    s.handle_session_update(&usage(95_000)).await;
+    assert!(s.prompt_queue.lock().unwrap().is_empty());
+    assert_eq!(
+        sys_texts()
+            .iter()
+            .filter(|t| t.contains("auto compact disabled"))
+            .count(),
+        1
+    );
+    // Jauge toujours au-dessus → pas de rappel à chaque update.
+    s.handle_session_update(&usage(96_000)).await;
+    assert_eq!(
+        sys_texts()
+            .iter()
+            .filter(|t| t.contains("auto compact disabled"))
+            .count(),
+        1
+    );
+    // Redescente puis nouveau franchissement → nouveau signal.
+    s.handle_session_update(&usage(50_000)).await;
+    s.handle_session_update(&usage(95_000)).await;
+    assert_eq!(
+        sys_texts()
+            .iter()
+            .filter(|t| t.contains("auto compact disabled"))
+            .count(),
+        2
+    );
+    assert!(s.prompt_queue.lock().unwrap().is_empty());
+    // inherit → politique héritée (enabled) : le prochain update
+    // franchissant enrôle /compact normalement.
+    s.set_config_option("ac.compact_enabled", "inherit")
+        .await
+        .unwrap();
+    s.handle_session_update(&usage(97_000)).await;
     assert_eq!(
         s.prompt_queue.lock().unwrap().front().unwrap().0,
         "/compact"

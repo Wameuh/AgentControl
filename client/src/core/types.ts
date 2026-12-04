@@ -40,6 +40,21 @@ export interface SessionMeta {
   last_error?: { message: string; kind: string; at: string; count: number; retry_at?: number | null };
   context_used?: number;
   context_size?: number;
+  /** Politique compact effective, injectée par session_info (jamais
+   *  persistée dans meta.json — absente sur les vieux démons) :
+   *  `enabled` = déclencheur auto ; seuils null = règle absente ;
+   *  `override` = compact.json session — un champ posé = réglé au
+   *  niveau session, sinon la valeur est héritée agent/global. */
+  compact?: {
+    enabled: boolean;
+    at_tokens?: number | null;
+    at_pct?: number | null;
+    override?: {
+      enabled?: boolean;
+      at_tokens?: number | null;
+      at_pct?: number | null;
+    };
+  };
   /** Session créatrice (spawn agent→agent) — affichage imbriqué sidebar. */
   spawned_by?: string;
   /** Provenance externe (session créée par un service via new_session

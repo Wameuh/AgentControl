@@ -144,6 +144,7 @@ function renameTitle(s: SessionMeta) {
 // ── Options : miroir des contrôles de #chat-opts, dans leur ordre ───────
 
 const OPT_LABELS: Record<string, Parameters<typeof t>[0]> = {
+  "compact-select": "ss_compact",
   "mode-select": "ss_mode",
   "model-select": "ss_model",
   "effort-select": "ss_effort",
