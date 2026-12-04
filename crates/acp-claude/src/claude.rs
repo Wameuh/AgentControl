@@ -979,25 +979,36 @@ async fn handle_result(shared: &Arc<Shared>, v: &Value) {
 
     let subtype = v.get("subtype").and_then(Value::as_str).unwrap_or("");
     let is_error = v.get("is_error").and_then(Value::as_bool).unwrap_or(false);
+    // Un tour interrompu par l'utilisateur (control interrupt) se solde
+    // par terminal_reason aborted_* (aborted_streaming / aborted_tools)
+    // ou stop_reason cancelled — le subtype/is_error peuvent pourtant
+    // annoncer une erreur (error_during_execution + is_error=true quand
+    // l'interrupt tombe pendant le thinking, #424). C'est une fin de
+    // tour NORMALE : classée sur terminal_reason, jamais sur
+    // subtype/is_error, sinon le démon pose « error » + « no auto
+    // retry » sur un simple Stop.
+    let terminal = v
+        .get("terminal_reason")
+        .and_then(Value::as_str)
+        .unwrap_or("");
+    let stop_reason = v.get("stop_reason").and_then(Value::as_str);
+    let aborted = terminal.starts_with("aborted")
+        || matches!(stop_reason, Some("cancelled") | Some("canceled"));
     let tx = shared.prompts.lock().unwrap().pop_front();
     let Some(tx) = tx else { return };
 
+    if aborted {
+        let _ = tx.send(Ok(json!({"stopReason": "cancelled"})));
+        return;
+    }
     if is_error || subtype.starts_with("error") {
         let msg = result_error_message(v);
         let _ = tx.send(Err(RpcError::internal(msg)));
         return;
     }
-    // Un tour interrompu (cancel) peut ne pas porter stop_reason :
-    // terminal_reason aborted_* → cancelled pour le journal.
-    let terminal = v
-        .get("terminal_reason")
-        .and_then(Value::as_str)
-        .unwrap_or("");
-    let stop = match v.get("stop_reason").and_then(Value::as_str) {
-        Some("cancelled") | Some("canceled") => "cancelled",
+    let stop = match stop_reason {
         Some("max_tokens") | Some("max_turn_requests") => "max_tokens",
         Some("refusal") => "refusal",
-        _ if terminal.starts_with("aborted") => "cancelled",
         _ => "end_turn",
     };
     let _ = tx.send(Ok(json!({"stopReason": stop})));
