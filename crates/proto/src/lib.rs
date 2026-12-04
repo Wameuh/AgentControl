@@ -2,9 +2,16 @@
 //! Tout est en JSON Lines (un objet JSON par ligne) sur socket Unix ou TCP.
 
 mod components;
+pub mod release_verify;
 pub use components::*;
 
 use serde::{Deserialize, Serialize};
+
+/// Erreur renvoyée par le démon quand une connexion TCP présente un
+/// jeton absent/invalide — ou une 1re ligne qui n'est pas `auth`.
+/// Chaîne fixe partagée client↔démon (le client la reconnaît pour
+/// relire le jeton et retenter, cf. client-core::auth_handshake).
+pub const ERR_AUTH_REQUIRED: &str = "auth-required";
 
 // ---------------------------------------------------------------------------
 // Journal events
@@ -64,6 +71,14 @@ pub enum EventKind {
         size: Option<u64>,
         #[serde(skip_serializing_if = "Option::is_none")]
         diff: Option<String>,
+        /// Blob du diff complet quand `diff` ne porte qu'un extrait
+        /// (diff > MAX_INLINE externalisé — un Write/Edit de gros
+        /// fichier ne doit pas produire de ligne NDJSON géante, #302).
+        #[serde(skip_serializing_if = "Option::is_none")]
+        diff_blob: Option<String>,
+        /// Taille totale du diff en octets quand il est externalisé.
+        #[serde(skip_serializing_if = "Option::is_none")]
+        diff_size: Option<u64>,
         #[serde(skip_serializing_if = "Option::is_none")]
         locations: Option<Vec<String>>,
         /// Paramètres d'appel formatés (`rawInput` ACP : commande exec,
@@ -84,6 +99,12 @@ pub enum EventKind {
         size: Option<u64>,
         #[serde(skip_serializing_if = "Option::is_none")]
         diff: Option<String>,
+        /// Blob du diff complet quand `diff` ne porte qu'un extrait —
+        /// même politique d'externalisation que ToolCall (#302).
+        #[serde(skip_serializing_if = "Option::is_none")]
+        diff_blob: Option<String>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        diff_size: Option<u64>,
     },
     /// L'agent demande la permission d'exécuter quelque chose.
     PermissionRequest {
@@ -139,6 +160,23 @@ pub enum EventKind {
         #[serde(skip_serializing_if = "Option::is_none")]
         currency: Option<String>,
     },
+    /// Étapes de la tâche publiées par l'agent (session_set_steps) :
+    /// remplacement complet de la liste — l'event porte l'état entier
+    /// pour que le client reconstruise sans replay. Persistée dans
+    /// steps.json (sidecar) et relue par session_info (`steps`).
+    Steps {
+        steps: Vec<SessionStep>,
+    },
+    /// La file de prompts a muté : enqueue, pop de livraison,
+    /// ré-enfilement sur échec, edit/drop/promote/clear, steer.
+    /// Signal léger SANS payload — le client recharge la file via
+    /// `queue_list`. Les transitions d'état ne suffisent pas : un pop
+    /// suivi d'un nouveau tour peut ne produire aucun status_changed
+    /// visible → le bandeau de file restait affiché pendant la
+    /// livraison (#403). Journalisé (rejoué au subscribe → resync
+    /// gratuit à la reconnexion) ; l'heuristique sysline côté client
+    /// reste en repli pour les vieux démons.
+    QueueChanged {},
     /// État du run : idle | working | waiting_input | dead
     StatusChanged {
         state: String,
@@ -169,6 +207,18 @@ pub enum EventKind {
     /// terminal, jamais journalisé : poussé sur le flux juste avant
     /// fermeture pour prévenir les clients abonnés.
     SessionDeleted {},
+    /// Fin d'un session/load « refill » (skip_replay=false — fork,
+    /// rebind : le journal est reconstruit depuis
+    /// l'historique rejoué). Les events rejoués ont été journalisés
+    /// mais volontairement PAS broadcastés un par un (#300) — ce
+    /// marqueur terminal dit aux clients abonnés de recharger la
+    /// queue du journal plutôt que le DOM n'a vu que les syslines
+    /// de progression. Journalisé (seq stable, visible dans le
+    /// paging) ; `events` = updates session/update vues pendant le
+    /// load.
+    HistoryReplayed {
+        events: u64,
+    },
 }
 
 impl EventKind {
@@ -188,12 +238,15 @@ impl EventKind {
             Self::CommandsAvailable { .. } => "commands_available",
             Self::ConfigOptions { .. } => "config_options",
             Self::UsageUpdate { .. } => "usage_update",
+            Self::Steps { .. } => "steps",
+            Self::QueueChanged {} => "queue_changed",
             Self::StatusChanged { .. } => "status_changed",
             Self::Error { .. } => "error",
             Self::System { .. } => "system",
             Self::PeerMessage { .. } => "peer_message",
             Self::SessionCleared {} => "session_cleared",
             Self::SessionDeleted {} => "session_deleted",
+            Self::HistoryReplayed { .. } => "history_replayed",
         }
     }
 
@@ -219,7 +272,9 @@ impl EventKind {
                 to_title,
                 text,
                 ..
-            } => joined([Some(from_title), Some(to_title), Some(text)].map(|o| o.map(String::as_str))),
+            } => joined(
+                [Some(from_title), Some(to_title), Some(text)].map(|o| o.map(String::as_str)),
+            ),
             Self::ToolCall {
                 title,
                 kind,
@@ -262,13 +317,20 @@ impl EventKind {
                 .map(|c| format!("{} {}", c.name(), c.description()))
                 .collect::<Vec<_>>()
                 .join("\n"),
+            Self::Steps { steps } => steps
+                .iter()
+                .map(|s| format!("{} {}", s.status.as_str(), s.name))
+                .collect::<Vec<_>>()
+                .join("\n"),
             Self::ConfigOptions { .. }
             | Self::UsageUpdate { .. }
+            | Self::QueueChanged {}
             | Self::ModeChanged { .. }
             | Self::StatusChanged { .. }
             | Self::PermissionResolved { .. }
             | Self::SessionCleared {}
-            | Self::SessionDeleted {} => String::new(),
+            | Self::SessionDeleted {}
+            | Self::HistoryReplayed { .. } => String::new(),
         }
     }
 }
@@ -358,10 +420,14 @@ pub struct AgentCaps {
     /// Horodatage ISO de la dernière moisson.
     #[serde(default)]
     pub updated_at: String,
-    /// Modes ACP (`modes.availableModes` : id→`value`, name).
+    /// Modes ACP (`modes.availableModes` : id→`value`, name — ∪
+    /// `configOptions` id|category « mode » : certains agents n'annoncent
+    /// leurs modes que par configOption).
     #[serde(default)]
     pub modes: Vec<ConfigOpt>,
-    /// Modèles ACP (`models.availableModels` : modelId→`value`, name).
+    /// Modèles ACP (`models.availableModels` : modelId→`value`, name —
+    /// ∪ `configOptions` id|category « model » : codex/devin n'annoncent
+    /// leurs modèles que par configOption, jamais availableModels).
     #[serde(default)]
     pub models: Vec<ConfigOpt>,
     /// Options de config dynamiques (extension `config_option_update` —
@@ -399,6 +465,41 @@ pub struct ExtraModel {
 }
 
 // ---------------------------------------------------------------------------
+// Étapes de tâche (skill ac-steps / session_set_steps)
+// ---------------------------------------------------------------------------
+
+/// Statut d'une étape — vocabulaire minimal voulu (pas de sous-tâches,
+/// pas de descriptions) : todo | in_progress | done | abandoned.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum StepStatus {
+    Todo,
+    InProgress,
+    Done,
+    Abandoned,
+}
+
+impl StepStatus {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Self::Todo => "todo",
+            Self::InProgress => "in_progress",
+            Self::Done => "done",
+            Self::Abandoned => "abandoned",
+        }
+    }
+}
+
+/// Une étape de la liste publiée par l'agent : nom court + statut.
+/// La liste est remplacée ENTIÈRE à chaque `session_set_steps` (état
+/// borné côté démon, ~100 étapes max).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct SessionStep {
+    pub name: String,
+    pub status: StepStatus,
+}
+
+// ---------------------------------------------------------------------------
 // Métadonnées de session (meta.json)
 // ---------------------------------------------------------------------------
 
@@ -408,6 +509,15 @@ pub struct SessionMeta {
     pub agent: String,
     pub title: String,
     pub cwd: String,
+    /// Cwd « effectif » déclaré par l'agent (`session_set_cwd` /
+    /// `acctl cwd`) — typiquement le worktree dédié d'un worker
+    /// backlog, différent du cwd de spawn (`cwd`). Consommé par
+    /// term_open avec repli sur `cwd` si absent ou invalide ;
+    /// jamais utilisé pour borner les outils fichier (le workspace
+    /// déclaré reste `cwd`). Additif — None sur les meta.json
+    /// écrits avant le champ.
+    #[serde(default)]
+    pub reported_cwd: Option<String>,
     pub created_at: String,
     /// ID de session natif côté agent (pour session/load ou -r)
     #[serde(default)]
@@ -505,8 +615,11 @@ pub struct SessionMeta {
     #[serde(default)]
     pub context_size: Option<u64>,
     /// Dernier échec de tour session/prompt (état "error") — kind :
-    /// rate_limit | model | auth | other. Effacé au premier tour
-    /// réussi ou reset de cycle (spawn, /clear, set_model…).
+    /// rate_limit | quota | model | auth | other. `rate_limit` =
+    /// throttle transitoire à reprise auto ; `quota` = forfait/compte
+    /// épuisé, bloqué sans retry jusqu'à action humaine. Effacé au
+    /// premier tour réussi ou reset de cycle (spawn, /clear,
+    /// set_model…).
     #[serde(default)]
     pub last_error: Option<LastError>,
     /// Détail du waiter ac-wait — présent seulement quand `state` est
@@ -514,6 +627,13 @@ pub struct SessionMeta {
     /// jamais persisté).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub wait: Option<WaitInfo>,
+    /// Horodatage (epoch secondes UTC) du dernier changement d'état
+    /// persisté — posé à la création puis par chaque transition
+    /// (`set_state`, reconcile au boot) ; le client en tire l'âge
+    /// « asleep depuis … » (#383). None sur les meta.json écrits
+    /// avant l'introduction du champ (additif — pas de bump (sync)).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub state_since: Option<i64>,
 }
 
 /// Détail du waiter ac-wait vivant qui justifie l'état `wait` — le
@@ -537,15 +657,17 @@ pub struct WaitInfo {
 pub struct LastError {
     /// Message d'erreur brut (tronqué à la pose).
     pub message: String,
-    /// Classification : rate_limit | model | auth | other.
+    /// Classification : rate_limit | quota | model | auth | other.
     pub kind: String,
     /// Horodatage du premier échec de la série.
     pub at: String,
     /// Échecs consécutifs du même kind.
     pub count: u32,
     /// Retry programmé pour `rate_limit` (epoch secondes UTC) — calé
-    /// sur l'échéance annoncée par le provider quand le message la
-    /// porte, sinon now + backoff. None = pas de retry automatique.
+    /// sur l'échéance de reset annoncée par le provider quand le
+    /// message la porte (fenêtre de quota quotidienne incluse),
+    /// sinon now + backoff. None = pas de retry automatique
+    /// (quota/model/auth/other).
     #[serde(default)]
     pub retry_at: Option<i64>,
 }
@@ -659,16 +781,117 @@ pub const PR_UNRESOLVED_AFTER: u32 = 3;
 // Protocole client -> daemon : { "id": n, "req": "...", ... }
 // ---------------------------------------------------------------------------
 
+/// Niveau de protocole annoncé via `ClientIdentity.proto` : 1 = le
+/// client connaît le cap de frame `MAX_FRAME_BYTES` — il émet les
+/// variantes paginées/chunkées et son lecteur tolère les frames
+/// bornées. Le démon n'applique le cap strict qu'aux connexions
+/// déclarant ce niveau ; en dessous (absent ou plus vieux), un plafond
+/// legacy élargi laisse passer les frames pré-cap des vieux clients
+/// (item #421 — fenêtre de versions mixtes).
+pub const CLIENT_PROTO_FRAME_CAP: u32 = 1;
+
+/// Niveau 2 : en plus du cap de frame, le client sait fusionner les
+/// catalogues élidés — `session_info` ne porte plus
+/// `available_commands`/`config_options`/`available_models`/
+/// `advisor_models` (champs quasi statiques par agent, ~40-80 Ko par
+/// session qui faisaient explosser chaque frame, #421) et les
+/// récupère via `session_catalogs` à l'ouverture. En dessous, le
+/// démon garde les catalogues dans `session_info` (comportement
+/// d'avant la séparation).
+pub const CLIENT_PROTO_CATALOGS: u32 = 2;
+
+/// Identité non sensible du client, transportée dans l'enveloppe
+/// `Request.client` : kind (`desktop`/`android`/`web`/`acctl`/…),
+/// version réellement buildée et plateforme/OS. Additive — les vieux
+/// pairs ignorent le champ et les clients anciens arrivent avec `None`
+/// (journalisé `unknown`). Jamais de secret ici.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ClientIdentity {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub kind: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub version: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub platform: Option<String>,
+    /// Niveau de protocole du client (voir `CLIENT_PROTO_FRAME_CAP`) —
+    /// fixés par le code fil (client-core, acctl, pont WS), pas par
+    /// l'appelant : il décrit ce que le pair sait faire sur le wire.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub proto: Option<u32>,
+}
+
+impl ClientIdentity {
+    pub fn is_empty(&self) -> bool {
+        self.kind.is_none()
+            && self.version.is_none()
+            && self.platform.is_none()
+            && self.proto.is_none()
+    }
+
+    /// Copie assainie pour les logs : ASCII borné, pas de contrôle ni
+    /// d'espace (une valeur cliente ne doit pas casser ni injecter de
+    /// lignes dans daemon.log). Tronquée à 64 caractères.
+    pub fn sanitized(&self) -> Self {
+        fn clean(v: &Option<String>) -> Option<String> {
+            let s = v.as_deref()?;
+            let out: String = s
+                .chars()
+                .filter(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-' | '+' | ':'))
+                .take(64)
+                .collect();
+            (!out.is_empty()).then_some(out)
+        }
+        Self {
+            kind: clean(&self.kind),
+            version: clean(&self.version),
+            platform: clean(&self.platform),
+            // Niveau numérique — pas de texte à assainir, borné pour
+            // qu'une valeur délirante ne demande pas de migration.
+            proto: self.proto.map(|p| p.min(999)),
+        }
+    }
+
+    /// Libellé stable `client=<kind> v<version> os=<platform>` —
+    /// `unknown` par champ absent (vieux client ou transport sans
+    /// métadonnée).
+    pub fn describe(&self) -> String {
+        format!(
+            "client={} v{} os={}",
+            self.kind.as_deref().unwrap_or("unknown"),
+            self.version.as_deref().unwrap_or("unknown"),
+            self.platform.as_deref().unwrap_or("unknown")
+        )
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Request {
     pub id: u64,
     #[serde(flatten)]
     pub req: ReqKind,
+    /// Identité client (voir `ClientIdentity`) — lue par le démon pour
+    /// corréler les connexions dans ses logs. Sur TCP elle est portée
+    /// par la ligne `auth` d'ouverture ; sur Unix/acctl par la première
+    /// requête qui la porte. Absente chez les clients anciens.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub client: Option<ClientIdentity>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "req", rename_all = "snake_case")]
 pub enum ReqKind {
+    /// Authentifie une connexion TCP (loopback ≠ par-utilisateur : un
+    /// autre utilisateur local ou un tunnel `ssh -L` atteint le port
+    /// bind_tcp). Exigée en PREMIÈRE ligne non vide de toute connexion
+    /// TCP, sous 10 s ; le serveur la traite dans la couche connexion
+    /// (jamais dispatchée aux handlers) et compare le jeton en temps
+    /// constant — `daemon.token` à la racine du démon, mode 0600.
+    /// Les conns Unix et le pont WebSocket (auth `web.token` + Origin)
+    /// n'envoient jamais cette requête. Compat : un vieux démon répond
+    /// « unknown variant auth » → le client repasse en mode pré-auth.
+    Auth {
+        token: String,
+    },
     /// Crée une session et démarre l'agent.
     NewSession {
         agent: String,
@@ -698,19 +921,31 @@ pub enum ReqKind {
     },
     /// Reprend une session existante (respawn agent + session/load).
     /// native_id : reprendre une AUTRE session native de l'agent.
+    /// fresh : abandonner le contexte natif et repartir en session/new
+    /// (journal local conservé) — issue explicite quand le replay d'une
+    /// très longue session native est trop long ou voué à l'échec
+    /// (« resume --fresh », bouton client pendant le chargement).
+    /// Ignoré par les démons anciens (dégradation douce : resume
+    /// normal sur le contexte natif).
     ResumeSession {
         session: String,
         #[serde(default)]
         native_id: Option<String>,
+        #[serde(default)]
+        fresh: bool,
     },
     /// Liste les sessions natives de l'agent (ACP session/list) via une
     /// session vivante de cet agent.
-    ListNativeSessions { session: String },
+    ListNativeSessions {
+        session: String,
+    },
     /// Fork la session native (pas de méthode ACP — on pilote le TUI de
     /// l'agent dans un PTY : `devin -r` + /fork), puis attache la session
     /// forkée dans une nouvelle session AgentControl (même groupe, titre
     /// suffixé "_fork"). La source est libérée puis ré-ouverte.
-    ForkSession { session: String },
+    ForkSession {
+        session: String,
+    },
     /// Attache une session native de l'agent (créée hors AgentControl) :
     /// respawn + session/load sur l'ID natif fourni.
     AttachSession {
@@ -740,12 +975,16 @@ pub enum ReqKind {
     /// Coûts catalogue des modèles d'un profil agent (sonde provider
     /// type `devin models`, cache côté démon) — {"models": {id: {label,
     /// detail}}}. Map vide quand le provider n'expose pas de coût.
-    ModelCosts { agent: String },
+    ModelCosts {
+        agent: String,
+    },
     /// Catalogue complet des modèles d'un profil agent (clés
     /// `catalogue_cmd`/`model_override_cmd` de `[agents.*]`) —
     /// {"models": [{value, label}]} ; vide quand le profil n'a pas de
     /// commande catalogue ou si la sonde échoue.
-    ModelCatalog { agent: String },
+    ModelCatalog {
+        agent: String,
+    },
     Send {
         session: String,
         text: String,
@@ -818,8 +1057,8 @@ pub enum ReqKind {
     /// offset+delete_len) — `delete_len` est clampé à la fin du fichier
     /// (u64::MAX = « remplacer tout »). `if_mtime_ms` : garde
     /// anti-écrasement — la mtime disque doit égaler celle lue par le
-    /// client, sinon erreur préfixée "conflit: <mtime_ms>" (fichier
-    /// supprimé entre-temps → conflit aussi). Écriture atomique
+    /// client, sinon erreur préfixée "conflict: <mtime_ms>" (fichier
+    /// supprimé entre-temps → conflict aussi). Écriture atomique
     /// (.part + rename, mode unix préservé). Réponse
     /// {path, size, mtime_ms} — la nouvelle mtime réarme la garde.
     WriteFile {
@@ -909,18 +1148,40 @@ pub enum ReqKind {
         path: Option<String>,
     },
     /// Gestion de la file de prompts (index = position dans la file).
-    QueueList { session: String },
-    QueueEdit { session: String, index: u64, text: String },
-    QueueDrop { session: String, index: u64 },
+    QueueList {
+        session: String,
+    },
+    QueueEdit {
+        session: String,
+        index: u64,
+        text: String,
+    },
+    QueueDrop {
+        session: String,
+        index: u64,
+    },
     /// Tête de file + annulation du tour courant = envoi forcé.
-    QueuePromote { session: String, index: u64 },
+    QueuePromote {
+        session: String,
+        index: u64,
+    },
     /// Retire l'entrée `index` de la file et tente de l'injecter en
     /// steer dans le tour en cours (session/prompt concurrent, SANS
     /// annuler le tour — ≠ QueuePromote). Refus ou impossibilité →
     /// l'entrée est remise à sa position. Réponse {delivered, reason?,
     /// queue} — delivered : "steer" | "sent" | "requeued" | "held" |
     /// "gone".
-    QueueSteer { session: String, index: u64 },
+    QueueSteer {
+        session: String,
+        index: u64,
+    },
+    /// Vide toute la file d'un coup — atomique côté démon (pas de
+    /// course avec un enqueue concurrent, contrairement à une boucle
+    /// queue_drop côté client). Ne touche JAMAIS au tour en cours ni
+    /// aux retenues : file uniquement. Réponse {cleared, queue}.
+    QueueClear {
+        session: String,
+    },
     /// Page d'historique : les `limit` événements avant `before_seq`
     /// (before_seq absent ou 0 = depuis la fin), ou — si `after_seq` est
     /// fourni — les `limit` événements après `after_seq` en ordre croissant
@@ -992,7 +1253,17 @@ pub enum ReqKind {
         session: String,
     },
     /// Meta + demandes en attente + état détaillé (pour reconnect UI).
+    /// Pour les clients `proto >= CLIENT_PROTO_CATALOGS`, `meta` est
+    /// élidé de ses catalogues (marqueur `catalogs_split`) — les
+    /// récupérer via `SessionCatalogs`.
     SessionInfo {
+        session: String,
+    },
+    /// Catalogues élidés de `session_info` (commandes slash, options
+    /// de config, modèles, advisors) — endpoint dédié pour que la
+    /// frame reste sous le cap (#421). Additif : les vieux démons
+    /// répondent « unknown variant ».
+    SessionCatalogs {
         session: String,
     },
     SetMode {
@@ -1015,17 +1286,50 @@ pub enum ReqKind {
         config_id: String,
         value: String,
     },
+    /// Remplace la liste d'étapes de la tâche de la session (publiée
+    /// par l'agent via `acctl steps set`, skill ac-steps) : nom +
+    /// statut ∈ todo|in_progress|done|abandoned, ≤ ~100 étapes, liste
+    /// entière à chaque appel (idempotent — l'agent garde sa liste et
+    /// repousse tout). Persistée dans steps.json (sidecar, pattern
+    /// pinned.json) et journalisée en event `steps` (live update +
+    /// reconstruction à l'ouverture) — relue par session_info
+    /// (`steps`).
+    /// Réponse : `{steps: [..]}` — la liste normalisée stockée.
+    /// Extension additive : démons anciens → erreur « req inconnue ».
+    SessionSetSteps {
+        session: String,
+        steps: Vec<SessionStep>,
+    },
+    /// Déclare le cwd « effectif » de la session (skill/outillage
+    /// agent, `acctl cwd`) — typiquement le worktree dédié dans
+    /// lequel l'agent travaille réellement alors que `meta.cwd` reste
+    /// le workspace de spawn. Persisté dans meta.json
+    /// (`reported_cwd`) ; `cwd: None` efface la déclaration.
+    /// Consommé par term_open (repli sur `cwd` si absent/invalide) —
+    /// les outils fichier restent bornés à `meta.cwd`.
+    /// Réponse : `{cwd: <chemin|null>}` — la valeur stockée.
+    /// Extension additive : démons anciens → erreur « req inconnue ».
+    SessionSetCwd {
+        session: String,
+        cwd: Option<String>,
+    },
     /// Tue l'agent et supprime la session + ses fichiers (journal/blobs).
-    DeleteSession { session: String },
+    DeleteSession {
+        session: String,
+    },
     /// /clear — vide le journal et repart sur une session native neuve
     /// (session/new), même session AgentControl (id, titre, groupe, cwd).
-    ClearSession { session: String },
+    ClearSession {
+        session: String,
+    },
     /// Endort la session : le process agent est libéré mais la session
     /// native (et le journal) sont conservés — état persisté "asleep".
     /// Le prochain prompt (user ou peer) la réveille via session/load ;
     /// un resume explicite la réveille aussi. ≠ KillSession (crash-like :
     /// "dead" + pas de réveil implicite sur envoi user).
-    SleepSession { session: String },
+    SleepSession {
+        session: String,
+    },
     /// Renomme la session (meta local + session/rename chez l'agent si dispo).
     RenameSession {
         session: String,
@@ -1094,6 +1398,32 @@ pub enum ReqKind {
         #[serde(default)]
         session: Option<String>,
     },
+    /// Variante paginée de PrList — même motif que ListSessionsPage :
+    /// le registre complet dépassait 1,9 Mo en une seule ligne NDJSON
+    /// sur les grosses instances, ce qui saturait le lien et déclenchait
+    /// des retry storms (item #367). Réponse
+    /// `{"prs": [...], "next_offset": n|null, "total": t, "version": v}`
+    /// ; `if_version` = version d'un fetch précédent → `{"unchanged":
+    /// true}` quand rien n'a bougé (registre + reviews natives). Requête
+    /// inconnue des vieux démons (`parse: unknown variant`) → le client
+    /// retombe sur PrList (réponse unique).
+    PrListPage {
+        #[serde(default)]
+        session: Option<String>,
+        /// Taille de page indicative (défaut côté démon : 50, plafond
+        /// 200) — la page est aussi bornée en octets (~48 Kio) pour
+        /// rester sous le cap de frame protocole (#415) quelle que
+        /// soit la taille des entrées.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        limit: Option<u32>,
+        /// Décalage dans la liste (plus récent d'abord).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        offset: Option<u64>,
+        /// `version` renvoyée par un fetch précédent — inchangée →
+        /// réponse `{"unchanged": true}` sans sérialiser les entrées.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        if_version: Option<String>,
+    },
     /// Upsert manuel d'une entrée (champs Some écrasent, None conservent —
     /// `session` requis pour une entrée nouvelle). Prime sur `via: detected`.
     /// `forge`/`host`/`change_id`/`url` adressent les forges non-GitHub
@@ -1160,12 +1490,20 @@ pub enum ReqKind {
     /// last_exit/description/source.
     ListComponents,
     /// Spec complète + état détaillé d'un composant.
-    ComponentInfo { name: String },
+    ComponentInfo {
+        name: String,
+    },
     /// Cycle de vie — `process` managés seulement : internal/external/
     /// tool sont refusés (pas de process à piloter). Réponse {name,state}.
-    ComponentStart { name: String },
-    ComponentStop { name: String },
-    ComponentRestart { name: String },
+    ComponentStart {
+        name: String,
+    },
+    ComponentStop {
+        name: String,
+    },
+    ComponentRestart {
+        name: String,
+    },
     /// Tail paginé du log `<root>/components/<name>.log` : `offset`
     /// (absent = dernière page) + `limit` (défaut 64 Kio, cap 256 Kio) →
     /// {data(b64), offset, size, truncated} (`truncated` = il reste
@@ -1189,7 +1527,9 @@ pub enum ReqKind {
     /// Retire une spec déclarée (un `process` vivant est arrêté
     /// proprement d'abord). Les `internal`, déclarés en code, sont
     /// inatteignables → « composant inconnu ».
-    ComponentRemove { name: String },
+    ComponentRemove {
+        name: String,
+    },
     /// Catalogue embarqué (§2.5) : métadonnées + `installed`/`version`
     /// détectés + `latest_version`/`latest_notes` upstream — cache
     /// ~5 min, `refresh:true` force le refetch ; échec réseau → champs
@@ -1224,9 +1564,22 @@ pub enum ReqKind {
     /// `spec.queries[query]` en argv direct, jamais de shell (le
     /// composant expose ses données auditées : ex.
     /// `agentbacklog --list --json`). Réponse :
-    /// `{code, data(b64), size, truncated, stderr?(b64)}` ; absent =
-    /// composant ou query inconnue → erreur.
-    ComponentQuery { name: String, query: String },
+    /// `{code, data(b64), offset, size, next_offset, truncated,
+    /// stderr?(b64)}` ; absent = composant ou query inconnue → erreur.
+    /// La sortie est paginée en tranches bornées (`offset`/`limit`,
+    /// chunk ~40 Kio) : au-delà de `QUERY_MAX` côté démon le stdout
+    /// reste tronqué (`truncated: true`, `next_offset: null`).
+    ComponentQuery {
+        name: String,
+        query: String,
+        /// Fenêtre de stdout à renvoyer (défaut 0).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        offset: Option<u64>,
+        /// Taille de tranche (défaut et plafond côté démon : ~40 Kio —
+        /// une frame NDJSON reste sous le cap protocole #415).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        limit: Option<u64>,
+    },
     /// Token de vue plugin éphémère (option B — vue en iframe
     /// sandboxée servie par le démon) : émis pour `name`, TTL ~5 min,
     /// scopé au composant, exigé par la route HTTP `/plugin/<name>/`
@@ -1235,14 +1588,18 @@ pub enum ReqKind {
     /// déclarer une vue (`spec.view_dir` ou convention
     /// `components/<name>/web/`). Réponse :
     /// `{component, token, ttl_s}`.
-    PluginViewToken { name: String },
+    PluginViewToken {
+        name: String,
+    },
     /// Bascule à chaud l'orchestrateur backlog natif (composant interne
     /// `backlog-orchestrator`, section `[backlog_orchestrator]` de
     /// config.toml pour l'activation par défaut) — bascule runtime
     /// seulement, la config n'est pas réécrite. Réponse :
     /// `{enabled, status}` — status = instantané exposé aussi dans
     /// `ListComponents`/`ComponentInfo`.
-    OrchestratorSet { enabled: bool },
+    OrchestratorSet {
+        enabled: bool,
+    },
     /// Lecture/édition à chaud de la config de l'orchestrateur backlog.
     /// `patch` absent = get → `{config, status}` ; `patch` présent =
     /// merge partiel validé par champ (clés = celles de
@@ -1267,7 +1624,9 @@ pub enum ReqKind {
     /// `orchestrator.workspaces` dans le status). Idempotent : un
     /// Manager vivant pour ce repo est renvoyé tel quel. Réponse :
     /// `{session, repo, cwd, title, existing}`.
-    ManagerSpawn { repo: String },
+    ManagerSpawn {
+        repo: String,
+    },
     /// Métriques backlog : série temporelle échantillonnée par le tick
     /// de l'orchestrateur natif (`~/.agentbacklog/metrics.jsonl`) +
     /// agrégats calculés à la volée sur les timestamps des items
@@ -1306,7 +1665,8 @@ pub enum ReqKind {
     /// client (ex. "0.5.0" → tag v0.5.0 — jamais « latest » : le démon
     /// doit coller à la version du client, pas la dépasser). Le démon
     /// télécharge `agentcontrol-server-<arch>-linux.tar.gz`, remplace
-    /// son binaire (rename atomique) puis sort pour être relancé par
+    /// ses binaires (démon + adaptateurs `acp-*`, rename atomique)
+    /// puis sort pour être relancé par
     /// son superviseur — le marqueur pid conservé déclenche la reprise
     /// auto des sessions au boot. Réponse : `{updated, path,
     /// restarting}` — `restarting:false` = binaire remplacé mais aucun
@@ -1314,7 +1674,35 @@ pub enum ReqKind {
     /// (acctl sans arg) résout la dernière release publiée ; si elle
     /// n'est pas plus récente que le binaire courant, réponse
     /// `{noop: true, version, current, restarting:false}` sans update.
-    UpdateDaemon { version: String },
+    UpdateDaemon {
+        version: String,
+    },
+    /// Rollback du démon vers un binaire MIS EN CACHE par les updates
+    /// précédentes (`agentcontrol-versions/<ver>/` à côté de l'exe —
+    /// les N dernières versions sont conservées, ~3). Zéro réseau :
+    /// la remise en place est un rename atomique puis la même sortie
+    /// supervisée que `update_daemon`. `version` absent/vide = la
+    /// plus récente version cachée STRICTEMENT inférieure à la
+    /// courante ; une version demandée absente du cache → erreur
+    /// listant les versions disponibles (pour une version jamais
+    /// vue localement, `update_daemon` avec son tag explicite reste
+    /// le chemin — il télécharge la release publiée). Réponse :
+    /// `{rolled_back, path, restarting}`. Extension additive : démons
+    /// anciens → erreur « req inconnue ».
+    RollbackDaemon {
+        #[serde(default)]
+        version: Option<String>,
+    },
+    /// Régénère `daemon.token` (32 octets aléatoires, écriture atomique
+    /// mode 0600) et révoque les connexions TCP ouvertes — elles
+    /// devront se ré-authentifier avec le nouveau jeton. Réservé aux
+    /// connexions déjà authentifiées (socket Unix — pas d'auth — ou
+    /// TCP authentifiée) : un appelant non authentifié ne peut jamais
+    /// atteindre ce handler, la conn TCP est refermée avant le dispatch.
+    /// Réponse `{rotated:true}` — le jeton lui-même n'est JAMAIS
+    /// renvoyé par RPC (il se lit dans le fichier, 0600, côté admin).
+    /// Extension additive : démons anciens → erreur « req inconnue ».
+    TokenRotate,
     /// Moissonne les capacités d'un profil agent par un spawn jetable
     /// (initialize + session/new dans un cwd scratch, drain bref des
     /// notifications, kill) puis met à jour le cache `agent_caps.json`
@@ -1323,7 +1711,23 @@ pub enum ReqKind {
     /// (bouton refresh du client), jamais en boucle. Réponse :
     /// `{agent, caps, sessions:[ids rafraîchis]}`. Extension additive :
     /// démons anciens → erreur « req inconnue ».
-    RefreshAgentCaps { agent: String },
+    RefreshAgentCaps {
+        agent: String,
+    },
+    /// Provisionne l'adaptateur ACP d'un agent du registre
+    /// (agents_auto) côté démon — exécute les commandes d'installation
+    /// déclarées (`npm i -g …`, dans le HOME de l'utilisateur, jamais
+    /// de sudo, timeout borné ; `unavailable.installable` de
+    /// list_agents annonce la capacité). Déclenché par l'utilisateur
+    /// (bouton « installer » du dialogue nouvelle session,
+    /// `acctl agents install <id>`). No-op `{already:true}` quand un
+    /// adaptateur est déjà résolvable ; les candidates sont essayées
+    /// dans l'ordre jusqu'à ce qu'un binaire du profil resolve.
+    /// Réponse : `{agent, installed, already?, command?, resolved?}`.
+    /// Extension additive : démons anciens → erreur « req inconnue ».
+    InstallAgentAdapter {
+        agent: String,
+    },
     /// Verdict de review de PR rendu en A2A par la session reviewer
     /// (pont MCP `agentcontrol_report_verdict`) : push direct au démon,
     /// qui poste lui-même le commentaire GitHub — la sortie de review
@@ -1354,6 +1758,117 @@ pub enum ReqKind {
         repo: String,
         pr: u64,
     },
+    /// Demande de revue LOCALE générique (file `review-queue` du
+    /// démon — indépendante du pipeline `/mr review`/PR) : un agent
+    /// (ou l'utilisateur via `acctl review request`) demande la revue
+    /// d'une branche ou d'un diff à cheval sur plusieurs dépôts
+    /// locaux. `session` = demandeur A2A (None = utilisateur/acctl →
+    /// pas de notification du résultat) ; `repos` = checkout(s)
+    /// locaux `{path, branch?, base?}` — `branch` vide = branche
+    /// courante du checkout, `base` vide = base par défaut du
+    /// reviewer. La file gère session-par-thread (réutilisée entre
+    /// rounds), compact-first, slot sémaphore et reaper forge.
+    /// Extension additive : démons anciens → erreur « req inconnue ».
+    ReviewQueueRequest {
+        #[serde(default)]
+        session: Option<String>,
+        repos: Vec<ReviewRepoSpec>,
+        #[serde(default)]
+        instructions: Option<String>,
+    },
+    /// État de la file de reviews locales : threads (session reviewer
+    /// par couple [repo,branche] canonique), requêtes et configuration
+    /// effective — lecture seule, pour `acctl review status` et le
+    /// futur panneau client. Extension additive : démons anciens →
+    /// erreur « req inconnue ».
+    ReviewQueueStatus {},
+    /// Santé d'auth d'un profil agent sur l'hôte du démon : sonde la
+    /// commande de statut du driver (`claude auth status --json`,
+    /// `codex login status`…) avec un timeout borné. Réponse :
+    /// `{agent, supported, tool?, logged_in?, detail?, manual?,
+    /// checked_at}` — `supported:false` + `manual` quand aucun driver
+    /// ne pilote ce CLI (repli : la commande exacte à taper dans le
+    /// terminal intégré). `logged_in` null = sonde muette (CLI absent
+    /// ou sortie imprévisible). Jamais de secret dans la réponse.
+    /// Extension additive : démons anciens → erreur « req inconnue ».
+    AuthAgentStatus {
+        agent: String,
+    },
+    /// Démarre un flux de login guidé pour un profil agent (item #402)
+    /// — le credential vit sur l'hôte du démon, strictement comme un
+    /// login manuel. Réponse immédiate : `{auth, agent, supported,
+    /// mode?, manual?}` — `supported:false` = rien de pilotable, le
+    /// client affiche `manual`. Ensuite le flux pousse des frames
+    /// `{push:"auth_event", auth, kind, …}` sur la connexion
+    /// demandeuse : `output` (ligne stdout/stderr assainie), `url`
+    /// (URL OAuth à ouvrir côté client), `prompt` (saisie attendue :
+    /// `code`|`api_key`), `state` (`done`|`failed`|`cancelled`,
+    /// `detail?`). `method` optionnel : "oauth" | "api_key" (pilote
+    /// le choix quand le driver expose plusieurs voies — codex).
+    /// Un seul flux vivant par agent : un second start répond
+    /// `already_running` avec l'id du flux existant.
+    /// Extension additive : démons anciens → erreur « req inconnue ».
+    AuthAgentLogin {
+        agent: String,
+        #[serde(default)]
+        method: Option<String>,
+    },
+    /// Soumet une saisie au flux d'auth (`auth` = id du start). Pour
+    /// claude : le code OAuth collé depuis le navigateur ; pour codex
+    /// : la clé API. La valeur n'est JAMAIS journalisée (ni journal
+    /// session, ni log démon) — elle part directement sur le stdin du
+    /// process de login. Réponse `{state}` = état après soumission.
+    /// Extension additive : démons anciens → erreur « req inconnue ».
+    AuthAgentInput {
+        auth: String,
+        input: String,
+    },
+    /// Instantané d'un flux d'auth (reconnexion / sondage) :
+    /// `{auth, agent, state, url?, prompt?, detail?, manual?}`.
+    /// Extension additive : démons anciens → erreur « req inconnue ».
+    AuthAgentGet {
+        auth: String,
+    },
+    /// Annule un flux d'auth (tue le process de login). Réponse
+    /// `{ok}`. Extension additive : démons anciens → erreur
+    /// « req inconnue ».
+    AuthAgentCancel {
+        auth: String,
+    },
+    /// Lecture/édition à chaud de la config `review_queue`
+    /// (section `[review_queue]` de config.toml — même mécanique que
+    /// `OrchestratorConfig`) : `patch` absent = get → `{config,
+    /// status}` ; `patch` présent = merge validé puis section
+    /// réécrite (survit aux redémarrages) → `{config, applied,
+    /// persisted, status}`. Extension additive : démons anciens →
+    /// erreur « req inconnue ».
+    ReviewQueueConfig {
+        #[serde(default)]
+        patch: Option<std::collections::BTreeMap<String, serde_json::Value>>,
+    },
+    /// Force une passe du reaper de la file de reviews locales
+    /// (suppression des sessions reviewer dont les MR/PR sont clos
+    /// ou dont l'idle dépasse le TTL) — le tick périodique fait la
+    /// même chose ; RPC = déclenchement manuel / test. Réponse :
+    /// `{reaped: [thread_id…], checked}`.
+    ReviewQueueReap {},
+}
+
+/// Un dépôt local visé par une revue de la file `review-queue` :
+/// checkout + branche relue + base de diff optionnelle.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct ReviewRepoSpec {
+    /// Chemin absolu (ou `~`/`$VAR` — expansé côté démon) du
+    /// checkout git à reviewer.
+    pub path: String,
+    /// Branche à reviewer — vide/absent = branche courante du
+    /// checkout (`git rev-parse --abbrev-ref HEAD`).
+    #[serde(default)]
+    pub branch: Option<String>,
+    /// Base du diff — vide/absent = base par défaut du reviewer
+    /// (`origin/HEAD` quand il résout).
+    #[serde(default)]
+    pub base: Option<String>,
 }
 
 impl ReqKind {
@@ -1361,6 +1876,7 @@ impl ReqKind {
     /// (qui peut contenir des prompts/texte volumineux ou sensibles).
     pub fn kind_name(&self) -> &'static str {
         match self {
+            Self::Auth { .. } => "auth",
             Self::NewSession { .. } => "new_session",
             Self::ResumeSession { .. } => "resume_session",
             Self::ListNativeSessions { .. } => "list_native_sessions",
@@ -1388,6 +1904,7 @@ impl ReqKind {
             Self::QueueDrop { .. } => "queue_drop",
             Self::QueuePromote { .. } => "queue_promote",
             Self::QueueSteer { .. } => "queue_steer",
+            Self::QueueClear { .. } => "queue_clear",
             Self::Events { .. } => "events",
             Self::SearchEvents { .. } => "search_events",
             Self::FirstPost { .. } => "first_post",
@@ -1397,10 +1914,13 @@ impl ReqKind {
             Self::Subscribe { .. } => "subscribe",
             Self::Cancel { .. } => "cancel",
             Self::SessionInfo { .. } => "session_info",
+            Self::SessionCatalogs { .. } => "session_catalogs",
             Self::SetMode { .. } => "set_mode",
             Self::SetModel { .. } => "set_model",
             Self::SetAdvisor { .. } => "set_advisor",
             Self::SetConfigOption { .. } => "set_config_option",
+            Self::SessionSetSteps { .. } => "session_set_steps",
+            Self::SessionSetCwd { .. } => "session_set_cwd",
             Self::DeleteSession { .. } => "delete_session",
             Self::ClearSession { .. } => "clear_session",
             Self::SleepSession { .. } => "sleep_session",
@@ -1414,6 +1934,7 @@ impl ReqKind {
             Self::TermResize { .. } => "term_resize",
             Self::TermClose { .. } => "term_close",
             Self::PrList { .. } => "pr_list",
+            Self::PrListPage { .. } => "pr_list_page",
             Self::PrTrack { .. } => "pr_track",
             Self::PrUntrack { .. } => "pr_untrack",
             Self::ForgeList {} => "forge_list",
@@ -1438,9 +1959,21 @@ impl ReqKind {
             Self::DaemonLogTail { .. } => "daemon_log_tail",
             Self::DaemonStatus => "daemon_status",
             Self::UpdateDaemon { .. } => "update_daemon",
+            Self::RollbackDaemon { .. } => "rollback_daemon",
+            Self::TokenRotate => "token_rotate",
             Self::RefreshAgentCaps { .. } => "refresh_agent_caps",
+            Self::InstallAgentAdapter { .. } => "install_agent_adapter",
             Self::ReviewReport { .. } => "review_report",
             Self::PrReviewRequest { .. } => "pr_review_request",
+            Self::ReviewQueueRequest { .. } => "review_queue_request",
+            Self::ReviewQueueStatus {} => "review_queue_status",
+            Self::ReviewQueueConfig { .. } => "review_queue_config",
+            Self::ReviewQueueReap {} => "review_queue_reap",
+            Self::AuthAgentStatus { .. } => "auth_agent_status",
+            Self::AuthAgentLogin { .. } => "auth_agent_login",
+            Self::AuthAgentInput { .. } => "auth_agent_input",
+            Self::AuthAgentGet { .. } => "auth_agent_get",
+            Self::AuthAgentCancel { .. } => "auth_agent_cancel",
         }
     }
 }
@@ -1450,11 +1983,12 @@ impl ReqKind {
 // ---------------------------------------------------------------------------
 
 /// Hôte implicite d'une forge — "" (entrée legacy) se résout là.
-/// Gerrit n'a pas d'hôte implicite : toujours déclaré via `[[forges]]`.
+/// Gerrit et git nu n'ont pas d'hôte implicite : toujours déclarés
+/// via `[[forges]]`.
 pub fn forge_default_host(forge: &str) -> &'static str {
     match forge_kind(forge) {
         "gitlab" => "gitlab.com",
-        "gerrit" => "",
+        "gerrit" | "git" => "",
         _ => "github.com",
     }
 }
@@ -1469,7 +2003,8 @@ pub fn forge_kind(forge: &str) -> &str {
 }
 
 /// URL canonique web d'une référence — lien d'ouverture côté client.
-/// Gerrit sans numéro : URL de recherche du Change-Id.
+/// Gerrit sans numéro : URL de recherche du Change-Id. Git nu : pas
+/// de référence forge, lien vers le projet.
 pub fn forge_url(forge: &str, host: &str, repo: &str, pr: u64, change_id: Option<&str>) -> String {
     match forge_kind(forge) {
         "gitlab" => format!("https://{host}/{repo}/-/merge_requests/{pr}"),
@@ -1480,7 +2015,20 @@ pub fn forge_url(forge: &str, host: &str, repo: &str, pr: u64, change_id: Option
                 format!("https://{host}/q/{}", change_id.unwrap_or_default())
             }
         }
+        "git" => format!("https://{host}/{repo}"),
         _ => format!("https://{host}/{repo}/pull/{pr}"),
+    }
+}
+
+/// Nom de la référence selon la forge — « PR » github, « MR » gitlab,
+/// « Change » gerrit : libellés UI (client, acctl) qui disent « PR,
+/// MR ou Change » selon l'entrée affichée.
+pub fn forge_noun(forge: &str) -> &'static str {
+    match forge_kind(forge) {
+        "gitlab" => "MR",
+        "gerrit" => "Change",
+        "git" => "Ref",
+        _ => "PR",
     }
 }
 
@@ -1494,8 +2042,7 @@ pub fn forge_badge(forge: &str, pr: u64, change_id: Option<&str>) -> String {
             if pr > 0 {
                 format!("c#{pr}")
             } else {
-                let short: String =
-                    change_id.unwrap_or("").chars().take(9).collect();
+                let short: String = change_id.unwrap_or("").chars().take(9).collect();
                 format!("c#{short}")
             }
         }
@@ -1512,6 +2059,14 @@ fn default_search_limit() -> u32 {
 fn default_blob_limit() -> u64 {
     65536
 }
+
+/// Budget dur d'une frame NDJSON sortante (réponse ou push) : au-delà,
+/// le démon la remplace par une erreur explicite ou la journalise —
+/// une ligne indivisible plus grosse monopolise le fil et affame les
+/// sondes sur les liens lents (head-of-line, item #415). Les charges
+/// utiles légitimes (fichiers, blobs, logs, pages) sont chunkées en
+/// dessous de cette borne côté handlers.
+pub const MAX_FRAME_BYTES: usize = 64 * 1024;
 
 // ---------------------------------------------------------------------------
 // Daemon -> client
@@ -1562,6 +2117,15 @@ pub fn now_iso() -> String {
     chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Millis, true)
 }
 
+/// Secondes epoch UTC courantes — pour les champs d'horodatage
+/// numériques (state_since, retry_at…).
+pub fn now_unix() -> i64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs() as i64)
+        .unwrap_or(0)
+}
+
 /// ID court type "s-a3f9c2d1".
 pub fn new_id(prefix: &str) -> String {
     use std::time::{SystemTime, UNIX_EPOCH};
@@ -1581,40 +2145,4 @@ pub fn new_id(prefix: &str) -> String {
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-
-    /// `group` sur `new_session` : présent il traverse le fil, absent il
-    /// désérialise à None (dégradation douce côté vieux clients/démons).
-    #[test]
-    fn new_session_group_wire() {
-        let req = Request {
-            id: 1,
-            req: ReqKind::NewSession {
-                agent: "devin".into(),
-                cwd: "/w".into(),
-                title: None,
-                model: None,
-                mode: None,
-                prompt: None,
-                origin: Some("component:agentreviewer".into()),
-                group: Some("AgentReviewer".into()),
-            },
-        };
-        let txt = serde_json::to_string(&req).unwrap();
-        let back: Request = serde_json::from_str(&txt).unwrap();
-        let ReqKind::NewSession { group, origin, .. } = back.req else {
-            panic!("variant inattendue");
-        };
-        assert_eq!(group.as_deref(), Some("AgentReviewer"));
-        assert_eq!(origin.as_deref(), Some("component:agentreviewer"));
-
-        // Un client ancien n'envoie pas `group` → None, pas d'erreur.
-        let legacy = r#"{"id":2,"req":"new_session","agent":"devin","cwd":"/w"}"#;
-        let back: Request = serde_json::from_str(legacy).unwrap();
-        let ReqKind::NewSession { group, .. } = back.req else {
-            panic!("variant inattendue");
-        };
-        assert!(group.is_none());
-    }
-}
+mod tests;

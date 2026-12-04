@@ -2,17 +2,19 @@
 //! l'ACP — typiquement le `/fork` de Devin (commande interne au REPL, pas
 //! de méthode `session/fork` côté `devin acp`).
 //!
-//! Stratégie : `script(1)` (util-linux) alloue le PTY, `stty` fixe la
-//! taille (sans tty parent le PTY naît en 0×0 et le TUI ne rend rien).
-//! On attend le marqueur de prompt OSC `133;A` émis par le TUI quand la
-//! saisie est prête — envoyer plus tôt perd les frappes (flush du tty au
-//! chargement de la session) — puis on tape `/fork` + Entrée et on parse
-//! l'id natif imprimé ("Run devin -r <id> to launch forked session").
+//! Stratégie : portable-pty alloue le PTY (même patron que `term.rs` —
+//! pas de `script(1)`/`stty`, donc portable Linux/macOS et sans dépendance
+//! runtime externe) et fixe la taille à 40×120 via `PtySize`. On attend le
+//! marqueur de prompt OSC `133;A` émis par le TUI quand la saisie est
+//! prête — envoyer plus tôt perd les frappes (flush du tty au chargement
+//! de la session) — puis on tape `/fork` + Entrée et on parse l'id natif
+//! imprimé ("Run devin -r <id> to launch forked session").
 
 use anyhow::{anyhow, Context, Result};
+use portable_pty::{native_pty_system, CommandBuilder, PtySize};
+use std::io::{Read, Write};
 use std::time::{Duration, Instant};
-use tokio::io::{AsyncReadExt, AsyncWriteExt};
-use tokio::process::Command;
+use tokio::sync::mpsc;
 
 /// Timeout global du fork TUI (load session + fork + réponse).
 const FORK_TOTAL_TIMEOUT: Duration = Duration::from_secs(120);
@@ -24,22 +26,44 @@ const FORK_REPLY_TIMEOUT: Duration = Duration::from_secs(45);
 /// Fork `native_id` via le TUI de l'agent ; retourne l'id natif de la
 /// session forkée. `bin` = binaire de l'agent (ex. `devin`).
 pub async fn fork_via_tui(bin: &str, cwd: &str, native_id: &str) -> Result<String> {
-    let inner = format!(
-        "stty rows 40 cols 120 >/dev/null 2>&1; exec {} -r {} --respect-workspace-trust false",
-        shq(bin),
-        shq(native_id),
-    );
-    let mut child = Command::new("script")
-        .args(["-qefc", &inner, "/dev/null"])
-        .current_dir(cwd)
-        .stdin(std::process::Stdio::piped())
-        .stdout(std::process::Stdio::piped())
-        .stderr(std::process::Stdio::null())
-        .kill_on_drop(true)
-        .spawn()
-        .context("spawn script(1) — util-linux requis pour le fork TUI")?;
-    let mut stdin = child.stdin.take().context("stdin du PTY")?;
-    let mut stdout = child.stdout.take().context("stdout du PTY")?;
+    let pair = native_pty_system()
+        .openpty(PtySize {
+            rows: 40,
+            cols: 120,
+            pixel_width: 0,
+            pixel_height: 0,
+        })
+        .context("openpty for the TUI fork")?;
+    let mut cmd = CommandBuilder::new(bin);
+    cmd.cwd(cwd);
+    cmd.args(["-r", native_id, "--respect-workspace-trust", "false"]);
+    // Le TUI a besoin d'un TERM pour rendre et émettre ses OSC.
+    cmd.env("TERM", "xterm-256color");
+    let child = pair.slave.spawn_command(cmd).context("spawn agent TUI")?;
+    // Le slave doit être fermé côté parent : sans ça le master ne voit
+    // jamais EOF à la mort du TUI.
+    drop(pair.slave);
+    let mut reader = pair.master.try_clone_reader().context("pty reader")?;
+    let mut writer = pair.master.take_writer().context("pty writer")?;
+
+    // Le Read du master PTY est bloquant → thread dédié qui pousse les
+    // trames dans une file bornée (même patron que `term.rs`). À la fin
+    // du thread le sender est droppé → `rx.recv()` rend `None` = EOF.
+    let (tx, mut rx) = mpsc::channel::<Vec<u8>>(64);
+    std::thread::spawn(move || {
+        let mut buf = [0u8; 16384];
+        loop {
+            match reader.read(&mut buf) {
+                Ok(0) | Err(_) => break,
+                Ok(n) => {
+                    if tx.blocking_send(buf[..n].to_vec()).is_err() {
+                        break;
+                    }
+                }
+            }
+        }
+    });
+    let child = std::sync::Mutex::new(child);
 
     let mut raw: Vec<u8> = Vec::new();
     // Sortie reçue APRÈS l'envoi de /fork — c'est là seulement qu'on cherche
@@ -49,39 +73,40 @@ pub async fn fork_via_tui(bin: &str, cwd: &str, native_id: &str) -> Result<Strin
     let mut sent_at = Instant::now();
     let t0 = Instant::now();
     let deadline = t0 + FORK_TOTAL_TIMEOUT;
-    let mut buf = [0u8; 16384];
 
     let result = loop {
         let now = Instant::now();
         if now >= deadline {
-            break Err(anyhow!("timeout du fork TUI"));
+            break Err(anyhow!("TUI fork timeout"));
         }
         if sent && now.duration_since(sent_at) > FORK_REPLY_TIMEOUT {
-            break Err(anyhow!("pas de réponse au /fork (timeout)"));
+            break Err(anyhow!("no /fork response (timeout)"));
         }
         let slice = (deadline - now).min(Duration::from_millis(400));
-        match tokio::time::timeout(slice, stdout.read(&mut buf)).await {
-            Ok(Ok(0)) => break Err(anyhow!("le TUI s'est terminé sans fork")),
-            Ok(Ok(n)) => {
-                raw.extend_from_slice(&buf[..n]);
+        match tokio::time::timeout(slice, rx.recv()).await {
+            Ok(Some(chunk)) => {
+                raw.extend_from_slice(&chunk);
                 if sent {
-                    post.extend_from_slice(&buf[..n]);
+                    post.extend_from_slice(&chunk);
                 }
             }
-            Ok(Err(e)) => break Err(anyhow!("lecture PTY: {e}")),
+            // Le reader s'est arrêté = TUI mort (slave fermé → EIO/EOF).
+            Ok(None) => break Err(anyhow!("the TUI exited without forking")),
             Err(_) => {}
         }
 
         // Prompt prêt : le TUI émet OSC 133;A à chaque cycle de saisie.
         // (fallback 25 s si le marqueur n'arrive jamais.)
-        if !sent
-            && (memmem(&raw, b"133;A") || now.duration_since(t0) > PROMPT_FALLBACK)
-        {
+        if !sent && (memmem(&raw, b"133;A") || now.duration_since(t0) > PROMPT_FALLBACK) {
             for b in b"/fork" {
-                stdin.write_all(&[*b]).await?;
+                // Quelques octets : le write PTY ne peut pas remplir le
+                // buffer d'entrée du slave — pas besoin de thread writer.
+                writer.write_all(&[*b])?;
+                writer.flush()?;
                 tokio::time::sleep(Duration::from_millis(60)).await;
             }
-            stdin.write_all(b"\r").await?;
+            writer.write_all(b"\r")?;
+            writer.flush()?;
             sent = true;
             sent_at = Instant::now();
         }
@@ -97,22 +122,30 @@ pub async fn fork_via_tui(bin: &str, cwd: &str, native_id: &str) -> Result<Strin
         }
     };
 
-    // script(1) mort → master PTY fermé → devin reçoit SIGHUP et sort.
-    let _ = child.kill().await;
+    // Master fermé (drop ci-dessous) → SIGHUP au groupe fg du PTY ;
+    // kill explicite + reap borné en file de sûreté (un TUI qui
+    // survivrait au SIGHUP ne doit pas fuiter).
+    drop(writer);
+    drop(pair.master);
+    {
+        let mut c = child.lock().unwrap_or_else(|e| e.into_inner());
+        let _ = c.kill();
+    }
+    let _ = crate::term::reap(&child);
     result
 }
 
 /// Erreur de fork reconnaissable dans la sortie TUI nettoyée.
 fn fork_error(clean: &str) -> Option<&'static str> {
     [
-        ("Failed to fork", "le TUI a refusé le fork"),
+        ("Failed to fork", "the TUI refused the fork"),
         (
             "already open in another process",
-            "session native verrouillée par un autre processus",
+            "native session locked by another process",
         ),
         (
             "Unknown command: /fork",
-            "cette version de l'agent ne connaît pas /fork",
+            "this agent version does not know /fork",
         ),
     ]
     .iter()
@@ -126,20 +159,13 @@ fn find_forked_id(clean: &str) -> Option<String> {
     let rest = &clean[start..];
     let end = rest.find(" to launch forked")?;
     let id = rest[..end].trim();
-    (!id.is_empty()
-        && id.len() < 64
-        && id.chars().all(|c| c.is_ascii_alphanumeric() || c == '-'))
-    .then(|| id.to_string())
+    (!id.is_empty() && id.len() < 64 && id.chars().all(|c| c.is_ascii_alphanumeric() || c == '-'))
+        .then(|| id.to_string())
 }
 
 /// `needle` dans `hay` (memmem minimal, pas de dépendance).
 fn memmem(hay: &[u8], needle: &[u8]) -> bool {
     needle.is_empty() || hay.windows(needle.len()).any(|w| w == needle)
-}
-
-/// Quote simple pour la ligne de commande interne à `script -c`.
-fn shq(s: &str) -> String {
-    format!("'{}'", s.replace('\'', "'\\''"))
 }
 
 /// Retire CSI (`ESC [ … @-~`) et OSC (`ESC ] … BEL|ESC\`) d'un flux PTY.
@@ -189,15 +215,38 @@ mod tests {
         let clean = " ✓ Session forked\r\n   Run devin -r elite-anise to launch forked session\r\n";
         assert_eq!(find_forked_id(clean).as_deref(), Some("elite-anise"));
         assert_eq!(find_forked_id("no fork here"), None);
-        assert_eq!(
-            find_forked_id("devin -r bogus id! to launch forked"),
-            None
-        );
+        assert_eq!(find_forked_id("devin -r bogus id! to launch forked"), None);
     }
 
     #[test]
     fn ansi_stripped() {
         let raw = b"\x1b[2Jok \x1b]133;A\x07prompt\x1b[?2026h end";
         assert_eq!(strip_ansi(raw), "ok prompt end");
+    }
+
+    /// Intégration : un faux TUI shell émet OSC `133;A`, lit une ligne
+    /// puis répond "Run devin -r <id> to launch forked session". Couvre
+    /// tout le chemin PTY portable-pty (openpty → prompt → /fork →
+    /// parse → cleanup), sans dépendre d'un `devin` réel.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn fork_via_tui_fake_tui() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = std::env::temp_dir().join(format!("ac-tui-test-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let fake = dir.join("fake-tui.sh");
+        // read -r attend la ligne /fork (\r → NL par icrnl) ; le sleep
+        // final laisse le temps au kill de cleanup de se faire.
+        std::fs::write(
+            &fake,
+            "#!/bin/sh\nprintf '\\033]133;A\\007'\nIFS= read -r line\nprintf 'Session forked\\r\\n   Run devin -r fake-pty-id to launch forked session\\r\\n'\nsleep 5\n",
+        )
+        .unwrap();
+        std::fs::set_permissions(&fake, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let id = fork_via_tui(fake.to_str().unwrap(), "/tmp", "native-x")
+            .await
+            .expect("fork via fake TUI");
+        assert_eq!(id, "fake-pty-id");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

@@ -15,7 +15,7 @@ use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::net::TcpStream;
 use tokio::sync::mpsc;
 
-use crate::server::Daemon;
+use crate::server::{conn_meta, log_conn_close, Daemon};
 use std::sync::Arc;
 
 /// Frame max acceptée — write_file ≈ 22 Mio base64 → marge généreuse.
@@ -51,7 +51,7 @@ pub async fn upgrade_and_serve(
 ) -> Result<()> {
     let key = head
         .header("sec-websocket-key")
-        .context("Sec-WebSocket-Key manquant")?;
+        .context("missing Sec-WebSocket-Key")?;
     let upgrade = head
         .header("upgrade")
         .is_some_and(|v| v.eq_ignore_ascii_case("websocket"));
@@ -60,7 +60,7 @@ pub async fn upgrade_and_serve(
         .header("connection")
         .is_some_and(|v| v.to_ascii_lowercase().contains("upgrade"));
     if !upgrade || !version_ok || !conn_hdr {
-        anyhow::bail!("upgrade websocket invalide");
+        anyhow::bail!("invalid websocket upgrade");
     }
     let rsp = format!(
         "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: {}\r\n\r\n",
@@ -80,15 +80,37 @@ pub async fn upgrade_and_serve(
     let (otx, orx) = mpsc::channel::<OutFrame>(OUTBOUND_CAP);
 
     tracing::info!("conn ws open {peer}");
+    // L'UI web est embarquée dans le démon (build.rs web-assets) : sa
+    // version = celle du démon qui la sert. Pas de « plateforme
+    // navigateur » inventée — os reste unknown.
+    let identity = proto::ClientIdentity {
+        kind: Some("web".into()),
+        version: Some(env!("CARGO_PKG_VERSION").into()),
+        platform: None,
+        // Les assets web sont embarqués dans CE binaire — même version
+        // que le démon : protocole courant (cap strict + catalogues
+        // élidés fusionnés par wsclient).
+        proto: Some(proto::CLIENT_PROTO_CATALOGS),
+    }
+    .sanitized();
+    tracing::info!("conn ws {peer} auth ok {}", identity.describe());
+    let meta = conn_meta();
+    *meta.lock().unwrap_or_else(|e| e.into_inner()) = Some(identity);
     let d = Arc::clone(&daemon);
     let mut conn = tokio::spawn(async move {
         let t0 = std::time::Instant::now();
-        let r = d.serve_conn(tokio::io::join(srv_in, srv_out)).await;
-        let secs = t0.elapsed().as_secs();
-        match &r {
-            Ok(()) => tracing::info!("conn ws {peer} close ({secs}s) — client parti"),
-            Err(e) => tracing::info!("conn ws {peer} close ({secs}s): {e:#}"),
-        }
+        let peer_lbl = format!("ws {peer}");
+        // Pas de gate TCP : l'auth du pont WS est portée par le
+        // handshake HTTP (web.token + vérification Origin) en amont.
+        let r = d
+            .serve_conn(
+                tokio::io::join(srv_in, srv_out),
+                &peer_lbl,
+                None,
+                Arc::clone(&meta),
+            )
+            .await;
+        log_conn_close(&peer_lbl, t0, &r, &meta);
         r
     });
     let mut reader = tokio::spawn(read_frames(rd, a_in, otx.clone()));
@@ -135,16 +157,16 @@ async fn read_frames(
         }
         if !masked {
             let _ = out.try_send((0x8, close_payload(1002)));
-            anyhow::bail!("frame non masquée (RFC : client → serveur masque toujours)");
+            anyhow::bail!("unmasked frame (RFC: client → server always masks)");
         }
         // Frames de contrôle : payload ≤ 125 octets, jamais fragmentées.
         if op >= 0x8 && (len > 125 || !fin) {
             let _ = out.try_send((0x8, close_payload(1002)));
-            anyhow::bail!("frame de contrôle invalide");
+            anyhow::bail!("invalid control frame");
         }
         if len > FRAME_MAX {
             let _ = out.try_send((0x8, close_payload(1009)));
-            anyhow::bail!("frame trop grande ({len} o)");
+            anyhow::bail!("frame too large ({len} bytes)");
         }
         let mut mask = [0u8; 4];
         rd.read_exact(&mut mask).await?;
@@ -155,11 +177,11 @@ async fn read_frames(
         }
         match op {
             // Continuation / texte / binaire : agrégat NDJSON.
-            0x0 | 0x1 | 0x2 => {
+            0x0..=0x2 => {
                 msg.extend_from_slice(&payload);
                 if msg.len() > MSG_MAX {
                     let _ = out.try_send((0x8, close_payload(1009)));
-                    anyhow::bail!("message trop grand (> {MSG_MAX} o)");
+                    anyhow::bail!("message too large (> {MSG_MAX} bytes)");
                 }
                 if fin {
                     // Une ligne JSON par message — le client n'envoie
@@ -179,7 +201,7 @@ async fn read_frames(
             0xA => {}
             _ => {
                 let _ = out.try_send((0x8, close_payload(1002)));
-                anyhow::bail!("opcode inconnu {op:#x}");
+                anyhow::bail!("unknown opcode {op:#x}");
             }
         }
     }
@@ -212,7 +234,7 @@ async fn write_frames(
                 }
             }
             l = lines.next_line() => {
-                match l.context("lecture serve_conn")? {
+                match l.context("reading serve_conn")? {
                     Some(line) => write_frame(&mut wr, 0x1, line.as_bytes()).await?,
                     None => {
                         // serve_conn terminé → close propre côté WS.

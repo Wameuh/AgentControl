@@ -2,8 +2,10 @@
 //! release demandée, remplace le binaire courant (rename atomique —
 //! même FS, pas d'ETXTBSY) puis sort pour que le superviseur
 //! (systemd, supervisord) relance la nouvelle version. Sans
-//! superviseur détecté le binaire est remplacé mais le démon reste
-//! en vie (restart manuel — `restarting:false` dans la réponse).
+//! superviseur détecté, un restarter détaché (`/bin/sh`, session
+//! propre) attend la mort du pid puis exec le nouveau binaire avec
+//! le même argv/env/cwd — l'update reste autonome ; `restarting:false`
+//! n'est renvoyé que si même ce filet échoue (restart manuel).
 
 use anyhow::{bail, Context, Result};
 use serde_json::{json, Value};
@@ -11,7 +13,18 @@ use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 
+/// Cache des versions + rollback (#422) — voir `selfupdate/versions.rs`.
+mod versions;
+pub use versions::{cached_versions, rollback};
+
 const REPO: &str = "Wameuh/AgentControl";
+
+/// Outils non-`acp-*` livrés à la racine du tarball et installés à
+/// côté du démon (sur le PATH injecté aux sessions) : `ac-wait` est
+/// exigé par les prompts workers et son répertoire d'état est scanné
+/// par l'orchestrateur — il suit le même canal d'installation que les
+/// adaptateurs `acp-*` (update + rattrapage boot).
+const SHIPPED_TOOLS: &[&str] = &["ac-wait"];
 
 /// Un seul update à la fois par process : les chemins temporaires sont
 /// namespacés par pid → deux requêtes concurrentes partageraient le
@@ -29,14 +42,15 @@ impl Drop for UpdateGuard {
 /// Remplace le binaire courant par celui de la release `version`
 /// (accepte "0.5.0", "v0.5.0", ou "latest"/"" = dernière release
 /// publiée). Bloquant : appeler via `spawn_blocking`. En cas de
-/// succès supervisé, un exit différé est armé — l'appelant reçoit
-/// la réponse avant la mort du process.
+/// succès, un exit différé est armé — l'appelant reçoit la réponse
+/// avant la mort du process ; le redémarrage est assuré par le
+/// superviseur ou, à défaut, par le restarter détaché.
 pub fn self_update(version: &str) -> Result<Value> {
     if UPDATING
         .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
         .is_err()
     {
-        bail!("update déjà en cours");
+        bail!("update already in progress");
     }
     let _guard = UpdateGuard;
 
@@ -53,7 +67,7 @@ pub fn self_update(version: &str) -> Result<Value> {
     // `../` traverserait vers un asset arbitraire (tout client du
     // socket peut appeler, agents et listener TCP sans auth compris).
     if !valid_version(&ver) {
-        bail!("version cible invalide (semver attendu, ex. \"0.5.0\")");
+        bail!("invalid target version (semver expected, e.g. \"0.5.0\")");
     }
     // No-op sur le chemin `latest` quand la cible n'est pas plus
     // récente que le binaire courant : un branch build (ex. 0.10.0
@@ -69,91 +83,393 @@ pub fn self_update(version: &str) -> Result<Value> {
             "restarting": false,
         }));
     }
-    let arch = match std::env::consts::ARCH {
-        "x86_64" => "x86_64",
-        "aarch64" => "aarch64",
-        a => bail!("arch non supportée: {a}"),
-    };
     let exe = std::env::current_exe().context("current_exe")?;
     // Après un update non redémarré, /proc/self/exe pointe l'inode
     // supprimé ("<chemin> (deleted)") : laisser faire renommerait vers
     // un fichier littéralement " (deleted)" → le nom réel ne serait
     // jamais recréé, prochain démarrage cassé.
     if !exe.exists() {
-        bail!("binaire courant déjà remplacé — redémarrer le démon avant un nouvel update");
+        bail!("current binary already replaced — restart the daemon before a new update");
     }
     let dir = exe
         .parent()
-        .context("binaire sans dossier parent")?
+        .context("binary has no parent dir")?
         .to_path_buf();
     // Le rename atomique exige l'écriture sur le DOSSIER (pas le
     // fichier) — un binaire installé par image/système (/usr/local/bin
     // root) refuse ici plutôt qu'à moitié.
-    probe_dir_writable(&dir).with_context(|| {
-        format!("binaire non inscriptible ({}) — géré par le système ?", exe.display())
-    })?;
+    probe_dir_writable(&dir)
+        .with_context(|| format!("binary not writable ({}) — system-managed?", exe.display()))?;
 
-    let url = format!(
-        "https://github.com/{REPO}/releases/download/v{ver}/agentcontrol-server-{arch}-linux.tar.gz"
-    );
+    let name = release_asset_name()?;
+    let url = release_file_url(&ver, &name);
     let tgz = match http_get(&url) {
         Ok(b) => b,
         Err(HttpError::Status(404)) => bail!("{}", release_not_found(&ver)),
-        Err(e) => {
-            return Err(anyhow::Error::from(e)).with_context(|| format!("téléchargement {url}"))
-        }
+        Err(e) => return Err(anyhow::Error::from(e)).with_context(|| format!("downloading {url}")),
     };
+    // Intégrité AVANT tout swap (I1) : SHA256SUMS signé minisign —
+    // signature/empreinte invalide ou manifeste partiel → refus sec ;
+    // release pré-signature → refus sauf AGENTCONTROL_ALLOW_UNSIGNED=1.
+    match verify_release_asset(&ver, &name, &tgz) {
+        Ok(true) => tracing::info!("self-update: v{ver} signature minisign + sha256 vérifiés"),
+        Ok(false) if proto::release_verify::allow_unsigned() => {
+            tracing::warn!(
+                "self-update: unsigned release v{ver} accepted (AGENTCONTROL_ALLOW_UNSIGNED)"
+            );
+        }
+        Ok(false) => bail!(
+            "release v{ver} is unsigned — no SHA256SUMS/SHA256SUMS.minisig; \
+             set AGENTCONTROL_ALLOW_UNSIGNED=1 to bypass (not recommended)"
+        ),
+        Err(e) => return Err(e).with_context(|| format!("integrity check of release v{ver}")),
+    }
+    // Cache rollback (#422) : le binaire COURANT est archivé sous
+    // versions/<version> AVANT le swap — best effort, un cache raté ne
+    // fait jamais échouer un update.
+    if let Err(e) = versions::cache_binary(&dir, env!("CARGO_PKG_VERSION"), &exe) {
+        tracing::warn!("self-update: version cache of current failed: {e:#}");
+    }
     let staging = dir.join(format!(".ac-upd-{}", std::process::id()));
     std::fs::create_dir_all(&staging).context("staging")?;
     let res = swap_binaries(&tgz, &staging, &dir, &exe);
     let _ = std::fs::remove_dir_all(&staging);
     res?;
 
-    let restarting = supervised();
+    // Le NOUVEAU binaire est archivé à son tour : un rollback ultérieur
+    // pourra revenir à cette version sans réseau.
+    if let Err(e) = versions::cache_binary(&dir, &ver, &exe) {
+        tracing::warn!("self-update: version cache of v{ver} failed: {e:#}");
+    }
+
+    // Trois issues après le swap :
+    // - "supervisor" : un superviseur (systemd, supervisord) relancera
+    //   le process à sa mort — sortie sèche ;
+    // - "helper" : pas de superviseur → restarter détaché armé, il
+    //   attend la mort du pid puis exec le binaire déjà remplacé avec
+    //   le même argv/env/cwd — update autonome sur les installs « à la
+    //   main » ;
+    // - "manual" : même le helper n'a pas pu être armé → le démon
+    //   reste en vie sur l'ancien code, l'appelant doit guider
+    //   l'utilisateur (`restarting:false`).
+    let restart = arm_restart(&exe);
+    let restarting = restart != "manual";
     if restarting {
-        // Exit différé : la réponse part avant la mort du process. La
-        // sortie saute le cleanup du marqueur pid → le boot suivant
-        // le lit comme un arrêt brutal → reprise auto des sessions.
-        // ⚠ `restarting:true` suppose que le superviseur relance
-        // vraiment (supervisord autorestart / systemd Restart≠no) —
-        // une unit Restart=no laisserait le démon mort : indétectable
-        // de l'intérieur, à assumer.
-        std::thread::spawn(|| {
-            std::thread::sleep(std::time::Duration::from_millis(400));
-            std::process::exit(0);
-        });
+        deferred_exit();
     }
     Ok(json!({
         "updated": ver,
         "path": exe.display().to_string(),
         "restarting": restarting,
+        "restart": restart,
     }))
+}
+
+/// Choisit comment le démon meurt pour laisser sa remplaçante prendre
+/// la main : "supervisor" (systemd/supervisord relancent), "helper"
+/// (restarter détaché armé — installs « à la main »), "manual" (rien
+/// n'a pu être armé — l'appelant doit guilder l'utilisateur).
+fn arm_restart(exe: &Path) -> &'static str {
+    // ⚠ `restarting:true` suppose que le superviseur relance
+    // vraiment (supervisord autorestart / systemd Restart≠no) —
+    // une unit Restart=no laisserait le démon mort : indétectable
+    // de l'intérieur, à assumer.
+    if supervised() {
+        return "supervisor";
+    }
+    match arm_restart_helper(exe) {
+        Ok(()) => "helper",
+        Err(e) => {
+            tracing::warn!("self-update: restart helper failed: {e:#}");
+            "manual"
+        }
+    }
+}
+
+/// Sortie différée : la réponse RPC part avant la mort du process. La
+/// sortie saute le cleanup du marqueur pid → le boot suivant le lit
+/// comme un arrêt brutal → reprise auto des sessions.
+fn deferred_exit() {
+    std::thread::spawn(|| {
+        std::thread::sleep(std::time::Duration::from_millis(400));
+        std::process::exit(0);
+    });
+}
+
+/// Script POSIX du restarter : attend la mort du pid passé en $1 puis
+/// `exec` le binaire ($2) avec les arguments restants ($3… = argv
+/// exact du démon — flags `--bind-http` & co inclus). cwd et
+/// environnement sont hérités du démon via le `Command` spawnant.
+///
+/// Le test de mort gère le zombie : un process mort reste listé
+/// dans /proc tant que son parent ne l'a pas récolté — `kill -0`
+/// répondrait « vivant » et le helper bouclerait jusqu'au timeout
+/// sans jamais relancer. Sur Linux on lit l'état dans
+/// /proc/<pid>/stat (champ après la dernière `)`, insensible aux
+/// parenthèses de comm) ; ailleurs repli sur `kill -0`.
+///
+/// Borné à ~300 itérations (~60 s à `sleep 0.2`, ~300 s si le sleep
+/// fractionnaire n'existe pas) : si le démon ne meurt jamais (helper
+/// armé puis update avorté), le script abandonne au lieu de guetter
+/// indéfiniment — et si le pid est recyclé par un autre process, le
+/// pire cas est un exec refusé par le garde daemon.pid du nouveau
+/// venu, jamais deux démons.
+const RESTART_HELPER_SH: &str = r#"#!/bin/sh
+pid=$1; exe=$2; shift 2
+_ac_alive() {
+    if [ -d /proc ]; then
+        [ -e "/proc/$pid" ] || return 1
+        _st=$(cat "/proc/$pid/stat" 2>/dev/null) || return 1
+        _rest=${_st##*) }
+        [ "${_rest%% *}" = "Z" ] && return 1
+        return 0
+    fi
+    kill -0 "$pid" 2>/dev/null
+}
+_ac_i=0
+while _ac_alive; do
+    _ac_i=$((_ac_i + 1))
+    [ "$_ac_i" -ge 300 ] && exit 0
+    sleep 0.2 2>/dev/null || sleep 1
+done
+exec "$exe" "$@"
+"#;
+
+/// Arme le redémarrage autonome : `/bin/sh -c SCRIPT ac-restart <pid>
+/// <exe> <argv du démon…>` détaché (session propre via setsid —
+/// survit à la mort du démon et aux kills de groupe, ex. SIGHUP du
+/// terminal). Volontairement un script shell et non un sous-mode du
+/// binaire : à l'exécution le chemin `exe` porte déjà la NOUVELLE
+/// version — un downgrade vers une release sans le sous-mode
+/// laisserait le helper muet et le démon mort.
+///
+/// Arguments passés en paramètres positionnels (`$1`, `$2`, `$@`)
+/// → aucun quoting à gérer côté Rust. stderr hérité : une erreur
+/// d'exec reste visible là où le démon écrivait.
+fn arm_restart_helper(exe: &Path) -> Result<()> {
+    let pid = std::process::id().to_string();
+    let mut cmd = std::process::Command::new("/bin/sh");
+    cmd.arg("-c")
+        .arg(RESTART_HELPER_SH)
+        .arg("ac-restart")
+        .arg(&pid)
+        .arg(exe)
+        .args(std::env::args_os().skip(1))
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::inherit());
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::CommandExt;
+        // setsid : le helper devient leader de sa session — ni le
+        // SIGHUP du terminal ni un kill du groupe du démon ne
+        // l'emportent. Échec non bloquant : orphelin vers init suffit.
+        unsafe {
+            cmd.pre_exec(|| {
+                let _ = libc::setsid();
+                Ok(())
+            });
+        }
+    }
+    cmd.spawn().context("spawning restart helper")?;
+    Ok(())
+}
+
+/// Rattrapage au boot (item #289) : le swap des binaires livrés de
+/// #361 s'exécute dans l'ANCIEN démon pendant l'update — un serveur
+/// qui update depuis un updater buggé (≤ 0.10.4-rc.9) vers une
+/// version fixée ne reçoit donc jamais les adaptateurs maison ; même
+/// cas pour `ac-wait` ajouté au tarball après coup (#320 — un vieil
+/// updater ne le pose pas). Le nouveau démon vérifie au boot que les
+/// binaires attendus (argv[0] `acp-*` du registre `agents_auto` +
+/// `SHIPPED_TOOLS`) sont bien à côté de l'exe ; si l'un manque, il
+/// télécharge l'asset de SA PROPRE version et pose les absents —
+/// une seule commande d'update par serveur.
+///
+/// Gardes :
+/// - tous les binaires attendus présents → retour immédiat, zéro
+///   réseau (cas normal post-install) ;
+/// - version sans asset publié (404) ou archive sans binaire livré →
+///   marker `<root>/.acp-bootstrap-<version>` : un essai par version,
+///   retry automatique à la suivante ;
+/// - erreur transitoire (réseau, extraction, rename) → warn, pas de
+///   marker → retry au boot suivant ;
+/// - jamais bloquant : appelé via `spawn_blocking`, timeout HTTP
+///   borné (120 s), toute erreur → warn log + on continue (le profil
+///   reste `available:false` avec son hint) ;
+/// - binaires déjà présents jamais écrasés ; dossier de l'exe non
+///   writable → warn + skip.
+pub fn acp_bootstrap(root: &Path) {
+    if let Err(e) = acp_bootstrap_inner(root) {
+        tracing::warn!("self-update: acp bootstrap failed: {e:#}");
+    }
+}
+
+fn acp_bootstrap_inner(root: &Path) -> Result<()> {
+    // Adaptateurs `acp-*` du registre + outils livrés (`ac-wait`) —
+    // même rattrapage : un update piloté par un ancien démon ne les
+    // pose pas, le nouveau les installe au boot.
+    let mut expected = crate::server::agents_auto::shipped_acp_names();
+    expected.extend(SHIPPED_TOOLS.iter().copied());
+    if expected.is_empty() {
+        return Ok(());
+    }
+    let exe = std::env::current_exe().context("current_exe")?;
+    let dir = exe
+        .parent()
+        .context("binary has no parent dir")?
+        .to_path_buf();
+    if expected.iter().all(|n| dir.join(n).is_file()) {
+        return Ok(());
+    }
+    let ver = env!("CARGO_PKG_VERSION");
+    let marker = root.join(format!(".acp-bootstrap-{ver}"));
+    if marker.exists() {
+        return Ok(());
+    }
+    // Rename atomique = écriture sur le dossier — read-only → warn +
+    // skip (le hint installable du profil reste le recours).
+    probe_dir_writable(&dir).with_context(|| {
+        format!(
+            "acp bootstrap skipped — binary dir not writable ({})",
+            dir.display()
+        )
+    })?;
+    let name = release_asset_name()?;
+    let url = release_file_url(ver, &name);
+    let tgz = match http_get(&url) {
+        Ok(b) => b,
+        Err(HttpError::Status(404)) => {
+            // Version dev / tag non publié : la réponse ne changera
+            // pas → un seul essai pour cette version.
+            let _ = std::fs::write(&marker, "");
+            tracing::info!("self-update: no published asset for v{ver} — acp bootstrap skipped");
+            return Ok(());
+        }
+        Err(e) => {
+            return Err(anyhow::Error::from(e)).with_context(|| format!("downloading {url}"));
+        }
+    };
+    // Même garde d'intégrité que l'update (I1) : l'archive posera des
+    // binaires sur le serveur — jamais sans signature valide, sauf
+    // repli de dépannage explicite. Release pré-signature : réponse
+    // définitive (elle ne sera jamais signée après coup) → marker.
+    match verify_release_asset(ver, &name, &tgz) {
+        Ok(true) => {}
+        Ok(false) if proto::release_verify::allow_unsigned() => {
+            tracing::warn!(
+                "self-update: unsigned release v{ver} accepted for acp bootstrap \
+                 (AGENTCONTROL_ALLOW_UNSIGNED)"
+            );
+        }
+        Ok(false) => {
+            let _ = std::fs::write(&marker, "");
+            tracing::info!(
+                "self-update: unsigned release v{ver} — acp bootstrap skipped \
+                 (AGENTCONTROL_ALLOW_UNSIGNED=1 to force)"
+            );
+            return Ok(());
+        }
+        Err(e) => return Err(e).with_context(|| format!("integrity check of release v{ver}")),
+    }
+    let staging = dir.join(format!(".ac-bt-{}", std::process::id()));
+    std::fs::create_dir_all(&staging).context("staging")?;
+    let res = (|| -> Result<Vec<String>> {
+        let mut archive = tar::Archive::new(flate2::read::GzDecoder::new(&tgz[..]));
+        archive
+            .unpack(&staging)
+            .context("extracting release archive")?;
+        install_staged_shipped(&staging, &dir, true)
+    })();
+    let _ = std::fs::remove_dir_all(&staging);
+    let installed = res?;
+    // Réponse définitive obtenue (archive traitée, qu'elle ait posé
+    // des acp-* ou non) → pas de nouvel essai pour cette version.
+    let _ = std::fs::write(&marker, "");
+    if installed.is_empty() {
+        tracing::info!("self-update: no acp-* in v{ver} archive — nothing to install");
+    }
+    for name in &installed {
+        tracing::info!("self-update: installed {name} beside daemon (bootstrap catch-up)");
+    }
+    Ok(())
+}
+
+/// Arch de l'asset `agentcontrol-server-{arch}-linux.tar.gz`.
+fn asset_arch() -> Result<&'static str> {
+    match std::env::consts::ARCH {
+        "x86_64" => Ok("x86_64"),
+        "aarch64" => Ok("aarch64"),
+        a => bail!("unsupported arch: {a}"),
+    }
+}
+
+/// URL d'un fichier de la release `ver` (tag `v{ver}`).
+fn release_file_url(ver: &str, name: &str) -> String {
+    format!("https://github.com/{REPO}/releases/download/v{ver}/{name}")
+}
+
+/// Nom de l'asset serveur de la release — l'archive tarball listée dans
+/// `SHA256SUMS`.
+fn release_asset_name() -> Result<String> {
+    Ok(format!(
+        "agentcontrol-server-{}-linux.tar.gz",
+        asset_arch()?
+    ))
+}
+
+/// Corps texte d'un fichier de la release `ver` — `Ok(None)` sur 404
+/// (release pré-signature sans manifeste), `Err` sur toute autre panne.
+fn fetch_release_text(ver: &str, name: &str) -> Result<Option<String>> {
+    match http_get(&release_file_url(ver, name)) {
+        Ok(b) => Ok(Some(
+            String::from_utf8(b).with_context(|| format!("{name}: invalid UTF-8"))?,
+        )),
+        Err(HttpError::Status(404)) => Ok(None),
+        Err(e) => Err(anyhow::Error::from(e))
+            .with_context(|| format!("downloading {name} of release v{ver}")),
+    }
+}
+
+/// Vérifie l'artefact `name` contre le manifeste signé de la release
+/// `ver` — `SHA256SUMS` + `SHA256SUMS.minisig` publiés par le job
+/// release, clé publique compilée (proto::release_verify, I1).
+/// `Ok(true)` = signature + empreinte valides ; `Ok(false)` = release
+/// SANS manifeste (pré-signature) — la politique (repli
+/// `AGENTCONTROL_ALLOW_UNSIGNED` ou refus) relève de l'appelant ;
+/// `Err` = signature/empreinte invalide, manifeste partiel ou panne
+/// réseau — toujours un refus sec.
+fn verify_release_asset(ver: &str, name: &str, data: &[u8]) -> Result<bool> {
+    use proto::release_verify as rv;
+    let sums = fetch_release_text(ver, rv::SUMS_NAME)?;
+    let sig = fetch_release_text(ver, rv::SIG_NAME)?;
+    match (sums, sig) {
+        (Some(sums), Some(sig)) => {
+            rv::verify(name, data, &sums, &sig)
+                .map_err(|e| anyhow::anyhow!("release v{ver}: {e}"))?;
+            Ok(true)
+        }
+        (None, None) => Ok(false),
+        _ => bail!(
+            "release v{ver}: incomplete integrity manifest — only one of {}/{} published",
+            rv::SUMS_NAME,
+            rv::SIG_NAME
+        ),
+    }
 }
 
 /// Semver strict `X.Y.Z` (+ suffixe `-pre`/`+meta` alphanumérique) —
 /// rejette `/`, `\`, `..`, `%` et tout ce qui altérerait l'URL.
+/// Source unique : proto::release_verify::valid_tag (I1).
 fn valid_version(v: &str) -> bool {
-    let mut it = v.split(['-', '+']);
-    let core: Vec<&str> = it.next().unwrap_or("").split('.').collect();
-    if core.len() != 3
-        || core
-            .iter()
-            .any(|p| p.is_empty() || !p.chars().all(|c| c.is_ascii_digit()))
-    {
-        return false;
-    }
-    it.all(|tag| {
-        !tag.is_empty()
-            && tag
-                .chars()
-                .all(|c| c.is_ascii_alphanumeric() || c == '.' || c == '-')
-    })
+    proto::release_verify::valid_tag(v)
 }
 
 /// Vrai si un superviseur relancera le process à sa mort :
 /// supervisord (SUPERVISOR_PROCESS_NAME) ou systemd
-/// (INVOCATION_ID / JOURNAL_STREAM).
-fn supervised() -> bool {
+/// (INVOCATION_ID / JOURNAL_STREAM). Exposé dans daemon_status pour
+/// la visibilité côté client.
+pub(crate) fn supervised() -> bool {
     ["SUPERVISOR_PROCESS_NAME", "INVOCATION_ID", "JOURNAL_STREAM"]
         .iter()
         .any(|k| std::env::var_os(k).is_some())
@@ -210,7 +526,7 @@ fn gh_api(path: &str) -> Result<Value> {
         .call()
         .with_context(|| format!("GET {url}"))?;
     serde_json::from_reader(resp.into_reader().take(8 * 1024 * 1024))
-        .context("décodage JSON GitHub")
+        .context("decoding GitHub JSON")
 }
 
 /// Dernière release publiée : `releases/latest` d'abord — la release
@@ -221,7 +537,9 @@ fn gh_api(path: &str) -> Result<Value> {
 /// en passant son tag explicitement).
 fn latest_release() -> Result<String> {
     if let Ok(v) = gh_api("releases/latest") {
-        if let Some(t) = v["tag_name"].as_str().map(|t| t.trim().trim_start_matches('v'))
+        if let Some(t) = v["tag_name"]
+            .as_str()
+            .map(|t| t.trim().trim_start_matches('v'))
         {
             if valid_version(t) {
                 return Ok(t.to_string());
@@ -235,7 +553,7 @@ fn latest_release() -> Result<String> {
     let mut best_stable = String::new();
     for page in 1..=3 {
         let rels = gh_api(&format!("releases?per_page=100&page={page}"))?;
-        let arr = rels.as_array().context("réponse releases inattendue")?;
+        let arr = rels.as_array().context("unexpected releases response")?;
         if arr.is_empty() {
             break;
         }
@@ -250,8 +568,7 @@ fn latest_release() -> Result<String> {
             if !valid_version(v) {
                 continue;
             }
-            if best_any.is_empty() || semver_cmp(v, &best_any) == std::cmp::Ordering::Greater
-            {
+            if best_any.is_empty() || semver_cmp(v, &best_any) == std::cmp::Ordering::Greater {
                 best_any = v.to_string();
             }
             if !r["prerelease"].as_bool().unwrap_or(false)
@@ -271,7 +588,7 @@ fn latest_release() -> Result<String> {
         best_stable
     };
     if best.is_empty() {
-        bail!("aucune release publiée trouvée pour {REPO}");
+        bail!("no published release found for {REPO}");
     }
     Ok(best)
 }
@@ -279,7 +596,7 @@ fn latest_release() -> Result<String> {
 /// Message d'erreur 404 orienté utilisateur : la release demandée
 /// n'existe pas — suggère un tag existant et liste les récents.
 fn release_not_found(ver: &str) -> String {
-    let hint = "préciser un tag existant, ex. acctl daemon-update vX.Y.Z";
+    let hint = "specify an existing tag, e.g. acctl daemon-update vX.Y.Z";
     match gh_api("releases?per_page=100") {
         Ok(rels) => {
             let tags: Vec<&str> = rels
@@ -292,17 +609,17 @@ fn release_not_found(ver: &str) -> String {
                 })
                 .unwrap_or_default();
             if tags.is_empty() {
-                format!("release v{ver} introuvable — {hint}")
+                format!("release v{ver} not found — {hint}")
             } else {
                 let ex = tags[0];
                 format!(
-                    "release v{ver} introuvable — préciser un tag existant, \
+                    "release v{ver} not found — specify an existing tag, \
                      ex. acctl daemon-update {ex} ; tags : {}",
                     tags.join(", ")
                 )
             }
         }
-        Err(_) => format!("release v{ver} introuvable (HTTP 404) — {hint}"),
+        Err(_) => format!("release v{ver} not found (HTTP 404) — {hint}"),
     }
 }
 
@@ -324,7 +641,11 @@ fn semver_cmp(a: &str, b: &str) -> std::cmp::Ordering {
     let (an, ap) = parse(a);
     let (bn, bp) = parse(b);
     for i in 0..3 {
-        let d = an.get(i).copied().unwrap_or(0).cmp(&bn.get(i).copied().unwrap_or(0));
+        let d = an
+            .get(i)
+            .copied()
+            .unwrap_or(0)
+            .cmp(&bn.get(i).copied().unwrap_or(0));
         if d != Equal {
             return d;
         }
@@ -355,20 +676,21 @@ fn semver_cmp(a: &str, b: &str) -> std::cmp::Ordering {
     Equal
 }
 
-/// Extrait `agentcontrol-daemon` (+ `acctl` si présent dans le même
-/// dossier que le binaire courant) dans `staging`, puis remplace les
-/// cibles par rename atomique.
+/// Extrait l'archive dans `staging`, remplace `agentcontrol-daemon`
+/// (+ `acctl` s'il cohabite déjà avec le démon) et installe chaque
+/// binaire livré (`acp-*`, `SHIPPED_TOOLS`) à côté du démon par
+/// rename atomique.
 fn swap_binaries(tgz: &[u8], staging: &Path, dir: &Path, exe: &Path) -> Result<()> {
     let mut archive = tar::Archive::new(flate2::read::GzDecoder::new(tgz));
     archive
         .unpack(staging)
-        .context("extraction de l'archive release")?;
+        .context("extracting release archive")?;
 
     for name in ["agentcontrol-daemon", "acctl"] {
         let src = staging.join(name);
         if !src.is_file() {
             if name == "agentcontrol-daemon" {
-                bail!("{name} absent de l'archive release");
+                bail!("{name} missing from the release archive");
             }
             continue;
         }
@@ -381,15 +703,66 @@ fn swap_binaries(tgz: &[u8], staging: &Path, dir: &Path, exe: &Path) -> Result<(
         if name == "acctl" && !target.exists() {
             continue;
         }
-        let staged = stage_executable(&src, &dir, name)?;
-        if let Err(e) = std::fs::rename(&staged, &target)
-            .with_context(|| format!("remplacement de {}", target.display()))
-        {
-            let _ = std::fs::remove_file(&staged);
-            return Err(e);
-        }
-        tracing::info!("self-update: {} remplacé", target.display());
+        replace_extracted(&src, dir, &target, name)?;
     }
+
+    // Outils livrés dans la release (`acp-*` + SHIPPED_TOOLS) :
+    // installation inconditionnelle, archive sans eux tolérée. Les
+    // anciens absents de la nouvelle archive ne sont pas purgés —
+    // retrait hors scope de l'update (KISS).
+    install_staged_shipped(staging, dir, false)?;
+    Ok(())
+}
+
+/// Installe les binaires livrés (`acp-*` + SHIPPED_TOOLS) de
+/// l'archive extraite dans `dir` par rename atomique.
+/// `skip_existing` = ne pas écraser un fichier déjà présent
+/// (rattrapage boot #289 — un acp-* en place, même ancien, n'est pas
+/// touché : l'update normal le remplacera via `swap_binaries`) ;
+/// `false` = comportement update (#361).
+/// Retourne les noms installés, triés.
+fn install_staged_shipped(staging: &Path, dir: &Path, skip_existing: bool) -> Result<Vec<String>> {
+    let mut installed = Vec::new();
+    for name in staged_shipped_binaries(staging)? {
+        let target = dir.join(&name);
+        if skip_existing && target.exists() {
+            continue;
+        }
+        replace_extracted(&staging.join(&name), dir, &target, &name)?;
+        installed.push(name);
+    }
+    Ok(installed)
+}
+
+/// Binaires livrés à la racine de l'archive extraite (`acp-*` et
+/// `SHIPPED_TOOLS`), triés pour un ordre déterministe.
+fn staged_shipped_binaries(staging: &Path) -> Result<Vec<String>> {
+    let mut names = Vec::new();
+    for entry in std::fs::read_dir(staging).context("listing staged binaries")? {
+        let entry = entry?;
+        if !entry.file_type()?.is_file() {
+            continue;
+        }
+        let Some(name) = entry.file_name().to_str().map(str::to_owned) else {
+            continue;
+        };
+        if (name.len() > 4 && name.starts_with("acp-")) || SHIPPED_TOOLS.contains(&name.as_str()) {
+            names.push(name);
+        }
+    }
+    names.sort();
+    Ok(names)
+}
+
+fn replace_extracted(src: &Path, dir: &Path, target: &Path, name: &str) -> Result<()> {
+    let staged = stage_executable(src, dir, name)?;
+    if let Err(e) =
+        std::fs::rename(&staged, target).with_context(|| format!("replacing {}", target.display()))
+    {
+        let _ = std::fs::remove_file(&staged);
+        return Err(e);
+    }
+    tracing::info!("self-update: {} replaced", target.display());
     Ok(())
 }
 
@@ -412,6 +785,209 @@ fn stage_executable(src: &Path, dir: &Path, name: &str) -> Result<PathBuf> {
 mod tests {
     use super::*;
     use std::cmp::Ordering::*;
+
+    fn tgz(entries: &[(&str, &[u8])]) -> Vec<u8> {
+        let mut enc = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::default());
+        {
+            let mut builder = tar::Builder::new(&mut enc);
+            for (name, data) in entries {
+                let mut header = tar::Header::new_gnu();
+                header.set_size(data.len() as u64);
+                header.set_mode(0o755);
+                header.set_cksum();
+                builder.append_data(&mut header, name, *data).unwrap();
+            }
+            builder.finish().unwrap();
+        }
+        enc.finish().unwrap()
+    }
+
+    fn fixture(tag: &str) -> (PathBuf, PathBuf, PathBuf) {
+        let root = std::env::temp_dir().join(format!(
+            "ac-swap-{tag}-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let dir = root.join("bin");
+        let staging = root.join("staging");
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::create_dir_all(&staging).unwrap();
+        (root, dir, staging)
+    }
+
+    #[test]
+    fn swap_installe_les_acp_de_la_release() {
+        let (root, dir, staging) = fixture("acp");
+        let exe = dir.join("agentcontrol-daemon");
+        std::fs::write(&exe, b"old").unwrap();
+        let archive = tgz(&[
+            ("agentcontrol-daemon", &b"daemon"[..]),
+            ("acp-claude", &b"claude"[..]),
+            ("acp-codex", &b"codex"[..]),
+        ]);
+
+        swap_binaries(&archive, &staging, &dir, &exe).unwrap();
+
+        assert_eq!(std::fs::read(dir.join("acp-claude")).unwrap(), b"claude");
+        assert_eq!(std::fs::read(dir.join("acp-codex")).unwrap(), b"codex");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            assert_eq!(
+                std::fs::metadata(dir.join("acp-claude"))
+                    .unwrap()
+                    .permissions()
+                    .mode()
+                    & 0o777,
+                0o755
+            );
+        }
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn swap_tolere_archive_sans_acp_et_conserve_les_anciens() {
+        let (root, dir, staging) = fixture("noacp");
+        let exe = dir.join("agentcontrol-daemon");
+        std::fs::write(&exe, b"old").unwrap();
+        std::fs::write(dir.join("acp-old"), b"old-adapter").unwrap();
+        let archive = tgz(&[("agentcontrol-daemon", &b"daemon"[..])]);
+
+        swap_binaries(&archive, &staging, &dir, &exe).unwrap();
+
+        assert!(!dir.join("acp-claude").exists());
+        assert_eq!(std::fs::read(dir.join("acp-old")).unwrap(), b"old-adapter");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// Rattrapage boot (#289) : `skip_existing` n'écrase pas un acp-*
+    /// déjà présent et n'installe que les absents.
+    #[test]
+    fn bootstrap_installe_seulement_les_acp_manquants() {
+        let (root, dir, staging) = fixture("skip");
+        let archive = tgz(&[
+            ("agentcontrol-daemon", &b"daemon"[..]),
+            ("acp-claude", &b"new"[..]),
+            ("acp-codex", &b"codex"[..]),
+        ]);
+        tar::Archive::new(flate2::read::GzDecoder::new(&archive[..]))
+            .unpack(&staging)
+            .unwrap();
+        std::fs::write(dir.join("acp-claude"), b"old").unwrap();
+
+        let installed = install_staged_shipped(&staging, &dir, true).unwrap();
+
+        assert_eq!(installed, vec!["acp-codex".to_string()]);
+        assert_eq!(std::fs::read(dir.join("acp-claude")).unwrap(), b"old");
+        assert_eq!(std::fs::read(dir.join("acp-codex")).unwrap(), b"codex");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// `skip_existing=false` (update #361) écrase bien l'existant.
+    #[test]
+    fn update_ecrase_les_acp_existants() {
+        let (root, dir, staging) = fixture("overwrite");
+        let archive = tgz(&[("acp-claude", &b"new"[..])]);
+        tar::Archive::new(flate2::read::GzDecoder::new(&archive[..]))
+            .unpack(&staging)
+            .unwrap();
+        std::fs::write(dir.join("acp-claude"), b"old").unwrap();
+
+        let installed = install_staged_shipped(&staging, &dir, false).unwrap();
+
+        assert_eq!(installed, vec!["acp-claude".to_string()]);
+        assert_eq!(std::fs::read(dir.join("acp-claude")).unwrap(), b"new");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// `ac-wait` (SHIPPED_TOOLS, #320) suit le même canal que les
+    /// acp-* : reconnu à la racine de l'archive, posé à côté du démon.
+    #[test]
+    fn acwait_installe_comme_les_acp() {
+        let (root, dir, staging) = fixture("acwait");
+        let archive = tgz(&[
+            ("agentcontrol-daemon", &b"daemon"[..]),
+            ("ac-wait", &b"#!/bin/sh\n"[..]),
+            ("acp-claude", &b"claude"[..]),
+        ]);
+        tar::Archive::new(flate2::read::GzDecoder::new(&archive[..]))
+            .unpack(&staging)
+            .unwrap();
+
+        let installed = install_staged_shipped(&staging, &dir, true).unwrap();
+
+        assert_eq!(
+            installed,
+            vec!["ac-wait".to_string(), "acp-claude".to_string()]
+        );
+        assert!(dir.join("ac-wait").exists());
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            assert_eq!(
+                std::fs::metadata(dir.join("ac-wait"))
+                    .unwrap()
+                    .permissions()
+                    .mode()
+                    & 0o777,
+                0o755
+            );
+        }
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// Le restarter détaché attend la mort du pid puis exec la cible
+    /// avec les arguments — bout en bout sur le vrai script shell.
+    #[cfg(unix)]
+    #[test]
+    fn restart_helper_exec_apres_mort_du_pid() {
+        use std::process::{Command, Stdio};
+        let marker = std::env::temp_dir().join(format!(
+            "ac-rh-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        // « Ancien démon » : un sleep tué après l'armement du helper.
+        let mut old = Command::new("sleep").arg("30").spawn().unwrap();
+        let pid = old.id().to_string();
+        // « Nouveau binaire » : /bin/sh -c 'echo ok > marker arg…'.
+        let script = format!("echo ok > {}", marker.display());
+        let mut helper = Command::new("/bin/sh")
+            .arg("-c")
+            .arg(RESTART_HELPER_SH)
+            .arg("ac-restart")
+            .arg(&pid)
+            .arg("/bin/sh")
+            .arg("-c")
+            .arg(&script)
+            .arg("extra-arg")
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .unwrap();
+        // Laisse la boucle de polling s'installer, puis tue le « démon ».
+        std::thread::sleep(std::time::Duration::from_millis(400));
+        old.kill().unwrap();
+        old.wait().unwrap();
+        // Le helper doit exec la cible : polling 0,2 s + spawn → marge.
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        while !marker.exists() && std::time::Instant::now() < deadline {
+            std::thread::sleep(std::time::Duration::from_millis(100));
+        }
+        assert!(
+            marker.exists(),
+            "restart helper n'a pas exec la cible après la mort du pid"
+        );
+        let _ = helper.wait();
+        let _ = std::fs::remove_file(&marker);
+    }
 
     #[test]
     fn semver_cmp_orders_core_and_prerelease() {

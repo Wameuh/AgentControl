@@ -12,23 +12,63 @@ use std::sync::Arc;
 use crate::acp;
 
 impl Session {
+    /// Vrai si une demande de config ne peut pas être adressée à
+    /// l'agent MAINTENANT : process mort, spawn en vol (le stdin est
+    /// posé avant la fin du handshake — `native_session_id` absent ou
+    /// encore celui de l'ancien cycle, un RPC partirait sur une
+    /// session pas liée) ou session jamais liée. La valeur est alors
+    /// parquée dans `pending_config` et rejouée par le drain
+    /// post-handshake — même chemin que la branche « agent mort », qui
+    /// sinon faisait échouer l'appel en dur (« no native session id »)
+    /// et perdait la valeur (ex. thought_level à la création).
+    /// Réservé aux appels EXTERNES : les rejeux internes
+    /// (drain pending_config, apply_spawn_config,
+    /// replay_model_scoped_config) passent par les variantes `_live` /
+    /// `set_config_option_quiet`, qui tournent précisément pendant que
+    /// `spawning` est vrai avec un native_session_id frais.
+    fn config_parked(&self) -> bool {
+        !self.is_alive() || self.is_spawning() || self.meta_snapshot().native_session_id.is_none()
+    }
+
+    /// Une demande externe de mode/modèle parquée pendant le spawn en
+    /// cours prime sur la config de création (spawn_cfg) —
+    /// apply_spawn_config ne doit pas la ré-imposer. No-op hors
+    /// fenêtre de spawn (agent mort : le staging pending suffit, la
+    /// valeur de spawn_cfg reste la référence au prochain spawn).
+    pub(super) fn note_spawn_user_config(&self, key: &str) {
+        if self.is_spawning() {
+            self.spawn_user_cfg.lock().unwrap().insert(key.to_string());
+        }
+    }
+
     pub async fn set_mode(&self, mode: &str) -> Result<()> {
-        if !self.is_alive() {
-            // Agent mort : mémoriser, rejoué au resume comme "mode".
+        if self.config_parked() {
+            // Agent mort/en spawn : mémoriser, rejoué au prochain
+            // drain comme "mode".
             // Demande explicite → purge la marque de refus définitif :
             // le replay la retentera et l'event de drop sera réémis
             // (le geste utilisateur ne doit pas disparaître en silence).
             self.config_rejected.lock().unwrap().remove("mode");
+            self.note_spawn_user_config("mode");
             let mut m = self.meta.lock().unwrap();
             m.pending_config.insert("mode".into(), mode.into());
             m.mode = Some(mode.into());
             drop(m);
             self.save_meta();
             self.emit(EventKind::System {
-                text: format!("mode={mode} mémorisé — appliqué à la reprise"),
+                text: format!("mode={mode} stored — applied on resume"),
             });
             return Ok(());
         }
+        self.set_mode_live(mode).await
+    }
+
+    /// Corps live de `set_mode` : appelé par les rejeux internes
+    /// (drain pending_config, apply_spawn_config) pendant que
+    /// `spawning` est encore vrai — le handshake a déjà livré un
+    /// native_session_id frais, les RPC sont adressables. La barrière
+    /// « park » (config_parked) est réservée aux appels externes.
+    pub(super) async fn set_mode_live(&self, mode: &str) -> Result<()> {
         let sid = self
             .meta_snapshot()
             .native_session_id
@@ -61,49 +101,15 @@ impl Session {
     /// configId « model » inventé).
     fn option_values(&self, config_id: &str) -> Vec<(String, String)> {
         let m = self.meta.lock().unwrap();
-        m.config_options
-            .iter()
-            .find(|o| o.id == config_id || o.category == config_id)
-            .map(|o| {
-                o.options
-                    .iter()
-                    .map(|x| (x.value.clone(), x.name.clone()))
-                    .collect()
-            })
-            .unwrap_or_default()
+        option_values_of(&m, config_id)
     }
 
-    /// Résout `want` contre les valeurs annoncées de `config_id` (exact,
-    /// casse, préfixe univoque) puis applique `set_config_option`.
-    /// `Ok(Some(v))` valeur résolue (peut différer de `want`), `Ok(None)`
-    /// configId non annoncé → à router ailleurs (session/set_model…),
-    /// `Err` rien n'a été émis.
-    async fn resolve_then_set(
-        self: &Arc<Self>,
-        config_id: &str,
-        want: &str,
-    ) -> Result<Option<String>> {
-        let known = self.option_values(config_id);
-        if known.is_empty() {
-            return Ok(None);
-        }
-        let v = match resolve_config_value(&known, want) {
-            Resolve::Hit(v) => v,
-            Resolve::Ambiguous(c) => {
-                anyhow::bail!(
-                    "{config_id} ambigu « {want} » — candidats : {}",
-                    c.join(", ")
-                )
-            }
-            Resolve::Unknown => {
-                anyhow::bail!(
-                    "{config_id} inconnu « {want} » — valeurs : {}",
-                    join_known(&known)
-                )
-            }
-        };
-        self.set_config_option(config_id, &v).await?;
-        Ok(Some(v))
+    /// Vrai si `config_id` désigne l'option modèle : id/catégorie
+    /// « model » littéral, ou alias d'une configOption model (id ou
+    /// catégorie « model ») — même règle que le comptage meta.model.
+    fn is_model_config_id(&self, config_id: &str) -> bool {
+        let m = self.meta.lock().unwrap();
+        config_is_model(&m, config_id)
     }
 
     /// Accusé de changement de modèle — mentionne la résolution quand la
@@ -112,15 +118,18 @@ impl Session {
         let text = if applied == wanted {
             format!("model → {applied}")
         } else {
-            format!("model → {applied} (résolu depuis « {wanted} »)")
+            format!("model → {applied} (resolved from « {wanted} »)")
         };
         self.emit(EventKind::System { text });
     }
 
     /// Change de modèle. Route ACP selon ce que l'agent expose :
     /// config_option "model" annoncée → `session/set_config_option`
-    /// (Devin) ; sinon `session/set_model` (champ ACP `models`), avec
-    /// fallback sur la slash command "/model <m>".
+    /// pour ses options (Devin) ; valeurs `available_models` hors
+    /// options (extras du profil, ids résolus) et agents sans
+    /// config_option → `session/set_model` (champ ACP `models`), avec
+    /// fallback sur la slash command "/model <m>" si la méthode est
+    /// absente.
     /// La valeur est résolue contre la liste annoncée AVANT envoi :
     /// préfixe/nom univoque accepté ("swe-2" → "swe-2-high"), ambigu →
     /// candidats listés, inconnu → erreur avec les valeurs valides —
@@ -130,8 +139,11 @@ impl Session {
     /// mémorisation reste permissive, la liste pouvant être périmée
     /// tant que l'agent n'a pas re-annoncé ses options).
     pub async fn set_model(self: &Arc<Self>, model: &str) -> Result<()> {
-        if !self.is_alive() {
+        if self.config_parked() {
+            // Agent mort/en spawn : même mémorisation que avant —
+            // rejouée par le drain pending_config du spawn en vol.
             self.config_rejected.lock().unwrap().remove("model");
+            self.note_spawn_user_config("model");
             let mut m = self.meta.lock().unwrap();
             m.pending_config.insert("model".into(), model.into());
             m.model = Some(model.into());
@@ -139,31 +151,29 @@ impl Session {
             drop(m);
             self.save_meta();
             self.emit(EventKind::System {
-                text: format!("model={model} mémorisé — appliqué à la reprise"),
+                text: format!("model={model} stored — applied on resume"),
             });
             return Ok(());
         }
+        self.set_model_live(model).await
+    }
+
+    /// Corps live de `set_model` (résolution + routage) — voir
+    /// `set_mode_live` : les rejeux internes l'appellent pendant que
+    /// `spawning` est vrai, la barrière « park » est externe.
+    pub(super) async fn set_model_live(self: &Arc<Self>, model: &str) -> Result<()> {
         // Garde-fou + routage. Une config_option "model" annoncée impose
-        // set_config_option ; available_models seuls → chaîne legacy
-        // (un configId non annoncé est interdit par la spec). Liste vide
-        // (agent sans annonce) → passthrough, l'agent fait foi.
+        // set_config_option pour SES options ; mais la liste applicable
+        // est l'union options ACP ∪ available_models — exactement ce que
+        // l'UI propose (meta_config_values) : les extras du profil et
+        // les ids résolus n'ont pas vocation à être refusés côté démon,
+        // le backend (session/set_model) fait foi. Sans config_option
+        // "model" → chaîne legacy (un configId non annoncé est interdit
+        // par la spec). Liste vide (agent sans annonce) → passthrough,
+        // l'agent fait foi.
         let wanted = model;
-        let has_opt = !self.option_values("model").is_empty();
-        let model = if has_opt {
-            match self.resolve_then_set("model", model).await {
-                Ok(Some(v)) => {
-                    self.emit_model_applied(&v, model);
-                    return Ok(());
-                }
-                Ok(None) => unreachable!("option non vide"),
-                Err(e) => {
-                    self.emit(EventKind::Error {
-                        message: format!("{e:#}"),
-                    });
-                    return Err(e);
-                }
-            }
-        } else {
+        let opts = self.option_values("model");
+        let model = if opts.is_empty() {
             let known = self.known_config_values("model");
             if known.is_empty() {
                 model.to_string()
@@ -171,20 +181,16 @@ impl Session {
                 match resolve_config_value(&known, model) {
                     Resolve::Hit(v) => v,
                     Resolve::Ambiguous(c) => {
-                        let msg = format!(
-                            "model ambigu « {model} » — candidats : {}",
-                            c.join(", ")
-                        );
+                        let msg =
+                            format!("ambiguous model « {model} » — candidates: {}", c.join(", "));
                         self.emit(EventKind::Error {
                             message: msg.clone(),
                         });
                         anyhow::bail!("{msg}")
                     }
                     Resolve::Unknown => {
-                        let msg = format!(
-                            "model inconnu « {model} » — valeurs : {}",
-                            join_known(&known)
-                        );
+                        let msg =
+                            format!("unknown model « {model} » — values: {}", join_known(&known));
                         self.emit(EventKind::Error {
                             message: msg.clone(),
                         });
@@ -192,14 +198,68 @@ impl Session {
                     }
                 }
             }
+        } else {
+            let known = self.known_config_values("model");
+            match resolve_config_value(&known, model) {
+                Resolve::Hit(v) => {
+                    if opts.iter().any(|(x, _)| x == &v) {
+                        // Option officielle → canal config_option.
+                        // _live : ce chemin peut tourner pendant le spawn
+                        // (rejeu drain/apply) — la barrière « park » est
+                        // déjà passée en amont.
+                        match self.set_config_option_live("model", &v, true).await {
+                            Ok(()) => {
+                                self.emit_model_applied(&v, wanted);
+                                return Ok(());
+                            }
+                            Err(e) => {
+                                self.emit(EventKind::Error {
+                                    message: format!("{e:#}"),
+                                });
+                                return Err(e);
+                            }
+                        }
+                    }
+                    // Hors options ACP mais dans available_models →
+                    // session/set_model (canal des availableModels).
+                    v
+                }
+                Resolve::Ambiguous(c) => {
+                    let msg = format!("ambiguous model « {model} » — candidates: {}", c.join(", "));
+                    self.emit(EventKind::Error {
+                        message: msg.clone(),
+                    });
+                    anyhow::bail!("{msg}")
+                }
+                Resolve::Unknown => {
+                    let msg = format!("unknown model « {model} » — values: {}", join_known(&known));
+                    self.emit(EventKind::Error {
+                        message: msg.clone(),
+                    });
+                    anyhow::bail!("{msg}")
+                }
+            }
         };
-        let model = model.as_str();
+        self.send_set_model(&model, wanted).await
+    }
+
+    /// Envoi `session/set_model` d'une valeur déjà résolue, avec repli
+    /// « /model » quand l'agent ne connaît pas la méthode. Partagé par
+    /// `set_model` et le chemin `set_config_option` « model » (valeurs
+    /// `available_models` hors options ACP — extras du profil, ids
+    /// résolus). Une erreur backend (modèle refusé, auth expirée,
+    /// validation impossible) est propagée avec sa cause : le repli
+    /// /model n'est tenté que sur method-not-found.
+    async fn send_set_model(&self, model: &str, wanted: &str) -> Result<()> {
         let sid = self
             .meta_snapshot()
             .native_session_id
             .context("no native session id")?;
         match self
-            .acp_request("session/set_model", acp::session_set_model_params(&sid, model))
+            .acp_request(
+                "session/set_model",
+                acp::session_set_model_params(&sid, model),
+            )
             .await
         {
             Ok(_) => {
@@ -220,7 +280,13 @@ impl Session {
                 self.config_rejected.lock().unwrap().remove("model");
                 Ok(())
             }
-            Err(_) => {
+            Err(e) => {
+                let msg = format!("{e:#}").to_lowercase();
+                if !msg.contains("method not found") && !msg.contains("unknown method") {
+                    let m = format!("session/set_model « {model} »: {e:#}");
+                    self.emit(EventKind::Error { message: m.clone() });
+                    return Err(e).with_context(|| m);
+                }
                 // Fallback : beaucoup d'agents exposent /model en slash command.
                 // meta.model écrit AVANT l'envoi : la valeur relue par
                 // h_set_model reflète la demande même si le prompt part en file.
@@ -272,14 +338,20 @@ impl Session {
             if want.is_empty() {
                 continue;
             }
+            // Une demande externe plus récente, parquée pendant ce
+            // spawn, prime sur la config de création : ne pas
+            // ré-imposer la valeur du spawn_cfg (le drain final de
+            // spawn_agent rejouera la valeur utilisateur).
+            if self.spawn_user_cfg.lock().unwrap().contains(id) {
+                continue;
+            }
             if quiet {
                 // Ré-affirmation catalogue : la valeur vit dans le store
                 // provider (model_override_cmd), pas dans les options
                 // annoncées — la re-pousser via set_config_option serait
                 // un refus ACP ou une réécriture de l'override.
                 if id == "model"
-                    && self.meta.lock().unwrap().model_source.as_deref()
-                        == Some("catalogue")
+                    && self.meta.lock().unwrap().model_source.as_deref() == Some("catalogue")
                 {
                     continue;
                 }
@@ -297,7 +369,7 @@ impl Session {
                 };
                 if let Err(e) = self.push_config_option(id, &v).await {
                     self.emit(EventKind::System {
-                        text: format!("{id}={v} non ré-affirmé au resume: {e:#}"),
+                        text: format!("{id}={v} not re-asserted on resume: {e:#}"),
                     });
                 }
                 continue;
@@ -320,7 +392,7 @@ impl Session {
                         if id == "model" {
                             self.emit(EventKind::System {
                                 text: format!(
-                                    "model={want} (demandé à la création) ambigu — candidats : {}",
+                                    "model={want} (requested at creation) ambiguous — candidates: {}",
                                     c.join(", ")
                                 ),
                             });
@@ -331,7 +403,7 @@ impl Session {
                         if id == "model" {
                             self.emit(EventKind::System {
                                 text: format!(
-                                    "model={want} (demandé à la création) absent des options annoncées — valeurs : {}",
+                                    "model={want} (requested at creation) absent from announced options — values: {}",
                                     join_known(&known)
                                 ),
                             });
@@ -341,19 +413,23 @@ impl Session {
                 }
             };
             let want = want2.as_str();
-            let r = match self.set_config_option(id, want).await {
+            // Premier essai silencieux : l'échec est enchaîné par le
+            // fallback set_mode/set_model ci-dessous — l'event Error de
+            // set_config_option serait un faux positif quand le repli
+            // réussit (agent sans session/set_config_option).
+            let r = match self.set_config_option_quiet(id, want).await {
                 Ok(()) => Ok(()),
                 Err(e) => {
                     let r2 = match id {
-                        "mode" => self.set_mode(want).await,
-                        _ => self.set_model(want).await.map(|_| ()),
+                        "mode" => self.set_mode_live(want).await,
+                        _ => self.set_model_live(want).await.map(|_| ()),
                     };
                     r2.map_err(|e2| anyhow::anyhow!("{e:#} ; fallback: {e2:#}"))
                 }
             };
             if let Err(e) = r {
                 self.emit(EventKind::System {
-                    text: format!("{id}={want} (demandé à la création) non appliqué: {e:#}"),
+                    text: format!("{id}={want} (requested at creation) not applied: {e:#}"),
                 });
             }
         }
@@ -394,7 +470,8 @@ impl Session {
     pub const CATALOGUE_REAPPLY_MAX: u64 = 2;
 
     pub fn catalogue_reapply_streak(&self) -> u64 {
-        self.catalogue_reapply_streak.load(std::sync::atomic::Ordering::Relaxed)
+        self.catalogue_reapply_streak
+            .load(std::sync::atomic::Ordering::Relaxed)
     }
 
     pub fn bump_catalogue_reapply(&self) {
@@ -471,6 +548,18 @@ impl Session {
         self.save_meta();
     }
 
+    /// Détache la session native (abandon du contexte côté agent —
+    /// « resume --fresh ») : le prochain spawn partira en session/new.
+    /// Le journal local est CONSERVÉ — l'historique affiché reste,
+    /// seule la mémoire de l'agent repart à zéro.
+    pub fn clear_native_id(&self) {
+        let mut m = self.meta.lock().unwrap();
+        if m.native_session_id.take().is_some() {
+            drop(m);
+            self.save_meta();
+        }
+    }
+
     /// Renomme : meta local + tentative session/rename chez l'agent (optionnel).
     pub async fn set_group(&self, group: Option<String>) {
         self.meta.lock().unwrap().group = group.filter(|g| !g.trim().is_empty());
@@ -512,10 +601,7 @@ impl Session {
             return;
         }
         if let Some(sid) = self.meta_snapshot().native_session_id {
-            let req = self.acp_request(
-                "session/rename",
-                json!({"sessionId": sid, "title": title}),
-            );
+            let req = self.acp_request("session/rename", json!({"sessionId": sid, "title": title}));
             let err = match tokio::time::timeout(std::time::Duration::from_secs(10), req).await {
                 Ok(Ok(_)) => None,
                 Ok(Err(e)) => Some(format!("{e:#}").to_lowercase()),
@@ -566,17 +652,45 @@ impl Session {
     /// Les clés `ac.*` sont interceptées côté démon (compact auto…) —
     /// elles ne partent JAMAIS vers l'agent.
     pub async fn set_config_option(&self, config_id: &str, value: &str) -> Result<()> {
+        self.set_config_option_report(config_id, value, true).await
+    }
+
+    /// Variante silencieuse pour les rejeux internes (pending_config au
+    /// spawn, apply_spawn_config, replay_model_scoped_config) : mêmes
+    /// effets de bord méta au succès, mais AUCUN event Error —
+    /// l'appelant chaîne un repli (set_model/set_mode) et choisit son
+    /// compte-rendu. Sans ça un agent sans `session/set_config_option`
+    /// (claude-code-acp — modes/models ACP standard, pas de
+    /// configOptions) affichait une erreur rouge à chaque spawn alors
+    /// que le repli réussissait juste après.
+    pub(super) async fn set_config_option_quiet(&self, config_id: &str, value: &str) -> Result<()> {
+        self.set_config_option_report(config_id, value, false).await
+    }
+
+    async fn set_config_option_report(
+        &self,
+        config_id: &str,
+        value: &str,
+        report: bool,
+    ) -> Result<()> {
         if let Some(key) = config_id.strip_prefix("ac.") {
             return self.set_daemon_option(key, value);
         }
-        if !self.is_alive() {
+        // Appels externes (report=true) : park aussi pendant le spawn —
+        // le process est vivant mais la session native n'est pas encore
+        // liée, un RPC échouerait en dur et la valeur serait perdue.
+        // Rejeux internes (report=false) : seule la mort de l'agent
+        // gare — ils tournent justement pendant `spawning`.
+        let parked = if report {
+            self.config_parked()
+        } else {
+            !self.is_alive()
+        };
+        if parked {
             // Demande explicite → purge la marque de refus définitif
             // (le replay retentera et le drop réémettra son event).
-            self.config_rejected
-                .lock()
-                .unwrap()
-                .remove(config_id);
-            let opts = {
+            self.config_rejected.lock().unwrap().remove(config_id);
+            let (opts, modelish) = {
                 let mut m = self.meta.lock().unwrap();
                 m.pending_config.insert(config_id.into(), value.into());
                 if let Some(opt) = m.config_options.iter_mut().find(|o| o.id == config_id) {
@@ -584,11 +698,7 @@ impl Session {
                 }
                 // L'option modèle peut être adressée par id ACP ou
                 // catégorie « model » — même règle que le chemin live.
-                let modelish = config_id == "model"
-                    || m.config_options.iter().any(|o| {
-                        (o.id == config_id || o.category == config_id)
-                            && (o.id == "model" || o.category == "model")
-                    });
+                let modelish = config_is_model(&m, config_id);
                 match config_id {
                     "mode" => m.mode = Some(value.into()),
                     "model" => {
@@ -606,15 +716,35 @@ impl Session {
                         m.desired_config.insert(config_id.into(), value.into());
                     }
                 }
-                m.config_options.clone()
+                (m.config_options.clone(), modelish)
             };
+            // Mode/modèle demandés pendant le spawn : apply_spawn_config
+            // ne doit pas ré-imposer la valeur de création par-dessus.
+            if config_id == "mode" {
+                self.note_spawn_user_config("mode");
+            } else if modelish {
+                self.note_spawn_user_config("model");
+            }
             self.save_meta();
             self.emit(EventKind::System {
-                text: format!("{config_id}={value} mémorisé — appliqué à la reprise"),
+                text: format!("{config_id}={value} stored — applied on resume"),
             });
             self.emit(EventKind::ConfigOptions { options: opts });
             return Ok(());
         }
+        self.set_config_option_live(config_id, value, report).await
+    }
+
+    /// Corps live de `set_config_option` (garde-fou de résolution +
+    /// push) — voir `set_mode_live` : les rejeux internes et
+    /// `set_model_live` l'appellent pendant que `spawning` est vrai,
+    /// la barrière « park » est passée en amont.
+    pub(super) async fn set_config_option_live(
+        &self,
+        config_id: &str,
+        value: &str,
+        report: bool,
+    ) -> Result<()> {
         // Garde-fou : si le configId est annoncé dans config_options avec
         // une liste, la valeur est résolue contre elle (exact, casse,
         // préfixe univoque) — jamais de valeur absente de la liste envoyée
@@ -622,7 +752,21 @@ impl Session {
         // spec interdit un configId inventé, la liste persistée peut être
         // périmée après une maj de l'agent — l'agent fait foi (les
         // valeurs connues enrichissent alors un éventuel refus).
-        let known = self.option_values(config_id);
+        // Exception « model » (action explicite, report=true) : la liste
+        // applicable est l'union options ACP ∪ available_models — la
+        // même que l'UI propose ; une valeur hors options mais dans
+        // available_models (extras du profil, ids résolus) est routée
+        // vers session/set_model, son canal naturel. Les rejeux internes
+        // (report=false) gardent la liste stricte des options : leurs
+        // chaînes de repli (set_model…) gèrent déjà l'union.
+        let opts = self.option_values(config_id);
+        let modelish = report && self.is_model_config_id(config_id);
+        let known = if modelish {
+            self.known_config_values("model")
+        } else {
+            opts.clone()
+        };
+        let wanted = value;
         let value = if known.is_empty() {
             value.to_string()
         } else {
@@ -630,26 +774,35 @@ impl Session {
                 Resolve::Hit(v) => v,
                 Resolve::Ambiguous(c) => {
                     let msg = format!(
-                        "set_config_option {config_id} ambigu « {value} » — candidats : {}",
+                        "set_config_option {config_id} ambiguous « {value} » — candidates: {}",
                         c.join(", ")
                     );
-                    self.emit(EventKind::Error {
-                        message: msg.clone(),
-                    });
+                    if report {
+                        self.emit(EventKind::Error {
+                            message: msg.clone(),
+                        });
+                    }
                     anyhow::bail!("{msg}")
                 }
                 Resolve::Unknown => {
                     let msg = format!(
-                        "set_config_option {config_id} inconnu « {value} » — valeurs : {}",
+                        "set_config_option {config_id} unknown « {value} » — values: {}",
                         join_known(&known)
                     );
-                    self.emit(EventKind::Error {
-                        message: msg.clone(),
-                    });
+                    if report {
+                        self.emit(EventKind::Error {
+                            message: msg.clone(),
+                        });
+                    }
                     anyhow::bail!("{msg}")
                 }
             }
         };
+        // Modèle résolu via available_models mais absent des options ACP
+        // → session/set_model (send_set_model gère meta + repli /model).
+        if modelish && !opts.iter().any(|(x, _)| x == &value) {
+            return self.send_set_model(&value, wanted).await;
+        }
         let value = value.as_str();
         let known: Vec<String> = known.into_iter().map(|(v, _)| v).collect();
         match self.push_config_option(config_id, value).await {
@@ -659,15 +812,17 @@ impl Session {
                     String::new()
                 } else {
                     format!(
-                        " (valeurs connues: {}{})",
+                        " (known values: {}{})",
                         known.iter().take(8).cloned().collect::<Vec<_>>().join(", "),
                         if known.len() > 8 { ", …" } else { "" }
                     )
                 };
                 let msg = format!("set_config_option {config_id}={value}: {e:#}{hint}");
-                self.emit(EventKind::Error {
-                    message: msg.clone(),
-                });
+                if report {
+                    self.emit(EventKind::Error {
+                        message: msg.clone(),
+                    });
+                }
                 Err(e).with_context(|| msg)
             }
         }
@@ -680,16 +835,39 @@ impl Session {
     /// détaillé pour l'action utilisateur, warn discret pour la
     /// ré-affirmation de respawn).
     async fn push_config_option(&self, config_id: &str, value: &str) -> Result<()> {
+        // L'agent a déjà répondu « method not found » à cette méthode
+        // (claude-code-acp n'implémente pas session/set_config_option) :
+        // soldé localement — les appelants rejouent par les setters
+        // dédiés (set_model/set_mode) au lieu de payer un RPC voué à
+        // l'échec à chaque spawn.
+        if !self.config_option_supported.load(Ordering::SeqCst) {
+            anyhow::bail!("session/set_config_option not supported by this agent");
+        }
         let sid = self
             .meta_snapshot()
             .native_session_id
             .context("no native session id")?;
-        let resp = self
+        let resp = match self
             .acp_request(
                 "session/set_config_option",
                 json!({"sessionId": sid, "configId": config_id, "value": value}),
             )
-            .await?;
+            .await
+        {
+            Ok(r) => r,
+            Err(e) => {
+                // « method not found »/« unknown method » (-32601) →
+                // l'adaptateur ne connaît pas la méthode : la capacité
+                // est mémorisée pour la session (comme rename_supported
+                // — un upgrade de l'agent en cours de session n'est pas
+                // un cas visé).
+                let msg = format!("{e:#}").to_lowercase();
+                if msg.contains("method not found") || msg.contains("unknown method") {
+                    self.config_option_supported.store(false, Ordering::SeqCst);
+                }
+                return Err(e);
+            }
+        };
         // L'agent joint parfois la liste configOptions COMPLÈTE dans la
         // réponse (Devin — aucun config_option_update séparé) : l'ingérer
         // évite à l'UI de garder les options de l'ANCIEN modèle — les
@@ -714,9 +892,7 @@ impl Session {
         let opts = {
             let mut m = self.meta.lock().unwrap();
             if fresh.is_empty() {
-                if let Some(opt) =
-                    m.config_options.iter_mut().find(|o| o.id == config_id)
-                {
+                if let Some(opt) = m.config_options.iter_mut().find(|o| o.id == config_id) {
                     opt.current_value = value.into();
                 }
             } else {
@@ -739,9 +915,7 @@ impl Session {
                 // (modèle→effort) se cléent sur le mauvais id.
                 if m.model_source.as_deref() == Some("catalogue") {
                     if let Some(want) = m.model.clone() {
-                        if let Some(o) =
-                            m.config_options.iter_mut().find(|o| o.id == "model")
-                        {
+                        if let Some(o) = m.config_options.iter_mut().find(|o| o.id == "model") {
                             o.current_value = want;
                         }
                     }
@@ -749,11 +923,7 @@ impl Session {
             }
             // L'option peut être adressée par son id ACP ou sa catégorie
             // (« model ») — les deux comptent pour meta.model/source.
-            let modelish = config_id == "model"
-                || m.config_options.iter().any(|o| {
-                    (o.id == config_id || o.category == config_id)
-                        && (o.id == "model" || o.category == "model")
-                });
+            let modelish = config_is_model(&m, config_id);
             match config_id {
                 "mode" => m.mode = Some(value.into()),
                 "model" => {
@@ -840,7 +1010,9 @@ impl Session {
             if reported.as_deref() == Some(v.as_str()) || self.config_rejected_has(&k, &v) {
                 continue;
             }
-            match self.set_config_option(&k, &v).await {
+            // Rejeu interne : silencieux — l'échec est soldé ici
+            // (refus définitif / re-pend) avec son propre event.
+            match self.set_config_option_quiet(&k, &v).await {
                 Ok(()) => {
                     self.config_rejected.lock().unwrap().remove(&k);
                 }
@@ -856,24 +1028,28 @@ impl Session {
                             drop(rej);
                             self.emit(EventKind::System {
                                 text: format!(
-                                    "config {k}={v} abandonnée — refus définitif de l'agent \
-                                     (valeur hors liste annoncée) : {e:#}"
+                                    "config {k}={v} dropped — definitive agent refusal \
+                                     (value outside announced list): {e:#}"
                                 ),
                             });
                         }
                     } else {
                         self.emit(EventKind::Error {
-                            message: format!("config différée {k}={v}: {e:#}"),
+                            message: format!("deferred config {k}={v}: {e:#}"),
                         });
                         // Re-pend : la valeur reste due — retentée au
                         // prochain spawn (desired_config la rejouera de
                         // toute façon, pending couvre les valeurs
                         // ré-armées par revive_rejected_config).
+                        // entry().or_insert : une intention externe plus
+                        // récente a pu parquer pour cette clé pendant le
+                        // RPC — ne pas l'écraser avec l'ancienne.
                         self.meta
                             .lock()
                             .unwrap()
                             .pending_config
-                            .insert(k, v);
+                            .entry(k)
+                            .or_insert(v);
                     }
                 }
             }
@@ -883,7 +1059,7 @@ impl Session {
     /// Option daemon-side `ac.<key>` (préfixe déjà consommé) — override
     /// de session persisté en `compact.json`, effectif immédiatement
     /// (compact_policy relit l'override à chaque usage_update).
-    ///   `ac.compact_enabled`   on|off
+    ///   `ac.compact_enabled`   on|off|inherit (défaut|auto|vide = hérité)
     ///   `ac.compact_at_tokens` N|0 (règle off)|off (hérité)
     ///   `ac.compact_at_pct`    0<p≤1|0 (règle off)|off (hérité)
     /// Écriture disque AVANT la mutation mémoire : une erreur est un
@@ -898,16 +1074,16 @@ impl Session {
         let mut guard = self.compact_override.lock().unwrap();
         let mut o = guard.clone();
         match key {
-            "compact_enabled" => o.enabled = Some(parse_on_off(value)?),
+            "compact_enabled" => o.enabled = parse_on_off_opt(value)?,
             "compact_at_tokens" => o.at_tokens = parse_opt_u64(value)?,
             "compact_at_pct" => o.at_pct = parse_opt_pct(value)?,
-            _ => anyhow::bail!("option démon inconnue : ac.{key}"),
+            _ => anyhow::bail!("unknown daemon option: ac.{key}"),
         }
         // .tmp + rename : pas de compact.json tronqué si le démon meurt
         // en pleine écriture (même convention que pinned.json).
         let tmp = self.dir.join("compact.json.tmp");
         std::fs::write(&tmp, serde_json::to_string_pretty(&o)?)
-            .context("compact.json illisible en écriture")?;
+            .context("compact.json unreadable for writing")?;
         std::fs::rename(&tmp, self.dir.join("compact.json"))?;
         *guard = o;
         drop(guard);
@@ -916,7 +1092,7 @@ impl Session {
         let eff = self.compact_policy();
         self.emit(EventKind::System {
             text: format!(
-                "ac.{key}={value} — seuil compact effectif : {}",
+                "ac.{key}={value} — effective compact threshold: {}",
                 describe_policy(&eff)
             ),
         });
@@ -947,8 +1123,12 @@ impl Session {
         }
         self.save_meta();
         self.emit(EventKind::System {
-            text: "contexte effacé — nouvelle session agent".into(),
+            text: "context cleared — new agent session".into(),
         });
+        // Les étapes de la tâche appartiennent au cycle effacé — vidé
+        // après le reset journal (l'event `steps` repart dans le
+        // journal frais pour resynchroniser les clients live).
+        self.clear_steps();
         Ok(())
     }
 
@@ -966,7 +1146,7 @@ impl Session {
         if let Some(v) = o.at_pct {
             if !(0.0..=1.0).contains(&v) {
                 tracing::warn!(
-                    "{}: compact.json at_pct={v} hors borne (0<p≤1) — règle % ignorée",
+                    "{}: compact.json at_pct={v} out of range (0<p≤1) — % rule ignored",
                     dir.display()
                 );
             }
@@ -979,9 +1159,13 @@ impl Session {
     /// (available_modes/models, options de chaque configId) mais la
     /// valeur courante de la session est conservée — `current_value`
     /// et `meta.mode`/`meta.model` sont un état par session que le
-    /// spawn jetable ne connaît pas. Push ConfigOptions aux abonnés
-    /// quand les options ont bougé. Retour : vrai si la méta a changé.
-    pub fn apply_caps(&self, caps: &proto::AgentCaps) -> bool {
+    /// spawn jetable ne connaît pas. `extra_models` = compléments
+    /// d'annonce du profil (idem au handshake, agent.rs) : fusionnés
+    /// à la liste de modèles pour ne pas perdre les valeurs hors
+    /// annonce ACP (ex. opus de claude) à chaque re-sonde.
+    /// Push ConfigOptions aux abonnés quand les options ont bougé.
+    /// Retour : vrai si la méta a changé.
+    pub fn apply_caps(&self, caps: &proto::AgentCaps, extra_models: &[String]) -> bool {
         let (changed, opts) = {
             let mut m = self.meta.lock().unwrap();
             let mut changed = false;
@@ -990,10 +1174,21 @@ impl Session {
                 m.available_modes = modes;
                 changed = true;
             }
-            let models: Vec<String> = caps.models.iter().map(|o| o.value.clone()).collect();
-            if !models.is_empty() && m.available_models != models {
-                m.available_models = models;
-                changed = true;
+            // Annonce models non vide → remplacement + extras du
+            // profil (même fusion qu'au handshake) ; annonce vide →
+            // ignorée, les extras seuls ne reconstituent pas une
+            // liste (l'agent n'a simplement rien annoncé ce coup-là).
+            if !caps.models.is_empty() {
+                let mut models: Vec<String> = caps.models.iter().map(|o| o.value.clone()).collect();
+                for v in extra_models {
+                    if !models.contains(v) {
+                        models.push(v.clone());
+                    }
+                }
+                if m.available_models != models {
+                    m.available_models = models;
+                    changed = true;
+                }
             }
             for co in &caps.config_options {
                 match m.config_options.iter_mut().find(|o| o.id == co.id) {
@@ -1007,9 +1202,7 @@ impl Session {
                     // rafraîchie — la valeur courante reste celle que la
                     // session a rapportée/choisie.
                     Some(o) => {
-                        if o.options != co.options
-                            || o.name != co.name
-                            || o.category != co.category
+                        if o.options != co.options || o.name != co.name || o.category != co.category
                         {
                             o.name = co.name.clone();
                             o.category = co.category.clone();
@@ -1030,6 +1223,32 @@ impl Session {
         }
         true
     }
+}
+
+/// Options `(value, name)` de la configOption matchant `config_id`
+/// (`id` ou `category`), sur une méta déjà verrouillée.
+fn option_values_of(m: &proto::SessionMeta, config_id: &str) -> Vec<(String, String)> {
+    m.config_options
+        .iter()
+        .find(|o| o.id == config_id || o.category == config_id)
+        .map(|o| {
+            o.options
+                .iter()
+                .map(|x| (x.value.clone(), x.name.clone()))
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+/// Vrai si `config_id` désigne l'option modèle : id/catégorie
+/// « model » littéral, ou alias d'une configOption model (id ou
+/// catégorie « model ») — même règle que le comptage meta.model.
+fn config_is_model(m: &proto::SessionMeta, config_id: &str) -> bool {
+    config_id == "model"
+        || m.config_options.iter().any(|o| {
+            (o.id == config_id || o.category == config_id)
+                && (o.id == "model" || o.category == "model")
+        })
 }
 
 /// Résolution tolérante d'une valeur de config contre la liste annoncée
@@ -1079,8 +1298,9 @@ pub(super) fn resolve_config_value(known: &[(String, String)], want: &str) -> Re
 /// l'agent n'annonce pas d'autres options. Un Invalid params ACP ou
 /// une erreur transport n'a pas ces marqueurs → transitoire.
 pub(super) fn is_resolution_error(msg: &str) -> bool {
-    (msg.contains("inconnu «") || msg.contains("ambigu «"))
-        && (msg.contains("— valeurs") || msg.contains("— candidats"))
+    (msg.contains("unknown") || msg.contains("ambiguous"))
+        && msg.contains('«')
+        && (msg.contains("— values:") || msg.contains("— candidates:"))
 }
 
 /// « a, b, c, … » — tronqué à 8 entrées pour les messages d'erreur.
@@ -1099,8 +1319,24 @@ fn parse_on_off(v: &str) -> Result<bool> {
     match v.trim().to_ascii_lowercase().as_str() {
         "on" | "true" | "1" | "yes" => Ok(true),
         "off" | "false" | "0" | "no" => Ok(false),
-        _ => anyhow::bail!("booléen attendu (on|off), reçu « {v} »"),
+        _ => anyhow::bail!("expected boolean (on|off), got « {v} »"),
     }
+}
+
+/// `on|off` → Some(bool) ; `inherit|default|auto|` → None = retour à
+/// l'hérité (global/agent). Réservé à `ac.compact_enabled` : pour les
+/// seuils, « off » vaut déjà « hérité » via parse_opt_* et « 0 »
+/// décoche la règle — ici « off » doit rester « désactivé »
+/// (Some(false)), le retrait d'override passe par inherit.
+fn parse_on_off_opt(v: &str) -> Result<Option<bool>> {
+    let v = v.trim();
+    if matches!(
+        v.to_ascii_lowercase().as_str(),
+        "inherit" | "default" | "auto" | ""
+    ) {
+        return Ok(None);
+    }
+    parse_on_off(v).map(Some)
 }
 
 /// `off|none|` → None (retour à l'hérité) ; `0` → Some(0) = règle
@@ -1112,7 +1348,7 @@ fn parse_opt_u64(v: &str) -> Result<Option<u64>> {
     }
     let n: u64 = v
         .parse()
-        .with_context(|| format!("entier attendu, reçu « {v} »"))?;
+        .with_context(|| format!("expected integer, got « {v} »"))?;
     Ok(Some(n))
 }
 
@@ -1124,9 +1360,9 @@ fn parse_opt_pct(v: &str) -> Result<Option<f64>> {
     }
     let p: f64 = v
         .parse()
-        .with_context(|| format!("fraction attendue (0≤p≤1), reçu « {v} »"))?;
+        .with_context(|| format!("expected fraction (0≤p≤1), got « {v} »"))?;
     if !(0.0..=1.0).contains(&p) {
-        anyhow::bail!("pourcentage hors borne (0≤p≤1) : {p}");
+        anyhow::bail!("percentage out of range (0≤p≤1): {p}");
     }
     Ok(Some(p))
 }
@@ -1134,10 +1370,10 @@ fn parse_opt_pct(v: &str) -> Result<Option<f64>> {
 /// Libellé lisible du seuil effectif pour les accusés `ac.*`.
 fn describe_policy(p: &CompactPolicy) -> String {
     if !p.enabled {
-        return "désactivé".into();
+        return "disabled".into();
     }
     match (p.at_tokens, p.at_pct) {
-        (None, None) => "actif mais aucun seuil posé (inerte)".into(),
+        (None, None) => "active but no threshold set (inert)".into(),
         (t, pct) => [
             t.map(|n| format!("{n} tokens")),
             pct.map(|f| format!("{}%", (f * 100.0).round() as u64)),
@@ -1145,7 +1381,7 @@ fn describe_policy(p: &CompactPolicy) -> String {
         .into_iter()
         .flatten()
         .collect::<Vec<_>>()
-        .join(" ou "),
+        .join(" or "),
     }
 }
 
@@ -1164,13 +1400,13 @@ mod tests {
     fn resolution_error_is_definitive_only() {
         // Garde-fou de résolution (valeur hors liste / ambiguë) → définitif.
         assert!(is_resolution_error(
-            "set_config_option model inconnu « swe-2-flash-max » — valeurs : swe-2-medium"
+            "set_config_option model unknown « swe-2-flash-max » — values: swe-2-medium"
         ));
         assert!(is_resolution_error(
-            "model ambigu « swe » — candidats : swe-2-high, swe-2-low"
+            "ambiguous model « swe » — candidates: swe-2-high, swe-2-low"
         ));
         assert!(is_resolution_error(
-            "mode inconnu « yolo » — valeurs : normal, plan"
+            "unknown mode « yolo » — values: normal, plan"
         ));
         // Transitoire : transport, agent pas prêt, Invalid params ACP.
         assert!(!is_resolution_error("no native session id"));
@@ -1180,7 +1416,7 @@ mod tests {
         assert!(!is_resolution_error("agent exited"));
         // « inconnu » sans la signature complète (ex. option daemon) → pas
         // assimilé : trop fragile pour un drop définitif.
-        assert!(!is_resolution_error("option démon inconnue : ac.foo"));
+        assert!(!is_resolution_error("unknown daemon option: ac.foo"));
         assert!(!is_resolution_error("valeur inconnue"));
     }
 
@@ -1217,7 +1453,11 @@ mod tests {
     fn resolve_prefix() {
         // Préfixe univoque → résolu ("swe-2" → "swe-2-high" quand la liste
         // ACP n'annonce que cette variante).
-        let k = known(&[("swe-2-high", ""), ("adaptive", ""), ("claude-fable-5-1-medium", "")]);
+        let k = known(&[
+            ("swe-2-high", ""),
+            ("adaptive", ""),
+            ("claude-fable-5-1-medium", ""),
+        ]);
         assert_eq!(
             resolve_config_value(&k, "swe-2"),
             Resolve::Hit("swe-2-high".into())
@@ -1227,7 +1467,10 @@ mod tests {
             Resolve::Hit("swe-2-high".into())
         );
         // Préfixe univoque sur le nom affiché.
-        let k2 = known(&[("gpt-6[medium]", "GPT 6 medium"), ("gpt-6[high]", "GPT 6 high")]);
+        let k2 = known(&[
+            ("gpt-6[medium]", "GPT 6 medium"),
+            ("gpt-6[high]", "GPT 6 high"),
+        ]);
         assert_eq!(
             resolve_config_value(&k2, "gpt 6 m"),
             Resolve::Hit("gpt-6[medium]".into())
@@ -1257,13 +1500,13 @@ mod tests {
         assert_eq!(resolve_config_value(&[], "x"), Resolve::Unknown);
     }
 
-    /// Garde héritée au replay : une session morte dont l'agent avait
-    /// annoncé ses options résout la valeur mémorisée ("swe-2" →
-    /// "swe-2-high") ; inconnu → erreur explicite, rien n'est rejoué
-    /// tel quel vers l'agent (chemins agent-mort : la mémorisation
-    /// brute reste permissive, la résolution intervient au replay).
+    /// Session morte : la mémorisation pending reste permissive — la
+    /// valeur demandée est stockée BRUTE même si les options de
+    /// l'agent sont annoncées (la liste peut être périmée tant que
+    /// l'agent n'a pas re-parlé) ; la résolution contre les options
+    /// fraîches intervient au replay, pas au store.
     #[tokio::test]
-    async fn dead_session_pending_replay_guard() {
+    async fn dead_session_pending_stays_raw() {
         let (s, _dir) = crate::session::tests::tmp_session("resolve-pending");
         {
             let mut m = s.meta.lock().unwrap();
@@ -1284,27 +1527,35 @@ mod tests {
                 ..Default::default()
             }];
         }
-        let r = s.resolve_then_set("model", "swe-2").await.unwrap();
-        assert_eq!(r.as_deref(), Some("swe-2-high"));
+        s.set_model("swe-2").await.unwrap();
         let m = s.meta_snapshot();
-        assert_eq!(m.model.as_deref(), Some("swe-2-high"));
         assert_eq!(
             m.pending_config.get("model").map(|x| x.as_str()),
-            Some("swe-2-high")
+            Some("swe-2")
         );
-        assert!(s.resolve_then_set("model", "gpt-9").await.is_err());
+        // Id inconnu de la liste annoncée : même permissivité à mort —
+        // c'est le replay (agent vivant, options fraîches) qui fera la
+        // garde, pas le store.
+        s.set_config_option("model", "gpt-9").await.unwrap();
         let m = s.meta_snapshot();
         assert_eq!(
             m.pending_config.get("model").map(|x| x.as_str()),
-            Some("swe-2-high")
+            Some("gpt-9")
         );
     }
 
     #[test]
     fn join_known_truncates() {
         let k = known(&[
-            ("a", ""), ("b", ""), ("c", ""), ("d", ""), ("e", ""),
-            ("f", ""), ("g", ""), ("h", ""), ("i", ""),
+            ("a", ""),
+            ("b", ""),
+            ("c", ""),
+            ("d", ""),
+            ("e", ""),
+            ("f", ""),
+            ("g", ""),
+            ("h", ""),
+            ("i", ""),
         ]);
         assert_eq!(join_known(&k), "a, b, c, d, e, f, g, h, …");
         assert_eq!(join_known(&k[..2]), "a, b");
