@@ -61,6 +61,17 @@ function vParts(v: string): { n: number[]; pre?: string[] } {
   };
 }
 
+/// Même cœur semver X.Y.Z — le `versionCode` Android en est dérivé
+/// (major*1e6 + minor*1e3 + patch) : deux versions du même X.Y.Z
+/// partagent le même code et PackageInstaller accepte l'install
+/// par-dessus ; un X.Y.Z différent plus ancien a un code plus bas →
+/// INSTALL_FAILED_VERSION_DOWNGRADE.
+export function sameVerCore(a: string, b: string): boolean {
+  const pa = vParts(a);
+  const pb = vParts(b);
+  return pa.n[0] === pb.n[0] && pa.n[1] === pb.n[1] && pa.n[2] === pb.n[2];
+}
+
 /// Compare semver : pré-release < stable de même X.Y.Z, et dans les
 /// identifiants numérique < alphanum (semver §11). "0.6" toléré.
 export function cmpVer(a: string, b: string): number {

@@ -388,6 +388,7 @@ export const fr: Record<Key, string> = {
   drb_msg: "Revenir en arrière sur le démon de {host} de v{dv} à v{lv} ? Il redémarre — la connexion va couper puis se rétablir seule, {n} agent(s) actif(s) seront interrompus (les sessions restent reprenables).",
   drb_msg_unk: "Revenir en arrière sur le démon de {host} de v{dv} à v{lv} ? Il redémarre — la connexion va couper puis se rétablir seule, les agents actifs seront interrompus (les sessions restent reprenables).",
   drb_compat_msg: "ATTENTION : v{lv} est PLUS ANCIENNE que cette app (v{cv}) — un démon sous la version du client peut casser la connexion. Préférez revenir en arrière sur l'app à la même version. Revenir quand même en arrière sur {host} de v{dv} à v{lv} ? Il redémarre — {n} agent(s) actif(s) seront interrompus (les sessions restent reprenables).",
+  drb_self_ok: "Démon revenu en arrière à v{lv} — redémarrage en cours, la connexion va se rétablir toute seule.",
   files_title: "Fichiers du workspace", tree_title: "Afficher/masquer l'arborescence",
   first_post: "Premier post",
   first_none: "Pas encore de message utilisateur dans ce cycle de conversation.",

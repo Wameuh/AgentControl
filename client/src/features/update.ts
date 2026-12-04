@@ -425,7 +425,8 @@ export async function performDaemonUpdate(o: {
       if (!useCache && (r as { noop?: boolean })?.noop) {
         notify("info", t("update_uptodate", { v: o.target }));
       } else if (r?.restarting) {
-        notify("success", t("dupdate_self_ok", { lv: o.target }));
+        notify("success", t(
+          downgrade ? "drb_self_ok" : "dupdate_self_ok", { lv: o.target }));
       } else {
         notify("warn", t("dupdate_self_manual", {
           lv: o.target, dv: o.current, path: r?.path || "?",

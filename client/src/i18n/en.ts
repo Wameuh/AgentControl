@@ -388,6 +388,7 @@ export const en = {
   drb_msg: "Roll the daemon on {host} back from v{dv} to v{lv}? It restarts — this connection will drop and re-establish itself, {n} live agent(s) will be interrupted (sessions stay resumable).",
   drb_msg_unk: "Roll the daemon on {host} back from v{dv} to v{lv}? It restarts — this connection will drop and re-establish itself, live agents will be interrupted (sessions stay resumable).",
   drb_compat_msg: "WARNING: v{lv} is OLDER than this app (v{cv}) — a daemon below the client version can break the connection. Prefer rolling the app back to the same version. Roll {host} back from v{dv} to v{lv} anyway? It restarts — {n} live agent(s) will be interrupted (sessions stay resumable).",
+  drb_self_ok: "Daemon rolled back to v{lv} — restarting now, the connection will re-establish itself.",
   files_title: "Workspace files", tree_title: "Toggle file tree",
   first_post: "First post",
   first_none: "No user message yet in this conversation cycle.",

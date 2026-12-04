@@ -391,6 +391,7 @@ export const es: Record<Key, string> = {
   drb_msg: "¿Revertir el daemon en {host} de v{dv} a v{lv}? Se reinicia — esta conexión se cortará y se restablecerá sola, {n} agente(s) activo(s) serán interrumpidos (las sesiones siguen siendo reanudables).",
   drb_msg_unk: "¿Revertir el daemon en {host} de v{dv} a v{lv}? Se reinicia — esta conexión se cortará y se restablecerá sola, los agentes activos serán interrumpidos (las sesiones siguen siendo reanudables).",
   drb_compat_msg: "ATENCIÓN: v{lv} es MÁS ANTIGUA que esta app (v{cv}) — un daemon por debajo de la versión del cliente puede romper la conexión. Prefiera revertir la app a la misma versión. ¿Revertir igualmente {host} de v{dv} a v{lv}? Se reinicia — {n} agente(s) activo(s) serán interrumpidos (las sesiones siguen siendo reanudables).",
+  drb_self_ok: "Daemon revertido a v{lv} — reiniciando, la conexión se restablecerá sola.",
   files_title: "Archivos del workspace", tree_title: "Mostrar/ocultar el árbol de archivos",
   first_post: "Primer post",
   first_none: "Aún no hay mensaje de usuario en este ciclo de conversación.",

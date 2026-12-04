@@ -391,6 +391,7 @@ export const de: Record<Key, string> = {
   drb_msg: "Den Daemon auf {host} von v{dv} auf v{lv} zurücksetzen? Er wird neu gestartet — diese Verbindung wird getrennt und baut sich selbst wieder auf, {n} laufende(r) Agent(en) werden unterbrochen (Sitzungen bleiben fortsetzbar).",
   drb_msg_unk: "Den Daemon auf {host} von v{dv} auf v{lv} zurücksetzen? Er wird neu gestartet — diese Verbindung wird getrennt und baut sich selbst wieder auf, laufende Agenten werden unterbrochen (Sitzungen bleiben fortsetzbar).",
   drb_compat_msg: "ACHTUNG: v{lv} ist ÄLTER als diese App (v{cv}) — ein Daemon unter der Client-Version kann die Verbindung brechen. Setzen Sie vorzugsweise die App auf dieselbe Version zurück. Trotzdem {host} von v{dv} auf v{lv} zurücksetzen? Er wird neu gestartet — {n} laufende(r) Agent(en) werden unterbrochen (Sitzungen bleiben fortsetzbar).",
+  drb_self_ok: "Daemon auf v{lv} zurückgesetzt — Neustart läuft, die Verbindung baut sich selbst wieder auf.",
   files_title: "Workspace-Dateien", tree_title: "Dateibaum ein-/ausblenden",
   first_post: "Erster Beitrag",
   first_none: "Noch keine Benutzernachricht in diesem Konversationszyklus.",

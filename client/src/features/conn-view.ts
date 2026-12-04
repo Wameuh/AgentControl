@@ -17,7 +17,7 @@ import type { SavedConn, SessionMeta } from "../core/types";
 import { t, type Key } from "../i18n";
 import { icon } from "../ui/icons";
 import { nav } from "../ui/nav";
-import { showOutdated } from "./update";
+import { showOutdated, updateFrozen } from "./update";
 import { confirmPair, initPairing, renderAccesses, scanPair, shareQr } from "./pairing";
 import type { ConnectionManager } from "./connections";
 
@@ -447,7 +447,7 @@ export class ConnView {
       if (cmpVer(minorOf(dv), minorOf(lv)) > 0) {
         // Démon plus récent → client outdated : popup, démon non modifié.
         showOutdated(lv, dv);
-      } else {
+      } else if (!updateFrozen()) {
         // Auto-update par le démon (quel que soit le transport : la
         // requête passe par le socket déjà connecté) — le binaire se
         // remplace puis son superviseur le relance. Le restart tue les

@@ -13,6 +13,10 @@ use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 
+/// Cache des versions + rollback (#422) — voir `selfupdate/versions.rs`.
+mod versions;
+pub use versions::{cached_versions, rollback};
+
 const REPO: &str = "Wameuh/AgentControl";
 
 /// Outils non-`acp-*` livrés à la racine du tarball et installés à
@@ -21,14 +25,6 @@ const REPO: &str = "Wameuh/AgentControl";
 /// par l'orchestrateur — il suit le même canal d'installation que les
 /// adaptateurs `acp-*` (update + rattrapage boot).
 const SHIPPED_TOOLS: &[&str] = &["ac-wait"];
-
-/// Rollback (item #422) : chaque update conserve les N dernières
-/// versions du binaire démon dans `<dir>/agentcontrol-versions/<ver>/`
-/// — de quoi revenir en arrière sans réseau quand une release est
-/// cassée. 3 suffisent pour le cas d'usage « la dernière RC est cassée,
-/// je veux rc.(n-1) » ; le prune trie par semver, pas par date.
-const VERSIONS_KEEP: usize = 3;
-const VERSIONS_DIR: &str = "agentcontrol-versions";
 
 /// Un seul update à la fois par process : les chemins temporaires sont
 /// namespacés par pid → deux requêtes concurrentes partageraient le
@@ -131,7 +127,7 @@ pub fn self_update(version: &str) -> Result<Value> {
     // Cache rollback (#422) : le binaire COURANT est archivé sous
     // versions/<version> AVANT le swap — best effort, un cache raté ne
     // fait jamais échouer un update.
-    if let Err(e) = cache_binary(&dir, env!("CARGO_PKG_VERSION"), &exe) {
+    if let Err(e) = versions::cache_binary(&dir, env!("CARGO_PKG_VERSION"), &exe) {
         tracing::warn!("self-update: version cache of current failed: {e:#}");
     }
     let staging = dir.join(format!(".ac-upd-{}", std::process::id()));
@@ -142,7 +138,7 @@ pub fn self_update(version: &str) -> Result<Value> {
 
     // Le NOUVEAU binaire est archivé à son tour : un rollback ultérieur
     // pourra revenir à cette version sans réseau.
-    if let Err(e) = cache_binary(&dir, &ver, &exe) {
+    if let Err(e) = versions::cache_binary(&dir, &ver, &exe) {
         tracing::warn!("self-update: version cache of v{ver} failed: {e:#}");
     }
 
@@ -167,165 +163,6 @@ pub fn self_update(version: &str) -> Result<Value> {
         "restarting": restarting,
         "restart": restart,
     }))
-}
-
-/// Rollback vers un binaire mis en cache par les updates précédentes
-/// (#422) : `version` vide = la plus récente version cachée
-/// strictement inférieure à la courante ; version explicite = elle
-/// doit figurer dans `agentcontrol-versions/` (sinon erreur listant le
-/// cache — pour une release jamais vue localement, `update_daemon`
-/// avec le tag explicite télécharge l'artefact publié). Zéro réseau.
-/// Le binaire courant est ré-archivé avant le swap → le rollback est
-/// lui-même réversible. Même issue que l'update : sortie supervisée
-/// ou restarter détaché.
-pub fn rollback(version: &str) -> Result<Value> {
-    if UPDATING
-        .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
-        .is_err()
-    {
-        bail!("update already in progress");
-    }
-    let _guard = UpdateGuard;
-
-    let exe = std::env::current_exe().context("current_exe")?;
-    if !exe.exists() {
-        bail!("current binary already replaced — restart the daemon before a rollback");
-    }
-    let dir = exe
-        .parent()
-        .context("binary has no parent dir")?
-        .to_path_buf();
-    probe_dir_writable(&dir)
-        .with_context(|| format!("binary not writable ({}) — system-managed?", exe.display()))?;
-
-    let versions = cached_versions_in(&dir);
-    let current = env!("CARGO_PKG_VERSION");
-    let arg = version.trim().trim_start_matches('v');
-    let target = if arg.is_empty() {
-        versions
-            .iter()
-            .find(|v| semver_cmp(v, current) == std::cmp::Ordering::Less)
-            .cloned()
-            .ok_or_else(|| {
-                anyhow::anyhow!(
-                    "no cached older version (cache: {})",
-                    if versions.is_empty() {
-                        "empty".to_string()
-                    } else {
-                        versions.join(", ")
-                    }
-                )
-            })?
-    } else {
-        if !valid_version(arg) {
-            bail!("invalid target version (semver expected, e.g. \"0.5.0\")");
-        }
-        if !versions.iter().any(|v| v == arg) {
-            bail!(
-                "version {arg} not in the local cache ({}) — use update_daemon with its tag to fetch the published release",
-                if versions.is_empty() {
-                    "empty".to_string()
-                } else {
-                    versions.join(", ")
-                }
-            );
-        }
-        arg.to_string()
-    };
-
-    // Le binaire courant est ré-archivé AVANT d'être écrasé : le
-    // rollback est réversible (on peut re-rollback vers l'avant).
-    if let Err(e) = cache_binary(&dir, current, &exe) {
-        tracing::warn!("self-update: version cache of current failed: {e:#}");
-    }
-    let src = dir
-        .join(VERSIONS_DIR)
-        .join(&target)
-        .join("agentcontrol-daemon");
-    let staged = stage_executable(&src, &dir, "agentcontrol-daemon")?;
-    if let Err(e) = std::fs::rename(&staged, &exe)
-        .with_context(|| format!("replacing {}", exe.display()))
-    {
-        let _ = std::fs::remove_file(&staged);
-        return Err(e);
-    }
-    tracing::info!("self-update: rolled back to v{target} ({})", exe.display());
-    let _ = prune_versions(&dir);
-
-    let restart = arm_restart(&exe);
-    let restarting = restart != "manual";
-    if restarting {
-        deferred_exit();
-    }
-    Ok(json!({
-        "rolled_back": target,
-        "path": exe.display().to_string(),
-        "restarting": restarting,
-        "restart": restart,
-    }))
-}
-
-/// Versions de démon disponibles dans le cache local (triées semver
-/// décroissante) — `daemon_status` les expose pour l'UI rollback.
-/// `None`/vide = pas de cache (jamais updaté par cette version du
-/// démon, ou dossier non listable).
-pub fn cached_versions() -> Vec<String> {
-    let Ok(exe) = std::env::current_exe() else {
-        return Vec::new();
-    };
-    let Some(dir) = exe.parent() else {
-        return Vec::new();
-    };
-    cached_versions_in(dir)
-}
-
-fn cached_versions_in(dir: &Path) -> Vec<String> {
-    let mut vs: Vec<String> = std::fs::read_dir(dir.join(VERSIONS_DIR))
-        .map(|rd| {
-            rd.filter_map(|e| e.ok())
-                .filter(|e| e.path().join("agentcontrol-daemon").is_file())
-                .filter_map(|e| e.file_name().to_str().map(str::to_owned))
-                .filter(|n| valid_version(n))
-                .collect()
-        })
-        .unwrap_or_default();
-    vs.sort_by(|a, b| semver_cmp(b, a));
-    vs
-}
-
-/// Archive `src` (binaire exécutable) sous
-/// `<dir>/agentcontrol-versions/<ver>/agentcontrol-daemon` — copie +
-/// chmod 0755, puis prune au-delà de VERSIONS_KEEP. Best effort de
-/// l'appelant : toute erreur est remontée en Err à logger, jamais fatale.
-fn cache_binary(dir: &Path, ver: &str, src: &Path) -> Result<()> {
-    if !valid_version(ver) {
-        return Ok(());
-    }
-    let vdir = dir.join(VERSIONS_DIR).join(ver);
-    std::fs::create_dir_all(&vdir)?;
-    let dst = vdir.join("agentcontrol-daemon");
-    // Écrasement assumé : une réinstall de la même version (tag
-    // explicite) peut livrer un binaire différent (build de branche) —
-    // le cache doit refléter le DERNIER binaire vu sous ce label.
-    std::fs::copy(src, &dst)?;
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        std::fs::set_permissions(&dst, std::fs::Permissions::from_mode(0o755))?;
-    }
-    std::fs::File::open(&dst)?.sync_data()?;
-    let _ = prune_versions(dir);
-    Ok(())
-}
-
-/// Ne conserve que les VERSIONS_KEEP plus récentes versions cachées.
-fn prune_versions(dir: &Path) -> Result<()> {
-    let vroot = dir.join(VERSIONS_DIR);
-    let mut vs = cached_versions_in(dir);
-    for v in vs.split_off(VERSIONS_KEEP.min(vs.len())) {
-        let _ = std::fs::remove_dir_all(vroot.join(v));
-    }
-    Ok(())
 }
 
 /// Choisit comment le démon meurt pour laisser sa remplaçante prendre
@@ -1150,71 +987,6 @@ mod tests {
         );
         let _ = helper.wait();
         let _ = std::fs::remove_file(&marker);
-    }
-
-    /// Cache rollback (#422) : cache_binary pose le binaire sous
-    /// versions/<ver>/, cached_versions_in trie semver décroissant,
-    /// prune garde les VERSIONS_KEEP plus récentes.
-    #[test]
-    fn version_cache_archive_et_prune() {
-        let (root, dir, _staging) = fixture("cache");
-        let src = root.join("src-daemon");
-        std::fs::write(&src, b"bin").unwrap();
-
-        for v in ["0.10.0-rc.18", "0.10.0-rc.19", "0.10.0-rc.20", "0.10.0-rc.21"] {
-            cache_binary(&dir, v, &src).unwrap();
-        }
-        // Version invalide ignorée silencieusement.
-        cache_binary(&dir, "../evil", &src).unwrap();
-
-        let vs = cached_versions_in(&dir);
-        assert_eq!(
-            vs,
-            vec![
-                "0.10.0-rc.21".to_string(),
-                "0.10.0-rc.20".to_string(),
-                "0.10.0-rc.19".to_string()
-            ]
-        );
-        // rc.18 élagué au-delà de VERSIONS_KEEP.
-        assert!(!dir.join(VERSIONS_DIR).join("0.10.0-rc.18").exists());
-        assert!(dir
-            .join(VERSIONS_DIR)
-            .join("0.10.0-rc.21")
-            .join("agentcontrol-daemon")
-            .is_file());
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            assert_eq!(
-                std::fs::metadata(dir.join(VERSIONS_DIR).join("0.10.0-rc.21").join("agentcontrol-daemon"))
-                    .unwrap()
-                    .permissions()
-                    .mode()
-                    & 0o777,
-                0o755
-            );
-        }
-        let _ = std::fs::remove_dir_all(&root);
-    }
-
-    /// `cache_binary` réécrit une version existante : une réinstall du
-    /// même tag avec un binaire différent doit rafraîchir le cache.
-    #[test]
-    fn version_cache_reecrit_version_existante() {
-        let (root, dir, _staging) = fixture("cache2");
-        let src = root.join("src-daemon");
-        std::fs::write(&src, b"v1").unwrap();
-        cache_binary(&dir, "0.10.0", &src).unwrap();
-        std::fs::write(&src, b"v2").unwrap();
-        cache_binary(&dir, "0.10.0", &src).unwrap();
-
-        assert_eq!(
-            std::fs::read(dir.join(VERSIONS_DIR).join("0.10.0").join("agentcontrol-daemon"))
-                .unwrap(),
-            b"v2"
-        );
-        let _ = std::fs::remove_dir_all(&root);
     }
 
     #[test]

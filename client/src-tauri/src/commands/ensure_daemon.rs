@@ -125,6 +125,10 @@ const PROBE_SCRIPT: &str = "set -e; echo step:check >&2; arch=$(uname -m); \
 /// contrôlées, I1) puis install + superviseur + probe final — section
 /// inchangée du script historique, hors download qui vit désormais
 /// côté client. Dernière ligne stdout : `installed:<ver>`.
+/// L'install pose aussi `$bin.prev` (copie du binaire précédent) —
+/// filet manuel de rollback, rien ne le consomme automatiquement ;
+/// le rollback piloté passe par le cache `agentcontrol-versions/`
+/// du démon lui-même (#422).
 const INSTALL_SCRIPT: &str = "set -e; \
     d=$HOME/.cache/agentcontrol-upd; rm -rf \"$d\"; mkdir -p \"$d\"; cd \"$d\" || exit 1; \
     bin=$HOME/.local/bin/agentcontrol-daemon; \

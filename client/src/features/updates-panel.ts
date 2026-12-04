@@ -10,7 +10,7 @@
 import { getVersion, isWeb } from "../core/bridge";
 import { $ } from "../core/dom";
 import { isAndroid, shellOpen } from "../core/chrome";
-import { cmpVer, connLabel } from "../core/conn";
+import { cmpVer, connLabel, sameVerCore } from "../core/conn";
 import { call } from "../core/rpc";
 import { t } from "../i18n";
 import { nav } from "../ui/nav";
@@ -266,7 +266,13 @@ export class UpdatesPanel {
     }
     const sync = () => {
       const target = sel.value;
-      const appOk = !isWeb && !!o.lv && !!target && cmpVer(target, o.lv) < 0;
+      // Android : PackageInstaller refuse un versionCode plus bas —
+      // le code dérive du X.Y.Z → rollback app possible seulement à
+      // cœur semver égal (rc.N → rc.N-1, cas #421). Entre cycles
+      // (0.11.x → 0.10.x) il faudrait désinstaller d'abord : pas
+      // proposé ici, le bouton démon reste disponible.
+      const appOk = !isWeb && !!o.lv && !!target && cmpVer(target, o.lv) < 0 &&
+        (!isAndroid() || sameVerCore(target, o.lv));
       const dOk = !!o.ck && !!o.dv && !!target && cmpVer(target, o.dv) < 0;
       appBtn.hidden = !appOk;
       dBtn.hidden = !dOk;
