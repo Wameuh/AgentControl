@@ -20,6 +20,17 @@ import type { SavedConn, SessionMeta } from "../core/types";
 export const rcChannel = () =>
   localStorage.getItem("ac-rcchannel") === "1";
 
+/** Freeze d'update (#422) : l'utilisateur gèle les mises à jour après
+ *  une release cassée — le check boot ne propose plus rien et le
+ *  panneau Updates n'affiche pas les boutons d'install. Persisté en
+ *  localStorage, par appareil. */
+export const updateFrozen = () =>
+  localStorage.getItem("ac-updfreeze") === "1";
+export function setUpdateFrozen(frozen: boolean) {
+  if (frozen) localStorage.setItem("ac-updfreeze", "1");
+  else localStorage.removeItem("ac-updfreeze");
+}
+
 // Version distante : fetch direct (pas d'outil local), fallback commande Rust.
 // releases/latest exclut les prereleases → canal rc = liste + max semver.
 // Fetch bornés : un réseau en blackhole ferait popper dlg-outdated (modal,
@@ -193,6 +204,28 @@ async function onAndroidInstallState(p: AndroidInstallState) {
   }
 }
 
+/// Versions récentes publiées, triées semver décroissante — alimente
+/// le sélecteur de rollback du panneau Updates (#422). Stable ET rc
+/// confondues (canal rc = même source) ; `limit` borne la liste.
+/// Retourne [] si la sonde échoue — la section rollback se masque.
+export async function recentVersions(limit = 8): Promise<string[]> {
+  try {
+    const r = await fetch(
+      "https://api.github.com/repos/Wameuh/AgentControl/releases?per_page=20",
+      { signal: AbortSignal.timeout(FETCH_TIMEOUT) },
+    );
+    if (!r.ok) return [];
+    const rels = (await r.json()) as { tag_name?: string; draft?: boolean }[];
+    const vs = rels
+      .filter((x) => !x.draft && x.tag_name)
+      .map((x) => x.tag_name!.replace(/^v/, ""))
+      .sort((a, b) => cmpVer(b, a));
+    return vs.slice(0, limit);
+  } catch {
+    return [];
+  }
+}
+
 /// Update du client vers `tag` : desktop = installeur auto
 /// (`update_client`) ; Android = `update_client` aussi — le backend
 /// télécharge l'APK dans le cache de l'app, vérifie l'intégrité de la
@@ -298,8 +331,17 @@ export async function performDaemonUpdate(o: {
   target: string;
   current: string;
   cfg: SavedConn | null;
+  /** Rollback (#422) : target < current — la confirmation le dit, le
+   *  script ssh saute sa garde `newer:` (allowDowngrade) et le démon
+   *  capable préfère son cache local (rollback_daemon, zéro réseau)
+   *  quand la cible y figure. */
+  downgrade?: boolean;
+  /** Version du client — avertit quand le rollback démon passe SOUS
+   *  la version du client (paire incohérente = panne #421). */
+  clientVer?: string;
 }) {
   const host = connLabel(o.conn);
+  const downgrade = o.downgrade === true;
   // Statut d'abord : `frame_cap` dit si le démon applique le cap de
   // frames (#421) — sans lui, `list_sessions` répond « response too
   // large » (frame > 64 Kio) et l'appel est voué à l'échec : on saute
@@ -323,11 +365,25 @@ export async function performDaemonUpdate(o: {
     (s.conn ?? "web") === o.conn && s.state !== "dead" &&
     s.state !== "interrupted" &&
     s.state !== "asleep" && s.state !== "wait-asleep").length;
+  // Compat (#421) : un démon rollbacké SOUS la version du client
+  // reproduit la panne des frames pré-cap — la confirmation le dit
+  // crûment et l'UI propose le rollback app en regard.
+  const underClient = downgrade && !!o.clientVer &&
+    cmpVer(o.target, o.clientVer) < 0;
   const ok = await confirmPair(
-    t("dupdate_h"),
-    n == null
-      ? t("dupdate_msg_unk", { dv: o.current, lv: o.target, host })
-      : t("dupdate_msg", { dv: o.current, lv: o.target, host, n }),
+    downgrade ? t("drb_h") : t("dupdate_h"),
+    underClient
+      ? t("drb_compat_msg", {
+          dv: o.current, lv: o.target, cv: o.clientVer!, host,
+          n: n ?? "?",
+        })
+      : n == null
+        ? (downgrade
+          ? t("drb_msg_unk", { dv: o.current, lv: o.target, host })
+          : t("dupdate_msg_unk", { dv: o.current, lv: o.target, host }))
+        : (downgrade
+          ? t("drb_msg", { dv: o.current, lv: o.target, host, n })
+          : t("dupdate_msg", { dv: o.current, lv: o.target, host, n })),
     t("update_now"),
   );
   if (!ok) return;
@@ -341,16 +397,34 @@ export async function performDaemonUpdate(o: {
   // → 60 s muet. Sans le flag et hors ssh : pas d'exec possible.
   // (`st` a été lu en tête de fonction pour le gate frame_cap.)
   if (st?.self_update === true) {
+    // Rollback : la cible est-elle dans le cache local du démon
+    // (rollback_versions de daemon_status) ? Alors rollback_daemon
+    // restaure le binaire SANS réseau — le chemin de secours quand
+    // GitHub est injoignable ou que la release incriminée ne doit
+    // plus être touchée.
+    const cached = Array.isArray(st?.rollback_versions)
+      ? (st.rollback_versions as unknown[]).filter(
+          (v): v is string => typeof v === "string")
+      : [];
+    const useCache = downgrade && st?.rollback === true &&
+      cached.includes(o.target);
     notify("info", t("updating_daemon", { dv: o.current, lv: o.target }));
     try {
-      const r = await call<{
-        updated?: string;
-        restarting?: boolean;
-        noop?: boolean;
-        path?: string;
-      }>("update_daemon", { conn: o.conn, version: o.target });
-      if (r?.noop) notify("info", t("update_uptodate", { v: o.target }));
-      else if (r?.restarting) {
+      const r = useCache
+        ? await call<{
+            rolled_back?: string;
+            restarting?: boolean;
+            path?: string;
+          }>("rollback_daemon", { conn: o.conn, version: o.target })
+        : await call<{
+            updated?: string;
+            restarting?: boolean;
+            noop?: boolean;
+            path?: string;
+          }>("update_daemon", { conn: o.conn, version: o.target });
+      if (!useCache && (r as { noop?: boolean })?.noop) {
+        notify("info", t("update_uptodate", { v: o.target }));
+      } else if (r?.restarting) {
         notify("success", t("dupdate_self_ok", { lv: o.target }));
       } else {
         notify("warn", t("dupdate_self_manual", {
@@ -379,13 +453,15 @@ export async function performDaemonUpdate(o: {
 /// Repli ssh (`ensure_daemon` → install/update distant idempotent) —
 /// résultat "ok:*"|"newer:*"|"busy:*"|"installed:*" traduit en toast.
 async function daemonViaScript(
-  o: { conn: string; target: string; current: string; cfg: SavedConn | null },
+  o: { conn: string; target: string; current: string; cfg: SavedConn | null;
+       downgrade?: boolean },
   host: string,
 ) {
   if (!o.cfg) return;
   try {
     const res = await invoke<string>(
-      "ensure_daemon", daemonParams(o.cfg, o.target));
+      "ensure_daemon",
+      daemonParams(o.cfg, o.target, false, o.downgrade === true));
     if (res.startsWith("ok:")) {
       notify("info", t("update_uptodate", { v: res.slice(3) }));
     } else if (res.startsWith("newer:")) {
@@ -547,6 +623,9 @@ export function checkBootUpdate(openPanel: (chip: HTMLElement) => void) {
   // Pas de client à mettre à jour en mode web : la SPA est livrée par le
   // démon — sa « version » suit celle du binaire qui la sert.
   if (isWeb) return;
+  // Freeze d'update (#422) : plus aucune proposition tant que
+  // l'utilisateur n'a pas relâché le panneau Updates.
+  if (updateFrozen()) return;
   // Android : les events `update_install_state` (install annulée,
   // bloquée, permission) doivent être écoutés même sans clic update —
   // le plugin les émet au onResume après retour de l'installeur.

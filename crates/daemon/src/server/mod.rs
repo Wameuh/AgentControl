@@ -1100,6 +1100,7 @@ impl Daemon {
             } => self.h_daemon_log_tail(file, offset, limit).await,
             ReqKind::DaemonStatus => self.h_daemon_status().await,
             ReqKind::UpdateDaemon { version } => self.h_update_daemon(version).await,
+            ReqKind::RollbackDaemon { version } => self.h_rollback_daemon(version).await,
             ReqKind::TokenRotate => self.h_token_rotate().await,
             ReqKind::ListAgents => self.h_list_agents().await,
             // Auth guidée (item #402) : `auth_agent_login` est routé

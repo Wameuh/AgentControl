@@ -24,6 +24,7 @@ export function connKeyOf(cfg: Record<string, unknown>, isAndroid = false) {
 /// après une réponse `managed:*` de la sonde (garde « managé ailleurs »).
 export function daemonParams(
   cfg: Record<string, unknown>, tag: string, allowManaged = false,
+  allowDowngrade = false,
 ) {
   return {
     host: cfg.host,
@@ -37,6 +38,7 @@ export function daemonParams(
     native: cfg.native ?? null,
     hostKeys: cfg.host_keys ?? null,
     allowManaged,
+    allowDowngrade,
   };
 }
 

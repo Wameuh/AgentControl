@@ -34,6 +34,8 @@ const RELEASES: &str = "https://github.com/Wameuh/AgentControl/releases";
 /// `install:<arch>`. `{t}`/`{p}` = tag cible / port démon, `{f}` =
 /// « forçage » (1 = l'utilisateur a confirmé « installer quand même »
 /// après un `managed:` — les gardes managé sont alors sautées),
+/// `{d}` = « downgrade » (1 = rollback vers une version plus ancienne
+/// demandée explicitement — la garde `newer:` est alors sautée, #422),
 /// substitués côté Rust.
 ///
 /// `ver` non vide = le démon répond — à jour quel que soit le
@@ -80,7 +82,7 @@ const PROBE_SCRIPT: &str = "set -e; echo step:check >&2; arch=$(uname -m); \
     ac=$(command -v acctl 2>/dev/null || true); [ -z \"$ac\" ] && [ -x \"$HOME/.local/bin/acctl\" ] && ac=\"$HOME/.local/bin/acctl\"; \
     ver=$({ [ -n \"$ac\" ] && \"$ac\" status 2>/dev/null || true; } | grep -o '\"version\":\"[^\"]*\"' | cut -d'\"' -f4); \
     if [ \"$ver\" = \"{t}\" ]; then echo ok:$ver; exit 0; fi; \
-    if [ -n \"$ver\" ] && [ \"$ver\" != \"{t}\" ] && \
+    if [ -n \"$ver\" ] && [ \"$ver\" != \"{t}\" ] && [ \"{d}\" != \"1\" ] && \
        [ \"$(printf '%s\\n%s\\n' \"{t}\" \"$ver\" | sed 's/-rc\\./~rc./g' | sort -V | tail -n1)\" = \"$(echo \"$ver\" | sed 's/-rc\\./~rc./g')\" ]; then \
        echo newer:$ver; exit 0; fi; \
     rc=7; \
@@ -128,6 +130,7 @@ const INSTALL_SCRIPT: &str = "set -e; \
     bin=$HOME/.local/bin/agentcontrol-daemon; \
     echo step:push >&2; cat > acd.tgz; \
     echo step:install >&2; tar xzf acd.tgz; \
+    if [ -f "$bin" ]; then cp -a "$bin" "$bin.prev" 2>/dev/null || true; fi; \
     install -Dm755 agentcontrol-daemon $bin; \
     install -Dm755 acctl $HOME/.local/bin/acctl; \
     for f in acp-*; do [ -f \"$f\" ] && install -Dm755 \"$f\" \"$HOME/.local/bin/$f\"; done; \
@@ -504,6 +507,9 @@ async fn fetch_verified_daemon(
 /// `allow_managed` : l'utilisateur a confirmé « installer quand même »
 /// après un `managed:*` — la sonde saute alors les gardes « managé
 /// ailleurs » et peut conclure `install:*`.
+/// `allow_downgrade` : rollback explicite vers une version plus
+/// ancienne (#422) — la sonde saute la garde `newer:` qui refuserait
+/// sinon d'installer un tag plus vieux que le démon présent.
 #[tauri::command]
 #[allow(clippy::too_many_arguments)]
 pub(crate) async fn ensure_daemon(
@@ -519,6 +525,7 @@ pub(crate) async fn ensure_daemon(
     native: Option<bool>,
     host_keys: Option<Vec<String>>,
     allow_managed: Option<bool>,
+    allow_downgrade: Option<bool>,
 ) -> Result<String, String> {
     let t0 = std::time::Instant::now();
     client_core::log(Level::Info, format!("ensure_daemon {host} tag={tag}"));
@@ -560,7 +567,8 @@ pub(crate) async fn ensure_daemon(
     let probe = PROBE_SCRIPT
         .replace("{t}", &tag)
         .replace("{p}", &remote_port.unwrap_or(7331).to_string())
-        .replace("{f}", if allow_managed.unwrap_or(false) { "1" } else { "0" });
+        .replace("{f}", if allow_managed.unwrap_or(false) { "1" } else { "0" })
+        .replace("{d}", if allow_downgrade.unwrap_or(false) { "1" } else { "0" });
     let (code, out, err) = run_script(&app, &host, &run, &probe, None, 120).await?;
     let last = last_line(&out);
     log_result(&host, code, &last, &err, &t0);

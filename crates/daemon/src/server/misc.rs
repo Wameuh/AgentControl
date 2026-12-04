@@ -83,6 +83,9 @@ impl Daemon {
             // Idem pour ReqKind::SessionSetSteps (étapes de
             // tâche publiées par l'agent — panneau du client).
             "steps": true,
+            // Idem pour ReqKind::RollbackDaemon (rollback vers un
+            // binaire mis en cache par les updates, #422).
+            "rollback": true,
             // Idem pour les RPC auth guidée (auth_agent_* —
             // re-login claude/codex depuis le client, item #402).
             "auth_agents": true,
@@ -99,6 +102,11 @@ impl Daemon {
                 "token_path": self.root.join("daemon.token").display().to_string(),
             },
             "host": host,
+            // Versions de démon conservées par le cache update
+            // (agentcontrol-versions/, #422) — la liste des cibles
+            // rollback proposées par l'UI ; vide avant le premier
+            // update opéré par un démon ≥ cette version.
+            "rollback_versions": crate::selfupdate::cached_versions(),
         }))
     }
 
@@ -145,6 +153,21 @@ impl Daemon {
         tokio::task::spawn_blocking(move || crate::selfupdate::self_update(&version))
             .await
             .context("self-update task")?
+    }
+
+    /// `RollbackDaemon` (#422) : retour à un binaire mis en cache par
+    /// les updates précédentes — zéro réseau, même issue que
+    /// `update_daemon` (sortie supervisée / restarter détaché).
+    /// Bloquant (IO) → `spawn_blocking`.
+    pub(super) async fn h_rollback_daemon(
+        self: &Arc<Self>,
+        version: Option<String>,
+    ) -> Result<Value> {
+        tokio::task::spawn_blocking(move || {
+            crate::selfupdate::rollback(version.as_deref().unwrap_or(""))
+        })
+        .await
+        .context("rollback task")?
     }
 
     /// `TokenRotate` (`acctl token rotate`) : régénère `daemon.token`

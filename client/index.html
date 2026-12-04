@@ -853,6 +853,14 @@
             <span class="upd-v" id="upd-daemon-v">—</span>
             <button type="button" id="upd-daemon-go" hidden data-i18n="daemon_update_now">Update daemon</button>
           </div>
+          <div class="upd-row" id="upd-rb-row" hidden>
+            <span class="upd-l" data-i18n="upd_rollback">Rollback</span>
+            <span class="upd-v"><select id="upd-rb-sel"></select></span>
+            <span class="upd-rb-btns">
+              <button type="button" id="upd-rb-app" hidden data-i18n="upd_app">This app</button>
+              <button type="button" id="upd-rb-daemon" hidden data-i18n="upd_daemon">Daemon</button>
+            </span>
+          </div>
           <div class="upd-row" id="upd-chan-row">
             <span class="upd-l" data-i18n="upd_channel">Channel</span>
             <div class="s-seg" id="upd-chan" role="radiogroup" data-i18n-aria="upd_channel" aria-label="Channel">
@@ -863,6 +871,7 @@
           <p class="upd-status" id="upd-status" role="status"></p>
           <div class="upd-foot">
             <button type="button" id="upd-check" class="link" data-i18n="upd_check_now">Check now</button>
+            <button type="button" id="upd-freeze" class="link" data-i18n="upd_freeze">Freeze updates</button>
             <button type="button" id="upd-notes" class="link" data-i18n="upd_notes">Release notes</button>
           </div>
         </div>

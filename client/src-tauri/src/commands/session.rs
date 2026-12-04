@@ -526,6 +526,10 @@ fn req_from(method: &str, p: Value) -> Result<ReqKind, String> {
             limit: p.get("limit").and_then(Value::as_u64),
         },
         "update_daemon" => ReqKind::UpdateDaemon { version: s("version") },
+        // Rollback vers un binaire mis en cache par les updates du
+        // démon (#422) — `version` absent = la plus récente version
+        // cachée inférieure à la courante.
+        "rollback_daemon" => ReqKind::RollbackDaemon { version: so("version") },
         "list_agents" => ReqKind::ListAgents,
         "model_costs" => ReqKind::ModelCosts { agent: s("agent") },
         "refresh_agent_caps" => ReqKind::RefreshAgentCaps { agent: s("agent") },
