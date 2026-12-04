@@ -119,6 +119,12 @@ verdict — see docs/maintainer.md § Drafts).
 - **Secrets**: the local log only carries rc + output tail, but `meta`
   contains the command and the ping message shows name|cmd — pass
   `--name` and avoid plaintext secrets in `<cmd>`.
+- **Detached spawn? Close every inherited fd**: `ac-wait` already does
+  it, but if you write your own waiter/poller that outlives the tool
+  call, redirect stdin/stdout/stderr AND close all fds ≥3 before
+  detaching — a stray fd pointing at the tool-call's output pipe keeps
+  it open forever (no EOF) and your turn never ends (#425). Pattern:
+  `setsid nohup bash -c 'for fd in {3..1024}; do eval "exec $fd>&-" 2>/dev/null; done; exec "$@"' _ your-cmd …`.
 - The waiter survives the end of your turn (detached process), not a
   machine reboot.
 
