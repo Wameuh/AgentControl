@@ -1072,11 +1072,17 @@ impl Daemon {
     // Dispatch
     // -----------------------------------------------------------------------
 
-    pub async fn dispatch(self: &Arc<Self>, req: Request) -> Response {
+    /// `conn_proto` = niveau protocole de la CONNEXION (méta d'auth /
+    /// 1re requête / upgrade WS) — `Request.client.proto` reste
+    /// prioritaire quand la requête le porte (chemins sans handshake
+    /// conn : POST /rpc one-shot). Sert à `session_info` pour décider
+    /// de l'élision des catalogues (#421).
+    pub async fn dispatch(self: &Arc<Self>, req: Request, conn_proto: Option<u32>) -> Response {
         let id = req.id;
         let kind = req.req.kind_name();
         debug!("req #{id} {kind}");
-        match self.handle(req.req).await {
+        let proto = req.client.as_ref().and_then(|c| c.proto).or(conn_proto);
+        match self.handle(req.req, proto).await {
             Ok(v) => Response::ok(id, v),
             Err(e) => {
                 debug!("req #{id} {kind} → {e:#}");
@@ -1085,7 +1091,7 @@ impl Daemon {
         }
     }
 
-    async fn handle(self: &Arc<Self>, req: ReqKind) -> Result<Value> {
+    async fn handle(self: &Arc<Self>, req: ReqKind, proto: Option<u32>) -> Result<Value> {
         match req {
             ReqKind::DaemonLogTail {
                 file,
@@ -1238,7 +1244,8 @@ impl Daemon {
             ReqKind::QueueSteer { session, index } => self.h_queue_steer(session, index).await,
             ReqKind::QueueClear { session } => self.h_queue_clear(session).await,
             ReqKind::Cancel { session } => self.h_cancel(session).await,
-            ReqKind::SessionInfo { session } => self.h_session_info(session).await,
+            ReqKind::SessionInfo { session } => self.h_session_info(session, proto).await,
+            ReqKind::SessionCatalogs { session } => self.h_session_catalogs(session).await,
             ReqKind::SetMode { session, mode } => self.h_set_mode(session, mode).await,
             ReqKind::SetModel { session, model } => self.h_set_model(session, model).await,
             ReqKind::SetAdvisor { session, advisor } => self.h_set_advisor(session, advisor).await,
@@ -1802,8 +1809,15 @@ impl Daemon {
                     let d = Arc::clone(self);
                     let w = outbox.clone();
                     let method = req.req.kind_name();
+                    // Niveau proto de la connexion (meta d'auth / 1re
+                    // requête / upgrade WS) — lu au dispatch : la meta
+                    // peut se remplir après la 1re requête.
+                    let conn_proto = {
+                        let m = meta.lock().unwrap_or_else(|e| e.into_inner());
+                        m.as_ref().and_then(|i| i.proto)
+                    };
                     tokio::spawn(async move {
-                        let resp = d.dispatch(req).await;
+                        let resp = d.dispatch(req, conn_proto).await;
                         let _ = Self::send_resp(&w, &resp, method);
                     });
                 }

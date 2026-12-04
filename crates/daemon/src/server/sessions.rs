@@ -88,7 +88,16 @@ impl Daemon {
         let mut end = start;
         while end < list.len() && (sessions.len() as u64) < limit {
             let (m, s) = &list[end];
-            let v = session_meta_json(m, s)?;
+            let mut v = session_meta_json(m, s)?;
+            // Garde-fou par entrée (#421) : la borne `!sessions.is_empty()`
+            // laisse passer la PREMIÈRE entrée quelle que soit sa taille —
+            // une meta pathologique produisait des pages de 400 Ko,
+            // frames rejetées par le cap. Au-delà du budget, on réduit
+            // aux scalaires essentiels : une entrée ne doit JAMAIS à
+            // elle seule dépasser la frame.
+            if serde_json::to_string(&v)?.len() > PAGE_BYTES {
+                v = minimal_session_json(m, s)?;
+            }
             let sz = serde_json::to_string(&v)?.len();
             if !sessions.is_empty() && bytes + sz > PAGE_BYTES {
                 break;
@@ -1581,7 +1590,11 @@ impl Daemon {
         Ok(json!({"cancelled": true}))
     }
 
-    pub(super) async fn h_session_info(self: &Arc<Self>, session: String) -> Result<Value> {
+    pub(super) async fn h_session_info(
+        self: &Arc<Self>,
+        session: String,
+        proto: Option<u32>,
+    ) -> Result<Value> {
         let s = self.get_session(&session).await?;
         let mut meta = s.meta_snapshot();
         // Même dérivation « wait » que list_sessions (idle/asleep
@@ -1589,14 +1602,44 @@ impl Daemon {
         // détail du waiter dans `meta.wait` (#189).
         let waiting = super::orch::acwait_live_waiters();
         derive_wait_state(&mut meta, &waiting, super::orch::now_secs());
-        Ok(json!({
-            "meta": meta,
+        let mut meta_v = serde_json::to_value(&meta)?;
+        // Catalogues élidés pour les clients proto ≥ CLIENT_PROTO_CATALOGS
+        // (#421) : ~40-80 Ko de données quasi statiques par agent qui
+        // faisaient de session_info une frame > cap. Le client les
+        // récupère via `session_catalogs` (marqueur `catalogs_split`).
+        // En dessous : meta complet, comportement historique.
+        let split = proto.unwrap_or(0) >= proto::CLIENT_PROTO_CATALOGS;
+        if split {
+            elide_catalogs(&mut meta_v);
+        }
+        let mut out = json!({
+            "meta": meta_v,
             "pending": s.pending_requests(),
             "alive": s.is_alive(),
             "queue": s.queue_snapshot(),
             "last_seq": s.journal.last_seq(),
             "steps": s.steps_snapshot(),
-        }))
+        });
+        if split {
+            out["catalogs_split"] = json!(true);
+        }
+        Ok(out)
+    }
+
+    /// Catalogues élidés de `session_info` (#421) : endpoint dédié,
+    /// borné — les descriptions de schémas MCP peuvent eux-mêmes être
+    /// grosses ; la borne garantit une frame sous le cap.
+    pub(super) async fn h_session_catalogs(self: &Arc<Self>, session: String) -> Result<Value> {
+        let s = self.get_session(&session).await?;
+        let meta = s.meta_snapshot();
+        let mut v = json!({
+            "available_commands": meta.available_commands,
+            "config_options": meta.config_options,
+            "available_models": meta.available_models,
+            "advisor_models": meta.advisor_models,
+        });
+        bound_catalogs(&mut v);
+        Ok(v)
     }
 
     pub(super) async fn h_set_mode(
@@ -1876,10 +1919,108 @@ fn derive_wait_state(
     }
 }
 
+/// Champs « catalogue » du SessionMeta : annonces quasi statiques par
+/// agent (commandes slash, options de config, modèles, advisors)
+/// dupliquées dans CHAQUE entrée de liste — ~40-80 Ko/session qui
+/// faisaient exploser les frames (#421 : session_info 88 Ko, pages
+/// `list_sessions_page` de 400 Ko). Les listes les élaguent (elles ne
+/// servent qu'à la sidebar) ; `session_info` les sépare via
+/// `session_catalogs` pour les clients proto ≥ CLIENT_PROTO_CATALOGS.
+const CATALOG_KEYS: [&str; 4] = [
+    "available_commands",
+    "config_options",
+    "available_models",
+    "advisor_models",
+];
+
+/// Remplace les clés catalogue par `[]` — tableau vide plutôt
+/// qu'absent : les types TS les déclarent requis et un `.length`
+/// sur `undefined` casserait un rendu de liste.
+fn elide_catalogs(v: &mut Value) {
+    if let Some(o) = v.as_object_mut() {
+        for k in CATALOG_KEYS {
+            o.insert(k.into(), json!([]));
+        }
+    }
+}
+
+/// Borne OCTETS des catalogues `session_catalogs` (#421) : les
+/// descriptions de schémas MCP peuvent eux-mêmes dépasser le cap de
+/// frame — la réponse reste sous ~44 Kio par dégradation progressive :
+/// retrait des textes (`description`/`hint`), troncature des tableaux,
+/// puis vidage en dernier recours (sélecteurs vides plutôt qu'une
+/// frame rejetée).
+fn bound_catalogs(v: &mut Value) {
+    const BUDGET: usize = 44 * 1024;
+    let fits = |v: &Value| {
+        serde_json::to_string(v)
+            .map(|s| s.len() <= BUDGET)
+            .unwrap_or(false)
+    };
+    if fits(v) {
+        return;
+    }
+    strip_catalog_text(v);
+    if fits(v) {
+        return;
+    }
+    if let Some(o) = v.as_object_mut() {
+        for val in o.values_mut() {
+            if let Some(a) = val.as_array_mut() {
+                a.truncate(24);
+            }
+        }
+    }
+    if !fits(v) {
+        if let Some(o) = v.as_object_mut() {
+            for val in o.values_mut() {
+                *val = json!([]);
+            }
+        }
+    }
+}
+
+/// Retire récursivement les champs texte les plus lourds des items de
+/// catalogue (`description`, `hint`, `label`) — noms/valeurs conservés.
+fn strip_catalog_text(v: &mut Value) {
+    match v {
+        Value::Object(o) => {
+            for (k, val) in o.iter_mut() {
+                if matches!(k.as_str(), "description" | "hint" | "label") {
+                    *val = json!("");
+                } else {
+                    strip_catalog_text(val);
+                }
+            }
+        }
+        Value::Array(a) => {
+            for item in a.iter_mut() {
+                strip_catalog_text(item);
+            }
+        }
+        _ => {}
+    }
+}
+
+/// Méta réduite aux scalaires — garde-fou par entrée (#421) : même
+/// élaguée, une meta pathologique (titre/geants champs) ne doit
+/// JAMAIS à elle seule dépasser le budget page, sinon la pagination
+/// est impossible par construction. Les tableaux/objets (catalogues
+/// déjà vides, last_error, wait…) sont sacrifiés — la fiche session
+/// complète reste disponible via session_info.
+fn minimal_session_json(m: &SessionMeta, s: &Arc<Session>) -> Result<Value> {
+    let mut v = session_meta_json(m, s)?;
+    if let Some(o) = v.as_object_mut() {
+        o.retain(|_, val| val.is_string() || val.is_number() || val.is_boolean() || val.is_null());
+    }
+    Ok(v)
+}
+
 /// Sérialisation d'une meta de liste : la meta persistée ne porte pas
 /// l'activité du journal — `last_event_ts` (dernier event, ISO-8601) est
 /// jointe ici pour le prefetch client (#419). Additif côté wire : les
 /// vieux clients l'ignorent, les vieux démons ne l'émettent pas.
+/// Les catalogues sont élagués (cf. CATALOG_KEYS).
 fn session_meta_json(m: &SessionMeta, s: &Arc<Session>) -> Result<Value> {
     let mut v = serde_json::to_value(m)?;
     let ts = last_event_ts(s);
@@ -1888,6 +2029,10 @@ fn session_meta_json(m: &SessionMeta, s: &Arc<Session>) -> Result<Value> {
             o.insert("last_event_ts".into(), json!(ts));
         }
     }
+    // Listes seulement (session_info ne passe pas par ici) : les
+    // catalogues dupliqués par session ne servent pas à la sidebar —
+    // ils sont récupérés à la demande (session_catalogs / fiche).
+    elide_catalogs(&mut v);
     Ok(v)
 }
 

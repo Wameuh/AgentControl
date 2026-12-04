@@ -790,6 +790,16 @@ pub const PR_UNRESOLVED_AFTER: u32 = 3;
 /// (item #421 — fenêtre de versions mixtes).
 pub const CLIENT_PROTO_FRAME_CAP: u32 = 1;
 
+/// Niveau 2 : en plus du cap de frame, le client sait fusionner les
+/// catalogues élidés — `session_info` ne porte plus
+/// `available_commands`/`config_options`/`available_models`/
+/// `advisor_models` (champs quasi statiques par agent, ~40-80 Ko par
+/// session qui faisaient explosser chaque frame, #421) et les
+/// récupère via `session_catalogs` à l'ouverture. En dessous, le
+/// démon garde les catalogues dans `session_info` (comportement
+/// d'avant la séparation).
+pub const CLIENT_PROTO_CATALOGS: u32 = 2;
+
 /// Identité non sensible du client, transportée dans l'enveloppe
 /// `Request.client` : kind (`desktop`/`android`/`web`/`acctl`/…),
 /// version réellement buildée et plateforme/OS. Additive — les vieux
@@ -1243,7 +1253,17 @@ pub enum ReqKind {
         session: String,
     },
     /// Meta + demandes en attente + état détaillé (pour reconnect UI).
+    /// Pour les clients `proto >= CLIENT_PROTO_CATALOGS`, `meta` est
+    /// élidé de ses catalogues (marqueur `catalogs_split`) — les
+    /// récupérer via `SessionCatalogs`.
     SessionInfo {
+        session: String,
+    },
+    /// Catalogues élidés de `session_info` (commandes slash, options
+    /// de config, modèles, advisors) — endpoint dédié pour que la
+    /// frame reste sous le cap (#421). Additif : les vieux démons
+    /// répondent « unknown variant ».
+    SessionCatalogs {
         session: String,
     },
     SetMode {
@@ -1878,6 +1898,7 @@ impl ReqKind {
             Self::Subscribe { .. } => "subscribe",
             Self::Cancel { .. } => "cancel",
             Self::SessionInfo { .. } => "session_info",
+            Self::SessionCatalogs { .. } => "session_catalogs",
             Self::SetMode { .. } => "set_mode",
             Self::SetModel { .. } => "set_model",
             Self::SetAdvisor { .. } => "set_advisor",

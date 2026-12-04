@@ -88,8 +88,9 @@ pub async fn upgrade_and_serve(
         version: Some(env!("CARGO_PKG_VERSION").into()),
         platform: None,
         // Les assets web sont embarqués dans CE binaire — même version
-        // que le démon, donc protocole courant (cap de frame strict).
-        proto: Some(proto::CLIENT_PROTO_FRAME_CAP),
+        // que le démon : protocole courant (cap strict + catalogues
+        // élidés fusionnés par wsclient).
+        proto: Some(proto::CLIENT_PROTO_CATALOGS),
     }
     .sanitized();
     tracing::info!("conn ws {peer} auth ok {}", identity.describe());

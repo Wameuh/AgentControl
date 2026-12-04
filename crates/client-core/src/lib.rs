@@ -980,7 +980,10 @@ fn wire_identity(identity: &ClientIdentity) -> Option<ClientIdentity> {
         return None;
     }
     let mut i = identity.sanitized();
-    i.proto = Some(proto::CLIENT_PROTO_FRAME_CAP);
+    // Niveau max de CE code : catalogues élidés + session_catalogs.
+    // Un appelant qui déclare explicitement un niveau moindre (acctl,
+    // pont MCP — pas de fusion des catalogues) le conserve.
+    i.proto = Some(i.proto.unwrap_or(proto::CLIENT_PROTO_CATALOGS));
     Some(i)
 }
 
@@ -1250,6 +1253,7 @@ fn req_heavy(name: &str) -> bool {
         name,
         "list_sessions"
             | "list_sessions_page"
+            | "session_catalogs"
             | "pr_list"
             | "pr_list_page"
             | "pr_sync"
@@ -1276,6 +1280,7 @@ fn req_dedupable(name: &str) -> bool {
         "daemon_status"
             | "list_sessions"
             | "list_sessions_page"
+            | "session_catalogs"
             | "list_agents"
             | "model_costs"
             | "model_catalog"

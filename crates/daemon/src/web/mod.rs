@@ -217,7 +217,7 @@ async fn rpc(daemon: &Arc<Daemon>, stream: &mut TcpStream, head: &http::Head) ->
     };
     let parsed: Result<proto::Request, _> = serde_json::from_slice(&body);
     let resp = match parsed {
-        Ok(req) => daemon.dispatch(req).await,
+        Ok(req) => daemon.dispatch(req, None).await,
         Err(e) => proto::Response::err(0, format!("parse: {e}")),
     };
     let out = serde_json::to_vec(&resp)?;
