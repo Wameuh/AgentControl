@@ -67,7 +67,7 @@ async fn list_sessions_all(app: &AppHandle, k: &str, c: &Arc<Client>) -> Result<
             }
             Err(e) => {
                 let msg = format!("{e:#}");
-                if msg.contains("list_sessions_page") || msg.contains("unknown variant") {
+                if is_unknown_variant(&msg) {
                     app.state::<AppState>()
                         .list_page
                         .lock()
@@ -197,7 +197,7 @@ async fn pr_list_all(
             }
             Err(e) => {
                 let msg = format!("{e:#}");
-                if msg.contains("pr_list_page") || msg.contains("unknown variant") {
+                if is_unknown_variant(&msg) {
                     app.state::<AppState>()
                         .pr_page
                         .lock()
@@ -410,6 +410,11 @@ pub(crate) async fn call(app: AppHandle, state: State<'_, AppState>, method: Str
     // term_open : la pompe de flux PTY s'abonne aux pushes AVANT l'appel —
     // le démon peut émettre les premiers octets du shell immédiatement.
     let term_rx = (method == "term_open").then(|| c.pushes.subscribe());
+    // session_info : le `session` demandé sert à la fusion
+    // session_catalogs après réponse (#421) — params est consommé
+    // par req_from, on le relève avant.
+    let sess_param =
+        params.get("session").and_then(Value::as_str).map(String::from);
     let req = req_from(&method, params)?;
     let v = c.call(req).await.map_err(|e| format!("{e:#}"))?;
     if let (Some(mut rx), Some(tid)) = (
@@ -420,8 +425,11 @@ pub(crate) async fn call(app: AppHandle, state: State<'_, AppState>, method: Str
         // indépendamment du pump subscribe (rechargements de session).
         // dead → sortie : sans lui la tâche retenait un Arc<Client> à
         // vie — conn fermée/remplacée fuyait le transport ssh.
+        // Clone avant le spawn : `c` reste empruntable pour la fusion
+        // session_catalogs plus bas (#421).
+        let dead_tx = c.dead.clone();
         tauri::async_runtime::spawn(async move {
-            let mut dead = c.dead.clone();
+            let mut dead = dead_tx;
             loop {
                 let v = match tokio::select! {
                     v = rx.recv() => v,
@@ -452,7 +460,59 @@ pub(crate) async fn call(app: AppHandle, state: State<'_, AppState>, method: Str
             }
         });
     }
+    // session_info proto≥2 : meta élidé de ses catalogues (#421) —
+    // session_catalogs les fusionne avant retour, transparent pour
+    // tous les appelants (sélecteurs modèle/mode, slash-commands).
+    // Sans marqueur (vieux démon) ou en échec : meta inchangée.
+    if method == "session_info" {
+        return merge_session_catalogs(&c, sess_param, v).await;
+    }
     Ok(v)
+}
+
+/// Fusionne la réponse `session_catalogs` dans `meta` d'une réponse
+/// `session_info` marquée `catalogs_split` (#421). `sess_param` = le
+/// `session` demandé (la réponse ne le répète pas de façon fiable).
+async fn merge_session_catalogs(
+    c: &Arc<Client>,
+    session: Option<String>,
+    mut v: Value,
+) -> Result<Value, String> {
+    if v.get("catalogs_split").and_then(Value::as_bool) != Some(true) {
+        return Ok(v);
+    }
+    let Some(session) = session else { return Ok(v) };
+    let cat = c
+        .call(ReqKind::SessionCatalogs { session })
+        .await
+        .unwrap_or(Value::Null);
+    if let (Some(meta), Some(cat)) = (
+        v.get_mut("meta").and_then(Value::as_object_mut),
+        cat.as_object(),
+    ) {
+        for k in [
+            "available_commands",
+            "config_options",
+            "available_models",
+            "advisor_models",
+        ] {
+            if let Some(val) = cat.get(k) {
+                meta.insert(k.into(), val.clone());
+            }
+        }
+    }
+    Ok(v)
+}
+
+/// Vrai si l'erreur signifie « le démon ne connaît pas cette variante »
+/// — et SEULEMENT ça (#421) : « response too large: list_sessions_page… »
+/// contient le nom de la méthode mais relève du cap de frame, pas
+/// d'un parse — replier dessus basculait la connexion en liste non
+/// paginée, frame géante rejetée à chaque poll (60 s).
+fn is_unknown_variant(msg: &str) -> bool {
+    msg.contains("unknown variant")
+        || msg.contains("unrecognized")
+        || msg.contains("malformed response")
 }
 
 fn req_from(method: &str, p: Value) -> Result<ReqKind, String> {
@@ -491,6 +551,7 @@ fn req_from(method: &str, p: Value) -> Result<ReqKind, String> {
         "auth_agent_cancel" => ReqKind::AuthAgentCancel { auth: s("auth") },
         "list_sessions" => ReqKind::ListSessions,
         "session_info" => ReqKind::SessionInfo { session: s("session") },
+        "session_catalogs" => ReqKind::SessionCatalogs { session: s("session") },
         "new_session" => ReqKind::NewSession {
             agent: s("agent"),
             cwd: s("cwd"),

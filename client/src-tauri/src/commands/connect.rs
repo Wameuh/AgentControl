@@ -132,6 +132,9 @@ pub(crate) async fn connect(app: AppHandle, state: State<'_, AppState>, cfg: Con
         ),
         version: Some(crate::commands::system::app_version()),
         platform: Some(crate::commands::system::platform().to_string()),
+        // Niveau proto : estampillé par client-core (wire_identity) —
+        // None ici = « niveau max de ce build ».
+        proto: None,
     };
     let c = Client::connect_with_identity(&t, &identity)
         .await

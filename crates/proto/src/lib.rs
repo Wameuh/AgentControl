@@ -781,6 +781,25 @@ pub const PR_UNRESOLVED_AFTER: u32 = 3;
 // Protocole client -> daemon : { "id": n, "req": "...", ... }
 // ---------------------------------------------------------------------------
 
+/// Niveau de protocole annoncé via `ClientIdentity.proto` : 1 = le
+/// client connaît le cap de frame `MAX_FRAME_BYTES` — il émet les
+/// variantes paginées/chunkées et son lecteur tolère les frames
+/// bornées. Le démon n'applique le cap strict qu'aux connexions
+/// déclarant ce niveau ; en dessous (absent ou plus vieux), un plafond
+/// legacy élargi laisse passer les frames pré-cap des vieux clients
+/// (item #421 — fenêtre de versions mixtes).
+pub const CLIENT_PROTO_FRAME_CAP: u32 = 1;
+
+/// Niveau 2 : en plus du cap de frame, le client sait fusionner les
+/// catalogues élidés — `session_info` ne porte plus
+/// `available_commands`/`config_options`/`available_models`/
+/// `advisor_models` (champs quasi statiques par agent, ~40-80 Ko par
+/// session qui faisaient explosser chaque frame, #421) et les
+/// récupère via `session_catalogs` à l'ouverture. En dessous, le
+/// démon garde les catalogues dans `session_info` (comportement
+/// d'avant la séparation).
+pub const CLIENT_PROTO_CATALOGS: u32 = 2;
+
 /// Identité non sensible du client, transportée dans l'enveloppe
 /// `Request.client` : kind (`desktop`/`android`/`web`/`acctl`/…),
 /// version réellement buildée et plateforme/OS. Additive — les vieux
@@ -794,11 +813,19 @@ pub struct ClientIdentity {
     pub version: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub platform: Option<String>,
+    /// Niveau de protocole du client (voir `CLIENT_PROTO_FRAME_CAP`) —
+    /// fixés par le code fil (client-core, acctl, pont WS), pas par
+    /// l'appelant : il décrit ce que le pair sait faire sur le wire.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub proto: Option<u32>,
 }
 
 impl ClientIdentity {
     pub fn is_empty(&self) -> bool {
-        self.kind.is_none() && self.version.is_none() && self.platform.is_none()
+        self.kind.is_none()
+            && self.version.is_none()
+            && self.platform.is_none()
+            && self.proto.is_none()
     }
 
     /// Copie assainie pour les logs : ASCII borné, pas de contrôle ni
@@ -818,6 +845,9 @@ impl ClientIdentity {
             kind: clean(&self.kind),
             version: clean(&self.version),
             platform: clean(&self.platform),
+            // Niveau numérique — pas de texte à assainir, borné pour
+            // qu'une valeur délirante ne demande pas de migration.
+            proto: self.proto.map(|p| p.min(999)),
         }
     }
 
@@ -1223,7 +1253,17 @@ pub enum ReqKind {
         session: String,
     },
     /// Meta + demandes en attente + état détaillé (pour reconnect UI).
+    /// Pour les clients `proto >= CLIENT_PROTO_CATALOGS`, `meta` est
+    /// élidé de ses catalogues (marqueur `catalogs_split`) — les
+    /// récupérer via `SessionCatalogs`.
     SessionInfo {
+        session: String,
+    },
+    /// Catalogues élidés de `session_info` (commandes slash, options
+    /// de config, modèles, advisors) — endpoint dédié pour que la
+    /// frame reste sous le cap (#421). Additif : les vieux démons
+    /// répondent « unknown variant ».
+    SessionCatalogs {
         session: String,
     },
     SetMode {
@@ -1858,6 +1898,7 @@ impl ReqKind {
             Self::Subscribe { .. } => "subscribe",
             Self::Cancel { .. } => "cancel",
             Self::SessionInfo { .. } => "session_info",
+            Self::SessionCatalogs { .. } => "session_catalogs",
             Self::SetMode { .. } => "set_mode",
             Self::SetModel { .. } => "set_model",
             Self::SetAdvisor { .. } => "set_advisor",

@@ -499,6 +499,7 @@ mod tests {
                 dead,
                 queued: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
                 giant_warn: Arc::new(std::sync::atomic::AtomicU64::new(0)),
+                meta: Arc::new(std::sync::Mutex::new(None)),
             },
             lo_rx,
         )

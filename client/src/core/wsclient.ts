@@ -40,9 +40,22 @@ const DEDUP_METHODS = new Set([
   "daemon_log_tail", "list_components", "component_info",
   "component_logs", "component_catalog", "component_query",
   "forge_list", "pr_list", "pr_list_page", "pr_sync", "backlog_metrics",
-  "list_sessions_page",
+  "list_sessions_page", "session_catalogs",
   "subscribe",
 ]);
+
+/** Vrai si l'erreur signifie « le démon ne connaît pas cette variante »
+ *  — et SEULEMENT ça (#421) : « response too large: <method>… »
+ *  contient le nom de la méthode mais relève du cap de frame, pas
+ *  d'un parse — replier dessus basculait en liste non paginée, frame
+ *  géante rejetée à chaque poll. */
+function isUnknownVariant(msg: string): boolean {
+  return (
+    msg.includes("unknown variant") ||
+    msg.includes("unrecognized") ||
+    msg.includes("malformed response")
+  );
+}
 
 class WsClient {
   private ws: WebSocket | null = null;
@@ -297,7 +310,42 @@ class WsClient {
         return [{ conn: WEB_CONN, conn_error: true }] as T;
       }
     }
+    if (method === "session_info") {
+      // proto≥2 : meta élidé de ses catalogues (#421) —
+      // session_catalogs les fusionne avant retour.
+      const v = await this.callInner<Record<string, unknown>>(method, p);
+      return (await this.mergeSessionCatalogs(v, p)) as T;
+    }
     return this.callInner<T>(method, p);
+  }
+
+  /** Fusionne `session_catalogs` dans `meta` d'une réponse
+   *  `session_info` marquée `catalogs_split` (#421) — transparent
+   *  pour les appelants (sélecteurs, slash-commands). Sans marqueur
+   *  (vieux démon) ou en échec : meta inchangée. */
+  private async mergeSessionCatalogs(
+    v: Record<string, unknown>,
+    params: Record<string, unknown>,
+  ): Promise<Record<string, unknown>> {
+    if (v?.catalogs_split !== true) return v;
+    const session = params.session;
+    if (typeof session !== "string" || !session) return v;
+    try {
+      const cat = await this.callInner<Record<string, unknown>>(
+        "session_catalogs", { session });
+      const meta = v.meta as Record<string, unknown> | undefined;
+      if (meta && cat && typeof cat === "object") {
+        for (const k of [
+          "available_commands", "config_options",
+          "available_models", "advisor_models",
+        ]) {
+          if (k in cat) meta[k] = cat[k];
+        }
+      }
+    } catch {
+      // Endpoint absent/injoignable : meta garde ses [] — dégradé.
+    }
+    return v;
   }
 
   /** `pr_list` paginé via `pr_list_page` — même contrat que le bridge
@@ -322,7 +370,12 @@ class WsClient {
         });
       } catch (e) {
         const msg = e instanceof Error ? e.message : String(e);
-        if (msg.includes("pr_list_page") || msg.includes("unknown variant")) {
+        // Repli UNIQUEMENT sur « variante inconnue » (#421) :
+        // « response too large: pr_list_page… » contient le nom de la
+        // méthode mais relève du cap de frame — replier dessus
+        // basculait en pr_list non paginé, frame géante rejetée à
+        // chaque poll.
+        if (isUnknownVariant(msg)) {
           return this.callInner<Record<string, unknown>[]>("pr_list", params);
         }
         throw e;
@@ -363,7 +416,7 @@ class WsClient {
         });
       } catch (e) {
         const msg = e instanceof Error ? e.message : String(e);
-        if (msg.includes("list_sessions_page") || msg.includes("unknown variant")) {
+        if (isUnknownVariant(msg)) {
           return this.callInner<Record<string, unknown>[]>("list_sessions", params);
         }
         throw e;

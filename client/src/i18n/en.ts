@@ -291,6 +291,8 @@ export const en = {
   update_versions: "client v{lv} · daemon v{dv} · latest v{rv}",
   daemon_update_available: "daemon update available — v{v}",
   daemon_update_now: "Update daemon",
+  daemon_stale_msg: "Daemon on {host} runs v{dv}{n} — too old for this client: session lists and some views may fail. Update it to restore full compatibility.",
+  daemon_stale_hide: "Hide",
   update_android_reopen: "Update installer opened — finish it in Android, then reopen the app",
   update_android_pending: "Update downloaded — tap the notification or return to the app to install it",
   update_android_notify_title: "AgentControl update ready",

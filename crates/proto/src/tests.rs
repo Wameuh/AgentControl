@@ -92,6 +92,7 @@ fn request_client_wire() {
             kind: Some("desktop".into()),
             version: Some("0.11.0-rc.2".into()),
             platform: Some("linux".into()),
+            proto: None,
         }),
     };
     let txt = serde_json::to_string(&req).unwrap();
@@ -107,6 +108,7 @@ fn request_client_wire() {
             kind: Some("desktop".into()),
             version: Some("0.11.0-rc.2".into()),
             platform: Some("linux".into()),
+            proto: None,
         })
     );
 
@@ -120,6 +122,7 @@ fn request_client_wire() {
         kind: Some("desk top\n".into()),
         version: Some("1.2.3".into()),
         platform: None,
+        proto: None,
     };
     let clean = dirty.sanitized();
     assert_eq!(clean.kind.as_deref(), Some("desktop"));

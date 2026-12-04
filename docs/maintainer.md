@@ -678,6 +678,18 @@ self-maintained bound in all cases:
   restate it after the reset with a commit whose **subject** carries
   the sync keyword — otherwise the release ships as a patch and
   older clients are not told they must update (#410 → 0.11.0, #450).
+- ⚠️ **Protocol-breaking change → mixed-version compat in the SAME
+  PR** (#421): `(sync)` bumps the version and triggers auto-update,
+  but clients update fast while remote daemons lag (unsupervised,
+  #406) — every user crosses a window where new client meets old
+  daemon. A hard protocol break with no tolerance = total outage for
+  that window (rc.19's 64 Kio frame cap rejected every big response
+  of ≤rc.18 daemons). Before merging a `(sync)` PR, check: can an N-1
+  peer still talk to this build? If not, ship the degradation
+  (version/capability-gated tolerance, never a hard reject), the UX
+  surfacing the outdated peer with an update action, and an update
+  path that needs no broken RPC — or make the release note impose a
+  daemon-first upgrade order.
 
 Manual off-PR: `python3 client/tools/bump_version.py [major|minor|patch|x.y.z]`.
 

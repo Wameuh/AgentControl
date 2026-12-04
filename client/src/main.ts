@@ -36,6 +36,7 @@ import { hydrateIcons } from "./ui/icons";
 import { initStatus, type HostStats } from "./features/status";
 import { initMemDialog } from "./features/meminfo";
 import { checkBootUpdate, openAbout } from "./features/update";
+import { syncStaleDaemon } from "./features/daemon-stale";
 import { UpdatesPanel } from "./features/updates-panel";
 import { OptionsMenu } from "./features/options-menu";
 import { initUnsavedDialog } from "./core/unsaved";
@@ -319,6 +320,8 @@ conns.bind({
     chat.updateHeader();
     comps.syncBtn();
     sidebar.noteCapsChanged();
+    // Bannière « démon obsolète » (#421) : frame_cap absent = pré-cap.
+    syncStaleDaemon(conns);
   },
   connChrome: (c, color) => {
     applyConnChrome(c, color);
@@ -331,6 +334,8 @@ conns.bind({
     connView.onLiveChanged();
     // Puce connexion de l'accueil mobile : point coloré = état live.
     syncHomeConn();
+    // La bannière dépend aussi de l'état live (down → masquée).
+    syncStaleDaemon(conns);
   },
 });
 connView.bind(conns);

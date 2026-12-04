@@ -291,6 +291,8 @@ export const fr: Record<Key, string> = {
   update_versions: "client v{lv} · démon v{dv} · dernière release v{rv}",
   daemon_update_available: "mise à jour du démon disponible — v{v}",
   daemon_update_now: "Mettre à jour le démon",
+  daemon_stale_msg: "Le démon sur {host} est en v{dv}{n} — trop ancien pour ce client : la liste des sessions et certaines vues peuvent échouer. Mettez-le à jour pour rétablir la compatibilité complète.",
+  daemon_stale_hide: "Masquer",
   update_android_reopen: "Installeur de mise à jour ouvert — terminez l'installation dans Android puis rouvrez l'app",
   update_android_pending: "Mise à jour téléchargée — touchez la notification ou revenez dans l'app pour l'installer",
   update_android_notify_title: "Mise à jour AgentControl prête",

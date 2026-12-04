@@ -294,6 +294,8 @@ export const de: Record<Key, string> = {
   update_versions: "Client v{lv} · Daemon v{dv} · neueste Version v{rv}",
   daemon_update_available: "Daemon-Update verfügbar — v{v}",
   daemon_update_now: "Daemon aktualisieren",
+  daemon_stale_msg: "Daemon auf {host} läuft mit v{dv}{n} — zu alt für diesen Client: Sitzungslisten und einige Ansichten können fehlschlagen. Aktualisiere ihn für volle Kompatibilität.",
+  daemon_stale_hide: "Ausblenden",
   update_android_reopen: "Update-Installer geöffnet — Installation in Android abschließen und App neu öffnen",
   update_android_pending: "Update heruntergeladen — tippe auf die Mitteilung oder kehre zur App zurück, um sie zu installieren",
   update_android_notify_title: "AgentControl-Update bereit",
