@@ -487,6 +487,133 @@ async fn cancel_mid_turn() {
     }
 }
 
+/// Résultat post-interrupt réel (claude 2.1.x) : terminal_reason
+/// aborted_* mais subtype/is_error peuvent annoncer une erreur —
+/// error_during_execution + is_error=true quand l'interrupt tombe
+/// pendant le thinking (#424). Jamais compté en échec.
+#[tokio::test]
+async fn cancel_mid_turn_error_result_is_cancelled() {
+    let aborted_result = json!({
+        "type":"result","subtype":"error_during_execution","is_error":true,
+        "terminal_reason":"aborted_streaming","stop_reason":null,
+        "errors":["[ede_diagnostic] result_type=user last_content_type=n/a stop_reason=null"],
+        "usage":{"input_tokens":1,"output_tokens":1},"total_cost_usd":0.0
+    });
+    let turn = json!([
+        {"type":"assistant","message":{"role":"assistant","content":[{"type":"text","text":"working"}]}},
+        {"_sleep":0.3},
+        aborted_result.clone()
+    ]);
+    let mut scen = init_scenario(json!([turn]));
+    scen["default_turn"] = json!([]);
+    scen["on_interrupt"] = json!([aborted_result]);
+    let (mut c, _d) = start(scen).await;
+    let r = handshake(&mut c).await;
+    let sid = r["sessionId"].as_str().unwrap().to_string();
+
+    let id = c.next_id;
+    c.next_id += 1;
+    c.send(
+        json!({"jsonrpc":"2.0","id":id,"method":"session/prompt","params":{
+        "sessionId":sid,"prompt":[{"type":"text","text":"long"}]}}),
+    )
+    .await;
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    // Double stop : idempotent, le second interrupt est ignoré.
+    c.notify("session/cancel", json!({"sessionId":sid})).await;
+    c.notify("session/cancel", json!({"sessionId":sid})).await;
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(30);
+    loop {
+        let v = c.recv(deadline).await;
+        if v.get("id") == Some(&json!(id)) {
+            // Ok + stopReason cancelled — PAS une erreur JSON-RPC.
+            assert_eq!(v["result"]["stopReason"], "cancelled");
+            break;
+        }
+    }
+}
+
+/// Stop pendant une permission en attente : le deny interrupt dénonce
+/// le control_request, claude avorte le tour → aborted_tools soldé en
+/// cancelled, pas en échec.
+#[tokio::test]
+async fn cancel_during_permission_is_cancelled() {
+    let turn = json!([
+        {"type":"assistant","message":{"role":"assistant","content":[
+            {"type":"tool_use","id":"toolu_c","name":"Write","input":{"file_path":"/tmp/x","content":"hi"}}
+        ]}},
+        {"type":"control_request","request_id":"req_c","request":{
+            "subtype":"can_use_tool","tool_name":"Write",
+            "input":{"file_path":"/tmp/x","content":"hi"},
+            "tool_use_id":"toolu_c"}},
+        {"_perm_wait":"req_c"},
+        // Permission niée (interrupt) → claude avorte : result
+        // aborted_tools, is_error possible — fin normale.
+        {"type":"result","subtype":"error_during_execution","is_error":true,
+         "terminal_reason":"aborted_tools","stop_reason":null,
+         "usage":{"input_tokens":1,"output_tokens":1},"total_cost_usd":0.0}
+    ]);
+    let mut scen = init_scenario(json!([turn]));
+    scen["default_turn"] = json!([]);
+    let (mut c, _d) = start(scen).await;
+    let r = handshake(&mut c).await;
+    let sid = r["sessionId"].as_str().unwrap().to_string();
+
+    let id = c.next_id;
+    c.next_id += 1;
+    c.send(
+        json!({"jsonrpc":"2.0","id":id,"method":"session/prompt","params":{
+        "sessionId":sid,"prompt":[{"type":"text","text":"write"}]}}),
+    )
+    .await;
+    // La permission arrive — on NE répond PAS, on stoppe à la place.
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(30);
+    loop {
+        let v = c.recv(deadline).await;
+        if v.get("method") == Some(&json!("session/request_permission")) {
+            break;
+        }
+    }
+    c.notify("session/cancel", json!({"sessionId":sid})).await;
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(30);
+    loop {
+        let v = c.recv(deadline).await;
+        if v.get("id") == Some(&json!(id)) {
+            assert_eq!(v["result"]["stopReason"], "cancelled");
+            break;
+        }
+    }
+}
+
+/// Un vrai échec (terminal_reason api_error, pas aborted) reste une
+/// erreur — le garde-fou abort n'avale pas les erreurs réelles.
+#[tokio::test]
+async fn api_error_result_still_fails() {
+    let turn = json!([
+        {"type":"result","subtype":"success","is_error":true,
+         "terminal_reason":"api_error","stop_reason":"stop_sequence",
+         "errors":["Failed to authenticate: OAuth session expired"],
+         "usage":{"input_tokens":1,"output_tokens":1},"total_cost_usd":0.0}
+    ]);
+    let mut scen = init_scenario(json!([turn]));
+    scen["default_turn"] = json!([]);
+    let (mut c, _d) = start(scen).await;
+    let r = handshake(&mut c).await;
+    let sid = r["sessionId"].as_str().unwrap().to_string();
+
+    let res = c
+        .call_res(
+            "session/prompt",
+            json!({"sessionId":sid,"prompt":[{"type":"text","text":"hi"}]}),
+        )
+        .await;
+    let err = res.expect_err("api error must surface as RPC error");
+    assert!(err["message"]
+        .as_str()
+        .unwrap()
+        .contains("Failed to authenticate"));
+}
+
 #[tokio::test]
 async fn config_mode_model_via_config_option() {
     let (mut c, _d) = start(init_scenario(json!([]))).await;
