@@ -9,8 +9,8 @@ use serde_json::{json, Value};
 use std::path::Path;
 
 use super::{
-    arm_restart, deferred_exit, probe_dir_writable, stage_executable, semver_cmp,
-    valid_version, UpdateGuard, UPDATING,
+    arm_restart, deferred_exit, probe_dir_writable, semver_cmp, stage_executable, valid_version,
+    UpdateGuard, UPDATING,
 };
 
 /// Rollback (item #422) : chaque update conserve les N dernières
@@ -37,7 +37,12 @@ const VERSIONS_DIR: &str = "agentcontrol-versions";
 /// le bootstrap au boot rattrape les absents mais ne downgrade pas).
 pub fn rollback(version: &str) -> Result<Value> {
     if UPDATING
-        .compare_exchange(false, true, std::sync::atomic::Ordering::SeqCst, std::sync::atomic::Ordering::SeqCst)
+        .compare_exchange(
+            false,
+            true,
+            std::sync::atomic::Ordering::SeqCst,
+            std::sync::atomic::Ordering::SeqCst,
+        )
         .is_err()
     {
         bail!("update already in progress");
@@ -105,8 +110,8 @@ pub fn rollback(version: &str) -> Result<Value> {
     if let Err(e) = cache_binary(&dir, current, &exe) {
         tracing::warn!("self-update: version cache of current failed: {e:#}");
     }
-    if let Err(e) = std::fs::rename(&staged, &exe)
-        .with_context(|| format!("replacing {}", exe.display()))
+    if let Err(e) =
+        std::fs::rename(&staged, &exe).with_context(|| format!("replacing {}", exe.display()))
     {
         let _ = std::fs::remove_file(&staged);
         return Err(e);
@@ -218,7 +223,12 @@ mod tests {
         let src = root.join("src-daemon");
         std::fs::write(&src, b"bin").unwrap();
 
-        for v in ["0.10.0-rc.18", "0.10.0-rc.19", "0.10.0-rc.20", "0.10.0-rc.21"] {
+        for v in [
+            "0.10.0-rc.18",
+            "0.10.0-rc.19",
+            "0.10.0-rc.20",
+            "0.10.0-rc.21",
+        ] {
             cache_binary(&dir, v, &src).unwrap();
         }
         // Version invalide ignorée silencieusement.
@@ -244,10 +254,14 @@ mod tests {
         {
             use std::os::unix::fs::PermissionsExt;
             assert_eq!(
-                std::fs::metadata(dir.join(VERSIONS_DIR).join("0.10.0-rc.21").join("agentcontrol-daemon"))
-                    .unwrap()
-                    .permissions()
-                    .mode()
+                std::fs::metadata(
+                    dir.join(VERSIONS_DIR)
+                        .join("0.10.0-rc.21")
+                        .join("agentcontrol-daemon")
+                )
+                .unwrap()
+                .permissions()
+                .mode()
                     & 0o777,
                 0o755
             );
@@ -267,8 +281,12 @@ mod tests {
         cache_binary(&dir, "0.10.0", &src).unwrap();
 
         assert_eq!(
-            std::fs::read(dir.join(VERSIONS_DIR).join("0.10.0").join("agentcontrol-daemon"))
-                .unwrap(),
+            std::fs::read(
+                dir.join(VERSIONS_DIR)
+                    .join("0.10.0")
+                    .join("agentcontrol-daemon")
+            )
+            .unwrap(),
             b"v2"
         );
         let _ = std::fs::remove_dir_all(&root);
