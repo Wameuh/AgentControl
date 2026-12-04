@@ -130,7 +130,7 @@ const INSTALL_SCRIPT: &str = "set -e; \
     bin=$HOME/.local/bin/agentcontrol-daemon; \
     echo step:push >&2; cat > acd.tgz; \
     echo step:install >&2; tar xzf acd.tgz; \
-    if [ -f "$bin" ]; then cp -a "$bin" "$bin.prev" 2>/dev/null || true; fi; \
+    if [ -f \"$bin\" ]; then cp -a \"$bin\" \"$bin.prev\" 2>/dev/null || true; fi; \
     install -Dm755 agentcontrol-daemon $bin; \
     install -Dm755 acctl $HOME/.local/bin/acctl; \
     for f in acp-*; do [ -f \"$f\" ] && install -Dm755 \"$f\" \"$HOME/.local/bin/$f\"; done; \
