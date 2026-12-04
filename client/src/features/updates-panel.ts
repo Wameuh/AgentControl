@@ -282,7 +282,9 @@ export class UpdatesPanel {
     appBtn.onclick = async () => {
       appBtn.disabled = true;
       try {
-        await performClientUpdate(sel.value);
+        // Rollback = release exacte exigée : jamais de repli
+        // releases/latest côté backend (exactTag).
+        await performClientUpdate(sel.value, { exactTag: true });
       } finally {
         appBtn.disabled = false;
       }

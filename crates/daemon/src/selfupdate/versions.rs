@@ -174,13 +174,27 @@ pub(super) fn cache_binary(dir: &Path, ver: &str, src: &Path) -> Result<()> {
     // Écrasement assumé : une réinstall de la même version (tag
     // explicite) peut livrer un binaire différent (build de branche) —
     // le cache doit refléter le DERNIER binaire vu sous ce label.
-    std::fs::copy(src, &dst)?;
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        std::fs::set_permissions(&dst, std::fs::Permissions::from_mode(0o755))?;
+    // Publication atomique : copie vers un temporaire + chmod + fsync,
+    // PUIS rename — une copie interrompue (disque plein, kill) ne doit
+    // jamais laisser un fichier tronqué listé par `cached_versions_in`
+    // puis restauré par `rollback` comme s'il était valide. En cas
+    // d'erreur l'ancienne entrée (le cas échéant) est préservée.
+    let tmp = vdir.join(format!(".agentcontrol-daemon.tmp-{}", std::process::id()));
+    let res = (|| -> Result<()> {
+        std::fs::copy(src, &tmp)?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(0o755))?;
+        }
+        std::fs::File::open(&tmp)?.sync_data()?;
+        std::fs::rename(&tmp, &dst)?;
+        Ok(())
+    })();
+    if res.is_err() {
+        let _ = std::fs::remove_file(&tmp);
     }
-    std::fs::File::open(&dst)?.sync_data()?;
+    res?;
     let _ = prune_versions(dir);
     Ok(())
 }
@@ -289,6 +303,42 @@ mod tests {
             .unwrap(),
             b"v2"
         );
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// Un archivage qui échoue (source absente, disque plein) ne doit
+    /// publier aucune entrée : pas de fichier tronqué listé par
+    /// `cached_versions_in`, pas de version visible pour `rollback`,
+    /// et une éventuelle entrée précédente est préservée.
+    #[test]
+    fn version_cache_echec_ne_publie_rien() {
+        let (root, dir) = fixture("cache-fail");
+        let src = root.join("src-daemon");
+        std::fs::write(&src, b"ok").unwrap();
+        cache_binary(&dir, "0.10.0", &src).unwrap();
+
+        // Réécriture sur source disparue → Err, entrée d'origine intacte.
+        std::fs::remove_file(&src).unwrap();
+        assert!(cache_binary(&dir, "0.10.0", &src).is_err());
+        assert_eq!(
+            std::fs::read(
+                dir.join(VERSIONS_DIR)
+                    .join("0.10.0")
+                    .join("agentcontrol-daemon")
+            )
+            .unwrap(),
+            b"ok"
+        );
+        // Nouvelle version en échec → absente du listing.
+        assert!(cache_binary(&dir, "0.10.1", &src).is_err());
+        assert!(!cached_versions_in(&dir).contains(&"0.10.1".to_string()));
+        // Pas de temporaire orphelin.
+        assert!(!dir
+            .join(VERSIONS_DIR)
+            .join("0.10.1")
+            .read_dir()
+            .map(|mut rd| rd.any(|e| e.unwrap().file_name().to_string_lossy().contains(".tmp-")))
+            .unwrap_or(false));
         let _ = std::fs::remove_dir_all(&root);
     }
 

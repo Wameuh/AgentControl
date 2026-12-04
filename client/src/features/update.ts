@@ -242,7 +242,15 @@ export async function recentVersions(limit = 8): Promise<string[]> {
 /// même signature ; un appareil sur build debug-signé (rc pré-#200 ou
 /// build --debug) ne peut pas upgrader → uninstall → perte des accès
 /// (Keystore non exportables, #160) → re-pairing QR obligatoire.
-export async function performClientUpdate(tag: string) {
+export async function performClientUpdate(
+  tag: string,
+  opts?: {
+    /** Rollback (#422) : la release `tag` est exigée telle quelle —
+     *  le backend ne doit JAMAIS retomber sur `releases/latest` (la
+     *  stable pourrait être précisément la version dont on sort). */
+    exactTag?: boolean;
+  },
+) {
   if (isAndroid()) {
     ensureAndroidUpdateListeners();
     androidUpdateTag = tag;
@@ -267,6 +275,7 @@ export async function performClientUpdate(tag: string) {
         tag,
         notifyTitle: t("update_android_notify_title"),
         notifyText: t("update_android_notify_text", { v: tag }),
+        ...(opts?.exactTag ? { exactTag: true } : {}),
       });
     } catch (e) {
       const reason = codedErrorMsg(e, "update");
@@ -302,7 +311,10 @@ export async function performClientUpdate(tag: string) {
   // notify() verse déjà au client.log — pas de logUi en plus (doublon).
   notify("info", t("update_installing", { v: tag }));
   try {
-    await invoke("update_client", { tag });
+    await invoke("update_client", {
+      tag,
+      ...(opts?.exactTag ? { exactTag: true } : {}),
+    });
   } catch (e) {
     const reason = String(e);
     notify("error", t("update_failed_reason", {

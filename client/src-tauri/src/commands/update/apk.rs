@@ -119,7 +119,9 @@ fn cached_apk(
 /// `<app_cache_dir>/agentcontrol-update/` — racine `cache-path`
 /// déclarée au FileProvider du plugin ac-device — et le vérifie AVANT
 /// retour (bytes magiques puis manifeste signé). Tag exact d'abord,
-/// `latest` en repli : une rc reste prioritaire sur la stable. Un APK
+/// `latest` en repli (sauf `exact` — rollback #422 : jamais de stable
+/// installée à la place de la version demandée) : une rc reste
+/// prioritaire sur la stable. Un APK
 /// déjà vérifié pour la même release est réutilisé (intégrité revérifiée)
 /// au lieu d'être purgé à chaque tentative.
 /// Sync → spawn_blocking requis.
@@ -127,6 +129,7 @@ fn cached_apk(
 pub(super) async fn fetch_apk(
     app: &tauri::AppHandle,
     tag: &str,
+    exact: bool,
 ) -> Result<std::path::PathBuf, String> {
     use tauri::Manager;
     // `tag` = tag_name de la release (attacker-controlled sous I1) :
@@ -143,7 +146,16 @@ pub(super) async fn fetch_apk(
         let rel = super::gh_get(&format!(
             "https://api.github.com/repos/Wameuh/AgentControl/releases/tags/v{tag}"
         ))
-        .or_else(|_| {
+        .or_else(|e| {
+            // `exact` (rollback #422) : la release demandée est
+            // introuvable → erreur, JAMAIS de repli latest — installer
+            // la dernière stable à la place de la version choisie
+            // serait pire que l'échec.
+            if exact {
+                return Err(format!(
+                    "update-failed:tag:v{tag} introuvable ({e}) — release exacte requise (rollback)"
+                ));
+            }
             // Repli `latest` : le tag demandé est introuvable — on
             // journalise la release réellement retenue (tag_name) pour
             // que le client.log dise quelle version sera installée.
