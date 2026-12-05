@@ -8,7 +8,9 @@
 //! marqueur de prompt OSC `133;A` émis par le TUI quand la saisie est
 //! prête — envoyer plus tôt perd les frappes (flush du tty au chargement
 //! de la session) — puis on tape `/fork` + Entrée et on parse l'id natif
-//! imprimé ("Run devin -r <id> to launch forked session").
+//! imprimé (« Run devin -r <id> to launch forked session » ancien
+//! format, « Use /resume <id> to open it » récent — voir
+//! `find_forked_id`).
 
 use anyhow::{anyhow, Context, Result};
 use portable_pty::{native_pty_system, CommandBuilder, PtySize};
