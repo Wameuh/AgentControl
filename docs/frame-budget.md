@@ -47,7 +47,7 @@ course de taupe #302/#367/#415/#421/#429.
 | `first_post` | Texte cappé 32 Kio (#429) |
 | `pin/unpin/list_pinned` | `PINS_MAX` borné |
 | `queue_list/edit/drop/promote/steer/clear` | `queue_snapshot` ≤ 40 Kio total / 8 Kio par entrée |
-| `read_file`, `download_path`, `get_blob` | Tranches offset/limit (`DL_CHUNK`/`BLOB_CHUNK`), texte sans limit cappé 24 Kio |
+| `read_file`, `write_file`, `download_path`, `get_blob` | Tranches offset/limit (`DL_CHUNK`/`BLOB_CHUNK`/`WRITE_CAP` 16 Mio), texte sans limit cappé 24 Kio |
 | `list_dir`, `find_files` | ~44 Kio sérialisés + `truncated` (#415) |
 | `delete_path`, `create_path`, `watch_dir`, `unwatch_dir` | Accusés courts |
 | `list_agents` | Profils de config — petit par construction |
@@ -62,7 +62,7 @@ course de taupe #302/#367/#415/#421/#429.
 | `component_logs`, `component_query` | Sortie paginée bornée sous le cap (#415) |
 | `component_upsert`, `component_install` | Accusés courts |
 | `component_catalog` | Entrées catalogue embarquées — borné par le catalogue livré (~30 entrées) |
-| `orchestrator_set/config`, `manager_spawn`, `review_queue_*`, `review_report`, `pr_review_request` | Accusés/statuts courts |
+| `orchestrator_set`, `orchestrator_config`, `manager_spawn`, `restart_daemon`, `review_queue_request`, `review_queue_status`, `review_queue_config`, `review_queue_reap`, `review_report`, `pr_review_request` | Accusés/statuts courts |
 | `backlog_metrics` | Série décimée ~40 Kio (`bound_samples`), agrégats calculés avant décimation (#429) |
 | `term_open/input/resize/close` | Requêtes courtes ; la sortie terminale passe par les Push (marqueur de troncature `send_push`) |
 
