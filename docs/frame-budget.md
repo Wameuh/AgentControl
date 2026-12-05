@@ -16,7 +16,7 @@ course de taupe #302/#367/#415/#421/#429.
 - **Cap générique** (`server/mod.rs`) : filet pour tout le reste —
   frame > cap → `response too large` borné, jamais de frame géante.
 - **Pages en octets** : `list_sessions_page` (~44 Kio/page),
-  `pr_list_page` (~128 Kio/page), `component_logs`, `component_query`,
+  `pr_list_page` (~48 Kio/page), `component_logs`, `component_query`,
   `get_blob`/`download_path`/`read_file` (tranches), `daemon_log_tail`
   (24 Kio), `events`/`search_events` (page + budget ~40 Kio de
   matches), `session_catalogs`.

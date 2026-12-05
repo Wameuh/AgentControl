@@ -281,7 +281,9 @@ fn bound_samples(samples: &[Value]) -> Vec<Value> {
     if total <= BUDGET || samples.len() <= 2 {
         return samples.to_vec();
     }
-    let stride = (total / BUDGET).max(1);
+    // ceil : floor laisserait stride=1 pour BUDGET < total < 2*BUDGET
+    // et la série repartirait entière, potentiellement > MAX_FRAME_BYTES.
+    let stride = (total + BUDGET - 1) / BUDGET;
     let mut out = Vec::with_capacity(samples.len() / stride + 2);
     let mut i = 0;
     while i < samples.len() {
@@ -652,5 +654,28 @@ mod tests {
         // Sous le budget → inchangée.
         let small = &samples[..10];
         assert_eq!(bound_samples(small).len(), 10);
+        // Cas limite : total entre 1× et 2× BUDGET — un stride floor
+        // vaudrait 1 et renverrait la série entière.
+        let pad = "x".repeat(96);
+        let edge: Vec<Value> = (0..400)
+            .map(|i| json!({"ts": i as f64, "pad": pad}))
+            .collect();
+        let edge_bytes: usize = edge
+            .iter()
+            .map(|s| serde_json::to_string(s).unwrap().len())
+            .sum();
+        assert!(edge_bytes > 40 * 1024 && edge_bytes < 80 * 1024);
+        let out_edge = bound_samples(&edge);
+        let out_edge_bytes: usize = out_edge
+            .iter()
+            .map(|s| serde_json::to_string(s).unwrap().len())
+            .sum();
+        assert!(
+            out_edge_bytes <= 45 * 1024,
+            "cas limite = {out_edge_bytes} o"
+        );
+        assert!(out_edge.len() < edge.len());
+        assert_eq!(out_edge.first(), edge.first());
+        assert_eq!(out_edge.last(), edge.last());
     }
 }
