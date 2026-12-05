@@ -92,14 +92,16 @@ export class ParamsView {
   }
 
   async open(it: ComponentItem, keepUi = false) {
-    const schema = it.spec.params_schema ?? [];
+    // `spec` est garanti par l'appelant (ensureSpec côté panneau) —
+    // items allégés proto≥3 n'arrivent jamais ici sans elle.
+    const schema = it.spec?.params_schema ?? [];
     if (!keepUi) {
       this.tab = "";
       this.adv = false;
     }
     this.item = it;
     if (schema.some((p) => p.key === "worker_pool")) await this.deps.loadPool();
-    this.render(schema, it.spec.params ?? {}, keepUi);
+    this.render(schema, it.spec?.params ?? {}, keepUi);
   }
 
   private text(ps: ParamSpec): { label: string; desc: string; adv: boolean } {

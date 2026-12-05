@@ -11,7 +11,10 @@ impl Daemon {
     /// `ListComponents` — items {name, kind, state, pid?, autostart,
     /// health?, uptime_s?, restarts, last_exit?, description?, source}
     /// pour specs components.toml + internal déclarés en code.
-    pub(super) async fn h_list_components(self: &Arc<Self>) -> Result<Value> {
+    /// Proto ≥ CLIENT_PROTO_COMPONENTS : items allégés sans `spec`
+    /// (has_params/queries à la place — détail via ComponentInfo),
+    /// la liste ne peut plus dépasser le cap de frame (#429).
+    pub(super) async fn h_list_components(self: &Arc<Self>, proto: Option<u32>) -> Result<Value> {
         // Le composant interne `agents` lit la table vivante des
         // profils — hot-reload pour qu'un [agents.*] ajouté après le
         // boot y apparaisse sans restart.
@@ -19,14 +22,22 @@ impl Daemon {
         // Idem `prs-registry` : un [[forges]] édité à la main dans
         // config.toml apparaît dans le panneau sans restart.
         self.reload_forges().await;
-        Ok(json!(self.components.list().await))
+        let lean = proto.unwrap_or(0) >= proto::CLIENT_PROTO_COMPONENTS;
+        Ok(json!(self.components.list(lean).await))
     }
 
     /// `ComponentInfo{name}` — spec complète + état détaillé.
-    pub(super) async fn h_component_info(self: &Arc<Self>, name: String) -> Result<Value> {
+    /// Proto ≥ COMPONENTS : enums dupliqués factorisés en
+    /// `choice_sets` (item.choice_sets + params_schema[].choice_set).
+    pub(super) async fn h_component_info(
+        self: &Arc<Self>,
+        name: String,
+        proto: Option<u32>,
+    ) -> Result<Value> {
         self.reload_agent_profiles().await;
         self.reload_forges().await;
-        self.components.info(&name).await
+        let shared = proto.unwrap_or(0) >= proto::CLIENT_PROTO_COMPONENTS;
+        self.components.info(&name, shared).await
     }
 
     /// `ComponentStart{name}` → {name, state} — `process` seulement

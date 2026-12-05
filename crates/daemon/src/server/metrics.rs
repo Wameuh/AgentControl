@@ -267,6 +267,33 @@ fn read_samples(path: &Path, since: Option<f64>) -> (Vec<Value>, u64) {
     (out, corrupt)
 }
 
+/// Série servie par `backlog_metrics` : décimée par pas constant pour
+/// rester sous ~40 Kio sérialisés — la frame NDJSON doit passer sous
+/// `proto::MAX_FRAME_BYTES` (#429 : la fenêtre « all » sur ~30 j de
+/// ticks renvoyait ~1 Mo). Premier/dernier sample toujours conservés
+/// (bornes de la fenêtre pour le tracé).
+fn bound_samples(samples: &[Value]) -> Vec<Value> {
+    const BUDGET: usize = 40 * 1024;
+    let total: usize = samples
+        .iter()
+        .map(|s| serde_json::to_string(s).map(|x| x.len()).unwrap_or(0))
+        .sum();
+    if total <= BUDGET || samples.len() <= 2 {
+        return samples.to_vec();
+    }
+    let stride = (total / BUDGET).max(1);
+    let mut out = Vec::with_capacity(samples.len() / stride + 2);
+    let mut i = 0;
+    while i < samples.len() {
+        out.push(samples[i].clone());
+        i += stride;
+    }
+    if out.last() != samples.last() {
+        out.push(samples[samples.len() - 1].clone());
+    }
+    out
+}
+
 /// ISO-8601 (AgentBacklog : "…T…Z" en millis) → epoch secondes.
 fn iso_epoch(s: &str) -> Option<f64> {
     chrono::DateTime::parse_from_rfc3339(s)
@@ -397,6 +424,11 @@ impl Daemon {
             }
             None => None,
         };
+        // Agrégats calculés sur la série COMPLÈTE — `samples` servi au
+        // client est décimé sous le cap de frame (#429 : ~1 Mo de
+        // JSONL → « response too large »). Le tracé n'a besoin que
+        // de la forme (~800 points côté client).
+        let aggregates = aggregates(items.as_deref(), &samples, since, span, now);
         Ok(json!({
             "window": label,
             "since": since,
@@ -404,8 +436,8 @@ impl Daemon {
             "journal": mpath.display().to_string(),
             "sample_count": samples.len(),
             "corrupt_lines": corrupt,
-            "samples": samples,
-            "aggregates": aggregates(items.as_deref(), &samples, since, span, now),
+            "samples": bound_samples(&samples),
+            "aggregates": aggregates,
         }))
     }
 }
@@ -587,5 +619,38 @@ mod tests {
         // Le .part ne traîne pas après un rename réussi.
         assert!(!path.with_extension("jsonl.part").exists());
         std::fs::remove_dir_all(&dir).ok();
+    }
+
+    /// #429 : la série servie est décimée sous ~40 Kio — la fenêtre
+    /// « all » sur ~30 j de ticks (1/min) renvoyait ~1 Mo et explosait
+    /// le cap de frame. Premier/dernier sample conservés (bornes de la
+    /// fenêtre pour le tracé), agrégats calculés sur la série complète.
+    #[test]
+    fn bound_samples_tient_le_budget() {
+        let samples: Vec<Value> = (0..50_000)
+            .map(|i| {
+                json!({
+                    "ts": i as f64,
+                    "pending": i % 7,
+                    "poppable": i % 5,
+                    "wip": i % 3,
+                    "workers_alive": i % 4,
+                    "working": i % 2,
+                    "by_repo": {"AgentControl": {"pending": i % 7, "wip": i % 3}},
+                })
+            })
+            .collect();
+        let out = bound_samples(&samples);
+        let bytes: usize = out
+            .iter()
+            .map(|s| serde_json::to_string(s).unwrap().len())
+            .sum();
+        assert!(bytes <= 45 * 1024, "série servie = {bytes} o");
+        assert!(out.len() < samples.len() / 10);
+        assert_eq!(out.first(), samples.first());
+        assert_eq!(out.last(), samples.last());
+        // Sous le budget → inchangée.
+        let small = &samples[..10];
+        assert_eq!(bound_samples(small).len(), 10);
     }
 }

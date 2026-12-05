@@ -470,11 +470,13 @@ async fn pr_list_page_pagination_and_version() {
     assert_eq!(p4["result"]["total"], 0);
     let (len5, p5) = call!(r#""req":"pr_list""#);
     assert_eq!(p5["ok"], false, "{p5}");
+    // Garde proto-aware (#429) : erreur explicite pointant la variante
+    // paginée — jamais une frame > cap.
     assert!(
         p5["error"]
             .as_str()
             .unwrap_or_default()
-            .contains("response too large"),
+            .contains("pr_list too large"),
         "{p5}"
     );
     assert!(
@@ -611,11 +613,13 @@ async fn frame_cap_legacy_vs_proto_client() {
     )
     .await;
     assert_eq!(v["ok"], false, "{v}");
+    // #429 : garde explicite dans le handler (message + variante
+    // paginée) — le cap générique reste le filet pour les autres RPC.
     assert!(
         v["error"]
             .as_str()
             .unwrap_or_default()
-            .contains("response too large"),
+            .contains("pr_list too large"),
         "{v}"
     );
     assert!(
@@ -846,4 +850,193 @@ async fn create_path_concurrent_collision_is_already_exists() {
     assert_eq!(exists, 47, "collisions normalized — other: {other:?}");
     assert!(other.is_empty(), "{other:?}");
     let _ = std::fs::remove_dir_all(&cwd);
+}
+
+/// #429 : `list_components`/`component_info` allégés pour les clients
+/// proto ≥ CLIENT_PROTO_COMPONENTS — la liste ne porte plus `spec`
+/// (params_schema = le poste le plus gras, ~70 Ko chez l'orchestrateur)
+/// mais `has_params`/`queries`, et `component_info` factorise les enums
+/// dupliqués en `choice_sets`. Sans proto (vieux pair, plafond legacy)
+/// : formes historiques complètes, comportement inchangé.
+#[allow(unused_assignments)]
+#[tokio::test]
+async fn components_lean_list_and_choice_sets() {
+    let d = daemon_test("complean").await;
+    // Spec « fat-comp » : 4 params enum partageant le même jeu de choix
+    // (~25 Ko dupliqués ×4 ≈ 100 Ko dans la forme à plat) — le cas
+    // schéma orchestrateur, en miniature.
+    let choices: Vec<String> = (0..500)
+        .map(|i| format!("model-family-{i}-{}", "x".repeat(20)))
+        .collect();
+    let labels: Vec<String> = (0..500).map(|i| format!("Modèle {i}")).collect();
+    let param = |key: &str| proto::ParamSpec {
+        key: key.into(),
+        label: key.into(),
+        description: None,
+        required: false,
+        kind: proto::ParamKind::Enum,
+        default: None,
+        secret: false,
+        validation: None,
+        choices: choices.clone(),
+        choice_labels: labels.clone(),
+        open_enum: false,
+        group: None,
+        choice_set: None,
+    };
+    let spec = proto::ComponentSpec {
+        name: "fat-comp".into(),
+        kind: proto::ComponentKind::External,
+        command: vec![],
+        version_argv: None,
+        min_version: None,
+        env: Default::default(),
+        cwd: None,
+        autostart: false,
+        restart: proto::RestartPolicy::OnFailure,
+        restart_sec: 5,
+        healthcheck: proto::Healthcheck::None,
+        description: Some("spec volontairement grasse".into()),
+        queries: [("state".to_string(), vec!["true".to_string()])]
+            .into_iter()
+            .collect(),
+        catalog: None,
+        params_schema: vec![param("a"), param("b"), param("c"), param("d")],
+        params: Default::default(),
+        render: None,
+        view_dir: None,
+    };
+    d.components
+        .clone()
+        .upsert("fat-comp", spec)
+        .await
+        .expect("upsert fat-comp");
+
+    let (client, server) = tokio::io::duplex(4 * 1024 * 1024);
+    let mut serve = {
+        let d = Arc::clone(&d);
+        tokio::spawn(async move {
+            d.serve_conn(server, "unix#complean", None, super::conn_meta())
+                .await
+        })
+    };
+    let (rd, mut wr) = tokio::io::split(client);
+    let mut rd = BufReader::new(rd);
+    let mut next_id = 1u64;
+    macro_rules! call {
+        ($body:expr) => {{
+            let id = next_id;
+            next_id += 1;
+            rpc_call(&mut rd, &mut wr, &mut serve, id, $body).await
+        }};
+    }
+
+    // ── Sans proto (plafond legacy — meta conn vide) : formes
+    // historiques, spec complète à plat. DOIT passer avant la requête
+    // identifiée : la meta de connexion est collante.
+    let (llen, list0) = call!(r#""req":"list_components""#);
+    assert_eq!(list0["ok"], true, "{list0}");
+    let fat0 = list0["result"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|i| i["name"] == "fat-comp")
+        .expect("fat-comp dans la liste");
+    assert_eq!(
+        fat0["spec"]["params_schema"][0]["choices"]
+            .as_array()
+            .unwrap()
+            .len(),
+        500
+    );
+    assert!(llen > proto::MAX_FRAME_BYTES, "liste à plat > cap ({llen} o)");
+    let (_, info0) =
+        call!(r#""req":"component_info","name":"fat-comp""#);
+    assert_eq!(info0["ok"], true, "{info0}");
+    assert!(info0["result"].get("choice_sets").is_none(), "{info0}");
+    assert_eq!(
+        info0["result"]["spec"]["params_schema"][0]["choices"]
+            .as_array()
+            .unwrap()
+            .len(),
+        500
+    );
+
+    // ── proto ≥ COMPONENTS : liste allégée bornée quelle que soit la
+    // masse des specs — has_params/queries remplacent spec.
+    let (llen3, list3) = call!(
+        r#""req":"list_components","client":{"kind":"t","proto":3}"#
+    );
+    assert_eq!(list3["ok"], true, "{list3}");
+    assert!(
+        llen3 <= proto::MAX_FRAME_BYTES + 64,
+        "list_components lean = {llen3} o"
+    );
+    let fat3 = list3["result"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|i| i["name"] == "fat-comp")
+        .expect("fat-comp dans la liste lean");
+    assert!(fat3.get("spec").is_none(), "{fat3}");
+    assert_eq!(fat3["has_params"], true, "{fat3}");
+    assert_eq!(fat3["queries"], serde_json::json!(["state"]), "{fat3}");
+    // L'item orch garde son instantané léger.
+    let orch = list3["result"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|i| i["name"] == "backlog-orchestrator")
+        .expect("backlog-orchestrator dans la liste");
+    assert!(orch.get("orchestrator").is_some(), "{orch}");
+
+    // ── component_info proto ≥ COMPONENTS : enums dupliqués →
+    // choice_sets, params référencent par choice_set.
+    let (ilen, info) = call!(
+        r#""req":"component_info","name":"fat-comp","client":{"kind":"t","proto":3}"#
+    );
+    assert_eq!(info["ok"], true, "{info}");
+    assert!(
+        ilen <= proto::MAX_FRAME_BYTES + 64,
+        "component_info dédupliquée = {ilen} o"
+    );
+    let sets = info["result"]["choice_sets"]
+        .as_object()
+        .expect("choice_sets présent");
+    assert_eq!(sets.len(), 1, "{info}");
+    assert_eq!(sets["cs0"]["choices"].as_array().unwrap().len(), 500);
+    let schema = info["result"]["spec"]["params_schema"]
+        .as_array()
+        .unwrap();
+    for p in schema {
+        assert_eq!(p["choice_set"], "cs0", "{p}");
+        // `choices` vide n'est pas sérialisé (skip_serializing_if).
+        assert!(
+            p["choices"].as_array().is_none_or(|a| a.is_empty()),
+            "{p}"
+        );
+    }
+
+    // ── proto < COMPONENTS (mais ≥ cap) : formes historiques — la
+    // liste à plat dépasse le cap strict → erreur bornée explicite
+    // (même garde que pr_list, #415) plutôt qu'une frame géante.
+    let (_, list2) = call!(
+        r#""req":"list_components","client":{"kind":"t","proto":2}"#
+    );
+    assert_eq!(list2["ok"], false, "{list2}");
+    assert!(
+        list2["error"]
+            .as_str()
+            .unwrap_or_default()
+            .contains("response too large"),
+        "{list2}"
+    );
+
+    drop(wr);
+    drop(rd);
+    tokio::time::timeout(std::time::Duration::from_secs(5), serve)
+        .await
+        .expect("serve_conn stuck")
+        .expect("serve_conn task")
+        .unwrap();
 }

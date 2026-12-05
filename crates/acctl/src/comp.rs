@@ -24,6 +24,35 @@ fn flag_vals<'a>(args: &'a [String], name: &str) -> Vec<&'a str> {
         .collect()
 }
 
+/// Réinjecte `choice_sets` de `component_info` (proto ≥ COMPONENTS)
+/// dans la spec relue : un param `choice_set: "csN"` pioche
+/// choices/choice_labels dans `choice_sets.csN` — sans ça l'upsert
+/// renverrait des enums vides (le démon strippe `choice_set`, il ne
+/// connaît pas les sets : purement RPC, #429).
+fn reinject_choice_sets(spec: &mut proto::ComponentSpec, info: &Value) {
+    let Some(sets) = info.get("choice_sets").and_then(Value::as_object) else {
+        return;
+    };
+    let strs = |v: &Value| -> Vec<String> {
+        v.as_array()
+            .map(|a| {
+                a.iter()
+                    .filter_map(|x| x.as_str().map(String::from))
+                    .collect()
+            })
+            .unwrap_or_default()
+    };
+    for p in &mut spec.params_schema {
+        let Some(id) = p.choice_set.take() else {
+            continue;
+        };
+        if let Some(set) = sets.get(&id) {
+            p.choices = strs(&set["choices"]);
+            p.choice_labels = strs(&set["choice_labels"]);
+        }
+    }
+}
+
 /// Uptime compacte : `-` sans process, sinon `42s`/`3m05s`/`2h10m`/`1d03h`.
 fn fmt_uptime(secs: u64) -> String {
     match secs {
@@ -516,6 +545,7 @@ pub(crate) async fn run(args: &[String], c: &mut Conn) -> Result<()> {
                 .await?;
             let mut spec: proto::ComponentSpec = serde_json::from_value(info["spec"].clone())
                 .context("comp edit: unreadable spec in component_info")?;
+            reinject_choice_sets(&mut spec, &info);
             if info["catalog"].as_bool().unwrap_or(false) {
                 // Composant catalogue : la spec interne est scellée —
                 // même borne que le formulaire client (params via

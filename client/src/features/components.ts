@@ -102,7 +102,10 @@ export class ComponentsPanel {
     statusLine: (it) => this.metaText(it),
     reload: async (name) => {
       await this.refreshList(true);
-      return this.items.find((x) => x.name === name) ?? null;
+      const it = this.items.find((x) => x.name === name) ?? null;
+      // Item allégé : ParamsView a besoin de la spec complète —
+      // component_info la fournit (choice_sets réinjectés).
+      return it ? this.ensureSpec(it).catch(() => null) : null;
     },
     back: () => {
       this.setMode("list");
@@ -377,11 +380,10 @@ export class ComponentsPanel {
     // (catalogue) — « Configurer » ouvre le formulaire schema-driven,
     // surtout utile quand config_required bloque le démarrage.
     act("settings", t("comp_config"),
-      () => void this.configure(it),
-      (it.spec.params_schema?.length ?? 0) > 0);
+      () => void this.configure(it), this.hasParams(it));
     // internal : déclaré en code → ni édition ni suppression (le démon
     // refuse ; n'afficher que les actions réellement jouables).
-    act("edit", t("comp_edit"), () => this.openEditor(it), it.source !== "internal");
+    act("edit", t("comp_edit"), () => void this.openEditor(it), it.source !== "internal");
     row.appendChild(acts);
     return row;
   }
@@ -426,7 +428,7 @@ export class ComponentsPanel {
     return [
       it.name, it.kind, st.state, st.pid, st.restarts, st.health,
       st.last_exit, st.version, st.version_min, st.version_outdated,
-      it.autostart, it.source, it.description, it.view,
+      it.autostart, it.source, it.description, it.view, it.has_params,
       st.config_required?.join(","),
     ].join("|");
   }
@@ -564,8 +566,8 @@ export class ComponentsPanel {
           name: e.name,
           conn: this.connParam(),
         }).catch(() => null);
-        if (info) this.openEditor(info);
-        else this.openEditor(undefined, e.suggested_spec);
+        if (info) void this.openEditor(info);
+        else void this.openEditor(undefined, e.suggested_spec);
       }
       void this.refreshCatalog();
       this.refresh();
@@ -576,13 +578,65 @@ export class ComponentsPanel {
     }
   }
 
+  /** Vrai si le composant déclare des params éditables — `has_params`
+   *  des items allégés (proto ≥ COMPONENTS), repli sur la spec pour
+   *  les vieux démons qui l'envoient encore dans la liste. */
+  private hasParams(it: ComponentItem): boolean {
+    return it.has_params ?? ((it.spec?.params_schema?.length ?? 0) > 0);
+  }
+
+  /** Item complet : la liste proto≥3 est allégée (pas de `spec`) —
+   *  `component_info` la fournit à la demande (éditer/configurer).
+   *  `choice_sets` est réinjecté dans params_schema pour que le
+   *  formulaire voie des choices normales. */
+  private async ensureSpec(it: ComponentItem): Promise<ComponentItem> {
+    if (it.spec) {
+      this.resolveChoiceSets(it);
+      return it;
+    }
+    const info = await call<ComponentItem>("component_info", {
+      name: it.name,
+      conn: this.connParam(),
+    });
+    this.resolveChoiceSets(info);
+    return info;
+  }
+
+  /** Réinjecte `choice_sets` dans `spec.params_schema` — un param
+   *  `choice_set: "csN"` pioche choices/choice_labels dans
+   *  `item.choice_sets.csN` (factorisation des enums dupliqués,
+   *  proto ≥ COMPONENTS). Mutant l'objet reçu. */
+  private resolveChoiceSets(it: ComponentItem) {
+    const sets = it.choice_sets;
+    const schema = it.spec?.params_schema;
+    if (!sets || !schema) return;
+    for (const p of schema) {
+      const id = p.choice_set;
+      if (!id) continue;
+      const set = sets[id];
+      if (set) {
+        p.choices = set.choices ?? [];
+        p.choice_labels = set.choice_labels ?? [];
+      }
+      delete p.choice_set;
+    }
+    delete it.choice_sets;
+  }
+
   /** « Configurer » : vue pleine page des params déclarés (onglets par
    *  groupe, filtre, récapitulatif avant `component_set_params`). */
-  private configure(it: ComponentItem) {
-    if (!(it.spec.params_schema?.length ?? 0)) return;
-    this.paramsCurrent = it.spec.params ?? {};
+  private async configure(it: ComponentItem) {
+    let full: ComponentItem | null = null;
+    try {
+      full = await this.ensureSpec(it);
+    } catch (e) {
+      dlgErr("comp-err", String(e));
+      return;
+    }
+    if (!full.spec?.params_schema?.length) return;
+    this.paramsCurrent = full.spec.params ?? {};
     this.setMode("params");
-    void this.params.open(it);
+    void this.params.open(full);
   }
 
   /** Ouvre directement la configuration d'un composant (menu Options,
@@ -592,7 +646,7 @@ export class ComponentsPanel {
     if (!this.isOpen()) return;
     await this.refreshList(true);
     const it = this.items.find((x) => x.name === name);
-    if (it && (it.spec.params_schema?.length ?? 0) > 0) this.configure(it);
+    if (it && this.hasParams(it)) void this.configure(it);
     else notify("warn", t("comp_params_missing", { name }));
   }
 
@@ -935,7 +989,17 @@ export class ComponentsPanel {
    *  borné — params déclarés + autostart/description, spec interne en
    *  lecture seule ; tout le reste (custom, préremplissage) garde
    *  l'éditeur de spec complet. */
-  private openEditor(item?: ComponentItem, prefill?: ComponentSpec) {
+  private async openEditor(item?: ComponentItem, prefill?: ComponentSpec) {
+    // Item allégé (proto ≥ COMPONENTS) : la spec se lit via
+    // component_info avant d'ouvrir le formulaire.
+    if (item && !item.spec) {
+      try {
+        item = await this.ensureSpec(item);
+      } catch (e) {
+        dlgErr("comp-err", String(e));
+        return;
+      }
+    }
     const spec = prefill ?? item?.spec ?? defaultSpec();
     this.editName = item?.name ?? "";
     // Composant adossé au catalogue : flag `item.catalog` (démon ≥0.10,
@@ -994,7 +1058,8 @@ export class ComponentsPanel {
    *  panneau « internals » en lecture seule (choix : visible pour le
    *  debug — le démon la scelle de toute façon via upsert_edit). */
   private fillBoundEditor(item: ComponentItem) {
-    const spec = item.spec;
+    // openEditor a résolu la spec (ensureSpec) avant d'arriver ici.
+    const spec = item.spec ?? this.editSpec!;
     $("ce-spec-fields").hidden = true;
     // autostart n'a de sens que pour un `process` managé.
     document.querySelector<HTMLElement>(".ce-f-autostart")!.style.display =

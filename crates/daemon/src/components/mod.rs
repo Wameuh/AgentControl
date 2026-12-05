@@ -331,10 +331,12 @@ impl Components {
     // -------------------------------------------------------------------
 
     /// Item `ListComponents` pour une spec (toml) ou un internal.
-    async fn item_of(&self, name: &str) -> Option<Value> {
+    /// `shared` = proto ≥ CLIENT_PROTO_COMPONENTS : factorisation des
+    /// enums dupliqués en `choice_sets` (voir `item_json_opt`).
+    async fn item_of(&self, name: &str, shared: bool) -> Option<Value> {
         if let Some(spec) = self.specs.read().await.get(name).cloned() {
             let st = self.status_of(&spec).await;
-            let mut item = item_json(&render::masked_spec(&spec), &st, "components.toml");
+            let mut item = item_json_opt(&render::masked_spec(&spec), &st, "components.toml", shared);
             // Vue plugin effective (spec.view_dir ou convention
             // components/<name>/web/) — le client n'affiche le bouton
             // « ouvrir la vue » que si ce flag est vrai.
@@ -418,7 +420,7 @@ impl Components {
                 state: self.orch.component_state(),
                 ..Default::default()
             };
-            let mut item = item_json(&spec, &st, "internal");
+            let mut item = item_json_opt(&spec, &st, "internal", shared);
             item["orchestrator"] = self.orch.status_json();
             return Some(item);
         }
@@ -454,7 +456,7 @@ impl Components {
                 state: ComponentState::Running,
                 ..Default::default()
             };
-            return Some(item_json(&spec, &st, "internal"));
+            return Some(item_json_opt(&spec, &st, "internal", shared));
         }
         if name == rq::COMPONENT_NAME {
             // File de revue locale : params_schema/params de la
@@ -493,7 +495,7 @@ impl Components {
                 state: self.rq.component_state(),
                 ..Default::default()
             };
-            let mut item = item_json(&spec, &st, "internal");
+            let mut item = item_json_opt(&spec, &st, "internal", shared);
             item["review_queue"] = self.rq.status_json();
             return Some(item);
         }
@@ -536,7 +538,7 @@ impl Components {
                 state: ComponentState::Running,
                 ..Default::default()
             };
-            return Some(item_json(&spec, &st, "internal"));
+            return Some(item_json_opt(&spec, &st, "internal", shared));
         }
         if let Some(i) = INTERNALS.iter().find(|i| i.name == name) {
             let running = self.internal_active(name).await;
@@ -568,29 +570,129 @@ impl Components {
                 },
                 ..Default::default()
             };
-            return Some(item_json(&spec, &st, "internal"));
+            return Some(item_json_opt(&spec, &st, "internal", shared));
         }
         None
     }
 
+    /// Item allégé pour `ListComponents` (proto ≥ COMPONENTS) :
+    /// nom/état/métadonnées seulement — `spec` (command, env, params,
+    /// schémas) et les instantanés détaillés passent par
+    /// `ComponentInfo`. `has_params` remplace la détection
+    /// `spec.params_schema` côté client ; `queries` = noms des requêtes
+    /// déclarées (découverte de la file backlog) ; les instantanés
+    /// internes légers (`orchestrator`, `review_queue`) sont conservés.
+    /// Ne construit JAMAIS params_schema : les enums dynamiques
+    /// (modèles/modes annoncés) sont le poste le plus cher — l'item
+    /// orch à lui seul pesait ~70 Ko (#429).
+    async fn summary_of(&self, name: &str) -> Option<Value> {
+        if let Some(spec) = self.specs.read().await.get(name).cloned() {
+            let st = self.status_of(&spec).await;
+            let mut queries: Vec<&str> = spec.queries.keys().map(String::as_str).collect();
+            queries.sort_unstable();
+            let mut item = json!({
+                "name": spec.name,
+                "kind": kind_name(spec.kind),
+                "autostart": spec.autostart,
+                "description": spec.description,
+                "source": "components.toml",
+                "catalog": catalog::entry_named(&spec.name).is_some(),
+                "status": st,
+                "has_params": !spec.params_schema.is_empty(),
+                "queries": queries,
+            });
+            item["view"] = json!(self.plugin_view_dir(&spec).await.is_some());
+            return Some(item);
+        }
+        let i = INTERNALS.iter().find(|i| i.name == name)?;
+        // (state, autostart, has_params, extras) par branche — mêmes
+        // règles qu'item_of, sans instancier de spec.
+        let (state, autostart, has_params, extras) = if name == orch::COMPONENT_NAME {
+            (
+                self.orch.component_state(),
+                self.orch.cfg.read().unwrap().enabled,
+                true,
+                vec![("orchestrator", self.orch.status_json())],
+            )
+        } else if name == crate::server::agents_cfg::COMPONENT_NAME {
+            let agents = self.agents.read().await;
+            (
+                ComponentState::Running,
+                true,
+                !agents.is_empty(),
+                Vec::new(),
+            )
+        } else if name == rq::COMPONENT_NAME {
+            (
+                self.rq.component_state(),
+                self.rq.is_enabled(),
+                true,
+                vec![("review_queue", self.rq.status_json())],
+            )
+        } else if name == crate::server::forges_cfg::COMPONENT_NAME {
+            (ComponentState::Running, true, true, Vec::new())
+        } else {
+            let running = self.internal_active(name).await;
+            (
+                if running {
+                    ComponentState::Running
+                } else {
+                    ComponentState::Stopped
+                },
+                true,
+                false,
+                Vec::new(),
+            )
+        };
+        let st = ComponentStatus {
+            state,
+            ..Default::default()
+        };
+        let mut item = json!({
+            "name": name,
+            "kind": "internal",
+            "autostart": autostart,
+            "description": i.description,
+            "source": "internal",
+            "catalog": false,
+            "status": st,
+            "has_params": has_params,
+            "queries": Vec::<String>::new(),
+        });
+        for (k, v) in extras {
+            item[k] = v;
+        }
+        Some(item)
+    }
+
     /// Tous les composants (specs toml + internal), triés par nom.
-    pub async fn list(&self) -> Vec<Value> {
+    /// `lean` = proto ≥ CLIENT_PROTO_COMPONENTS : items sans `spec`
+    /// (nom/état/métadonnées seulement — le détail passe par
+    /// `ComponentInfo`) ; la liste ne peut plus dépasser le cap de
+    /// frame quel que soit le nombre de composants (#429).
+    pub async fn list(&self, lean: bool) -> Vec<Value> {
         let mut names: Vec<String> = self.specs.read().await.keys().cloned().collect();
         names.extend(INTERNALS.iter().map(|i| i.name.to_string()));
         names.sort();
         names.dedup();
         let mut out = Vec::with_capacity(names.len());
         for n in names {
-            if let Some(v) = self.item_of(&n).await {
+            let v = if lean {
+                self.summary_of(&n).await
+            } else {
+                self.item_of(&n, false).await
+            };
+            if let Some(v) = v {
                 out.push(v);
             }
         }
         out
     }
 
-    /// Spec + état détaillé (`ComponentInfo`).
-    pub async fn info(&self, name: &str) -> Result<Value> {
-        self.item_of(name)
+    /// Spec + état détaillé (`ComponentInfo`). `shared` : factorisation
+    /// `choice_sets` des enums dupliqués (proto ≥ COMPONENTS).
+    pub async fn info(&self, name: &str, shared: bool) -> Result<Value> {
+        self.item_of(name, shared)
             .await
             .with_context(|| format!("unknown component: {name}"))
     }
@@ -691,6 +793,13 @@ impl Components {
         );
         expand_home_fields(&mut spec);
         check_editable(&spec)?;
+        // `choice_set` est de la métadonnée RPC (factorisation des
+        // enums dupliqués, proto ≥ COMPONENTS) — jamais une entrée
+        // persistable : un client qui ré-émet la spec reçue ne doit
+        // pas graver la référence dans components.toml.
+        for p in &mut spec.params_schema {
+            p.choice_set = None;
+        }
         if edit_bound {
             self.check_edit_bound(&mut spec).await?;
         }
@@ -1245,6 +1354,80 @@ fn item_json(spec: &ComponentSpec, st: &ComponentStatus, source: &str) -> Value 
         "spec": spec,
         "status": st,
     })
+}
+
+/// `item_json` + factorisation `choice_sets` (proto ≥ COMPONENTS,
+/// #429) : les enums `choices`/`choice_labels` strictement
+/// identiques portés par ≥2 params sont déplacés dans
+/// `item["choice_sets"]["csN"]` et remplacés par `choice_set` sur le
+/// param — le schéma orchestrateur dupliquait ~12 fois les mêmes
+/// listes de modèles/modes (~50 Ko → ~5 Ko). Le client réinjecte les
+/// listes à la lecture ; les vieux proto gardent la forme à plat.
+fn item_json_opt(
+    spec: &ComponentSpec,
+    st: &ComponentStatus,
+    source: &str,
+    shared: bool,
+) -> Value {
+    if !shared {
+        return item_json(spec, st, source);
+    }
+    let mut s = spec.clone();
+    let sets = share_spec_choices(&mut s);
+    let mut item = item_json(&s, st, source);
+    if !sets.as_object().is_some_and(|m| m.is_empty()) {
+        item["choice_sets"] = sets;
+    }
+    item
+}
+
+/// Remplace les `choices`/`choice_labels` dupliqués (≥2 params à
+/// contenu identique) par des `choice_set` et retourne l'objet
+/// `choice_sets` (vide = rien à factoriser).
+fn share_spec_choices(spec: &mut ComponentSpec) -> Value {
+    let mut counts: HashMap<String, usize> = HashMap::new();
+    for p in &spec.params_schema {
+        if p.choices.is_empty() {
+            continue;
+        }
+        let key = serde_json::to_string(&(&p.choices, &p.choice_labels)).unwrap_or_default();
+        *counts.entry(key).or_default() += 1;
+    }
+    let mut ids: HashMap<String, String> = HashMap::new();
+    let mut sets = serde_json::Map::new();
+    for p in &mut spec.params_schema {
+        if p.choices.is_empty() {
+            continue;
+        }
+        let key = serde_json::to_string(&(&p.choices, &p.choice_labels)).unwrap_or_default();
+        if counts.get(&key).copied().unwrap_or(0) < 2 {
+            continue;
+        }
+        let id = match ids.get(&key) {
+            Some(id) => id.clone(),
+            None => {
+                let id = format!("cs{}", sets.len());
+                let mut set = serde_json::Map::new();
+                set.insert(
+                    "choices".into(),
+                    serde_json::to_value(&p.choices).unwrap_or_default(),
+                );
+                if !p.choice_labels.is_empty() {
+                    set.insert(
+                        "choice_labels".into(),
+                        serde_json::to_value(&p.choice_labels).unwrap_or_default(),
+                    );
+                }
+                sets.insert(id.clone(), Value::Object(set));
+                ids.insert(key, id.clone());
+                id
+            }
+        };
+        p.choice_set = Some(id);
+        p.choices = Vec::new();
+        p.choice_labels = Vec::new();
+    }
+    Value::Object(sets)
 }
 
 pub(crate) fn kind_name(k: ComponentKind) -> &'static str {

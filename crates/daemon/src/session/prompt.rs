@@ -1031,14 +1031,37 @@ impl Session {
         n
     }
 
-    /// Contenu de la file dans l'ordre d'envoi (textes seuls).
+    /// Contenu de la file dans l'ordre d'envoi (textes seuls) —
+    /// affichage seul (réponses RPC) : chaque texte plafonné et le
+    /// total borné pour rester sous le cap de frame (#429 — la file
+    /// est sans limite et un prompt peut approcher 64 Kio : deux
+    /// messages massifs cassaient queue_list/session_info). Un
+    /// snapshot tronqué reste index-aligné sur la tête de file —
+    /// queue_edit n'adresse que les index affichés.
     pub fn queue_snapshot(&self) -> Vec<String> {
-        self.prompt_queue
-            .lock()
-            .unwrap()
-            .iter()
-            .map(|(t, _)| t.clone())
-            .collect()
+        const TOTAL: usize = 40 * 1024;
+        const EACH: usize = 8 * 1024;
+        let q = self.prompt_queue.lock().unwrap();
+        let mut out = Vec::with_capacity(q.len());
+        let mut used = 0usize;
+        for (t, _) in q.iter() {
+            if used >= TOTAL {
+                break;
+            }
+            let mut s = t.clone();
+            let cap = EACH.min(TOTAL - used);
+            if s.len() > cap {
+                let mut end = cap;
+                while !s.is_char_boundary(end) {
+                    end -= 1;
+                }
+                s.truncate(end);
+                s.push('…');
+            }
+            used += s.len();
+            out.push(s);
+        }
+        out
     }
 
     pub fn queue_edit(&self, idx: usize, text: &str) -> bool {

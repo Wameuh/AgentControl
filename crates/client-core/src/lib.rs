@@ -980,10 +980,11 @@ fn wire_identity(identity: &ClientIdentity) -> Option<ClientIdentity> {
         return None;
     }
     let mut i = identity.sanitized();
-    // Niveau max de CE code : catalogues élidés + session_catalogs.
+    // Niveau max de CE code : catalogues élidés + session_catalogs +
+    // list_components allégée / model_costs paginé (#429).
     // Un appelant qui déclare explicitement un niveau moindre (acctl,
     // pont MCP — pas de fusion des catalogues) le conserve.
-    i.proto = Some(i.proto.unwrap_or(proto::CLIENT_PROTO_CATALOGS));
+    i.proto = Some(i.proto.unwrap_or(proto::CLIENT_PROTO_COMPONENTS));
     Some(i)
 }
 

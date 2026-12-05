@@ -243,6 +243,14 @@ pub struct ParamSpec {
     /// titre côté client ; absent/vide = flux continu.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub group: Option<String>,
+    /// Référence vers un jeu de choix partagé de l'item RPC
+    /// (`choice_sets[<id>]` = {choices, choice_labels}) — posé par le
+    /// démon quand le même enum est dupliqué sur plusieurs params
+    /// (schéma orchestrateur : ~12 dropdowns modèles/modes aux mêmes
+    /// listes, #429). Jamais persisté : purement déduit à la
+    /// sérialisation, le client réinjecte choices/choice_labels.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub choice_set: Option<String>,
 }
 
 /// Cible de rendu de la config utilisateur — template TOML dans lequel
