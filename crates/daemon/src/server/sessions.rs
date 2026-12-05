@@ -354,6 +354,13 @@ impl Daemon {
         let new_native = match tui::fork_via_tui(&bin, &meta.cwd, &native).await {
             Ok(id) => id,
             Err(e) => {
+                // Le journal de la source doit dire pourquoi le fork a
+                // échoué — l'erreur RPC n'atteint que l'appelant, et un
+                // « releasing… » suivi de rien se lit comme une
+                // disparition silencieuse.
+                s.emit(EventKind::System {
+                    text: format!("fork failed: {e:#}"),
+                });
                 // Restaure la source si on l'avait tuée.
                 if was_alive {
                     let (cmd, envs) = spawn_args(&profile, &meta);
