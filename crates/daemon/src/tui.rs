@@ -8,7 +8,9 @@
 //! marqueur de prompt OSC `133;A` émis par le TUI quand la saisie est
 //! prête — envoyer plus tôt perd les frappes (flush du tty au chargement
 //! de la session) — puis on tape `/fork` + Entrée et on parse l'id natif
-//! imprimé ("Run devin -r <id> to launch forked session").
+//! imprimé (« Run devin -r <id> to launch forked session » ancien
+//! format, « Use /resume <id> to open it » récent — voir
+//! `find_forked_id`).
 
 use anyhow::{anyhow, Context, Result};
 use portable_pty::{native_pty_system, CommandBuilder, PtySize};
@@ -143,9 +145,14 @@ fn fork_error(clean: &str) -> Option<&'static str> {
             "already open in another process",
             "native session locked by another process",
         ),
+        ("already in use", "native session locked by another process"),
         (
             "Unknown command: /fork",
             "this agent version does not know /fork",
+        ),
+        (
+            "No conversation to fork yet",
+            "the session has no conversation to fork",
         ),
     ]
     .iter()
@@ -153,14 +160,35 @@ fn fork_error(clean: &str) -> Option<&'static str> {
     .map(|(_, msg)| *msg)
 }
 
-/// Recherche "devin -r <id> to launch forked session" dans le texte nettoyé.
+/// Recherche l'id natif de la session forkée dans le texte nettoyé.
+/// Deux formats de sortie selon la version du TUI :
+///
+/// - ancien : « Run devin -r <id> to launch forked session »
+/// - récent : « Use /resume <id> to open it » (sous « Session forked »)
+///
+/// Chaque ancre est essayée à toutes ses occurrences : la liste des
+/// commandes (« /resume [session-id] … ») peut rendre le même motif
+/// avant la vraie ligne de résultat — le candidat est validé par
+/// charset et rejeté s'il n'est pas un id plausible.
 fn find_forked_id(clean: &str) -> Option<String> {
-    let start = clean.find("devin -r ")? + "devin -r ".len();
-    let rest = &clean[start..];
-    let end = rest.find(" to launch forked")?;
-    let id = rest[..end].trim();
-    (!id.is_empty() && id.len() < 64 && id.chars().all(|c| c.is_ascii_alphanumeric() || c == '-'))
-        .then(|| id.to_string())
+    [
+        ("devin -r ", " to launch forked"),
+        ("/resume ", " to open it"),
+    ]
+    .iter()
+    .find_map(|(anchor, tail)| {
+        clean.match_indices(anchor).find_map(|(i, _)| {
+            let start = i + anchor.len();
+            let end = clean[start..].find(tail).map(|e| start + e)?;
+            let id = clean[start..end].trim();
+            (valid_native_id(id)).then(|| id.to_string())
+        })
+    })
+}
+
+/// Id natif plausible : slug alphanumérique + tirets, borné.
+fn valid_native_id(id: &str) -> bool {
+    !id.is_empty() && id.len() < 64 && id.chars().all(|c| c.is_ascii_alphanumeric() || c == '-')
 }
 
 /// `needle` dans `hay` (memmem minimal, pas de dépendance).
@@ -214,8 +242,16 @@ mod tests {
     fn parse_forked_id() {
         let clean = " ✓ Session forked\r\n   Run devin -r elite-anise to launch forked session\r\n";
         assert_eq!(find_forked_id(clean).as_deref(), Some("elite-anise"));
+        // Format récent (devin ≥ ~3000.16) : « Use /resume <id> to open it ».
+        let clean2 = " ✓ Session forked\r\n   Use /resume hill-bolt to open it\r\n";
+        assert_eq!(find_forked_id(clean2).as_deref(), Some("hill-bolt"));
+        // La liste des commandes cite « /resume [session-id] » avant le
+        // résultat — le candidat invalide est sauté, le vrai id gagne.
+        let clean3 = " /resume [session-id]  Resume a previous session\r\n ✓ Session forked\r\n   Use /resume hill-bolt to open it\r\n";
+        assert_eq!(find_forked_id(clean3).as_deref(), Some("hill-bolt"));
         assert_eq!(find_forked_id("no fork here"), None);
         assert_eq!(find_forked_id("devin -r bogus id! to launch forked"), None);
+        assert_eq!(find_forked_id("Use /resume bogus id! to open it"), None);
     }
 
     #[test]
