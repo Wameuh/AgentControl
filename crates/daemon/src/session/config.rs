@@ -69,18 +69,30 @@ impl Session {
     /// native_session_id frais, les RPC sont adressables. La barrière
     /// « park » (config_parked) est réservée aux appels externes.
     pub(super) async fn set_mode_live(&self, mode: &str) -> Result<()> {
-        let sid = self
-            .meta_snapshot()
-            .native_session_id
-            .context("no native session id")?;
-        self.acp_request("session/set_mode", acp::session_set_mode_params(&sid, mode))
-            .await?;
-        // Sync la méta au succès comme set_config_option : un agent qui
-        // applique sans renvoyer de mode_changed laisserait meta.mode
-        // stale — le reconcile post-handshake re-pousserait alors
-        // l'ancienne valeur à chaque réveil.
-        self.meta.lock().unwrap().mode = Some(mode.into());
-        self.save_meta();
+        // Même ordre de canaux que les chemins de spawn
+        // (settle_pending_entry, apply_spawn_config) et le sélecteur
+        // client : set_config_option « mode » d'abord, session/set_mode
+        // en repli. Sans le repli, un agent n'exposant le mode QUE par
+        // l'un des deux canaux acceptait la valeur à la création mais
+        // la refusait (ou l'appliquait par l'autre canal) en live —
+        // divergence entre chemins pour la même demande.
+        if let Err(e1) = self.set_config_option_quiet("mode", mode).await {
+            let sid = self
+                .meta_snapshot()
+                .native_session_id
+                .context("no native session id")?;
+            self.acp_request("session/set_mode", acp::session_set_mode_params(&sid, mode))
+                .await
+                .map_err(|e2| {
+                    anyhow::anyhow!("set_config_option mode: {e1:#} ; session/set_mode: {e2:#}")
+                })?;
+            // Sync la méta au succès comme set_config_option : un agent
+            // qui applique sans renvoyer de mode_changed laisserait
+            // meta.mode stale — le reconcile post-handshake
+            // re-pousserait alors l'ancienne valeur à chaque réveil.
+            self.meta.lock().unwrap().mode = Some(mode.into());
+            self.save_meta();
+        }
         self.config_rejected.lock().unwrap().remove("mode");
         Ok(())
     }
