@@ -111,7 +111,11 @@ pub fn page_costs(costs: &CostMap, offset: Option<u64>, limit: Option<u32>) -> s
         // Estimation par entrée : clé + valeur sérialisée + guillemets/
         // séparateurs — la borne est approchée, jamais dépassée de
         // plus d'une entrée.
-        let sz = k.len() + serde_json::to_string(&costs[k]).map(|s| s.len()).unwrap_or(0) + 16;
+        let sz = k.len()
+            + serde_json::to_string(&costs[k])
+                .map(|s| s.len())
+                .unwrap_or(0)
+            + 16;
         if end > start && bytes + sz > PAGE_BYTES {
             break;
         }
@@ -284,10 +288,7 @@ Pass a family slug, alias, or model UID to `--model`.
             let v = page_costs(&costs, offset, Some(400));
             let models = v["models"].as_object().unwrap();
             let bytes = serde_json::to_string(&v).unwrap().len();
-            assert!(
-                bytes < proto::MAX_FRAME_BYTES,
-                "page {pages} = {bytes} o"
-            );
+            assert!(bytes < proto::MAX_FRAME_BYTES, "page {pages} = {bytes} o");
             seen += models.len();
             pages += 1;
             assert!(pages < 100, "pagination ne termine pas");
@@ -301,7 +302,10 @@ Pass a family slug, alias, or model UID to `--model`.
         let last = page_costs(&costs, Some(2999), Some(400));
         assert_eq!(last["total"], 3000);
         assert!(last["next_offset"].is_null());
-        assert!(last["models"].as_object().unwrap().contains_key("model-2999"));
+        assert!(last["models"]
+            .as_object()
+            .unwrap()
+            .contains_key("model-2999"));
         // offset au-delà → page vide, next_offset null.
         let past = page_costs(&costs, Some(9999), Some(400));
         assert!(past["models"].as_object().unwrap().is_empty());

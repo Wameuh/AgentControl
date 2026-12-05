@@ -336,7 +336,8 @@ impl Components {
     async fn item_of(&self, name: &str, shared: bool) -> Option<Value> {
         if let Some(spec) = self.specs.read().await.get(name).cloned() {
             let st = self.status_of(&spec).await;
-            let mut item = item_json_opt(&render::masked_spec(&spec), &st, "components.toml", shared);
+            let mut item =
+                item_json_opt(&render::masked_spec(&spec), &st, "components.toml", shared);
             // Vue plugin effective (spec.view_dir ou convention
             // components/<name>/web/) — le client n'affiche le bouton
             // « ouvrir la vue » que si ce flag est vrai.
@@ -1363,12 +1364,7 @@ fn item_json(spec: &ComponentSpec, st: &ComponentStatus, source: &str) -> Value 
 /// param — le schéma orchestrateur dupliquait ~12 fois les mêmes
 /// listes de modèles/modes (~50 Ko → ~5 Ko). Le client réinjecte les
 /// listes à la lecture ; les vieux proto gardent la forme à plat.
-fn item_json_opt(
-    spec: &ComponentSpec,
-    st: &ComponentStatus,
-    source: &str,
-    shared: bool,
-) -> Value {
+fn item_json_opt(spec: &ComponentSpec, st: &ComponentStatus, source: &str, shared: bool) -> Value {
     if !shared {
         return item_json(spec, st, source);
     }

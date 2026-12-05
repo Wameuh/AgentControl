@@ -382,7 +382,8 @@ mod tests {
     use proto::{ComponentKind, ComponentSpec, Healthcheck, RestartPolicy};
 
     fn ps(key: &str, kind: ParamKind, required: bool) -> ParamSpec {
-        ParamSpec { choice_set: None,
+        ParamSpec {
+            choice_set: None,
             key: key.into(),
             label: key.into(),
             description: None,

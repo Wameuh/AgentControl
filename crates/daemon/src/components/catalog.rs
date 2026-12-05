@@ -118,7 +118,8 @@ const AGENTREVIEWER_REPO: &str = "Wameuh/AgentReviewer";
 /// jamais une URL scellée dans l'argv). Persisté dans la spec posée :
 /// provenance de l'install.
 fn install_spec_param(upstream: &str) -> ParamSpec {
-    ParamSpec { choice_set: None,
+    ParamSpec {
+        choice_set: None,
         key: "install_spec".into(),
         label: "Install source".into(),
         description: Some(

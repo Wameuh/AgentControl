@@ -65,7 +65,8 @@ const KNOWN_TRANSPORTS: &[&str] = &["auto", "gh", "rest", "glab", "mcp", "git"];
 /// éditables, voir forge_list). La valeur courante préremplit le
 /// formulaire.
 pub(crate) fn params_schema(_live: &ForgeLive) -> Vec<ParamSpec> {
-    vec![ParamSpec { choice_set: None,
+    vec![ParamSpec {
+        choice_set: None,
         key: PARAM_KEY.to_string(),
         label: "Declared forges".into(),
         description: Some(

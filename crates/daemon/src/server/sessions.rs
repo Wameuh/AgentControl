@@ -70,7 +70,9 @@ impl Daemon {
             return Ok(json!(metas));
         }
         let size = |v: &[Value]| {
-            serde_json::to_string(v).map(|s| s.len()).unwrap_or(usize::MAX)
+            serde_json::to_string(v)
+                .map(|s| s.len())
+                .unwrap_or(usize::MAX)
         };
         if size(&metas) <= BUDGET {
             return Ok(json!(metas));
@@ -1416,11 +1418,7 @@ impl Daemon {
             let mut cursor = before_seq.filter(|b| *b > 0).unwrap_or(u64::MAX);
             let mut scanned = 0u64;
             let mut done = false;
-            while !done
-                && !byte_full
-                && matches.len() < want
-                && scanned < SEARCH_SCAN_CAP
-            {
+            while !done && !byte_full && matches.len() < want && scanned < SEARCH_SCAN_CAP {
                 let page = s2.journal.read_page(&s2.dir, Some(cursor), SEARCH_CHUNK)?;
                 if page.is_empty() {
                     done = true;

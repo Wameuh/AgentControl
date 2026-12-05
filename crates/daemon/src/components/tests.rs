@@ -69,7 +69,8 @@ fn champs_scelles_detectes() {
     let mut cur = base_spec();
     cur.params
         .insert("repo".into(), "Wameuh/AgentReviewer".into());
-    cur.params_schema.push(proto::ParamSpec { choice_set: None,
+    cur.params_schema.push(proto::ParamSpec {
+        choice_set: None,
         key: "repo".into(),
         label: "Repo".into(),
         description: None,
@@ -148,6 +149,9 @@ fn choice_sets_factorisent_les_enums_dupliques() {
     // Rien à factoriser → objet vide (item_json_opt n'émet pas la clé).
     let mut solo = base_spec();
     solo.params_schema = vec![enum_param("a", &choices, &labels)];
-    assert!(share_spec_choices(&mut solo).as_object().unwrap().is_empty());
+    assert!(share_spec_choices(&mut solo)
+        .as_object()
+        .unwrap()
+        .is_empty());
     assert!(solo.params_schema[0].choice_set.is_none());
 }

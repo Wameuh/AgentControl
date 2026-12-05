@@ -949,9 +949,11 @@ async fn components_lean_list_and_choice_sets() {
             .len(),
         500
     );
-    assert!(llen > proto::MAX_FRAME_BYTES, "liste à plat > cap ({llen} o)");
-    let (_, info0) =
-        call!(r#""req":"component_info","name":"fat-comp""#);
+    assert!(
+        llen > proto::MAX_FRAME_BYTES,
+        "liste à plat > cap ({llen} o)"
+    );
+    let (_, info0) = call!(r#""req":"component_info","name":"fat-comp""#);
     assert_eq!(info0["ok"], true, "{info0}");
     assert!(info0["result"].get("choice_sets").is_none(), "{info0}");
     assert_eq!(
@@ -964,9 +966,7 @@ async fn components_lean_list_and_choice_sets() {
 
     // ── proto ≥ COMPONENTS : liste allégée bornée quelle que soit la
     // masse des specs — has_params/queries remplacent spec.
-    let (llen3, list3) = call!(
-        r#""req":"list_components","client":{"kind":"t","proto":3}"#
-    );
+    let (llen3, list3) = call!(r#""req":"list_components","client":{"kind":"t","proto":3}"#);
     assert_eq!(list3["ok"], true, "{list3}");
     assert!(
         llen3 <= proto::MAX_FRAME_BYTES + 64,
@@ -992,9 +992,8 @@ async fn components_lean_list_and_choice_sets() {
 
     // ── component_info proto ≥ COMPONENTS : enums dupliqués →
     // choice_sets, params référencent par choice_set.
-    let (ilen, info) = call!(
-        r#""req":"component_info","name":"fat-comp","client":{"kind":"t","proto":3}"#
-    );
+    let (ilen, info) =
+        call!(r#""req":"component_info","name":"fat-comp","client":{"kind":"t","proto":3}"#);
     assert_eq!(info["ok"], true, "{info}");
     assert!(
         ilen <= proto::MAX_FRAME_BYTES + 64,
@@ -1005,24 +1004,17 @@ async fn components_lean_list_and_choice_sets() {
         .expect("choice_sets présent");
     assert_eq!(sets.len(), 1, "{info}");
     assert_eq!(sets["cs0"]["choices"].as_array().unwrap().len(), 500);
-    let schema = info["result"]["spec"]["params_schema"]
-        .as_array()
-        .unwrap();
+    let schema = info["result"]["spec"]["params_schema"].as_array().unwrap();
     for p in schema {
         assert_eq!(p["choice_set"], "cs0", "{p}");
         // `choices` vide n'est pas sérialisé (skip_serializing_if).
-        assert!(
-            p["choices"].as_array().is_none_or(|a| a.is_empty()),
-            "{p}"
-        );
+        assert!(p["choices"].as_array().is_none_or(|a| a.is_empty()), "{p}");
     }
 
     // ── proto < COMPONENTS (mais ≥ cap) : formes historiques — la
     // liste à plat dépasse le cap strict → erreur bornée explicite
     // (même garde que pr_list, #415) plutôt qu'une frame géante.
-    let (_, list2) = call!(
-        r#""req":"list_components","client":{"kind":"t","proto":2}"#
-    );
+    let (_, list2) = call!(r#""req":"list_components","client":{"kind":"t","proto":2}"#);
     assert_eq!(list2["ok"], false, "{list2}");
     assert!(
         list2["error"]
