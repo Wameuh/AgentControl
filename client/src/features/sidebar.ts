@@ -13,7 +13,7 @@ import { connLabel } from "../core/conn";
 import type { PrEntry, SessionMeta } from "../core/types";
 import { getLang, t } from "../i18n";
 import { gemSVG } from "../crystal";
-import { aggregateIcon, AGG_ICON_ROLE, dotCls, dotIcon, setAppIcon } from "./status";
+import { aggregateIcon, AGG_ICON_ROLE, dotCls, dotIcon, sessionStateLabel, setAppIcon } from "./status";
 import { icon } from "../ui/icons";
 import { bindCtx, hideSessCtx, menuBtn, placeMenu } from "../ui/ctxmenu";
 import { nav } from "../ui/nav";
@@ -1299,19 +1299,19 @@ export class Sidebar {
       : "";
     const dotTip =
       s.state === "error" && s.last_error
-        ? `error: ${s.last_error.kind} · ${s.last_error.message} · x${s.last_error.count} · ${s.last_error.at}` +
+        ? `${sessionStateLabel("error")}: ${s.last_error.kind} · ${s.last_error.message} · x${s.last_error.count} · ${s.last_error.at}` +
           (s.last_error.retry_at
             ? ` · retry ${new Date(s.last_error.retry_at * 1000).toLocaleTimeString()}`
             : "")
         : s.state === "asleep"
-          ? `asleep${stateAgeTip(s)} · ${t("dot_asleep_tip")}`
+          ? `${sessionStateLabel("asleep")}${stateAgeTip(s)} · ${t("dot_asleep_tip")}`
           : s.state === "compacting"
-            ? `compacting${stateAgeTip(s)}`
+            ? `${sessionStateLabel("compacting")}${stateAgeTip(s)}`
             : s.state === "wait-asleep"
-            ? `asleep · wait${waitTip(s)} · ${t("dot_wait_tip")}`
+            ? `${sessionStateLabel("asleep")} · ${sessionStateLabel("wait")}${waitTip(s)} · ${t("dot_wait_tip")}`
             : s.state === "wait"
-              ? `wait${waitTip(s)} · ${t("dot_wait_tip")}`
-              : s.state;
+              ? `${sessionStateLabel("wait")}${waitTip(s)} · ${t("dot_wait_tip")}`
+              : sessionStateLabel(s.state);
     // Badge visible « 3 h » pour une session endormie (#383) —
     // wait-asleep garde le rendu existant (l'âge du waiter fait déjà
     // foi dans le tooltip, pas de double comptage).
@@ -1319,7 +1319,7 @@ export class Sidebar {
     const sleepHtml = sleepAge != null
       ? `<span class="sess-age" title="${q(esc(dotTip))}">${this.hl(fmtDur(sleepAge))}</span>`
       : "";
-    div.innerHTML = `<span class="dot st-${dotCls(s.state, s.last_error)}" title="${q(esc(dotTip))}">${dotIcon(s.state, s.last_error)}</span><span class="t">${this.hl(s.title)}</span>${originHtml}${prHtml}<span class="a">${this.hl(s.agent)}</span>${sleepHtml}<button class="sess-del" title="Supprimer">${icon("close")}</button>`;
+    div.innerHTML = `<span class="dot st-${dotCls(s.state, s.last_error)}" title="${q(esc(dotTip))}">${dotIcon(s.state, s.last_error)}</span><span class="t">${this.hl(s.title)}</span>${originHtml}${prHtml}<span class="a">${this.hl(s.agent)}</span>${sleepHtml}<button class="sess-del" title="${esc(t("delete"))}">${icon("close")}</button>`;
     div.onclick = () => {
       void this.openSession(s.id);
       // Mobile : l'écran Session glisse depuis la droite (retour ← /

@@ -27,7 +27,7 @@ import type { CompItem, CompStatus, PrEntry, SessionMeta } from "../core/types";
 import { t } from "../i18n";
 import { hydrateIcons, icon, type IconName } from "../ui/icons";
 import { nav } from "../ui/nav";
-import { dotCls, dotIcon } from "./status";
+import { dotCls, dotIcon, sessionStateLabel } from "./status";
 import { gemSVG } from "../crystal";
 
 const R_DAEMON = 27;
@@ -715,7 +715,7 @@ export class MapView {
       nodes.push(
         `<g class="n n-sess st-${st}" transform="translate(${x.toFixed(1)} ${y.toFixed(1)})" ` +
           `data-session="${q(s.id)}" role="button" tabindex="0">` +
-          `<title>${esc(`${s.title}\n${s.state} · ${s.agent}${via}`)}</title>` +
+          `<title>${esc(`${s.title}\n${sessionStateLabel(s.state)} · ${s.agent}${via}`)}</title>` +
           `<circle class="nc" r="${R_SESS}"/>` +
           nest(dotIcon(s.state, s.last_error), -10, -10, 20) +
           `<text class="nl" y="${R_SESS + 14}">${esc(trunc(s.title, 18))}` +

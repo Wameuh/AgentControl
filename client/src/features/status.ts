@@ -6,7 +6,7 @@
 import { invoke, isWeb } from "../core/bridge";
 import { gemSVG } from "../crystal";
 import { $ } from "../core/dom";
-import { t } from "../i18n";
+import { t, type Key } from "../i18n";
 import type { SessionMeta } from "../core/types";
 
 /** Gemme d'état : dorée working, violette compacting, rouge question/failed,
@@ -46,6 +46,31 @@ export function dotIcon(state: string, lastError?: LastError | null): string {
  *  regroupement « par état » de l'accueil mobile (N3). */
 export function dotRole(state: string, lastError?: LastError | null): string {
   return DOT_ROLE[dotKey(state, lastError)] ?? "slate";
+}
+
+/** Libellé utilisateur d'un état de session (badge du header,
+ *  tooltips sidebar/cartes) — les états machine bruts ne doivent pas
+ *  fuir dans l'UI ; un état inconnu retombe sur la valeur brute. */
+const STATE_LABEL: Record<string, Key> = {
+  idle: "sess_st_idle",
+  starting: "sess_st_starting",
+  working: "sess_st_working",
+  running: "sess_st_running",
+  waiting_input: "sess_st_waiting_input",
+  compacting: "sess_st_compacting",
+  asleep: "sess_st_asleep",
+  wait: "sess_st_wait",
+  "wait-asleep": "sess_st_wait_asleep",
+  dead: "sess_st_dead",
+  failed: "sess_st_error",
+  error: "sess_st_error",
+  interrupted: "sess_st_interrupted",
+  gone: "sess_st_gone",
+};
+
+export function sessionStateLabel(state: string): string {
+  const k = STATE_LABEL[state];
+  return k ? t(k) : state;
 }
 
 /** Classe `st-*` whitelistée pour l'attribut class : un état arbitraire

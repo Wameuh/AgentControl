@@ -33,6 +33,7 @@ import {
 import { costFor, ensureCosts } from "./modelcosts";
 import { notifications } from "./notifications";
 import { catalogFor, ensureCatalog } from "./modelcatalog";
+import { sessionStateLabel } from "./status";
 import type { EventRenderer } from "./event-renderers";
 import { probeDomFlush, telemetryActive } from "./telemetry";
 import { TailCache } from "./tail-cache";
@@ -822,7 +823,7 @@ export class ChatView {
     for (const b of ["btn-resume", "btn-fresh", "btn-cancel", "btn-alt", "btn-auth"])
       $(b).hidden = true;
     const st = $("chat-state");
-    st.textContent = "gone";
+    st.textContent = sessionStateLabel("gone");
     st.className = "badge st-dead";
     this.updateHeader();
   }
@@ -967,8 +968,8 @@ export class ChatView {
     // session paraît morte (#412).
     st.textContent =
       app.current.state === "compacting"
-        ? `compacting · ${this.compactAge()}`
-        : app.current.state;
+        ? `${sessionStateLabel("compacting")} · ${this.compactAge()}`
+        : sessionStateLabel(app.current.state);
     st.className = `badge st-${app.current.state}`;
     // Le gem tourne aussi pendant "compacting" (le démon retient les
     // envois en file jusqu'au signal de fin du compact) — en améthyste
@@ -1181,22 +1182,29 @@ export class ChatView {
     }
 
     // Auto-compact (#423) : réglage daemon `ac.compact_enabled` —
-    // override session persisté (compact.json) ; « inherit » rend le
-    // choix à la config agent/global. Tri-état : la valeur affichée
+    // override session persisté (compact.json) ; « défaut » rend le
+    // choix à la politique agent/global. Tri-état : la valeur affichée
     // reflète l'override session, le titre porte l'état effectif et
-    // le seuil. Caché sur les démons qui n'exposent pas meta.compact.
+    // le seuil. Labels explicites + libellé « compact auto » devant le
+    // select (#428) — « inherit/on/off » nus ne disaient rien.
+    // Caché sur les démons qui n'exposent pas meta.compact.
     const cp = app.current.compact;
+    const cl = $("compact-lab");
     if (cp) {
       cs.hidden = false;
+      cl.hidden = false;
       cs.innerHTML = "";
-      for (const [v, key] of [
-        ["inherit", "compact_opt_inherit"],
-        ["on", "compact_opt_on"],
-        ["off", "compact_opt_off"],
+      // « défaut » embarque l'état effectif résolu (ce que fait la
+      // politique globale MAINTENANT) — sinon l'option est inutilisable.
+      const eff = cp.enabled ? t("compact_opt_on") : t("compact_opt_off");
+      for (const [v, label] of [
+        ["inherit", t("compact_opt_inherit", { state: eff })],
+        ["on", t("compact_opt_on")],
+        ["off", t("compact_opt_off")],
       ] as const) {
         const o = document.createElement("option");
         o.value = v;
-        o.textContent = t(key);
+        o.textContent = label;
         cs.appendChild(o);
       }
       cs.value =
@@ -1206,6 +1214,7 @@ export class ChatView {
             ? "on"
             : "off";
       cs.title = this.compactTitle(cp);
+      cs.setAttribute("aria-label", t("compact_lbl"));
       cs.onchange = () => {
         const v = cs.value;
         const sid = app.current!.id;
@@ -1238,6 +1247,7 @@ export class ChatView {
       };
     } else {
       cs.hidden = true;
+      cl.hidden = true;
     }
 
     // Autres options de config exposées par l'agent (ex. Devin : thought_level,
