@@ -383,7 +383,8 @@ export class Attachments {
     try {
       // Dossiers d'uploads : .ac-uploads/<sid>/ (un par session — le
       // démon purge ce sous-dossier à delete_session). create exclusif
-      // → « existe déjà » = présent, toute autre erreur est fatale.
+      // → collision = présent (already exists ou EEXIST OS), toute
+      // autre erreur est fatale.
       for (const d of [DIR, `${DIR}/${a.sid}`]) {
         await call("create_path", {
           session: a.sid,
@@ -391,7 +392,7 @@ export class Attachments {
           dir: true,
           conn,
         }).catch((e) => {
-          if (!/existe déjà|already exists/i.test(String(e))) throw e;
+          if (!isExistsError(e)) throw e;
         });
       }
       // Nom unique : .ac-uploads/<sid>/<ts>-<nom> ; collision → suffixe
@@ -410,7 +411,7 @@ export class Attachments {
           a.abs = r.path;
           break;
         } catch (e) {
-          if (!/existe déjà|already exists/i.test(String(e))) throw e;
+          if (!isExistsError(e)) throw e;
           if (n >= 99) throw e;
         }
       }
@@ -517,6 +518,17 @@ export class Attachments {
     x.onclick = () => this.removeChip(a);
     a.el.appendChild(x);
   }
+}
+
+/// Collision create_path : le démon répond « already exists » sur son
+/// pré-check, mais la course entre le check et create_new/create_dir
+/// remonte l'erreur OS brute (« File exists (os error 17) », Windows
+/// « os error 80/183 ») — les trois forment sont des collisions à
+/// dédupliquer, pas des échecs.
+function isExistsError(e: unknown): boolean {
+  return /existe déjà|already exists|file exists|os error (17|80|183)|eexist/i.test(
+    String(e),
+  );
 }
 
 /// Nom sûr pour le workspace : basename (aucun `../`) + caractères
