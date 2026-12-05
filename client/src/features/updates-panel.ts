@@ -17,6 +17,7 @@ import { nav } from "../ui/nav";
 import {
   daemonCfgFor,
   performClientUpdate,
+  performDaemonRestart,
   performDaemonUpdate,
   rcChannel,
   recentVersions,
@@ -147,6 +148,15 @@ export class UpdatesPanel {
     const dvFrozen = typeof dst?.version === "string" ? dst.version : "";
     $("upd-app-v").textContent = v(lv);
     $("upd-daemon-v").textContent = ck ? v(dvFrozen) : "—";
+    // État « binaire remplacé, restart en attente » (#432) : visible
+    // même gelé — le freeze bloque les installs, pas le restart qui
+    // termine une update déjà faite. Synchronisé avant le return
+    // anticipé du freeze.
+    const pend = dst?.pending_restart &&
+      typeof dst.pending_restart === "object"
+      ? dst.pending_restart as { installed?: unknown; running?: unknown }
+      : null;
+    this.syncPendingRestart({ ck, pend, dst: dst ?? null });
     // Freeze (#422) : versions affichées mais aucun bouton d'install —
     // l'utilisateur a gelé les updates après une release cassée.
     if (updateFrozen()) {
@@ -186,7 +196,10 @@ export class UpdatesPanel {
       const target = isWeb || !lv ? remote : appNewer ? remote : lv;
       daemonNewer = !!(dv && target && cmpVer(target, dv) > 0);
       $("upd-daemon-v").textContent = daemonNewer ? arrow(dv, target) : v(dv);
-      if (daemonNewer) {
+      // Restart en attente (#432) : l'update échouerait sur
+      // « already replaced » — le bouton update est masqué, la ligne
+      // de restart prend le relais.
+      if (daemonNewer && !pend) {
         dGo.hidden = false;
         dGo.onclick = async () => {
           dGo.disabled = true;
@@ -217,6 +230,61 @@ export class UpdatesPanel {
       status.textContent = t("update_uptodate", { v: lv || dv || remote });
       status.classList.add("ok");
     }
+  }
+
+  /** Ligne « restart en attente » (#432) : `daemon_status.
+   *  pending_restart` non nul = le binaire sur disque a été remplacé
+   *  mais le process tourne encore l'ancien code — chaque update
+   *  échouerait sur « already replaced ». Bouton restart quand le
+   *  démon connaît `restart_daemon` ; sinon instructions manuelles
+   *  (supervisé ou non — vieux démons sans le champ : la ligne ne
+   *  s'affiche pas, le piège est rattrapé par le catch d'update). */
+  private syncPendingRestart(o: {
+    ck: string | null;
+    pend: { installed?: unknown; running?: unknown } | null;
+    dst: Record<string, unknown> | null;
+  }) {
+    const row = $("upd-rs-row");
+    const go = $("upd-rs-go") as HTMLButtonElement;
+    if (!o.pend || !o.ck) {
+      row.hidden = true;
+      $("upd-rs-hint").hidden = true;
+      return;
+    }
+    row.hidden = false;
+    const inst = typeof o.pend.installed === "string" && o.pend.installed
+      ? o.pend.installed
+      : "";
+    const run = typeof o.pend.running === "string" && o.pend.running
+      ? o.pend.running
+      : typeof o.dst?.version === "string" ? o.dst.version : "";
+    $("upd-rs-l").textContent = inst
+      ? t("upd_restart_pending_v", { v: `v${inst}` })
+      : t("upd_restart_pending");
+    $("upd-rs-v").textContent = run ? t("upd_restart_running", { v: `v${run}` }) : "—";
+    const canRestart = o.dst?.restart_daemon === true;
+    go.hidden = !canRestart;
+    // Sans le RPC (démon trop vieux pour pending_restart, cas
+    // théorique) : la marche manuelle remplace le bouton — supervisé
+    // ou non, le texte couvre les deux.
+    const hint = $("upd-rs-hint");
+    hint.hidden = canRestart;
+    if (!canRestart) {
+      hint.textContent = t(
+        o.dst?.supervised === true ? "drs_manual_sup" : "drs_manual",
+        { host: connLabel(o.ck), v: inst ? `v${inst}` : "?" },
+      );
+    }
+    go.onclick = async () => {
+      go.disabled = true;
+      try {
+        if (await performDaemonRestart(o.ck!, inst || undefined)) {
+          await this.waitDaemon(o.ck!);
+        }
+      } finally {
+        go.disabled = false;
+      }
+    };
   }
 
   /** État du bouton freeze dans le pied du panneau. */

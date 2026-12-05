@@ -530,6 +530,10 @@ fn req_from(method: &str, p: Value) -> Result<ReqKind, String> {
         // démon (#422) — `version` absent = la plus récente version
         // cachée inférieure à la courante.
         "rollback_daemon" => ReqKind::RollbackDaemon { version: so("version") },
+        // Restart à la demande (#432) — débloque l'état
+        // pending_restart sans nouvelle update ; un vieux démon
+        // répond « unknown variant » → l'UI affiche la marche manuelle.
+        "restart_daemon" => ReqKind::RestartDaemon,
         "list_agents" => ReqKind::ListAgents,
         "model_costs" => ReqKind::ModelCosts { agent: s("agent") },
         "refresh_agent_caps" => ReqKind::RefreshAgentCaps { agent: s("agent") },

@@ -450,9 +450,22 @@ export async function performDaemonUpdate(o: {
       if (/unknown|inconnue|unrecognized|unsupported|not.?supported/i.test(msg) &&
           o.cfg?.kind === "ssh") {
         await daemonViaScript(o, host);
-      } else {
-        notify("error", codedErrorMsg(e, "update"));
+        return;
       }
+      // « already replaced » (#432) : le démon tourne un binaire
+      // supprimé — chaque update échouera pareil tant qu'il n'a pas
+      // redémarré. Proposer le restart (RPC ou marche manuelle)
+      // plutôt qu'afficher une erreur sans issue.
+      if (/already replaced/i.test(msg)) {
+        const pend = st?.pending_restart as
+          { installed?: unknown } | null | undefined;
+        void performDaemonRestart(
+          o.conn,
+          typeof pend?.installed === "string" ? pend.installed : undefined,
+        );
+        return;
+      }
+      notify("error", codedErrorMsg(e, "update"));
     }
     return;
   }
@@ -461,6 +474,70 @@ export async function performDaemonUpdate(o: {
     return;
   }
   notify("warn", t("dupdate_too_old", { dv: o.current, lv: o.target }));
+}
+
+/// Restart à la demande du démon (#432) — `restart_daemon` : même
+/// issue que la fin d'update (superviseur ou restarter détaché), sans
+/// swap. Débloque l'état « binaire remplacé, restart en attente »
+/// (`daemon_status.pending_restart`) ; le process coupe les sessions
+/// quelques secondes, elles reprennent au boot. `installed` = version
+/// du binaire déjà posé (messages) quand connue. Retourne true si le
+/// restart est parti — la connexion va couper, ne pas enchainer.
+export async function performDaemonRestart(
+  conn: string,
+  installed?: string,
+): Promise<boolean> {
+  const host = connLabel(conn);
+  const st = await call<Record<string, unknown>>("daemon_status", { conn })
+    .catch(() => null);
+  if (st?.restart_daemon !== true) {
+    // Vieux démon (pré-#432, ex. coincé « already replaced ») : pas de
+    // RPC — instructions manuelles selon la supervision déclarée
+    // (absent = inconnu → texte générique couvrant les deux cas).
+    notify(
+      "warn",
+      t(st?.supervised === true ? "drs_manual_sup" : "drs_manual", {
+        host,
+        v: installed ? `v${installed}` : "?",
+      }),
+    );
+    return false;
+  }
+  // Même filtre « vivant » que performDaemonUpdate.
+  const sessions = st?.frame_cap === true
+    ? await call<SessionMeta[]>("list_sessions", { conn }).catch(() => null)
+    : null;
+  const n = sessions?.filter((s) =>
+    (s.conn ?? "web") === conn && s.state !== "dead" &&
+    s.state !== "interrupted" && s.state !== "asleep" &&
+    s.state !== "wait-asleep").length;
+  const dv = typeof st?.version === "string" ? st.version : "";
+  const ok = await confirmPair(
+    t("drs_h"),
+    installed
+      ? t("drs_msg", {
+          host, n: n ?? "?", lv: `v${installed}`, dv: dv ? `v${dv}` : "?",
+        })
+      : t("drs_msg_any", { host, n: n ?? "?" }),
+    t("upd_restart_now"),
+  );
+  if (!ok) return false;
+  try {
+    const r = await call<{ restarting?: boolean; path?: string }>(
+      "restart_daemon", { conn });
+    if (r?.restarting) {
+      notify("success", t("drs_ok"));
+      return true;
+    }
+    // Même le restarter n'a pas pu être armé → marche manuelle.
+    notify("warn", t(st?.supervised === true ? "drs_manual_sup" : "drs_manual", {
+      host, v: installed ? `v${installed}` : "?",
+    }));
+    return false;
+  } catch (e) {
+    notify("error", codedErrorMsg(e, "update"));
+    return false;
+  }
 }
 
 /// Repli ssh (`ensure_daemon` → install/update distant idempotent) —
