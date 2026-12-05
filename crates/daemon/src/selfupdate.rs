@@ -19,6 +19,14 @@ pub use versions::{cached_versions, rollback};
 
 const REPO: &str = "Wameuh/AgentControl";
 
+/// Marqueur « binaire remplacé, restart en attente » (#432) : posé à
+/// côté du binaire après chaque swap réussi (update ET rollback), il
+/// survit tant que le process tourne encore sur l'ancien code —
+/// `daemon_status.pending_restart` le lit pour que le client propose
+/// le restart qui débloque la situation. Purgé paresseusement au
+/// premier `daemon_status` post-restart (l'exe redevient existant).
+const PENDING_FILE: &str = ".ac-update-pending";
+
 /// Outils non-`acp-*` livrés à la racine du tarball et installés à
 /// côté du démon (sur le PATH injecté aux sessions) : `ac-wait` est
 /// exigé par les prompts workers et son répertoire d'état est scanné
@@ -135,6 +143,9 @@ pub fn self_update(version: &str) -> Result<Value> {
     let res = swap_binaries(&tgz, &staging, &dir, &exe);
     let _ = std::fs::remove_dir_all(&staging);
     res?;
+    // État « en attente de restart » matérialisé AVANT l'armement :
+    // tant que le process vit, daemon_status l'expose au client (#432).
+    write_pending_restart(&dir, &ver, env!("CARGO_PKG_VERSION"));
 
     // Le NOUVEAU binaire est archivé à son tour : un rollback ultérieur
     // pourra revenir à cette version sans réseau.
@@ -184,6 +195,121 @@ fn arm_restart(exe: &Path) -> &'static str {
             "manual"
         }
     }
+}
+
+/// Chemin de l'exe COURANT sans le suffixe " (deleted)" que le noyau
+/// ajoute à /proc/self/exe quand le binaire a été remplacé sans
+/// restart : le chemin propre pointe alors le NOUVEAU binaire sur
+/// disque — celui qu'un restart doit exec.
+fn current_exe_clean() -> Result<PathBuf> {
+    let exe = std::env::current_exe().context("current_exe")?;
+    Ok(strip_deleted_suffix(&exe))
+}
+
+/// Retire le suffixe " (deleted)" (Linux, readlink /proc/self/exe)
+/// du chemin d'exe — no-op ailleurs.
+fn strip_deleted_suffix(exe: &Path) -> PathBuf {
+    #[cfg(unix)]
+    {
+        use std::os::unix::ffi::OsStrExt;
+        const SUFFIX: &[u8] = b" (deleted)";
+        let bytes = exe.as_os_str().as_bytes();
+        if bytes.ends_with(SUFFIX) {
+            return PathBuf::from(std::ffi::OsStr::from_bytes(
+                &bytes[..bytes.len() - SUFFIX.len()],
+            ));
+        }
+    }
+    exe.to_path_buf()
+}
+
+fn pending_marker(dir: &Path) -> PathBuf {
+    dir.join(PENDING_FILE)
+}
+
+/// Pose le marqueur « restart en attente » après un swap réussi —
+/// best effort : un marqueur raté dégrade la détection (version
+/// installée inconnue), jamais l'update.
+pub(super) fn write_pending_restart(dir: &Path, installed: &str, previous: &str) {
+    let body = json!({
+        "installed": installed,
+        "previous": previous,
+        "at": std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_secs())
+            .unwrap_or(0),
+    });
+    if let Err(e) = std::fs::write(pending_marker(dir), body.to_string()) {
+        tracing::warn!("self-update: pending-restart marker failed: {e}");
+    }
+}
+
+/// État « binaire remplacé, restart en attente » (#432) pour
+/// `daemon_status` : `null` en fonctionnement normal ; sinon
+/// `{installed, running}` — `installed` = version du binaire sur
+/// disque (marqueur, sinon match taille ↔ cache `agentcontrol-versions/`
+/// — `null` si indéterminable), `running` = version du code en cours.
+/// La détection est structurelle : `current_exe` ne résout plus
+/// (inode « (deleted) ») — indépendante du mécanisme de supervision,
+/// donc valable aussi pour les vieilles installs à boucle maison.
+pub fn pending_restart() -> Value {
+    let Ok(exe) = std::env::current_exe() else {
+        return Value::Null;
+    };
+    let Some(dir) = exe.parent().map(Path::to_path_buf) else {
+        return Value::Null;
+    };
+    if exe.exists() {
+        // Binaire intègre : plus rien en attente — purge du marqueur
+        // que l'update/rollback précédent a pu laisser (le boot ne le
+        // fait pas, daemon_status est le point de convergence).
+        let _ = std::fs::remove_file(pending_marker(&dir));
+        return Value::Null;
+    }
+    let installed = std::fs::read_to_string(pending_marker(&dir))
+        .ok()
+        .and_then(|s| serde_json::from_str::<Value>(&s).ok())
+        .and_then(|v| v["installed"].as_str().map(str::to_owned))
+        .or_else(|| versions::cached_version_for(&dir, &strip_deleted_suffix(&exe)));
+    json!({
+        "installed": installed,
+        "running": env!("CARGO_PKG_VERSION"),
+    })
+}
+
+/// `RestartDaemon` (#432) : redémarrage à la demande — la même issue
+/// qu'en fin d'update/rollback (`arm_restart` : superviseur ou
+/// restarter détaché) mais SANS swap : le daemon exec son binaire
+/// actuel. Cas d'usage principal : état `pending_restart` — le
+/// restarter armé exec alors le chemin propre, c'est-à-dire le
+/// NOUVEAU binaire déjà posé par l'update. Fonctionne aussi sur un
+/// démon sain (redémarrage simple). Réponse avant la mort du process
+/// (`deferred_exit`).
+pub fn restart_now() -> Result<Value> {
+    // Un update/rollback en vol impose son propre restart en fin de
+    // swap — en sortir avant laisserait un état mitoyen (binaires
+    // à moitié remplacés) ; l'appelant réessaie dans quelques
+    // secondes.
+    if UPDATING.load(Ordering::SeqCst) {
+        bail!("update in progress — retry once it finishes");
+    }
+    let exe = current_exe_clean()?;
+    if !exe.exists() {
+        bail!(
+            "daemon binary missing ({}) — reinstall it manually",
+            exe.display()
+        );
+    }
+    let restart = arm_restart(&exe);
+    let restarting = restart != "manual";
+    if restarting {
+        deferred_exit();
+    }
+    Ok(json!({
+        "restarting": restarting,
+        "restart": restart,
+        "path": exe.display().to_string(),
+    }))
 }
 
 /// Sortie différée : la réponse RPC part avant la mort du process. La

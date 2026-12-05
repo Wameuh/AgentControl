@@ -468,7 +468,7 @@ fn suggest_command(input: &str) -> Option<&'static str> {
 async fn main() -> Result<()> {
     let args: Vec<String> = std::env::args().skip(1).collect();
     if args.is_empty() {
-        eprintln!("usage: acctl status|agents|list|new|send|msg|spawn|events|tail|search|find|create|resume|attach|fork|cancel|kill|clear|sleep|mode|respond|blob|download|write|pr|comp|orch|steps|cwd|token|daemon-update|daemon-rollback");
+        eprintln!("usage: acctl status|agents|list|new|send|msg|spawn|events|tail|search|find|create|resume|attach|fork|cancel|kill|clear|sleep|mode|respond|blob|download|write|pr|comp|orch|steps|cwd|token|daemon-update|daemon-rollback|daemon-restart");
         std::process::exit(2);
     }
     let mut c = connect().await?;
@@ -497,6 +497,13 @@ async fn main() -> Result<()> {
                 c.call(proto::ReqKind::RollbackDaemon { version }).await?
             );
         }
+        // Redémarrage à la demande (#432) : même issue que la fin
+        // d'update — supervisor ou restarter détaché. Débloque
+        // l'état « binaire remplacé, restart en attente »
+        // (daemon_status.pending_restart) ; la connexion peut couper
+        // juste après la réponse. Un vieux démon répond « unknown
+        // variant `restart_daemon` ».
+        "daemon-restart" => println!("{}", c.call(proto::ReqKind::RestartDaemon).await?),
         // Rotation du jeton TCP : nouveau daemon.token côté démon +
         // révocation des conns ouvertes. Un vieux démon répond
         // « unknown variant `token_rotate` » — erreur claire.

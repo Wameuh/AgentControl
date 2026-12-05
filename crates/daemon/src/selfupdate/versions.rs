@@ -118,6 +118,10 @@ pub fn rollback(version: &str) -> Result<Value> {
     }
     tracing::info!("self-update: rolled back to v{target} ({})", exe.display());
     let _ = prune_versions(&dir);
+    // Même état « restart en attente » que l'update (#432) : le
+    // binaire au chemin de l'exe est remplacé, le process tourne
+    // encore l'ancien code.
+    super::write_pending_restart(&dir, &target, current);
 
     let restart = arm_restart(&exe);
     let restarting = restart != "manual";
@@ -146,7 +150,7 @@ pub fn cached_versions() -> Vec<String> {
     cached_versions_in(dir)
 }
 
-fn cached_versions_in(dir: &Path) -> Vec<String> {
+pub(super) fn cached_versions_in(dir: &Path) -> Vec<String> {
     let mut vs: Vec<String> = std::fs::read_dir(dir.join(VERSIONS_DIR))
         .map(|rd| {
             rd.filter_map(|e| e.ok())
@@ -158,6 +162,29 @@ fn cached_versions_in(dir: &Path) -> Vec<String> {
         .unwrap_or_default();
     vs.sort_by(|a, b| semver_cmp(b, a));
     vs
+}
+
+/// Version du cache dont le binaire a la même taille que `bin`
+/// (repli de `pending_restart` #432 quand le marqueur
+/// `.ac-update-pending` est absent — update opérée par un démon
+/// antérieur). Appariement par taille uniquement : collision
+/// improbable entre builds distincts, et la version affichée est
+/// indicative — le restart est le même quel que soit le label.
+/// `None` si rien ne correspond (binaire hors cache : install manuelle).
+pub(super) fn cached_version_for(dir: &Path, bin: &Path) -> Option<String> {
+    let size = std::fs::metadata(bin).ok()?.len();
+    let mut hits: Vec<String> = cached_versions_in(dir)
+        .into_iter()
+        .filter(|v| {
+            std::fs::metadata(dir.join(VERSIONS_DIR).join(v).join("agentcontrol-daemon"))
+                .map(|m| m.len() == size)
+                .unwrap_or(false)
+        })
+        .collect();
+    // Plusieurs versions de même taille : la plus récente est
+    // l'hypothèse la plus probable (le cache garde les derniers swaps).
+    hits.sort_by(|a, b| semver_cmp(b, a));
+    hits.into_iter().next()
 }
 
 /// Archive `src` (binaire exécutable) sous
@@ -339,6 +366,33 @@ mod tests {
             .read_dir()
             .map(|mut rd| rd.any(|e| e.unwrap().file_name().to_string_lossy().contains(".tmp-")))
             .unwrap_or(false));
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// Repli de `pending_restart` (#432) : `cached_version_for`
+    /// identifie la version du cache dont le binaire a la taille de
+    /// `bin` — départage au plus récent en cas d'égalité.
+    #[test]
+    fn cached_version_for_appaire_par_taille() {
+        let (root, dir) = fixture("match");
+        let src = root.join("src-daemon");
+        std::fs::write(&src, b"court").unwrap();
+        cache_binary(&dir, "0.10.0-rc.20", &src).unwrap();
+        std::fs::write(&src, b"beaucoup-plus-long").unwrap();
+        cache_binary(&dir, "0.10.0-rc.21", &src).unwrap();
+
+        // Binaire « sur disque » de la taille de rc.21 → rc.21.
+        let disk = root.join("agentcontrol-daemon");
+        std::fs::write(&disk, b"beaucoup-plus-long").unwrap();
+        assert_eq!(
+            cached_version_for(&dir, &disk).as_deref(),
+            Some("0.10.0-rc.21")
+        );
+        // Taille inconnue → None.
+        std::fs::write(&disk, b"x").unwrap();
+        assert_eq!(cached_version_for(&dir, &disk), None);
+        // Binaire absent → None.
+        assert_eq!(cached_version_for(&dir, &root.join("nope")), None);
         let _ = std::fs::remove_dir_all(&root);
     }
 

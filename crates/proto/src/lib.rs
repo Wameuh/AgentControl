@@ -1693,6 +1693,18 @@ pub enum ReqKind {
         #[serde(default)]
         version: Option<String>,
     },
+    /// Redémarrage à la demande du démon (#432) : même issue que la fin
+    /// d'`update_daemon`/`rollback_daemon` — sortie sèche sous
+    /// superviseur, ou restarter détaché armé puis exit. Sert à
+    /// débloquer l'état « binaire déjà remplacé, restart en attente »
+    /// (exposé par `daemon_status.pending_restart`) sans passer par une
+    /// nouvelle update — et à redémarrer un démon sain. Le process
+    /// coupe les sessions actives quelques secondes : elles reprennent
+    /// au boot (reprise auto). Réponse `{restarting, restart, path}` —
+    /// `restarting:false` = même le helper n'a pas pu être armé
+    /// (restart manuel requis). Extension additive : démons anciens →
+    /// erreur « req inconnue ».
+    RestartDaemon,
     /// Régénère `daemon.token` (32 octets aléatoires, écriture atomique
     /// mode 0600) et révoque les connexions TCP ouvertes — elles
     /// devront se ré-authentifier avec le nouveau jeton. Réservé aux
@@ -1960,6 +1972,7 @@ impl ReqKind {
             Self::DaemonStatus => "daemon_status",
             Self::UpdateDaemon { .. } => "update_daemon",
             Self::RollbackDaemon { .. } => "rollback_daemon",
+            Self::RestartDaemon => "restart_daemon",
             Self::TokenRotate => "token_rotate",
             Self::RefreshAgentCaps { .. } => "refresh_agent_caps",
             Self::InstallAgentAdapter { .. } => "install_agent_adapter",

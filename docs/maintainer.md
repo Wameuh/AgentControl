@@ -510,6 +510,24 @@ list + max semver. At merge, `release-on-merge` cleans up the cycle's
 `v<NEXT>-rc.*` releases+tags — and a release PR closed without merge
 triggers the same cleanup (`rc-cleanup` in version.yml).
 
+**Daemon self-update restart detection has blind spots** (#432):
+`selfupdate::supervised()` only recognizes supervisord
+(`SUPERVISOR_PROCESS_NAME`) and systemd (`INVOCATION_ID` /
+`JOURNAL_STREAM`) — a daemon kept alive by a **home-grown loop**
+(e.g. the Foundry SSH sidecar's `while` script, a bare `nohup`, a
+container entrypoint) is invisible to it. Consequence observed in
+the field: an update swaps the binary on disk but nothing restarts
+the process → every later update fails with « current binary
+already replaced ». Two mitigations now exist: `daemon_status`
+exposes `pending_restart` ({installed, running} — detected
+structurally via the deleted `/proc/self/exe` inode, independent of
+the supervisor) and `restart_daemon` re-arms the detached restarter
+on demand; daemons too old for the RPC get manual instructions in
+the client instead of a dead end. When deploying a daemon under a
+custom supervisor, prefer a real unit (systemd/supervisord) or at
+least know that `supervised:false` is expected — the update still
+works via the detached restarter (#406).
+
 **Platform-cancelled tag builds (silent RC loss)**: a `client-macos`
 job that never acquires a hosted runner is cancelled by GitHub at
 ~15 min (capacity incident, actions/runner#4833 — annotation « The

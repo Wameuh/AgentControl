@@ -107,6 +107,15 @@ impl Daemon {
             // rollback proposées par l'UI ; vide avant le premier
             // update opéré par un démon ≥ cette version.
             "rollback_versions": crate::selfupdate::cached_versions(),
+            // État « binaire remplacé, restart en attente » (#432) :
+            // null en fonctionnement normal, sinon {installed, running}
+            // — le client propose alors le restart (restart_daemon)
+            // ou les instructions manuelles, au lieu de laisser chaque
+            // update échouer sur « already replaced ».
+            "pending_restart": crate::selfupdate::pending_restart(),
+            // Idem pour ReqKind::RestartDaemon (restart à la demande —
+            // débloque pending_restart sans nouvelle update).
+            "restart_daemon": true,
         }))
     }
 
@@ -153,6 +162,17 @@ impl Daemon {
         tokio::task::spawn_blocking(move || crate::selfupdate::self_update(&version))
             .await
             .context("self-update task")?
+    }
+
+    /// `RestartDaemon` (#432) : redémarrage à la demande — même issue
+    /// que la fin d'update (superviseur ou restarter détaché), sans
+    /// swap. Débloque l'état `pending_restart` ; restart aussi un
+    /// démon sain. Bloquant léger (spawn helper) → spawn_blocking par
+    /// symétrie avec update/rollback.
+    pub(super) async fn h_restart_daemon(self: &Arc<Self>) -> Result<Value> {
+        tokio::task::spawn_blocking(crate::selfupdate::restart_now)
+            .await
+            .context("daemon restart task")?
     }
 
     /// `RollbackDaemon` (#422) : retour à un binaire mis en cache par

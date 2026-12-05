@@ -17,7 +17,7 @@ import type { SavedConn, SessionMeta } from "../core/types";
 import { t, type Key } from "../i18n";
 import { icon } from "../ui/icons";
 import { nav } from "../ui/nav";
-import { showOutdated, updateFrozen } from "./update";
+import { performDaemonRestart, showOutdated, updateFrozen } from "./update";
 import { confirmPair, initPairing, renderAccesses, scanPair, shareQr } from "./pairing";
 import type { ConnectionManager } from "./connections";
 
@@ -270,6 +270,18 @@ export class ConnView {
       const msg = String(e);
       // Requête inconnue du démon (build hybride/dev) → script ssh.
       if (/unknown|inconnue|unrecognized|unsupported|not.?supported/i.test(msg)) return false;
+      // « already replaced » (#432) : binaire remplacé sans restart —
+      // proposer le restart (RPC ou marche manuelle) au lieu d'un
+      // cul-de-sac ; le script ssh buterait pareil.
+      if (/already replaced/i.test(msg)) {
+        const pend = this.conns.cap(conn)?.pending_restart as
+          { installed?: unknown } | null | undefined;
+        void performDaemonRestart(
+          conn,
+          typeof pend?.installed === "string" ? pend.installed : undefined,
+        );
+        return true;
+      }
       // Échec définitif (binaire non inscriptible, download) : le
       // script aurait les mêmes droits → afficher plutôt que retenter.
       this.report(msg);
