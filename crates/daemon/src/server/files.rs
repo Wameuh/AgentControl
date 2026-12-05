@@ -246,18 +246,7 @@ impl Daemon {
         // feuille existe (symlink suivi) → déjà là sous une forme ou
         // une autre = collision explicite plutôt qu'erreur système
         // (lien pendant : canonicalize échoue plus tôt — refus pareil).
-        if std::fs::symlink_metadata(&p).is_ok() {
-            anyhow::bail!("already exists: {path}");
-        }
-        if dir {
-            std::fs::create_dir(&p).with_context(|| format!("{}", p.display()))?;
-        } else {
-            std::fs::OpenOptions::new()
-                .write(true)
-                .create_new(true)
-                .open(&p)
-                .with_context(|| format!("{}", p.display()))?;
-        }
+        create_path_exclusive(&p, dir, &path)?;
         Ok(json!({"path": p.display().to_string(), "dir": dir}))
     }
     pub(super) async fn h_download_path(
@@ -296,6 +285,34 @@ impl Daemon {
             "offset": offset,
             "size": size,
         }))
+    }
+}
+
+/// Création exclusive : pré-check pour une collision franche, puis le
+/// syscall fait foi — `create_new`/`create_dir` restent atomiques, mais
+/// un perdant de course reçoit EEXIST du noyau (le pré-check n'a pas pu
+/// le voir). Ce EEXIST est la MÊME collision que le pré-check : il est
+/// normalisé en « already exists » pour que les clients dédupliquent
+/// (upload par lot, suffixe) au lieu d'échouer sur un libellé OS brut.
+fn create_path_exclusive(p: &std::path::Path, dir: bool, path: &str) -> Result<()> {
+    if std::fs::symlink_metadata(p).is_ok() {
+        anyhow::bail!("already exists: {path}");
+    }
+    let res = if dir {
+        std::fs::create_dir(p).map(|_| ())
+    } else {
+        std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(p)
+            .map(|_| ())
+    };
+    match res {
+        Ok(()) => Ok(()),
+        Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
+            anyhow::bail!("already exists: {path}")
+        }
+        Err(e) => Err(e).with_context(|| format!("{}", p.display())),
     }
 }
 

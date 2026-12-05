@@ -772,3 +772,78 @@ async fn session_catalogs_split_and_slim_lists() {
         .expect("serve_conn task")
         .unwrap();
 }
+
+/// Upload par lot : N create_path concurrents sur la même cible — un
+/// seul crée, les autres doivent recevoir la collision normalisée
+/// « already exists » (EEXIST du syscall), jamais le libellé OS brut que
+/// le client ne savait pas dédupliquer (#427).
+#[tokio::test(flavor = "multi_thread", worker_threads = 8)]
+async fn create_path_concurrent_collision_is_already_exists() {
+    let d = daemon_test("create-race").await;
+    let cwd = std::env::temp_dir().join(format!("ac-create-race-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&cwd);
+    std::fs::create_dir_all(&cwd).unwrap();
+    let meta = proto::SessionMeta {
+        id: "s-up".into(),
+        agent: "test".into(),
+        title: "uploads".into(),
+        cwd: cwd.to_string_lossy().into_owned(),
+        reported_cwd: None,
+        created_at: proto::now_iso(),
+        native_session_id: None,
+        mode: None,
+        model: None,
+        model_source: None,
+        model_override_sid: None,
+        supports_load: None,
+        available_modes: vec![],
+        available_commands: vec![],
+        available_models: vec![],
+        advisor: None,
+        advisor_models: vec![],
+        config_options: vec![],
+        pending_config: Default::default(),
+        desired_config: Default::default(),
+        state: "idle".into(),
+        group: None,
+        spawned_by: None,
+        origin: None,
+        context_used: None,
+        context_size: None,
+        last_error: None,
+        wait: None,
+        state_since: Some(proto::now_unix()),
+    };
+    let dir = crate::session::Session::create_dir(&d.root, &meta).unwrap();
+    let s = crate::session::Session::open(dir, &d.compact, Arc::clone(&d.caps)).unwrap();
+    d.sessions.write().await.insert("s-up".into(), s);
+
+    let mut handles = Vec::new();
+    for _ in 0..48 {
+        let d = Arc::clone(&d);
+        handles.push(tokio::spawn(async move {
+            d.h_create_path("s-up".into(), "same.txt".into(), false)
+                .await
+        }));
+    }
+    let mut created = 0usize;
+    let mut exists = 0usize;
+    let mut other = Vec::new();
+    for h in handles {
+        match h.await.unwrap() {
+            Ok(_) => created += 1,
+            Err(e) => {
+                let msg = format!("{e:#}");
+                if msg.contains("already exists") {
+                    exists += 1;
+                } else {
+                    other.push(msg);
+                }
+            }
+        }
+    }
+    assert_eq!(created, 1, "one creator wins — other: {other:?}");
+    assert_eq!(exists, 47, "collisions normalized — other: {other:?}");
+    assert!(other.is_empty(), "{other:?}");
+    let _ = std::fs::remove_dir_all(&cwd);
+}
