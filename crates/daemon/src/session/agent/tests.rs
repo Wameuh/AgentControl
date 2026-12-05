@@ -1509,3 +1509,207 @@ fn binding_lost_classification() {
         assert!(!session_binding_lost(m), "{m}");
     }
 }
+
+/// Faux agent « modes-only » : session/set_config_option répond
+/// « Method not found » (pas de configOptions côté adaptateur) tandis
+/// que session/set_mode accepte — le pendant du cas Devin, et la
+/// combinaison qui doit continuer à marcher via le repli (#430).
+fn fake_agent_modes_only(dir: &Path) -> PathBuf {
+    let script = dir.join("fake-agent-modes-only.py");
+    let log = dir.join("req.log");
+    std::fs::write(
+        &script,
+        format!(
+            r#"import sys, json
+
+LOG = {log:?}
+
+def ok(mid, result):
+    print(json.dumps({{"jsonrpc": "2.0", "id": mid, "result": result}}), flush=True)
+
+def err(mid, message):
+    print(json.dumps({{"jsonrpc": "2.0", "id": mid,
+        "error": {{"code": -32601, "message": message}}}}), flush=True)
+
+for line in sys.stdin:
+    line = line.strip()
+    if not line:
+        continue
+    msg = json.loads(line)
+    mid = msg.get("id")
+    method = msg.get("method")
+    params = msg.get("params") or {{}}
+    if mid is None:
+        continue
+    with open(LOG, "a") as f:
+        f.write(json.dumps({{"method": method, "params": params}}) + "\n")
+    if method == "initialize":
+        ok(mid, {{"protocolVersion": 1,
+                 "agentCapabilities": {{"loadSession": True}}}})
+    elif method in ("session/load", "session/new"):
+        ok(mid, {{"sessionId": params.get("sessionId") or "new-native-1",
+                 "modes": {{"currentModeId": "default",
+                           "availableModes": [{{"id": "default"}},
+                                              {{"id": "plan"}},
+                                              {{"id": "smart"}}]}}}})
+    elif method == "session/set_config_option":
+        err(mid, "Method not found")
+    elif method == "session/set_mode":
+        ok(mid, {{}})
+    elif method == "session/prompt":
+        ok(mid, {{"stopReason": "end_turn"}})
+"#,
+            log = log.display().to_string()
+        ),
+    )
+    .unwrap();
+    script
+}
+
+/// #430 : `session/set_config_option` indisponible → `set_mode`
+/// retombe sur `session/set_mode` — le même repli que
+/// settle_pending_entry. Avant, ce chemin était le SEUL essayé et
+/// un échec laissait la valeur demandée à la création appliquée mais
+/// le switch live en erreur.
+#[tokio::test]
+async fn set_mode_falls_back_to_set_mode() {
+    let Some(py) = python() else {
+        eprintln!("python missing — test skipped");
+        return;
+    };
+    let (s, dir) = tmp_session("setmodefb2", "native-old6");
+    let agent = fake_agent_modes_only(&dir);
+    let cmd = vec![py, agent.display().to_string()];
+    let ok = s
+        .spawn_agent(
+            &cmd,
+            &Default::default(),
+            None,
+            true,
+            json!([]),
+            None,
+            SpawnHints::default(),
+        )
+        .await
+        .unwrap();
+    assert!(ok && s.is_alive());
+    s.set_mode("plan")
+        .await
+        .expect("set_mode must fall back to session/set_mode");
+    assert_eq!(s.meta_snapshot().mode.as_deref(), Some("plan"));
+    // set_config_option tenté en premier, session/set_mode en repli.
+    let log = std::fs::read_to_string(dir.join("req.log")).unwrap_or_default();
+    let cfg_pos = log
+        .find("session/set_config_option")
+        .expect("set_config_option never attempted");
+    let set_mode_pos = log
+        .find("session/set_mode")
+        .expect("session/set_mode never sent");
+    assert!(
+        set_mode_pos > cfg_pos,
+        "fallback sent before set_config_option attempt"
+    );
+    s.kill().await;
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Faux agent « configOptions-only » : session/set_mode répond
+/// « Method not found » (l'adaptateur n'implémente pas le setter
+/// dédié) tandis que session/set_config_option accepte la configId
+/// « mode » — le canal prioritaire de `set_mode` (#430).
+fn fake_agent_no_set_mode(dir: &Path) -> PathBuf {
+    let script = dir.join("fake-agent-no-set-mode.py");
+    let log = dir.join("req.log");
+    std::fs::write(
+        &script,
+        format!(
+            r#"import sys, json
+
+LOG = {log:?}
+
+def ok(mid, result):
+    print(json.dumps({{"jsonrpc": "2.0", "id": mid, "result": result}}), flush=True)
+
+def err(mid, message):
+    print(json.dumps({{"jsonrpc": "2.0", "id": mid,
+        "error": {{"code": -32601, "message": message}}}}), flush=True)
+
+for line in sys.stdin:
+    line = line.strip()
+    if not line:
+        continue
+    msg = json.loads(line)
+    mid = msg.get("id")
+    method = msg.get("method")
+    params = msg.get("params") or {{}}
+    if mid is None:
+        continue
+    with open(LOG, "a") as f:
+        f.write(json.dumps({{"method": method, "params": params}}) + "\n")
+    if method == "initialize":
+        ok(mid, {{"protocolVersion": 1,
+                 "agentCapabilities": {{"loadSession": True}}}})
+    elif method in ("session/load", "session/new"):
+        ok(mid, {{"sessionId": params.get("sessionId") or "new-native-1",
+                 "configOptions": [
+                     {{"id": "mode", "category": "mode",
+                       "currentValue": "default",
+                       "options": [{{"value": "default"}},
+                                   {{"value": "plan"}},
+                                   {{"value": "smart"}}]}}]}})
+    elif method == "session/set_mode":
+        err(mid, "Method not found")
+    elif method == "session/set_config_option":
+        ok(mid, {{}})
+    elif method == "session/prompt":
+        ok(mid, {{"stopReason": "end_turn"}})
+"#,
+            log = log.display().to_string()
+        ),
+    )
+    .unwrap();
+    script
+}
+
+/// #430 : mode exposé uniquement par configOptions → `set_mode`
+/// passe par `session/set_config_option` « mode » SANS tenter
+/// session/set_mode — même canal prioritaire que la création.
+#[tokio::test]
+async fn set_mode_prefers_config_option() {
+    let Some(py) = python() else {
+        eprintln!("python missing — test skipped");
+        return;
+    };
+    let (s, dir) = tmp_session("setmodefb3", "native-old7");
+    let agent = fake_agent_no_set_mode(&dir);
+    let cmd = vec![py, agent.display().to_string()];
+    let ok = s
+        .spawn_agent(
+            &cmd,
+            &Default::default(),
+            None,
+            true,
+            json!([]),
+            None,
+            SpawnHints::default(),
+        )
+        .await
+        .unwrap();
+    assert!(ok && s.is_alive());
+    s.set_mode("plan")
+        .await
+        .expect("set_mode via set_config_option");
+    assert_eq!(s.meta_snapshot().mode.as_deref(), Some("plan"));
+    let calls = config_option_calls(&dir);
+    assert!(
+        calls.iter().any(|(_, c, v)| c == "mode" && v == "plan"),
+        "set_config_option mode=plan never sent: {calls:?}"
+    );
+    let log = std::fs::read_to_string(dir.join("req.log")).unwrap_or_default();
+    assert!(
+        !log.contains("session/set_mode"),
+        "session/set_mode attempted although config_option succeeded"
+    );
+    s.kill().await;
+    let _ = std::fs::remove_dir_all(&dir);
+}
