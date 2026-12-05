@@ -207,6 +207,9 @@ function optSection(
 ): HTMLElement {
   const sec = document.createElement("div");
   sec.className = "ss-sec";
+  // Le select réel porte le tooltip explicatif (ex. auto-compact :
+  // état effectif + seuil) — la section mobile en hérite (#428).
+  if (sel.title) sec.title = sel.title;
   sec.appendChild(optLabel(labelText, refresh));
   const items = [...sel.options].map((o) => {
     const txt = o.textContent ?? o.value;

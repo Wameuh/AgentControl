@@ -12,6 +12,7 @@ import { call } from "../core/rpc";
 import { app } from "../core/state";
 import type { SessionMeta } from "../core/types";
 import { t } from "../i18n";
+import { sessionStateLabel } from "./status";
 
 const GKEY = (c: string) => `ac-groups:${c}`;
 
@@ -288,7 +289,7 @@ export class GroupStore {
     this.delCtx = { conn, path: p };
     const counts = new Map<string, number>();
     for (const s of members) counts.set(s.state, (counts.get(s.state) ?? 0) + 1);
-    const states = [...counts.entries()].map(([st, n]) => `${n} ${st}`).join(", ");
+    const states = [...counts.entries()].map(([st, n]) => `${n} ${sessionStateLabel(st)}`).join(", ");
     $("gd-summary").textContent = t("grpdel_summary", { n: members.length, grp: p, states });
     const warns = $("gd-warns");
     warns.innerHTML = "";

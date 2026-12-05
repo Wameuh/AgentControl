@@ -10,7 +10,7 @@
 import { $, esc, q } from "../core/dom";
 import { shellOpen } from "../core/chrome";
 import { t, type Key } from "../i18n";
-import { dotCls, dotIcon } from "./status";
+import { dotCls, dotIcon, sessionStateLabel } from "./status";
 import { icon } from "../ui/icons";
 import { nav } from "../ui/nav";
 import type { ConnLive, PrEntry, SessionMeta } from "../core/types";
@@ -184,7 +184,7 @@ export class PrListView {
       el.title = t("pr_sess_gone");
       return el;
     }
-    el.innerHTML = `<span class="dot st-${dotCls(s.state, s.last_error)}" title="${q(esc(s.state))}">${dotIcon(s.state, s.last_error)}</span>` +
+    el.innerHTML = `<span class="dot st-${dotCls(s.state, s.last_error)}" title="${q(esc(sessionStateLabel(s.state)))}">${dotIcon(s.state, s.last_error)}</span>` +
       `<span class="stxt">${this.deps.hl(s.title)}</span>`;
     el.title = `${s.title} — ${s.agent}`;
     (el as HTMLButtonElement).onclick = (e) => {
