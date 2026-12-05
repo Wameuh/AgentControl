@@ -39,6 +39,7 @@ export const en = {
   queue_edit_failed: "Queue entry no longer exists — list reloaded",
   queue_edit_empty: "Empty message — edit cancelled (drop it to remove)",
   queue_edit_unsupported: "Daemon too old for in-place edit (queue_edit)",
+  queue_edit_truncated: "Preview truncated — daemon too old to reload the full text (queue_get)",
   queue_steer: "Steer into the running turn — back in queue if refused",
   queue_steer_sent: "No running turn — delivered directly",
   queue_steer_refused: "Steer refused — message back in queue",

@@ -1208,6 +1208,15 @@ pub enum ReqKind {
     QueueClear {
         session: String,
     },
+    /// Page d'une entrée de la file (#429) : `queue_list` sert des
+    /// aperçus bornés, mais `queue_edit` attend le texte INTÉGRAL —
+    /// le client pagine par `offset` (octet du texte source) jusqu'à
+    /// `next_offset: null`. Réponse {text, next_offset, total_bytes}.
+    QueueGet {
+        session: String,
+        index: u64,
+        offset: u64,
+    },
     /// Page d'historique : les `limit` événements avant `before_seq`
     /// (before_seq absent ou 0 = depuis la fin), ou — si `after_seq` est
     /// fourni — les `limit` événements après `after_seq` en ordre croissant
@@ -1943,6 +1952,7 @@ impl ReqKind {
             Self::QueuePromote { .. } => "queue_promote",
             Self::QueueSteer { .. } => "queue_steer",
             Self::QueueClear { .. } => "queue_clear",
+            Self::QueueGet { .. } => "queue_get",
             Self::Events { .. } => "events",
             Self::SearchEvents { .. } => "search_events",
             Self::FirstPost { .. } => "first_post",

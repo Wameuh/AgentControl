@@ -700,10 +700,12 @@ impl Daemon {
                 s.enqueue_for_wake(&text, force);
                 self.spawn_wake(&s, &session);
             }
+            let (queue, queue_trunc) = s.queue_snapshot_flagged();
             return Ok(json!({
                 "queued": true,
                 "resuming": true,
-                "queue": s.queue_snapshot(),
+                "queue": queue,
+                "queue_trunc": queue_trunc,
             }));
         }
         // send_prompt ne fait qu'enfiler (livraison en tâche de
@@ -713,7 +715,12 @@ impl Daemon {
         if s.send_prompt(&text, force, steer).await? {
             self.spawn_wake(&s, &session);
         }
-        Ok(json!({"queued": true, "queue": s.queue_snapshot()}))
+        let (queue, queue_trunc) = s.queue_snapshot_flagged();
+        Ok(json!({
+            "queued": true,
+            "queue": queue,
+            "queue_trunc": queue_trunc,
+        }))
     }
 
     /// Endort une session : le process agent est libéré, la session native
@@ -1501,16 +1508,10 @@ impl Daemon {
                 };
                 // Le texte est intégral côté journal mais un post
                 // peut être massif (collage de logs) — la réponse
-                // reste sous le cap de frame (#429).
-                let text = if text.len() > 32 * 1024 {
-                    let mut end = 32 * 1024;
-                    while !text.is_char_boundary(end) {
-                        end -= 1;
-                    }
-                    format!("{}…", &text[..end])
-                } else {
-                    text
-                };
+                // reste sous le cap de frame (#429). Budget en
+                // OCTETS SÉRISÉS : l'échappement JSON des " / \
+                // / contrôles gonfle jusqu'à ~6× (revue #507).
+                let text = crate::jsonutil::json_budget_truncate(&text, 40 * 1024);
                 json!({"post": {"seq": ev.seq, "ts": ev.ts, "text": text, "steer": steer, "origin": origin}})
             }
             FirstPost::Truncated => json!({"post": null, "truncated": true}),
@@ -1547,7 +1548,32 @@ impl Daemon {
 
     pub(super) async fn h_queue_list(self: &Arc<Self>, session: String) -> Result<Value> {
         let s = self.get_session(&session).await?;
-        Ok(json!({"queue": s.queue_snapshot()}))
+        let (queue, queue_trunc) = s.queue_snapshot_flagged();
+        Ok(json!({"queue": queue, "queue_trunc": queue_trunc}))
+    }
+
+    /// Page d'une entrée de file (#429) : `queue_list` tronque les
+    /// textes pour tenir le cap de frame, mais `queue_edit` attend le
+    /// texte INTÉGRAL — le client pagine ici (offset = octet source,
+    /// `next_offset` null en fin) avant d'ouvrir l'éditeur, sinon la
+    /// fin du message serait perdue à la sauvegarde.
+    pub(super) async fn h_queue_get(
+        self: &Arc<Self>,
+        session: String,
+        index: u64,
+        offset: u64,
+    ) -> Result<Value> {
+        let s = self.get_session(&session).await?;
+        let Some((text, next_offset, total_bytes)) =
+            s.queue_entry_page(index as usize, offset as usize)
+        else {
+            anyhow::bail!("queue index out of range: {index}");
+        };
+        Ok(json!({
+            "text": text,
+            "next_offset": next_offset,
+            "total_bytes": total_bytes,
+        }))
     }
 
     /// Épinglés : pin idempotent + liste complète renvoyée dans chaque
@@ -1643,10 +1669,12 @@ impl Daemon {
             SteerOutcome::Gone => ("gone", None),
         };
         info!("session {session}: queue_steer[{index}] → {delivered}");
+        let (queue, queue_trunc) = s.queue_snapshot_flagged();
         Ok(json!({
             "delivered": delivered,
             "reason": reason,
-            "queue": s.queue_snapshot(),
+            "queue": queue,
+            "queue_trunc": queue_trunc,
         }))
     }
 
@@ -1659,9 +1687,11 @@ impl Daemon {
         let s = self.get_session(&session).await?;
         let cleared = s.clear_queue();
         info!("session {session}: queue_clear → {cleared} entrie(s)");
+        let (queue, queue_trunc) = s.queue_snapshot_flagged();
         Ok(json!({
             "cleared": cleared,
-            "queue": s.queue_snapshot(),
+            "queue": queue,
+            "queue_trunc": queue_trunc,
         }))
     }
 
@@ -1707,11 +1737,13 @@ impl Daemon {
                 "override": s.compact_override_snapshot(),
             });
         }
+        let (queue, queue_trunc) = s.queue_snapshot_flagged();
         let mut out = json!({
             "meta": meta_v,
             "pending": s.pending_requests(),
             "alive": s.is_alive(),
-            "queue": s.queue_snapshot(),
+            "queue": queue,
+            "queue_trunc": queue_trunc,
             "last_seq": s.journal.last_seq(),
             "steps": s.steps_snapshot(),
         });

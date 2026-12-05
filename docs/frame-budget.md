@@ -24,10 +24,13 @@ course de taupe #302/#367/#415/#421/#429.
   catalogues (proto ≥ `CLIENT_PROTO_CATALOGS`), `list_components`
   sans `spec` + `component_info` à `choice_sets` dédupliqués, forme
   legacy complète en dessous (proto ≥ `CLIENT_PROTO_COMPONENTS` = 3).
-- **Troncatures internes** : `queue_snapshot` (40 Kio), `first_post`
-  (32 Kio), `list_native_sessions` (44 Kio), `find_files`/`list_dir`
-  (~44 Kio + `truncated`), `backlog_metrics` (série décimée ~40 Kio,
-  agrégats sur la série complète).
+- **Troncatures internes** : `queue_snapshot` (40 Kio total / 8 Kio
+  par entrée, budgets en octets SÉRISÉS via `jsonutil` — l'échappement
+  JSON gonfle jusqu'à ~6×), `first_post` et `read_file` (40 Kio
+  sérialisés), `queue_get` (pages ~32 Kio sérialisés pour relire un
+  texte de file intégralement), `list_native_sessions` (44 Kio),
+  `find_files`/`list_dir` (~44 Kio + `truncated`), `backlog_metrics`
+  (série décimée ~40 Kio, agrégats sur la série complète).
 - **Garde explicite** : `list_sessions`/`pr_list` historiques →
   erreur `… too large — use <variante>_page` pour proto ≥ FRAME_CAP.
 
@@ -44,10 +47,11 @@ course de taupe #302/#367/#415/#421/#429.
 | `session_catalogs` | `bound_catalogs` (#421) |
 | `events` | Page bornée `bound_events_page` (#415) |
 | `search_events` | `limit` clampé ≤200 + budget ~40 Kio de matches, curseur `next_before` (#429) |
-| `first_post` | Texte cappé 32 Kio (#429) |
+| `first_post` | Texte cappé 40 Kio sérialisés (#429) |
 | `pin/unpin/list_pinned` | `PINS_MAX` borné |
-| `queue_list/edit/drop/promote/steer/clear` | `queue_snapshot` ≤ 40 Kio total / 8 Kio par entrée |
-| `read_file`, `write_file`, `download_path`, `get_blob` | Tranches offset/limit (`DL_CHUNK`/`BLOB_CHUNK`/`WRITE_CAP` 16 Mio), texte sans limit cappé 24 Kio |
+| `queue_list/edit/drop/promote/steer/clear` | `queue_snapshot` ≤ 40 Kio total / 8 Kio par entrée (sérialisé) + `queue_trunc` par entrée ; les textes tronqués se relisent intégraux via `queue_get` avant édition/copier |
+| `queue_get` | Pages ~32 Kio sérialisés (`next_offset`) — texte de file intégral (#429) |
+| `read_file`, `write_file`, `download_path`, `get_blob` | Tranches offset/limit (`DL_CHUNK`/`BLOB_CHUNK`/`WRITE_CAP` 16 Mio), texte sans limit cappé 24 Kio brut puis 40 Kio sérialisés |
 | `list_dir`, `find_files` | ~44 Kio sérialisés + `truncated` (#415) |
 | `delete_path`, `create_path`, `watch_dir`, `unwatch_dir` | Accusés courts |
 | `list_agents` | Profils de config — petit par construction |

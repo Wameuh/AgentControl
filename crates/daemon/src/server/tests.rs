@@ -1032,3 +1032,152 @@ async fn components_lean_list_and_choice_sets() {
         .expect("serve_conn task")
         .unwrap();
 }
+
+/// #429 (revue) : file de prompts — `queue_list` sert des aperçus
+/// tronqués avec drapeaux `queue_trunc`, `queue_get` relit le texte
+/// INTÉGRAL par pages bornées en octets sérialisés, `queue_edit`
+/// réécrit le texte complet. Couvre le parcours lecture → édition →
+/// relecture sur un message >8 Kio truffé de caractères échappables
+/// (contrôles → \uXXXX, ~6× ; multi-octets → frontières UTF-8).
+#[tokio::test]
+#[allow(unused_assignments)]
+async fn queue_trunc_flag_and_get_pages() {
+    let d = daemon_test("qget").await;
+    let meta = proto::SessionMeta {
+        id: "s-q".into(),
+        agent: "test".into(),
+        title: "q".into(),
+        cwd: "/tmp".into(),
+        reported_cwd: None,
+        created_at: proto::now_iso(),
+        native_session_id: None,
+        mode: None,
+        model: None,
+        model_source: None,
+        model_override_sid: None,
+        supports_load: None,
+        available_modes: vec![],
+        available_commands: vec![],
+        available_models: vec![],
+        advisor: None,
+        advisor_models: vec![],
+        config_options: vec![],
+        pending_config: Default::default(),
+        desired_config: Default::default(),
+        state: "idle".into(),
+        group: None,
+        spawned_by: None,
+        origin: None,
+        context_used: None,
+        context_size: None,
+        last_error: None,
+        wait: None,
+        state_since: None,
+    };
+    let dir = crate::session::Session::create_dir(&d.root, &meta).unwrap();
+    let s = crate::session::Session::open(dir, &d.compact, std::sync::Arc::clone(&d.caps)).unwrap();
+    // ~15 Kio bruts, ~35 Kio sérialisés : > EACH (8 Kio) → tronqué.
+    let mut big = String::new();
+    for i in 0..300 {
+        big.push_str(&format!("ligne {i} \"quoted\" \\path\n"));
+    }
+    big.push_str(&"\u{1}".repeat(6_000));
+    big.push_str(&"é".repeat(2_000));
+    s.send_prompt(&big, false, false).await.unwrap();
+    d.sessions.write().await.insert("s-q".into(), s);
+
+    let (client, server) = tokio::io::duplex(4 * 1024 * 1024);
+    let mut serve = {
+        let d = Arc::clone(&d);
+        tokio::spawn(async move {
+            d.serve_conn(server, "unix#qget", None, super::conn_meta())
+                .await
+        })
+    };
+    let (rd, mut wr) = tokio::io::split(client);
+    let mut rd = BufReader::new(rd);
+    let mut next_id = 1u64;
+    macro_rules! call {
+        ($body:expr) => {{
+            let id = next_id;
+            next_id += 1;
+            rpc_call(&mut rd, &mut wr, &mut serve, id, $body).await
+        }};
+    }
+
+    // ── queue_list : aperçu tronqué, drapeau posé, frame sous le cap
+    // même avec l'échappement ~6×.
+    let (llen, list) = call!(r#""req":"queue_list","session":"s-q""#);
+    assert_eq!(list["ok"], true, "{list}");
+    let q = list["result"]["queue"].as_array().unwrap();
+    let qt = list["result"]["queue_trunc"].as_array().unwrap();
+    assert_eq!(q.len(), 1, "{list}");
+    assert_eq!(qt.len(), 1, "{list}");
+    assert_eq!(qt[0], true, "{list}");
+    assert!(q[0].as_str().unwrap().ends_with('…'), "{list}");
+    assert!(llen <= proto::MAX_FRAME_BYTES + 64, "queue_list = {llen} o");
+
+    // ── queue_get : pagination jusqu'à next_offset null → le texte
+    // INTÉGRAL est reproduit à l'identique (frontières UTF-8).
+    let mut full = String::new();
+    let mut offset = 0u64;
+    let mut pages = 0u32;
+    loop {
+        pages += 1;
+        let body = format!(r#""req":"queue_get","session":"s-q","index":0,"offset":{offset}"#);
+        let (plen, page) = call!(&body);
+        assert_eq!(page["ok"], true, "{page}");
+        assert!(
+            plen <= proto::MAX_FRAME_BYTES + 64,
+            "page {pages} = {plen} o"
+        );
+        full.push_str(page["result"]["text"].as_str().unwrap());
+        match page["result"]["next_offset"].as_u64() {
+            Some(n) => {
+                assert!(n > offset, "offset doit avancer : {n} <= {offset}");
+                offset = n;
+            }
+            None => break,
+        }
+        assert!(pages < 100, "pagination ne converge pas");
+    }
+    assert_eq!(full, big, "relecture ≠ original");
+    assert!(pages > 1, "une seule page — la pagination n'est pas testée");
+
+    // ── queue_edit avec le texte INTÉGRAL relu : la file porte la
+    // version éditée complète (jamais l'aperçu).
+    let edited = format!("{big}EDIT");
+    let body = format!(
+        r#""req":"queue_edit","session":"s-q","index":0,"text":{}"#,
+        serde_json::to_string(&edited).unwrap()
+    );
+    let (_, edit) = call!(&body);
+    assert_eq!(edit["result"]["ok"], true, "{edit}");
+
+    // Relecture complète post-édition → égalité stricte.
+    let mut full2 = String::new();
+    let mut offset = 0u64;
+    loop {
+        let body = format!(r#""req":"queue_get","session":"s-q","index":0,"offset":{offset}"#);
+        let (_, page) = call!(&body);
+        assert_eq!(page["ok"], true, "{page}");
+        full2.push_str(page["result"]["text"].as_str().unwrap());
+        match page["result"]["next_offset"].as_u64() {
+            Some(n) => offset = n,
+            None => break,
+        }
+    }
+    assert_eq!(full2, edited, "texte édité ≠ attendu");
+
+    // Index hors file → erreur bornée, pas de panic.
+    let (_, bad) = call!(r#""req":"queue_get","session":"s-q","index":9,"offset":0"#);
+    assert_eq!(bad["ok"], false, "{bad}");
+
+    drop(wr);
+    drop(rd);
+    tokio::time::timeout(std::time::Duration::from_secs(5), serve)
+        .await
+        .expect("serve_conn stuck")
+        .expect("serve_conn task")
+        .unwrap();
+}

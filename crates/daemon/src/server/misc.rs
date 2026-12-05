@@ -62,6 +62,9 @@ impl Daemon {
             // Idem pour QueueClear (bouton « tout vider » de
             // l'en-tête du panneau file — drain atomique).
             "queue_clear": true,
+            // Idem pour QueueGet (relecture intégrale d'une entrée
+            // de file tronquée dans l'aperçu — #429).
+            "queue_get": true,
             // Idem pour ReqKind::ModelCosts (suffixes de prix
             // des selects de modèles — costs.rs).
             "model_costs": true,

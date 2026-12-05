@@ -1249,6 +1249,11 @@ impl Daemon {
             ReqKind::QueuePromote { session, index } => self.h_queue_promote(session, index).await,
             ReqKind::QueueSteer { session, index } => self.h_queue_steer(session, index).await,
             ReqKind::QueueClear { session } => self.h_queue_clear(session).await,
+            ReqKind::QueueGet {
+                session,
+                index,
+                offset,
+            } => self.h_queue_get(session, index, offset).await,
             ReqKind::Cancel { session } => self.h_cancel(session).await,
             ReqKind::SessionInfo { session } => self.h_session_info(session, proto).await,
             ReqKind::SessionCatalogs { session } => self.h_session_catalogs(session).await,

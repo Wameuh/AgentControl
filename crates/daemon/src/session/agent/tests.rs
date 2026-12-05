@@ -1274,7 +1274,7 @@ async fn queue_delivery_and_terminal_failure() {
     tokio::time::sleep(std::time::Duration::from_millis(600)).await;
     // Kind terminal (auth) : PAS de remise en file — la file est vide,
     // le message reste journalisé comme un envoi échoué.
-    assert!(s.queue_snapshot().is_empty());
+    assert!(s.queue_snapshot_flagged().0.is_empty());
     assert!(s.error_held());
     assert_eq!(s.meta_snapshot().last_error.as_ref().unwrap().kind, "auth");
     let ks = journal_kinds(&dir);
@@ -1319,7 +1319,7 @@ async fn queue_rate_limit_still_requeued() {
     tokio::time::sleep(std::time::Duration::from_millis(600)).await;
     // rate_limit : le message fautif est remis en tête — le retry
     // programmé le rejouera.
-    assert_eq!(s.queue_snapshot(), vec!["retry me".to_string()]);
+    assert_eq!(s.queue_snapshot_flagged().0, vec!["retry me".to_string()]);
     assert!(s.error_held());
     assert_eq!(
         s.meta_snapshot().last_error.as_ref().unwrap().kind,
