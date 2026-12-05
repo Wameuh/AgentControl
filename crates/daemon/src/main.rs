@@ -6,6 +6,7 @@ mod components;
 mod costs;
 mod forges;
 mod journal;
+mod jsonutil;
 mod logging;
 mod mcp;
 mod prs;

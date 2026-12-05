@@ -304,6 +304,7 @@ settings.tts = tts;
 composer.bindAttachCapable((c) => conns.cap(c ?? "default")?.files === true);
 composer.bindQueueSteerCapable((c) => conns.cap(c ?? "default")?.queue_steer === true);
 composer.bindQueueClearCapable((c) => conns.cap(c ?? "default")?.queue_clear === true);
+composer.bindQueueGetCapable((c) => conns.cap(c ?? "default")?.queue_get === true);
 // Bouton « Ré-authentifier » du header (error:auth — item #402).
 composer.bindOpenAuth((o) => authDialog.open(o));
 authDialog.init();

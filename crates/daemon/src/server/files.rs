@@ -70,16 +70,20 @@ impl Daemon {
             Ok(resp)
         } else {
             // Lecture entière sans `limit` : texte borné à 24 Kio —
-            // l'échappement JSON des " / \ peut doubler la taille,
-            // reste sous proto::MAX_FRAME_BYTES (#415). Les gros
-            // fichiers se lisent par tranches (limit/offset).
+            // l'échappement JSON des " / \ / contrôles peut gonfler
+            // ~6×, le contenu est donc re-borné en OCTETS SÉRISÉS
+            // (jsonutil) pour rester sous proto::MAX_FRAME_BYTES
+            // (#415, durci #429). Les gros fichiers se lisent par
+            // tranches (limit/offset).
             const CAP: u64 = 24 * 1024;
             let (data, size) =
                 read_slice(&full, 0, CAP).with_context(|| format!("{}", full.display()))?;
+            let lossy = String::from_utf8_lossy(&data);
+            let content = crate::jsonutil::json_budget_truncate(&lossy, 40 * 1024);
             Ok(json!({
                 "path": full.display().to_string(),
-                "content": String::from_utf8_lossy(&data),
-                "truncated": size > CAP,
+                "content": content,
+                "truncated": size > CAP || content.as_str() != lossy.as_ref(),
             }))
         }
     }

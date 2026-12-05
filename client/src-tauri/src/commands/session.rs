@@ -535,7 +535,14 @@ fn req_from(method: &str, p: Value) -> Result<ReqKind, String> {
         // répond « unknown variant » → l'UI affiche la marche manuelle.
         "restart_daemon" => ReqKind::RestartDaemon,
         "list_agents" => ReqKind::ListAgents,
-        "model_costs" => ReqKind::ModelCosts { agent: s("agent") },
+        "model_costs" => ReqKind::ModelCosts {
+            agent: s("agent"),
+            offset: p.get("offset").and_then(Value::as_u64),
+            limit: p
+                .get("limit")
+                .and_then(Value::as_u64)
+                .and_then(|l| u32::try_from(l).ok()),
+        },
         "refresh_agent_caps" => ReqKind::RefreshAgentCaps { agent: s("agent") },
         // Provisioning adaptateur ACP côté démon (agents_auto registry,
         // #277) — bouton « installer » du dialogue nouvelle session.

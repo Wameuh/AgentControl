@@ -1031,14 +1031,83 @@ impl Session {
         n
     }
 
-    /// Contenu de la file dans l'ordre d'envoi (textes seuls).
-    pub fn queue_snapshot(&self) -> Vec<String> {
-        self.prompt_queue
-            .lock()
-            .unwrap()
-            .iter()
-            .map(|(t, _)| t.clone())
-            .collect()
+    /// Contenu de la file dans l'ordre d'envoi (textes seuls) +
+    /// drapeau de troncature par entrée — affichage seul (réponses
+    /// RPC) : chaque texte plafonné et le total borné pour rester sous
+    /// le cap de frame (#429 — la file est sans limite et un prompt
+    /// peut approcher 64 Kio : deux messages massifs cassaient
+    /// queue_list/session_info). Budgets en OCTETS SÉRISÉS (jsonutil)
+    /// : l'échappement JSON des " / \ / contrôles peut gonfler ~6×.
+    /// Un snapshot tronqué reste index-aligné sur la tête de file —
+    /// queue_edit n'adresse que les index affichés. Le client se sert
+    /// des drapeaux pour savoir quelles entrées exigent un `queue_get`
+    /// avant édition/copie (l'aperçu tronqué détruirait la fin du
+    /// message s'il était renvoyé tel quel à queue_edit) ;
+    /// `queue_entry_page` relit le texte intégral pour ça.
+    pub fn queue_snapshot_flagged(&self) -> (Vec<String>, Vec<bool>) {
+        const TOTAL: usize = 40 * 1024;
+        const EACH: usize = 8 * 1024;
+        const MIN_ENTRY: usize = 16; // en dessous, même « … » ne tient pas
+        let q = self.prompt_queue.lock().unwrap();
+        let mut out = Vec::with_capacity(q.len());
+        let mut flags = Vec::with_capacity(q.len());
+        let mut used = 0usize;
+        for (t, _) in q.iter() {
+            if used >= TOTAL {
+                break;
+            }
+            let budget = EACH.min(TOTAL - used);
+            if budget < MIN_ENTRY {
+                break;
+            }
+            let s = crate::jsonutil::json_budget_truncate(t, budget);
+            let truncated = s != *t;
+            used += crate::jsonutil::json_str_cost(&s) + 1; // + virgule
+            out.push(s);
+            flags.push(truncated);
+        }
+        (out, flags)
+    }
+
+    /// Page d'une entrée de file pour `queue_get` (#429) : `queue_list`
+    /// sert des aperçus bornés mais `queue_edit` attend le texte
+    /// INTÉGRAL — le client pagine par `offset` (octet du texte source,
+    /// recalé sur frontière UTF-8) jusqu'à `next_offset = None`.
+    /// Réponse : (texte de la page, prochain offset, taille totale).
+    pub fn queue_entry_page(
+        &self,
+        index: usize,
+        offset: usize,
+    ) -> Option<(String, Option<usize>, usize)> {
+        const PAGE: usize = 32 * 1024; // octets sérialisés JSON
+        let q = self.prompt_queue.lock().unwrap();
+        let (text, _) = q.get(index)?;
+        let total = text.len();
+        let mut start = offset.min(total);
+        while start < total && !text.is_char_boundary(start) {
+            start += 1;
+        }
+        // Coût = guillemets + chars échappés — jamais de débordement
+        // de frame même sur un texte rempli de caractères de contrôle.
+        let mut cost = 2;
+        let mut end = start;
+        for (i, c) in text[start..].char_indices() {
+            let w = crate::jsonutil::json_char_width(c);
+            if cost + w > PAGE {
+                break;
+            }
+            cost += w;
+            end = start + i + c.len_utf8();
+        }
+        if end == start {
+            // Un char seul ne peut pas dépasser PAGE (max 6 o) — garde
+            // anti-boucle infinie si l'appelant repasse le même offset.
+            if let Some(c) = text[start..].chars().next() {
+                end = start + c.len_utf8();
+            }
+        }
+        let next = (end < total).then_some(end);
+        Some((text[start..end].to_string(), next, total))
     }
 
     pub fn queue_edit(&self, idx: usize, text: &str) -> bool {

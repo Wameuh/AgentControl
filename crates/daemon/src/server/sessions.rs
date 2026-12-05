@@ -46,13 +46,50 @@ impl Daemon {
         Ok(list)
     }
 
-    pub(super) async fn h_list_sessions(self: &Arc<Self>) -> Result<Value> {
+    /// Variante historique non paginée — tous les clients actuels
+    /// passent par `list_sessions_page` (bornée en octets) ; cet
+    /// endpoint ne sert plus que de repli vieux démon. Garde-fou
+    /// (#429) pour les clients cap-frame (proto ≥ FRAME_CAP) qui
+    /// l'appelleraient quand même : chaque meta est réduite à ses
+    /// scalaires si la somme dépasse ~60 Kio, et une liste
+    /// pathologique est refusée avec l'endpoint de pagination en
+    /// message — jamais une frame > cap.
+    pub(super) async fn h_list_sessions(self: &Arc<Self>, proto: Option<u32>) -> Result<Value> {
+        // 60 Kio : sous proto::MAX_FRAME_BYTES (64 Kio) avec
+        // l'enveloppe de réponse — la bande 44-60 Kio reste en
+        // métas complètes (seules les frames vraiment trop grosses
+        // dégradent).
+        const BUDGET: usize = 60 * 1024;
+        let capped = proto.unwrap_or(0) >= proto::CLIENT_PROTO_FRAME_CAP;
         let list = self.sorted_session_metas().await?;
-        let out = list
+        let metas = list
             .iter()
             .map(|(m, s)| session_meta_json(m, s))
             .collect::<Result<Vec<_>>>()?;
-        Ok(json!(out))
+        if !capped {
+            return Ok(json!(metas));
+        }
+        let size = |v: &[Value]| {
+            serde_json::to_string(v)
+                .map(|s| s.len())
+                .unwrap_or(usize::MAX)
+        };
+        if size(&metas) <= BUDGET {
+            return Ok(json!(metas));
+        }
+        // Dégradation : metas réduites à leurs scalaires (même garde
+        // que la page #421) — le catalogue reste sur session_info.
+        let minimal = list
+            .iter()
+            .map(|(m, s)| minimal_session_json(m, s))
+            .collect::<Result<Vec<_>>>()?;
+        if size(&minimal) <= BUDGET {
+            return Ok(json!(minimal));
+        }
+        anyhow::bail!(
+            "list_sessions too large ({} sessions) — use list_sessions_page",
+            minimal.len()
+        )
     }
 
     /// Page de list_sessions : une réponse JSON est UNE ligne NDJSON
@@ -308,9 +345,15 @@ impl Daemon {
         Ok(json!({"session": sid}))
     }
 
+    /// `session/list` de l'agent relayé tel quel — la réponse est
+    /// agent-contrôlée : borne OCTETS sous le cap de frame (#429)
+    /// en tronquant la liste `sessions`/`items` la plus grosse
+    /// (l'agent peut rapporter des centaines de sessions natives).
     pub(super) async fn h_list_native_sessions(self: &Arc<Self>, session: String) -> Result<Value> {
         let s = self.get_session(&session).await?;
-        s.list_native_sessions().await
+        let mut v = s.list_native_sessions().await?;
+        bound_native_list(&mut v);
+        Ok(v)
     }
 
     pub(super) async fn h_fork_session(self: &Arc<Self>, session: String) -> Result<Value> {
@@ -657,10 +700,12 @@ impl Daemon {
                 s.enqueue_for_wake(&text, force);
                 self.spawn_wake(&s, &session);
             }
+            let (queue, queue_trunc) = s.queue_snapshot_flagged();
             return Ok(json!({
                 "queued": true,
                 "resuming": true,
-                "queue": s.queue_snapshot(),
+                "queue": queue,
+                "queue_trunc": queue_trunc,
             }));
         }
         // send_prompt ne fait qu'enfiler (livraison en tâche de
@@ -670,7 +715,12 @@ impl Daemon {
         if s.send_prompt(&text, force, steer).await? {
             self.spawn_wake(&s, &session);
         }
-        Ok(json!({"queued": true, "queue": s.queue_snapshot()}))
+        let (queue, queue_trunc) = s.queue_snapshot_flagged();
+        Ok(json!({
+            "queued": true,
+            "queue": queue,
+            "queue_trunc": queue_trunc,
+        }))
     }
 
     /// Endort une session : le process agent est libéré, la session native
@@ -1360,12 +1410,22 @@ impl Daemon {
         tokio::task::spawn_blocking(move || -> Result<Value> {
             const SEARCH_CHUNK: usize = 500;
             const SEARCH_SCAN_CAP: u64 = 20_000;
-            let want = (limit as usize).max(1);
+            // `limit` est client-contrôlé : sans borne haute, des
+            // milliers de matches × ~250 o dépassaient le cap de frame
+            // (#429). 200 suffisent à l'UI (pagination curseur).
+            let want = (limit as usize).clamp(1, 200);
+            // Budget OCTETS des matches (~40 Kio) : des extraits
+            // vicinaux plus gros qu'estimé ne doivent pas faire
+            // sauter la frame — le curseur `next_before` permet de
+            // reprendre le scan là où la borne a coupé.
+            const MATCH_BYTES: usize = 40 * 1024;
             let mut matches = Vec::new();
+            let mut match_bytes = 0usize;
+            let mut byte_full = false;
             let mut cursor = before_seq.filter(|b| *b > 0).unwrap_or(u64::MAX);
             let mut scanned = 0u64;
             let mut done = false;
-            while !done && matches.len() < want && scanned < SEARCH_SCAN_CAP {
+            while !done && !byte_full && matches.len() < want && scanned < SEARCH_SCAN_CAP {
                 let page = s2.journal.read_page(&s2.dir, Some(cursor), SEARCH_CHUNK)?;
                 if page.is_empty() {
                     done = true;
@@ -1376,15 +1436,25 @@ impl Daemon {
                 // le reste non scanné de la page au lieu de la sauter.
                 for ev in page.iter().rev() {
                     scanned += 1;
-                    cursor = ev.seq;
                     if let Some(excerpt) = match_excerpt(&ev.kind.searchable_text(), &needle, 60) {
-                        matches.push(json!({
+                        let m = json!({
                             "seq": ev.seq,
                             "ts": ev.ts,
                             "type": ev.kind.type_tag(),
                             "excerpt": excerpt,
-                        }));
+                        });
+                        let sz = serde_json::to_string(&m)?.len();
+                        if match_bytes + sz > MATCH_BYTES {
+                            // Curseur NON avancé : next_before reprend
+                            // sur ce seq — le match coupé est
+                            // re-scanné à l'appel suivant.
+                            byte_full = true;
+                            break;
+                        }
+                        match_bytes += sz;
+                        matches.push(m);
                     }
+                    cursor = ev.seq;
                     if matches.len() >= want || scanned >= SEARCH_SCAN_CAP {
                         break;
                     }
@@ -1436,6 +1506,12 @@ impl Daemon {
                 else {
                     unreachable!() // Found ne porte que ce kind
                 };
+                // Le texte est intégral côté journal mais un post
+                // peut être massif (collage de logs) — la réponse
+                // reste sous le cap de frame (#429). Budget en
+                // OCTETS SÉRISÉS : l'échappement JSON des " / \
+                // / contrôles gonfle jusqu'à ~6× (revue #507).
+                let text = crate::jsonutil::json_budget_truncate(&text, 40 * 1024);
                 json!({"post": {"seq": ev.seq, "ts": ev.ts, "text": text, "steer": steer, "origin": origin}})
             }
             FirstPost::Truncated => json!({"post": null, "truncated": true}),
@@ -1472,7 +1548,32 @@ impl Daemon {
 
     pub(super) async fn h_queue_list(self: &Arc<Self>, session: String) -> Result<Value> {
         let s = self.get_session(&session).await?;
-        Ok(json!({"queue": s.queue_snapshot()}))
+        let (queue, queue_trunc) = s.queue_snapshot_flagged();
+        Ok(json!({"queue": queue, "queue_trunc": queue_trunc}))
+    }
+
+    /// Page d'une entrée de file (#429) : `queue_list` tronque les
+    /// textes pour tenir le cap de frame, mais `queue_edit` attend le
+    /// texte INTÉGRAL — le client pagine ici (offset = octet source,
+    /// `next_offset` null en fin) avant d'ouvrir l'éditeur, sinon la
+    /// fin du message serait perdue à la sauvegarde.
+    pub(super) async fn h_queue_get(
+        self: &Arc<Self>,
+        session: String,
+        index: u64,
+        offset: u64,
+    ) -> Result<Value> {
+        let s = self.get_session(&session).await?;
+        let Some((text, next_offset, total_bytes)) =
+            s.queue_entry_page(index as usize, offset as usize)
+        else {
+            anyhow::bail!("queue index out of range: {index}");
+        };
+        Ok(json!({
+            "text": text,
+            "next_offset": next_offset,
+            "total_bytes": total_bytes,
+        }))
     }
 
     /// Épinglés : pin idempotent + liste complète renvoyée dans chaque
@@ -1568,10 +1669,12 @@ impl Daemon {
             SteerOutcome::Gone => ("gone", None),
         };
         info!("session {session}: queue_steer[{index}] → {delivered}");
+        let (queue, queue_trunc) = s.queue_snapshot_flagged();
         Ok(json!({
             "delivered": delivered,
             "reason": reason,
-            "queue": s.queue_snapshot(),
+            "queue": queue,
+            "queue_trunc": queue_trunc,
         }))
     }
 
@@ -1584,9 +1687,11 @@ impl Daemon {
         let s = self.get_session(&session).await?;
         let cleared = s.clear_queue();
         info!("session {session}: queue_clear → {cleared} entrie(s)");
+        let (queue, queue_trunc) = s.queue_snapshot_flagged();
         Ok(json!({
             "cleared": cleared,
-            "queue": s.queue_snapshot(),
+            "queue": queue,
+            "queue_trunc": queue_trunc,
         }))
     }
 
@@ -1632,11 +1737,13 @@ impl Daemon {
                 "override": s.compact_override_snapshot(),
             });
         }
+        let (queue, queue_trunc) = s.queue_snapshot_flagged();
         let mut out = json!({
             "meta": meta_v,
             "pending": s.pending_requests(),
             "alive": s.is_alive(),
-            "queue": s.queue_snapshot(),
+            "queue": queue,
+            "queue_trunc": queue_trunc,
             "last_seq": s.journal.last_seq(),
             "steps": s.steps_snapshot(),
         });
@@ -2016,6 +2123,120 @@ fn strip_catalog_text(v: &mut Value) {
         Value::Array(a) => {
             for item in a.iter_mut() {
                 strip_catalog_text(item);
+            }
+        }
+        _ => {}
+    }
+}
+
+/// Borne OCTETS d'une réponse `session/list` relayée (#429) : la
+/// charge est agent-contrôlée (un agent peut lister des centaines de
+/// sessions natives avec titres/descriptions). Dégradation :
+/// troncature du plus grand tableau tant que la frame dépasse
+/// ~44 Kio ; une entrée unique géante voit ses longues chaînes
+/// réduites ; au pire la liste est vidée — une frame rejetée par le
+/// cap serait pire qu'une liste partielle.
+fn bound_native_list(v: &mut Value) {
+    const BUDGET: usize = 44 * 1024;
+    let fits = |v: &Value| {
+        serde_json::to_string(v)
+            .map(|s| s.len() <= BUDGET)
+            .unwrap_or(false)
+    };
+    if fits(v) {
+        return;
+    }
+    // Réponse = tableau racine (session/list peut être une liste
+    // nue) : troncature directe, puis mêmes replis que le cas objet.
+    let root_array = v.is_array();
+    if root_array {
+        loop {
+            if fits(v) {
+                return;
+            }
+            let done = match v.as_array_mut() {
+                Some(a) if a.len() > 1 => {
+                    a.pop();
+                    false
+                }
+                _ => true,
+            };
+            if done {
+                break;
+            }
+        }
+    } else {
+        // Clé du plus grand tableau racine (sessions/items…).
+        let big_key = v.as_object().and_then(|o| {
+            o.iter()
+                .filter(|(_, x)| x.is_array())
+                .max_by_key(|(_, x)| x.as_array().map(|a| a.len()).unwrap_or(0))
+                .map(|(k, _)| k.clone())
+        });
+        if let Some(k) = big_key {
+            loop {
+                if fits(v) {
+                    return;
+                }
+                let done = match v
+                    .as_object_mut()
+                    .and_then(|o| o.get_mut(&k))
+                    .and_then(|x| x.as_array_mut())
+                {
+                    Some(a) if a.len() > 1 => {
+                        a.pop();
+                        false
+                    }
+                    _ => true,
+                };
+                if done {
+                    break;
+                }
+            }
+        }
+    }
+    if fits(v) {
+        return;
+    }
+    // Dernier recours : chaînes longues réduites partout.
+    cap_long_strings(v, 4 * 1024);
+    if fits(v) {
+        return;
+    }
+    // Incompressible : liste vide plutôt qu'une frame rejetée.
+    if root_array {
+        *v = json!([]);
+    } else if let Some(o) = v.as_object_mut() {
+        for val in o.values_mut() {
+            if val.is_array() {
+                *val = json!([]);
+            }
+        }
+    }
+}
+
+/// Remplace récursivement les chaînes > `max` par une troncature
+/// bornée (frontière UTF-8 + « … »).
+fn cap_long_strings(v: &mut Value, max: usize) {
+    match v {
+        Value::String(s) => {
+            if s.len() > max {
+                let mut end = max;
+                while !s.is_char_boundary(end) {
+                    end -= 1;
+                }
+                s.truncate(end);
+                s.push('…');
+            }
+        }
+        Value::Array(a) => {
+            for item in a.iter_mut() {
+                cap_long_strings(item, max);
+            }
+        }
+        Value::Object(o) => {
+            for val in o.values_mut() {
+                cap_long_strings(val, max);
             }
         }
         _ => {}

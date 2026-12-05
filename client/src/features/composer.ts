@@ -738,13 +738,22 @@ export class Composer {
   /** Dernier snapshot de queue_list — les re-renders déclenchés par les
    *  boutons l'utilisent sans refetch. */
   private qSnapshot: string[] = [];
-  /** Édition inline en cours : index dans la file + texte serveur au
+  /** Drapeaux `queue_trunc` alignés sur qSnapshot (#429) : true =
+   *  l'aperçu est tronqué — édition/copie exigent d'abord la
+   *  relecture intégrale via queue_get, sinon la fin du message
+   *  serait perdue. Vide sur les démons qui ne l'émettent pas (rien
+   *  n'y est tronqué non plus). */
+  private qTrunc: boolean[] = [];
+  /** Édition inline en cours : index dans la file + texte affiché au
    *  moment de l'ouverture (un écart = entrée déplacée/supprimée
-   *  ailleurs → éditeur refermé) + brouillon tapé et curseur, qui
-   *  survivent aux rebuilds de refreshQueue pendant la frappe. */
+   *  ailleurs → éditeur refermé) + texte INTÉGRAL relu via queue_get
+   *  quand l'aperçu était tronqué (base du « inchangé » et de
+   *  l'écho à renommer — jamais l'aperçu) + brouillon tapé et curseur,
+   *  qui survivent aux rebuilds de refreshQueue pendant la frappe. */
   private qEditing: {
     index: number;
     orig: string;
+    full: string;
     draft: string;
     sel?: [number, number];
   } | null = null;
@@ -758,6 +767,10 @@ export class Composer {
   /** Capability `queue_clear` du démon — le bouton « tout vider » de
    *  l'en-tête du panneau est masqué sur les vieux démons. */
   private qClearCapable: (conn: string | undefined) => boolean = () => false;
+  /** Capability `queue_get` du démon — relecture intégrale des
+   *  entrées de file tronquées dans l'aperçu (#429) ; sans elle,
+   *  l'édition/copie d'un aperçu tronqué est désactivée. */
+  private qGetCapable: (conn: string | undefined) => boolean = () => false;
   /** Ouvre le dialogue d'auth guidée (item #402) — injecté depuis
    *  main.ts (AuthDialog.open). No-op tant que non câblé. */
   openAuth: (opts: {
@@ -781,11 +794,15 @@ export class Composer {
     }
     const sid = app.current.id;
     try {
-      const r = await callBg<{ queue: string[] }>("queue_list", { session: sid });
+      const r = await callBg<{ queue: string[]; queue_trunc?: boolean[] }>(
+        "queue_list",
+        { session: sid },
+      );
       // La session affichée a pu changer pendant l'appel → ne pas rendre
       // une file qui n'est plus celle de la vue.
       if (app.current?.id !== sid) return;
       this.qSnapshot = r.queue;
+      this.qTrunc = Array.isArray(r.queue_trunc) ? r.queue_trunc : [];
       if (!r.queue.length) {
         bar.hidden = true;
         this.closeQueuePanel();
@@ -846,13 +863,21 @@ export class Composer {
       sp.title = txt;
       d.appendChild(sp);
       // ✏️ = ouvrir le panneau directement en édition sur cette entrée.
-      const e = qIco("edit", broken ? t("queue_edit_unsupported") : t("queue_edit_title"));
-      e.disabled = broken;
-      e.onclick = () => {
-        this.qEditing = { index: i, orig: txt, draft: txt };
-        if (!this.qOpen) this.toggleQueuePanel();
-        else this.renderQueuePanel();
-      };
+      // Aperçu tronqué (#429) : l'édition exige queue_get pour
+      // relire le texte intégral — sinon la fin serait perdue au
+      // save ; sans la capability le bouton est grisé.
+      const trunc = this.qTrunc[i] === true;
+      const noGet = trunc && !this.qGetCapable(conn);
+      const e = qIco(
+        "edit",
+        broken
+          ? t("queue_edit_unsupported")
+          : noGet
+            ? t("queue_edit_truncated")
+            : t("queue_edit_title"),
+      );
+      e.disabled = broken || noGet;
+      e.onclick = () => void this.openQueueEditor(sid, i, txt, conn);
       // Steer : injection dans le tour en cours SANS l'annuler (≠ ⤒
       // qui annule) — refus → remise en file par le démon. Masqué sur
       // les démons ne connaissant pas queue_steer.
@@ -923,21 +948,26 @@ export class Composer {
         sp.className = "qp-txt";
         sp.textContent = txt;
         row.appendChild(sp);
-        const e = qIco("edit", broken ? t("queue_edit_unsupported") : t("queue_edit_title"));
-        e.disabled = broken;
-        e.onclick = () => {
-          this.qEditing = { index: i, orig: txt, draft: txt };
-          this.renderQueuePanel();
-        };
+        const trunc = this.qTrunc[i] === true;
+        const noGet = trunc && !this.qGetCapable(conn);
+        const e = qIco(
+          "edit",
+          broken
+            ? t("queue_edit_unsupported")
+            : noGet
+              ? t("queue_edit_truncated")
+              : t("queue_edit_title"),
+        );
+        e.disabled = broken || noGet;
+        e.onclick = () => void this.openQueueEditor(sid, i, txt, conn);
         // Action secondaire : copier dans le composer + retirer de la
         // file (perte de position — l'édition inline couvre le cas
-        // « corriger avant envoi »).
+        // « corriger avant envoi »). Sur un aperçu tronqué, le texte
+        // intégral est relu d'abord (queue_get) — copier l'aperçu
+        // perdrait la fin du message.
         const m = qIco("down", t("queue_to_composer"));
-        m.onclick = () => {
-          this.setInput(txt);
-          ($("input") as HTMLTextAreaElement).focus();
-          this.queueCall("queue_drop", { session: sid, index: i, conn });
-        };
+        m.disabled = noGet;
+        m.onclick = () => void this.queueToComposer(sid, i, txt, conn);
         acts.append(e, m);
       }
       if (this.qSteerCapable(conn)) {
@@ -992,8 +1022,12 @@ export class Composer {
         delivered: "steer" | "sent" | "requeued" | "held" | "gone";
         reason?: string | null;
         queue?: string[];
+        queue_trunc?: boolean[];
       }>("queue_steer", { session: sid, index, conn });
-      if (Array.isArray(r.queue)) this.qSnapshot = r.queue;
+      if (Array.isArray(r.queue)) {
+        this.qSnapshot = r.queue;
+        this.qTrunc = Array.isArray(r.queue_trunc) ? r.queue_trunc : [];
+      }
       switch (r.delivered) {
         case "steer":
           // Refus tardif possible : l'event système du démon déclenche
@@ -1022,6 +1056,80 @@ export class Composer {
       showErr(String(e));
     }
     await this.refreshQueue();
+  }
+
+  /** Relit le texte INTÉGRAL d'une entrée de file par pages
+   *  (`queue_get`, ~32 Kio sérialisés/page — #429) : queue_list ne
+   *  sert que des aperçus bornés. */
+  private async fetchQueueEntry(
+    sid: string,
+    index: number,
+    conn: string | undefined,
+  ): Promise<string> {
+    let out = "";
+    let offset = 0;
+    // Garde-fou : une entrée ne peut pas dépasser la limite de frame
+    // par page — quelques pages suffisent toujours.
+    for (let guard = 0; guard < 256; guard++) {
+      const r = await call<{
+        text: string;
+        next_offset: number | null;
+      }>("queue_get", { session: sid, index, offset, conn });
+      out += r.text;
+      if (r.next_offset == null) return out;
+      offset = r.next_offset;
+    }
+    throw new Error("queue_get: too many pages");
+  }
+
+  /** ✏️ d'une entrée : ouvre l'éditeur inline. Sur un aperçu tronqué
+   *  (#429), le texte intégral est relu d'abord — écrire l'aperçu
+   *  détruirait la fin du message à la sauvegarde. */
+  private async openQueueEditor(
+    sid: string,
+    index: number,
+    display: string,
+    conn: string | undefined,
+  ) {
+    if (this.qTrunc[index] !== true) {
+      this.qEditing = { index, orig: display, full: display, draft: display };
+      if (!this.qOpen) this.toggleQueuePanel();
+      else this.renderQueuePanel();
+      return;
+    }
+    if (!this.qGetCapable(conn)) return; // bouton déjà grisé
+    try {
+      const full = await this.fetchQueueEntry(sid, index, conn);
+      this.qEditing = { index, orig: display, full, draft: full };
+      if (!this.qOpen) this.toggleQueuePanel();
+      else this.renderQueuePanel();
+    } catch (e) {
+      showErr(String(e));
+    }
+  }
+
+  /** « Reprendre dans le composer » : copie le texte puis retire
+   *  l'entrée. Sur un aperçu tronqué, le texte INTÉGRAL est relu
+   *  d'abord (queue_get) — copier l'aperçu perdrait la fin. */
+  private async queueToComposer(
+    sid: string,
+    index: number,
+    display: string,
+    conn: string | undefined,
+  ) {
+    let text = display;
+    if (this.qTrunc[index] === true) {
+      if (!this.qGetCapable(conn)) return; // bouton déjà grisé
+      try {
+        text = await this.fetchQueueEntry(sid, index, conn);
+      } catch (e) {
+        showErr(String(e));
+        return;
+      }
+    }
+    this.setInput(text);
+    ($("input") as HTMLTextAreaElement).focus();
+    this.queueCall("queue_drop", { session: sid, index, conn });
   }
 
   /** Item en édition inline : textarea + ✓/✗. Sauvegarde = {mod}+Entrée
@@ -1068,10 +1176,10 @@ export class Composer {
       this.qEditing = null;
       // Texte vidé → pas de prompt zombie en file : annulation +
       // avertissement plutôt que queue_edit "".
-      if (save && live && text !== ed.orig && !text.trim()) {
+      if (save && live && text !== ed.full && !text.trim()) {
         notify("warn", t("queue_edit_empty"));
       }
-      if (!save || !live || text === ed.orig || !text.trim()) {
+      if (!save || !live || text === ed.full || !text.trim()) {
         this.renderQueuePanel();
         return;
       }
@@ -1085,8 +1193,9 @@ export class Composer {
           // Index périmé (entrée déplacée/supprimée par ailleurs).
           if (!r.ok) notify("warn", t("queue_edit_failed"));
           // L'écho pending du message édité doit porter le texte qui
-          // sera journalisé à la livraison (réconciliation par texte).
-          else this.chat.retextEcho(sid, ed.orig, text);
+          // sera journalisé à la livraison (réconciliation par texte)
+          // — ed.full, jamais l'aperçu tronqué.
+          else this.chat.retextEcho(sid, ed.full, text);
         })
         .catch((e) => {
           this.markQueueEditBroken(conn ?? "default", e);
@@ -1459,6 +1568,12 @@ export class Composer {
     this.qClearCapable = capable;
   }
 
+  /** Capacité « queue_get » du démon (injectée depuis conns.cap)
+   *  — relecture intégrale des aperçus tronqués (#429). */
+  bindQueueGetCapable(capable: (conn: string | undefined) => boolean) {
+    this.qGetCapable = capable;
+  }
+
   /** Dialogue d'auth guidée (item #402) — câblé dans main.ts. */
   bindOpenAuth(open: (opts: {
     conn?: string;
@@ -1583,12 +1698,18 @@ export class Composer {
       this.disarmQueueClear();
       const sid = app.current.id;
       const conn = app.current.conn;
-      void call<{ cleared: number; queue?: string[] }>("queue_clear", {
-        session: sid,
-        conn,
-      })
+      void call<{ cleared: number; queue?: string[]; queue_trunc?: boolean[] }>(
+        "queue_clear",
+        {
+          session: sid,
+          conn,
+        },
+      )
         .then((r) => {
-          if (Array.isArray(r.queue)) this.qSnapshot = r.queue;
+          if (Array.isArray(r.queue)) {
+            this.qSnapshot = r.queue;
+            this.qTrunc = Array.isArray(r.queue_trunc) ? r.queue_trunc : [];
+          }
           // File purgée : les échos pending de ces messages ne seront
           // jamais journalisés — les retirer (bulles orphelines).
           this.chat.clearEchoes(sid);

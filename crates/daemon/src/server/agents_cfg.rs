@@ -254,6 +254,7 @@ pub(crate) fn params_schema(agents: &HashMap<String, AgentProfile>) -> Vec<Param
         .map(|id| {
             let p = &agents[id];
             ParamSpec {
+                choice_set: None,
                 key: id.clone(),
                 label: p.name.clone(),
                 description: Some(format!(

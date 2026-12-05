@@ -42,6 +42,7 @@ export const es: Record<Key, string> = {
   queue_edit_failed: "La entrada de la cola ya no existe — lista recargada",
   queue_edit_empty: "Mensaje vacío — edición cancelada (quítela para eliminar)",
   queue_edit_unsupported: "Daemon demasiado antiguo para la edición en el sitio (queue_edit)",
+  queue_edit_truncated: "Vista previa truncada — demonio demasiado antiguo para releer el texto íntegro (queue_get)",
   queue_steer: "Dirigir dentro del turno en curso — vuelve a la cola si se rechaza",
   queue_steer_sent: "Sin turno en curso — entregado directamente",
   queue_steer_refused: "Steer rechazado — mensaje de vuelta en la cola",

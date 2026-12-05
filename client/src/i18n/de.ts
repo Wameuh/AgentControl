@@ -42,6 +42,7 @@ export const de: Record<Key, string> = {
   queue_edit_failed: "Warteschlangen-Eintrag existiert nicht mehr — Liste neu geladen",
   queue_edit_empty: "Leere Nachricht — Bearbeitung abgebrochen (zum Löschen entfernen)",
   queue_edit_unsupported: "Daemon zu alt für direkte Bearbeitung (queue_edit)",
+  queue_edit_truncated: "Vorschau gekürzt — Daemon zu alt für die vollständige Lesung (queue_get)",
   queue_steer: "In den laufenden Turn lenken — zurück in die Warteschlange, falls abgelehnt",
   queue_steer_sent: "Kein laufender Turn — direkt zugestellt",
   queue_steer_refused: "Steer abgelehnt — Nachricht zurück in der Warteschlange",

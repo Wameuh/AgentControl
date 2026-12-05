@@ -383,6 +383,7 @@ mod tests {
 
     fn ps(key: &str, kind: ParamKind, required: bool) -> ParamSpec {
         ParamSpec {
+            choice_set: None,
             key: key.into(),
             label: key.into(),
             description: None,

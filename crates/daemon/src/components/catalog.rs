@@ -119,6 +119,7 @@ const AGENTREVIEWER_REPO: &str = "Wameuh/AgentReviewer";
 /// provenance de l'install.
 fn install_spec_param(upstream: &str) -> ParamSpec {
     ParamSpec {
+        choice_set: None,
         key: "install_spec".into(),
         label: "Install source".into(),
         description: Some(
@@ -294,7 +295,7 @@ static CATALOG: LazyLock<Vec<CatalogEntry>> = LazyLock::new(|| {
             // du panneau Composants. Les requis manquants bloquent le
             // démarrage (« configuration requise ») et gèlent le rendu.
             params: vec![
-                ParamSpec {
+                ParamSpec { choice_set: None,
                     key: "repo".into(),
                     label: "GitHub repository".into(),
                     description: Some(
@@ -312,7 +313,7 @@ static CATALOG: LazyLock<Vec<CatalogEntry>> = LazyLock::new(|| {
                     open_enum: false,
                     group: None,
                 },
-                ParamSpec {
+                ParamSpec { choice_set: None,
                     key: "repo_dir".into(),
                     label: "Local clone".into(),
                     description: Some(
@@ -330,7 +331,7 @@ static CATALOG: LazyLock<Vec<CatalogEntry>> = LazyLock::new(|| {
                     open_enum: false,
                     group: None,
                 },
-                ParamSpec {
+                ParamSpec { choice_set: None,
                     key: "worktree_root".into(),
                     label: "Worktrees root".into(),
                     description: Some(
@@ -348,7 +349,7 @@ static CATALOG: LazyLock<Vec<CatalogEntry>> = LazyLock::new(|| {
                     open_enum: false,
                     group: None,
                 },
-                ParamSpec {
+                ParamSpec { choice_set: None,
                     key: "repos".into(),
                     label: "Additional repositories".into(),
                     description: Some(
@@ -372,7 +373,7 @@ static CATALOG: LazyLock<Vec<CatalogEntry>> = LazyLock::new(|| {
                     open_enum: false,
                     group: None,
                 },
-                ParamSpec {
+                ParamSpec { choice_set: None,
                     key: "trigger".into(),
                     label: "Trigger comment".into(),
                     description: Some("bare comment requesting a review".into()),
@@ -386,7 +387,7 @@ static CATALOG: LazyLock<Vec<CatalogEntry>> = LazyLock::new(|| {
                     open_enum: false,
                     group: None,
                 },
-                ParamSpec {
+                ParamSpec { choice_set: None,
                     key: "group".into(),
                     label: "Session group".into(),
                     description: Some("sidebar group assigned to reviews".into()),
@@ -400,7 +401,7 @@ static CATALOG: LazyLock<Vec<CatalogEntry>> = LazyLock::new(|| {
                     open_enum: false,
                     group: None,
                 },
-                ParamSpec {
+                ParamSpec { choice_set: None,
                     key: "max_parallel".into(),
                     label: "Parallel reviews".into(),
                     description: None,
@@ -414,7 +415,7 @@ static CATALOG: LazyLock<Vec<CatalogEntry>> = LazyLock::new(|| {
                     open_enum: false,
                     group: None,
                 },
-                ParamSpec {
+                ParamSpec { choice_set: None,
                     key: "review_timeout".into(),
                     label: "Per-review timeout".into(),
                     description: Some("max review duration (« 3h », « 90min »…)".into()),
@@ -428,7 +429,7 @@ static CATALOG: LazyLock<Vec<CatalogEntry>> = LazyLock::new(|| {
                     open_enum: false,
                     group: None,
                 },
-                ParamSpec {
+                ParamSpec { choice_set: None,
                     key: "keep_sessions".into(),
                     label: "Keep sessions".into(),
                     description: Some(
@@ -446,7 +447,7 @@ static CATALOG: LazyLock<Vec<CatalogEntry>> = LazyLock::new(|| {
                     open_enum: false,
                     group: None,
                 },
-                ParamSpec {
+                ParamSpec { choice_set: None,
                     key: "mode".into(),
                     label: "Spawn backend".into(),
                     description: Some(
@@ -464,7 +465,7 @@ static CATALOG: LazyLock<Vec<CatalogEntry>> = LazyLock::new(|| {
                     open_enum: false,
                     group: None,
                 },
-                ParamSpec {
+                ParamSpec { choice_set: None,
                     key: "daemon".into(),
                     label: "Daemon endpoint".into(),
                     description: Some(
@@ -482,7 +483,7 @@ static CATALOG: LazyLock<Vec<CatalogEntry>> = LazyLock::new(|| {
                     open_enum: false,
                     group: None,
                 },
-                ParamSpec {
+                ParamSpec { choice_set: None,
                     key: "agent.command".into(),
                     label: "Review agent".into(),
                     description: Some("executable/agent launched for the review".into()),
@@ -496,7 +497,7 @@ static CATALOG: LazyLock<Vec<CatalogEntry>> = LazyLock::new(|| {
                     open_enum: false,
                     group: None,
                 },
-                ParamSpec {
+                ParamSpec { choice_set: None,
                     key: "agent.profile".into(),
                     label: "Agent profile".into(),
                     description: Some(
@@ -514,7 +515,7 @@ static CATALOG: LazyLock<Vec<CatalogEntry>> = LazyLock::new(|| {
                     open_enum: false,
                     group: None,
                 },
-                ParamSpec {
+                ParamSpec { choice_set: None,
                     key: "agent.model".into(),
                     label: "Model".into(),
                     description: Some("free-form — model passed to the agent".into()),

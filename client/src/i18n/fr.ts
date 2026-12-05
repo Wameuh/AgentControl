@@ -41,6 +41,7 @@ export const fr: Record<Key, string> = {
   queue_edit_failed: "Entrée introuvable dans la file — liste rechargée",
   queue_edit_empty: "Message vide — édition annulée (retirez-la pour supprimer)",
   queue_edit_unsupported: "Démon trop ancien pour l'édition en place (queue_edit)",
+  queue_edit_truncated: "Aperçu tronqué — démon trop ancien pour relire le texte intégral (queue_get)",
   queue_steer: "Injecter dans le tour en cours — remis en file si refusé",
   queue_steer_sent: "Plus de tour en cours — livraison directe",
   queue_steer_refused: "Steer refusé — message remis en file",

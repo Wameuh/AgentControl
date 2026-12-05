@@ -143,8 +143,23 @@ export interface CompItem {
   description?: string;
   /** Provenance de la spec : "internal" | "components.toml". */
   source?: string;
-  /** Spec complète (command, env, healthcheck…), sérialisée telle quelle. */
+  /** Spec complète (command, env, healthcheck…), sérialisée telle quelle.
+   *  Absente des items allégés (proto ≥ COMPONENTS) — `has_params` /
+   *  `queries` la remplacent, le détail vient de `component_info`. */
   spec?: Record<string, unknown>;
+  /** Vrai si la spec déclare des params éditables (proto ≥ COMPONENTS —
+   *  remplace la lecture de `spec.params_schema` sur la liste). */
+  has_params?: boolean;
+  /** Noms des requêtes déclarées (`spec.queries` keys, proto ≥ COMPONENTS). */
+  queries?: string[];
+  /** Jeux de choix factorisés (proto ≥ COMPONENTS) : un param
+   *  `choice_set: "csN"` de `spec.params_schema` pioche
+   *  `choices`/`choice_labels` dans `choice_sets.csN` — les enums
+   *  dupliqués ne sont plus répétés par param. */
+  choice_sets?: Record<
+    string,
+    { choices?: string[]; choice_labels?: string[] }
+  >;
   status?: CompStatus;
   /** Instantané de l'orchestrateur natif — présent sur l'item
    *  `backlog-orchestrator` (status_json côté démon). `workspaces` =
@@ -306,6 +321,10 @@ export interface ParamSpec {
    *  sont rendus sous un titre (ex. orchestrateur : workers /
    *  pipeline / pr_reviews / general). Absent = flux continu. */
   group?: string | null;
+  /** Référence vers `choice_sets[id]` de l'item RPC (proto ≥
+   *  COMPONENTS) — factorisation des enums dupliqués ; le client
+   *  réinjecte choices/choice_labels avant usage. */
+  choice_set?: string | null;
 }
 
 /** Spec [[components]] de components.toml — lue et écrite telle quelle. */
@@ -372,7 +391,19 @@ export interface ComponentItem {
   description?: string | null;
   source?: string;
   catalog?: boolean;
-  spec: ComponentSpec;
+  /** Spec complète — absente des items `list_components` allégés
+   *  (proto ≥ COMPONENTS) : `has_params`/`queries` la remplacent et
+   *  `component_info` la fournit à la demande. */
+  spec?: ComponentSpec;
+  /** Proto ≥ COMPONENTS : la spec déclare des params éditables. */
+  has_params?: boolean;
+  /** Proto ≥ COMPONENTS : noms des requêtes déclarées. */
+  queries?: string[];
+  /** Proto ≥ COMPONENTS : jeux de choix factorisés — voir CompItem. */
+  choice_sets?: Record<
+    string,
+    { choices?: string[]; choice_labels?: string[] }
+  >;
   status: ComponentStatus;
   /** Vue plugin effective (spec.view_dir ou convention
    *  components/<name>/web/ côté démon) — bouton « ouvrir la vue ». */

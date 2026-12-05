@@ -800,6 +800,19 @@ pub const CLIENT_PROTO_FRAME_CAP: u32 = 1;
 /// d'avant la séparation).
 pub const CLIENT_PROTO_CATALOGS: u32 = 2;
 
+/// Niveau 3 : en plus des niveaux 1-2, le client connaît les formes
+/// allégées des RPC « composants » et la pagination de `model_costs`
+/// (#429 — frames > MAX_FRAME_BYTES) :
+/// - `list_components` ne porte plus `spec` par item (détail via
+///   `component_info`) mais `has_params`/`queries` ;
+/// - `component_info` déduplique les `choices`/`choice_labels`
+///   répétés des `params_schema` en `choice_sets` référencés par
+///   `params_schema[].choice_set` ;
+/// - `model_costs` pagine (`offset`/`limit` → `next_offset`).
+/// En dessous, le démon garde les formes historiques (frames larges —
+/// le plafond legacy s'applique aux clients sans proto).
+pub const CLIENT_PROTO_COMPONENTS: u32 = 3;
+
 /// Identité non sensible du client, transportée dans l'enveloppe
 /// `Request.client` : kind (`desktop`/`android`/`web`/`acctl`/…),
 /// version réellement buildée et plateforme/OS. Additive — les vieux
@@ -975,8 +988,21 @@ pub enum ReqKind {
     /// Coûts catalogue des modèles d'un profil agent (sonde provider
     /// type `devin models`, cache côté démon) — {"models": {id: {label,
     /// detail}}}. Map vide quand le provider n'expose pas de coût.
+    /// Pour les clients `proto >= CLIENT_PROTO_COMPONENTS` la réponse
+    /// est paginée : {"models": {…page…}, "next_offset": n|null,
+    /// "total": t} — les providers à catalogue large (1000+ modèles)
+    /// dépassaient le cap de frame (#429). En dessous, forme
+    /// historique non paginée.
     ModelCosts {
         agent: String,
+        /// Rang de départ dans la liste triée des modèles (pagination
+        /// proto ≥ CLIENT_PROTO_COMPONENTS — ignoré sinon).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        offset: Option<u64>,
+        /// Nombre max d'entrées par page (défaut côté démon — la page
+        /// est aussi bornée en octets sous MAX_FRAME_BYTES).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        limit: Option<u32>,
     },
     /// Catalogue complet des modèles d'un profil agent (clés
     /// `catalogue_cmd`/`model_override_cmd` de `[agents.*]`) —
@@ -1181,6 +1207,15 @@ pub enum ReqKind {
     /// aux retenues : file uniquement. Réponse {cleared, queue}.
     QueueClear {
         session: String,
+    },
+    /// Page d'une entrée de la file (#429) : `queue_list` sert des
+    /// aperçus bornés, mais `queue_edit` attend le texte INTÉGRAL —
+    /// le client pagine par `offset` (octet du texte source) jusqu'à
+    /// `next_offset: null`. Réponse {text, next_offset, total_bytes}.
+    QueueGet {
+        session: String,
+        index: u64,
+        offset: u64,
     },
     /// Page d'historique : les `limit` événements avant `before_seq`
     /// (before_seq absent ou 0 = depuis la fin), ou — si `after_seq` est
@@ -1917,6 +1952,7 @@ impl ReqKind {
             Self::QueuePromote { .. } => "queue_promote",
             Self::QueueSteer { .. } => "queue_steer",
             Self::QueueClear { .. } => "queue_clear",
+            Self::QueueGet { .. } => "queue_get",
             Self::Events { .. } => "events",
             Self::SearchEvents { .. } => "search_events",
             Self::FirstPost { .. } => "first_post",

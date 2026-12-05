@@ -30,7 +30,7 @@ import { themeRgb } from "../core/chrome";
 import { icon } from "../ui/icons";
 import { nav } from "../ui/nav";
 import { t, type Key } from "../i18n";
-import type { CompItem } from "../core/types";
+import type { CompItem, ComponentItem } from "../core/types";
 
 /** Nom canonique du composant file dans le catalogue embarqué —
  *  utilisé pour l'installation (recette upstream) et comme préférence
@@ -163,12 +163,15 @@ export class BacklogView {
   private metricsWin = localStorage.getItem("ac-bl-metrics-win") || "7d";
   private metricsOpen = localStorage.getItem("ac-bl-metrics-open") !== "0";
   private metricsRo: ResizeObserver | null = null;
-  /** Params orchestrateur lus dans `list_components` (spec.params de
-   *  l'item backlog-orchestrator = valeurs courtes `params_values`) —
-   *  alimentent les steppers max_workers / reviews PR. Reset au
+  /** Params orchestrateur lus via `component_info` (les items
+   *  allégés proto≥3 n'ont plus `spec.params` — la spec complète se
+   *  lit à la demande, cadencée ~20 s pour ne pas alourdir le poll)
+   *  — alimentent les steppers max_workers / reviews PR. Reset au
    *  changement de conn comme le reste de l'état par-démon. */
   private orchParams: Record<string, string> = {};
   private orchConn: string | null = null;
+  private orchInfoConn: string | null = null;
+  private orchInfoAt = 0;
   private orchCtlBusy = new Set<string>();
   private orchErr: string | null = null;
 
@@ -242,6 +245,8 @@ export class BacklogView {
     if (conn !== this.orchConn) {
       this.orchConn = conn;
       this.orchParams = {};
+      this.orchInfoConn = null;
+      this.orchInfoAt = 0;
       this.orchCtlBusy.clear();
       this.orchErr = null;
     }
@@ -270,8 +275,10 @@ export class BacklogView {
     // file (un spec components.toml tiers nomme librement sa section).
     // Le nom canonique prime en cas d'ambiguïté ; un `agentbacklog`
     // déclaré SANS la query conserve le diagnostic « noquery » (spec
-    // cassée) plutôt que « absent ».
+    // cassée) plutôt que « absent ». Deux formes d'item : allégée
+    // proto≥3 (`queries` = noms) et legacy (`spec.queries` record).
     const hasList = (c: CompItem) => {
+      if (c.queries) return c.queries.includes(QUERY);
       const q = (c.spec?.queries ?? {}) as Record<string, string[]>;
       return !!q[QUERY]?.length;
     };
@@ -284,10 +291,33 @@ export class BacklogView {
     // = composant file découvert + orchestrateur actif.
     const orchItem = comps.find((c) => c.name === ORCH_COMP);
     const orch = orchItem?.orchestrator;
-    this.orchParams = (orchItem?.spec?.params ?? {}) as Record<
-      string,
-      string
-    >;
+    if (orchItem?.spec) {
+      // Vieux démon : spec embarquée dans la liste.
+      this.orchParams = (orchItem.spec.params ?? {}) as Record<
+        string,
+        string
+      >;
+    } else if (
+      orchItem &&
+      (this.orchInfoConn !== conn || Date.now() - this.orchInfoAt > 20_000)
+    ) {
+      // Item allégé : params via component_info, cadencé (~20 s) —
+      // le poll 4 s ne paie pas une spec de ~30 Ko à chaque tick.
+      this.orchInfoConn = conn;
+      this.orchInfoAt = Date.now();
+      void callBg<ComponentItem>("component_info", {
+        name: ORCH_COMP,
+        conn,
+      })
+        .then((info) => {
+          this.orchParams = (info?.spec?.params ?? {}) as Record<
+            string,
+            string
+          >;
+          this.render();
+        })
+        .catch(() => {});
+    }
     this.mgrWs =
       comp && orch?.enabled
         ? (orch.workspaces ?? [])
@@ -305,8 +335,7 @@ export class BacklogView {
       this.render();
       return;
     }
-    const qs = (comp.spec?.queries ?? {}) as Record<string, string[]>;
-    if (!qs[QUERY]?.length) {
+    if (!hasList(comp)) {
       this.state = { kind: "noquery" };
       this.render();
       return;

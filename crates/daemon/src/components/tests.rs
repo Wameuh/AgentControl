@@ -70,6 +70,7 @@ fn champs_scelles_detectes() {
     cur.params
         .insert("repo".into(), "Wameuh/AgentReviewer".into());
     cur.params_schema.push(proto::ParamSpec {
+        choice_set: None,
         key: "repo".into(),
         label: "Repo".into(),
         description: None,
@@ -98,4 +99,59 @@ fn champs_scelles_detectes() {
     assert!(forged.render.is_some());
     assert_eq!(forged.params_schema.len(), 1);
     assert!(sealed_fields_changed(&forged, &cur).is_empty());
+}
+
+fn enum_param(key: &str, choices: &[String], labels: &[String]) -> proto::ParamSpec {
+    proto::ParamSpec {
+        key: key.into(),
+        label: key.into(),
+        description: None,
+        required: false,
+        kind: proto::ParamKind::Enum,
+        default: None,
+        secret: false,
+        validation: None,
+        choices: choices.to_vec(),
+        choice_labels: labels.to_vec(),
+        open_enum: false,
+        group: None,
+        choice_set: None,
+    }
+}
+
+/// #429 : les enums `choices`/`choice_labels` strictement identiques
+/// portés par ≥2 params sont factorisés en `choice_sets` — le schéma
+/// orchestrateur dupliquait ~12 fois les mêmes listes (~50 Ko → ~5 Ko).
+/// Un enum unique ou divergent reste à plat.
+#[test]
+fn choice_sets_factorisent_les_enums_dupliques() {
+    let choices: Vec<String> = (0..60).map(|i| format!("model-{i}")).collect();
+    let labels: Vec<String> = (0..60).map(|i| format!("Modèle {i}")).collect();
+    let other: Vec<String> = vec!["x".into(), "y".into()];
+    let mut spec = base_spec();
+    spec.params_schema = vec![
+        enum_param("a", &choices, &labels),
+        enum_param("b", &choices, &labels),
+        enum_param("c", &choices, &labels),
+        enum_param("d", &other, &[]),
+    ];
+    let sets = share_spec_choices(&mut spec);
+    // Un seul set pour les trois params identiques ; « d » intact.
+    assert_eq!(sets.as_object().unwrap().len(), 1);
+    assert_eq!(sets["cs0"]["choices"].as_array().unwrap().len(), 60);
+    assert_eq!(sets["cs0"]["choice_labels"].as_array().unwrap().len(), 60);
+    for p in &spec.params_schema[..3] {
+        assert_eq!(p.choice_set.as_deref(), Some("cs0"));
+        assert!(p.choices.is_empty() && p.choice_labels.is_empty());
+    }
+    assert!(spec.params_schema[3].choice_set.is_none());
+    assert_eq!(spec.params_schema[3].choices, other);
+    // Rien à factoriser → objet vide (item_json_opt n'émet pas la clé).
+    let mut solo = base_spec();
+    solo.params_schema = vec![enum_param("a", &choices, &labels)];
+    assert!(share_spec_choices(&mut solo)
+        .as_object()
+        .unwrap()
+        .is_empty());
+    assert!(solo.params_schema[0].choice_set.is_none());
 }

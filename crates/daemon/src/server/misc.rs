@@ -62,6 +62,9 @@ impl Daemon {
             // Idem pour QueueClear (bouton « tout vider » de
             // l'en-tête du panneau file — drain atomique).
             "queue_clear": true,
+            // Idem pour QueueGet (relecture intégrale d'une entrée
+            // de file tronquée dans l'aperçu — #429).
+            "queue_get": true,
             // Idem pour ReqKind::ModelCosts (suffixes de prix
             // des selects de modèles — costs.rs).
             "model_costs": true,
@@ -285,14 +288,27 @@ impl Daemon {
     /// `ModelCosts` : {"models": {<id>: {label, detail}}} — map vide
     /// quand le profil n'a pas de source de coût (provider inconnu,
     /// sonde en échec). La sonde tourne hors du chemin async.
-    pub(super) async fn h_model_costs(self: &Arc<Self>, agent: String) -> Result<Value> {
+    /// Proto ≥ CLIENT_PROTO_COMPONENTS : réponse paginée
+    /// {models, next_offset, total} — un catalogue large (1000+
+    /// modèles, ~200 Ko) dépassait le cap de frame (#429) ; les
+    /// anciens proto gardent la map complète (plafond legacy).
+    pub(super) async fn h_model_costs(
+        self: &Arc<Self>,
+        agent: String,
+        offset: Option<u64>,
+        limit: Option<u32>,
+        proto: Option<u32>,
+    ) -> Result<Value> {
         let command = self
             .agent_profile(&agent)
             .await
             .map(|p| effective_command(&p.commands).to_vec())
             .ok_or_else(|| anyhow::anyhow!("unknown agent: {agent}"))?;
         let costs = self.model_costs.get(&agent, &command).await;
-        Ok(json!({ "models": costs }))
+        if proto.unwrap_or(0) < proto::CLIENT_PROTO_COMPONENTS {
+            return Ok(json!({ "models": costs }));
+        }
+        Ok(crate::costs::page_costs(&costs, offset, limit))
     }
 
     /// `RefreshAgentCaps` : sonde les capacités d'un profil par un

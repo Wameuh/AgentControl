@@ -1943,10 +1943,25 @@ export class ChatView {
     const l = this.pendingEchoes.get(sid);
     if (!l) return;
     const norm = this.normEcho(text);
+    let matched = false;
     for (let i = l.length - 1; i >= 0; i--) {
       if (this.normEcho(l[i].text) !== norm) continue;
       l[i].node?.remove();
       l.splice(i, 1);
+      matched = true;
+    }
+    // Aperçu de file tronqué (#429) : queue_drop reçoit le texte
+    // affiché, préfixe de l'écho pending (texte intégral) terminé par
+    // « … » — sans ce repli l'écho orphelin ne serait jamais soldé.
+    if (!matched && norm.endsWith("…")) {
+      const prefix = norm.slice(0, -1);
+      if (prefix.trim().length >= 8) {
+        for (let i = l.length - 1; i >= 0; i--) {
+          if (!this.normEcho(l[i].text).startsWith(prefix)) continue;
+          l[i].node?.remove();
+          l.splice(i, 1);
+        }
+      }
     }
     if (!l.length) this.pendingEchoes.delete(sid);
   }

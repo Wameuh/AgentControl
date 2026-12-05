@@ -555,7 +555,18 @@ impl Daemon {
         )
     }
 
-    pub(super) async fn h_pr_list(self: &Arc<Self>, session: Option<String>) -> Result<Value> {
+    /// Variante historique non paginée — même garde-fou que
+    /// `h_list_sessions` (#429) : les clients cap-frame
+    /// (proto ≥ FRAME_CAP) qui l'appellent malgré `pr_list_page`
+    /// reçoivent une erreur explicite pointant la variante paginée
+    /// quand le registre dépasse ~60 Kio — jamais une frame > cap.
+    /// Les clients legacy (proto absent) gardent la liste complète
+    /// (plafond 8 Mio).
+    pub(super) async fn h_pr_list(
+        self: &Arc<Self>,
+        session: Option<String>,
+        proto: Option<u32>,
+    ) -> Result<Value> {
         let mut v = self.prs.list();
         if let Some(sid) = session {
             v.retain(|e| e.session == sid);
@@ -570,6 +581,16 @@ impl Daemon {
         let mut out = Vec::with_capacity(v.len());
         for e in &v {
             out.push(Self::pr_entry_json(e, &reviews, &requests)?);
+        }
+        if proto.unwrap_or(0) >= proto::CLIENT_PROTO_FRAME_CAP {
+            let size = serde_json::to_string(&out)?.len();
+            // 60 Kio : sous MAX_FRAME_BYTES avec l'enveloppe.
+            if size > 60 * 1024 {
+                anyhow::bail!(
+                    "pr_list too large ({size} o, {} entries) — use pr_list_page",
+                    out.len()
+                );
+            }
         }
         Ok(json!(out))
     }

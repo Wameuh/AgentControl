@@ -1116,11 +1116,15 @@ impl Daemon {
             ReqKind::AuthAgentInput { auth, input } => self.h_auth_agent_input(auth, input).await,
             ReqKind::AuthAgentGet { auth } => self.h_auth_agent_get(auth).await,
             ReqKind::AuthAgentCancel { auth } => self.h_auth_agent_cancel(auth).await,
-            ReqKind::ModelCosts { agent } => self.h_model_costs(agent).await,
+            ReqKind::ModelCosts {
+                agent,
+                offset,
+                limit,
+            } => self.h_model_costs(agent, offset, limit, proto).await,
             ReqKind::RefreshAgentCaps { agent } => self.h_refresh_agent_caps(agent).await,
             ReqKind::InstallAgentAdapter { agent } => self.h_install_agent_adapter(agent).await,
             ReqKind::ModelCatalog { agent } => self.h_model_catalog(agent).await,
-            ReqKind::ListSessions => self.h_list_sessions().await,
+            ReqKind::ListSessions => self.h_list_sessions(proto).await,
             ReqKind::ListSessionsPage { limit, offset } => {
                 self.h_list_sessions_page(limit, offset).await
             }
@@ -1245,6 +1249,11 @@ impl Daemon {
             ReqKind::QueuePromote { session, index } => self.h_queue_promote(session, index).await,
             ReqKind::QueueSteer { session, index } => self.h_queue_steer(session, index).await,
             ReqKind::QueueClear { session } => self.h_queue_clear(session).await,
+            ReqKind::QueueGet {
+                session,
+                index,
+                offset,
+            } => self.h_queue_get(session, index, offset).await,
             ReqKind::Cancel { session } => self.h_cancel(session).await,
             ReqKind::SessionInfo { session } => self.h_session_info(session, proto).await,
             ReqKind::SessionCatalogs { session } => self.h_session_catalogs(session).await,
@@ -1280,7 +1289,7 @@ impl Daemon {
             }
             ReqKind::DeleteSession { session } => self.h_delete_session(session).await,
             ReqKind::KillSession { session } => self.h_kill_session(session).await,
-            ReqKind::PrList { session } => self.h_pr_list(session).await,
+            ReqKind::PrList { session } => self.h_pr_list(session, proto).await,
             ReqKind::PrListPage {
                 session,
                 limit,
@@ -1321,8 +1330,8 @@ impl Daemon {
             } => self.h_pr_untrack(repo, pr, forge, host, change_id).await,
             ReqKind::ForgeList {} => self.h_forge_list().await,
             ReqKind::PrSync {} => self.h_pr_sync().await,
-            ReqKind::ListComponents => self.h_list_components().await,
-            ReqKind::ComponentInfo { name } => self.h_component_info(name).await,
+            ReqKind::ListComponents => self.h_list_components(proto).await,
+            ReqKind::ComponentInfo { name } => self.h_component_info(name, proto).await,
             ReqKind::ComponentStart { name } => self.h_component_start(name).await,
             ReqKind::ComponentStop { name } => self.h_component_stop(name).await,
             ReqKind::ComponentRestart { name } => self.h_component_restart(name).await,

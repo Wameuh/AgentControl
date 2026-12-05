@@ -97,6 +97,7 @@ const KEYS: &[&str] = &[
 
 fn ps(key: &str, label: &str, desc: &str, kind: ParamKind, default: Option<&str>) -> ParamSpec {
     ParamSpec {
+        choice_set: None,
         key: key.into(),
         label: label.into(),
         description: Some(desc.into()),
