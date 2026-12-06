@@ -17,9 +17,11 @@ import type { ComponentItem, ParamSpec } from "../core/types";
 import { orchParamText } from "./orch-params-i18n";
 import {
   ParamField,
+  isCapParam,
   paramBool,
   secLabel,
   validateParam,
+  type CapHooks,
   type PoolFactory,
 } from "./params-form";
 
@@ -41,8 +43,11 @@ export interface ParamsViewDeps {
   connParam: () => string | undefined;
   /** Widget équipe (`worker_pool`) fourni par le panneau Composants. */
   pool: PoolFactory;
-  /** Caps des profils pour le widget équipe (une fois par ouverture). */
+  /** Caps des profils pour le widget équipe et les datalists
+   *  modèle/effort/mode (une fois par ouverture). */
   loadPool: () => Promise<void>;
+  /** Suggestions datalist des params spawn caps (profils agents). */
+  caps?: CapHooks;
   /** Ligne d'état du composant (pid, uptime, santé). */
   statusLine: (it: ComponentItem) => string;
   /** Après application : item rafraîchi (nouvelle base de comparaison). */
@@ -100,7 +105,8 @@ export class ParamsView {
       this.adv = false;
     }
     this.item = it;
-    if (schema.some((p) => p.key === "worker_pool")) await this.deps.loadPool();
+    if (schema.some((p) => p.key === "worker_pool" || isCapParam(p)))
+      await this.deps.loadPool();
     this.render(schema, it.spec?.params ?? {}, keepUi);
   }
 
@@ -124,6 +130,9 @@ export class ParamsView {
       ? (host.querySelector<HTMLInputElement>(".pv-filter input")?.value ?? "")
       : "";
     host.innerHTML = "";
+    // Les datalists « caps » vivent dans document.body — libérées
+    // avant de rebâtir les champs (réouverture post-apply, keepUi).
+    for (const r of this.rows) r.f.dispose();
     this.rows = [];
     const groups = [...new Set(schema.map((p) => p.group ?? ""))];
     if (!groups.includes(this.tab)) this.tab = groups[0] ?? "";
@@ -217,6 +226,7 @@ export class ParamsView {
     for (const ps of schema) {
       const f = new ParamField(ps, current, {
         pool: this.deps.pool,
+        caps: this.deps.caps,
         choiceLabel: choiceLabel(ps.key),
         boolClass: "s-sw",
       });
@@ -256,6 +266,30 @@ export class ParamsView {
       this.rows.push(r);
       f.onInput(() => this.syncRow(r));
       this.syncRow(r, false);
+    }
+    // Champs « caps » (modèle/effort/mode) : datalist des caps du
+    // profil que le rôle spawne + placeholder « → valeur héritée ».
+    // Un `*_agent` (ou une valeur globale `model`/`thought_level`)
+    // modifié repeuple les dépendants — même re-peuplement que les
+    // lignes worker_pool.
+    const vals = () =>
+      Object.fromEntries(
+        this.rows.map((r) => [
+          r.f.ps.key,
+          r.f.ps.kind === "bool"
+            ? (r.f.el as HTMLInputElement).checked
+              ? "true"
+              : "false"
+            : r.f.el.value,
+        ]),
+      );
+    const refill = () => {
+      for (const r of this.rows) r.f.fillCaps(vals);
+    };
+    for (const r of this.rows) {
+      r.f.fillCaps(vals);
+      if (r.f.isCap || this.deps.caps?.isProfile(r.f.ps.key))
+        r.f.onInput(refill);
     }
     this.applyFilter();
     this.syncDiff();
@@ -411,6 +445,7 @@ export class ParamsView {
   /** Vue refermée par le panneau (fermeture / autre sous-vue). */
   reset() {
     this.item = null;
+    for (const r of this.rows) r.f.dispose();
     this.rows = [];
     this.host().innerHTML = "";
   }

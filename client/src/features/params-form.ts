@@ -105,6 +105,48 @@ const isLongText = (ps: ParamSpec) =>
 
 export type ParamInput = HTMLInputElement | HTMLSelectElement | HTMLTextAreaElement;
 
+/** Option d'une datalist « caps » (valeur + libellé affiché). */
+export interface CapOption {
+  v: string;
+  n: string;
+}
+
+/** Hooks « caps agent » : suggestions modèle/effort/mode par profil —
+ *  fournis par le panneau Composants (caps `list_agents` + catalogue,
+ *  même source que le widget worker_pool). */
+export interface CapHooks {
+  /** Options pour `key` — `vals` lit les valeurs courantes des champs
+   *  frères (profils `*_agent` inclus), `refill` est à rappeler quand
+   *  une source async arrive (catalogue modèle). Vide → texte libre
+   *  sans suggestions. */
+  opts(
+    key: string,
+    vals: () => Record<string, string>,
+    refill: () => void,
+  ): CapOption[];
+  /** `key` choisit le profil agent (`agent`, `*_agent`) — sa
+   *  modification repeuple les datalists et les placeholders
+   *  d'héritage des champs dépendants. */
+  isProfile(key: string): boolean;
+  /** Valeur effective héritée quand le champ est vide (affichée en
+   *  placeholder « → X ») — null = rien à signaler. */
+  inherit?(key: string, vals: () => Record<string, string>): string | null;
+}
+
+let capDlUid = 0;
+
+/** Param « spawn caps » : modèle/effort/mode d'un rôle — texte libre
+ *  ou enum OUVERTE (listes dynamiques du démon). Les enums fermées
+ *  (`review_trigger_mode`…) et les autres kinds ne sont pas concernées. */
+export function isCapParam(ps: ParamSpec): boolean {
+  if (ps.secret === true) return false;
+  if (ps.kind !== "string" && !(ps.kind === "enum" && ps.open_enum === true))
+    return false;
+  return (
+    ps.key === "thought_level" || /(^|_)(model|effort|mode)$/.test(ps.key)
+  );
+}
+
 /** Éditeur riche d'un param (widget équipe `worker_pool`) : la valeur
  *  canonique vit dans `hidden`, qui émet `change` à chaque modification. */
 export type PoolFactory = (
@@ -114,6 +156,10 @@ export type PoolFactory = (
 
 export interface FieldOpts {
   pool?: PoolFactory;
+  /** Suggestions datalist des params modèle/effort/mode (caps des
+   *  profils agents) — absent = rendu historique (select enum /
+   *  input texte). */
+  caps?: CapHooks;
   /** Libellé affiché d'une valeur d'enum (traductions côté client). */
   choiceLabel?: (value: string) => string | undefined;
   /** Classe des cases booléennes (interrupteur de la vue pleine page). */
@@ -131,6 +177,11 @@ export class ParamField {
   el!: ParamInput;
   control!: HTMLElement;
   private listeners: (() => void)[] = [];
+  /** Datalist « caps » du champ (input modèle/effort/mode) — vit dans
+   *  document.body comme celles du widget worker_pool, libérée par
+   *  `dispose()` à la fermeture du formulaire. */
+  private dl: HTMLDataListElement | null = null;
+  private capInp: HTMLInputElement | null = null;
 
   constructor(
     readonly ps: ParamSpec,
@@ -160,6 +211,24 @@ export class ParamField {
       const w = this.opts.pool(raw, ps);
       el = w.hidden;
       this.control = w.wrap;
+    } else if (isCapParam(ps) && this.opts.caps) {
+      // Modèle/effort/mode : input + datalist des caps du profil que
+      // le rôle spawne (rempli par `fillCaps`) — texte libre conservé,
+      // y compris pour une enum ouverte du démon (le select fermait la
+      // saisie aux seules valeurs annoncées).
+      const inp = document.createElement("input");
+      inp.type = "text";
+      inp.autocomplete = "off";
+      inp.spellcheck = false;
+      inp.value = raw;
+      const dl = document.createElement("datalist");
+      dl.id = `pf-cap-${capDlUid++}`;
+      document.body.appendChild(dl);
+      inp.setAttribute("list", dl.id);
+      el = inp;
+      this.control = inp;
+      this.dl = dl;
+      this.capInp = inp;
     } else if (ps.kind === "enum") {
       const sel = document.createElement("select");
       const opts = ps.choices ?? [];
@@ -244,6 +313,48 @@ export class ParamField {
 
   onInput(f: () => void) {
     this.listeners.push(f);
+  }
+
+  /** Vrai si le champ est un input+datalist « caps » (spawn
+   *  modèle/effort/mode). */
+  get isCap(): boolean {
+    return this.dl !== null;
+  }
+
+  /** (Re)remplit la datalist et le placeholder d'héritage — `vals`
+   *  lit les valeurs courantes des champs frères (les `*_agent`
+   *  déterminent le profil dont les caps suggèrent les valeurs). */
+  fillCaps(vals: () => Record<string, string>) {
+    if (!this.dl || !this.opts.caps) return;
+    const refill = () => this.fillCaps(vals);
+    this.dl.innerHTML = "";
+    for (const o of this.opts.caps.opts(this.ps.key, vals, refill)) {
+      const opt = document.createElement("option");
+      opt.value = o.v;
+      opt.label = o.n;
+      this.dl.appendChild(opt);
+    }
+    // Valeur saisie hors vocabulaire : proposée telle quelle (le
+    // « (?) » de l'ancienne enum ouverte) — le texte libre reste roi.
+    const cur = this.capInp?.value.trim() ?? "";
+    if (cur && ![...this.dl.options].some((o) => o.value === cur)) {
+      const opt = document.createElement("option");
+      opt.value = cur;
+      opt.label = `${cur} (?)`;
+      this.dl.appendChild(opt);
+    }
+    if (this.capInp) {
+      const inh = this.opts.caps.inherit?.(this.ps.key, vals) ?? null;
+      this.capInp.placeholder = inh ? `→ ${inh}` : "";
+    }
+  }
+
+  /** Libère la datalist (rattachée à document.body) — fermeture du
+   *  formulaire ou re-rendu de la vue. */
+  dispose() {
+    this.dl?.remove();
+    this.dl = null;
+    this.capInp = null;
   }
 }
 
