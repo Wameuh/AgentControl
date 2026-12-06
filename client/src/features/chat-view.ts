@@ -43,6 +43,7 @@ import { SessionPrefetch } from "./session-prefetch";
 const MAX_RENDERED = 400;
 const PAGE = 50; // paquets au scroll
 const INITIAL_PAGE = 200; // base d'historique à l'ouverture
+const WINDOW_FILLS = 10; // pages max pour reconstituer la fenêtre initiale
 const JUMP_BEFORE = 40; // contexte rendu avant un résultat de recherche
 const JUMP_AFTER = 40; // … et après
 // Fenêtre de rattrapage du subscribe — doit matcher SUBSCRIBE_REPLAY_MAX
@@ -721,12 +722,9 @@ export class ChatView {
         }
         this.scrollBottom();
       } else {
-        let page = { events: [] as AcEvent[], last_seq: 0 };
+        let chunks: AcEvent[][] = [];
         try {
-          page = await callBg<{ events: AcEvent[]; last_seq: number }>("events", {
-            session: id,
-            limit: INITIAL_PAGE,
-          });
+          ({ chunks } = await this.historyChunks(id, connHint));
         } catch (e) {
           // Transitoire → silence : la page vide rabat afterSeq sur la
           // fenêtre de fin et le subscribe rejoue le trou.
@@ -734,11 +732,16 @@ export class ChatView {
         }
         if (stale()) return;
         this.showConvLoading(false);
-        for (const ev of page.events) this.appendEvent(ev, false);
+        // chunks[0] = suffixe le plus proche de la fin (rendu en queue) ;
+        // les suivants, plus anciens, sont prependés au-dessus dans
+        // l'ordre — prependEvents ré-ancre sur children[1] à chaque appel.
+        const head = chunks.shift() ?? [];
+        for (const ev of head) this.appendEvent(ev, false);
+        for (const chunk of chunks) this.prependEvents(chunk);
         // Page vide (échec events ou journal vide) : partir de la fin de la
         // fenêtre plutôt que 0 — un subscribe(0) resterait rejoué intégral.
-        afterSeq = page.events.length
-          ? page.events[page.events.length - 1].seq
+        afterSeq = head.length
+          ? head[head.length - 1].seq
           : Math.max(0, info.last_seq - REPLAY_WINDOW);
         this.scrollBottom();
       }
@@ -2052,38 +2055,73 @@ export class ChatView {
     return s.bottom > r.top && s.top < r.bottom;
   }
 
+  /** Fenêtre d'historique bornée : la borne OCTETS du démon (#415)
+   *  tronque chaque page (`more`) — une queue de gros events (catalogues
+   *  de modèles, diffs, sorties) peut renvoyer une poignée d'events pour
+   *  une demande de INITIAL_PAGE. Sans repli, la fenêtre initiale tient
+   *  en quelques nœuds, ne déborde pas et le scroll-up n'a plus de prise
+   *  (sentinelle jamais visible). On pagine donc vers l'arrière jusqu'à
+   *  fenêtre remplie ou tête du journal — borné à WINDOW_FILLS appels.
+   *  `chunks` = pages du plus récent au plus ancien ; `head` = tête du
+   *  journal atteinte (page courte sans troncuration, ou page vide). */
+  private async historyChunks(sid: string, conn: string, beforeSeq?: number) {
+    const chunks: AcEvent[][] = [];
+    let cursor = beforeSeq;
+    let fetched = 0;
+    let head = false;
+    for (let guard = 0; guard < WINDOW_FILLS && fetched < INITIAL_PAGE; guard++) {
+      const page = await callBg<{ events: AcEvent[]; more?: boolean }>("events", {
+        session: sid,
+        // conn absente/vide → callBg injecte la conn affichée (comportement
+        // historique de l'appel initial, qui ne la précisait pas).
+        ...(conn ? { conn } : {}),
+        ...(cursor != null ? { before_seq: cursor } : {}),
+        limit: INITIAL_PAGE,
+      });
+      if (!page.events.length) {
+        head = true;
+        break;
+      }
+      chunks.push(page.events);
+      fetched += page.events.length;
+      if (page.events.length < INITIAL_PAGE && !page.more) {
+        head = true;
+        break;
+      }
+      cursor = page.events[0].seq; // avant_seq exclusif → pas de doublon
+    }
+    return { chunks, head };
+  }
+
   /** Complète la fenêtre d'historique derrière une queue préfetchée :
    *  `before_seq` = premier seq rendu, limite INITIAL_PAGE — mêmes
    *  bornes que le chargement sans cache, mais sans bloquer le subscribe
    *  ni masquer la queue déjà affichée. */
-  private fillInitialBefore(id: string, beforeSeq: number, conn: string, openSeq: number) {
+  private async fillInitialBefore(id: string, beforeSeq: number, conn: string, openSeq: number) {
     const sid = id;
     const os = openSeq;
     const js = this.jumpSeq;
     const ls = ++this.loadSeq;
     this.loadingPage = true;
-    void callBg<{ events: AcEvent[]; more?: boolean }>("events", {
-      session: sid,
-      conn,
-      before_seq: beforeSeq,
-      limit: INITIAL_PAGE,
-    })
-      .then((page) => {
-        if (app.current?.id !== sid || os !== this.openSeq || js !== this.jumpSeq) return;
-        this.prependEvents(page.events);
-        if (page.events.length < INITIAL_PAGE && !page.more) this.hasMoreHistory = false;
-      })
-      .catch((e) => bgErr("events", e, conn))
-      .finally(() => {
-        if (ls !== this.loadSeq) return;
-        this.loadingPage = false;
-        this.showHistLoading(false);
-        // La sentinelle est restée visible pendant le remplissage
-        // (scroll-up anticipé) — ou le fill est devenu périmé au profit
-        // d'une autre session : reprendre la pagination là où elle
-        // s'était arrêtée sur le flag loadingPage.
-        if (this.hasMoreHistory && this.sentinelVisible()) void this.loadOlderPages();
-      });
+    try {
+      const { chunks, head } = await this.historyChunks(sid, conn, beforeSeq);
+      if (app.current?.id !== sid || os !== this.openSeq || js !== this.jumpSeq) return;
+      // Du plus récent au plus ancien : chaque prepend se hisse au-dessus
+      // du précédent (ancre children[1]) — l'ordre chronologique tient.
+      for (const chunk of chunks) this.prependEvents(chunk);
+      if (head) this.hasMoreHistory = false;
+    } catch (e) {
+      bgErr("events", e, conn);
+    } finally {
+      if (ls !== this.loadSeq) return;
+      this.loadingPage = false;
+      this.showHistLoading(false);
+      // La sentinelle est restée visible pendant le remplissage
+      // (scroll-up anticipé) — ou le fill est devenu périmé au profit
+      // d'une autre session : reprendre la pagination là où elle
+      // s'était arrêtée sur le flag loadingPage.
+      if (this.hasMoreHistory && this.sentinelVisible()) void this.loadOlderPages();
+    }
   }
 
   /** Charge les pages anciennes tant que la sentinelle reste visible.
