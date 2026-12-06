@@ -7,7 +7,8 @@
 
 import { invoke } from "../core/bridge";
 import { $, copyText, esc, showErr } from "../core/dom";
-import { fmtTok } from "../core/format";
+import { expandImgPh, fmtDur, fmtTok } from "../core/format";
+import { flinkAbsPath, flinkRelPath } from "../core/paths";
 import { bgErr, call, callBg, connOp } from "../core/rpc";
 import { app } from "../core/state";
 import type { AcEvent, SessionMeta } from "../core/types";
@@ -16,23 +17,33 @@ import { t } from "../i18n";
 import { icon, type IconName } from "../ui/icons";
 import { hideMenu, menuBtn, placeMenu } from "../ui/ctxmenu";
 import { nav } from "../ui/nav";
+import { isAndroid } from "../core/chrome";
+import { msgMenuItems, openMsgCtx } from "../mobile/msg-actions";
 import {
   fillEfforts,
   fillThoughtLevels,
+  groupModelOpts,
   joinModel,
+  modelLabel,
   modelTransition,
   rememberedEffort,
   splitModel,
   thoughtLevelOpt,
 } from "./modelbar";
+import { sessionBypass } from "./bypass";
 import { costFor, ensureCosts } from "./modelcosts";
 import { notifications } from "./notifications";
 import { catalogFor, ensureCatalog } from "./modelcatalog";
-import type { EventRenderer } from "./event-renderers";
+import { sessionDisplayTitle, sessionStateLabel } from "./status";
+import type { EventRenderer, SysRun } from "./event-renderers";
+import { probeDomFlush, telemetryActive } from "./telemetry";
+import { TailCache } from "./tail-cache";
+import { SessionPrefetch } from "./session-prefetch";
 
 const MAX_RENDERED = 400;
 const PAGE = 50; // paquets au scroll
 const INITIAL_PAGE = 200; // base d'historique à l'ouverture
+const WINDOW_FILLS = 10; // pages max pour reconstituer la fenêtre initiale
 const JUMP_BEFORE = 40; // contexte rendu avant un résultat de recherche
 const JUMP_AFTER = 40; // … et après
 // Fenêtre de rattrapage du subscribe — doit matcher SUBSCRIBE_REPLAY_MAX
@@ -41,8 +52,6 @@ const JUMP_AFTER = 40; // … et après
 const REPLAY_WINDOW = 500;
 const CACHE_TTL = 10 * 60_000;
 const CACHE_MAX = 6;
-const TAIL_KEEP = 50; // derniers events gardés par session
-const TAIL_MAX = 12; // sessions distinctes gardées (LRU)
 
 // Cache mémoire des conversations : le DOM détaché + l'état de rendu sont
 // conservés à la sortie d'une session → réaffichage instantané au retour,
@@ -57,24 +66,50 @@ interface ConvCache {
   toolBlocks: Map<string, HTMLElement>;
   pendingToolUpdates: Map<string, AcEvent[]>;
   answered: Set<string>;
+  pending: Set<string>;
   lastText: { thought: boolean; norm: string; el: HTMLElement } | null;
   userMsgs: number;
   headSeen: boolean;
+  /** Run de syslines replié ouvert à la queue du fil (null sinon). */
+  sysRun: SysRun | null;
   /** Seqs des events actuellement rendus — dédup anti-double-push. */
   renderedSeqs: Set<number>;
   minRendered: number;
   renderedCount: number;
   hasMoreHistory: boolean;
   /** Vue ancrée en plein journal (saut de recherche) : du contenu plus
-   *  récent existe après le dernier seq rendu. */
+   *  récent existe après le dernier seq rendu. En vue ancrée le
+   *  sticky-bottom est INERTE : l'utilisateur y navigue explicitement,
+   *  les events live sont tamponnés (pendingLive) et ⇥ ramène au
+   *  présent — le retour au bas réarme le stick (scrollBottom). */
   hasMoreNewer: boolean;
   /** Events live tamponnés pendant que la vue est ancrée. */
   pendingLive: AcEvent[];
   unseenBelow: number;
   lastSeq: number;
   scrollTop: number;
+  /** « Stuck » au moment du stash : l'utilisateur était collé en bas —
+   *  la restauration réépingle (et guérit l'écart de croissance async). */
   atBottom: boolean;
   ts: number;
+}
+
+/** Écho optimiste d'un envoi (composer.sendInput) : le RPC `send`
+ *  n'enfile que le prompt — le user_message du journal n'arrive
+ *  qu'à la livraison (file d'attente, réveil, steer). Le client affiche
+ *  une bulle « pending » dès l'Enter, réconciliée à l'arrivée du vrai
+ *  event. Par session : l'écho reste attaché au journal émetteur même
+ *  si l'utilisateur change de session entre-temps (son nœud voyage
+ *  avec le fragment de conversation, ou est recréé à la réouverture). */
+interface EchoPending {
+  id: number;
+  text: string;
+  steer: boolean;
+  /** maxRendered au moment de l'envoi : borne la réconciliation —
+   *  un replay d'historique (seq ≤ afterSeq) ne doit pas consommer
+   *  l'écho. */
+  afterSeq: number;
+  node: HTMLElement | null;
 }
 
 export class ChatView {
@@ -85,12 +120,11 @@ export class ChatView {
 
   private openSeq = 0;
   private convCache = new Map<string, ConvCache>();
-  // Queue brute des N derniers events par session — filet de secours du
-  // stash DOM : expiré/évincé → la réouverture réaffiche la queue
-  // instantanément, puis subscribe(after_seq) rejoue le trou borné. Les
-  // pushes n'arrivent que pour la session ouverte → seules les sessions
-  // visitées remplissent leur queue.
-  private tailCache = new Map<string, { conn: string; evs: AcEvent[]; nativeId?: string }>();
+  // Queue brute des derniers events par session — alimentée par le rendu
+  // live ET par le prefetch d'arrière-plan (sessions jamais visitées
+  // comprises, #419) ; voir tail-cache.ts.
+  private tails = new TailCache();
+  private prefetch = new SessionPrefetch(this.tails);
   private minRendered = Number.MAX_SAFE_INTEGER;
   private maxRendered = 0;
   private renderedCount = 0;
@@ -99,6 +133,9 @@ export class ChatView {
   private renderedSeqs = new Set<number>();
   private loadingPage = false;
   private hasMoreHistory = true;
+  // Vue ancrée : le sticky-bottom est inerte (navigation explicite de
+  // l'utilisateur, events live tamponnés) — ⇥ ramène au présent et
+  // réarme le stick via scrollBottom.
   private hasMoreNewer = false;
   private pendingLive: AcEvent[] = [];
   /** Events live en attente de rendu — flushés groupés sur le prochain
@@ -107,9 +144,23 @@ export class ChatView {
   private liveQueue: AcEvent[] = [];
   private liveRaf = 0;
   /** Batch du flushLive en cours : position lue une fois par frame
-   *  (nearBottom/scrollBottom par event = un layout synchrone chacun),
+   *  (stick/scrollBottom par event = un layout synchrone chacun),
    *  comptage des bulles ajoutées pour le badge « nouveaux ». */
   private liveBatch: { near: boolean; appended: number } | null = null;
+  /** « Stuck » — l'utilisateur est collé en bas et veut y rester
+   *  (comportement chat/Slack). Posé quand le scroll atteint le bas,
+   *  levé dès que la position affichée n'est plus en bas (scroll
+   *  volontaire vers le haut, saut de recherche, pagination). C'est un
+   *  FLAG et non un nearBottom() réévalué : une croissance async du
+   *  contenu (image lazy, <details> ouvert, highlight différé) après le
+   *  dernier append ne doit pas décoller le suivi — le ResizeObserver
+   *  réépingle tant que le flag tient. */
+  private stickBottom = true;
+  /** Enfants de #events suivis par le ResizeObserver du sticky-bottom
+   *  (un RO sur le scrollport ne tire pas sur scrollHeight). Synchronisé
+   *  par MutationObserver — aucune liste manuelle à tenir à jour. */
+  private stickObserved = new Set<Element>();
+  private stickRO: ResizeObserver | null = null;
   private jumpSeq = 0; // invalidation des sauts de recherche en vol
   private loadSeq = 0; // propriété du load en cours : un finally périmé ne doit pas libérer le flag d'un load plus récent
   /** open() en vol : les events live sont tamponnés (pendingLive) —
@@ -119,10 +170,21 @@ export class ChatView {
   private opening = false;
   private unseenBelow = 0;
   private convLoadingEl: HTMLElement | null = null;
+  /** Indicateur « historique en cours » sous une queue préfetchée —
+   *  distinct de la gemme plein écran : la queue est déjà rendue, la
+   *  fenêtre d'historique se complète en arrière-plan (#419). */
+  private histLoadingEl: HTMLElement | null = null;
+  /** Échos optimistes par session (FIFO — l'ordre d'envoi est celui de
+   *  la file du démon). Voir EchoPending. */
+  private pendingEchoes = new Map<string, EchoPending[]>();
+  private echoSeq = 0;
   /** Hôtes en cours d'auto-connexion (écran vide "connexion à…"). */
   private connectingHosts: string[] = [];
   /** Callback stable pour ensureCosts — dédupliqué côté modelcosts. */
   private readonly costsReady = () => this.updateHeader();
+  /** Tick 1 s de la durée « compacting » affichée dans le badge —
+   *  armé tant que la session courante est en compact, sinon null. */
+  private compactTick: number | undefined;
 
   private deps = {
     /** Marque la ligne de session active dans la sidebar. */
@@ -134,6 +196,9 @@ export class ChatView {
     /** Bouton d'envoi alternatif (steer ↔ file selon la préférence) —
      *  icône + visibilité resynchronisés par updateHeader. */
     syncAltBtn: () => {},
+    /** Barre de session mobile (S1) — resynchronisée à la fin de
+     *  updateHeader + setChatTitle (no-op hors Android). */
+    afterHeader: () => {},
     /** Bouton « premier post » affiché seulement si le démon de la conn
      *  connaît first_post. */
     firstPostCapable: (_conn: string) => false,
@@ -142,6 +207,9 @@ export class ChatView {
     pinCapable: (_conn: string) => false,
     /** Marque l'état épinglé d'un nœud rendu (feature pins). */
     pinsMark: (_el: HTMLElement) => {},
+    /** Bouton « étapes » affiché seulement si le démon de la conn
+     *  connaît session_set_steps (daemon_status.steps). */
+    stepsCapable: (_conn: string) => false,
     /** L'arbre fichiers suit le workspace de la session ouverte. */
     onSessionOpened: () => {},
     /** Session affichée changée ou disparue (suppression, conn coupée,
@@ -165,6 +233,9 @@ export class ChatView {
     /** Bouton refresh mode/modèle — capability `agent_caps` du démon
      *  (champ `caps` de list_agents + RPC refresh_agent_caps). */
     capsCapable: (_conn: string) => false,
+    /** Bouton « Ré-authentifier » — capability `auth_agents` du
+     *  démon (RPC auth_agent_* — auth guidée, item #402). */
+    authCapable: (_conn: string) => false,
     /** agent_text live réellement rendu en queue (ni trou comblé ni
      *  replay) → candidat à la lecture auto TTS (#138). */
     onAgentText: (_ev: AcEvent) => {},
@@ -196,6 +267,21 @@ export class ChatView {
       this.eventsEl.appendChild(this.convLoadingEl);
     } else {
       this.convLoadingEl.remove();
+    }
+  }
+
+  /** Ligne « chargement de l'historique… » visible tant qu'une fenêtre
+   *  d'historique se complète derrière une queue déjà rendue. */
+  private showHistLoading(v: boolean) {
+    if (!this.histLoadingEl) {
+      this.histLoadingEl = document.createElement("div");
+      this.histLoadingEl.className = "ev sysline hist-loading";
+      this.histLoadingEl.innerHTML = `${icon("loader")} ${esc(t("history_loading"))}`;
+    }
+    if (v) {
+      if (!this.histLoadingEl.isConnected) this.eventsEl.appendChild(this.histLoadingEl);
+    } else {
+      this.histLoadingEl.remove();
     }
   }
 
@@ -289,9 +375,11 @@ export class ChatView {
     this.renderer.toolBlocks = new Map();
     this.renderer.pendingToolUpdates = new Map();
     this.renderer.answered = new Set();
+    this.renderer.pending = new Set();
     this.renderer.lastText = null;
     this.renderer.userMsgs = 0;
     this.renderer.headSeen = false;
+    this.renderer.sysRun = null;
     this.renderedSeqs = new Set();
     this.minRendered = Number.MAX_SAFE_INTEGER;
     this.maxRendered = 0;
@@ -308,6 +396,7 @@ export class ChatView {
     }
     this.loadingPage = false;
     this.unseenBelow = 0;
+    this.stickBottom = true; // conversation neuve → collée en bas
     this.jumpSeq++; // un saut de recherche en vol ne doit plus réinjecter sa fenêtre
     $("btn-bottom").hidden = true;
   }
@@ -324,10 +413,13 @@ export class ChatView {
     const frag = document.createDocumentFragment();
     let lastSeq = 0;
     let n0 = 0;
-    const atBottom = this.nearBottom();
+    // Le flag « stuck » est stashé, pas un nearBottom() instantané :
+    // une croissance async post-append peut laisser un écart > 120 px
+    // sans que l'utilisateur ait rien demandé — il reste collé en bas.
+    const atBottom = this.stickBottom;
     const scroll = this.eventsEl.scrollTop; // lu avant détachement (clamp après)
     for (const n of [...this.eventsEl.children]) {
-      if (this.isDecor(n) || n === this.convLoadingEl) continue;
+      if (this.isDecor(n) || n === this.convLoadingEl || n === this.histLoadingEl) continue;
       const s = Number((n as HTMLElement).dataset.seq ?? 0);
       if (s > lastSeq) lastSeq = s;
       frag.appendChild(n);
@@ -342,9 +434,11 @@ export class ChatView {
       toolBlocks: this.renderer.toolBlocks,
       pendingToolUpdates: this.renderer.pendingToolUpdates,
       answered: this.renderer.answered,
+      pending: this.renderer.pending,
       lastText: this.renderer.lastText,
       userMsgs: this.renderer.userMsgs,
       headSeen: this.renderer.headSeen,
+      sysRun: this.renderer.sysRun,
       renderedSeqs: this.renderedSeqs,
       minRendered: this.minRendered,
       renderedCount: this.renderedCount,
@@ -382,9 +476,11 @@ export class ChatView {
     this.renderer.toolBlocks = c.toolBlocks;
     this.renderer.pendingToolUpdates = c.pendingToolUpdates;
     this.renderer.answered = c.answered;
+    this.renderer.pending = c.pending;
     this.renderer.lastText = c.lastText;
     this.renderer.userMsgs = c.userMsgs;
     this.renderer.headSeen = c.headSeen;
+    this.renderer.sysRun = c.sysRun;
     this.renderedSeqs = c.renderedSeqs;
     this.minRendered = c.minRendered;
     this.maxRendered = c.lastSeq; // dernier seq rendu = borne haute du cache
@@ -394,21 +490,26 @@ export class ChatView {
     this.pendingLive = c.pendingLive;
     this.loadingPage = false;
     this.unseenBelow = c.unseenBelow;
+    this.stickBottom = c.atBottom;
     if (c.atBottom) this.scrollBottom();
     else this.eventsEl.scrollTop = c.scrollTop;
     this.updateBottomBtn();
   }
 
-  /** Oublie la conversation cachée d'une session (suppression). */
+  /** Oublie la conversation cachée d'une session (suppression, journal
+   *  vidé) — ses échos pending partent avec elle (file purgée côté
+   *  démon : plus rien ne les réconciliera). */
   dropConv(id: string) {
     this.convCache.delete(id);
-    this.tailCache.delete(id);
+    this.tails.delete(id);
+    for (const e of this.pendingEchoes.get(id) ?? []) e.node?.remove();
+    this.pendingEchoes.delete(id);
   }
 
   /** Purge les conversations cachées des sessions d'une connexion. */
   dropConvsForConn(conn: string) {
     for (const [k, c] of this.convCache) if (c.conn === conn) this.convCache.delete(k);
-    for (const [k, tc] of this.tailCache) if (tc.conn === conn) this.tailCache.delete(k);
+    this.tails.deleteConn(conn);
   }
 
   /** La session affichée vivait sur `conn` (supprimée) → zone vidée. */
@@ -418,6 +519,9 @@ export class ChatView {
       this.clearConv();
       this.deps.onSessionChanged();
       this.updateEmptyState();
+      // La barre de session mobile lit app.current via afterHeader —
+      // sans ce hook, m-in-session resterait posé sur une vue vide.
+      this.deps.afterHeader();
     }
   }
 
@@ -590,27 +694,37 @@ export class ChatView {
     // ne doit PAS tuer le subscribe ni la vue live derrière.
     let afterSeq = fresh?.lastSeq ?? 0;
     if (!fresh) {
-      let tail = this.tailCache.get(id);
+      let tail = this.tails.get(id);
       const tailLastSeq = tail?.evs.length ? tail.evs[tail.evs.length - 1].seq : 0;
+      const wantConn = (app.current?.conn ?? connHint) || "default";
+      if (tail && tail.conn !== wantConn) {
+        this.tails.delete(id);
+        tail = undefined;
+      }
       if (tail && staleCache({ nativeId: tail.nativeId, lastSeq: tailLastSeq })) {
-        this.tailCache.delete(id);
+        this.tails.delete(id);
         tail = undefined;
         journalReset = true;
       }
       if (tail && tailLastSeq && info.last_seq - tailLastSeq <= REPLAY_WINDOW) {
         // Queue brute encore fraîche → réaffichage instantané ; le
         // subscribe rejoue le trou (borné) depuis le dernier seq connu.
+        // Une queue née du prefetch n'a jamais été rendue : on complète
+        // la fenêtre d'historique en arrière-plan derrière l'indicateur.
+        const fillOlder = tail.prefetchOnly === true;
+        const firstSeq = tail.evs[0]?.seq ?? 0;
         for (const ev of tail.evs) this.appendEvent(ev, false);
         afterSeq = tailLastSeq;
         this.showConvLoading(false);
+        if (fillOlder && firstSeq) {
+          this.showHistLoading(true);
+          this.fillInitialBefore(id, firstSeq, wantConn, seq);
+        }
         this.scrollBottom();
       } else {
-        let page = { events: [] as AcEvent[], last_seq: 0 };
+        let chunks: AcEvent[][] = [];
         try {
-          page = await callBg<{ events: AcEvent[]; last_seq: number }>("events", {
-            session: id,
-            limit: INITIAL_PAGE,
-          });
+          ({ chunks } = await this.historyChunks(id, connHint));
         } catch (e) {
           // Transitoire → silence : la page vide rabat afterSeq sur la
           // fenêtre de fin et le subscribe rejoue le trou.
@@ -618,16 +732,25 @@ export class ChatView {
         }
         if (stale()) return;
         this.showConvLoading(false);
-        for (const ev of page.events) this.appendEvent(ev, false);
+        // chunks[0] = suffixe le plus proche de la fin (rendu en queue) ;
+        // les suivants, plus anciens, sont prependés au-dessus dans
+        // l'ordre — prependEvents ré-ancre sur children[1] à chaque appel.
+        const head = chunks.shift() ?? [];
+        for (const ev of head) this.appendEvent(ev, false);
+        for (const chunk of chunks) this.prependEvents(chunk);
         // Page vide (échec events ou journal vide) : partir de la fin de la
         // fenêtre plutôt que 0 — un subscribe(0) resterait rejoué intégral.
-        afterSeq = page.events.length
-          ? page.events[page.events.length - 1].seq
+        afterSeq = head.length
+          ? head[head.length - 1].seq
           : Math.max(0, info.last_seq - REPLAY_WINDOW);
         this.scrollBottom();
       }
     }
 
+    // Journal reparti (nouveau cycle natif) : les échos pending de
+    // l'ancien cycle ne seront jamais réconciliés (file purgée au
+    // respawn, seqs reparties à 1) — les retirer avec le rendu.
+    if (journalReset) this.pendingEchoes.delete(id);
     // Subscribe live à partir du dernier event connu
     if (stale()) return;
     const subConn = app.current?.conn ?? connHint;
@@ -641,6 +764,9 @@ export class ChatView {
     // Journal réinitialisé (native changé) → les résultats de recherche
     // indexent l'ancien journal (seqs reparties à 1) → fermer la recherche.
     if (journalReset) this.deps.onSessionChanged();
+    // Échos pending de cette session : recrée les nœuds perdus avec la
+    // vue (fresh load, cache expiré, clear) — no-op si déjà montés.
+    this.ensureEchoNodes(id);
     void this.deps.refresh();
     // L'arbre suit le workspace de la session nouvellement ouverte
     this.deps.onSessionOpened();
@@ -703,9 +829,10 @@ export class ChatView {
     this.unseenBelow = 0;
     $("btn-bottom").hidden = true;
     $("chat-gem").hidden = true;
-    for (const b of ["btn-resume", "btn-cancel", "btn-alt"]) $(b).hidden = true;
+    for (const b of ["btn-resume", "btn-fresh", "btn-cancel", "btn-alt", "btn-auth"])
+      $(b).hidden = true;
     const st = $("chat-state");
-    st.textContent = "gone";
+    st.textContent = sessionStateLabel("gone");
     st.className = "badge st-dead";
     this.updateHeader();
   }
@@ -722,7 +849,30 @@ export class ChatView {
     }
   }
 
-  /** Jauge de contexte dans le header : "53k/200k" + tooltip détaillé. */
+  /** Tooltip du sélecteur auto-compact : état effectif, portée
+   *  (session vs hérité) et seuil effectif — la donnée vient de
+   *  session_info.meta.compact (politique déjà résolue côté démon). */
+  private compactTitle(c: NonNullable<SessionMeta["compact"]>): string {
+    const th =
+      [
+        c.at_tokens != null ? `≥ ${fmtTok(c.at_tokens)}` : null,
+        c.at_pct != null ? `≥ ${Math.round(c.at_pct * 100)} %` : null,
+      ]
+        .filter(Boolean)
+        .join(" · ") || "—";
+    return t("compact_title", {
+      state: c.enabled ? t("compact_opt_on") : t("compact_opt_off"),
+      scope:
+        c.override?.enabled !== undefined
+          ? t("compact_src_session")
+          : t("compact_src_inherit"),
+      threshold: th,
+    });
+  }
+
+  /** Jauge de contexte dans le header : « Contexte 60 % » + mini-barre
+   *  (seuil >80 % coloré) — les tokens exacts restent dans l'infobulle
+   *  et dans .ctx-tok (lu par la barre/sous-titre mobile). */
   updateCtx() {
     const el = $("chat-ctx");
     const used = app.current?.context_used;
@@ -733,13 +883,26 @@ export class ChatView {
     }
     const pct = Math.round((used / size) * 100);
     el.hidden = false;
-    el.textContent = `${fmtTok(used)}/${fmtTok(size)}`;
-    el.title = t("ctx_title", {
-      used: used.toLocaleString(),
-      size: size.toLocaleString(),
-      pct,
-    });
-    el.classList.toggle("ctx-hot", pct >= 80);
+    el.innerHTML =
+      `<span class="ctx-pct">${esc(t("ctx_pct", { pct }))}</span>` +
+      `<span class="ctx-bar"><i style="width:${Math.min(100, pct)}%"></i></span>` +
+      `<span class="ctx-tok">${esc(fmtTok(used))}/${esc(fmtTok(size))}</span>`;
+    // Seuil compact franchi alors que l'auto-compact est coupé : la
+    // jauge le signale — le démon n'enrôle plus /compact et
+    // l'utilisateur doit voir qu'il est dans la zone à risque (#423).
+    const cp = app.current?.compact;
+    const overOff =
+      !!cp &&
+      !cp.enabled &&
+      ((cp.at_tokens != null && used >= cp.at_tokens) ||
+        (cp.at_pct != null && used >= cp.at_pct * size));
+    el.title =
+      t("ctx_title", {
+        used: used.toLocaleString(),
+        size: size.toLocaleString(),
+        pct,
+      }) + (overOff ? ` — ${t("ctx_over_off")}` : "");
+    el.classList.toggle("ctx-hot", pct >= 80 || overOff);
   }
 
   /** "titre — agent" dans le header. La garde `tl` compte : un renommage
@@ -748,30 +911,86 @@ export class ChatView {
    *  crash qui avorterait open() en plein milieu. */
   setChatTitle() {
     const tl = document.getElementById("chat-title");
-    if (tl && app.current) tl.textContent = `${app.current.title} — ${app.current.agent}`;
+    // #chat-title est un <button> (titre ▾) : le texte vit dans .ct-txt
+    // pour préserver le chevron ; repli textContent pour un markup
+    // ancien sans .ct-txt.
+    if (tl && app.current) {
+      const txt = tl.querySelector(".ct-txt");
+      if (txt) txt.textContent = `${sessionDisplayTitle(app.current)} — ${app.current.agent}`;
+      else tl.textContent = `${sessionDisplayTitle(app.current)} — ${app.current.agent}`;
+    }
+    this.deps.afterHeader();
+  }
+
+  /** Âge du compact en cours pour le badge (« compacting · 34 s ») —
+   *  dérivé de state_since comme l'âge « asleep » de la sidebar. */
+  private compactAge(): string {
+    const since = app.current?.state_since;
+    if (since == null) return "…";
+    return fmtDur(Math.max(0, Date.now() / 1000 - since));
+  }
+
+  /** (D)arme le tick 1 s de la durée compacting — le compact peut
+   *  durer des minutes sans aucun event, le badge doit quand même
+   *  avancer (#412 : une session « morte » qui compacte doit se
+   *  voir comme telle). */
+  private syncCompactTick() {
+    const on = app.current?.state === "compacting";
+    if (on && this.compactTick == null) {
+      this.compactTick = window.setInterval(() => this.tickCompactBadge(), 1000);
+    } else if (!on && this.compactTick != null) {
+      window.clearInterval(this.compactTick);
+      this.compactTick = undefined;
+    }
+  }
+
+  private tickCompactBadge() {
+    if (app.current?.state !== "compacting") {
+      this.syncCompactTick();
+      return;
+    }
+    $("chat-state").textContent = `compacting · ${this.compactAge()}`;
   }
 
   updateHeader() {
+    this.syncCompactTick();
     $("btn-files").hidden = !app.current;
     $("btn-search").hidden = !app.current;
     $("btn-first").hidden =
       !app.current || !this.deps.firstPostCapable(app.current?.conn ?? "default");
     $("btn-pins").hidden =
       !app.current || !this.deps.pinCapable(app.current?.conn ?? "default");
+    $("btn-steps").hidden =
+      !app.current || !this.deps.stepsCapable(app.current?.conn ?? "default");
     $("btn-term").hidden =
       !app.current || !this.deps.termCapable(app.current?.conn ?? "default");
     $("btn-caps-refresh").hidden =
       !app.current || !this.deps.capsCapable(app.current?.conn ?? "default");
+    // « Ré-authentifier » (item #402) : session morte sur un échec
+    // d'auth — le dialogue guidé rejoue le login de l'agent sur SON
+    // hôte de démon puis propose de reprendre la session.
+    $("btn-auth").hidden =
+      !app.current ||
+      app.current.last_error?.kind !== "auth" ||
+      !this.deps.authCapable(app.current?.conn ?? "default");
     if (!app.current) {
       $("chat-ctx").hidden = true;
-      $("chat-opts").hidden = true;
+      $("chat-bypass").hidden = true;
+      $("btn-fresh").hidden = true;
       this.deps.syncAltBtn(); // sans session → bouton alternatif caché
+      this.deps.afterHeader();
       return;
     }
     this.deps.refreshQueue();
     this.updateCtx();
     const st = $("chat-state");
-    st.textContent = app.current.state;
+    // « compacting » porte sa durée en direct — la retenue peut
+    // durer jusqu'au timeout démon (3 min) sans event, sans ça la
+    // session paraît morte (#412).
+    st.textContent =
+      app.current.state === "compacting"
+        ? `${sessionStateLabel("compacting")} · ${this.compactAge()}`
+        : sessionStateLabel(app.current.state);
     st.className = `badge st-${app.current.state}`;
     // Le gem tourne aussi pendant "compacting" (le démon retient les
     // envois en file jusqu'au signal de fin du compact) — en améthyste
@@ -787,6 +1006,13 @@ export class ChatView {
     // meta.json — sauf "starting" : le spawn tourne déjà (afficher
     // Reprendre suggérerait un échec alors que le boot est en cours).
     $("btn-resume").hidden = app.alive || app.current.state === "starting";
+    // « starting » + sid natif = spawn en vol sur un contexte à
+    // reprendre (session/load, initialize) : proposer l'abandon du
+    // contexte natif — le replay d'une très longue session peut durer
+    // des dizaines de minutes (#271). Sans sid natif (session/new en
+    // cours) il n'y a rien à abandonner.
+    $("btn-fresh").hidden =
+      !(app.current.state === "starting" && !!app.current.native_session_id);
     const busySt =
       app.current.state === "working" ||
       app.current.state === "waiting_input" ||
@@ -823,15 +1049,31 @@ export class ChatView {
       ms.hidden = true;
     }
 
+    // « Bypass Permissions » : pastille d'alerte permanente dans le
+    // header — l'agent n'a plus de garde-fou, ça doit se voir de loin.
+    const bypass = sessionBypass(app.current);
+    const bp = $("chat-bypass") as HTMLElement;
+    bp.hidden = !bypass;
+    if (bypass) {
+      bp.textContent = t("bypass_badge");
+      bp.title = t("bypass_tip");
+    }
+    ms.classList.toggle("bp", bypass);
+
     const md = $("model-select") as HTMLSelectElement;
     const es = $("effort-select") as HTMLSelectElement;
     const mf = $("model-free") as HTMLInputElement;
+    const cs = $("compact-select") as HTMLSelectElement;
     // config_option réellement bindée sur effort-select ce rendu (pensée
     // pour le saut dyn-opts — pas de doublon select générique dessous).
     let boundThought: (typeof copts)[number] | undefined;
-    const rawOpts = modelOpt
-      ? modelOpt.options.map((o) => ({ v: o.value, label: o.name || o.value }))
-      : app.current.available_models.map((m) => ({ v: m, label: m }));
+    const rawOpts: { v: string; name?: string; label: string }[] = modelOpt
+      ? modelOpt.options.map((o) => ({
+          v: o.value,
+          name: o.name,
+          label: modelLabel(o.value, o.name),
+        }))
+      : app.current.available_models.map((m) => ({ v: m, label: modelLabel(m) }));
     // Catalogue complet du profil (model_catalog) : les variantes hors
     // annonce ACP rejoignent les options, badgées « catalogue » — leur
     // application passe par le side-channel démon (close→override→load),
@@ -850,7 +1092,10 @@ export class ChatView {
           // fusionnés à available_models) : le libellé catalogue
           // (« Fable 5.1 ») fait foi sur la valeur brute.
           const o = rawOpts.find((x) => x.v === e.value);
-          if (o && e.label) o.label = e.label;
+          if (o && e.label) {
+            o.name = e.label;
+            o.label = e.label;
+          }
         }
       }
     }
@@ -861,24 +1106,13 @@ export class ChatView {
       md.hidden = false;
       mf.hidden = true;
       // Modèles de base dédupliqués (effort géré à part) + entrée Fusion
-      const bases = new Map<string, string>();
-      // Premier effort annoncé par base — c'est la variante que
-      // resolveModel applique par défaut : le coût affiché sur la base
-      // est celui de cette variante (ex. swe-2-high → -lightning payant).
-      const firstEff = new Map<string, string>();
-      for (const o of rawOpts) {
-        if (o.v.startsWith("fusion-")) continue;
-        const [b, e] = splitModel(o.v);
-        if (!bases.has(b)) bases.set(b, o.label);
-        if (e && !firstEff.has(b)) firstEff.set(b, e);
-      }
       md.innerHTML = "";
-      for (const [b, label] of bases) {
+      for (const g of groupModelOpts(rawOpts)) {
+        if (g.base.startsWith("fusion-")) continue;
         const o = document.createElement("option");
-        o.value = b;
-        const fe = firstEff.get(b);
-        const cost = costFor(fe ? joinModel(b, fe) : b);
-        o.textContent = "🧠 " + label + (cost ? ` · ${cost.label}` : "");
+        o.value = g.base;
+        const cost = costFor(g.effort ? joinModel(g.base, g.effort) : g.base);
+        o.textContent = g.label + (cost ? ` · ${cost.label}` : "");
         if (cost?.detail) o.title = cost.detail;
         md.appendChild(o);
       }
@@ -895,7 +1129,7 @@ export class ChatView {
       const curIsFusion = curVal.startsWith("fusion-");
       if (curIsFusion) {
         const fp = rawOpts.find((o) => o.v === curVal);
-        if (fp) fo.textContent = `✨ ${fp.label}`;
+        if (fp) fo.textContent = t("fusion_cur", { label: fp.label });
       }
       const [curBase, curEff] = splitModel(curVal);
       md.value = curIsFusion ? "__fusion" : curBase;
@@ -979,6 +1213,75 @@ export class ChatView {
       }
     }
 
+    // Auto-compact (#423) : réglage daemon `ac.compact_enabled` —
+    // override session persisté (compact.json) ; « défaut » rend le
+    // choix à la politique agent/global. Tri-état : la valeur affichée
+    // reflète l'override session, le titre porte l'état effectif et
+    // le seuil. Labels explicites + libellé « compact auto » devant le
+    // select (#428) — « inherit/on/off » nus ne disaient rien.
+    // Caché sur les démons qui n'exposent pas meta.compact.
+    const cp = app.current.compact;
+    const cl = $("compact-lab");
+    if (cp) {
+      cs.hidden = false;
+      cl.hidden = false;
+      cs.innerHTML = "";
+      // « défaut » embarque l'état effectif résolu (ce que fait la
+      // politique globale MAINTENANT) — sinon l'option est inutilisable.
+      const eff = cp.enabled ? t("compact_opt_on") : t("compact_opt_off");
+      for (const [v, label] of [
+        ["inherit", t("compact_opt_inherit", { state: eff })],
+        ["on", t("compact_opt_on")],
+        ["off", t("compact_opt_off")],
+      ] as const) {
+        const o = document.createElement("option");
+        o.value = v;
+        o.textContent = label;
+        cs.appendChild(o);
+      }
+      cs.value =
+        cp.override?.enabled === undefined
+          ? "inherit"
+          : cp.override.enabled
+            ? "on"
+            : "off";
+      cs.title = this.compactTitle(cp);
+      cs.setAttribute("aria-label", t("compact_lbl"));
+      cs.onchange = () => {
+        const v = cs.value;
+        const sid = app.current!.id;
+        const sconn = app.current!.conn;
+        call("set_config_option", {
+          session: sid,
+          config_id: "ac.compact_enabled",
+          value: v,
+        })
+          .then(() => {
+            // L'état effectif peut basculer (inherit → politique
+            // agent/global) : session_info relit la vérité complète.
+            void callBg<{ meta: SessionMeta }>("session_info", {
+              session: sid,
+              conn: sconn,
+            })
+              .then((i) => {
+                if (app.current?.id === sid && i.meta.compact) {
+                  app.current.compact = i.meta.compact;
+                  this.updateHeader();
+                  this.updateCtx();
+                }
+              })
+              .catch(() => {});
+          })
+          .catch((e) => {
+            showErr(String(e));
+            this.updateHeader();
+          });
+      };
+    } else {
+      cs.hidden = true;
+      cl.hidden = true;
+    }
+
     // Autres options de config exposées par l'agent (ex. Devin : thought_level,
     // speed) — rendues dynamiquement, aucun hardcode.
     const dyn = $("dyn-opts");
@@ -987,6 +1290,7 @@ export class ChatView {
       if (o === modeOpt || o === modelOpt || o === boundThought || !(o.options?.length)) continue;
       const sel = document.createElement("select");
       sel.title = o.name || o.id;
+      sel.dataset.cfgid = o.id;
       for (const opt of o.options) {
         const el = document.createElement("option");
         el.value = opt.value;
@@ -1003,12 +1307,10 @@ export class ChatView {
       dyn.appendChild(sel);
     }
 
-    // Aucun contrôle visible → masquer le groupe entier : sinon l'item
-    // fantôme ajoute un gap dans le header et peut déclencher un wrap.
-    $("chat-opts").hidden =
-      ms.hidden && md.hidden && es.hidden && mf.hidden &&
-      $("btn-fusion-edit").hidden && $("btn-caps-refresh").hidden &&
-      dyn.children.length === 0;
+    // #chat-opts vit dans #chat-opts-host (masqué) : plus de calcul de
+    // visibilité du groupe — la feuille mobile et le panneau desktop
+    // filtrent déjà les contrôles un à un via leur attribut `hidden`.
+    this.deps.afterHeader();
   }
 
   private nearBottom() {
@@ -1066,6 +1368,10 @@ export class ChatView {
     const q = this.liveQueue;
     this.liveQueue = [];
     if (!q.length) return;
+    // Sonde télémétrie (#297) : ce batch est LE point de mutation du fil
+    // — sa durée + le nombre de nœuds rendus sont la métrique « DOM
+    // flush » (le coût perçu pendant le stream).
+    const t0 = telemetryActive() ? performance.now() : -1;
     // Coalescing par frame : les tool_call_update d'un même call_id sont
     // des snapshots cumulés de la sortie — seul le dernier est jamais
     // visible, rendre les intermédiaires coûtetrait un layout chacun
@@ -1076,10 +1382,11 @@ export class ChatView {
       const ev = q[i];
       if (ev.type === "tool_call_update") lastUpd.set(ev.call_id as string, i);
     }
-    // nearBottom lu UNE fois avant la frame : le scroll ne peut pas
-    // bouger pendant la boucle (single thread) — le relire par event
-    // forçait un layout synchrone par event (lag de frappe en stream).
-    const batch = { near: this.nearBottom(), appended: 0 };
+    // « Stuck » lu UNE fois avant la frame : le flag ne bouge que sur
+    // scroll (jamais pendant la boucle, single thread) — nearBottom()
+    // réévalué ici perdrait l'état dès qu'une croissance async a ouvert
+    // un écart > 120 px sans scroll de l'utilisateur.
+    const batch = { near: this.stickBottom, appended: 0 };
     this.liveBatch = batch;
     try {
       for (let i = 0; i < q.length; i++) {
@@ -1091,7 +1398,15 @@ export class ChatView {
           if (ev.seq > this.maxRendered) this.maxRendered = ev.seq;
           continue;
         }
-        this.appendEventNow(ev, true);
+        // Un event qui jette (render ou updateToolBlock) ne doit pas
+        // manger le reste du batch : sans catch le finally s'exécute mais
+        // tous les events suivants du frame sont perdus → vue figée,
+        // perçue comme un crash. On loggue l'event fautif et on continue.
+        try {
+          this.appendEventNow(ev, true);
+        } catch (err) {
+          console.error(`[chat] appendEvent seq=${ev.seq} type=${ev.type}:`, err);
+        }
       }
     } finally {
       this.liveBatch = null;
@@ -1105,12 +1420,20 @@ export class ChatView {
       }
     }
     this.trimRendered();
+    if (t0 >= 0) probeDomFlush(performance.now() - t0, batch.appended);
   }
 
   private appendEventNow(ev: AcEvent, live: boolean) {
     // La queue enregistre aussi les updates (dedup par seq) — sinon une
     // réouverture via tail rend les tool_call sans leur output streamé.
-    if (app.current) this.pushTail(app.current.id, app.current.conn ?? "default", ev);
+    if (app.current) {
+      this.tails.push(
+        app.current.id,
+        app.current.conn ?? "default",
+        ev,
+        app.current.native_session_id,
+      );
+    }
     // Vue ancrée (saut de recherche) ou rechargement en vol (open) :
     // l'event live n'est pas contigu avec le rendu — il est tamponné
     // jusqu'au retour au présent ; le compteur du bouton ⇥ reflète ce
@@ -1140,6 +1463,12 @@ export class ChatView {
       this.renderer.updateToolBlock(ev);
       return;
     }
+    // Écho optimiste : le user_message confirmé consomme le pending
+    // correspondant (envoi encore en file ou livré pendant un trou) —
+    // le retrait du nœud pending et l'insertion du confirmé se font
+    // dans la même frame, jamais de doublon. Les prompts « service »
+    // (origin) ne sont pas des envois du composer : ignorés.
+    if (ev.type === "user_message" && !ev.origin) this.consumeEcho(ev);
     // Replay de resubscribe : un seq ≤ dernier rendu (et absent de
     // renderedSeqs — le cas couvert juste au-dessus) est un trou d'une
     // resync : inséré à sa position plutôt qu'en queue. Le test doit
@@ -1179,9 +1508,10 @@ export class ChatView {
         this.eventsEl.getBoundingClientRect().top
     ) {
       this.eventsEl.scrollTop += this.eventsEl.scrollHeight - sh;
-      // La compensation a bougé scrollTop : la position mise en cache
-      // pour la frame n'est plus fiable (cas rare — trou comblé live).
-      if (this.liveBatch) this.liveBatch.near = this.nearBottom();
+      // La compensation a bougé scrollTop : le flag « stuck » reste la
+      // référence (sa sémantique ne dépend pas de la géométrie
+      // instantanée — voir son commentaire de déclaration).
+      if (this.liveBatch) this.liveBatch.near = this.stickBottom;
     }
     this.deps.pinsMark(node);
     // lastText reste ancré sur le dernier texte de la vue — un nœud
@@ -1208,13 +1538,11 @@ export class ChatView {
     if (live && !insertAt) {
       if (this.liveBatch) {
         this.liveBatch.appended++;
+      } else if (this.stickBottom) {
+        this.scrollBottom();
       } else {
-        const nearBottom = this.nearBottom();
-        if (nearBottom) this.scrollBottom();
-        else {
-          this.unseenBelow++;
-          this.updateBottomBtn();
-        }
+        this.unseenBelow++;
+        this.updateBottomBtn();
       }
     }
     if (!this.liveBatch) this.trimRendered();
@@ -1269,35 +1597,6 @@ export class ChatView {
     }
   }
 
-  /** Alimente la queue brute de la session (les derniers TAIL_KEEP events
-   *  rendus) — dédup par seq, LRU bornée à TAIL_MAX sessions. */
-  private pushTail(id: string, conn: string, ev: AcEvent) {
-    let t = this.tailCache.get(id);
-    if (!t) {
-      t = { conn, evs: [], nativeId: app.current?.native_session_id ?? undefined };
-      this.tailCache.set(id, t);
-      while (this.tailCache.size > TAIL_MAX) {
-        this.tailCache.delete(this.tailCache.keys().next().value!);
-      }
-    }
-    // L'id natif peut être (ré)assigné après la création de l'entrée —
-    // toujours le recaler sur la méta courante pour refléter le cycle
-    // des events poussés.
-    t.nativeId = app.current?.native_session_id ?? undefined;
-    const evs = t.evs;
-    // Insertion triée : un replay hors-ordre (resync) prend sa place au
-    // lieu d'être droppé ; un seq déjà présent est ignoré. Les resets de
-    // cycle ne passent pas par ici — session_cleared vide l'entrée via
-    // dropConv.
-    let i = evs.length;
-    while (i > 0 && evs[i - 1].seq > ev.seq) i--;
-    // i pointe après le dernier élément ≤ ev.seq : le doublon éventuel
-    // est en i-1 (evs[i] est le premier strictement > ev.seq).
-    if (i > 0 && evs[i - 1].seq === ev.seq) return;
-    evs.splice(i, 0, ev);
-    if (evs.length > TAIL_KEEP) evs.splice(0, evs.length - TAIL_KEEP);
-  }
-
   private prependEvents(events: AcEvent[]) {
     if (!events.length) {
       this.hasMoreHistory = false;
@@ -1309,6 +1608,10 @@ export class ChatView {
     // préserve l'ordre croissant de la page (children[1] bougerait).
     const anchor = this.eventsEl.children[1] ?? null;
     const pageCalls: string[] = [];
+    // Le run de syslines replié de la vue live ne doit pas absorber les
+    // events de la page (seqs plus anciennes, insérés en tête) — on le
+    // restaure tel quel en sortie de prepend.
+    const savedRun = this.renderer.sysRun;
     this.renderer.inPrepend = true;
     try {
       for (const ev of events) {
@@ -1335,6 +1638,7 @@ export class ChatView {
       this.updateBottomBtn();
     } finally {
       this.renderer.inPrepend = false;
+      this.renderer.sysRun = savedRun;
     }
   }
 
@@ -1507,24 +1811,77 @@ export class ChatView {
   private flushPendingLive() {
     const rest = this.pendingLive.filter((e) => e.seq > this.maxRendered);
     this.pendingLive = [];
+    const t0 = telemetryActive() ? performance.now() : -1;
     this.suppressAutoRead = true;
     try {
       for (const ev of rest) this.appendEventNow(ev, true);
     } finally {
       this.suppressAutoRead = false;
     }
+    // Retour au présent : les échos envoyés depuis la vue ancrée
+    // n'avaient pas de nœud — les monter en bas du fil.
+    if (app.current) this.ensureEchoNodes(app.current.id);
+    if (t0 >= 0) probeDomFlush(performance.now() - t0, rest.length);
   }
 
   /** Menu contextuel « Copier » sur la sélection du fil (même composant
    *  #evctx que les menus session/fichier — action-sheet sur Android). */
-  private openSelCtx(x: number, y: number, txt: string) {
+  private openSelCtx(x: number, y: number, txt: string, msgEl?: HTMLElement) {
     const ctx = this.selCtx;
     ctx.innerHTML = "";
     menuBtn(ctx, t("copy"), "", () => {
       hideMenu(ctx, "evctx");
       void copyText(txt);
     });
+    // Appui long Android avec sélection : les actions du message ciblé
+    // complètent « Copier » (mêmes entrées que le menu sans sélection).
+    if (msgEl && isAndroid()) msgMenuItems(ctx, msgEl);
     placeMenu(ctx, "evctx", x, y);
+  }
+
+  /** Clic droit / appui long sur un chemin de fichier du fil (.flink —
+   *  lien [texte](path), chemin auto-linké, refs dans les messages) :
+   *  copie du chemin sans avoir à l'ouvrir ni le sélectionner. Deux
+   *  variantes quand le cwd de la session permet de résoudre :
+   *  absolu (ctx_copy_path, comme le menu de l'explorateur) puis
+   *  relatif au cwd. `~…` ou cwd inconnu → copie du chemin tel quel. */
+  private openFileLinkCtx(x: number, y: number, raw: string) {
+    const ctx = this.selCtx;
+    ctx.innerHTML = "";
+    const cwd = app.current?.cwd ?? "";
+    const abs = flinkAbsPath(raw, cwd);
+    if (abs) {
+      menuBtn(ctx, t("ctx_copy_path"), "", () => {
+        hideMenu(ctx, "evctx");
+        void copyText(abs);
+      });
+      const rel = flinkRelPath(abs, cwd);
+      if (rel) {
+        menuBtn(ctx, t("ctx_copy_path_rel"), "", () => {
+          hideMenu(ctx, "evctx");
+          void copyText(rel);
+        });
+      }
+    } else {
+      menuBtn(ctx, t("ctx_copy_path"), "", () => {
+        hideMenu(ctx, "evctx");
+        void copyText(raw);
+      });
+    }
+    placeMenu(ctx, "evctx", x, y);
+  }
+
+  /** Ctrl+A scopé au fil (#370) — appelé par le handler global de
+   *  main.ts : WebKitGTK n'exécute pas le select-all natif hors contenu
+   *  éditable. Renvoie true si la sélection/le focus touche #events
+   *  (tout le fil est alors sélectionné) ; false sinon → le raccourci
+   *  garde son comportement par défaut ailleurs. */
+  selectAll(): boolean {
+    const sel = getSelection();
+    const node = sel?.anchorNode ?? document.activeElement;
+    if (!node || !this.eventsEl.contains(node)) return false;
+    sel?.selectAllChildren(this.eventsEl);
+    return true;
   }
 
   /** Ligne système dans le fil (retourne l'élément pour mises à jour). */
@@ -1537,11 +1894,234 @@ export class ChatView {
     return d;
   }
 
+  // -------------------------------------------------------------------------
+  // Échos optimistes des envois (composer.sendInput)
+  // -------------------------------------------------------------------------
+
+  private normEcho(s: string) {
+    return s.replace(/\s+/g, " ").trim();
+  }
+
+  /** Enregistre l'écho optimiste d'un envoi ; si la session est
+   *  affichée en vue directe, le nœud est inséré en bas du fil
+   *  immédiatement — sinon il sera monté au retour au présent
+   *  (ensureEchoNodes via openInner/flushPendingLive). Retourne l'id
+   *  pour dropEcho (envoi refusé). */
+  addEcho(sid: string, text: string, opts: { steer?: boolean } = {}): number {
+    const id = ++this.echoSeq;
+    // Filigrane = plus haut seq CONNU à l'envoi (rendu + tamponnés non
+    // encore rendus) : un user_message plus ancien (replay d'historique,
+    // event bufferisé pendant une vue ancrée) ne doit pas consommer
+    // l'écho — seuls les events postérieurs à l'envoi le réconcilient.
+    const afterSeq = Math.max(
+      this.maxRendered,
+      this.pendingLive[this.pendingLive.length - 1]?.seq ?? 0,
+      this.liveQueue[this.liveQueue.length - 1]?.seq ?? 0,
+    );
+    const e: EchoPending = {
+      id,
+      text,
+      steer: !!opts.steer,
+      afterSeq,
+      node: null,
+    };
+    const l = this.pendingEchoes.get(sid) ?? [];
+    l.push(e);
+    this.pendingEchoes.set(sid, l);
+    if (app.current?.id === sid && !this.hasMoreNewer && !this.opening) {
+      this.mountEcho(e);
+    }
+    return id;
+  }
+
+  private mountEcho(e: EchoPending) {
+    if (e.node?.isConnected) return;
+    e.node = this.renderer.renderUserEcho(e.text, e.steer);
+    this.eventsEl.appendChild(e.node);
+    if (this.stickBottom) this.scrollBottom();
+    else this.updateBottomBtn();
+  }
+
+  /** Recrée les nœuds d'écho absents du DOM — la vue a été reconstruite
+   *  (ouverture fraîche, cache expiré, clear, retour au présent après
+   *  une vue ancrée). Idempotent ; les échos déjà connectés gardent
+   *  leur place (et leur nœud stashé/restitué). */
+  private ensureEchoNodes(sid: string) {
+    const l = this.pendingEchoes.get(sid);
+    if (!l?.length || app.current?.id !== sid || this.hasMoreNewer) return;
+    if (l.every((e) => e.node?.isConnected)) return;
+    // Un nœud manquant → re-monter TOUS les échos de la session dans
+    // l'ordre d'envoi (un append unitaire casserait l'ordre FIFO).
+    for (const e of l) e.node?.remove();
+    for (const e of l) {
+      e.node = null;
+      this.mountEcho(e);
+    }
+  }
+
+  /** Retire l'écho #id — envoi refusé (RPC en erreur). */
+  dropEcho(sid: string, id: number) {
+    const l = this.pendingEchoes.get(sid);
+    if (!l) return;
+    const i = l.findIndex((e) => e.id === id);
+    if (i < 0) return;
+    l[i].node?.remove();
+    l.splice(i, 1);
+    if (!l.length) this.pendingEchoes.delete(sid);
+  }
+
+  /** Retire les échos dont le texte correspond — queue_drop : le
+   *  message retiré de la file ne sera jamais journalisé. Toutes les
+   *  occurrences : avec des doublons stricts, retirer un seul écho
+   *  laisserait un pending orphelin pour le message supprimé. */
+  dropEchoesByText(sid: string, text: string) {
+    const l = this.pendingEchoes.get(sid);
+    if (!l) return;
+    const norm = this.normEcho(text);
+    let matched = false;
+    for (let i = l.length - 1; i >= 0; i--) {
+      if (this.normEcho(l[i].text) !== norm) continue;
+      l[i].node?.remove();
+      l.splice(i, 1);
+      matched = true;
+    }
+    // Aperçu de file tronqué (#429) : queue_drop reçoit le texte
+    // affiché, préfixe de l'écho pending (texte intégral) terminé par
+    // « … » — sans ce repli l'écho orphelin ne serait jamais soldé.
+    if (!matched && norm.endsWith("…")) {
+      const prefix = norm.slice(0, -1);
+      if (prefix.trim().length >= 8) {
+        for (let i = l.length - 1; i >= 0; i--) {
+          if (!this.normEcho(l[i].text).startsWith(prefix)) continue;
+          l[i].node?.remove();
+          l.splice(i, 1);
+        }
+      }
+    }
+    if (!l.length) this.pendingEchoes.delete(sid);
+  }
+
+  /** Vide les échos d'une session — queue_clear côté client. */
+  clearEchoes(sid: string) {
+    const l = this.pendingEchoes.get(sid);
+    if (!l) return;
+    for (const e of l) e.node?.remove();
+    this.pendingEchoes.delete(sid);
+  }
+
+  /** queue_edit : suit le renommage du texte en file — l'écho pending
+   *  du message édité doit porter le texte qui sera journalisé. Un
+   *  seul candidat exact : avec des doublons, toucher le mauvais
+   *  écho désalignerait la réconciliation. */
+  retextEcho(sid: string, oldText: string, newText: string) {
+    const l = this.pendingEchoes.get(sid);
+    if (!l) return;
+    const norm = this.normEcho(oldText);
+    const hits = l.filter((e) => this.normEcho(e.text) === norm);
+    if (hits.length !== 1) return;
+    const e = hits[0];
+    e.text = newText;
+    const wasMounted = e.node != null;
+    e.node?.remove();
+    e.node = null;
+    if (wasMounted && app.current?.id === sid && !this.hasMoreNewer && !this.opening) {
+      this.mountEcho(e);
+    }
+  }
+
+  /** user_message confirmé : consomme l'écho pending correspondant
+   *  (texte normalisé + seq postérieur à l'envoi) — jamais de doublon.
+   *  Sans match (édition de file, envoi par un autre client), l'écho
+   *  reste : il se réconciliera à sa propre livraison. */
+  private consumeEcho(ev: AcEvent) {
+    const sid = app.current?.id;
+    const l = sid ? this.pendingEchoes.get(sid) : undefined;
+    if (!sid || !l?.length) return;
+    const norm = this.normEcho(String(ev.text ?? ""));
+    if (!norm) return;
+    const i = l.findIndex(
+      (e) => e.afterSeq < ev.seq && this.normEcho(e.text) === norm,
+    );
+    if (i < 0) return;
+    const [e] = l.splice(i, 1);
+    if (!l.length) this.pendingEchoes.delete(sid);
+    e.node?.remove();
+  }
+
   /** La sentinelle (tête de #events) est-elle dans le scrollport ? */
   private sentinelVisible() {
     const s = this.sentinel.getBoundingClientRect();
     const r = this.eventsEl.getBoundingClientRect();
     return s.bottom > r.top && s.top < r.bottom;
+  }
+
+  /** Fenêtre d'historique bornée : la borne OCTETS du démon (#415)
+   *  tronque chaque page (`more`) — une queue de gros events (catalogues
+   *  de modèles, diffs, sorties) peut renvoyer une poignée d'events pour
+   *  une demande de INITIAL_PAGE. Sans repli, la fenêtre initiale tient
+   *  en quelques nœuds, ne déborde pas et le scroll-up n'a plus de prise
+   *  (sentinelle jamais visible). On pagine donc vers l'arrière jusqu'à
+   *  fenêtre remplie ou tête du journal — borné à WINDOW_FILLS appels.
+   *  `chunks` = pages du plus récent au plus ancien ; `head` = tête du
+   *  journal atteinte (page courte sans troncuration, ou page vide). */
+  private async historyChunks(sid: string, conn: string, beforeSeq?: number) {
+    const chunks: AcEvent[][] = [];
+    let cursor = beforeSeq;
+    let fetched = 0;
+    let head = false;
+    for (let guard = 0; guard < WINDOW_FILLS && fetched < INITIAL_PAGE; guard++) {
+      const page = await callBg<{ events: AcEvent[]; more?: boolean }>("events", {
+        session: sid,
+        // conn absente/vide → callBg injecte la conn affichée (comportement
+        // historique de l'appel initial, qui ne la précisait pas).
+        ...(conn ? { conn } : {}),
+        ...(cursor != null ? { before_seq: cursor } : {}),
+        limit: INITIAL_PAGE,
+      });
+      if (!page.events.length) {
+        head = true;
+        break;
+      }
+      chunks.push(page.events);
+      fetched += page.events.length;
+      if (page.events.length < INITIAL_PAGE && !page.more) {
+        head = true;
+        break;
+      }
+      cursor = page.events[0].seq; // avant_seq exclusif → pas de doublon
+    }
+    return { chunks, head };
+  }
+
+  /** Complète la fenêtre d'historique derrière une queue préfetchée :
+   *  `before_seq` = premier seq rendu, limite INITIAL_PAGE — mêmes
+   *  bornes que le chargement sans cache, mais sans bloquer le subscribe
+   *  ni masquer la queue déjà affichée. */
+  private async fillInitialBefore(id: string, beforeSeq: number, conn: string, openSeq: number) {
+    const sid = id;
+    const os = openSeq;
+    const js = this.jumpSeq;
+    const ls = ++this.loadSeq;
+    this.loadingPage = true;
+    try {
+      const { chunks, head } = await this.historyChunks(sid, conn, beforeSeq);
+      if (app.current?.id !== sid || os !== this.openSeq || js !== this.jumpSeq) return;
+      // Du plus récent au plus ancien : chaque prepend se hisse au-dessus
+      // du précédent (ancre children[1]) — l'ordre chronologique tient.
+      for (const chunk of chunks) this.prependEvents(chunk);
+      if (head) this.hasMoreHistory = false;
+    } catch (e) {
+      bgErr("events", e, conn);
+    } finally {
+      if (ls !== this.loadSeq) return;
+      this.loadingPage = false;
+      this.showHistLoading(false);
+      // La sentinelle est restée visible pendant le remplissage
+      // (scroll-up anticipé) — ou le fill est devenu périmé au profit
+      // d'une autre session : reprendre la pagination là où elle
+      // s'était arrêtée sur le flag loadingPage.
+      if (this.hasMoreHistory && this.sentinelVisible()) void this.loadOlderPages();
+    }
   }
 
   /** Charge les pages anciennes tant que la sentinelle reste visible.
@@ -1560,7 +2140,7 @@ export class ChatView {
     try {
       while (this.hasMoreHistory && this.sentinelVisible()) {
         const prevMin = this.minRendered;
-        const page = await callBg<{ events: AcEvent[] }>("events", {
+        const page = await callBg<{ events: AcEvent[]; more?: boolean }>("events", {
           session: sid,
           before_seq: this.minRendered,
           limit: PAGE,
@@ -1571,8 +2151,9 @@ export class ChatView {
         this.prependEvents(page.events);
         // Page courte = tête du journal atteinte (trous de compaction
         // inclus : le démon rend ce qui reste, jamais plus) — rien de
-        // plus ancien à chercher.
-        if (page.events.length < PAGE) this.hasMoreHistory = false;
+        // plus ancien à chercher. `more` = troncature par borne
+        // d'octets côté démon (#302) : la suite existe, on continue.
+        if (page.events.length < PAGE && !page.more) this.hasMoreHistory = false;
         // Garde-fou : la progression repose sur le contrat « page
         // strictement < before_seq » → minRendered décroît à chaque
         // tour ; sans ça la boucle enverrait des RPC à l'infini.
@@ -1585,7 +2166,41 @@ export class ChatView {
     }
   }
 
+  /** Aligne les cibles du ResizeObserver sticky sur les enfants
+   *  actuels de #events (ajouts ET retraits — unobserve des nœuds
+   *  détachés, sinon le RO les garderait vivants indéfiniment). */
+  private syncStickTargets() {
+    if (!this.stickRO) return;
+    const cur = new Set<Element>(Array.from(this.eventsEl.children));
+    for (const n of this.stickObserved) {
+      if (!cur.has(n)) {
+        this.stickRO.unobserve(n);
+        this.stickObserved.delete(n);
+      }
+    }
+    for (const n of cur) {
+      if (!this.stickObserved.has(n)) {
+        this.stickRO.observe(n);
+        this.stickObserved.add(n);
+      }
+    }
+  }
+
   init() {
+    // Sticky-bottom : croissance async du contenu (images lazy, <details>,
+    // rendu différé) APRÈS le scrollBottom du batch — le scrollport ne
+    // change pas de taille, seuls ses enfants grandissent : on les
+    // observe un par un. Le MutationObserver maintient la liste des
+    // cibles sans instrumentation des points d'insertion/suppression.
+    this.stickRO = new ResizeObserver(() => {
+      // Vue ancrée : pas de suivi automatique (cf. hasMoreNewer).
+      if (this.stickBottom && !this.hasMoreNewer) this.scrollBottom();
+    });
+    new MutationObserver(() => this.syncStickTargets()).observe(this.eventsEl, {
+      childList: true,
+    });
+    this.syncStickTargets();
+
     // Scroll : chargement des pages anciennes via sentinel
     const observer = new IntersectionObserver((entries) => {
       if (entries[0].isIntersecting) void this.loadOlderPages();
@@ -1594,6 +2209,13 @@ export class ChatView {
 
     this.eventsEl.addEventListener("scroll", () => {
       this.updateBottomBtn();
+      // Le flag « stuck » suit la position AFFICHÉE : tout scroll qui
+      // finit en bas (manuel, scrollBottom, compensation de trim/prepend
+      // qui préserve le bas) re-sticke ; tout scroll qui n'y finit pas
+      // (remontée volontaire, saut de recherche) décolle. Les événements
+      // scroll sont dispatchés après layout → la géométrie lue ici est
+      // déjà la position finale du geste.
+      this.stickBottom = this.nearBottom();
       // Pagination avant (vue ancrée) : le fond de la fenêtre est atteint
       // et du contenu plus récent existe → charger la page suivante.
       if (this.hasMoreNewer && this.nearBottom()) void this.loadNewerPage();
@@ -1604,16 +2226,37 @@ export class ChatView {
     };
     // Clic droit sur une sélection du fil → menu « Copier » (le handler
     // global de main.ts avale le contextmenu hors sélection — sans ça le
-    // texte de la discussion n'était pas copiable). Sans sélection on ne
-    // fait rien : le preventDefault global garde son rôle.
+    // texte de la discussion n'était pas copiable). Android : appui long
+    // sur un message = contextmenu — avec sélection les actions de
+    // message s'ajoutent à « Copier », sans sélection elles les remplacent
+    // (S4 — les boutons survol .pin-tag/.msg-tts sont masqués).
     this.eventsEl.addEventListener("contextmenu", (e) => {
+      const msgEl = (e.target as HTMLElement).closest<HTMLElement>(".ev.msg");
       const sel = getSelection();
-      if (!sel || sel.isCollapsed || !this.eventsEl.contains(sel.anchorNode)) return;
-      const txt = sel.toString();
-      if (!txt.trim()) return;
-      e.preventDefault();
-      e.stopPropagation();
-      this.openSelCtx(e.clientX, e.clientY, txt);
+      const txt =
+        sel && !sel.isCollapsed && this.eventsEl.contains(sel.anchorNode)
+          ? sel.toString()
+          : "";
+      if (txt.trim()) {
+        e.preventDefault();
+        e.stopPropagation();
+        this.openSelCtx(e.clientX, e.clientY, txt, msgEl ?? undefined);
+        return;
+      }
+      // Lien fichier du fil → menu « copier le chemin » (avant la branche
+      // Android : l'appui long dessus ouvre le même menu).
+      const flink = (e.target as HTMLElement).closest<HTMLElement>(".flink");
+      if (flink?.dataset.path) {
+        e.preventDefault();
+        e.stopPropagation();
+        this.openFileLinkCtx(e.clientX, e.clientY, flink.dataset.path);
+        return;
+      }
+      if (isAndroid() && msgEl) {
+        e.preventDefault();
+        e.stopPropagation();
+        openMsgCtx(e.clientX, e.clientY, msgEl);
+      }
     });
     // Fermeture du menu « Copier » : clic ailleurs / Échap / scroll du
     // fil — même contrat que #fctx/#sctx (un clic DANS le menu ne doit
@@ -1635,7 +2278,15 @@ export class ChatView {
       },
       true,
     );
+    // Placeholder image distante (réglage « au clic », N6) : l'<img> n'est
+    // insérée qu'au geste — jamais de requête au simple affichage.
+    this.eventsEl.addEventListener("click", (e) => {
+      if (expandImgPh(e.target as HTMLElement)) e.preventDefault();
+    });
     // Boot : écran d'accueil avant la première réponse de list_sessions.
     this.updateEmptyState();
+    // Prefetch des queues des sessions actives (#419) — intervalle
+    // réglable (ac-prefetch-ms, 0 = off), relu à chaque tick.
+    this.prefetch.start();
   }
 }

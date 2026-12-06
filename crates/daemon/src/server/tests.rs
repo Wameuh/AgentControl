@@ -1,0 +1,1183 @@
+use super::{expand_cwd, expand_env, home_of, resolve_cwd};
+
+#[test]
+fn env_simple_vars() {
+    std::env::set_var("AC_EXPAND_T1", "/v1");
+    assert_eq!(expand_env("$AC_EXPAND_T1/x"), "/v1/x");
+    assert_eq!(expand_env("${AC_EXPAND_T1}/x"), "/v1/x");
+    assert_eq!(expand_env("pre$AC_EXPAND_T1"), "pre/v1");
+}
+
+#[test]
+fn env_bornes() {
+    // Inconnu, formes non-var et `${` non refermé : littéral, jamais
+    // de shell. La valeur injectée n'est pas rescanée (pas de
+    // récursion : T2 vaut "$AC_EXPAND_T1" affiché tel quel).
+    std::env::set_var("AC_EXPAND_T2", "$AC_EXPAND_T1");
+    assert_eq!(expand_env("$NOPE_X_123"), "$NOPE_X_123");
+    assert_eq!(expand_env("$1"), "$1");
+    assert_eq!(expand_env("$(id)"), "$(id)");
+    assert_eq!(expand_env("${"), "${");
+    assert_eq!(expand_env("$AC_EXPAND_T2"), "$AC_EXPAND_T1");
+}
+
+#[test]
+fn tilde_home() {
+    let home = std::env::var("HOME").unwrap();
+    assert_eq!(expand_cwd("~").unwrap(), home);
+    assert_eq!(expand_cwd("~/x").unwrap(), format!("{home}/x"));
+    assert_eq!(expand_cwd("$HOME/x").unwrap(), format!("{home}/x"));
+}
+
+#[test]
+#[cfg(unix)]
+fn tilde_user() {
+    // root existe partout ; un user improbable refuse proprement.
+    // (pas de "/root" en dur : /var/root sur macOS)
+    let root_home = home_of("root").unwrap().to_string_lossy().to_string();
+    assert_eq!(expand_cwd("~root").unwrap(), root_home);
+    assert_eq!(expand_cwd("~root/x").unwrap(), format!("{root_home}/x"));
+    assert!(expand_cwd("~user_nope_zz9").is_err());
+}
+
+#[test]
+fn resolve_valide_et_erreur_claire() {
+    let home = std::env::var("HOME").unwrap();
+    assert_eq!(resolve_cwd("~").unwrap(), home);
+    let e = resolve_cwd("~/dir_nope_zz9").unwrap_err().to_string();
+    assert!(e.contains("dir_nope_zz9"), "{e}");
+    assert!(e.contains("expanded from"), "{e}");
+    // Forme déjà absolue : pas de mention « depuis ».
+    let e2 = resolve_cwd("/dir_nope_zz9").unwrap_err().to_string();
+    assert!(!e2.contains("from"), "{e2}");
+}
+
+fn advisor_profile(models: &[&str]) -> super::AgentProfile {
+    super::AgentProfile {
+        name: "T".into(),
+        commands: vec![],
+        via: super::AgentVia::Builtin,
+        env: Default::default(),
+        compact: Default::default(),
+        max_instances: 0,
+        catalogue_cmd: None,
+        model_override_cmd: None,
+        extra_models: vec![],
+        advisor_models: models.iter().map(|s| s.to_string()).collect(),
+        provision_skills: true,
+    }
+}
+
+fn advisor_meta(advisor: Option<&str>) -> proto::SessionMeta {
+    proto::SessionMeta {
+        id: "s-t".into(),
+        agent: "t".into(),
+        title: String::new(),
+        cwd: String::new(),
+        reported_cwd: None,
+        created_at: String::new(),
+        native_session_id: None,
+        mode: None,
+        model: None,
+        model_source: None,
+        model_override_sid: None,
+        supports_load: None,
+        available_modes: vec![],
+        available_commands: vec![],
+        available_models: vec![],
+        advisor: advisor.map(str::to_string),
+        advisor_models: vec![],
+        config_options: vec![],
+        pending_config: Default::default(),
+        desired_config: Default::default(),
+        state: "idle".into(),
+        group: None,
+        spawned_by: None,
+        origin: None,
+        context_used: None,
+        context_size: None,
+        last_error: None,
+        wait: None,
+        state_since: None,
+    }
+}
+
+#[test]
+fn advisor_meta_json() {
+    use super::advisor_acp_meta;
+    // Profil sans advisor_models → jamais d'injection.
+    assert!(advisor_acp_meta(&advisor_profile(&[]), &advisor_meta(Some("opus"))).is_none());
+    // advisor non posé → rien (défaut du profil/agent).
+    assert!(advisor_acp_meta(&advisor_profile(&["opus"]), &advisor_meta(None)).is_none());
+    // Valeur → advisorModel via extraArgs.settings.
+    let v = advisor_acp_meta(&advisor_profile(&["opus"]), &advisor_meta(Some("fable"))).unwrap();
+    assert_eq!(
+        v["claudeCode"]["options"]["extraArgs"]["settings"],
+        serde_json::json!("{\"advisorModel\":\"fable\"}")
+    );
+    // "off" → désactivation explicite par env.
+    let v = advisor_acp_meta(&advisor_profile(&["opus"]), &advisor_meta(Some("off"))).unwrap();
+    assert_eq!(
+        v["claudeCode"]["options"]["env"]["CLAUDE_CODE_DISABLE_ADVISOR_TOOL"],
+        "1"
+    );
+}
+
+// --- Connexion NDJSON : ligne invalide, borne, cross-protocol ----
+
+use super::{is_http_request_line, next_bounded_line, Daemon, MAX_LINE_BYTES};
+use serde_json::Value;
+use std::collections::HashMap;
+use std::sync::Arc;
+use tokio::io::{AsyncBufReadExt as _, AsyncReadExt, AsyncWriteExt, BufReader};
+
+/// Daemon minimal en tempdir — aucun listener ouvert, aucune
+/// session : juste de quoi servir une connexion NDJSON sur duplex.
+async fn daemon_test(tag: &str) -> Arc<Daemon> {
+    let root = std::env::temp_dir().join(format!("ac-serveconn-{tag}-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&root);
+    std::fs::create_dir_all(&root).unwrap();
+    let (d, _resumable) = Daemon::open(
+        root,
+        HashMap::new(),
+        super::RetentionCfg::default(),
+        super::A2aCfg::default(),
+        Vec::new(),
+        "127.0.0.1:0".into(),
+        super::OrchCfg::default(),
+        super::ReviewQueueCfg::default(),
+        super::CompactCfg::default(),
+        super::WatchdogCfg::default(),
+        false,
+        HashMap::new(),
+        std::sync::Arc::from("test-token"),
+    )
+    .await
+    .unwrap();
+    d
+}
+
+/// Première ligne HTTP (« METHOD cible HTTP/v ») — signature
+/// byte-level du garde cross-protocol.
+#[test]
+fn http_request_line_detection() {
+    assert!(is_http_request_line(b"GET / HTTP/1.1"));
+    assert!(is_http_request_line(b"POST /api/x HTTP/2"));
+    assert!(is_http_request_line(b"OPTIONS * HTTP/1.1"));
+    assert!(is_http_request_line(b"CONNECT h:443 HTTP/1.1"));
+    assert!(!is_http_request_line(b"{\"id\":1,\"req\":\"x\"}"));
+    // Pas de cible séparée par un espace.
+    assert!(!is_http_request_line(b"GET /HTTP/1.1"));
+    assert!(!is_http_request_line(b"GET / HTTP/"));
+    // Méthode hors liste / casse → pas une request line reconnue :
+    // retombe sur le chemin « ligne non-JSON » (erreur puis close).
+    assert!(!is_http_request_line(b"PRI * HTTP/2.0"));
+    assert!(!is_http_request_line(b"get / http/1.1"));
+    assert!(!is_http_request_line(b""));
+}
+
+/// La borne de ligne : au-delà de MAX_LINE_BYTES la lecture échoue
+/// sans lire le reste ; exactement à la borne elle passe. '\n' et
+/// '\r' finaux retirés, queue de flux sans '\n' rendue telle quelle.
+#[tokio::test]
+async fn bounded_line_cap() {
+    // Ligne énorme sans '\n' → erreur (le fragment reste dans buf :
+    // un appel Err = connexion morte, buf n'est pas réutilisé).
+    let big = vec![b'x'; MAX_LINE_BYTES + 8];
+    let mut buf = Vec::new();
+    assert!(next_bounded_line(&mut BufReader::new(&big[..]), &mut buf)
+        .await
+        .is_err());
+    // Pareil avec le '\n' tout à la fin : la borne frappe avant.
+    let mut big2 = vec![b'x'; MAX_LINE_BYTES + 8];
+    big2.push(b'\n');
+    assert!(
+        next_bounded_line(&mut BufReader::new(&big2[..]), &mut Vec::new())
+            .await
+            .is_err()
+    );
+    // Exactement à la borne + '\n' → ligne complète.
+    let mut ok = vec![b'y'; MAX_LINE_BYTES];
+    ok.push(b'\n');
+    let l = next_bounded_line(&mut BufReader::new(&ok[..]), &mut Vec::new())
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(l.len(), MAX_LINE_BYTES);
+    // « a\r\nb » : '\r' retiré, queue sans '\n' rendue puis EOF.
+    let mut r = BufReader::new(&b"a\r\nb"[..]);
+    let mut buf = Vec::new();
+    assert_eq!(
+        next_bounded_line(&mut r, &mut buf).await.unwrap().unwrap(),
+        b"a"
+    );
+    assert_eq!(
+        next_bounded_line(&mut r, &mut buf).await.unwrap().unwrap(),
+        b"b"
+    );
+    assert!(next_bounded_line(&mut r, &mut buf).await.unwrap().is_none());
+}
+
+/// Une requête HTTP sur le socket NDJSON : la connexion se ferme
+/// SANS répondre — le corps ne doit jamais être exécuté comme RPC.
+#[tokio::test]
+async fn serve_conn_ferme_sur_http() {
+    let d = daemon_test("http").await;
+    let (client, server) = tokio::io::duplex(64 * 1024);
+    let serve = {
+        let d = Arc::clone(&d);
+        tokio::spawn(async move {
+            d.serve_conn(server, "tcp 127.0.0.1:9", None, super::conn_meta())
+                .await
+        })
+    };
+    let (mut rd, mut wr) = tokio::io::split(client);
+    wr.write_all(b"POST / HTTP/1.1\r\nHost: x\r\n\r\n{\"id\":1,\"req\":\"daemon_status\"}\n")
+        .await
+        .unwrap();
+    let r = tokio::time::timeout(std::time::Duration::from_secs(5), serve)
+        .await
+        .expect("serve_conn stuck")
+        .expect("serve_conn task");
+    assert!(r.is_ok(), "{r:?}");
+    // Aucune réponse émise — surtout pas d'« ok:true » pour le corps
+    // JSON qui suivait les en-têtes HTTP.
+    let out = tokio::time::timeout(std::time::Duration::from_secs(5), async {
+        let mut v = Vec::new();
+        rd.read_to_end(&mut v).await.map(|_| v)
+    })
+    .await
+    .expect("eof")
+    .unwrap();
+    assert!(
+        out.is_empty(),
+        "réponse inattendue: {}",
+        String::from_utf8_lossy(&out)
+    );
+}
+
+/// Un JSON valide de `req` inconnue : erreur parse portant l'id, et
+/// la connexion reste ouverte (compat client plus récent).
+#[tokio::test]
+async fn serve_conn_req_inconnue_reste_ouverte() {
+    let d = daemon_test("unknown").await;
+    let (client, server) = tokio::io::duplex(64 * 1024);
+    let serve = {
+        let d = Arc::clone(&d);
+        tokio::spawn(async move {
+            d.serve_conn(server, "unix#1", None, super::conn_meta())
+                .await
+        })
+    };
+    let (rd, mut wr) = tokio::io::split(client);
+    let mut rd = BufReader::new(rd);
+    wr.write_all(b"{\"id\":42,\"req\":\"no_such_req\"}\n")
+        .await
+        .unwrap();
+    let mut line = String::new();
+    tokio::time::timeout(std::time::Duration::from_secs(5), rd.read_line(&mut line))
+        .await
+        .expect("timeout")
+        .unwrap();
+    let v: Value = serde_json::from_str(&line).unwrap();
+    assert_eq!(v["id"], 42);
+    assert_eq!(v["ok"], false);
+    assert!(
+        v["error"].as_str().unwrap_or_default().contains("parse"),
+        "{v}"
+    );
+    // Toujours ouverte : une vraie requête obtient sa réponse.
+    wr.write_all(b"{\"id\":7,\"req\":\"list_sessions\"}\n")
+        .await
+        .unwrap();
+    line.clear();
+    tokio::time::timeout(std::time::Duration::from_secs(5), rd.read_line(&mut line))
+        .await
+        .expect("timeout")
+        .unwrap();
+    let v: Value = serde_json::from_str(&line).unwrap();
+    assert_eq!(v["id"], 7);
+    assert_eq!(v["ok"], true);
+    drop(wr);
+    drop(rd);
+    tokio::time::timeout(std::time::Duration::from_secs(5), serve)
+        .await
+        .expect("serve_conn stuck")
+        .expect("serve_conn task")
+        .unwrap();
+}
+
+type TestRd = BufReader<tokio::io::ReadHalf<tokio::io::DuplexStream>>;
+type TestWr = tokio::io::WriteHalf<tokio::io::DuplexStream>;
+
+/// Une requête NDJSON → sa ligne de réponse (len brute + Value).
+async fn rpc_call(
+    rd: &mut TestRd,
+    wr: &mut TestWr,
+    serve: &mut tokio::task::JoinHandle<anyhow::Result<()>>,
+    id: u64,
+    body: &str,
+) -> (usize, Value) {
+    wr.write_all(format!("{{\"id\":{id},{body}}}\n").as_bytes())
+        .await
+        .unwrap();
+    wr.flush().await.unwrap();
+    // Les pushes partagent le même flux : on saute toute ligne qui
+    // n'est pas la réponse de CET id.
+    loop {
+        let mut line = String::new();
+        let n = tokio::time::timeout(std::time::Duration::from_secs(15), rd.read_line(&mut line))
+            .await
+            .expect("timeout")
+            .unwrap();
+        if n == 0 {
+            let res = (&mut *serve).await;
+            panic!("id={id}: EOF — serve result: {res:?}");
+        }
+        let len = line.len();
+        let v: Value = serde_json::from_str(&line)
+            .unwrap_or_else(|e| panic!("id={id} ligne {len} o non-JSON ({e}): {:.200}", line));
+        if v.get("id").and_then(Value::as_u64) == Some(id) {
+            return (len, v);
+        }
+        eprintln!("id={id}: ligne ignorée ({} o): {:.160}", len, line);
+    }
+}
+
+/// `pr_list_page` : pagination bornée en octets + `if_version` →
+/// `unchanged` (item #367 — le pr_list intégral dépassait 1,9 Mo).
+#[tokio::test]
+#[allow(unused_assignments)] // le compteur `next_id` déborde après le dernier appel!
+async fn pr_list_page_pagination_and_version() {
+    let d = daemon_test("prpage").await;
+    // 25 entrées à notes volumineuses (~20 Kio) : la borne 128 Kio
+    // page ~6 entrées même avec limit=50 — chaque ligne NDJSON reste
+    // très en dessous du seuil « giant line ».
+    for i in 0..25u64 {
+        d.prs
+            .track(crate::prs::TrackIn {
+                session: Some("s-x".into()),
+                repo: format!("o/r{i}"),
+                pr: i + 1,
+                forge: String::new(),
+                host: String::new(),
+                change_id: None,
+                url: None,
+                branch: None,
+                title: None,
+                status: None,
+                note: Some("n".repeat(20 * 1024)),
+                sync_fails: None,
+                review: None,
+                ci: None,
+            })
+            .unwrap();
+    }
+    let (client, server) = tokio::io::duplex(4 * 1024 * 1024);
+    let mut serve = {
+        let d = Arc::clone(&d);
+        tokio::spawn(async move {
+            d.serve_conn(server, "unix#prpage", None, super::conn_meta())
+                .await
+        })
+    };
+    let (rd, mut wr) = tokio::io::split(client);
+    let mut rd = BufReader::new(rd);
+    let mut next_id = 1u64;
+    macro_rules! call {
+        ($body:expr) => {{
+            let id = next_id;
+            next_id += 1;
+            rpc_call(&mut rd, &mut wr, &mut serve, id, $body).await
+        }};
+    }
+    // Page 1 : ~6 entrées (borne octets), total=25, version posée.
+    // `client.proto` = niveau cap (#421) : sans lui la connexion serait
+    // « pré-cap » et pr_list tolérerait la frame de 520 Kio — le test
+    // du cap strict (#415) exige un pair à jour.
+    let (len1, p1) =
+        call!(r#""req":"pr_list_page","limit":50,"offset":0,"client":{"kind":"t","proto":1}"#);
+    assert_eq!(p1["id"], 1);
+    assert_eq!(p1["ok"], true, "{p1}");
+    let prs1 = p1["result"]["prs"].as_array().unwrap();
+    assert!(!prs1.is_empty() && prs1.len() < 25, "{}", prs1.len());
+    assert_eq!(p1["result"]["total"], 25);
+    assert!(p1["result"]["version"].as_str().is_some());
+    // La ligne reste bornée (~48 Kio + enveloppe, #415) — très sous giant.
+    assert!(len1 < 160 * 1024, "page1 = {len1} o");
+    let version = p1["result"]["version"].as_str().unwrap().to_string();
+    let off = p1["result"]["next_offset"].as_u64().unwrap();
+    assert_eq!(off as usize, prs1.len());
+    // if_version identique → unchanged, aucune entrée sérialisée.
+    let (_, p2) = call!(&format!(
+        r#""req":"pr_list_page","limit":50,"offset":0,"if_version":"{version}""#
+    ));
+    assert_eq!(p2["result"]["unchanged"], true, "{p2}");
+    assert!(p2["result"].get("prs").is_none(), "{p2}");
+    // Pages suivantes : on collecte tout le registre sans doublon.
+    let mut seen: Vec<u64> = prs1.iter().map(|e| e["pr"].as_u64().unwrap()).collect();
+    let mut offset = off;
+    // ~2 entrées/page à la borne 48 Kio (#415) — 26 entrées ≈ 13 pages.
+    for _ in 0..40 {
+        let (_, pg) = call!(&format!(
+            r#""req":"pr_list_page","limit":50,"offset":{offset}"#
+        ));
+        let arr = pg["result"]["prs"].as_array().unwrap();
+        for e in arr {
+            seen.push(e["pr"].as_u64().unwrap());
+        }
+        match pg["result"]["next_offset"].as_u64() {
+            Some(n) if n > offset => offset = n,
+            _ => break,
+        }
+    }
+    seen.sort_unstable();
+    seen.dedup();
+    assert_eq!(seen, (1..=25).collect::<Vec<u64>>(), "{seen:?}");
+    // Mutation du registre → version change → if_version ne matche plus.
+    d.prs
+        .track(crate::prs::TrackIn {
+            session: Some("s-x".into()),
+            repo: "o/new".into(),
+            pr: 99,
+            forge: String::new(),
+            host: String::new(),
+            change_id: None,
+            url: None,
+            branch: None,
+            title: None,
+            status: None,
+            note: None,
+            sync_fails: None,
+            review: None,
+            ci: None,
+        })
+        .unwrap();
+    let (_, p3) = call!(&format!(
+        r#""req":"pr_list_page","limit":50,"offset":0,"if_version":"{version}""#
+    ));
+    assert_ne!(
+        p3["result"].get("unchanged"),
+        Some(&Value::Bool(true)),
+        "{p3}"
+    );
+    assert_eq!(p3["result"]["total"], 26);
+    // Filtre session + repli legacy pr_list : ~26 entrées × 20 Kio de
+    // notes ≈ 520 Kio > proto::MAX_FRAME_BYTES — le cap structurel
+    // (#415) remplace la réponse par une erreur explicite bornée
+    // plutôt que d'émettre une frame géante indivisible.
+    let (_, p4) = call!(r#""req":"pr_list_page","limit":50,"offset":0,"session":"nope""#);
+    assert_eq!(p4["result"]["total"], 0);
+    let (len5, p5) = call!(r#""req":"pr_list""#);
+    assert_eq!(p5["ok"], false, "{p5}");
+    // Garde proto-aware (#429) : erreur explicite pointant la variante
+    // paginée — jamais une frame > cap.
+    assert!(
+        p5["error"]
+            .as_str()
+            .unwrap_or_default()
+            .contains("pr_list too large"),
+        "{p5}"
+    );
+    assert!(
+        len5 <= proto::MAX_FRAME_BYTES + 64,
+        "frame de remplacement = {len5} o"
+    );
+    drop(wr);
+    drop(rd);
+    tokio::time::timeout(std::time::Duration::from_secs(5), serve)
+        .await
+        .expect("serve_conn stuck")
+        .expect("serve_conn task")
+        .unwrap();
+}
+
+/// Une ligne non-JSON (autre qu'HTTP) : l'erreur parse part d'abord,
+/// puis la connexion se ferme.
+#[tokio::test]
+async fn serve_conn_ligne_non_json_ferme() {
+    let d = daemon_test("garbage").await;
+    let (client, server) = tokio::io::duplex(64 * 1024);
+    let serve = {
+        let d = Arc::clone(&d);
+        tokio::spawn(async move {
+            d.serve_conn(server, "tcp 127.0.0.1:10", None, super::conn_meta())
+                .await
+        })
+    };
+    let (rd, mut wr) = tokio::io::split(client);
+    let mut rd = BufReader::new(rd);
+    wr.write_all(b"pas du json\n").await.unwrap();
+    let mut line = String::new();
+    tokio::time::timeout(std::time::Duration::from_secs(5), rd.read_line(&mut line))
+        .await
+        .expect("timeout")
+        .unwrap();
+    let v: Value = serde_json::from_str(&line).unwrap();
+    assert_eq!(v["id"], 0);
+    assert_eq!(v["ok"], false);
+    assert!(
+        v["error"].as_str().unwrap_or_default().contains("parse"),
+        "{v}"
+    );
+    // Puis fermeture : EOF côté client, serve_conn retourné propre.
+    line.clear();
+    let n = tokio::time::timeout(std::time::Duration::from_secs(5), rd.read_line(&mut line))
+        .await
+        .expect("timeout")
+        .unwrap();
+    assert_eq!(n, 0, "{line}");
+    tokio::time::timeout(std::time::Duration::from_secs(5), serve)
+        .await
+        .expect("serve_conn stuck")
+        .expect("serve_conn task")
+        .unwrap();
+}
+
+/// Fenêtre de versions mixtes (#421) : le cap `MAX_FRAME_BYTES` (#415)
+/// ne s'applique strictement qu'aux clients déclarant
+/// `ClientIdentity.proto >= CLIENT_PROTO_FRAME_CAP`. Un client pré-cap
+/// (identité absente — vieux pair — ou proto plus bas) reçoit les
+/// frames larges dans la limite legacy au lieu de l'erreur
+/// « response too large » qui le privait de toute donnée.
+#[tokio::test]
+async fn frame_cap_legacy_vs_proto_client() {
+    let d = daemon_test("framecap").await;
+    // ~5 × 20 Kio de notes ≈ 100 Kio de réponse : > cap strict 64 Kio,
+    // < plafond legacy 8 Mio — le cas exact des frames pré-cap.
+    for i in 0..5u64 {
+        d.prs
+            .track(crate::prs::TrackIn {
+                session: Some("s-x".into()),
+                repo: format!("o/r{i}"),
+                pr: i + 1,
+                forge: String::new(),
+                host: String::new(),
+                change_id: None,
+                url: None,
+                branch: None,
+                title: None,
+                status: None,
+                note: Some("n".repeat(20 * 1024)),
+                sync_fails: None,
+                review: None,
+                ci: None,
+            })
+            .unwrap();
+    }
+
+    // ── Client pré-cap : aucune identité → meta None → plafond legacy.
+    let (client, server) = tokio::io::duplex(4 * 1024 * 1024);
+    let mut serve = {
+        let d = Arc::clone(&d);
+        tokio::spawn(async move {
+            d.serve_conn(server, "unix#legacy", None, super::conn_meta())
+                .await
+        })
+    };
+    let (rd, mut wr) = tokio::io::split(client);
+    let mut rd = BufReader::new(rd);
+    let (len, v) = rpc_call(&mut rd, &mut wr, &mut serve, 1, r#""req":"pr_list""#).await;
+    assert_eq!(v["ok"], true, "{v}");
+    assert_eq!(v["result"].as_array().unwrap().len(), 5, "{v}");
+    assert!(
+        len > proto::MAX_FRAME_BYTES,
+        "frame legacy attendue > {} o, obtenue {len} o",
+        proto::MAX_FRAME_BYTES
+    );
+    drop(wr);
+    drop(rd);
+    tokio::time::timeout(std::time::Duration::from_secs(5), serve)
+        .await
+        .expect("serve_conn stuck")
+        .expect("serve_conn task")
+        .unwrap();
+
+    // ── Client proto à jour : même requête → erreur bornée explicite.
+    let (client, server) = tokio::io::duplex(4 * 1024 * 1024);
+    let mut serve = {
+        let d = Arc::clone(&d);
+        tokio::spawn(async move {
+            d.serve_conn(server, "unix#proto", None, super::conn_meta())
+                .await
+        })
+    };
+    let (rd, mut wr) = tokio::io::split(client);
+    let mut rd = BufReader::new(rd);
+    let (len, v) = rpc_call(
+        &mut rd,
+        &mut wr,
+        &mut serve,
+        1,
+        r#""req":"pr_list","client":{"kind":"t","proto":1}"#,
+    )
+    .await;
+    assert_eq!(v["ok"], false, "{v}");
+    // #429 : garde explicite dans le handler (message + variante
+    // paginée) — le cap générique reste le filet pour les autres RPC.
+    assert!(
+        v["error"]
+            .as_str()
+            .unwrap_or_default()
+            .contains("pr_list too large"),
+        "{v}"
+    );
+    assert!(
+        len <= proto::MAX_FRAME_BYTES + 64,
+        "frame de remplacement = {len} o"
+    );
+    drop(wr);
+    drop(rd);
+    tokio::time::timeout(std::time::Duration::from_secs(5), serve)
+        .await
+        .expect("serve_conn stuck")
+        .expect("serve_conn task")
+        .unwrap();
+}
+
+/// #421 (suite) : les catalogues par session — commandes slash,
+/// options de config, modèles, advisors (~40-80 Ko/session, quasi
+/// statiques par agent) — sont élagués des LISTES et séparés de
+/// `session_info` pour les clients proto ≥ CLIENT_PROTO_CATALOGS :
+/// `session_catalogs` les sert, borné sous le cap de frame. Sans
+/// proto (vieux pair) : meta complet, comportement historique.
+#[allow(unused_assignments)] // le compteur `next_id` déborde après le dernier appel!
+#[tokio::test]
+async fn session_catalogs_split_and_slim_lists() {
+    let d = daemon_test("catsplit").await;
+    // Catalogues gras — le cas réel (session_info 88 Ko sur ec2).
+    let fat_cmds: Vec<proto::CmdInfo> = (0..120)
+        .map(|i| proto::CmdInfo::Full {
+            name: format!("/cmd-{i}"),
+            description: "d".repeat(300),
+            hint: String::new(),
+        })
+        .collect();
+    let fat_opts: Vec<proto::ConfigOpt> = (0..80)
+        .map(|i| proto::ConfigOpt {
+            value: format!("v{i}"),
+            name: format!("Option {i}"),
+            description: "d".repeat(200),
+        })
+        .collect();
+    let meta = proto::SessionMeta {
+        id: "s-fat".into(),
+        agent: "test".into(),
+        title: "fat".into(),
+        cwd: "/tmp".into(),
+        reported_cwd: None,
+        created_at: proto::now_iso(),
+        native_session_id: None,
+        mode: None,
+        model: None,
+        model_source: None,
+        model_override_sid: None,
+        supports_load: None,
+        available_modes: vec![],
+        available_commands: fat_cmds,
+        available_models: (0..200).map(|i| format!("model-{i}")).collect(),
+        advisor: None,
+        advisor_models: vec!["adv".into()],
+        config_options: vec![proto::ConfigOption {
+            id: "model".into(),
+            name: "Model".into(),
+            category: "model".into(),
+            current_value: "v0".into(),
+            options: fat_opts,
+        }],
+        pending_config: Default::default(),
+        desired_config: Default::default(),
+        state: "idle".into(),
+        group: None,
+        spawned_by: None,
+        origin: None,
+        context_used: None,
+        context_size: None,
+        last_error: None,
+        wait: None,
+        state_since: None,
+    };
+    let dir = crate::session::Session::create_dir(&d.root, &meta).unwrap();
+    let s = crate::session::Session::open(dir, &d.compact, std::sync::Arc::clone(&d.caps)).unwrap();
+    d.sessions.write().await.insert("s-fat".into(), s);
+
+    let (client, server) = tokio::io::duplex(4 * 1024 * 1024);
+    let mut serve = {
+        let d = Arc::clone(&d);
+        tokio::spawn(async move {
+            d.serve_conn(server, "unix#cats", None, super::conn_meta())
+                .await
+        })
+    };
+    let (rd, mut wr) = tokio::io::split(client);
+    let mut rd = BufReader::new(rd);
+    let mut next_id = 1u64;
+    macro_rules! call {
+        ($body:expr) => {{
+            let id = next_id;
+            next_id += 1;
+            rpc_call(&mut rd, &mut wr, &mut serve, id, $body).await
+        }};
+    }
+
+    // ── Client sans proto (meta conn vide — la 1re requête ne porte
+    // pas `client`) : meta complet, pas de marqueur. DOIT passer avant
+    // la requête identifiée : la meta de connexion est collante.
+    let (_, info0) = call!(r#""req":"session_info","session":"s-fat""#);
+    assert_eq!(info0["ok"], true, "{info0}");
+    assert!(info0["result"].get("catalogs_split").is_none(), "{info0}");
+    assert_eq!(
+        info0["result"]["meta"]["available_commands"]
+            .as_array()
+            .unwrap()
+            .len(),
+        120
+    );
+
+    // ── Client proto ≥ CATALOGS : session_info élide + marqueur.
+    let (_, info) =
+        call!(r#""req":"session_info","session":"s-fat","client":{"kind":"t","proto":2}"#);
+    assert_eq!(info["ok"], true, "{info}");
+    assert_eq!(info["result"]["catalogs_split"], true, "{info}");
+    let m = &info["result"]["meta"];
+    assert_eq!(m["available_commands"].as_array().unwrap().len(), 0, "{m}");
+    assert_eq!(m["config_options"].as_array().unwrap().len(), 0, "{m}");
+    assert_eq!(m["available_models"].as_array().unwrap().len(), 0, "{m}");
+    assert_eq!(m["advisor_models"].as_array().unwrap().len(), 0, "{m}");
+    // … et session_catalogs rend les catalogues, bornés.
+    let (clen, cat) = call!(r#""req":"session_catalogs","session":"s-fat""#);
+    assert_eq!(cat["ok"], true, "{cat}");
+    assert_eq!(
+        cat["result"]["available_commands"]
+            .as_array()
+            .unwrap()
+            .len(),
+        120
+    );
+    assert!(clen <= proto::MAX_FRAME_BYTES + 64, "catalogs = {clen} o");
+
+    // ── Liste paginée : entrées élaguées, page bornée malgré les
+    // catalogues (avant : ~100 Ko/entrée → page de 400 Ko).
+    let (plen, page) = call!(r#""req":"list_sessions_page","limit":50,"offset":0"#);
+    assert_eq!(page["ok"], true, "{page}");
+    let entries = page["result"]["sessions"].as_array().unwrap();
+    assert_eq!(entries.len(), 1, "{page}");
+    assert_eq!(
+        entries[0]["available_commands"].as_array().unwrap().len(),
+        0
+    );
+    assert!(plen <= proto::MAX_FRAME_BYTES, "page = {plen} o");
+
+    drop(wr);
+    drop(rd);
+    tokio::time::timeout(std::time::Duration::from_secs(5), serve)
+        .await
+        .expect("serve_conn stuck")
+        .expect("serve_conn task")
+        .unwrap();
+}
+
+/// Upload par lot : N create_path concurrents sur la même cible — un
+/// seul crée, les autres doivent recevoir la collision normalisée
+/// « already exists » (EEXIST du syscall), jamais le libellé OS brut que
+/// le client ne savait pas dédupliquer (#427).
+#[tokio::test(flavor = "multi_thread", worker_threads = 8)]
+async fn create_path_concurrent_collision_is_already_exists() {
+    let d = daemon_test("create-race").await;
+    let cwd = std::env::temp_dir().join(format!("ac-create-race-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&cwd);
+    std::fs::create_dir_all(&cwd).unwrap();
+    let meta = proto::SessionMeta {
+        id: "s-up".into(),
+        agent: "test".into(),
+        title: "uploads".into(),
+        cwd: cwd.to_string_lossy().into_owned(),
+        reported_cwd: None,
+        created_at: proto::now_iso(),
+        native_session_id: None,
+        mode: None,
+        model: None,
+        model_source: None,
+        model_override_sid: None,
+        supports_load: None,
+        available_modes: vec![],
+        available_commands: vec![],
+        available_models: vec![],
+        advisor: None,
+        advisor_models: vec![],
+        config_options: vec![],
+        pending_config: Default::default(),
+        desired_config: Default::default(),
+        state: "idle".into(),
+        group: None,
+        spawned_by: None,
+        origin: None,
+        context_used: None,
+        context_size: None,
+        last_error: None,
+        wait: None,
+        state_since: Some(proto::now_unix()),
+    };
+    let dir = crate::session::Session::create_dir(&d.root, &meta).unwrap();
+    let s = crate::session::Session::open(dir, &d.compact, Arc::clone(&d.caps)).unwrap();
+    d.sessions.write().await.insert("s-up".into(), s);
+
+    let mut handles = Vec::new();
+    for _ in 0..48 {
+        let d = Arc::clone(&d);
+        handles.push(tokio::spawn(async move {
+            d.h_create_path("s-up".into(), "same.txt".into(), false)
+                .await
+        }));
+    }
+    let mut created = 0usize;
+    let mut exists = 0usize;
+    let mut other = Vec::new();
+    for h in handles {
+        match h.await.unwrap() {
+            Ok(_) => created += 1,
+            Err(e) => {
+                let msg = format!("{e:#}");
+                if msg.contains("already exists") {
+                    exists += 1;
+                } else {
+                    other.push(msg);
+                }
+            }
+        }
+    }
+    assert_eq!(created, 1, "one creator wins — other: {other:?}");
+    assert_eq!(exists, 47, "collisions normalized — other: {other:?}");
+    assert!(other.is_empty(), "{other:?}");
+    let _ = std::fs::remove_dir_all(&cwd);
+}
+
+/// #429 : `list_components`/`component_info` allégés pour les clients
+/// proto ≥ CLIENT_PROTO_COMPONENTS — la liste ne porte plus `spec`
+/// (params_schema = le poste le plus gras, ~70 Ko chez l'orchestrateur)
+/// mais `has_params`/`queries`, et `component_info` factorise les enums
+/// dupliqués en `choice_sets`. Sans proto (vieux pair, plafond legacy)
+/// : formes historiques complètes, comportement inchangé.
+#[allow(unused_assignments)]
+#[tokio::test]
+async fn components_lean_list_and_choice_sets() {
+    let d = daemon_test("complean").await;
+    // Spec « fat-comp » : 4 params enum partageant le même jeu de choix
+    // (~25 Ko dupliqués ×4 ≈ 100 Ko dans la forme à plat) — le cas
+    // schéma orchestrateur, en miniature.
+    let choices: Vec<String> = (0..500)
+        .map(|i| format!("model-family-{i}-{}", "x".repeat(20)))
+        .collect();
+    let labels: Vec<String> = (0..500).map(|i| format!("Modèle {i}")).collect();
+    let param = |key: &str| proto::ParamSpec {
+        key: key.into(),
+        label: key.into(),
+        description: None,
+        required: false,
+        kind: proto::ParamKind::Enum,
+        default: None,
+        secret: false,
+        validation: None,
+        choices: choices.clone(),
+        choice_labels: labels.clone(),
+        open_enum: false,
+        group: None,
+        choice_set: None,
+    };
+    let spec = proto::ComponentSpec {
+        name: "fat-comp".into(),
+        kind: proto::ComponentKind::External,
+        command: vec![],
+        version_argv: None,
+        min_version: None,
+        env: Default::default(),
+        cwd: None,
+        autostart: false,
+        restart: proto::RestartPolicy::OnFailure,
+        restart_sec: 5,
+        healthcheck: proto::Healthcheck::None,
+        description: Some("spec volontairement grasse".into()),
+        queries: [("state".to_string(), vec!["true".to_string()])]
+            .into_iter()
+            .collect(),
+        catalog: None,
+        params_schema: vec![param("a"), param("b"), param("c"), param("d")],
+        params: Default::default(),
+        render: None,
+        view_dir: None,
+    };
+    d.components
+        .clone()
+        .upsert("fat-comp", spec)
+        .await
+        .expect("upsert fat-comp");
+
+    let (client, server) = tokio::io::duplex(4 * 1024 * 1024);
+    let mut serve = {
+        let d = Arc::clone(&d);
+        tokio::spawn(async move {
+            d.serve_conn(server, "unix#complean", None, super::conn_meta())
+                .await
+        })
+    };
+    let (rd, mut wr) = tokio::io::split(client);
+    let mut rd = BufReader::new(rd);
+    let mut next_id = 1u64;
+    macro_rules! call {
+        ($body:expr) => {{
+            let id = next_id;
+            next_id += 1;
+            rpc_call(&mut rd, &mut wr, &mut serve, id, $body).await
+        }};
+    }
+
+    // ── Sans proto (plafond legacy — meta conn vide) : formes
+    // historiques, spec complète à plat. DOIT passer avant la requête
+    // identifiée : la meta de connexion est collante.
+    let (llen, list0) = call!(r#""req":"list_components""#);
+    assert_eq!(list0["ok"], true, "{list0}");
+    let fat0 = list0["result"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|i| i["name"] == "fat-comp")
+        .expect("fat-comp dans la liste");
+    assert_eq!(
+        fat0["spec"]["params_schema"][0]["choices"]
+            .as_array()
+            .unwrap()
+            .len(),
+        500
+    );
+    assert!(
+        llen > proto::MAX_FRAME_BYTES,
+        "liste à plat > cap ({llen} o)"
+    );
+    let (_, info0) = call!(r#""req":"component_info","name":"fat-comp""#);
+    assert_eq!(info0["ok"], true, "{info0}");
+    assert!(info0["result"].get("choice_sets").is_none(), "{info0}");
+    assert_eq!(
+        info0["result"]["spec"]["params_schema"][0]["choices"]
+            .as_array()
+            .unwrap()
+            .len(),
+        500
+    );
+
+    // ── proto ≥ COMPONENTS : liste allégée bornée quelle que soit la
+    // masse des specs — has_params/queries remplacent spec.
+    let (llen3, list3) = call!(r#""req":"list_components","client":{"kind":"t","proto":3}"#);
+    assert_eq!(list3["ok"], true, "{list3}");
+    assert!(
+        llen3 <= proto::MAX_FRAME_BYTES + 64,
+        "list_components lean = {llen3} o"
+    );
+    let fat3 = list3["result"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|i| i["name"] == "fat-comp")
+        .expect("fat-comp dans la liste lean");
+    assert!(fat3.get("spec").is_none(), "{fat3}");
+    assert_eq!(fat3["has_params"], true, "{fat3}");
+    assert_eq!(fat3["queries"], serde_json::json!(["state"]), "{fat3}");
+    // L'item orch garde son instantané léger.
+    let orch = list3["result"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|i| i["name"] == "backlog-orchestrator")
+        .expect("backlog-orchestrator dans la liste");
+    assert!(orch.get("orchestrator").is_some(), "{orch}");
+
+    // ── component_info proto ≥ COMPONENTS : enums dupliqués →
+    // choice_sets, params référencent par choice_set.
+    let (ilen, info) =
+        call!(r#""req":"component_info","name":"fat-comp","client":{"kind":"t","proto":3}"#);
+    assert_eq!(info["ok"], true, "{info}");
+    assert!(
+        ilen <= proto::MAX_FRAME_BYTES + 64,
+        "component_info dédupliquée = {ilen} o"
+    );
+    let sets = info["result"]["choice_sets"]
+        .as_object()
+        .expect("choice_sets présent");
+    assert_eq!(sets.len(), 1, "{info}");
+    assert_eq!(sets["cs0"]["choices"].as_array().unwrap().len(), 500);
+    let schema = info["result"]["spec"]["params_schema"].as_array().unwrap();
+    for p in schema {
+        assert_eq!(p["choice_set"], "cs0", "{p}");
+        // `choices` vide n'est pas sérialisé (skip_serializing_if).
+        assert!(p["choices"].as_array().is_none_or(|a| a.is_empty()), "{p}");
+    }
+
+    // ── proto < COMPONENTS (mais ≥ cap) : formes historiques — la
+    // liste à plat dépasse le cap strict → erreur bornée explicite
+    // (même garde que pr_list, #415) plutôt qu'une frame géante.
+    let (_, list2) = call!(r#""req":"list_components","client":{"kind":"t","proto":2}"#);
+    assert_eq!(list2["ok"], false, "{list2}");
+    assert!(
+        list2["error"]
+            .as_str()
+            .unwrap_or_default()
+            .contains("response too large"),
+        "{list2}"
+    );
+
+    drop(wr);
+    drop(rd);
+    tokio::time::timeout(std::time::Duration::from_secs(5), serve)
+        .await
+        .expect("serve_conn stuck")
+        .expect("serve_conn task")
+        .unwrap();
+}
+
+/// #429 (revue) : file de prompts — `queue_list` sert des aperçus
+/// tronqués avec drapeaux `queue_trunc`, `queue_get` relit le texte
+/// INTÉGRAL par pages bornées en octets sérialisés, `queue_edit`
+/// réécrit le texte complet. Couvre le parcours lecture → édition →
+/// relecture sur un message >8 Kio truffé de caractères échappables
+/// (contrôles → \uXXXX, ~6× ; multi-octets → frontières UTF-8).
+#[tokio::test]
+#[allow(unused_assignments)]
+async fn queue_trunc_flag_and_get_pages() {
+    let d = daemon_test("qget").await;
+    let meta = proto::SessionMeta {
+        id: "s-q".into(),
+        agent: "test".into(),
+        title: "q".into(),
+        cwd: "/tmp".into(),
+        reported_cwd: None,
+        created_at: proto::now_iso(),
+        native_session_id: None,
+        mode: None,
+        model: None,
+        model_source: None,
+        model_override_sid: None,
+        supports_load: None,
+        available_modes: vec![],
+        available_commands: vec![],
+        available_models: vec![],
+        advisor: None,
+        advisor_models: vec![],
+        config_options: vec![],
+        pending_config: Default::default(),
+        desired_config: Default::default(),
+        state: "idle".into(),
+        group: None,
+        spawned_by: None,
+        origin: None,
+        context_used: None,
+        context_size: None,
+        last_error: None,
+        wait: None,
+        state_since: None,
+    };
+    let dir = crate::session::Session::create_dir(&d.root, &meta).unwrap();
+    let s = crate::session::Session::open(dir, &d.compact, std::sync::Arc::clone(&d.caps)).unwrap();
+    // ~15 Kio bruts, ~35 Kio sérialisés : > EACH (8 Kio) → tronqué.
+    let mut big = String::new();
+    for i in 0..300 {
+        big.push_str(&format!("ligne {i} \"quoted\" \\path\n"));
+    }
+    big.push_str(&"\u{1}".repeat(6_000));
+    big.push_str(&"é".repeat(2_000));
+    s.send_prompt(&big, false, false).await.unwrap();
+    d.sessions.write().await.insert("s-q".into(), s);
+
+    let (client, server) = tokio::io::duplex(4 * 1024 * 1024);
+    let mut serve = {
+        let d = Arc::clone(&d);
+        tokio::spawn(async move {
+            d.serve_conn(server, "unix#qget", None, super::conn_meta())
+                .await
+        })
+    };
+    let (rd, mut wr) = tokio::io::split(client);
+    let mut rd = BufReader::new(rd);
+    let mut next_id = 1u64;
+    macro_rules! call {
+        ($body:expr) => {{
+            let id = next_id;
+            next_id += 1;
+            rpc_call(&mut rd, &mut wr, &mut serve, id, $body).await
+        }};
+    }
+
+    // ── queue_list : aperçu tronqué, drapeau posé, frame sous le cap
+    // même avec l'échappement ~6×.
+    let (llen, list) = call!(r#""req":"queue_list","session":"s-q""#);
+    assert_eq!(list["ok"], true, "{list}");
+    let q = list["result"]["queue"].as_array().unwrap();
+    let qt = list["result"]["queue_trunc"].as_array().unwrap();
+    assert_eq!(q.len(), 1, "{list}");
+    assert_eq!(qt.len(), 1, "{list}");
+    assert_eq!(qt[0], true, "{list}");
+    assert!(q[0].as_str().unwrap().ends_with('…'), "{list}");
+    assert!(llen <= proto::MAX_FRAME_BYTES + 64, "queue_list = {llen} o");
+
+    // ── queue_get : pagination jusqu'à next_offset null → le texte
+    // INTÉGRAL est reproduit à l'identique (frontières UTF-8).
+    let mut full = String::new();
+    let mut offset = 0u64;
+    let mut pages = 0u32;
+    loop {
+        pages += 1;
+        let body = format!(r#""req":"queue_get","session":"s-q","index":0,"offset":{offset}"#);
+        let (plen, page) = call!(&body);
+        assert_eq!(page["ok"], true, "{page}");
+        assert!(
+            plen <= proto::MAX_FRAME_BYTES + 64,
+            "page {pages} = {plen} o"
+        );
+        full.push_str(page["result"]["text"].as_str().unwrap());
+        match page["result"]["next_offset"].as_u64() {
+            Some(n) => {
+                assert!(n > offset, "offset doit avancer : {n} <= {offset}");
+                offset = n;
+            }
+            None => break,
+        }
+        assert!(pages < 100, "pagination ne converge pas");
+    }
+    assert_eq!(full, big, "relecture ≠ original");
+    assert!(pages > 1, "une seule page — la pagination n'est pas testée");
+
+    // ── queue_edit avec le texte INTÉGRAL relu : la file porte la
+    // version éditée complète (jamais l'aperçu).
+    let edited = format!("{big}EDIT");
+    let body = format!(
+        r#""req":"queue_edit","session":"s-q","index":0,"text":{}"#,
+        serde_json::to_string(&edited).unwrap()
+    );
+    let (_, edit) = call!(&body);
+    assert_eq!(edit["result"]["ok"], true, "{edit}");
+
+    // Relecture complète post-édition → égalité stricte.
+    let mut full2 = String::new();
+    let mut offset = 0u64;
+    loop {
+        let body = format!(r#""req":"queue_get","session":"s-q","index":0,"offset":{offset}"#);
+        let (_, page) = call!(&body);
+        assert_eq!(page["ok"], true, "{page}");
+        full2.push_str(page["result"]["text"].as_str().unwrap());
+        match page["result"]["next_offset"].as_u64() {
+            Some(n) => offset = n,
+            None => break,
+        }
+    }
+    assert_eq!(full2, edited, "texte édité ≠ attendu");
+
+    // Index hors file → erreur bornée, pas de panic.
+    let (_, bad) = call!(r#""req":"queue_get","session":"s-q","index":9,"offset":0"#);
+    assert_eq!(bad["ok"], false, "{bad}");
+
+    drop(wr);
+    drop(rd);
+    tokio::time::timeout(std::time::Duration::from_secs(5), serve)
+        .await
+        .expect("serve_conn stuck")
+        .expect("serve_conn task")
+        .unwrap();
+}

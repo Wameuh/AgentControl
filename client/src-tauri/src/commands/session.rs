@@ -56,7 +56,7 @@ async fn list_sessions_all(app: &AppHandle, k: &str, c: &Arc<Client>) -> Result<
                 let Some(sessions) = v.get("sessions").and_then(Value::as_array) else {
                     // Réponse hors forme page : erreur franche plutôt
                     // qu'un tableau vide silencieux dans le merge.
-                    anyhow::bail!("list_sessions_page: réponse hors forme");
+                    anyhow::bail!("list_sessions_page: malformed response");
                 };
                 let next = v.get("next_offset").and_then(Value::as_u64);
                 all.extend(sessions.iter().cloned());
@@ -67,7 +67,7 @@ async fn list_sessions_all(app: &AppHandle, k: &str, c: &Arc<Client>) -> Result<
             }
             Err(e) => {
                 let msg = format!("{e:#}");
-                if msg.contains("list_sessions_page") || msg.contains("unknown variant") {
+                if is_unknown_variant(&msg) {
                     app.state::<AppState>()
                         .list_page
                         .lock()
@@ -82,6 +82,140 @@ async fn list_sessions_all(app: &AppHandle, k: &str, c: &Arc<Client>) -> Result<
     client_core::log(
         Level::Warn,
         format!("list_sessions {k}: borne de pages atteinte — liste tronquée"),
+    );
+    Ok(json!(all))
+}
+
+/// PRs par page `pr_list_page` — borne le poids d'une ligne NDJSON :
+/// le registre complet dépassait 1,9 Mo sur les grosses instances et
+/// chaque timeout 8 s relançait une réponse géante (retry storm →
+/// mort silencieuse du client, item #367). `if_version` + cache
+/// `pr_cache` : tant que le registre et les reviews natives n'ont pas
+/// bougé, le poll badge 60 s ne transfère que ~100 octets.
+const PR_PAGE_SIZE: u32 = 50;
+/// Garde-fou ~2000 entrées (les pages sont aussi bornées en octets
+/// côté démon) : au-delà on rend l'accumulé plutôt que boucler.
+const PR_PAGE_MAX: u64 = 40;
+
+/// `pr_list` paginé via `pr_list_page` quand le démon la connaît,
+/// sinon la réponse unique historique — même contrat de repli que
+/// `list_sessions_all` (capacité mémorisée par clé de connexion).
+/// Retourne le tableau JSON, comme `PrList`.
+async fn pr_list_all(
+    app: &AppHandle,
+    k: &str,
+    c: &Arc<Client>,
+    session: Option<&str>,
+) -> Result<Value> {
+    let cache_key = format!("{k}\u{0}{}", session.unwrap_or(""));
+    let supported = app
+        .state::<AppState>()
+        .pr_page
+        .lock()
+        .await
+        .get(k)
+        .copied()
+        .unwrap_or(true);
+    if !supported {
+        return c
+            .call(ReqKind::PrList {
+                session: session.map(String::from),
+            })
+            .await;
+    }
+    // Cache versionné : la première page porte `if_version` —
+    // `unchanged` rend le tableau mémorisé sans transfert.
+    let cached = app
+        .state::<AppState>()
+        .pr_cache
+        .lock()
+        .await
+        .get(&cache_key)
+        .cloned();
+    let mut all: Vec<Value> = Vec::new();
+    let mut offset = 0u64;
+    // Version de la 1re page — le registre peut muter en cours de
+    // pagination : une page suivante avec une version différente
+    // signalerait un tableau incohérent → on repagine une fois.
+    let mut version: Option<String> = None;
+    let mut restarted = false;
+    for _ in 0..PR_PAGE_MAX {
+        match c
+            .call(ReqKind::PrListPage {
+                session: session.map(String::from),
+                limit: Some(PR_PAGE_SIZE),
+                offset: Some(offset),
+                if_version: (offset == 0)
+                    .then(|| cached.as_ref().map(|(v, _)| v.clone()))
+                    .flatten(),
+            })
+            .await
+        {
+            Ok(v) => {
+                app.state::<AppState>()
+                    .pr_page
+                    .lock()
+                    .await
+                    .insert(k.to_string(), true);
+                if v.get("unchanged").and_then(Value::as_bool) == Some(true) {
+                    if let Some((_, arr)) = cached {
+                        return Ok(arr);
+                    }
+                    continue;
+                }
+                let pv = v.get("version").and_then(Value::as_str).map(String::from);
+                if let (Some(f), Some(p)) = (&version, &pv) {
+                    if f != p && !restarted {
+                        restarted = true;
+                        offset = 0;
+                        all.clear();
+                        version = None;
+                        continue;
+                    }
+                }
+                if version.is_none() {
+                    version = pv;
+                }
+                let Some(prs) = v.get("prs").and_then(Value::as_array) else {
+                    anyhow::bail!("pr_list_page: malformed response");
+                };
+                let next = v.get("next_offset").and_then(Value::as_u64);
+                all.extend(prs.iter().cloned());
+                match next {
+                    Some(n) if n > offset => offset = n,
+                    _ => {
+                        if let Some(ver) = version {
+                            app.state::<AppState>()
+                                .pr_cache
+                                .lock()
+                                .await
+                                .insert(cache_key, (ver, json!(all.clone())));
+                        }
+                        return Ok(json!(all));
+                    }
+                }
+            }
+            Err(e) => {
+                let msg = format!("{e:#}");
+                if is_unknown_variant(&msg) {
+                    app.state::<AppState>()
+                        .pr_page
+                        .lock()
+                        .await
+                        .insert(k.to_string(), false);
+                    return c
+                        .call(ReqKind::PrList {
+                            session: session.map(String::from),
+                        })
+                        .await;
+                }
+                return Err(e);
+            }
+        }
+    }
+    client_core::log(
+        Level::Warn,
+        format!("pr_list {k}: borne de pages atteinte — liste tronquée"),
     );
     Ok(json!(all))
 }
@@ -102,6 +236,7 @@ pub(crate) fn ac_transport_json(st: &client_core::ClientStats) -> Value {
         "silent_ms": st.silent_ms,
         "tx_age_ms": st.tx_age_ms,
         "rx_partial": st.rx_partial,
+        "late": st.late,
     })
 }
 
@@ -145,28 +280,32 @@ pub(crate) async fn call(app: AppHandle, state: State<'_, AppState>, method: Str
         // Timeout par conn : 8 s pour les sondes (SILENT_KILL_MS côté
         // frontend = la fenêtre de « trafic récent » qui excuse un
         // timeout — pas le même réglage, à ne pas aligner aveuglément).
-        // list_sessions paginé = N allers-retours séquentiels : 20 s —
-        // ce n'est pas une sonde de vie (daemon_status la joue), un
-        // timeout allongé n'aggrave pas la détection des vraies morts.
+        // list_sessions / pr_list paginés = N allers-retours séquentiels :
+        // 20 s — ce n'est pas une sonde de vie (daemon_status la joue),
+        // un timeout allongé n'aggrave pas la détection des vraies morts.
         let secs = if method == "pr_sync" {
             60
-        } else if method == "list_sessions" {
+        } else if method == "list_sessions" || method == "pr_list" {
             20
         } else {
             8
         };
         let is_list_sessions = method == "list_sessions";
+        let is_pr_list = method == "pr_list";
         let mut set = tokio::task::JoinSet::new();
         for (k, c) in pairs {
             let req = req.clone();
             let app = app.clone();
             set.spawn(async move {
                 let t0 = std::time::Instant::now();
-                // list_sessions passe par la variante paginée (filtre
-                // les grosses lignes NDJSON) — même timeout global.
+                // list_sessions / pr_list passent par les variantes
+                // paginées (filtrent les grosses lignes NDJSON) —
+                // même timeout global.
                 let callfut = async {
                     if is_list_sessions {
                         list_sessions_all(&app, &k, &c).await
+                    } else if is_pr_list {
+                        pr_list_all(&app, &k, &c, None).await
                     } else {
                         c.call(req).await
                     }
@@ -271,6 +410,11 @@ pub(crate) async fn call(app: AppHandle, state: State<'_, AppState>, method: Str
     // term_open : la pompe de flux PTY s'abonne aux pushes AVANT l'appel —
     // le démon peut émettre les premiers octets du shell immédiatement.
     let term_rx = (method == "term_open").then(|| c.pushes.subscribe());
+    // session_info : le `session` demandé sert à la fusion
+    // session_catalogs après réponse (#421) — params est consommé
+    // par req_from, on le relève avant.
+    let sess_param =
+        params.get("session").and_then(Value::as_str).map(String::from);
     let req = req_from(&method, params)?;
     let v = c.call(req).await.map_err(|e| format!("{e:#}"))?;
     if let (Some(mut rx), Some(tid)) = (
@@ -281,8 +425,11 @@ pub(crate) async fn call(app: AppHandle, state: State<'_, AppState>, method: Str
         // indépendamment du pump subscribe (rechargements de session).
         // dead → sortie : sans lui la tâche retenait un Arc<Client> à
         // vie — conn fermée/remplacée fuyait le transport ssh.
+        // Clone avant le spawn : `c` reste empruntable pour la fusion
+        // session_catalogs plus bas (#421).
+        let dead_tx = c.dead.clone();
         tauri::async_runtime::spawn(async move {
-            let mut dead = c.dead.clone();
+            let mut dead = dead_tx;
             loop {
                 let v = match tokio::select! {
                     v = rx.recv() => v,
@@ -295,7 +442,7 @@ pub(crate) async fn call(app: AppHandle, state: State<'_, AppState>, method: Str
                         use base64::Engine;
                         json!({"push":"term_data","term":tid,
                                "data": base64::engine::general_purpose::STANDARD
-                                   .encode("\r\n\x1b[31m[données perdues]\x1b[0m\r\n")})
+                                   .encode("\r\n\x1b[31m[data lost]\x1b[0m\r\n")})
                     }
                     Err(_) => break,
                 };
@@ -313,7 +460,59 @@ pub(crate) async fn call(app: AppHandle, state: State<'_, AppState>, method: Str
             }
         });
     }
+    // session_info proto≥2 : meta élidé de ses catalogues (#421) —
+    // session_catalogs les fusionne avant retour, transparent pour
+    // tous les appelants (sélecteurs modèle/mode, slash-commands).
+    // Sans marqueur (vieux démon) ou en échec : meta inchangée.
+    if method == "session_info" {
+        return merge_session_catalogs(&c, sess_param, v).await;
+    }
     Ok(v)
+}
+
+/// Fusionne la réponse `session_catalogs` dans `meta` d'une réponse
+/// `session_info` marquée `catalogs_split` (#421). `sess_param` = le
+/// `session` demandé (la réponse ne le répète pas de façon fiable).
+async fn merge_session_catalogs(
+    c: &Arc<Client>,
+    session: Option<String>,
+    mut v: Value,
+) -> Result<Value, String> {
+    if v.get("catalogs_split").and_then(Value::as_bool) != Some(true) {
+        return Ok(v);
+    }
+    let Some(session) = session else { return Ok(v) };
+    let cat = c
+        .call(ReqKind::SessionCatalogs { session })
+        .await
+        .unwrap_or(Value::Null);
+    if let (Some(meta), Some(cat)) = (
+        v.get_mut("meta").and_then(Value::as_object_mut),
+        cat.as_object(),
+    ) {
+        for k in [
+            "available_commands",
+            "config_options",
+            "available_models",
+            "advisor_models",
+        ] {
+            if let Some(val) = cat.get(k) {
+                meta.insert(k.into(), val.clone());
+            }
+        }
+    }
+    Ok(v)
+}
+
+/// Vrai si l'erreur signifie « le démon ne connaît pas cette variante »
+/// — et SEULEMENT ça (#421) : « response too large: list_sessions_page… »
+/// contient le nom de la méthode mais relève du cap de frame, pas
+/// d'un parse — replier dessus basculait la connexion en liste non
+/// paginée, frame géante rejetée à chaque poll (60 s).
+fn is_unknown_variant(msg: &str) -> bool {
+    msg.contains("unknown variant")
+        || msg.contains("unrecognized")
+        || msg.contains("malformed response")
 }
 
 fn req_from(method: &str, p: Value) -> Result<ReqKind, String> {
@@ -327,12 +526,47 @@ fn req_from(method: &str, p: Value) -> Result<ReqKind, String> {
             limit: p.get("limit").and_then(Value::as_u64),
         },
         "update_daemon" => ReqKind::UpdateDaemon { version: s("version") },
+        // Rollback vers un binaire mis en cache par les updates du
+        // démon (#422) — `version` absent = la plus récente version
+        // cachée inférieure à la courante.
+        "rollback_daemon" => ReqKind::RollbackDaemon { version: so("version") },
+        // Restart à la demande (#432) — débloque l'état
+        // pending_restart sans nouvelle update ; un vieux démon
+        // répond « unknown variant » → l'UI affiche la marche manuelle.
+        "restart_daemon" => ReqKind::RestartDaemon,
         "list_agents" => ReqKind::ListAgents,
-        "model_costs" => ReqKind::ModelCosts { agent: s("agent") },
+        "model_costs" => ReqKind::ModelCosts {
+            agent: s("agent"),
+            offset: p.get("offset").and_then(Value::as_u64),
+            limit: p
+                .get("limit")
+                .and_then(Value::as_u64)
+                .and_then(|l| u32::try_from(l).ok()),
+        },
         "refresh_agent_caps" => ReqKind::RefreshAgentCaps { agent: s("agent") },
+        // Provisioning adaptateur ACP côté démon (agents_auto registry,
+        // #277) — bouton « installer » du dialogue nouvelle session.
+        "install_agent_adapter" => ReqKind::InstallAgentAdapter { agent: s("agent") },
         "model_catalog" => ReqKind::ModelCatalog { agent: s("agent") },
+        // Auth guidée des agents (item #402) : flux de login piloté
+        // par le démon — la saisie (code/clé) part en params.input,
+        // jamais journalisée côté client non plus (le champ password
+        // n'est pas tracé : seul method+agent le sont via TRACE_METHODS
+        // — auth_agent_input n'y figure pas volontairement).
+        "auth_agent_status" => ReqKind::AuthAgentStatus { agent: s("agent") },
+        "auth_agent_login" => ReqKind::AuthAgentLogin {
+            agent: s("agent"),
+            method: so("method"),
+        },
+        "auth_agent_input" => ReqKind::AuthAgentInput {
+            auth: s("auth"),
+            input: s("input"),
+        },
+        "auth_agent_get" => ReqKind::AuthAgentGet { auth: s("auth") },
+        "auth_agent_cancel" => ReqKind::AuthAgentCancel { auth: s("auth") },
         "list_sessions" => ReqKind::ListSessions,
         "session_info" => ReqKind::SessionInfo { session: s("session") },
+        "session_catalogs" => ReqKind::SessionCatalogs { session: s("session") },
         "new_session" => ReqKind::NewSession {
             agent: s("agent"),
             cwd: s("cwd"),
@@ -346,6 +580,7 @@ fn req_from(method: &str, p: Value) -> Result<ReqKind, String> {
         "resume_session" => ReqKind::ResumeSession {
             session: s("session"),
             native_id: so("native_id"),
+            fresh: p.get("fresh").and_then(Value::as_bool).unwrap_or(false),
         },
         "list_native_sessions" => ReqKind::ListNativeSessions { session: s("session") },
         "attach_session" => ReqKind::AttachSession {
@@ -465,6 +700,7 @@ fn req_from(method: &str, p: Value) -> Result<ReqKind, String> {
             session: s("session"),
             index: p.get("index").and_then(Value::as_u64).unwrap_or(0),
         },
+        "queue_clear" => ReqKind::QueueClear { session: s("session") },
         "pr_list" => ReqKind::PrList { session: so("session") },
         "pr_track" => ReqKind::PrTrack {
             session: so("session"),
@@ -498,7 +734,14 @@ fn req_from(method: &str, p: Value) -> Result<ReqKind, String> {
         // gate capability daemon_status.components côté frontend.
         "list_components" => ReqKind::ListComponents,
         "component_info" => ReqKind::ComponentInfo { name: s("name") },
-        "component_query" => ReqKind::ComponentQuery { name: s("name"), query: s("query") },
+        "component_query" => ReqKind::ComponentQuery {
+            name: s("name"),
+            query: s("query"),
+            // Pagination stdout (#415) — tranches bornées sous le cap
+            // de frame protocole ; absent = 1re tranche.
+            offset: p.get("offset").and_then(Value::as_u64),
+            limit: p.get("limit").and_then(Value::as_u64),
+        },
         // Token de vue plugin éphémère (iframe sandboxée + bridge
         // postMessage) — gate capability daemon_status.plugin_views.
         "plugin_view_token" => ReqKind::PluginViewToken { name: s("name") },
@@ -517,7 +760,7 @@ fn req_from(method: &str, p: Value) -> Result<ReqKind, String> {
                 .get("spec")
                 .cloned()
                 .and_then(|v| serde_json::from_value(v).ok())
-                .ok_or("component_upsert: spec absente ou invalide")?,
+                .ok_or("component_upsert: missing or invalid spec")?,
         },
         "component_remove" => ReqKind::ComponentRemove { name: s("name") },
         "component_catalog" => ReqKind::ComponentCatalog {
@@ -529,7 +772,7 @@ fn req_from(method: &str, p: Value) -> Result<ReqKind, String> {
                 None => None,
                 Some(v) => Some(
                     serde_json::from_value(v.clone())
-                        .map_err(|e| format!("component_install: params invalides: {e}"))?,
+                        .map_err(|e| format!("component_install: invalid params: {e}"))?,
                 ),
             },
         },
@@ -539,7 +782,7 @@ fn req_from(method: &str, p: Value) -> Result<ReqKind, String> {
                 .get("params")
                 .cloned()
                 .and_then(|v| serde_json::from_value(v).ok())
-                .ok_or("component_set_params: params absents ou invalides")?,
+                .ok_or("component_set_params: missing or invalid params")?,
         },
         "term_open" => ReqKind::TermOpen {
             session: s("session"),
@@ -577,7 +820,7 @@ fn req_from(method: &str, p: Value) -> Result<ReqKind, String> {
             prompt: so("prompt"),
             group: so("group"),
         },
-        m => return Err(format!("méthode inconnue: {m}")),
+        m => return Err(format!("unknown method: {m}")),
     })
 }
 

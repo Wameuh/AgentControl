@@ -16,7 +16,7 @@ import { icon, qIco } from "../ui/icons";
 import { call } from "../core/rpc";
 import { invoke, isWeb } from "../core/bridge";
 import { app } from "../core/state";
-import { isAndroid } from "../core/chrome";
+import { isAndroid, isTextDropTarget } from "../core/chrome";
 import { fmtSize } from "../core/format";
 import { t } from "../i18n";
 
@@ -152,7 +152,7 @@ export class Attachments {
       // text/uri-list / x-special/gnome-copied-files, parfois en
       // text/plain brut « copy\nfile:///… ». La webview ne lit pas les
       // chemins locaux → commandes Tauri clipboard_file_*.
-      const uris = clipboardFileUris(cd);
+      const uris = fileUris(cd);
       if (uris.length) {
         // Web : pas de lecture de chemins locaux — laisser le collage
         // texte se faire (le payload GNOME strict reste lisible) plutôt
@@ -165,30 +165,72 @@ export class Attachments {
     // Glisser-déposer : pas de DnD fichier sur Android (bouton seul).
     if (isAndroid()) return;
     const chat = $("chat");
-    const isFiles = (e: DragEvent) =>
-      e.dataTransfer?.types.includes("Files") ?? false;
+    // Cibles de drop : « Files » (navigateur/Tauri) OU drag URI — sous
+    // Linux/WebKitGTK le gestionnaire de fichiers expose text/uri-list
+    // (voire x-special/gnome-copied-files) sans type Files et souvent
+    // sans File object dans dataTransfer.files. getData n'est lisible
+    // qu'au drop : impossible de distinguer fichier file:// et lien
+    // http(s) pendant le dragover → highlight optimiste, tranché au
+    // drop (URI non-fichier → pas de preventDefault, le texte s'insère).
+    const isDropTarget = (e: DragEvent) => {
+      const types = e.dataTransfer?.types;
+      return (
+        !!types &&
+        (types.includes("Files") ||
+          types.includes("text/uri-list") ||
+          types.includes("x-special/gnome-copied-files"))
+      );
+    };
     chat.addEventListener("dragenter", (e) => {
-      if (!isFiles(e)) return;
+      if (!isDropTarget(e)) return;
       e.preventDefault();
       this.dragDepth++;
       chat.classList.add("att-drop");
       $("drop-hint").hidden = false;
     });
     chat.addEventListener("dragover", (e) => {
-      if (!isFiles(e)) return;
+      if (!isDropTarget(e)) return;
       e.preventDefault(); // requis pour autoriser le drop
       if (e.dataTransfer) e.dataTransfer.dropEffect = "copy";
     });
     chat.addEventListener("dragleave", (e) => {
-      if (!isFiles(e)) return;
+      if (!isDropTarget(e)) return;
       if (--this.dragDepth <= 0) this.endDrag();
     });
     chat.addEventListener("drop", (e) => {
-      if (!isFiles(e)) return;
-      e.preventDefault();
+      if (!isDropTarget(e)) return;
+      // Reset inconditionnel : aucun dragleave n'est émis après un drop —
+      // sans lui, hint + .att-drop resteraient affichés (drag de lien
+      // compris, intercepté ou non).
       this.endDrag();
-      const files = e.dataTransfer?.files;
-      if (files?.length) this.addFiles([...files]);
+      const dt = e.dataTransfer;
+      const files = dt?.files;
+      if (files?.length) {
+        e.preventDefault();
+        this.addFiles([...files]);
+        return;
+      }
+      // Drag URI sans File objects (gestionnaire Linux) : les file://
+      // partent en pièces jointes via les commandes Tauri
+      // clipboard_file_* ; une uri-list sans file:// (lien http(s)
+      // draggé depuis un navigateur…) n'est PAS interceptée — le drop
+      // retombe sur l'insertion texte par défaut.
+      const uris = dt ? fileUris(dt) : [];
+      if (uris.length && !isWeb) {
+        e.preventDefault();
+        void this.addClipboardUris(uris);
+        return;
+      }
+      // URI non-fichier (lien http(s)…) : le drop n'insère du texte que
+      // sur une cible éditable — ailleurs le défaut UA serait une
+      // NAVIGATION de la webview vers l'URL (perte de l'UI). « Éditable »
+      // = isTextDropTarget (textarea / input textuel / contenteditable
+      // réel — les checkbox/select de #settings-view et #conn-view,
+      // enfants de #chat, sont exclus). « Files » sans liste exploitable
+      // garde l'ancien preventDefault (rien à insérer).
+      if (!isTextDropTarget(e) || dt?.types.includes("Files")) {
+        e.preventDefault();
+      }
     });
   }
 
@@ -341,7 +383,8 @@ export class Attachments {
     try {
       // Dossiers d'uploads : .ac-uploads/<sid>/ (un par session — le
       // démon purge ce sous-dossier à delete_session). create exclusif
-      // → « existe déjà » = présent, toute autre erreur est fatale.
+      // → collision = présent (already exists ou EEXIST OS), toute
+      // autre erreur est fatale.
       for (const d of [DIR, `${DIR}/${a.sid}`]) {
         await call("create_path", {
           session: a.sid,
@@ -349,7 +392,7 @@ export class Attachments {
           dir: true,
           conn,
         }).catch((e) => {
-          if (!/existe déjà/i.test(String(e))) throw e;
+          if (!isExistsError(e)) throw e;
         });
       }
       // Nom unique : .ac-uploads/<sid>/<ts>-<nom> ; collision → suffixe
@@ -368,7 +411,7 @@ export class Attachments {
           a.abs = r.path;
           break;
         } catch (e) {
-          if (!/existe déjà/i.test(String(e))) throw e;
+          if (!isExistsError(e)) throw e;
           if (n >= 99) throw e;
         }
       }
@@ -477,6 +520,17 @@ export class Attachments {
   }
 }
 
+/// Collision create_path : le démon répond « already exists » sur son
+/// pré-check, mais la course entre le check et create_new/create_dir
+/// remonte l'erreur OS brute (« File exists (os error 17) », Windows
+/// « os error 80/183 ») — les trois forment sont des collisions à
+/// dédupliquer, pas des échecs.
+function isExistsError(e: unknown): boolean {
+  return /existe déjà|already exists|file exists|os error (17|80|183)|eexist/i.test(
+    String(e),
+  );
+}
+
 /// Nom sûr pour le workspace : basename (aucun `../`) + caractères
 /// réduits aux usuels ; vide → « fichier ».
 function sanitizeName(name: string): string {
@@ -494,7 +548,8 @@ function suffixName(name: string, n: number): string {
   return `${name.slice(0, dot)}-${n + 1}${name.slice(dot)}`;
 }
 
-/// URI file:// présentes dans le clipboard du paste. Deux régimes :
+/// URI file:// portées par un DataTransfer (clipboard du paste ou
+/// drop). Deux régimes :
 /// - MIME dédiés (text/uri-list, x-special/gnome-copied-files) :
 ///   toute ligne file:// compte — ces types ne charrient que des
 ///   fichiers/URI par construction.
@@ -503,7 +558,7 @@ function suffixName(name: string, n: number): string {
 ///   restriction, coller du texte contenant une ligne file:///
 ///   détournerait le collage (texte mangé + fichier uploadé sans
 ///   action explicite).
-function clipboardFileUris(cd: DataTransfer): string[] {
+function fileUris(cd: DataTransfer): string[] {
   const out = new Set<string>();
   for (const mime of ["text/uri-list", "x-special/gnome-copied-files"]) {
     for (const u of clipboardUriLines(cd, mime)) out.add(u);

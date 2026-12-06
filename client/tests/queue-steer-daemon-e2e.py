@@ -56,7 +56,7 @@ def handle(msg):
         params = msg.get("params", {})
         text = "".join(b.get("text", "") for b in params.get("prompt", []))
         try:
-            with open(PROMPTS, "a") as f: f.write(text[:60] + "\n")
+            with open(PROMPTS, "a") as f: f.write(text[:60] + "\\n")
         except OSError: pass
         md = mode()
         if md == "accept":
@@ -150,9 +150,20 @@ def say(txt):
 class Conn:
     """Ligne JSON par ligne sur le socket TCP du démon — démux par id,
     les pushes (subscribe) sont collectés à part."""
-    def __init__(self, port):
+    def __init__(self, port, home):
         self.sock = socket.create_connection(("127.0.0.1", port), timeout=30)
         self.f = self.sock.makefile("rwb")
+        # B1 : le port TCP exige `auth` en première ligne — daemon.token
+        # vit à la racine du démon (0600). FileNotFoundError = démon pas
+        # encore prêt → la boucle d'appel retente.
+        token = open(os.path.join(home, "daemon.token")).read().strip()
+        self.f.write((json.dumps({"id": 0, "req": "auth", "token": token}) + "\n").encode())
+        self.f.flush()
+        line = self.f.readline()
+        if not line:
+            raise OSError("conn fermée avant la réponse auth")
+        resp = json.loads(line)
+        assert resp.get("ok"), f"tcp auth refusée: {resp}"
         self.n = 0
         self.lock = threading.Lock()
         self.pending = {}
@@ -246,7 +257,7 @@ def main():
         t0 = time.time()
         while time.time() - t0 < 15:
             try:
-                c = Conn(port)
+                c = Conn(port, home)
                 break
             except OSError:
                 if daemon.poll() is not None:
@@ -281,8 +292,8 @@ def main():
         sy = [e for e in evs if e["type"] == "system"]
         check("user_message steer=true « second » au journal",
               len(um) == 1 and um[0].get("steer") is True, str(um))
-        check("event « promu en steer par l'utilisateur » au journal",
-              any("promu en steer" in (e.get("text") or "") for e in sy),
+        check("event « promoted to steer » au journal",
+              any("promoted to steer" in (e.get("text") or "") for e in sy),
               str([e.get("text") for e in sy]))
         check("« second » absent de queue_list",
               c.result("queue_list", session=sid)["queue"] == [])
@@ -297,8 +308,8 @@ def main():
         check("requeued : entrée remise en file", r.get("queue") == ["third"], str(r))
         time.sleep(0.3)
         evs = c.result("events", session=sid, limit=50)["events"]
-        check("event « steer refusé — message remis en file »",
-              any(e["type"] == "system" and "remis en file" in (e.get("text") or "")
+        check("event « steer refused — put back in queue »",
+              any(e["type"] == "system" and "put back in queue" in (e.get("text") or "")
                   for e in evs),
               str([e.get("text") for e in evs if e["type"] == "system"]))
 
@@ -342,15 +353,35 @@ def main():
         r = c.result("queue_steer", session=sid, index=0)
         check("steer retenu côté agent → verdict optimiste",
               r["delivered"] == "steer", str(r))
-        release()                  # « first » rend la main (erreur, fin quand même)
+        set_mode("hold")
+        release()                  # « first » rend la main — succès
         time.sleep(0.5)
+        set_mode("holderr")
         release()                  # refus tardif du /compact steeré — dernier volant
+        # Refus → remise en file puis drain : /compact est re-livré à
+        # l'agent (retenu sous holderr) — la file retombe vite à vide.
         q = wait_for(lambda: c.result("queue_list", session=sid)["queue"] == [], 10)
         check("refus tardif : /compact re-livré par le drain (pas orphelin)", q,
               str(c.result("queue_list", session=sid)["queue"]))
         st = c.result("session_info", session=sid).get("meta", {}).get("state")
         check("état pas resté « compacting » fantôme", st != "compacting", st)
-        release()                  # /compact re-livré → erreur → désarm drain
+        release()                  # /compact re-livré → erreur terminale
+        # Échec de tour terminal (kind « other » — stub -32000) : depuis
+        # #486 un échec sans retry auto (rate_limit / agent mort) n'est
+        # PLUS remis en file — le message reste journalisé comme envoi
+        # échoué, l'utilisateur décide (forced send, set_model, resume).
+        # La retenue d'erreur suspend la file jusqu'à action explicite.
+        ok = wait_for(lambda: c.result("session_info", session=sid)
+                      .get("meta", {}).get("state") == "error", 5)
+        st = c.result("session_info", session=sid).get("meta", {}).get("state")
+        check("refus drain : état error (retenue posée)", st == "error", st)
+        q = c.result("queue_list", session=sid)["queue"]
+        check("refus drain : file vide (échec terminal non re-queué, #486)",
+              ok and q == [], f"state={st} queue={q}")
+        # Un envoi forcé lève la retenue — la file est déjà vide (le
+        # /compact fautif n'est pas re-queué : kind « other » sans retry).
+        set_mode("accept")
+        c.result("send", session=sid, text="flush2c", force=True)
         ok = wait_for(lambda: c.result("session_info", session=sid)
                       .get("meta", {}).get("state") == "idle", 10)
         check("session de retour idle après le refus tardif", ok,
@@ -364,7 +395,7 @@ def main():
         # drain au désarmement par « || » court-circuiterait l'enfilement
         # et perdrait la commande. Détection : le stub journalise chaque
         # prompt reçu — un /compact remis puis re-livré compte 2 envois.
-        set_mode("holderr")
+        set_mode("hold")
         c.result("send", session=sid, text="t2d")
         ok = wait_for(lambda: c.result("session_info", session=sid)
                       .get("meta", {}).get("state") == "working", 5)
@@ -375,21 +406,33 @@ def main():
         ok = wait_for(lambda: prompts_count("/compact") > n_cpt, 5)
         check("send+steer : /compact remis à l'agent", ok,
               f"prompts={prompts_count('/compact')} attendu>{n_cpt}")
-        release()                     # fin du tour t2d (erreur, fin quand même)
+        release()                     # fin du tour t2d — succès (mode hold)
         time.sleep(0.5)
+        set_mode("holderr")
         release()                     # refus tardif du /compact — dernier volant
         ok = wait_for(lambda: prompts_count("/compact") >= n_cpt + 2, 10)
         check("send+steer : /compact remis en file ET re-livré", ok,
               f"prompts={prompts_count('/compact')} attendu>={n_cpt + 2}")
-        release()                     # /compact re-livré → erreur → désarm drain
+        release()                     # /compact re-livré → erreur terminale
+        ok = wait_for(lambda: c.result("session_info", session=sid)
+                      .get("meta", {}).get("state") == "error", 5)
+        st = c.result("session_info", session=sid).get("meta", {}).get("state")
+        check("send+steer : état error (retenue posée)", st == "error", st)
+        q = c.result("queue_list", session=sid)["queue"]
+        check("send+steer : file vide (échec terminal non re-queué, #486)",
+              ok and q == [], f"state={st} queue={q}")
+        set_mode("accept")
+        c.result("send", session=sid, text="flush2d", force=True)
         ok = wait_for(lambda: c.result("session_info", session=sid)
                       .get("meta", {}).get("state") == "idle", 10)
         check("session de retour idle après send+steer", ok,
               c.result("session_info", session=sid).get("meta", {}).get("state"))
+        q = c.result("queue_list", session=sid)["queue"]
+        check("file vide en fin de send+steer", q == [], str(q))
 
         # --- 3. Compact hold --------------------------------------------------
-        # La phase 2c a terminé le tour « first » et vidé la file —
-        # re-stage un tour retenu pour remettre la session busy.
+        # Les phases 2c/2d ont soldé file + retenue d'erreur (send forcé)
+        # — re-stage un tour retenu pour remettre la session busy.
         set_mode("hold")
         c.result("send", session=sid, text="t3")        # livré direct (idle) → retenu
         ok = wait_for(lambda: c.result("session_info", session=sid)
@@ -429,8 +472,12 @@ def main():
         ok = wait_for(lambda: c.result("session_info", session=sid2)
                       .get("meta", {}).get("state") == "idle", 20)
         check("session peer prête", ok)
-        n_user_before = len([e for e in c.result("events", session=sid, limit=80)["events"]
-                             if e["type"] == "user_message"])
+        # Fenêtre bornée par seq (last_seq avant le peer_send) : les
+        # events > marque sont comptés — la fenêtre « 80 derniers »
+        # débordait depuis #486 (queue_changed émis à chaque mutation
+        # de la file → les user_message les plus anciens sortaient de
+        # la page, le compte « après » devenait < « avant »).
+        seq_mark = c.result("events", session=sid, limit=1)["last_seq"]
         c.result("peer_send", **{"from": sid2, "session": sid,
                                  "text": "coucou du peer", "delivery": "queue"})
         q = wait_for(lambda: any("coucou du peer" in t for t in
@@ -440,13 +487,14 @@ def main():
         set_mode("accept")
         r = c.result("queue_steer", session=sid, index=0)
         check("peer → delivered=steer", r["delivered"] == "steer", str(r))
-        evs = c.result("events", session=sid, limit=80)["events"]
-        n_user_after = len([e for e in evs if e["type"] == "user_message"])
+        new_evs = c.result("events", session=sid, after_seq=seq_mark,
+                           limit=500)["events"]
         check("steer peer : aucun user_message ajouté",
-              n_user_after == n_user_before, f"{n_user_before}→{n_user_after}")
+              not any(e["type"] == "user_message" for e in new_evs),
+              str([e["type"] for e in new_evs]))
         check("steer peer : peer_message tracé",
               any(e["type"] == "peer_message" and "coucou" in (e.get("text") or "")
-                  for e in evs), str([e["type"] for e in evs]))
+                  for e in new_evs), str([e["type"] for e in new_evs]))
 
         release()                     # tout termine proprement
         clear_release()

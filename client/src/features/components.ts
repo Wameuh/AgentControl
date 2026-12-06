@@ -15,7 +15,9 @@ import { isAndroid, shellOpen } from "../core/chrome";
 import { t, type Key } from "../i18n";
 import { icon } from "../ui/icons";
 import { nav } from "../ui/nav";
+import { catalogFor, ensureCatalog } from "./modelcatalog";
 import type {
+  AgentOpt,
   CatalogEntry,
   ComponentHealthcheck,
   ComponentItem,
@@ -24,9 +26,25 @@ import type {
   ParamSpec,
 } from "../core/types";
 import type { ConnectionManager } from "./connections";
+import { askUnsaved } from "../core/unsaved";
+import {
+  ParamField,
+  canonJson,
+  isCapParam,
+  paramBool,
+  paramJson,
+  paramList,
+  secLabel,
+  validateParam,
+  type CapHooks,
+  type CapOption,
+} from "./params-form";
+import { ORCH_COMPONENT, ParamsView } from "./params-view";
+
+export { ORCH_COMPONENT };
 
 /** Sous-vues du panneau : les deux onglets + éditeur + logs. */
-type Mode = "list" | "catalog" | "edit" | "logs";
+type Mode = "list" | "catalog" | "edit" | "logs" | "params";
 
 const POLL_MS = 3_000;
 /** "default" = sentinelle de regroupement frontend — la passerelle attend
@@ -55,51 +73,6 @@ const LINES = (id: string) =>
     .map((l) => l.trim())
     .filter(Boolean);
 
-/** Valeur chaîne d'un param `bool` (params/default sont en forme
- *  chaîne — mêmes acceptes que la validation démon). */
-function paramBool(v: string): boolean {
-  return ["true", "yes", "on", "1"].includes(v.trim().toLowerCase());
-}
-
-/** Chaîne CSV d'un param `list` → entrées (inverse à la collecte :
- *  les lignes du textarea repartent jointes par ","). */
-function paramList(v: string): string[] {
-  return v.split(",").map((s) => s.trim()).filter(Boolean);
-}
-
-/** Chaîne stockée d'un param `json` (forme canonique compacte) → JSON
- *  pretty-print pour le textarea ; invalide → la chaîne telle quelle. */
-function paramJson(v: string): string {
-  try {
-    return JSON.stringify(JSON.parse(v), null, 2);
-  } catch {
-    return v;
-  }
-}
-
-/** Tri récursif des clés d'objet — reproduit le canon démon (BTreeMap
- *  serde_json) : comparer des canons côté client évite un patch sans
- *  changement réel (un patch = render → restart d'un process vivant). */
-function sortJson(x: unknown): unknown {
-  if (Array.isArray(x)) return x.map(sortJson);
-  if (x !== null && typeof x === "object") {
-    const o = x as Record<string, unknown>;
-    return Object.fromEntries(
-      Object.keys(o).sort().map((k) => [k, sortJson(o[k])]),
-    );
-  }
-  return x;
-}
-
-/** JSON → forme canonique compacte à clés triées ; null si invalide. */
-function canonJson(v: string): string | null {
-  try {
-    return JSON.stringify(sortJson(JSON.parse(v)));
-  } catch {
-    return null;
-  }
-}
-
 /** Spec vierge d'un nouveau composant (défauts du démon : on-failure/5 s). */
 function defaultSpec(): ComponentSpec {
   return {
@@ -124,6 +97,31 @@ export class ComponentsPanel {
    *  plugin-view, évite l'import circulaire). */
   openView: (name: string, conn: string) => void = () => {};
   private mode: Mode = "list";
+  /** Vue pleine page « Configurer » (paramètres déclarés). */
+  private params = new ParamsView({
+    connParam: () => this.connParam(),
+    pool: (cur, ps) => this.poolEditor(cur, ps, this.paramsCurrent),
+    loadPool: () => this.loadPoolAgents(),
+    caps: {
+      opts: (key, vals, refill) => this.capOpts(key, vals, refill),
+      isProfile: (key) => key === "agent" || key.endsWith("_agent"),
+      inherit: (key, vals) => this.capInherit(key, vals),
+    },
+    statusLine: (it) => this.metaText(it),
+    reload: async (name) => {
+      await this.refreshList(true);
+      const it = this.items.find((x) => x.name === name) ?? null;
+      // Item allégé : ParamsView a besoin de la spec complète —
+      // component_info la fournit (choice_sets réinjectés).
+      return it ? this.ensureSpec(it).catch(() => null) : null;
+    },
+    back: () => {
+      this.setMode("list");
+      void this.refreshList(true);
+    },
+  });
+  /** Valeurs courantes de l'item configuré (widget équipe : max_working). */
+  private paramsCurrent: Record<string, string> = {};
   private items: ComponentItem[] = [];
   private catalog: CatalogEntry[] = [];
   /** Première réponse list/catalog reçue — avant ça les vides affichent
@@ -151,6 +149,11 @@ export class ComponentsPanel {
    *  timer de désarmement, même pattern que le danger-armed du ctxmenu. */
   private delArmed = false;
   private delTimer: ReturnType<typeof setTimeout> | undefined;
+  /** Caps des profils agents pour le widget « worker_pool » — chargé
+   *  une fois par connexion à l'ouverture du formulaire (dropdowns
+   *  modèle/effort/mode par profil choisi dans la ligne). */
+  private poolAgents = new Map<string, AgentOpt>();
+  private poolAgentsConn = "";
 
   bind(conns: ConnectionManager) {
     this.conns = conns;
@@ -236,6 +239,9 @@ export class ComponentsPanel {
     $("comp-catalog").hidden = m !== "catalog";
     $("comp-editor").hidden = m !== "edit";
     $("comp-logs-view").hidden = m !== "logs";
+    $("comp-params").hidden = m !== "params";
+    $("components-view").classList.toggle("cv-params", m === "params");
+    if (m !== "params") this.params.reset();
     $("comp-tab-list").classList.toggle("on", m === "list");
     $("comp-tab-cat").classList.toggle("on", m === "catalog");
     const browsing = m === "list" || m === "catalog";
@@ -382,11 +388,10 @@ export class ComponentsPanel {
     // (catalogue) — « Configurer » ouvre le formulaire schema-driven,
     // surtout utile quand config_required bloque le démarrage.
     act("settings", t("comp_config"),
-      () => void this.configure(it),
-      (it.spec.params_schema?.length ?? 0) > 0);
+      () => void this.configure(it), this.hasParams(it));
     // internal : déclaré en code → ni édition ni suppression (le démon
     // refuse ; n'afficher que les actions réellement jouables).
-    act("edit", t("comp_edit"), () => this.openEditor(it), it.source !== "internal");
+    act("edit", t("comp_edit"), () => void this.openEditor(it), it.source !== "internal");
     row.appendChild(acts);
     return row;
   }
@@ -431,7 +436,7 @@ export class ComponentsPanel {
     return [
       it.name, it.kind, st.state, st.pid, st.restarts, st.health,
       st.last_exit, st.version, st.version_min, st.version_outdated,
-      it.autostart, it.source, it.description, it.view,
+      it.autostart, it.source, it.description, it.view, it.has_params,
       st.config_required?.join(","),
     ].join("|");
   }
@@ -569,8 +574,8 @@ export class ComponentsPanel {
           name: e.name,
           conn: this.connParam(),
         }).catch(() => null);
-        if (info) this.openEditor(info);
-        else this.openEditor(undefined, e.suggested_spec);
+        if (info) void this.openEditor(info);
+        else void this.openEditor(undefined, e.suggested_spec);
       }
       void this.refreshCatalog();
       this.refresh();
@@ -581,37 +586,431 @@ export class ComponentsPanel {
     }
   }
 
-  /** Formulaire des params déclarés d'un item managé — envoyé via
-   *  `component_set_params` (le démon merge, valide, re-rend la config
-   *  et redémarre si le process tourne). */
+  /** Vrai si le composant déclare des params éditables — `has_params`
+   *  des items allégés (proto ≥ COMPONENTS), repli sur la spec pour
+   *  les vieux démons qui l'envoient encore dans la liste. */
+  private hasParams(it: ComponentItem): boolean {
+    return it.has_params ?? ((it.spec?.params_schema?.length ?? 0) > 0);
+  }
+
+  /** Item complet : la liste proto≥3 est allégée (pas de `spec`) —
+   *  `component_info` la fournit à la demande (éditer/configurer).
+   *  `choice_sets` est réinjecté dans params_schema pour que le
+   *  formulaire voie des choices normales. */
+  private async ensureSpec(it: ComponentItem): Promise<ComponentItem> {
+    if (it.spec) {
+      this.resolveChoiceSets(it);
+      return it;
+    }
+    const info = await call<ComponentItem>("component_info", {
+      name: it.name,
+      conn: this.connParam(),
+    });
+    this.resolveChoiceSets(info);
+    return info;
+  }
+
+  /** Réinjecte `choice_sets` dans `spec.params_schema` — un param
+   *  `choice_set: "csN"` pioche choices/choice_labels dans
+   *  `item.choice_sets.csN` (factorisation des enums dupliqués,
+   *  proto ≥ COMPONENTS). Mutant l'objet reçu. */
+  private resolveChoiceSets(it: ComponentItem) {
+    const sets = it.choice_sets;
+    const schema = it.spec?.params_schema;
+    if (!sets || !schema) return;
+    for (const p of schema) {
+      const id = p.choice_set;
+      if (!id) continue;
+      const set = sets[id];
+      if (set) {
+        p.choices = set.choices ?? [];
+        p.choice_labels = set.choice_labels ?? [];
+      }
+      delete p.choice_set;
+    }
+    delete it.choice_sets;
+  }
+
+  /** « Configurer » : vue pleine page des params déclarés (onglets par
+   *  groupe, filtre, récapitulatif avant `component_set_params`). */
   private async configure(it: ComponentItem) {
-    const schema = it.spec.params_schema ?? [];
-    if (!schema.length) return;
-    const vals = await this.paramsDialog(
-      t("comp_params_h", { name: it.name }),
-      schema,
-      it.spec.params ?? {},
-    );
-    if (vals === null) return;
+    let full: ComponentItem | null = null;
     try {
-      const r = await call<{
-        config_required?: string[];
-        rendered?: boolean;
-        restarted?: boolean;
-      }>("component_set_params", { name: it.name, params: vals, conn: this.connParam() });
-      if (r.config_required?.length)
-        notify("warn", t("comp_cfg_missing", { l: r.config_required.join(", ") }));
-      else notify("success", t("comp_params_done", { name: it.name }));
-      this.refresh();
-    } catch (err) {
-      notify("error", String(err));
+      full = await this.ensureSpec(it);
+    } catch (e) {
+      dlgErr("comp-err", String(e));
+      return;
+    }
+    if (!full.spec?.params_schema?.length) return;
+    this.paramsCurrent = full.spec.params ?? {};
+    this.setMode("params");
+    void this.params.open(full);
+  }
+
+  /** Ouvre directement la configuration d'un composant (menu Options,
+   *  rail des Paramètres → Orchestrateur). */
+  async openParamsOf(name: string) {
+    this.open();
+    if (!this.isOpen()) return;
+    await this.refreshList(true);
+    const it = this.items.find((x) => x.name === name);
+    if (it && this.hasParams(it)) void this.configure(it);
+    else notify("warn", t("comp_params_missing", { name }));
+  }
+
+  /** Fermeture demandée par l'utilisateur (✕, Échap, back, titlebar) :
+   *  des paramètres modifiés non appliqués → Appliquer / Ignorer / Rester. */
+  async requestClose(): Promise<boolean> {
+    if (this.mode === "params" && !(await this.params.confirmLeave())) return false;
+    this.close();
+    return true;
+  }
+
+  /** Caps `list_agents` pour les dropdowns du widget worker_pool —
+   *  cache par connexion, rechargé à chaque ouverture du formulaire
+   *  (les profils bougent : install d'adaptateur, rescan). */
+  private async loadPoolAgents() {
+    const conn = this.connKey();
+    if (this.poolAgentsConn === conn && this.poolAgents.size) return;
+    try {
+      const c = apiConn(conn);
+      const list = await call<AgentOpt[]>(
+        "list_agents",
+        c ? { conn: c } : {},
+      );
+      this.poolAgents = new Map(list.map((a) => [a.id, a]));
+      this.poolAgentsConn = conn;
+    } catch {
+      // Caps injoignables : les champs restent en texte libre —
+      // la validation vocabulaire reste côté démon (warn, pas refus).
+      this.poolAgents = new Map();
+      this.poolAgentsConn = conn;
     }
   }
 
-  /** Dialogue générique piloté par un `ParamSpec[]` — les `secret`
-   *  viennent masqués (« •••••• » en placeholder) : champ laissé vide =
-   *  valeur conservée (on n'envoie pas la clé). Renvoie les saisies
-   *  ({clé: valeur}, vide = retrait) ou null si annulé. */
+  /** Options d'une colonne du widget pool pour un profil donné :
+   *  modèles = caps.models + extra_models + catalogue du profil
+   *  (model_catalog — variantes hors annonce ACP, ex. devin) ;
+   *  modes = caps.modes ; effort = config_option
+   *  « thought_level »/« effort » si annoncée.
+   *  Vide → champ texte libre (valeur hors vocabulaire tolérée). */
+  private poolOpts(
+    profile: string,
+    field: "model" | "effort" | "mode",
+  ): { v: string; n: string }[] {
+    const a = this.poolAgents.get(profile);
+    if (field === "model") {
+      const out = new Map<string, string>();
+      for (const m of a?.caps?.models ?? []) out.set(m.value, m.name || m.value);
+      for (const e of a?.extra_models ?? [])
+        if (!out.has(e.value)) out.set(e.value, e.label || e.value);
+      // Variantes catalogue-only (catalogue_cmd côté démon) — badgées
+      // comme dans le sélecteur de session ; appliquées au spawn via le
+      // side-channel/env du profil, pas par set_config_option. Union même
+      // sans caps moissonnées : un profil jamais spawné garde son
+      // catalogue.
+      const cat = catalogFor(apiConn(this.connKey()) ?? "", profile);
+      if (cat)
+        for (const e of Object.values(cat))
+          if (!out.has(e.value))
+            out.set(e.value, `${e.label} · ${t("catalog_badge")}`);
+      return [...out].map(([v, n]) => ({ v, n }));
+    }
+    if (!a?.caps) return [];
+    if (field === "mode")
+      return (a.caps.modes ?? []).map((o) => ({ v: o.value, n: o.name || o.value }));
+    const co = (a.caps.config_options ?? []).find((o) =>
+      /thought|effort|thinking/i.test(o.id),
+    );
+    return (co?.options ?? []).map((o) => ({ v: o.value, n: o.name || o.value }));
+  }
+
+  // -------------------------------------------------------------------
+  // Datalists « caps » des params spawn (modèle/effort/mode) — même
+  // source que le widget worker_pool (poolOpts), profil résolu par
+  // rôle via les `*_agent` du formulaire.
+  // -------------------------------------------------------------------
+
+  /** Famille caps d'une clé de param — null si hors sujet. */
+  private capField(key: string): "model" | "effort" | "mode" | null {
+    if (key === "thought_level") return "effort";
+    const m = key.match(/(^|_)(model|effort|mode)$/);
+    return m ? (m[2] as "model" | "effort" | "mode") : null;
+  }
+
+  /** Profil agent dont les caps suggèrent les valeurs de `key` :
+   *  `X_model`/`X_effort`/`X_mode` → `X_agent` (repli `agent`, le
+   *  rôle suit la même hiérarchie qu'au spawn) ; sans companion
+   *  `*_agent` (`implement_mode`…) ou clé globale → "" = union de
+   *  tous les profils, sauf formulaire mono-profil (review-queue :
+   *  ses `model`/`mode`/`thought_level` visent `agent`). */
+  private capProfile(key: string, vals: Record<string, string>): string {
+    const m = key.match(/^(.*)_(?:model|effort|mode)$/);
+    if (m) {
+      const comp = `${m[1]}_agent`;
+      if (vals[comp] !== undefined)
+        return vals[comp] || vals["agent"] || "";
+      return "";
+    }
+    const multi = Object.keys(vals).some(
+      (k) => k !== "agent" && k.endsWith("_agent"),
+    );
+    return multi ? "" : vals["agent"] || "";
+  }
+
+  /** Options d'une famille caps, tous profils confondus (union
+   *  dédupliquée par valeur — premier libellé vu faisant foi). */
+  private capUnion(field: "model" | "effort" | "mode"): CapOption[] {
+    const out = new Map<string, string>();
+    for (const id of this.poolAgents.keys())
+      for (const o of this.poolOpts(id, field))
+        if (!out.has(o.v)) out.set(o.v, o.n);
+    return [...out].map(([v, n]) => ({ v, n }));
+  }
+
+  /** `CapHooks.opts` : datalist d'un param spawn caps — caps du profil
+   *  résolu (sa variante catalogue-only est réchauffée comme dans les
+   *  lignes worker_pool, `refill` rejoue au retour de model_catalog) ;
+   *  profil non résolu → union ; profil connu sans caps → texte libre. */
+  private capOpts(
+    key: string,
+    vals: () => Record<string, string>,
+    refill: () => void,
+  ): CapOption[] {
+    const field = this.capField(key);
+    if (!field) return [];
+    const profile = this.capProfile(key, vals());
+    if (field === "model") {
+      const conn = apiConn(this.connKey()) ?? "";
+      if (profile) ensureCatalog(conn, profile, refill);
+      else for (const id of this.poolAgents.keys()) ensureCatalog(conn, id, refill);
+    }
+    if (profile) return this.poolOpts(profile, field);
+    return this.capUnion(field);
+  }
+
+  /** Valeur courante annoncée par les caps d'un profil (model/mode
+   *  courants, currentValue de la config_option effort) — base du
+   *  placeholder « valeur par défaut du profil ». */
+  private capCurrent(profile: string, field: "model" | "effort" | "mode"): string | null {
+    const a = this.poolAgents.get(profile);
+    if (!a) return null;
+    if (field === "model") return a.caps?.current_model || null;
+    if (field === "mode") return a.caps?.current_mode || null;
+    const co = (a.caps?.config_options ?? []).find((o) =>
+      /thought|effort|thinking/i.test(o.id),
+    );
+    return co?.currentValue || null;
+  }
+
+  /** `CapHooks.inherit` : valeur effective quand le champ est vide —
+   *  `*_model`/`*_effort` héritent des globaux `model`/`thought_level`
+   *  (puis du défaut du profil) ; `*_mode`/`mode` n'ont pas de global
+   *  (vide = défaut du profil) ; les clés globales n'affichent que le
+   *  courant du profil quand il est résolu sans ambiguïté. */
+  private capInherit(key: string, vals: () => Record<string, string>): string | null {
+    const field = this.capField(key);
+    if (!field) return null;
+    const v = vals();
+    const profile = this.capProfile(key, v);
+    const cur = profile ? this.capCurrent(profile, field) : null;
+    if (field === "mode") return cur;
+    if (key !== field && key !== "thought_level") {
+      // Clé de rôle : `X_model` → `model`, `X_effort` → `thought_level`.
+      const g = field === "effort" ? "thought_level" : field;
+      const gv = v[g]?.trim();
+      return gv || cur;
+    }
+    // Clé globale : `model` → courant du profil (mono-profil seulement,
+    // l'union multi-rôles n'a pas de profil unique) ; `thought_level`
+    // vide = ne rien poser → pas d'héritage à signaler.
+    return field === "model" ? cur : null;
+  }
+
+  /** Widget « worker_pool » : une ligne par entrée
+   *  `{profile,count,model,effort,mode}` — profil en select (choices
+   *  = profils déclarés), count numérique, model/effort/mode en
+   *  input + datalist alimentée par les caps DU PROFIL de la ligne.
+   *  La valeur sérialisée vit dans `hidden` (JSON compact — même
+   *  forme que le textarea json historique). Renvoie le wrap +
+   *  l'input porteur de `data-pkey`. */
+  private poolEditor(
+    cur: string,
+    ps: ParamSpec,
+    current: Record<string, string>,
+  ): { wrap: HTMLElement; hidden: HTMLInputElement } {
+    interface Row {
+      profile: HTMLSelectElement;
+      count: HTMLInputElement;
+      model: HTMLInputElement;
+      effort: HTMLInputElement;
+      mode: HTMLInputElement;
+      dls: HTMLDataListElement[];
+    }
+    const wrap = document.createElement("div");
+    wrap.className = "wp";
+    const rows = document.createElement("div");
+    rows.className = "wp-rows";
+    const hidden = document.createElement("input");
+    hidden.type = "hidden";
+    const profiles = ps.choices ?? [];
+    const maxWorking = parseInt(current["max_working"] ?? "", 10);
+    const totalEl = document.createElement("div");
+    totalEl.className = "wp-total";
+    let uid = 0;
+
+    const sync = () => {
+      const out: Record<string, string | number>[] = [];
+      let total = 0;
+      for (const r of rowEls) {
+        const count = Math.max(0, parseInt(r.count.value, 10) || 0);
+        total += count;
+        out.push({
+          profile: r.profile.value,
+          count,
+          model: r.model.value.trim(),
+          effort: r.effort.value.trim(),
+          mode: r.mode.value.trim(),
+        });
+      }
+      hidden.value = JSON.stringify(out);
+      // Le porteur masqué n'émet rien seul : la vue pleine page suit
+      // les modifications (pastille « modifié », récapitulatif).
+      hidden.dispatchEvent(new Event("change"));
+      totalEl.textContent =
+        maxWorking > 0
+          ? t("wp_total_active", { n: total, m: maxWorking })
+          : t("wp_total", { n: total });
+    };
+
+    const fillDatalist = (r: Row) => {
+      const profile = r.profile.value;
+      // Réchauffe le catalogue du profil (RPC model_catalog, cache
+      // client 10 min) — le re-fill rejoue poolOpts quand les variantes
+      // arrivent ; profil sans catalogue_cmd → rien (datalist caps).
+      if (profile)
+        ensureCatalog(apiConn(this.connKey()) ?? "", profile, () =>
+          fillDatalist(r),
+        );
+      (["model", "effort", "mode"] as const).forEach((f, i) => {
+        const dl = r.dls[i];
+        dl.innerHTML = "";
+        for (const o of this.poolOpts(profile, f)) {
+          const opt = document.createElement("option");
+          opt.value = o.v;
+          opt.label = o.n;
+          dl.appendChild(opt);
+        }
+      });
+      sync();
+    };
+
+    const rowEls: Row[] = [];
+    const addRow = (e?: {
+      profile?: string; count?: number; model?: string;
+      effort?: string; mode?: string;
+    }) => {
+      const tr = document.createElement("div");
+      tr.className = "wp-row";
+      const mk = (cls: string) => {
+        const i = document.createElement("input");
+        i.className = cls;
+        return i;
+      };
+      const profile = document.createElement("select");
+      profile.className = "wp-profile";
+      const cur0 = e?.profile ?? "";
+      const known = profiles.length ? profiles : [cur0].filter(Boolean);
+      for (const p of known) {
+        const o = document.createElement("option");
+        o.value = p;
+        o.textContent = p;
+        profile.appendChild(o);
+      }
+      if (cur0 && !known.includes(cur0)) {
+        const o = document.createElement("option");
+        o.value = cur0;
+        o.textContent = `${cur0} (?)`;
+        profile.appendChild(o);
+      }
+      profile.value = cur0 || known[0] || "";
+      const count = mk("wp-count");
+      count.type = "number";
+      count.min = "0";
+      count.step = "1";
+      count.value = String(e?.count ?? 1);
+      const dlIds = ["model", "effort", "mode"].map((f) => `wp-dl-${uid++}-${f}`);
+      const dls = dlIds.map((id) => {
+        const dl = document.createElement("datalist");
+        dl.id = id;
+        document.body.appendChild(dl);
+        return dl;
+      });
+      const fields = (["model", "effort", "mode"] as const).map((f, i) => {
+        const inp = mk(`wp-${f}`);
+        inp.placeholder = f === "model" ? t("wp_ph_model")
+          : f === "effort" ? t("wp_ph_effort") : t("wp_ph_mode");
+        inp.setAttribute("list", dlIds[i]);
+        inp.value = (e?.[f] as string | undefined) ?? "";
+        inp.addEventListener("input", sync);
+        return inp;
+      });
+      const del = document.createElement("button");
+      del.type = "button";
+      del.className = "wp-del";
+      del.title = t("wp_remove");
+      del.textContent = "✕";
+      del.onclick = () => {
+        tr.remove();
+        dls.forEach((d) => d.remove());
+        const i = rowEls.indexOf(r);
+        if (i >= 0) rowEls.splice(i, 1);
+        sync();
+      };
+      profile.onchange = () => fillDatalist(r);
+      count.addEventListener("input", sync);
+      tr.append(profile, count, ...fields, del);
+      rows.appendChild(tr);
+      const r: Row = { profile, count, model: fields[0], effort: fields[1], mode: fields[2], dls };
+      rowEls.push(r);
+      fillDatalist(r);
+    };
+
+    // Valeur courante : JSON `[{profile,count,model,effort,mode}]`
+    // (params_values sérialise worker_pool ainsi) — parsage tolérant,
+    // forme inattendue → une ligne vide pré-remplie.
+    let entries: Record<string, unknown>[] = [];
+    try {
+      const j = JSON.parse(cur || "[]");
+      if (Array.isArray(j)) entries = j.filter((x) => x && typeof x === "object");
+    } catch { /* chaîne non-JSON (saisie shorthand) → éditeur vide */ }
+    // Pool vide = mode legacy (worker_agent + max_workers) : aucune
+    // ligne pré-créée — sinon un OK sans toucher injecterait une
+    // entrée {profile,count:1} qui n'existait pas.
+    for (const e of entries)
+      addRow({
+          profile: String(e.profile ?? ""),
+          count: typeof e.count === "number" ? e.count : parseInt(String(e.count ?? "1"), 10) || 1,
+          model: String(e.model ?? ""),
+          effort: String(e.effort ?? ""),
+          mode: String(e.mode ?? ""),
+        });
+
+    const add = document.createElement("button");
+    add.type = "button";
+    add.className = "wp-add";
+    add.textContent = `+ ${t("wp_add")}`;
+    add.onclick = () => addRow();
+    wrap.append(rows, add, totalEl);
+    sync();
+    return { wrap, hidden };
+  }
+
+  /** Dialogue générique piloté par un `ParamSpec[]` (intégration depuis
+   *  le catalogue — petits schémas ; « Configurer » passe par la vue
+   *  pleine page). Les `secret` viennent masqués (« •••••• ») : champ
+   *  laissé vide = valeur conservée (clé non envoyée). Renvoie les
+   *  saisies ({clé: valeur}, vide = retrait) ou null si annulé. */
   private async paramsDialog(
     title: string,
     schema: ParamSpec[],
@@ -622,72 +1021,41 @@ export class ComponentsPanel {
     fields.innerHTML = "";
     $("cp-title").textContent = title;
     dlgErr("cp-err", null);
-    const inputs: {
-      ps: ParamSpec;
-      el: HTMLInputElement | HTMLSelectElement | HTMLTextAreaElement;
-      has: boolean;
-    }[] = [];
+    if (schema.some((p) => p.key === "worker_pool" || isCapParam(p)))
+      await this.loadPoolAgents();
+    this.paramsCurrent = current;
+    const caps: CapHooks = {
+      opts: (key, vals, refill) => this.capOpts(key, vals, refill),
+      isProfile: (key) => key === "agent" || key.endsWith("_agent"),
+      inherit: (key, vals) => this.capInherit(key, vals),
+    };
+    const inputs: ParamField[] = [];
+    let lastGroup: string | null = null;
     for (const ps of schema) {
+      // Section : titre quand le groupe change (le démon trie le
+      // schéma par section — groupes contigus garantis).
+      const grp = ps.group ?? null;
+      if (grp !== lastGroup) {
+        lastGroup = grp;
+        if (grp) {
+          const h = document.createElement("div");
+          h.className = "cp-sec";
+          h.textContent = secLabel(grp);
+          fields.appendChild(h);
+        }
+      }
+      const f = new ParamField(ps, current, {
+        pool: (cur, p) => this.poolEditor(cur, p, current),
+        caps,
+      });
       const lab = document.createElement("label");
-      const cur = current[ps.key];
-      const set = cur !== undefined && cur !== "";
       const head = document.createElement("span");
       head.textContent = ps.label + (ps.required ? " *" : "");
-      let el: HTMLInputElement | HTMLSelectElement | HTMLTextAreaElement;
       if (ps.kind === "bool") {
-        el = document.createElement("input");
-        el.type = "checkbox";
-        (el as HTMLInputElement).checked =
-          (set ? cur : ps.default) === "true";
         lab.classList.add("chk-row");
-        lab.appendChild(el);
-        lab.appendChild(head);
+        lab.append(f.control, head);
       } else {
-        lab.appendChild(head);
-        if (ps.kind === "enum") {
-          el = document.createElement("select");
-          const opts = ps.choices ?? [];
-          // Valeur à choisir vide : toujours offerte en tête —
-          // requise sans défaut → l'utilisateur doit trancher ; non
-          // requise → « — » = non positionné.
-          if (!ps.required || (!set && !ps.default)) {
-            const o = document.createElement("option");
-            o.value = "";
-            o.textContent = "—";
-            el.appendChild(o);
-          }
-          opts.forEach((c, i) => {
-            const o = document.createElement("option");
-            o.value = c;
-            o.textContent = ps.choice_labels?.[i] || c;
-            el.appendChild(o);
-          });
-          // Valeur stockée hors `choices` (spec éditée à la main ou
-          // liste dynamique périmée) : la conserver plutôt que la
-          // retirer silencieusement.
-          if (set && !opts.includes(cur)) {
-            const o = document.createElement("option");
-            o.value = cur;
-            o.textContent = `${cur} (?)`;
-            el.appendChild(o);
-          }
-          el.value = set ? cur : (ps.default ?? "");
-        } else if (ps.kind === "json") {
-          el = document.createElement("textarea");
-          (el as HTMLTextAreaElement).rows = 4;
-          el.spellcheck = false;
-          el.value = set ? paramJson(cur) : (ps.default ?? "");
-        } else {
-          el = document.createElement("input");
-          el.type = ps.secret ? "password"
-            : ps.kind === "int" ? "number" : "text";
-          el.autocomplete = "off";
-          el.spellcheck = false;
-          if (ps.secret && set) el.placeholder = "••••••";
-          el.value = ps.secret ? "" : (set ? cur : (ps.default ?? ""));
-          if (ps.kind === "int") (el as HTMLInputElement).step = "1";
-        }
-        lab.appendChild(el);
+        lab.append(head, f.control);
       }
       if (ps.description) {
         const d = document.createElement("small");
@@ -696,7 +1064,26 @@ export class ComponentsPanel {
         lab.appendChild(d);
       }
       fields.appendChild(lab);
-      inputs.push({ ps, el, has: set });
+      inputs.push(f);
+    }
+    // Datalists « caps » : valeurs courantes = `current` surchargé par
+    // la saisie vivante ; un `*_agent` (ou global caps) modifié
+    // repeuple les dépendants.
+    const vals = () => {
+      const o: Record<string, string> = { ...current };
+      for (const f of inputs)
+        o[f.ps.key] =
+          f.ps.kind === "bool"
+            ? (f.el as HTMLInputElement).checked
+              ? "true"
+              : "false"
+            : f.el.value;
+      return o;
+    };
+    const refill = () => inputs.forEach((f) => f.fillCaps(vals));
+    for (const f of inputs) {
+      f.fillCaps(vals);
+      if (f.isCap || caps.isProfile(f.ps.key)) f.onInput(refill);
     }
     return await new Promise((resolve) => {
       let decided = false;
@@ -704,58 +1091,23 @@ export class ComponentsPanel {
         if (decided) return;
         decided = true;
         dlg.close();
+        inputs.forEach((f) => f.dispose());
         resolve(v);
       };
       ($("cp-cancel") as HTMLButtonElement).onclick = () => close(null);
       ($("cp-ok") as HTMLButtonElement).onclick = (ev) => {
         ev.preventDefault();
         const out: Record<string, string> = {};
-        for (const { ps, el, has } of inputs) {
-          const v = ps.kind === "bool"
-            ? ((el as HTMLInputElement).checked ? "true" : "false")
-            : el.value.trim();
-          // secret posé, non retapé → clé absente = conserver la
-          // valeur ; secret requis jamais posé tombe dans le required.
-          if (!v) {
-            if (ps.secret && has) continue;
-            if (ps.required) {
-              dlgErr("cp-err", t("comp_param_required", { k: ps.label }));
-              return;
-            }
-            out[ps.key] = "";
-            continue;
-          }
-          if (ps.kind === "int" && !/^-?\d+$/.test(v)) {
-            dlgErr("cp-err", t("comp_param_badint", { k: ps.label }));
+        for (const f of inputs) {
+          const err = validateParam(f, f.ps.label);
+          if (err) {
+            dlgErr("cp-err", err);
             return;
           }
-          if (ps.kind === "duration"
-              && !/^(\d+(ms|min|s|m|h|d|w)\s*)+$/.test(v)) {
-            dlgErr("cp-err", t("comp_param_baddur", { k: ps.label }));
-            return;
-          }
-          if (ps.kind === "enum" && !ps.open_enum
-              && !(ps.choices ?? []).includes(v)) {
-            dlgErr("cp-err", t("comp_param_badenum", { k: ps.label }));
-            return;
-          }
-          if (ps.kind === "json") {
-            try {
-              JSON.parse(v);
-            } catch {
-              dlgErr("cp-err", t("comp_param_badjson", { k: ps.label }));
-              return;
-            }
-          }
-          if (ps.validation) {
-            try {
-              if (!new RegExp(ps.validation).test(v)) {
-                dlgErr("cp-err", t("comp_param_badfmt", { k: ps.label }));
-                return;
-              }
-            } catch { /* regex démon-seule : le serveur revalide */ }
-          }
-          out[ps.key] = v;
+          const v = f.read();
+          // secret posé, non retapé → clé absente = conserver la valeur.
+          if (!v && f.ps.secret && f.has) continue;
+          out[f.ps.key] = v;
         }
         close(out);
       };
@@ -774,7 +1126,17 @@ export class ComponentsPanel {
    *  borné — params déclarés + autostart/description, spec interne en
    *  lecture seule ; tout le reste (custom, préremplissage) garde
    *  l'éditeur de spec complet. */
-  private openEditor(item?: ComponentItem, prefill?: ComponentSpec) {
+  private async openEditor(item?: ComponentItem, prefill?: ComponentSpec) {
+    // Item allégé (proto ≥ COMPONENTS) : la spec se lit via
+    // component_info avant d'ouvrir le formulaire.
+    if (item && !item.spec) {
+      try {
+        item = await this.ensureSpec(item);
+      } catch (e) {
+        dlgErr("comp-err", String(e));
+        return;
+      }
+    }
     const spec = prefill ?? item?.spec ?? defaultSpec();
     this.editName = item?.name ?? "";
     // Composant adossé au catalogue : flag `item.catalog` (démon ≥0.10,
@@ -833,7 +1195,8 @@ export class ComponentsPanel {
    *  panneau « internals » en lecture seule (choix : visible pour le
    *  debug — le démon la scelle de toute façon via upsert_edit). */
   private fillBoundEditor(item: ComponentItem) {
-    const spec = item.spec;
+    // openEditor a résolu la spec (ensureSpec) avant d'arriver ici.
+    const spec = item.spec ?? this.editSpec!;
     $("ce-spec-fields").hidden = true;
     // autostart n'a de sens que pour un `process` managé.
     document.querySelector<HTMLElement>(".ce-f-autostart")!.style.display =
@@ -1304,19 +1667,28 @@ export class ComponentsPanel {
     // derrière le tiroir (même motif que btn-connect).
     $("tb-components").onclick = () => {
       nav.closeDrawer();
-      this.toggle();
+      if (this.isOpen()) void this.requestClose();
+      else this.open();
     };
-    $("comp-close").onclick = () => this.close();
+    $("comp-close").onclick = () => void this.requestClose();
     // Échap ferme le panneau — sauf si un dialogue est ouvert par-dessus.
     window.addEventListener("keydown", (e) => {
       if (e.key === "Escape" && this.isOpen() && !document.querySelector("dialog[open]"))
-        this.close();
+        void this.requestClose();
     });
-    $("comp-tab-list").onclick = () => {
+    // Back Android avec des paramètres modifiés : même question que le ✕.
+    nav.addBackGuard((id) => {
+      if (id !== "components" || this.mode !== "params" || !this.params.dirty()) return true;
+      void this.requestClose();
+      return false;
+    });
+    $("comp-tab-list").onclick = async () => {
+      if (this.mode === "params" && !(await this.params.confirmLeave())) return;
       this.setMode("list");
       void this.refreshList(true);
     };
-    $("comp-tab-cat").onclick = () => {
+    $("comp-tab-cat").onclick = async () => {
+      if (this.mode === "params" && !(await this.params.confirmLeave())) return;
       this.setMode("catalog");
       // Toujours re-fetch (refresh=false : détection locale rejouée,
       // sondes upstream cachées) — sinon le badge « installé » resterait

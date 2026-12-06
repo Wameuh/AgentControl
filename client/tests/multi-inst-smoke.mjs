@@ -4,37 +4,15 @@
 // Deux pages Chromium = deux instances, chacune avec sa conn mockée.
 // Usage : node tests/multi-inst-smoke.mjs   (après npm run build)
 import puppeteer from "puppeteer-core";
-import { spawn } from "node:child_process";
 import { readFileSync } from "node:fs";
+import { startVitePreview } from "./lib/vite-preview.mjs";
 
 const EXE = process.env.CHROME_BIN ?? "/usr/bin/chromium";
-// detached:true → kill(-pid) tue tout le groupe (npx → sh → vite) : sinon le
-// preview survit orphelin après la fin du test.
-// Port éphémère (`--port 0`) lu sur la sortie vite — un port fixe est
-// squatté par les previews des autres worktrees et le test pilotait
-// alors leur build (faux négatifs déjà observés).
-const server = spawn("npx", ["vite", "preview", "--port", "0", "--strictPort"], { stdio: ["ignore", "pipe", "ignore"], detached: true });
-const BASE = await new Promise((res, rej) => {
-  let buf = "";
-  const to = setTimeout(() => rej(new Error("vite preview: URL introuvable")), 15000);
-  server.stdout.on("data", (d) => {
-    buf += d;
-    const m = buf.match(/https?:\/\/localhost:(\d+)/);
-    if (m) {
-      clearTimeout(to);
-      res(`http://localhost:${m[1]}`);
-    }
-  });
-});
-// Attendre que le preview serve (npx cold peut dépasser 2 s) — un
-// goto prématuré donnait ERR_CONNECTION_REFUSED avant le cleanup.
-for (let i = 0; i < 40; i++) {
-  try {
-    const r = await fetch(BASE + "/");
-    if (r.ok) break;
-  } catch {}
-  await new Promise((r) => setTimeout(r, 250));
-}
+// vite preview : port libre + poll HTTP jusqu'à réponse — la sortie
+// vite n'est pas un contrat fiable (muette >60 s sur runner GHA) et
+// un port fixe squatté piloterait le build d'un autre worktree
+// (faux négatifs déjà observés).
+const { server, base: BASE } = await startVitePreview();
 const b = await puppeteer.launch({ executablePath: EXE, headless: true, args: ["--no-sandbox"] });
 const mock = readFileSync("tests/tauri-mock.js", "utf8");
 
@@ -61,10 +39,22 @@ const PATCH = `(() => {
       return new Promise((r) => setTimeout(r, d)).then(() => inv(cmd, args));
     }
     if (cmd === "disconnect") { window.__calls.disconnect.push(args?.conn); window.__live.delete(args?.conn); }
-    return inv(cmd, args).then((r) =>
-      cmd === "call" && args?.method === "list_sessions" && Array.isArray(r)
-        ? r.map((s) => ({ ...s, conn: args?.conn ?? [...window.__live].pop() ?? "local" }))
-        : r);
+    const ck = () => args?.params?.conn ?? args?.conn ?? [...window.__live].pop() ?? "local";
+    return inv(cmd, args).then((r) => {
+      if (cmd !== "call") return r;
+      // Les objets porteurs d'une clé conn (sessions, métas, entrées du
+      // registre PR) sont retaggés sur la conn de la page — list_sessions
+      // l'était déjà ; session_info.meta (app.current) et pr_list
+      // alimentent capable()/badges sur la même clé, sans ça ils
+      // pointaient vers la conn mockée en dur (« ssh:pi5.local:22 »).
+      if (args?.method === "list_sessions" && Array.isArray(r))
+        return r.map((s) => ({ ...s, conn: ck() }));
+      if (args?.method === "session_info" && r?.meta)
+        return { ...r, meta: { ...r.meta, conn: ck() } };
+      if (args?.method === "pr_list" && Array.isArray(r))
+        return r.map((x) => ({ ...x, conn: ck() }));
+      return r;
+    });
   };
 })();`;
 const initPage = async (saved, cliConn, delays = {}) => {
@@ -89,7 +79,9 @@ const pA = await initPage(SAVED_A, null);
 
 const clsA = () => pA.evaluate(() => [...document.documentElement.classList].join(" "));
 const titleA = () => pA.evaluate(() => document.title);
-const connHeaders = (p) => p.evaluate(() => [...document.querySelectorAll(".grp-head .grp-name")].map((n) => n.textContent.trim()));
+// Headers de CONNEXION uniquement : la section « À traiter » (#437)
+// ajoute un .grp-head.sess-todo-head en tête — exclu du comptage.
+const connHeaders = (p) => p.evaluate(() => [...document.querySelectorAll(".grp-head.grp-conn .grp-name")].map((n) => n.textContent.trim()));
 
 ok((await clsA()).includes("conn-tinted"), "A1 :root.conn-tinted posé (conn colorée liée)");
 ok((await clsA()).includes("theme-violet"), "A2 accent violet appliqué (couleur de la conn)");
@@ -99,7 +91,13 @@ ok((await titleA()) === "AgentControl — local", `A4 titre fenêtre nommé (${a
 ok((await pA.evaluate(() => document.querySelector("#titlebar-title")?.textContent)) === "AgentControl — local", "A5 titlebar custom nommée");
 const headsA = await connHeaders(pA);
 ok(headsA.length === 1 && headsA[0] === "local", `A6 une seule conn liée (${headsA})`);
-ok((await pA.evaluate(() => document.querySelectorAll(".sess").length)) === 4, "A7 sessions de la conn visibles");
+// Lignes de l'arbre uniquement : les sessions inference sont doublées
+// dans la section « À traiter » (#437) — un .sess n'appartient à
+// l'arbre que s'il suit un header .grp-conn.
+ok((await pA.evaluate(() => [...document.querySelectorAll("#session-list .sess")]
+  .filter((s) => { for (let n = s.previousElementSibling; n; n = n.previousElementSibling)
+    if (n.classList.contains("grp-conn")) return true; return false; }).length)) === 4,
+  "A7 sessions de la conn visibles");
 
 // ---------- Instance B : conn ssh-native couleur gold, visée par --conn ----------
 const SAVED_B = [{ kind: "local" }, { kind: "ssh", host: "me@pi5.local", remote_port: 7331, port: 22, native: true, color: "gold" }];

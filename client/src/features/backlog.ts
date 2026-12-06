@@ -1,9 +1,12 @@
 // ---------------------------------------------------------------------------
 // Vue « Backlog » de la sidebar (onglet sv-backlog → #backlog-list) : file
-// AgentBacklog exposée par le composant démon `agentbacklog`. Le client
-// n'appelle JAMAIS le CLI directement — il demande `component_query
-// {name:"agentbacklog", query:"list"}` : l'argv audité vit dans la spec
-// déclarée (components.toml → spec.queries.list), exécuté borné côté démon.
+// AgentBacklog exposée par un composant démon déclarant la query `list`.
+// Le client n'appelle JAMAIS le CLI directement — il demande
+// `component_query {name:<composant découvert>, query:"list"}` : l'argv
+// audité vit dans la spec déclarée (components.toml → spec.queries.list),
+// exécuté borné côté démon. Le composant est DÉCOUVERT dans
+// `list_components` par sa query `list`, pas par son nom : un spec
+// tiers (components.toml) portant le même contrat fonctionne tel quel.
 //
 // Refresh (spec #35) : fetch à l'ouverture de l'onglet + intervalle court
 // (~4 s) tant que l'onglet est actif + invalidation debouncée sur
@@ -22,18 +25,20 @@
 import { $, esc, q } from "../core/dom";
 import { app } from "../core/state";
 import { call, callBg, isConnLost } from "../core/rpc";
-import { b64decode } from "../core/encoding";
+import { componentQueryAll } from "../core/filefetch";
 import { themeRgb } from "../core/chrome";
 import { icon } from "../ui/icons";
 import { nav } from "../ui/nav";
 import { t, type Key } from "../i18n";
-import type { CompItem } from "../core/types";
+import type { CompItem, ComponentItem } from "../core/types";
 
-const COMP = "agentbacklog";
+/** Nom canonique du composant file dans le catalogue embarqué —
+ *  utilisé pour l'installation (recette upstream) et comme préférence
+ *  de découverte ; jamais comme nom de spec interrogée. */
+const CANONICAL = "agentbacklog";
 const ORCH_COMP = "backlog-orchestrator";
 /** `origin` posé au spawn d'un Manager — constante partagée avec le
- *  démon (orch.rs `MANAGER_ORIGIN`), comme `COMP` pour le nom du
- *  composant. */
+ *  démon (orch.rs `MANAGER_ORIGIN`). */
 const MGR_ORIGIN = "feature:backlog-manager";
 const QUERY = "list";
 const POLL_MS = 4000;
@@ -113,16 +118,6 @@ interface BacklogItem {
   repo?: string | null;
 }
 
-interface QueryResp {
-  code: number | null;
-  /** stdout borné, base64. */
-  data: string;
-  size?: number;
-  truncated?: boolean;
-  /** stderr bornée, base64 — présente seulement si non vide. */
-  stderr?: string;
-}
-
 type State =
   | { kind: "loading" | "cap" | "absent" | "noquery" | "empty" }
   | { kind: "err"; msg: string }
@@ -168,12 +163,15 @@ export class BacklogView {
   private metricsWin = localStorage.getItem("ac-bl-metrics-win") || "7d";
   private metricsOpen = localStorage.getItem("ac-bl-metrics-open") !== "0";
   private metricsRo: ResizeObserver | null = null;
-  /** Params orchestrateur lus dans `list_components` (spec.params de
-   *  l'item backlog-orchestrator = valeurs courtes `params_values`) —
-   *  alimentent les steppers max_workers / reviews PR. Reset au
+  /** Params orchestrateur lus via `component_info` (les items
+   *  allégés proto≥3 n'ont plus `spec.params` — la spec complète se
+   *  lit à la demande, cadencée ~20 s pour ne pas alourdir le poll)
+   *  — alimentent les steppers max_workers / reviews PR. Reset au
    *  changement de conn comme le reste de l'état par-démon. */
   private orchParams: Record<string, string> = {};
   private orchConn: string | null = null;
+  private orchInfoConn: string | null = null;
+  private orchInfoAt = 0;
   private orchCtlBusy = new Set<string>();
   private orchErr: string | null = null;
 
@@ -247,6 +245,8 @@ export class BacklogView {
     if (conn !== this.orchConn) {
       this.orchConn = conn;
       this.orchParams = {};
+      this.orchInfoConn = null;
+      this.orchInfoAt = 0;
       this.orchCtlBusy.clear();
       this.orchErr = null;
     }
@@ -271,16 +271,53 @@ export class BacklogView {
       this.render();
       return;
     }
-    const comp = comps.find((c) => c.name === COMP);
+    // Découverte : tout composant déclarant la query `list` fournit la
+    // file (un spec components.toml tiers nomme librement sa section).
+    // Le nom canonique prime en cas d'ambiguïté ; un `agentbacklog`
+    // déclaré SANS la query conserve le diagnostic « noquery » (spec
+    // cassée) plutôt que « absent ». Deux formes d'item : allégée
+    // proto≥3 (`queries` = noms) et legacy (`spec.queries` record).
+    const hasList = (c: CompItem) => {
+      if (c.queries) return c.queries.includes(QUERY);
+      const q = (c.spec?.queries ?? {}) as Record<string, string[]>;
+      return !!q[QUERY]?.length;
+    };
+    const comp =
+      comps.find((c) => c.name === CANONICAL && hasList(c)) ??
+      comps.find(hasList) ??
+      comps.find((c) => c.name === CANONICAL);
     // Surface « Manager » : workspaces routés exposés par
     // l'orchestrateur actif (status.workspaces) — détection voulue
-    // = composant agentbacklog déclaré + orchestrateur actif.
+    // = composant file découvert + orchestrateur actif.
     const orchItem = comps.find((c) => c.name === ORCH_COMP);
     const orch = orchItem?.orchestrator;
-    this.orchParams = (orchItem?.spec?.params ?? {}) as Record<
-      string,
-      string
-    >;
+    if (orchItem?.spec) {
+      // Vieux démon : spec embarquée dans la liste.
+      this.orchParams = (orchItem.spec.params ?? {}) as Record<
+        string,
+        string
+      >;
+    } else if (
+      orchItem &&
+      (this.orchInfoConn !== conn || Date.now() - this.orchInfoAt > 20_000)
+    ) {
+      // Item allégé : params via component_info, cadencé (~20 s) —
+      // le poll 4 s ne paie pas une spec de ~30 Ko à chaque tick.
+      this.orchInfoConn = conn;
+      this.orchInfoAt = Date.now();
+      void callBg<ComponentItem>("component_info", {
+        name: ORCH_COMP,
+        conn,
+      })
+        .then((info) => {
+          this.orchParams = (info?.spec?.params ?? {}) as Record<
+            string,
+            string
+          >;
+          this.render();
+        })
+        .catch(() => {});
+    }
     this.mgrWs =
       comp && orch?.enabled
         ? (orch.workspaces ?? [])
@@ -298,26 +335,23 @@ export class BacklogView {
       this.render();
       return;
     }
-    const qs = (comp.spec?.queries ?? {}) as Record<string, string[]>;
-    if (!qs[QUERY]?.length) {
+    if (!hasList(comp)) {
       this.state = { kind: "noquery" };
       this.render();
       return;
     }
-    const r = await callBg<QueryResp>("component_query", {
-      conn,
-      name: COMP,
-      query: QUERY,
-    }).catch((e: unknown) => ({ err: String(e) }));
+    // component_query paginé côté client (tranches bornées par le cap
+    // frame #415) — stdout complet décodé, stderr déjà en texte.
+    const r = await componentQueryAll(conn, comp.name, QUERY).catch(
+      (e: unknown) => ({ err: String(e) }),
+    );
     if ("err" in r) {
       this.state = { kind: "err", msg: r.err };
       this.render();
       return;
     }
     if (r.code !== 0) {
-      const tail = r.stderr
-        ? new TextDecoder().decode(b64decode(r.stderr)).trim()
-        : "";
+      const tail = r.stderr.trim();
       this.state = {
         kind: "err",
         msg: `${t("bl_q_err")} (code ${r.code ?? "?"})${tail ? ` — ${tail.slice(0, 140)}` : ""}`,
@@ -327,8 +361,7 @@ export class BacklogView {
     }
     let items: BacklogItem[] = [];
     try {
-      const raw = new TextDecoder().decode(b64decode(r.data ?? ""));
-      const parsed: unknown = JSON.parse(raw);
+      const parsed: unknown = JSON.parse(r.data);
       if (Array.isArray(parsed)) items = parsed as BacklogItem[];
     } catch {
       // Sortie tronquée côté démon (>512 Kio) → JSON cassé : message dédié.
@@ -388,7 +421,10 @@ export class BacklogView {
     this.installing = true;
     this.render();
     const conn = this.deps.conn();
-    const err = await call("component_install", { conn, name: COMP }).then(
+    const err = await call("component_install", {
+      conn,
+      name: CANONICAL,
+    }).then(
       () => null,
       (e: unknown) => String(e),
     );
