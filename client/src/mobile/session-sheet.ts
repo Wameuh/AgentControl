@@ -16,7 +16,7 @@ import { connLabel } from "../core/conn";
 import type { SessionMeta } from "../core/types";
 import { sessionBypass } from "../features/bypass";
 import { renderOptsMirror } from "../features/opts-mirror";
-import { dotIcon } from "../features/status";
+import { dotIcon, sessionDisplayTitle } from "../features/status";
 import { icon } from "../ui/icons";
 import type { SheetItem } from "../ui/nav";
 
@@ -94,7 +94,7 @@ function renderHead(s: SessionMeta) {
   head.innerHTML =
     `<span class="ss-gem${spin ? " spin" : ""}">${dotIcon(s.state, s.last_error)}</span>` +
     `<div id="ss-titles"><div id="ss-title-row">` +
-    `<span id="ss-title">${esc(s.title)}</span>` +
+    `<span id="ss-title">${esc(sessionDisplayTitle(s))}</span>` +
     `<button id="ss-rename" type="button" title="${esc(t("ctx_rename"))}" aria-label="${esc(t("ctx_rename"))}">${icon("edit")}</button>` +
     `</div><div id="ss-sub">${esc(subLine(s))}</div></div>`;
   $("ss-rename").onclick = () => renameTitle(s);
