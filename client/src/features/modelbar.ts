@@ -8,6 +8,7 @@ import { $, showErr } from "../core/dom";
 import { call } from "../core/rpc";
 import { app } from "../core/state";
 import type { CmdInfo, ConfigOption, SessionMeta } from "../core/types";
+import { confirmBypass, isBypassMode, sessionMode } from "./bypass";
 import { costFor } from "./modelcosts";
 
 export const cmdName = (c: CmdInfo) => (typeof c === "string" ? c.replace(/^\//, "") : c.name);
@@ -247,9 +248,24 @@ export function fillSel(s: HTMLSelectElement, items: [string, string][]) {
 /** Wiring des <select> du header ; `openFusion` injecté (fusion-dialog),
  *  `metaChanged` re-rend le header après une meta rafraîchie. */
 export function initModelBar(openFusion: () => void, metaChanged: () => void = () => {}) {
-  ($("mode-select") as HTMLSelectElement).onchange = (e) => {
+  ($("mode-select") as HTMLSelectElement).onchange = async (e) => {
     if (!app.current) return;
     const sel = e.target as HTMLSelectElement;
+    // « Bypass Permissions » : le mode sans aucune confirmation ne
+    // s'active pas d'un simple choix de menu — dialogue dédié, et
+    // annulation = sélection restaurée sur le mode courant.
+    const cur = sessionMode(app.current);
+    if (isBypassMode(sel.value) && !isBypassMode(cur)) {
+      // La feuille Session mobile est une <dialog> modale : deux modales
+      // ne se recouvrent pas proprement — on la referme avant le nôtre
+      // (même motif que la fusion dans session-sheet.pick).
+      const sheet = $("dlg-session") as HTMLDialogElement;
+      if (sheet.open) sheet.close();
+      if (!(await confirmBypass())) {
+        sel.value = cur;
+        return;
+      }
+    }
     const req = sel.dataset.cfgid
       ? call("set_config_option", { session: app.current.id, config_id: sel.dataset.cfgid, value: sel.value })
       : call("set_mode", { session: app.current.id, mode: sel.value });

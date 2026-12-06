@@ -27,6 +27,7 @@ import type { CompItem, CompStatus, PrEntry, SessionMeta } from "../core/types";
 import { t } from "../i18n";
 import { hydrateIcons, icon, type IconName } from "../ui/icons";
 import { nav } from "../ui/nav";
+import { sessionBypass } from "./bypass";
 import { dotCls, dotIcon, sessionStateLabel } from "./status";
 import { gemSVG } from "../crystal";
 
@@ -712,11 +713,18 @@ export class MapView {
       const st = dotCls(s.state, s.last_error);
       const pr = prOf.get(s.id);
       const via = s.origin ? `\n${t("via")} ${s.origin}` : "";
+      // « Bypass Permissions » : marqueur ⚠ sur le nœud — visible même
+      // replié dans le graphe (pastille permanente comme la sidebar).
+      const bp = sessionBypass(s);
       nodes.push(
-        `<g class="n n-sess st-${st}" transform="translate(${x.toFixed(1)} ${y.toFixed(1)})" ` +
+        `<g class="n n-sess st-${st}${bp ? " bp" : ""}" transform="translate(${x.toFixed(1)} ${y.toFixed(1)})" ` +
           `data-session="${q(s.id)}" role="button" tabindex="0">` +
-          `<title>${esc(`${s.title}\n${sessionStateLabel(s.state)} · ${s.agent}${via}`)}</title>` +
+          `<title>${esc(`${s.title}\n${sessionStateLabel(s.state)} · ${s.agent}${via}${bp ? `\n${t("bypass_tip")}` : ""}`)}</title>` +
           `<circle class="nc" r="${R_SESS}"/>` +
+          (bp
+            ? `<circle class="nbp" cx="10" cy="-10" r="6.5"/>` +
+              nest(icon("warn"), 4.5, -15.5, 11)
+            : "") +
           nest(dotIcon(s.state, s.last_error), -10, -10, 20) +
           `<text class="nl" y="${R_SESS + 14}">${esc(trunc(s.title, 18))}` +
           (pr ? ` <tspan class="npr">#${pr}</tspan>` : "") +

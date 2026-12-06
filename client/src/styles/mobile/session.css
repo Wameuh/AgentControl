@@ -456,3 +456,17 @@ body.android #btn-send .ic { width: 20px; height: 20px; }
 body.android.m-input-empty #btn-mic:not([hidden]) ~ #btn-send { display: none; }
 body.android:not(.m-input-empty) #btn-mic:not(.stt-on) { display: none; }
 body.android #btn-mic { align-self: flex-end; }
+
+/* « Bypass Permissions » : bandeau d'alerte permanent en tête de la
+   feuille Session + section Mode teintée — miroir mobile de la pastille
+   desktop (#chat-bypass / .sess-bypass). */
+body.android .ss-bypass {
+  display: flex; align-items: center; gap: 9px;
+  margin: 4px 2px 8px; padding: 10px 12px; border-radius: 10px;
+  border: 1px solid rgba(224, 201, 150, .45);
+  background: rgba(224, 201, 150, .1);
+  color: var(--gold); font-size: 13.5px;
+}
+body.android .ss-bypass .ic { width: 17px; height: 17px; flex: none; }
+body.android .ss-sec.bp .ss-label { color: var(--gold); }
+body.android #m-sbar-sub .ic-warn { color: var(--gold); }

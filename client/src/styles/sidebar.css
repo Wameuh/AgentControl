@@ -75,6 +75,18 @@
   padding: 0 5px; border: 1px solid var(--gold); border-radius: 8px;
   color: var(--gold); opacity: .8;
 }
+/* « Bypass Permissions » actif : pastille d'alerte permanente — même
+   registre or que les badges PR mais avec icône ⚠ et libellé complet,
+   l'avertissement prime sur la discrétion. */
+#session-list .sess .sess-bypass,
+#m-home-state .sess .sess-bypass {
+  flex: none; display: inline-flex; align-items: center; gap: 3px;
+  font-size: 9.5px; font-family: Mono, ui-monospace, monospace;
+  padding: 0 5px; border: 1px solid var(--gold); border-radius: 8px;
+  color: var(--gold); white-space: nowrap;
+}
+#session-list .sess .sess-bypass .ic,
+#m-home-state .sess .sess-bypass .ic { width: 10px; height: 10px; }
 /* Provenance service (meta.origin) : badge « via X » violet — distinct
    des badges PR (or) et du vert agent↔agent (peer). Cap fixe en em :
    la provenance reste une info secondaire qui ne doit pas pousser le
@@ -137,6 +149,10 @@
 #m-home-state .sess.sub .a { font-size: 10px; }
 #session-list .sess.sub .sess-pr,
 #m-home-state .sess.sub .sess-pr { font-size: 9px; padding: 0 4px; }
+#session-list .sess.sub .sess-bypass,
+#m-home-state .sess.sub .sess-bypass { font-size: 8.5px; padding: 0 4px; }
+#session-list .sess.sub .sess-bypass .ic,
+#m-home-state .sess.sub .sess-bypass .ic { width: 9px; height: 9px; }
 #session-list .sess.sub .sess-origin,
 #m-home-state .sess.sub .sess-origin { font-size: 9px; padding: 0 4px; }
 #session-list .sess.sub .sess-age,

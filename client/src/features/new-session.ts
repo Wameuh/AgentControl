@@ -8,6 +8,7 @@ import { call } from "../core/rpc";
 import { app } from "../core/state";
 import type { AgentCaps, AgentOpt, SessionMeta } from "../core/types";
 import { t } from "../i18n";
+import { confirmBypass, isBypassMode } from "./bypass";
 import { costFor, ensureCosts } from "./modelcosts";
 import { catalogFor, ensureCatalog } from "./modelcatalog";
 import { groupModelOpts, modelLabel, splitModel } from "./modelbar";
@@ -460,6 +461,19 @@ export class NewSessionDialog {
       const btn = e.currentTarget as HTMLButtonElement;
       const attach = ($("f-attach") as HTMLInputElement).value.trim();
       const grp = this.pendingGroup;
+      // « Bypass Permissions » à la création : même confirmation que le
+      // sélecteur de mode en session — le mode le plus risqué ne part
+      // pas d'un simple choix de menu. Le dialogue est refermé le temps
+      // de la confirmation (deux modales ne se recouvrent pas proprement)
+      // puis rouvert si l'utilisateur annule.
+      const dlg = $("dlg-new") as HTMLDialogElement;
+      if (!attach && isBypassMode(this.fieldValue("mode"))) {
+        dlg.close();
+        if (!(await confirmBypass())) {
+          dlg.showModal();
+          return;
+        }
+      }
       // Serveur cible : le select (désactivé = conn imposée par le groupe).
       const selConn = ($("f-conn") as HTMLSelectElement).value || undefined;
       // Le spawn peut durer (agent npm, premier prompt) : bouton occupé +
@@ -475,7 +489,6 @@ export class NewSessionDialog {
       const fst = $("f-status");
       fst.textContent = t("create_wait");
       fst.hidden = false;
-      const dlg = $("dlg-new") as HTMLDialogElement;
       // Attente bornée à 60 s côté RPC : le compteur rend l'attente
       // visible au lieu de 60 s de silence après create_wait.
       const t0 = Date.now();
