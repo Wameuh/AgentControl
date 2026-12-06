@@ -374,9 +374,11 @@ impl Session {
             if c.is_some() {
                 self.enqueue_prompt(text, false, PromptSrc::User);
                 drop(c);
-                self.emit(EventKind::System {
-                    text: "compact in progress — message queued".into(),
-                });
+                self.emit(EventKind::sys(
+                    "queued_compact",
+                    serde_json::json!({}),
+                    "compact in progress — message queued",
+                ));
                 return Ok(false);
             }
         }
@@ -394,9 +396,11 @@ impl Session {
                 .unwrap_or_default();
             if kind == "rate_limit" {
                 self.enqueue_prompt(text, false, PromptSrc::User);
-                self.emit(EventKind::System {
-                    text: "session in error (rate limit) — message queued, retry scheduled".into(),
-                });
+                self.emit(EventKind::sys(
+                    "queued_rate_limit",
+                    serde_json::json!({}),
+                    "session in error (rate limit) — message queued, retry scheduled",
+                ));
                 return Ok(false);
             }
             let _ = self.clear_error();
@@ -467,9 +471,11 @@ impl Session {
                         if disarmed && s.meta_snapshot().state == "compacting" {
                             s.set_state("idle");
                         }
-                        s.emit(EventKind::System {
-                            text: format!("steer refused ({e}) — message queued"),
-                        });
+                        s.emit(EventKind::sys(
+                            "steer_refused",
+                            serde_json::json!({ "err": format!("{e}") }),
+                            format!("steer refused ({e}) — message queued"),
+                        ));
                         // Remise en file inconditionnelle (la condition
                         // de drain ne doit pas la sauter — un /compact
                         // refusé désarmé perdrait le message). La
@@ -492,9 +498,11 @@ impl Session {
             // cas échéant, annule le tour courant, livre en priorité.
             let held = self.take_compact_hold();
             if held {
-                self.emit(EventKind::System {
-                    text: "compact interrupted — forced send".into(),
-                });
+                self.emit(EventKind::sys(
+                    "compact_interrupted",
+                    serde_json::json!({}),
+                    "compact interrupted — forced send",
+                ));
             }
             // La retenue d'erreur tombe aussi — la trace last_error
             // survit jusqu'au prochain résultat de tour (un succès
@@ -513,9 +521,11 @@ impl Session {
         }
         let already = self.enqueue_prompt(text, false, PromptSrc::User);
         if already {
-            self.emit(EventKind::System {
-                text: "message queued — sent at end of turn".into(),
-            });
+            self.emit(EventKind::sys(
+                "queued_turn_end",
+                serde_json::json!({}),
+                "message queued — sent at end of turn",
+            ));
             return Ok(false); // un runner existe déjà
         }
         self.spawn_drain();
@@ -534,9 +544,11 @@ impl Session {
             if c.is_some() {
                 self.enqueue_prompt(wrapped, false, PromptSrc::Peer);
                 drop(c);
-                self.emit(EventKind::System {
-                    text: "compact in progress — message queued".into(),
-                });
+                self.emit(EventKind::sys(
+                    "queued_compact",
+                    serde_json::json!({}),
+                    "compact in progress — message queued",
+                ));
                 return Ok(false);
             }
         }
@@ -560,9 +572,11 @@ impl Session {
         }
         if steer && self.busy.load(Ordering::SeqCst) {
             // (retenue compact exclue ci-dessus : busy vrai ⇒ vrai tour)
-            self.emit(EventKind::System {
-                text: "steer → sent to the current turn".into(),
-            });
+            self.emit(EventKind::sys(
+                "steer_sent",
+                serde_json::json!({}),
+                "steer → sent to the current turn",
+            ));
             let gen = self.spawn_gen.load(Ordering::SeqCst);
             if let Err(e) = self.prompt_rpc(wrapped).await {
                 // Clear pendant le RPC : pas de ré-enfilement d'un message
@@ -570,9 +584,11 @@ impl Session {
                 if self.spawn_gen.load(Ordering::SeqCst) != gen {
                     return Ok(false);
                 }
-                self.emit(EventKind::System {
-                    text: format!("steer refused ({e}) — message queued"),
-                });
+                self.emit(EventKind::sys(
+                    "steer_refused",
+                    serde_json::json!({ "err": format!("{e}") }),
+                    format!("steer refused ({e}) — message queued"),
+                ));
                 if !self.enqueue_prompt(wrapped, false, PromptSrc::Peer) {
                     self.drain_queue().await;
                 }
@@ -581,9 +597,11 @@ impl Session {
         }
         let already = self.enqueue_prompt(wrapped, false, PromptSrc::Peer);
         if already {
-            self.emit(EventKind::System {
-                text: "message queued — sent at end of turn".into(),
-            });
+            self.emit(EventKind::sys(
+                "queued_turn_end",
+                serde_json::json!({}),
+                "message queued — sent at end of turn",
+            ));
             return Ok(false); // un runner existe déjà
         }
         self.spawn_drain();
@@ -806,9 +824,11 @@ impl Session {
                         // /compact refusé ou inconnu côté agent : aucune
                         // compaction ne tourne — désarmer plutôt que
                         // retenir les envois jusqu'au timeout.
-                        self.emit(EventKind::System {
-                            text: "compact done — command failed".into(),
-                        });
+                        self.emit(EventKind::sys(
+                            "compact_failed",
+                            serde_json::json!({}),
+                            "compact done — command failed",
+                        ));
                     }
                     // Re-enfilement à la livraison ratée : SEULEMENT si
                     // la file a une chance d'être retentée — kind
@@ -980,19 +1000,23 @@ impl Session {
                         // (#183). Tracer pour que l'œil comprenne la
                         // soudaine inactivité.
                         if self.turn_outputs.load(Ordering::SeqCst) == out0 {
-                            self.emit(EventKind::System {
-                                text: format!(
+                            self.emit(EventKind::sys(
+                                "turn_no_output",
+                                serde_json::json!({ "reason": sr.unwrap_or("?") }),
+                                format!(
                                     "turn ended with no output (stopReason: {})",
                                     sr.unwrap_or("?")
                                 ),
-                            });
+                            ));
                         }
                         TurnOutcome::Ok
                     }
                     Some(sr) => {
-                        self.emit(EventKind::System {
-                            text: format!("turn ended: {sr}"),
-                        });
+                        self.emit(EventKind::sys(
+                            "turn_ended",
+                            serde_json::json!({ "reason": sr }),
+                            format!("turn ended: {sr}"),
+                        ));
                         TurnOutcome::Failed {
                             kind: "other",
                             msg: format!("stopReason: {sr}"),
@@ -1024,9 +1048,11 @@ impl Session {
         let n = self.prompt_queue.lock().unwrap().drain(..).count();
         if n > 0 {
             self.emit_queue_changed();
-            self.emit(EventKind::System {
-                text: format!("{n} queued message(s) cancelled"),
-            });
+            self.emit(EventKind::sys(
+                "queue_cancelled",
+                serde_json::json!({ "n": n }),
+                format!("{n} queued message(s) cancelled"),
+            ));
         }
         n
     }
@@ -1261,9 +1287,11 @@ impl Session {
             if is_compact_cmd(&text) {
                 s.arm_compact(src == PromptSrc::Auto);
             }
-            s.emit(EventKind::System {
-                text: "queued message promoted to steer by the user".into(),
-            });
+            s.emit(EventKind::sys(
+                "promoted_steer",
+                serde_json::json!({}),
+                "queued message promoted to steer by the user",
+            ));
             // User → user_message steer journalisé à la remise (comme
             // send_prompt). Peer/Auto : déjà tracés par leur émetteur.
             if src == PromptSrc::User {
@@ -1304,9 +1332,11 @@ impl Session {
                     if disarmed && s.meta_snapshot().state == "compacting" {
                         s.set_state("idle");
                     }
-                    s.emit(EventKind::System {
-                        text: format!("steer refused ({e}) — message put back in queue"),
-                    });
+                    s.emit(EventKind::sys(
+                        "steer_requeued",
+                        serde_json::json!({ "err": format!("{e}") }),
+                        format!("steer refused ({e}) — message put back in queue"),
+                    ));
                     // User → UserJournaled : le user_message steer est
                     // déjà visible, le drain ne doit pas le réémettre.
                     let src2 = if src == PromptSrc::User {

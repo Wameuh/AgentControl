@@ -116,12 +116,18 @@ impl Session {
                 format!("watchdog: open turn without events for {} s", age.as_secs())
             };
             warn!("[{sid}] {text}");
-            self.emit(EventKind::System { text });
+            self.emit(EventKind::sys(
+                "watchdog_silence",
+                serde_json::json!({ "secs": age.as_secs(), "tools": tools }),
+                text,
+            ));
         }
         if nudge {
-            self.emit(EventKind::System {
-                text: "watchdog: prolonged silence — sending « continue your task »".into(),
-            });
+            self.emit(EventKind::sys(
+                "watchdog_nudge",
+                serde_json::json!({}),
+                "watchdog: prolonged silence — sending « continue your task »",
+            ));
             // Derrière le tour en vol : le runner le livrera à la fin
             // du prompt courant. Si `busy` est faux (état working sans
             // runner — incohérence), le drain explicite transforme le

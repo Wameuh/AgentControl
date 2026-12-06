@@ -878,20 +878,30 @@ impl Session {
             return;
         }
         self.set_state("error");
-        self.emit(EventKind::System {
-            text: match kind {
-                "rate_limit" => format!(
-                    "session in error: rate limit — auto retry scheduled ({msg})"
-                ),
-                "quota" => format!(
+        let (code, text) = match kind {
+            "rate_limit" => (
+                "err_rate_limit",
+                format!("session in error: rate limit — auto retry scheduled ({msg})"),
+            ),
+            "quota" => (
+                "err_quota",
+                format!(
                     "session in error: quota exhausted — no auto retry \
                      (plan/profile change or forced send to unblock) ({msg})"
                 ),
-                _ => format!(
+            ),
+            _ => (
+                "err_other",
+                format!(
                     "session in error: {kind} — no auto retry (forced send, set_model or resume to unblock) ({msg})"
                 ),
-            },
-        });
+            ),
+        };
+        self.emit(EventKind::sys(
+            code,
+            serde_json::json!({ "kind": kind, "msg": msg }),
+            text,
+        ));
     }
 
     /// Enregistre l'échec dans meta.last_error — `count` et `retry_at`

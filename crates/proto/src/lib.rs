@@ -186,7 +186,18 @@ pub enum EventKind {
     },
     /// Info système ("session resumed", "agent respawned", …)
     System {
+        /// Phrase de repli lisible — affichée par les anciens clients,
+        /// indexée par la recherche du journal, relayée par le MCP.
         text: String,
+        /// Code i18n stable + paramètres JSON : le client connaît la
+        /// langue de l'utilisateur et rédige la phrase lui-même
+        /// (`sys_<code>` dans ses dictionnaires). Absent = sysline
+        /// historique/texte libre (notice ACP…) — le client affiche
+        /// `text` tel quel.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        code: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        params: Option<serde_json::Value>,
     },
     /// Message agent→agent. Journalisé dans les DEUX journaux : l'UI déduit
     /// la direction (from_session == session courante → sortant).
@@ -222,6 +233,17 @@ pub enum EventKind {
 }
 
 impl EventKind {
+    /// Sysline traduisible : `code` stable (clé `sys_<code>` côté
+    /// client) + `params` pour l'interpolation. `text` reste la phrase
+    /// de repli anglaise — journal lisible, anciens clients, MCP.
+    pub fn sys(code: &str, params: serde_json::Value, text: impl Into<String>) -> Self {
+        Self::System {
+            text: text.into(),
+            code: Some(code.to_string()),
+            params: Some(params),
+        }
+    }
+
     /// Tag serde "type" — sans resérialiser l'event entier (recherche).
     pub fn type_tag(&self) -> &'static str {
         match self {
@@ -264,7 +286,7 @@ impl EventKind {
             Self::UserMessage { text, .. }
             | Self::AgentText { text }
             | Self::AgentThought { text }
-            | Self::System { text }
+            | Self::System { text, .. }
             | Self::Error { message: text }
             | Self::QuestionRequest { message: text, .. } => text.clone(),
             Self::PeerMessage {

@@ -912,7 +912,9 @@ fn script_texts(dir: &Path) -> Vec<String> {
         .unwrap()
         .iter()
         .filter_map(|e| match &e.kind {
-            EventKind::System { text } | EventKind::Error { message: text } => Some(text.clone()),
+            EventKind::System { text, .. } | EventKind::Error { message: text } => {
+                Some(text.clone())
+            }
             _ => None,
         })
         .collect()

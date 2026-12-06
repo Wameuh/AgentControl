@@ -191,12 +191,14 @@ impl Session {
         // sur le compact manuel. Le garde anti-boucle n'est pas jugé :
         // il ne mesure que les compacts automatiques.
         if !self.compact_policy().enabled {
-            self.emit(EventKind::System {
-                text: format!(
+            self.emit(EventKind::sys(
+                "compact_threshold_off",
+                serde_json::json!({ "used": used, "size": size }),
+                format!(
                     "context threshold reached ({}) — auto compact disabled, run /compact manually if needed",
                     describe_usage(used, size)
                 ),
-            });
+            ));
             return;
         }
         // Agent qui annonce ses commandes sans y lister /compact : le
@@ -209,12 +211,14 @@ impl Session {
                 && !m.available_commands.iter().any(|c| c.name() == "compact")
             {
                 drop(m);
-                self.emit(EventKind::System {
-                    text: format!(
+                self.emit(EventKind::sys(
+                    "compact_unsupported",
+                    serde_json::json!({ "used": used, "size": size }),
+                    format!(
                         "context threshold reached ({}) — auto compact impossible: /compact not supported by the agent",
                         describe_usage(used, size)
                     ),
-                });
+                ));
                 return;
             }
         }
@@ -226,21 +230,25 @@ impl Session {
             CompactGate::Allow => {}
             CompactGate::Muted => return,
             CompactGate::MutedNew => {
-                self.emit(EventKind::System {
-                    text: format!(
+                self.emit(EventKind::sys(
+                    "compact_suspended",
+                    serde_json::json!({ "n": MAX_COMPACT_FAILS }),
+                    format!(
                         "auto compact suspended — {} consecutive compacts without context reduction (send a message or run /compact to retry)",
                         MAX_COMPACT_FAILS
                     ),
-                });
+                ));
                 return;
             }
         }
-        self.emit(EventKind::System {
-            text: format!(
+        self.emit(EventKind::sys(
+            "compact_threshold",
+            serde_json::json!({ "used": used, "size": size }),
+            format!(
                 "context threshold reached ({}) — automatic compact",
                 describe_usage(used, size)
             ),
-        });
+        ));
         self.enqueue_prompt("/compact", true, PromptSrc::Auto);
         self.spawn_drain();
     }
@@ -320,13 +328,17 @@ impl Session {
         let Some(h) = self.take_hold() else {
             return;
         };
-        self.emit(EventKind::System {
-            text: format!("compact done — {reason}"),
-        });
+        self.emit(EventKind::sys(
+            "compact_done",
+            serde_json::json!({ "reason": reason }),
+            format!("compact done — {reason}"),
+        ));
         if h.auto && !cancelled {
-            self.emit(EventKind::System {
-                text: "resumed — sending « continue your task »".into(),
-            });
+            self.emit(EventKind::sys(
+                "compact_resumed",
+                serde_json::json!({}),
+                "resumed — sending « continue your task »",
+            ));
             self.enqueue_prompt("continue your task", true, PromptSrc::Auto);
         }
         if self.is_alive() {

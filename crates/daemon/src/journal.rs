@@ -626,6 +626,8 @@ mod tests {
         let j = Journal::open(&dir).unwrap();
         j.append(EventKind::System {
             text: "créée par svc".into(),
+            code: None,
+            params: None,
         })
         .unwrap();
         j.append(um("MISSION boilerplate", Some(svc), true))
@@ -644,6 +646,8 @@ mod tests {
         let j = Journal::open(&dir).unwrap();
         j.append(EventKind::System {
             text: "créée".into(),
+            code: None,
+            params: None,
         })
         .unwrap();
         j.append(um("MISSION boilerplate", Some(svc), true))

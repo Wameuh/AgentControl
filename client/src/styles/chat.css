@@ -342,6 +342,10 @@ img.md-img {
 }
 .th-body { margin: 6px 0; font-family: Instrument, sans-serif; }
 .sysline { color: var(--dim); font-size: 12px; padding: 1px 8px; }
+/* Run de syslines techniques replié (#435) : une ligne « détails »
+   pour tout le bloc — le détail complet se déplie en dessous. */
+.sysrun-list { padding: 2px 8px 6px 26px; font-size: 12px; color: var(--muted); }
+.sysrun-list > div { padding: 1px 0; }
 .sysline .ic { width: 11px; height: 11px; }
 .sysline .ic-loader { animation: spin 1s linear infinite; }
 .errline { color: var(--err); font-size: 13px; }

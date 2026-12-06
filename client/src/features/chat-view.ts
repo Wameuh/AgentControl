@@ -35,7 +35,7 @@ import { costFor, ensureCosts } from "./modelcosts";
 import { notifications } from "./notifications";
 import { catalogFor, ensureCatalog } from "./modelcatalog";
 import { sessionStateLabel } from "./status";
-import type { EventRenderer } from "./event-renderers";
+import type { EventRenderer, SysRun } from "./event-renderers";
 import { probeDomFlush, telemetryActive } from "./telemetry";
 import { TailCache } from "./tail-cache";
 import { SessionPrefetch } from "./session-prefetch";
@@ -69,6 +69,8 @@ interface ConvCache {
   lastText: { thought: boolean; norm: string; el: HTMLElement } | null;
   userMsgs: number;
   headSeen: boolean;
+  /** Run de syslines replié ouvert à la queue du fil (null sinon). */
+  sysRun: SysRun | null;
   /** Seqs des events actuellement rendus — dédup anti-double-push. */
   renderedSeqs: Set<number>;
   minRendered: number;
@@ -376,6 +378,7 @@ export class ChatView {
     this.renderer.lastText = null;
     this.renderer.userMsgs = 0;
     this.renderer.headSeen = false;
+    this.renderer.sysRun = null;
     this.renderedSeqs = new Set();
     this.minRendered = Number.MAX_SAFE_INTEGER;
     this.maxRendered = 0;
@@ -434,6 +437,7 @@ export class ChatView {
       lastText: this.renderer.lastText,
       userMsgs: this.renderer.userMsgs,
       headSeen: this.renderer.headSeen,
+      sysRun: this.renderer.sysRun,
       renderedSeqs: this.renderedSeqs,
       minRendered: this.minRendered,
       renderedCount: this.renderedCount,
@@ -475,6 +479,7 @@ export class ChatView {
     this.renderer.lastText = c.lastText;
     this.renderer.userMsgs = c.userMsgs;
     this.renderer.headSeen = c.headSeen;
+    this.renderer.sysRun = c.sysRun;
     this.renderedSeqs = c.renderedSeqs;
     this.minRendered = c.minRendered;
     this.maxRendered = c.lastSeq; // dernier seq rendu = borne haute du cache
@@ -1591,6 +1596,10 @@ export class ChatView {
     // préserve l'ordre croissant de la page (children[1] bougerait).
     const anchor = this.eventsEl.children[1] ?? null;
     const pageCalls: string[] = [];
+    // Le run de syslines replié de la vue live ne doit pas absorber les
+    // events de la page (seqs plus anciennes, insérés en tête) — on le
+    // restaure tel quel en sortie de prepend.
+    const savedRun = this.renderer.sysRun;
     this.renderer.inPrepend = true;
     try {
       for (const ev of events) {
@@ -1617,6 +1626,7 @@ export class ChatView {
       this.updateBottomBtn();
     } finally {
       this.renderer.inPrepend = false;
+      this.renderer.sysRun = savedRun;
     }
   }
 

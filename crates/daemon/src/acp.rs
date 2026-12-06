@@ -386,7 +386,11 @@ pub fn map_update(update: &Value) -> Mapped {
             if text.is_empty() {
                 Mapped::Ignore
             } else {
-                Mapped::Event(EventKind::System { text })
+                Mapped::Event(EventKind::System {
+                    text,
+                    code: None,
+                    params: None,
+                })
             }
         }
         "session_info_update" => Mapped::Ignore,

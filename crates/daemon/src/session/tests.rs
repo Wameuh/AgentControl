@@ -707,7 +707,7 @@ async fn compact_disabled_warns_on_crossing() {
             .unwrap()
             .iter()
             .filter_map(|e| match &e.kind {
-                EventKind::System { text } => Some(text.clone()),
+                EventKind::System { text, .. } => Some(text.clone()),
                 _ => None,
             })
             .collect()
@@ -1203,7 +1203,11 @@ fn is_agent_output_kinds() {
         diff_size: None,
     }));
     for k in [
-        EventKind::System { text: "s".into() },
+        EventKind::System {
+            text: "s".into(),
+            code: None,
+            params: None,
+        },
         EventKind::Error {
             message: "e".into(),
         },
@@ -1266,6 +1270,8 @@ async fn replay_refill_journal_only() {
     // Après le load, le live repasse normalement.
     s.emit(EventKind::System {
         text: "live".into(),
+        code: None,
+        params: None,
     });
     assert!(matches!(
         rx.try_recv().map(|e| e.kind),

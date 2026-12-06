@@ -234,9 +234,11 @@ impl Daemon {
         // La création par un service est tracée dans le journal —
         // pendant du "session créée par « parent »" de peer_spawn.
         if let Some(o) = &origin {
-            session.emit(EventKind::System {
-                text: format!("session created by service « {o} »"),
-            });
+            session.emit(EventKind::sys(
+                "svc_session_created",
+                serde_json::json!({ "origin": o }),
+                format!("session created by service « {o} »"),
+            ));
         }
 
         // Réponse immédiate : la session est visible en "starting",
@@ -388,9 +390,11 @@ impl Daemon {
         // l'agent acp la tient → kill, puis respawn après le fork.
         let was_alive = s.is_alive();
         if was_alive {
-            s.emit(EventKind::System {
-                text: "fork: releasing the native session…".into(),
-            });
+            s.emit(EventKind::sys(
+                "fork_releasing",
+                serde_json::json!({}),
+                "fork: releasing the native session…",
+            ));
             s.kill().await;
             tokio::time::sleep(std::time::Duration::from_millis(600)).await;
         }
@@ -401,9 +405,11 @@ impl Daemon {
                 // échoué — l'erreur RPC n'atteint que l'appelant, et un
                 // « releasing… » suivi de rien se lit comme une
                 // disparition silencieuse.
-                s.emit(EventKind::System {
-                    text: format!("fork failed: {e:#}"),
-                });
+                s.emit(EventKind::sys(
+                    "fork_failed",
+                    serde_json::json!({ "err": format!("{e:#}") }),
+                    format!("fork failed: {e:#}"),
+                ));
                 // Restaure la source si on l'avait tuée.
                 if was_alive {
                     let (cmd, envs) = spawn_args(&profile, &meta);
@@ -430,9 +436,11 @@ impl Daemon {
                 return Err(e.context("fork via the agent's TUI"));
             }
         };
-        s.emit(EventKind::System {
-            text: format!("native session forked → {new_native}"),
-        });
+        s.emit(EventKind::sys(
+            "fork_done",
+            serde_json::json!({ "sid": new_native }),
+            format!("native session forked → {new_native}"),
+        ));
         // Ré-ouvre la source si elle vivait. Le lock natif peut
         // traîner le temps que le TUI meure → retry sur le cas
         // "already open in another process".
@@ -462,9 +470,11 @@ impl Daemon {
                     Ok(false) => break,
                     Err(e) => {
                         if attempt == 7 || !format!("{e:#}").contains("already open") {
-                            s.emit(EventKind::System {
-                                text: format!("source not restored ({e:#}) — resume available"),
-                            });
+                            s.emit(EventKind::sys(
+                                "fork_source_lost",
+                                serde_json::json!({ "err": format!("{e:#}") }),
+                                format!("source not restored ({e:#}) — resume available"),
+                            ));
                             break;
                         }
                         tokio::time::sleep(std::time::Duration::from_secs(1)).await;
@@ -544,9 +554,11 @@ impl Daemon {
                 s.kill_for_respawn().await;
             }
             s.clear_native_id();
-            s.emit(EventKind::System {
-                text: "native context dropped — session restarted on a fresh context".into(),
-            });
+            s.emit(EventKind::sys(
+                "ctx_fresh_restart",
+                serde_json::json!({}),
+                "native context dropped — session restarted on a fresh context",
+            ));
             // respawn gère la transition asleep → starting → idle.
             self.respawn(&s, true).await?;
             info!("session resumed (fresh context): {session}");
@@ -578,9 +590,11 @@ impl Daemon {
             s.reset_text_anchor();
             s.emit_ephemeral(EventKind::SessionCleared {});
             s.journal.reset(&s.dir)?;
-            s.emit(EventKind::System {
-                text: "native session rebound — history reloaded".into(),
-            });
+            s.emit(EventKind::sys(
+                "rebound_reloaded",
+                serde_json::json!({}),
+                "native session rebound — history reloaded",
+            ));
             // Le rebind change de conversation : les étapes de
             // l'ancienne n'ont plus de sens (steps.json vidé,
             // event `steps` repart dans le journal frais).
@@ -780,9 +794,11 @@ impl Daemon {
                 if format!("{e:#}").contains("went to sleep during spawn") {
                     // Rendormie pendant le réveil — la ligne
                     // "session endormie" l'explique.
-                    t.emit(EventKind::System {
-                        text: "wake interrupted — session put back to sleep".into(),
-                    });
+                    t.emit(EventKind::sys(
+                        "wake_interrupted",
+                        serde_json::json!({}),
+                        "wake interrupted — session put back to sleep",
+                    ));
                 } else {
                     // Retour à "asleep" (fait par respawn) → le
                     // prochain envoi retentera.
@@ -914,8 +930,10 @@ impl Daemon {
             "running" | "working" | "waiting_input" | "starting" | "spawning" | "compacting"
         );
         s.set_model_meta(Some(model.to_string()), Some("catalogue".into()));
-        s.emit(EventKind::System {
-            text: format!(
+        s.emit(EventKind::sys(
+            "catalogue_model",
+            serde_json::json!({ "model": model, "busy": busy }),
+            format!(
                 "catalogue model « {model} » — applying via side-channel{}…",
                 if busy {
                     " (the current turn will be interrupted)"
@@ -923,7 +941,7 @@ impl Daemon {
                     ""
                 }
             ),
-        });
+        ));
         // Fenêtre critique : process acp mort, `devin -r` en cours —
         // catalogue_override_active bloque tout spawn concurrent
         // (spawn_agent, spawn_wake, resume_and_deliver) qui violerait
@@ -1049,9 +1067,11 @@ impl Daemon {
             return;
         }
         s.bump_catalogue_reapply();
-        s.emit(EventKind::System {
-            text: format!("new native sid {sid} — replaying model override « {model} »…"),
-        });
+        s.emit(EventKind::sys(
+            "model_replay",
+            serde_json::json!({ "sid": sid, "model": model }),
+            format!("new native sid {sid} — replaying model override « {model} »…"),
+        ));
         // Box::pin : apply_catalogue_model → respawn → reapply est une
         // récursion async — l'indirection évite un futur de taille infinie.
         let _ = Box::pin(self.apply_catalogue_model(s, &model)).await;
@@ -1086,9 +1106,11 @@ impl Daemon {
     /// post-spawn livre les prompts enfilés pendant le sommeil.
     async fn wake_session(self: &Arc<Self>, session: &str) -> Result<()> {
         let s = self.get_session(session).await?;
-        s.emit(EventKind::System {
-            text: "waking the session…".into(),
-        });
+        s.emit(EventKind::sys(
+            "waking",
+            serde_json::json!({}),
+            "waking the session…",
+        ));
         self.respawn(&s, true).await
     }
 
@@ -1848,9 +1870,11 @@ impl Daemon {
         } else {
             advisor.as_str()
         };
-        s.emit(EventKind::System {
-            text: format!("advisor → {shown}"),
-        });
+        s.emit(EventKind::sys(
+            "advisor_set",
+            serde_json::json!({ "advisor": shown }),
+            format!("advisor → {shown}"),
+        ));
         Ok(json!({"advisor": advisor}))
     }
 
