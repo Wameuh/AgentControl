@@ -831,6 +831,7 @@ pub const CLIENT_PROTO_CATALOGS: u32 = 2;
 ///   répétés des `params_schema` en `choice_sets` référencés par
 ///   `params_schema[].choice_set` ;
 /// - `model_costs` pagine (`offset`/`limit` → `next_offset`).
+///
 /// En dessous, le démon garde les formes historiques (frames larges —
 /// le plafond legacy s'applique aux clients sans proto).
 pub const CLIENT_PROTO_COMPONENTS: u32 = 3;

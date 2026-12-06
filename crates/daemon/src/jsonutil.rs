@@ -2,8 +2,8 @@
 //! voit pas l'échappement — `"`/`\`/contrôles gonflent jusqu'à ~6×
 //! (`\u00XX`), une borne « 40 Kio de texte » peut produire une frame
 //! > proto::MAX_FRAME_BYTES (#429, revue). serde_json échappe `"` `\`
-//! `\n` `\r` `\t` `\b` `\f` en 2 octets et les autres < 0x20 en 6 ;
-//! le reste tient en UTF-8 brut.
+//! > et les contrôles en séquences courtes (`\n` `\r` `\t` `\b` `\f`
+//! > → 2 octets, autres < 0x20 → 6) ; le reste tient en UTF-8 brut.
 
 /// Largeur sérialisée d'un char (hors guillemets englobants).
 pub(crate) fn json_char_width(c: char) -> usize {
@@ -55,7 +55,7 @@ mod tests {
     fn json_budget_truncate_tient_le_budget() {
         // Tous les chars échappés au maximum (\u0001 → 6 octets) :
         // une borne sur len() brut laisserait passer ~6× le budget.
-        let nasty: String = std::iter::repeat('\u{1}').take(20_000).collect();
+        let nasty = "\u{1}".repeat(20_000);
         let out = json_budget_truncate(&nasty, 40 * 1024);
         assert!(json_str_cost(&out) <= 40 * 1024);
         assert!(out.ends_with('…'));
@@ -63,7 +63,7 @@ mod tests {
         let plain = "a".repeat(1_000);
         assert_eq!(json_budget_truncate(&plain, 40 * 1024), plain);
         // Frontière UTF-8 : jamais de panic sur coupe multi-octets.
-        let uni: String = std::iter::repeat('é').take(10_000).collect();
+        let uni = "é".repeat(10_000);
         let out = json_budget_truncate(&uni, 1_000);
         assert!(json_str_cost(&out) <= 1_000);
         let _ = serde_json::to_string(&out).unwrap();
