@@ -24,7 +24,7 @@ pub(crate) use prompt::SteerOutcome;
 use anyhow::{Context, Result};
 use proto::{Event, EventKind, SessionMeta};
 use serde_json::Value;
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, Weak};
@@ -227,6 +227,13 @@ pub struct Session {
     /// périmé (le replay pending_config n'y fait un drop définitif que
     /// sur frais).
     config_gen: AtomicU64,
+    /// Dernière valeur effective journalisée par clé de config
+    /// (timeline #447) — `note_config_timeline` n'émet un sysline
+    /// `config_changed` que pour les écarts entre l'état effectif
+    /// courant et ce qui a déjà été tracé. En mémoire seule : un
+    /// restart du démon réémet l'état courant une fois (précédent :
+    /// config_rejected).
+    config_timeline: Mutex<BTreeMap<String, String>>,
     /// `config_id` → valeur déjà signalée comme refus définitif au
     /// replay pending_config — déduplique l'event système (une valeur
     /// impossible ne réémet pas à chaque spawn) et empêche le
@@ -442,6 +449,7 @@ impl Session {
             spawn_gen: AtomicU64::new(0),
             config_gen: AtomicU64::new(0),
             config_rejected: Mutex::new(HashMap::new()),
+            config_timeline: Mutex::new(BTreeMap::new()),
             usage_seen: std::sync::atomic::AtomicBool::new(false),
             supplant_mark: AtomicU64::new(0),
             suppress_exit_gen: AtomicU64::new(0),

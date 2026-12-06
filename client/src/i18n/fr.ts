@@ -578,6 +578,8 @@ export const fr: Record<Key, string> = {
   sys_advisor_set: "Advisor → {advisor}",
   sys_model_applied: "modèle → {applied}",
   sys_model_applied_resolved: "modèle → {applied} (résolu depuis «{wanted}»)",
+  sys_config_changed: "{id} → {new}",
+  sys_config_changed_old: "{id} : {old} → {new}",
   sys_session_asleep: "Session endormie — l'agent sera relancé au prochain message",
   sys_session_asleep_override: "Session suspendue — application du modèle catalogue…",
   sys_queued_turn_end: "Message en file — envoyé en fin de tour",

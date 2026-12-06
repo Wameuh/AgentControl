@@ -579,6 +579,8 @@ export const en = {
   sys_advisor_set: "Advisor → {advisor}",
   sys_model_applied: "model → {applied}",
   sys_model_applied_resolved: "model → {applied} (resolved from «{wanted}»)",
+  sys_config_changed: "{id} → {new}",
+  sys_config_changed_old: "{id}: {old} → {new}",
   sys_session_asleep: "Session put to sleep — the agent will be relaunched on the next message",
   sys_session_asleep_override: "Session suspended — applying catalogue model…",
   sys_queued_turn_end: "Message queued — sent at end of turn",

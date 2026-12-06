@@ -94,6 +94,7 @@ impl Session {
             // re-pousserait alors l'ancienne valeur à chaque réveil.
             self.meta.lock().unwrap().mode = Some(mode.into());
             self.save_meta();
+            self.note_config_timeline();
         }
         self.config_rejected.lock().unwrap().remove("mode");
         Ok(())
@@ -292,6 +293,7 @@ impl Session {
                 m.model_source = Some("announced".into());
                 drop(m);
                 self.save_meta();
+                self.note_config_timeline();
                 self.emit_model_applied(model, wanted);
                 // Action explicite de réparation : un changement de
                 // modèle lève la retenue d'erreur (kind model/auth —
@@ -317,6 +319,7 @@ impl Session {
                 self.meta.lock().unwrap().model = Some(model.into());
                 self.meta.lock().unwrap().model_source = Some("announced".into());
                 self.save_meta();
+                self.note_config_timeline();
                 self.send_prompt(&format!("/model {model}"), false, false)
                     .await
                     .map(|_| {
@@ -492,6 +495,92 @@ impl Session {
         }
         drop(m);
         self.save_meta();
+        self.note_config_timeline();
+    }
+
+    /// Timeline des changements de config (#447) : compare l'état
+    /// effectif courant à la dernière valeur journalisée par clé et
+    /// émet un sysline `config_changed` daté pour chaque écart —
+    /// première occurrence incluse (`old` absent : valeur initiale
+    /// effective, sans elle un switch ultérieur n'aurait pas de base).
+    /// Tous les chemins convergent ici (set_config_option, set_model,
+    /// set_mode, catalogue via set_model_meta, annonces agent) : seuls
+    /// les changements EFFECTIFS de valeur sont tracés, pas les
+    /// allers-retours internes du mécanisme (catalogue vs announced,
+    /// re-affirmations idempotentes). Une clé disparue des options
+    /// annoncées n'émet rien — la valeur repart de la dernière
+    /// connue si elle réapparaît.
+    pub(super) fn note_config_timeline(&self) {
+        // Instantané effectif : meta.model/meta.mode font foi pour les
+        // clés canoniques « model »/« mode » (uid catalogue, agents sans
+        // config_options, valeurs hors options ACP) ; les autres options
+        // via current_value. Les options id/catégorie model|mode sont
+        // couvertes par les clés canoniques — on ne garde que leur nom
+        // affiché.
+        let (cur, labels) = {
+            let m = self.meta.lock().unwrap();
+            let mut cur = std::collections::BTreeMap::new();
+            let mut labels = std::collections::BTreeMap::new();
+            for o in &m.config_options {
+                let canon = if o.id == "model" || o.category == "model" {
+                    Some("model")
+                } else if o.id == "mode" || o.category == "mode" {
+                    Some("mode")
+                } else {
+                    None
+                };
+                match canon {
+                    Some(k) => {
+                        if !o.name.is_empty() {
+                            labels.insert(k.to_string(), o.name.clone());
+                        }
+                    }
+                    None => {
+                        cur.insert(o.id.clone(), o.current_value.clone());
+                        if !o.name.is_empty() {
+                            labels.insert(o.id.clone(), o.name.clone());
+                        }
+                    }
+                }
+            }
+            if let Some(v) = &m.model {
+                cur.insert("model".into(), v.clone());
+            }
+            if let Some(v) = &m.mode {
+                cur.insert("mode".into(), v.clone());
+            }
+            (cur, labels)
+        };
+        // Diff hors du lock meta : l'emit journalise (I/O) — ne pas le
+        // tenir sous meta. Le tracker enregistre ce qu'on ÉMET (et non
+        // l'état relu après) : une mutation concurrente sera rattrapée
+        // par l'appel suivant.
+        let mut diffs = Vec::new();
+        {
+            let mut last = self.config_timeline.lock().unwrap();
+            for (k, v) in cur {
+                if last.get(&k) == Some(&v) {
+                    continue;
+                }
+                let old = last.insert(k.clone(), v.clone());
+                diffs.push((k, old, v));
+            }
+        }
+        for (k, old, new) in diffs {
+            let label = labels.get(&k).cloned().unwrap_or_else(|| k.clone());
+            let mut params = serde_json::json!({ "id": k, "new": new });
+            if let Some(o) = &old {
+                params["old"] = serde_json::json!(o);
+            }
+            if label != k {
+                params["label"] = serde_json::json!(label);
+            }
+            let text = match &old {
+                Some(o) => format!("{label}: {o} → {new}"),
+                None => format!("{label} → {new}"),
+            };
+            self.emit(EventKind::sys("config_changed", params, text));
+        }
     }
 
     /// Pose meta.advisor — choix du modèle advisor de la session
@@ -986,6 +1075,9 @@ impl Session {
             m.config_options.clone()
         };
         self.save_meta();
+        // Timeline config : la valeur est appliquée côté agent —
+        // écart éventuel vs dernière valeur journalisée (#447).
+        self.note_config_timeline();
         // Annonce fraîche : une valeur soldée comme refus définitif peut
         // être redevenue résolvable (options par-modèle) — même logique
         // que post-handshake.
