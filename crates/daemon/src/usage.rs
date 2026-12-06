@@ -139,6 +139,11 @@ struct Inner {
 pub struct UsageStore {
     path: PathBuf,
     inner: std::sync::Arc<Mutex<Inner>>,
+    /// Sérialise TOUTE la séquence snapshot → .tmp → rename : le
+    /// temporaire est partagé entre appelants (backfill boot,
+    /// janitor, RPC) — deux flush concurrents sur le même .tmp
+    /// pouvaient produire un snapshot corrompu ou perdu.
+    flush_lock: std::sync::Arc<Mutex<()>>,
 }
 
 /// Cible de scan : (session id, dossier, agent, modèle meta).
@@ -154,6 +159,7 @@ impl UsageStore {
         Self {
             path,
             inner: std::sync::Arc::new(Mutex::new(inner)),
+            flush_lock: std::sync::Arc::new(Mutex::new(())),
         }
     }
 
@@ -525,22 +531,31 @@ impl UsageStore {
 
     /// Écrit le store si sale (tmp + rename atomique).
     pub fn flush(&self) -> Result<()> {
+        let _gate = self.flush_lock.lock().unwrap_or_else(|e| e.into_inner());
         let snapshot = {
             let mut g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
             if !g.dirty {
                 return Ok(());
             }
+            let s = serde_json::to_string(&*g)?;
             g.dirty = false;
-            serde_json::to_string(&*g)?
+            s
         };
         let tmp = self.path.with_extension("json.tmp");
-        {
+        let res = (|| -> Result<()> {
             let mut f = File::create(&tmp)?;
             f.write_all(snapshot.as_bytes())?;
             f.flush()?;
+            std::fs::rename(&tmp, &self.path)?;
+            Ok(())
+        })();
+        if res.is_err() {
+            // Le snapshot n'est pas persisté — re-marquer sale pour
+            // que le prochain flush réessaie (un scan concurrent a
+            // pu re-marquer entre-temps : le |= est idempotent).
+            self.inner.lock().unwrap_or_else(|e| e.into_inner()).dirty = true;
         }
-        std::fs::rename(&tmp, &self.path)?;
-        Ok(())
+        res
     }
 
     // -------------------------------------------------------------------
@@ -677,6 +692,16 @@ fn shift_day(d: &str, n: i64) -> String {
 // Requête : agrégation jour → sessions → agent → modèle
 // ---------------------------------------------------------------------------
 
+/// Détail par jour borné : sans plafond, un jour à forte
+/// cardinalité (agents × modèles) peut à lui seul dépasser le
+/// budget de frame — l'outbox remplacerait la réponse entière par
+/// une erreur et `limit` ne servirait à rien. Les totaux du jour
+/// restent EXACTS (calculés avant troncature) ; seuls les détails
+/// les plus actifs sont listés, le reste est compté dans
+/// `agents_omitted` / `models_omitted`.
+const MAX_DAY_AGENTS: usize = 16;
+const MAX_DAY_MODELS: usize = 8;
+
 fn day_json(date: &str, sessions: &BTreeMap<String, DaySession>) -> Value {
     let mut totals = ModelUse::default();
     // agent → (nb sessions, ModelUse agrégé)
@@ -701,8 +726,22 @@ fn day_json(date: &str, sessions: &BTreeMap<String, DaySession>) -> Value {
     }
     let mut agents: Vec<Value> = Vec::new();
     for (agent, (nsess, u)) in by_agent {
+        // Top MAX_DAY_MODELS par temps actif pour cet agent.
+        let mut ms: Vec<(&(String, String), &ModelUse)> = Vec::new();
+        for (k, mu) in by_model.iter() {
+            if k.0 == agent {
+                ms.push((k, mu));
+            }
+        }
+        ms.sort_by(|a, b| {
+            b.1.active_secs
+                .partial_cmp(&a.1.active_secs)
+                .unwrap_or(std::cmp::Ordering::Equal)
+                .then_with(|| a.0 .1.cmp(&b.0 .1))
+        });
+        let models_omitted = ms.len().saturating_sub(MAX_DAY_MODELS);
         let mut models: Vec<Value> = Vec::new();
-        for ((_, m), mu) in by_model.iter().filter(|((a, _), _)| *a == agent) {
+        for ((_, m), mu) in ms.into_iter().take(MAX_DAY_MODELS) {
             models.push(json!({
                 "model": if m.is_empty() { Value::Null } else { json!(m) },
                 "active_secs": round3(mu.active_secs),
@@ -711,7 +750,7 @@ fn day_json(date: &str, sessions: &BTreeMap<String, DaySession>) -> Value {
                 "costs": cost_map(mu),
             }));
         }
-        agents.push(json!({
+        let mut aj = json!({
             "agent": agent,
             "sessions": nsess,
             "active_secs": round3(u.active_secs),
@@ -719,7 +758,11 @@ fn day_json(date: &str, sessions: &BTreeMap<String, DaySession>) -> Value {
             "agent_messages": u.agent_msgs,
             "costs": cost_map(&u),
             "models": models,
-        }));
+        });
+        if models_omitted > 0 {
+            aj["models_omitted"] = json!(models_omitted);
+        }
+        agents.push(aj);
     }
     // Tri : agent le plus actif d'abord, nom en départage.
     agents.sort_by(|a, b| {
@@ -730,7 +773,9 @@ fn day_json(date: &str, sessions: &BTreeMap<String, DaySession>) -> Value {
             .unwrap_or(std::cmp::Ordering::Equal)
             .then_with(|| a["agent"].as_str().cmp(&b["agent"].as_str()))
     });
-    json!({
+    let agents_omitted = agents.len().saturating_sub(MAX_DAY_AGENTS);
+    agents.truncate(MAX_DAY_AGENTS);
+    let mut dj = json!({
         "date": date,
         "sessions": sessions.len(),
         "active_secs": round3(totals.active_secs),
@@ -738,7 +783,11 @@ fn day_json(date: &str, sessions: &BTreeMap<String, DaySession>) -> Value {
         "agent_messages": totals.agent_msgs,
         "costs": cost_map(&totals),
         "by_agent": agents,
-    })
+    });
+    if agents_omitted > 0 {
+        dj["agents_omitted"] = json!(agents_omitted);
+    }
+    dj
 }
 
 fn merge_use(dst: &mut ModelUse, src: &ModelUse) {

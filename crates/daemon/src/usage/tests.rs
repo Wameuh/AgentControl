@@ -254,3 +254,102 @@ fn reset_then_compaction_no_double_count() {
     let d5 = &g.days["2026-12-05"]["s-1"].models[""];
     assert_eq!(d5.active_secs, 3600.0);
 }
+
+#[test]
+fn flush_failure_keeps_dirty_and_survives_reopen() {
+    let (st, dir) = store();
+    let s = sdir(&dir);
+    write_events(
+        &s,
+        &[
+            status(1, "2026-12-05T10:00:00.000Z", "working"),
+            status(2, "2026-12-05T11:00:00.000Z", "idle"),
+        ],
+    );
+    st.scan_session("s-1", &s, "devin", None).unwrap();
+    // Cible impossible : usage_stats.json est un dossier → le
+    // rename du .tmp échoue.
+    let target = dir.join("root/usage_stats.json");
+    std::fs::create_dir_all(&target).unwrap();
+    assert!(st.flush().is_err());
+    // dirty conservé : une fois la cible réparée, le flush
+    // persiste bien les agrégats.
+    std::fs::remove_dir(&target).unwrap();
+    st.flush().unwrap();
+    // Réouverture du store : les agrégats sont relus du fichier.
+    let st2 = UsageStore::open(&dir.join("root"));
+    let v = st2.query(Some(30), None, None).unwrap();
+    let days = v["days"].as_array().unwrap();
+    let d = days.iter().find(|d| d["date"] == "2026-12-05").unwrap();
+    assert_eq!(d["active_secs"].as_f64().unwrap(), 3600.0);
+}
+
+#[test]
+fn concurrent_flushes_stay_consistent() {
+    let (st, dir) = store();
+    let s = sdir(&dir);
+    write_events(
+        &s,
+        &[
+            status(1, "2026-12-05T10:00:00.000Z", "working"),
+            status(2, "2026-12-05T11:00:00.000Z", "idle"),
+        ],
+    );
+    st.scan_session("s-1", &s, "devin", None).unwrap();
+    // Plusieurs flush concurrents sur le même .tmp : la
+    // sérialisation dédiée doit produire un fichier final valide.
+    let mut hs = Vec::new();
+    for _ in 0..4 {
+        let st = st.clone();
+        hs.push(std::thread::spawn(move || {
+            for _ in 0..5 {
+                st.flush().unwrap();
+            }
+        }));
+    }
+    for h in hs {
+        h.join().unwrap();
+    }
+    let raw = std::fs::read_to_string(dir.join("root/usage_stats.json")).unwrap();
+    let v: Value = serde_json::from_str(&raw).unwrap();
+    assert!(v["days"]["2026-12-05"]["s-1"].is_object());
+}
+
+#[test]
+fn day_detail_is_bounded() {
+    // 20 agents × 20 modèles sur UN jour : le détail doit rester
+    // très en dessous du budget de frame, totaux exacts, le
+    // reste compté dans *_omitted.
+    let mut sessions = BTreeMap::new();
+    for a in 0..20 {
+        let mut models = BTreeMap::new();
+        for m in 0..20u64 {
+            models.insert(
+                format!("m{m}"),
+                ModelUse {
+                    active_secs: (m + 1) as f64,
+                    ..Default::default()
+                },
+            );
+        }
+        sessions.insert(
+            format!("s-{a}"),
+            DaySession {
+                agent: format!("agent-{a:02}"),
+                models,
+            },
+        );
+    }
+    let v = day_json("2026-12-05", &sessions);
+    let sz = serde_json::to_string(&v).unwrap().len();
+    assert!(sz < 40 * 1024, "day json {sz} bytes");
+    assert_eq!(v["agents_omitted"], 4);
+    let agents = v["by_agent"].as_array().unwrap();
+    assert_eq!(agents.len(), 16);
+    // Top modèles par temps actif : m19..m12 (secs 20..13), 12 omis.
+    assert_eq!(agents[0]["models_omitted"], 12);
+    assert_eq!(agents[0]["models"].as_array().unwrap().len(), 8);
+    assert_eq!(agents[0]["models"][0]["model"], "m19");
+    // Totaux exacts malgré la troncature : 20 agents × 210 s.
+    assert_eq!(v["active_secs"].as_f64().unwrap(), 4200.0);
+}

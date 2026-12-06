@@ -72,6 +72,13 @@ export class StatsPanel {
   private nextBefore: string | null = null;
   private loaded = false;
   private loading = false;
+  /** Requêtes en vol — `loading` reflète busy > 0. */
+  private busy = 0;
+  /** Génération de requête : tout changement de paramètre ou nouvelle
+   *  page invalide les réponses encore en vol (sinon les stats du
+   *  daemon/phéno A s'affichent sous le sélecteur B — ou pire, une
+   *  page `older` de A se mélange à B). */
+  private reqSeq = 0;
   private err: string | null = null;
   /** Jours dépliés (date → true) — l'état survit au re-render. */
   private expanded = new Set<string>();
@@ -154,10 +161,14 @@ export class StatsPanel {
     return v || this.connKey();
   }
 
-  /** Recharge la première page (fenêtre courante). */
+  /** Recharge la première page (fenêtre courante). Une requête en
+   *  vol n'empêche pas la relance : la nouvelle génération invalide
+   *  la réponse périmée à son arrivée. */
   private async refresh() {
-    if (this.loading) return;
-    if (!this.capable(this.selectedConn())) {
+    const conn = this.selectedConn();
+    const days = this.days;
+    const id = ++this.reqSeq;
+    if (!this.capable(conn)) {
       // Vieux démon : la note « trop ancien » suffit — pas de RPC
       // vouée à l'erreur « unknown variant ».
       this.rows = [];
@@ -166,6 +177,7 @@ export class StatsPanel {
       this.render();
       return;
     }
+    this.busy++;
     this.loading = true;
     this.rows = [];
     this.nextBefore = null;
@@ -173,37 +185,44 @@ export class StatsPanel {
     this.render();
     try {
       const r = await call<StatsResp>("usage_stats", {
-        conn: apiConn(this.selectedConn()),
-        days: this.days,
+        conn: apiConn(conn),
+        days,
         limit: PAGE_DAYS,
       });
-      this.apply(r);
+      if (id === this.reqSeq) this.apply(r);
     } catch (e) {
-      this.err = String(e);
+      if (id === this.reqSeq) this.err = String(e);
     } finally {
-      this.loading = false;
-      this.loaded = true;
+      if (--this.busy === 0) {
+        this.loading = false;
+        this.loaded = true;
+      }
       this.render();
     }
   }
 
   /** Ajoute la page suivante (jours plus anciens, `before` exclusif). */
   private async older() {
-    if (this.loading || !this.nextBefore) return;
+    const before = this.nextBefore;
+    if (this.busy || !before) return;
+    const conn = this.selectedConn();
+    const days = this.days;
+    const id = ++this.reqSeq;
+    this.busy++;
     this.loading = true;
     this.render();
     try {
       const r = await call<StatsResp>("usage_stats", {
-        conn: apiConn(this.selectedConn()),
-        days: this.days,
-        before: this.nextBefore,
+        conn: apiConn(conn),
+        days,
+        before,
         limit: PAGE_DAYS,
       });
-      this.apply(r, true);
+      if (id === this.reqSeq) this.apply(r, true);
     } catch (e) {
-      this.err = String(e);
+      if (id === this.reqSeq) this.err = String(e);
     } finally {
-      this.loading = false;
+      if (--this.busy === 0) this.loading = false;
       this.render();
     }
   }
