@@ -42,6 +42,7 @@ import { OptionsMenu } from "./features/options-menu";
 import { initUnsavedDialog } from "./core/unsaved";
 import { fitViewTabs, initViewTabsFit } from "./ui/fit-tabs";
 import { initModelBar } from "./features/modelbar";
+import { initChatHead, syncChatHead } from "./features/chat-head";
 import { initBypassDialog } from "./features/bypass";
 import { initModelCosts } from "./features/modelcosts";
 import { initModelCatalog } from "./features/modelcatalog";
@@ -233,7 +234,7 @@ chat.bind(renderer, {
   capsCapable: (c) => conns.cap(c)?.agent_caps === true,
   authCapable: (c) => conns.cap(c)?.auth_agents === true,
   pinsMark: (el) => pins.markNode(el),
-  afterHeader: () => renderSessionBar(),
+  afterHeader: () => { renderSessionBar(); syncChatHead(); },
 });
 search.bind({ jumpToSeq: (seq) => chat.jumpToSeq(seq) });
 pins.bind({
@@ -665,6 +666,12 @@ initToolRuns();
 initTermKeys(term);
 initModelBar(openFusion, () => chat.updateHeader());
 initFusionDialog();
+// En-tête de session desktop (3 grappes + panneau réglages + menu ⋯) —
+// no-op sous Android (barre session + feuille Session gardent la main).
+initChatHead({
+  renameTitle: () => composer.renameTitle(),
+  deleteSession: (s) => sidebar.sessionAction(s, "delete"),
+});
 initStatus(() => {
   // Bouton « capacités agents » : visible dès qu'une conn connaît la
   // capability agent_caps (vieux démon → masqué, comme les autres

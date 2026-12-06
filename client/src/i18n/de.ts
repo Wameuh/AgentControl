@@ -67,6 +67,8 @@ export const de: Record<Key, string> = {
   model_free_ph: "Modell…", model_free_title: "Modellname (Eingabe zum Übernehmen)",
   effort_title: "Effort-Stufe", thought_label: "Denken", delete: "Löschen", delete_confirm: "löschen?",
   title_dblclick: "Doppelklick zum Umbenennen",
+  title_rename: "Sitzung umbenennen", hdr_interrupt: "Unterbrechen",
+  agent_opts_h: "Agent-Einstellungen",
   // dialogs
   new_session_h: "Neuer Agent", agent: "Agent", workdir: "Arbeitsverzeichnis",
   title_label: "Titel", title_ph: "meine Sitzung", mode_label: "Modus",
@@ -502,6 +504,7 @@ export const de: Record<Key, string> = {
   ctx_del_conn_armed: "Verbindung + {n} Sitzung(en) löschen?",
   ctx_dissolve_armed: "{n} Sitzung(en) aus Gruppe lösen?",
   ctx_title: "Kontext: {used} / {size} Tokens ({pct} %)",
+  ctx_pct: "Kontext {pct} %",
   compact_lbl: "Auto-Compact",
   compact_opt_inherit: "Standard — {state}", compact_opt_on: "aktiviert", compact_opt_off: "deaktiviert",
   compact_src_session: "Sitzung", compact_src_inherit: "global",

@@ -867,7 +867,9 @@ export class ChatView {
     });
   }
 
-  /** Jauge de contexte dans le header : "53k/200k" + tooltip détaillé. */
+  /** Jauge de contexte dans le header : « Contexte 60 % » + mini-barre
+   *  (seuil >80 % coloré) — les tokens exacts restent dans l'infobulle
+   *  et dans .ctx-tok (lu par la barre/sous-titre mobile). */
   updateCtx() {
     const el = $("chat-ctx");
     const used = app.current?.context_used;
@@ -878,7 +880,10 @@ export class ChatView {
     }
     const pct = Math.round((used / size) * 100);
     el.hidden = false;
-    el.textContent = `${fmtTok(used)}/${fmtTok(size)}`;
+    el.innerHTML =
+      `<span class="ctx-pct">${esc(t("ctx_pct", { pct }))}</span>` +
+      `<span class="ctx-bar"><i style="width:${Math.min(100, pct)}%"></i></span>` +
+      `<span class="ctx-tok">${esc(fmtTok(used))}/${esc(fmtTok(size))}</span>`;
     // Seuil compact franchi alors que l'auto-compact est coupé : la
     // jauge le signale — le démon n'enrôle plus /compact et
     // l'utilisateur doit voir qu'il est dans la zone à risque (#423).
@@ -903,7 +908,14 @@ export class ChatView {
    *  crash qui avorterait open() en plein milieu. */
   setChatTitle() {
     const tl = document.getElementById("chat-title");
-    if (tl && app.current) tl.textContent = `${sessionDisplayTitle(app.current)} — ${app.current.agent}`;
+    // #chat-title est un <button> (titre ▾) : le texte vit dans .ct-txt
+    // pour préserver le chevron ; repli textContent pour un markup
+    // ancien sans .ct-txt.
+    if (tl && app.current) {
+      const txt = tl.querySelector(".ct-txt");
+      if (txt) txt.textContent = `${sessionDisplayTitle(app.current)} — ${app.current.agent}`;
+      else tl.textContent = `${sessionDisplayTitle(app.current)} — ${app.current.agent}`;
+    }
     this.deps.afterHeader();
   }
 
@@ -961,7 +973,6 @@ export class ChatView {
     if (!app.current) {
       $("chat-ctx").hidden = true;
       $("chat-bypass").hidden = true;
-      $("chat-opts").hidden = true;
       $("btn-fresh").hidden = true;
       this.deps.syncAltBtn(); // sans session → bouton alternatif caché
       this.deps.afterHeader();
@@ -1276,6 +1287,7 @@ export class ChatView {
       if (o === modeOpt || o === modelOpt || o === boundThought || !(o.options?.length)) continue;
       const sel = document.createElement("select");
       sel.title = o.name || o.id;
+      sel.dataset.cfgid = o.id;
       for (const opt of o.options) {
         const el = document.createElement("option");
         el.value = opt.value;
@@ -1292,12 +1304,9 @@ export class ChatView {
       dyn.appendChild(sel);
     }
 
-    // Aucun contrôle visible → masquer le groupe entier : sinon l'item
-    // fantôme ajoute un gap dans le header et peut déclencher un wrap.
-    $("chat-opts").hidden =
-      cs.hidden && ms.hidden && md.hidden && es.hidden && mf.hidden &&
-      $("btn-fusion-edit").hidden && $("btn-caps-refresh").hidden &&
-      dyn.children.length === 0;
+    // #chat-opts vit dans #chat-opts-host (masqué) : plus de calcul de
+    // visibilité du groupe — la feuille mobile et le panneau desktop
+    // filtrent déjà les contrôles un à un via leur attribut `hidden`.
     this.deps.afterHeader();
   }
 

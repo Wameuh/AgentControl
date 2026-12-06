@@ -68,16 +68,162 @@
   .update-progress.indeterminate .upd-p-bar i { animation: none; }
 }
 
-/* flex-wrap : quand la fenêtre est étroite, #chat-opts (order:20) part
-   en 2e ligne scrollable — les actions (Stop…) restent visibles. */
+/* En-tête session : 3 grappes fixes — identité (flex, le titre a la
+   priorité d'espace), réglages (bouton résumé), actions. Pas de wrap :
+   quand ça coince, les icônes d'action passent dans le menu ⋯ (media
+   query plus bas) au lieu de passer à la ligne (C4). */
 #chat-header {
-  display: flex; align-items: center; flex-wrap: wrap; gap: 7px 10px;
+  display: flex; align-items: center; gap: 10px; flex-wrap: nowrap;
   padding: 10px 16px; background: var(--glass); backdrop-filter: blur(14px);
   border-bottom: 1px solid var(--line);
 }
-#chat-title { font-weight: 500; flex: 1; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; cursor: text; }
-#chat-title:hover { color: var(--accent); }
-.title-edit { flex: 1; background: transparent; color: var(--ink); border: 0; border-bottom: 1px solid var(--accent); font: inherit; font-weight: 500; outline: none; }
+.ch-cl { display: flex; align-items: center; gap: 8px; min-width: 0; }
+.ch-id { flex: 1 1 auto; }
+.ch-id .badge { flex: none; }
+.ch-set, .ch-act { flex: none; }
+.ch-act { gap: 6px; }
+
+/* Titre = bouton « titre ▾ » : clic → renommage inline. Le texte vit
+   dans .ct-txt (tronqué en priorité — les autres grappes sont flex:none). */
+#chat-title {
+  display: inline-flex; align-items: center; gap: 5px; min-width: 0;
+  max-width: 100%; padding: 3px 6px; border: 0; border-radius: 7px;
+  background: transparent; color: var(--ink); font: inherit;
+  font-weight: 500; cursor: pointer;
+}
+#chat-title:hover { color: var(--accent); background: rgba(var(--tint-rgb), .07); }
+#chat-title .ct-txt { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+#chat-title .ct-chev { display: inline-flex; flex: none; color: var(--dim); }
+#chat-title .ct-chev .ic { width: 12px; height: 12px; }
+.title-edit { flex: 1; min-width: 0; background: transparent; color: var(--ink); border: 0; border-bottom: 1px solid var(--accent); font: inherit; font-weight: 500; outline: none; }
+
+/* Bouton résumé des réglages agent : « agent · modèle ▾ » — un seul
+   contrôle pour mode/modèle/effort/vitesse/auto-compact (panneau
+   #agent-opts-pop, voir plus bas). */
+#agent-opts {
+  display: inline-flex; align-items: center; gap: 6px; max-width: 240px;
+  padding: 5px 10px; border: 1px solid var(--line); border-radius: 8px;
+  background: var(--panel-solid); color: var(--ink);
+  font: inherit; font-size: 12.5px; cursor: pointer;
+}
+#agent-opts:hover { border-color: var(--line-strong); }
+#agent-opts[aria-expanded="true"] { border-color: var(--accent); }
+#agent-opts .ao-txt { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+#agent-opts .ao-chev { display: inline-flex; flex: none; color: var(--dim); }
+#agent-opts .ao-chev .ic { width: 11px; height: 11px; }
+
+/* « Interrompre » libellé (état occupé) — icône stop + texte. */
+#btn-cancel {
+  display: inline-flex; align-items: center; gap: 6px;
+  padding: 5px 12px; border: 1px solid var(--line-strong); border-radius: 8px;
+  background: var(--panel-solid); color: var(--ink);
+  font: inherit; font-size: 12.5px; cursor: pointer;
+}
+#btn-cancel .ic { width: 11px; height: 11px; }
+#btn-cancel:hover { border-color: var(--err); color: var(--err); }
+
+/* Icônes d'action du header : une seule taille de contrôle (B8) —
+   #btn-cancel (libellé) et #chat-title gardent leur propre style. */
+#chat-header .act-ico, #chat-header #chat-more {
+  display: inline-flex; align-items: center; justify-content: center;
+  width: 30px; height: 30px; padding: 0; flex: none;
+  border: 1px solid var(--line); border-radius: 8px;
+  background: var(--panel-solid); color: var(--dim); cursor: pointer;
+}
+#chat-header .act-ico .ic, #chat-more .ic { width: 14px; height: 14px; display: block; }
+#chat-header .act-ico:hover, #chat-more:hover { color: var(--ink); border-color: var(--line-strong); }
+/* ⋯ desktop : visible quand une session est ouverte (géré par
+   syncChatHead) — le display:none de base.css est levé ici. */
+body:not(.android) #chat-more { display: inline-flex; }
+#chat-more[aria-expanded="true"] { color: var(--ink); border-color: var(--accent); }
+
+/* Fenêtre trop étroite : les icônes recherche/fichiers/terminal basculent
+   dans le menu ⋯ au lieu de déformer l'en-tête — Interrompre et ⋯
+   restent toujours visibles. */
+@media (max-width: 900px) {
+  #btn-search, #btn-files, #btn-term { display: none !important; }
+}
+
+/* Panneau « Réglages de l'agent » (desktop) : ancré sous #agent-opts,
+   chaque option libellée — mêmes classes .ss-* que la feuille Session
+   mobile, dimensionnées pour le desktop. */
+#agent-opts-pop {
+  position: fixed; z-index: 84; width: 340px; max-width: calc(100vw - 16px);
+  max-height: 62vh; overflow-y: auto;
+  background: var(--panel-solid); border: 1px solid var(--line-strong);
+  border-radius: 12px; box-shadow: 0 12px 32px rgba(0, 0, 0, .45);
+  padding: 8px 10px 10px;
+  animation: tbm-in .14s cubic-bezier(.2, .8, .2, 1);
+}
+#aop-head {
+  display: flex; align-items: center; justify-content: space-between;
+  padding: 2px 2px 6px; margin-bottom: 4px;
+  border-bottom: 1px solid var(--line);
+}
+#aop-title { font-size: 12px; font-weight: 600; letter-spacing: .09em; text-transform: uppercase; color: var(--dim); }
+#aop-close {
+  display: inline-flex; align-items: center; justify-content: center;
+  width: 26px; height: 26px; padding: 0; border: 0; border-radius: 6px;
+  background: transparent; color: var(--dim); cursor: pointer;
+}
+#aop-close:hover { color: var(--ink); background: rgba(var(--tint-rgb), .07); }
+#aop-close .ic { width: 13px; height: 13px; }
+.aop-bypass {
+  display: flex; align-items: center; gap: 9px;
+  margin: 2px 0 8px; padding: 8px 10px; border-radius: 9px;
+  border: 1px solid rgba(224, 201, 150, .45);
+  background: rgba(224, 201, 150, .1);
+  color: var(--gold); font-size: 12.5px;
+}
+.aop-bypass .ic { width: 15px; height: 15px; flex: none; }
+#agent-opts-pop .ss-sec { display: flex; flex-direction: column; margin-bottom: 6px; }
+#agent-opts-pop .ss-label {
+  display: flex; align-items: center; justify-content: space-between;
+  font-size: 11px; font-weight: 600; letter-spacing: .09em;
+  text-transform: uppercase; color: var(--dim); margin: 4px 2px 3px;
+}
+#agent-opts-pop .ss-sec.bp .ss-label { color: var(--gold); }
+#agent-opts-pop .ss-refresh {
+  display: inline-flex; align-items: center; padding: 2px; margin: -4px -4px -4px 0;
+  border: 0; background: transparent; color: var(--dim); border-radius: 6px; cursor: pointer;
+}
+#agent-opts-pop .ss-refresh:hover { color: var(--ink); }
+#agent-opts-pop .ss-refresh .ic { width: 13px; height: 13px; }
+#agent-opts-pop .ss-seg {
+  display: flex; gap: 3px; padding: 3px; border-radius: 10px;
+  background: rgba(var(--tint-rgb), .06);
+}
+#agent-opts-pop .ss-seg-item {
+  flex: 1; min-width: 0; padding: 5px 8px; border: 0; border-radius: 7px;
+  font-size: 12.5px; color: var(--muted); background: transparent;
+  cursor: pointer; overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
+}
+#agent-opts-pop .ss-seg-item:hover { color: var(--ink); }
+#agent-opts-pop .ss-seg-item.on { background: rgba(var(--tint-rgb), .13); color: var(--ink); font-weight: 500; }
+#agent-opts-pop .ss-radios { display: flex; flex-direction: column; }
+#agent-opts-pop .ss-radio {
+  display: flex; align-items: center; gap: 9px; width: 100%;
+  padding: 5px 8px; border: 0; border-radius: 8px; background: transparent;
+  font-size: 13px; color: var(--ink); text-align: left; cursor: pointer;
+}
+#agent-opts-pop .ss-radio:hover { background: rgba(var(--tint-rgb), .07); }
+#agent-opts-pop .ss-radio .ss-dot {
+  width: 14px; height: 14px; flex: none; border-radius: 50%;
+  border: 1.5px solid var(--line-strong);
+}
+#agent-opts-pop .ss-radio.on .ss-dot {
+  border-color: var(--accent); background: var(--accent);
+  box-shadow: inset 0 0 0 3px var(--panel-solid);
+}
+#agent-opts-pop .ss-radio .ss-rn {
+  flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
+}
+#agent-opts-pop .ss-radio .ss-note { flex: none; font-size: 11.5px; color: var(--dim); }
+#agent-opts-pop .ss-radio.ss-fusion { color: var(--fg); }
+#agent-opts-pop .ss-radio.ss-fusion .ic { width: 14px; height: 14px; color: var(--dim); }
+#agent-opts-pop .ss-free { display: flex; gap: 6px; }
+#agent-opts-pop .ss-free input { flex: 1; min-width: 0; }
+#agent-opts-pop .ss-free .ss-apply { flex: none; padding: 4px 12px; font-size: 12.5px; }
 
 /* Gemme animée — l'agent réfléchit (vrai cristal, palette améthyste) */
 #chat-gem {
@@ -661,8 +807,19 @@ select option { background: var(--panel-solid); color: var(--ink); }
 .badge.warn, .badge.st-interrupted { color: var(--gold); border-color: rgba(224, 201, 150, .4); }
 .badge.st-asleep { color: var(--violet); border-color: rgba(196, 169, 220, .45); }
 .badge.st-failed, .badge.st-dead, .badge.st-error { color: var(--err); border-color: rgba(232, 148, 134, .45); cursor: pointer; }
-#chat-ctx { cursor: default; flex: none; }
+#chat-ctx { cursor: default; flex: none; display: inline-flex; align-items: center; gap: 7px; }
 #chat-ctx.ctx-hot { color: var(--err); border-color: rgba(232, 148, 134, .45); }
+/* Jauge contexte : « Contexte N % » + mini-barre — les tokens exacts
+   restent dans .ctx-tok (lu par la barre/sous-titre mobile, jamais
+   affiché ici : le % + la barre suffisent, le détail est en infobulle). */
+#chat-ctx .ctx-pct { font-family: inherit; }
+#chat-ctx .ctx-bar {
+  display: inline-block; width: 52px; height: 5px; flex: none;
+  border-radius: 3px; background: rgba(var(--tint-rgb), .14); overflow: hidden;
+}
+#chat-ctx .ctx-bar i { display: block; height: 100%; background: var(--accent); border-radius: 3px; }
+#chat-ctx.ctx-hot .ctx-bar i { background: var(--err); }
+#chat-ctx .ctx-tok { display: none; }
 
 
 /* Diff inline dans les messages (sinon les --- ressemblent à des barres) */

@@ -72,11 +72,47 @@
             <button id="m-sbar-stop" hidden data-icon="stop" data-i18n-title="stop" title="Stop"></button>
           </header>
           <header id="chat-header">
-            <span id="chat-gem" hidden></span>
-            <span id="chat-title" data-i18n-title="title_dblclick">—</span>
-            <span id="chat-state" class="badge"></span>
-            <span id="chat-ctx" class="badge" hidden></span>
-            <span id="chat-bypass" class="badge warn" hidden></span>
+            <!-- 3 grappes : identité (le titre a la priorité d'espace),
+                 réglages agent (UN bouton résumé → panneau libellé),
+                 actions (Interrompre + icônes + ⋯ regroupant le reste). -->
+            <div class="ch-cl ch-id">
+              <span id="chat-gem" hidden></span>
+              <button id="chat-title" type="button" data-i18n-title="title_rename" title="Rename">
+                <span class="ct-txt">—</span><span class="ct-chev" data-icon="chev-down"></span>
+              </button>
+              <span id="chat-state" class="badge"></span>
+              <span id="chat-bypass" class="badge warn" hidden></span>
+              <span id="chat-ctx" class="badge" hidden></span>
+            </div>
+            <div class="ch-cl ch-set">
+              <button id="agent-opts" type="button" hidden aria-haspopup="true" aria-expanded="false">
+                <span class="ao-txt">—</span><span class="ao-chev" data-icon="chev-down"></span>
+              </button>
+            </div>
+            <div class="ch-cl ch-act">
+              <button id="btn-cancel" hidden><span data-icon="stop"></span><span data-i18n="hdr_interrupt">Interrupt</span></button>
+              <button id="btn-search" class="act-ico" hidden data-icon="search" data-i18n-title="search_title" title="Search"></button>
+              <button id="btn-files" class="act-ico" hidden data-icon="folder" data-i18n-title="files_title" title="Files"></button>
+              <button id="btn-term" class="act-ico" hidden data-icon="terminal" data-i18n-title="term_title" title="Terminal"></button>
+              <button id="chat-more" hidden aria-haspopup="menu" aria-expanded="false" data-icon="more" data-i18n-title="menu_title" title="Menu"></button>
+            </div>
+          </header>
+          <!-- Panneau « Réglages de l'agent » (desktop) : chaque option
+               libellée, sur le modèle de la feuille Session mobile. -->
+          <div id="agent-opts-pop" hidden>
+            <div id="aop-head">
+              <span id="aop-title" data-i18n="agent_opts_h">Agent settings</span>
+              <button id="aop-close" type="button" data-icon="close" data-i18n-title="close" title="Close"></button>
+            </div>
+            <div id="aop-body"></div>
+          </div>
+          <!-- Menu ⋯ du header (desktop) : actions regroupées — les
+               entrées délèguent aux vrais boutons ci-dessous. -->
+          <div id="ch-more-pop" role="menu" hidden></div>
+          <!-- Contrôles réels des réglages + actions secondaires :
+               masqués visuellement, toujours câblés — la feuille Session
+               mobile les miroite et le panneau desktop s'en sert. -->
+          <div id="chat-opts-host" hidden>
             <div id="chat-opts">
               <span id="compact-lab" data-i18n="compact_lbl" hidden></span>
               <select id="compact-select" hidden></select>
@@ -89,20 +125,15 @@
               <span id="dyn-opts"></span>
               <button id="btn-caps-refresh" hidden data-icon="sync" data-i18n-title="caps_refresh" title="Refresh models"></button>
             </div>
-            <button id="btn-search" hidden data-icon="search" data-i18n-title="search_title" title="Search"></button>
             <button id="btn-first" hidden data-icon="top" data-i18n-title="first_post" title="First post"></button>
             <button id="btn-pins" hidden data-icon="pin" data-i18n-title="pins_title" title="Pinned messages"></button>
             <button id="btn-steps" hidden data-icon="steps" data-i18n-title="steps_title" title="Task steps"></button>
-            <button id="btn-term" hidden data-icon="terminal" data-i18n-title="term_title" title="Terminal"></button>
-            <button id="btn-files" hidden data-icon="folder" data-i18n-title="files_title" title="Files"></button>
             <button id="btn-refresh" data-icon="refresh" data-i18n-title="refresh_title" title="Reload"></button>
             <button id="btn-resume" hidden data-i18n="resume">Resume</button>
             <button id="btn-auth" hidden data-i18n="auth_btn" data-i18n-title="auth_btn_title" title="Re-authenticate">Sign in</button>
             <button id="btn-fresh" hidden data-i18n="fresh_ctx" data-i18n-title="fresh_ctx_title" title="New context">New context</button>
             <button id="btn-sleep" hidden data-i18n="ctx_sleep">Sleep</button>
-            <button id="btn-cancel" hidden data-i18n="stop">Stop</button>
-            <button id="chat-more" hidden data-icon="more" data-i18n-title="menu_title" title="Menu"></button>
-          </header>
+          </div>
           <div id="search-wrap" hidden>
             <div id="search-bar">
               <input id="search-input" data-i18n-ph="search_ph" placeholder="Search history…" />
