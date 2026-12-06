@@ -50,8 +50,7 @@ body.android .sess.sub {
 body.android .sess.sub .dot { width: 14px; height: 14px; }
 body.android .sess.sub::before { margin-top: -6px; height: 14px; }
 /* Plus de ✕ par ligne : la suppression vit dans le menu d'appui long
-   (ctx_delete_sess) — le DOM garde le bouton pour le desktop. */
-body.android .sess .sess-del { display: none; }
+   et le glisser (dlg-sessdel) — aucun bouton de ligne à masquer. */
 /* Lisibilité : contenu lu ≥ 12px — badges d'état/compteurs ornementaux
    (.badge.st-*, #sv-count, .steer-badge, .pr-st, .sr-type, .perm-kind,
    .farrow) exclus du seuil. L'id dans :is() est nécessaire : la règle

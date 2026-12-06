@@ -948,6 +948,12 @@ html.nocv #events > .ev {
 .q-item button { padding: 1px 5px; font-size: 10px; flex: none; }
 .q-item button:hover:not(:disabled) { border-color: var(--accent); color: var(--accent); }
 .q-item button:disabled { opacity: .4; cursor: default; }
+/* « Retirer » = libellé texte (le ✕ icône-only reste réservé à fermer). */
+.q-item .q-drop, .qp-acts .q-drop { color: var(--dim); }
+.q-item .q-drop:hover, .qp-acts .q-drop:hover { color: var(--err); border-color: var(--err); }
+/* « Envoyer maintenant » : icône ⚡ + libellé (≠ ⤒ « Premier post »). */
+.qp-sendnow { display: inline-flex; align-items: center; gap: 3px; }
+.qp-sendnow .ic { width: 11px; height: 11px; display: block; }
 
 /* Panneau d'inspection de la file : messages complets + édition inline.
    Dans le flux comme #term-panel — flex-shrink:0 + cap de hauteur, la

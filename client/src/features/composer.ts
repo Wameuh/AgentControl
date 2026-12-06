@@ -67,6 +67,18 @@ const BUILTINS = (): { name: string; description: string; hint: string }[] => [
   { name: "sleep", description: t("builtin_sleep"), hint: "" },
 ];
 
+/** Bouton « Retirer » textuel des entrées de file (barre + panneau) —
+ *  remplace le ✕ ambigu : icône-seule = fermer, texte = retirer de la
+ *  file. `tip` porte l'infobulle explicative. */
+function queueDropBtn(tip: string): HTMLButtonElement {
+  const b = document.createElement("button");
+  b.type = "button";
+  b.className = "q-drop";
+  b.textContent = t("queue_drop");
+  b.title = tip;
+  return b;
+}
+
 export class Composer {
   private chat!: ChatView;
   /** Pièces jointes : chips, uploads (.ac-uploads), chemins pour
@@ -886,10 +898,13 @@ export class Composer {
         st.onclick = () => void this.queueSteer(sid, i, conn);
         d.appendChild(st);
       }
-      // Tête de file + cancel → envoi forcé (reste de file préservée)
-      const p = qIco("top", t("queue_send_now"));
+      // Envoi forcé (reste de file préservée) : icône ⚡ propre — le
+      // ⤒ « top » était partagé avec « Premier post » (deux sens).
+      // L'infobulle nomme l'avertissement d'interruption du tour.
+      const p = qIco("zap", t("queue_send_now"));
       p.onclick = () => this.queueCall("queue_promote", { session: sid, index: i, conn });
-      const x = qIco("close", t("queue_remove"));
+      // « Retirer » en texte — le ✕ était ambigu (fermer vs supprimer).
+      const x = queueDropBtn(t("queue_remove"));
       x.onclick = () => this.queueCall("queue_drop", { session: sid, index: i, conn });
       d.append(e, p, x);
       bar.appendChild(d);
@@ -975,9 +990,16 @@ export class Composer {
         st.onclick = () => void this.queueSteer(sid, i, conn);
         acts.appendChild(st);
       }
-      const p = qIco("top", t("queue_send_now"));
+      // « Envoyer maintenant » : icône ⚡ + libellé — l'icône « top »
+      // partageait le ⤒ de « Premier post » ; l'infobulle garde
+      // l'avertissement d'interruption du tour en cours.
+      const p = document.createElement("button");
+      p.type = "button";
+      p.className = "qp-sendnow";
+      p.innerHTML = `${icon("zap")}<span>${esc(t("queue_send_now_lbl"))}</span>`;
+      p.title = t("queue_send_now");
       p.onclick = () => this.queueCall("queue_promote", { session: sid, index: i, conn });
-      const x = qIco("close", t("queue_remove"));
+      const x = queueDropBtn(t("queue_remove"));
       x.onclick = () => this.queueCall("queue_drop", { session: sid, index: i, conn });
       acts.append(p, x);
       // preventDefault sur mousedown de chaque bouton : sinon le clic

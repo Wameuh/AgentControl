@@ -1079,7 +1079,8 @@ export class Sidebar {
 
   /** Actions session partagées entre le menu contextuel et le glisser des
    *  lignes de l'accueil mobile (N3/N4) : mêmes effets que les entrées
-   *  « Endormir » et « Supprimer la session » (flux optimiste compris). */
+   *  « Mettre en veille » et « Supprimer la session… » (flux optimiste
+   *  compris — la suppression passe par dlg-sessdel en amont). */
   sessionAction(s: SessionMeta, action: "sleep" | "delete", row?: HTMLElement) {
     if (action === "sleep") {
       void call("sleep_session", { session: s.id, conn: s.conn })
@@ -1109,8 +1110,7 @@ export class Sidebar {
       hideSessCtx();
       this.renameSessRow(s, row);
     });
-    // conn: s.conn — la session peut vivre sur une autre connexion que
-    // celle affichée ; sans ça call() routerait vers le mauvais démon.
+    // Fork = respawn depuis la session native — impossible sans id natif.
     const forkBtn = menuBtn(this.ctx, t("ctx_fork"), "", () => {
       hideSessCtx();
       if (app.current?.id === s.id) this.chat.sysline(t("fork_started"));
@@ -1121,8 +1121,16 @@ export class Sidebar {
         })
         .catch((e) => showErr(String(e)));
     });
-    // Fork = respawn depuis la session native — impossible sans id natif.
-    forkBtn.disabled = !s.native_session_id;
+    // Fork grisé sans id natif : un <button disabled> ne reçoit pas les
+    // événements pointeur → l'infobulle vit sur une enveloppe.<span>.
+    if (!s.native_session_id) {
+      forkBtn.disabled = true;
+      const tip = document.createElement("span");
+      tip.className = "menu-tip";
+      tip.title = t("ctx_fork_na");
+      forkBtn.replaceWith(tip);
+      tip.appendChild(forkBtn);
+    }
     menuBtn(this.ctx, t("ctx_group"), "", () => {
       hideSessCtx();
       this.groups.openDlg("session", s);
@@ -1137,8 +1145,9 @@ export class Sidebar {
     sleepBtn.disabled = !!s.offline ||
       s.state === "asleep" || s.state === "wait-asleep" ||
       s.state === "dead" || s.state === "interrupted";
-    // Exit = tue le process agent (kill_session) — la session reste, reprenable.
-    // Action destructive → double-clic armé comme delete_path / sess-del.
+    // Forcer l'arrêt = tue le process agent (kill_session) — la session
+    // reste, reprenable. Action destructive → double-clic armé comme
+    // delete_path / grpdel.
     menuBtn(this.ctx, t("ctx_exit"), "danger", (b) => {
       if (!b.dataset.armed) {
         b.dataset.armed = "1";
@@ -1146,27 +1155,48 @@ export class Sidebar {
         return;
       }
       hideSessCtx();
-      // Kill volontaire d'une session en starting : pas un échec de
-      // spawn — retirer le watch pour ne pas toaster « n'a pas démarré ».
-      app.spawnWatch.delete(s.id);
-      void call("kill_session", { session: s.id, conn: s.conn })
-        .then(() => this.refresh())
-        .catch((e) => showErr(String(e)));
+      this.killSession(s);
     });
-    if (isAndroid()) {
-      // Seul chemin de suppression sur mobile (.sess-del masqué) —
-      // même double-tap armé et même flux optimiste que le ✕ desktop.
-      menuBtn(this.ctx, t("ctx_delete_sess"), "danger", (b) => {
-        if (!b.dataset.armed) {
-          b.dataset.armed = "1";
-          b.textContent = t("ctx_confirm");
-          return;
-        }
-        hideSessCtx();
-        this.sessionAction(s, "delete", row);
-      });
-    }
+    // Suppression = destructive ET irréversible (journal + fichiers) :
+    // un dialogue nomme ce qui sera perdu — plus de ✕ sur les lignes.
+    menuBtn(this.ctx, t("ctx_delete_sess"), "danger", () => {
+      hideSessCtx();
+      this.openSessionDelDlg(s);
+    });
     placeMenu(this.ctx, "sctx", x, y);
+  }
+
+  /** kill_session (« Forcer l'arrêt ») — partagé par le menu contextuel,
+   *  le menu ⋯ du header et la feuille Session mobile : tue le process
+   *  agent, la session reste reprenable. */
+  killSession(s: SessionMeta) {
+    // Kill volontaire d'une session en starting : pas un échec de
+    // spawn — retirer le watch pour ne pas toaster « n'a pas démarré ».
+    app.spawnWatch.delete(s.id);
+    void call("kill_session", { session: s.id, conn: s.conn })
+      .then(() => this.refresh())
+      .catch((e) => showErr(String(e)));
+  }
+
+  /** Session dont la suppression est affichée dans dlg-sessdel. */
+  private sessDel: SessionMeta | null = null;
+
+  /** « Supprimer la session… » : confirmation explicite nommant ce qui
+   *  sera perdu (session, journal, fichiers) — dialogue partagé par le
+   *  menu ⋯ du header, le clic droit et le glisser des lignes mobile. */
+  openSessionDelDlg(s: SessionMeta) {
+    this.sessDel = s;
+    $("sd-summary").textContent = t("sessdel_summary", {
+      title: sessionDisplayTitle(s),
+      agent: s.agent,
+      state: sessionStateLabel(s.state),
+    });
+    const warns = $("sd-warns");
+    warns.innerHTML = "";
+    warns.appendChild(sessdelWarn(t("sessdel_files")));
+    if (["working", "compacting", "waiting_input", "starting"].includes(s.state))
+      warns.appendChild(sessdelWarn(t("sessdel_busy")));
+    ($("dlg-sessdel") as HTMLDialogElement).showModal();
   }
 
   /** Menu contextuel d'un groupe nommé (clic droit / appui long) : nouvelle
@@ -1192,8 +1222,8 @@ export class Sidebar {
       this.groups.openDlg("rename", null, conn, grp);
     });
     // Dissoudre dégroupe tout le SOUS-ARBRE (sessions du nœud et de ses
-    // descendants) — destructif → double-clic armé comme ctx_exit /
-    // sess-del (label dédié : on dégroupe, on ne supprime pas).
+    // descendants) — destructif → double-clic armé comme ctx_exit
+    // (label dédié : on dégroupe, on ne supprime pas).
     const nMembers = this.groups.subtreeSize(conn, grp);
     menuBtn(this.ctx, t("dissolve_group"), "danger", (b) => {
       if (!b.dataset.armed) {
@@ -1377,8 +1407,7 @@ export class Sidebar {
     div.innerHTML =
       `<span class="dot st-${dotCls(s.state, s.last_error)}" title="${q(esc(dotTip))}">${dotIcon(s.state, s.last_error)}</span>` +
       `<span class="sess-col">` +
-      `<span class="sess-l1"><span class="t">${this.hl(sessionDisplayTitle(s))}</span>` +
-      `<button class="sess-del" title="${esc(t("delete"))}">${icon("close")}</button></span>` +
+      `<span class="sess-l1"><span class="t">${this.hl(sessionDisplayTitle(s))}</span></span>` +
       `<span class="sess-l2">${meta}</span>` +
       `</span>`;
     div.onclick = () => {
@@ -1397,28 +1426,24 @@ export class Sidebar {
         this.dragPayload = p; // soldé par endDrag() au dragend
       });
     }
-    const del = div.querySelector<HTMLElement>(".sess-del")!;
-    del.addEventListener("click", (e) => {
-      e.stopPropagation();
-      if (!del.dataset.armed) {
-        del.dataset.armed = "1";
-        del.textContent = t("delete_armed");
-        setTimeout(() => { del.dataset.armed = ""; del.innerHTML = icon("close"); }, 2500);
-        return;
-      }
-      // Optimiste : la ligne disparaît sans attendre le démon (kill de
-      // l'agent + purge des fichiers peuvent durer). L'event
-      // session_deleted confirmera ; en cas d'erreur la ligne revient.
-      div.remove();
-      void this.refresh();
-      void this.deleteSessionNow(s)
-        .catch((er) => showErr(String(er)))
-        .finally(() => void this.refresh());
-    });
     return div;
   }
 
   init() {
+    // Confirmation « Supprimer la session… » : ok → flux optimiste
+    // partagé (sessionAction "delete") ; la ligne est retrouvée par
+    // data-sid pour disparaître sans attendre le démon.
+    const sd = $("dlg-sessdel") as HTMLDialogElement;
+    sd.addEventListener("close", (e) => {
+      if ((e.target as HTMLDialogElement).returnValue !== "ok") return;
+      const s = this.sessDel;
+      this.sessDel = null;
+      if (!s) return;
+      const row = document.querySelector<HTMLElement>(
+        `.sess[data-sid="${CSS.escape(s.id)}"]`);
+      this.sessionAction(s, "delete", row ?? undefined);
+    });
+    $("sd-cancel").onclick = () => sd.close("cancel");
     // Sélecteur de vue agents ↔ repos ↔ backlog : état persisté,
     // restauration avant le premier refresh (repos se synchronise
     // dessus, backlog démarre son fetch borné via applyView).
@@ -1567,4 +1592,13 @@ export class Sidebar {
       document.addEventListener("mouseup", up);
     });
   }
+}
+
+/** Ligne d'avertissement du dialogue de suppression de session — même
+ *  style que les warnings du dialogue dissolve+delete (grpdel). */
+function sessdelWarn(msg: string): HTMLElement {
+  const p = document.createElement("p");
+  p.className = "gd-warn";
+  p.textContent = msg;
+  return p;
 }

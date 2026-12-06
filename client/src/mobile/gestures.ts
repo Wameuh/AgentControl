@@ -39,7 +39,7 @@ function ensureActs(r: HTMLElement): HTMLElement {
   el.className = "sess-acts";
   el.innerHTML =
     `<button class="sact sact-sleep">${esc(t("ctx_sleep"))}</button>` +
-    `<button class="sact sact-del">${esc(t("ctx_delete_sess"))}</button>`;
+    `<button class="sact sact-del">${esc(t("ctx_delete"))}</button>`;
   r.style.position = "relative";
   r.style.overflow = "hidden";
   el.style.transition = "none";
@@ -56,15 +56,11 @@ function ensureActs(r: HTMLElement): HTMLElement {
     if (s) sb.sessionAction(s, "sleep");
     closeActs(r);
   };
-  // Supprimer garde le double tap armé — même sémantique que le menu.
+  // Supprimer passe par le dialogue de confirmation (journal + fichiers
+  // nommés) — même chemin que le menu ⋯ et le clic droit.
   bd.onclick = () => {
-    if (!bd.dataset.armed) {
-      bd.dataset.armed = "1";
-      bd.textContent = t("ctx_confirm");
-      return;
-    }
-    if (s) sb.sessionAction(s, "delete", r);
-    openRow = null;
+    if (s) sb.openSessionDelDlg(s);
+    closeActs(r);
   };
   return el;
 }

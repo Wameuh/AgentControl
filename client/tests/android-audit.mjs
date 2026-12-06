@@ -312,7 +312,7 @@ async function collect(screen) {
     // fractions, un élément théoriquement 44px peut mesurer 43.6px.
     // .mh-seg / .mh-chip exclus : contrôles compacts ~30px dessinés ainsi
     // dans la maquette (segmented control iOS, puces de flotte M3).
-    const SEL = "button:not(.mh-seg):not(.mh-chip), select, input, textarea, a[href], [role=tab], .sess, .fnode, .fhit, .froot, .om-item, .ac-item, .pr, .pr-sess, .sv, .sr-row, .q-item button, .perm-opts button, label.s-row, .tool-head, .btn-more, .toast-x, .grp-add, .sess-del, .badge.st-dead, .badge.st-failed";
+    const SEL = "button:not(.mh-seg):not(.mh-chip), select, input, textarea, a[href], [role=tab], .sess, .fnode, .fhit, .froot, .om-item, .ac-item, .pr, .pr-sess, .sv, .sr-row, .q-item button, .perm-opts button, label.s-row, .tool-head, .btn-more, .toast-x, .grp-add, .badge.st-dead, .badge.st-failed";
     const seen = new Set();
     for (const el of document.querySelectorAll(SEL)) {
       if (seen.size >= 25) break;

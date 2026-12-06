@@ -194,7 +194,7 @@ const noCap = await p2.evaluate(() => ({
   steer: [...document.querySelectorAll("#queue-bar .q-item button")]
     .filter((x) => x.querySelector(".ic-steer")).length,
   drop: [...document.querySelectorAll("#queue-bar .q-item button")]
-    .filter((x) => x.querySelector(".ic-close")).length,
+    .filter((x) => x.classList.contains("q-drop")).length,
 }));
 check("capability absente : file affichée, 0 bouton steer",
   noCap.chips > 0 && noCap.steer === 0 && noCap.drop === noCap.chips,
