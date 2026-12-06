@@ -21,6 +21,7 @@
         <div class="tb-btns">
           <button id="tb-map" data-icon="map" title="Map" data-i18n-title="map_title"></button>
           <button id="tb-logs" data-icon="scroll" title="Logs" data-i18n-title="logs"></button>
+          <button id="tb-stats" data-icon="activity" title="Usage stats" data-i18n-title="stats_title"></button>
           <button id="tb-components" hidden data-icon="tool" title="Components" data-i18n-title="comp_h"></button>
           <button id="tb-settings" data-icon="settings" title="Settings" data-i18n-title="settings_title"></button>
           <button id="tb-about" data-icon="info" title="About" data-i18n-title="about_title"></button>
@@ -790,6 +791,19 @@
               <div id="logs-daemon-note" class="logs-note" hidden data-i18n="logs_daemon_old">Daemon too old for live logs.</div>
               <pre id="logs-out" class="log-view logs-live"></pre>
             </div>
+          </div>
+          <div id="stats-view" tabindex="-1" hidden>
+            <header id="stats-head">
+              <span id="stats-title" data-i18n="stats_title">Usage stats</span>
+              <span class="comp-sp"></span>
+              <select id="stats-win" data-i18n-title="stats_win_title" title="Window"></select>
+              <select id="stats-conn" data-i18n-title="stats_conn" title="Daemon connection"></select>
+              <button type="button" id="stats-refresh" data-icon="refresh" data-i18n-title="stats_refresh" title="Refresh"></button>
+              <button type="button" id="stats-older" data-i18n="stats_older">Older</button>
+              <button type="button" id="stats-close" data-icon="close" data-i18n-title="close" title="Close"></button>
+            </header>
+            <div id="stats-old-note" class="stats-note" hidden data-i18n="stats_old">Daemon too old for usage stats.</div>
+            <div id="stats-body"></div>
           </div>
           <div id="plugin-view" tabindex="-1" hidden>
             <header id="pv-head">

@@ -66,6 +66,7 @@ import { SettingsPanel } from "./features/settings";
 import { Tts } from "./features/tts";
 import { ComponentsPanel, ORCH_COMPONENT } from "./features/components";
 import { LogsPanel } from "./features/logs";
+import { StatsPanel } from "./features/usage-stats";
 import { PluginView } from "./features/plugin-view";
 import { stateDiff } from "./features/state-diff";
 import { sounds } from "./features/sounds";
@@ -186,6 +187,7 @@ const settings = new SettingsPanel();
 const tts = new Tts();
 const comps = new ComponentsPanel();
 const logsPanel = new LogsPanel();
+const statsPanel = new StatsPanel();
 const pluginViews = new PluginView();
 const search = new SessionSearch();
 const pins = new Pins();
@@ -279,11 +281,12 @@ notifications.bind({
     map.close();
     comps.close();
     logsPanel.close();
+    statsPanel.close();
     pluginViews.close();
     void chat.open(id, false, conn);
   },
 });
-sidebar.bind(conns, groups, newSess, chat, settings, connView, comps, map, logsPanel, pluginViews);
+sidebar.bind(conns, groups, newSess, chat, settings, connView, comps, map, logsPanel, pluginViews, statsPanel);
 composer.bind(chat);
 composer.refresh = () => sidebar.refresh();
 // Hint « modèle absent » du bouton mic → ouvre les settings directement
@@ -346,8 +349,8 @@ connView.refresh = () => sidebar.refresh();
 connView.connecting = (hosts) => chat.setConnecting(hosts);
 // Exclusion mutuelle des overlays plein #chat — chaque open() ferme
 // les autres (sinon : empilement opaque + inert, écran "figé").
-connView.onOpening = () => { settings.close(); map.close(); comps.close(); logsPanel.close(); pluginViews.close(); };
-settings.onOpening = () => { connView.close(); map.close(); comps.close(); logsPanel.close(); pluginViews.close(); };
+connView.onOpening = () => { settings.close(); map.close(); comps.close(); logsPanel.close(); statsPanel.close(); pluginViews.close(); };
+settings.onOpening = () => { connView.close(); map.close(); comps.close(); logsPanel.close(); statsPanel.close(); pluginViews.close(); };
 // Select « Appairer » des settings : pré-sélection sur la conn liée.
 settings.activeConnKey = () => conns.knownConns()[0] ?? null;
 // Fenêtre Mises à jour (app + démon lié) — pastille, menu Options,
@@ -370,6 +373,7 @@ settings.serverLinks = () =>
     : [];
 const optionsMenu = new OptionsMenu({
   compsCapable: () => comps.capable(),
+  statsCapable: () => statsPanel.capable(app.current?.conn ?? conns.knownConns()[0] ?? "default"),
   connKey: () => conns.knownConns()[0] ?? null,
   openSettings: () => settings.open(),
   openComponents: () => comps.open(),
@@ -378,20 +382,23 @@ const optionsMenu = new OptionsMenu({
   leaveSettings: () => settings.requestClose(),
 });
 comps.bind(conns);
-comps.onOpening = () => { settings.close(); connView.close(); map.close(); logsPanel.close(); pluginViews.close(); };
+comps.onOpening = () => { settings.close(); connView.close(); map.close(); logsPanel.close(); statsPanel.close(); pluginViews.close(); };
 logsPanel.bind(conns);
-logsPanel.onOpening = () => { settings.close(); connView.close(); map.close(); comps.close(); pluginViews.close(); };
+logsPanel.onOpening = () => { settings.close(); connView.close(); map.close(); comps.close(); statsPanel.close(); pluginViews.close(); };
+statsPanel.bind(conns);
+statsPanel.onOpening = () => { settings.close(); connView.close(); map.close(); comps.close(); logsPanel.close(); pluginViews.close(); };
 // Vue plugin (option B) : bouton « vue » du panneau composants →
 // overlay iframe sandboxée + bridge postMessage borné. Même exclusion
 // mutuelle que les autres overlays #chat.
 pluginViews.bind(conns);
-pluginViews.onOpening = () => { settings.close(); connView.close(); map.close(); comps.close(); logsPanel.close(); };
+pluginViews.onOpening = () => { settings.close(); connView.close(); map.close(); comps.close(); logsPanel.close(); statsPanel.close(); };
 pluginViews.openSession = (id, conn) => {
   settings.close();
   connView.close();
   map.close();
   comps.close();
   logsPanel.close();
+  statsPanel.close();
   void chat.open(id, false, conn);
 };
 pluginViews.openComponents = () => comps.open();
@@ -408,6 +415,7 @@ newSess.openSession = (id, conn) => {
   map.close();
   comps.close();
   logsPanel.close();
+  statsPanel.close();
   pluginViews.close();
   void chat.open(id, false, conn);
 };
@@ -463,7 +471,7 @@ map.bind({
   conn: () => conns.knownConns()[0] ?? "",
   componentsCapable: (c) => conns.cap(c)?.components === true,
   openSession: (id, conn) => void chat.open(id, false, conn),
-  onOpening: () => { settings.close(); connView.close(); comps.close(); logsPanel.close(); pluginViews.close(); },
+  onOpening: () => { settings.close(); connView.close(); comps.close(); logsPanel.close(); statsPanel.close(); pluginViews.close(); },
   onToggle: (open) => sidebar.setMapOpen(open),
 });
 
@@ -561,7 +569,7 @@ $("about-updates").onclick = () => {
 // Menus ⋮ (Android) : l'app-level ouvre Settings/About ; en session le
 // ⋮ du header ouvre la feuille Session (S2 — réglages + actions).
 $("tb-more").onclick = () =>
-  nav.sheet(appMenuItems(() => comps.capable(), () => updates.open()));
+  nav.sheet(appMenuItems(() => comps.capable(), () => statsPanel.capable(app.current?.conn ?? conns.knownConns()[0] ?? "default"), () => updates.open()));
 $("chat-more").onclick = () => openSessionSheet();
 $("about-gh").addEventListener("click", (e) => {
   e.preventDefault();
@@ -622,6 +630,7 @@ optionsMenu.init();
 tts.init();
 comps.init();
 logsPanel.init();
+statsPanel.init();
 pluginViews.init();
 notifications.init();
 initFirstPost((c) => conns.cap(c)?.first_post === true);

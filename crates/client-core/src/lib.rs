@@ -1266,6 +1266,7 @@ fn req_heavy(name: &str) -> bool {
             | "component_logs"
             | "daemon_log_tail"
             | "backlog_metrics"
+            | "usage_stats"
     )
 }
 
@@ -1308,6 +1309,7 @@ fn req_dedupable(name: &str) -> bool {
             | "pr_list_page"
             | "pr_sync"
             | "backlog_metrics"
+            | "usage_stats"
             | "subscribe"
     )
 }

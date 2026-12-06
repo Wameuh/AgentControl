@@ -442,6 +442,76 @@ impl Daemon {
             "aggregates": aggregates,
         }))
     }
+
+    /// `UsageStats{days,before,limit}` — delta-scan des journaux des
+    /// sessions chargées puis requête paginée sur les agrégats
+    /// persistés (usage.rs, #448). L'I/O disque part en
+    /// spawn_blocking : un premier scan d'historique ne doit pas
+    /// geler l'executor async (même motif que read_tail borné).
+    pub(super) async fn h_usage_stats(
+        self: &Arc<Self>,
+        days: Option<u32>,
+        before: Option<String>,
+        limit: Option<u32>,
+    ) -> Result<Value> {
+        let targets: Vec<crate::usage::ScanTarget> = {
+            let sessions = self.sessions.read().await;
+            sessions
+                .values()
+                .map(|s| {
+                    let m = s.meta_snapshot();
+                    (
+                        m.id.clone(),
+                        s.dir.clone(),
+                        m.agent.clone(),
+                        m.model.clone(),
+                    )
+                })
+                .collect()
+        };
+        let valid: std::collections::HashSet<String> =
+            targets.iter().map(|t| t.0.clone()).collect();
+        let usage = self.usage.clone();
+        tokio::task::spawn_blocking(move || -> Result<()> {
+            usage.scan_targets(&targets)?;
+            usage.prune_scans(&valid);
+            Ok(())
+        })
+        .await??;
+        self.usage.query(days, before.as_deref(), limit)
+    }
+
+    /// Backfill initial des stats d'usage (#448) : premier scan de
+    /// tous les journaux chargés au boot, en chunks spawn_blocking
+    /// pour ne pas geler l'executor — le curseur incrémental rend les
+    /// passes suivantes marginales. Les sessions créées ensuite sont
+    /// couvertes par le scan du RPC et du janitor.
+    pub fn usage_backfill(self: &Arc<Self>) {
+        let d = Arc::clone(self);
+        tokio::spawn(async move {
+            let targets: Vec<crate::usage::ScanTarget> = {
+                let sessions = d.sessions.read().await;
+                sessions
+                    .values()
+                    .map(|s| {
+                        let m = s.meta_snapshot();
+                        (
+                            m.id.clone(),
+                            s.dir.clone(),
+                            m.agent.clone(),
+                            m.model.clone(),
+                        )
+                    })
+                    .collect()
+            };
+            for chunk in targets.chunks(8) {
+                let c: Vec<crate::usage::ScanTarget> = chunk.to_vec();
+                let u = d.usage.clone();
+                let _ = tokio::task::spawn_blocking(move || u.scan_targets(&c)).await;
+                tokio::time::sleep(std::time::Duration::from_millis(150)).await;
+            }
+        });
+    }
 }
 
 #[cfg(test)]

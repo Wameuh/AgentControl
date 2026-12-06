@@ -53,7 +53,7 @@ export class OverlayNav {
    *  l'accueil. Feuilles, menus contextuels et dialogues (`dlg:*`) restent
    *  « par-dessus » l'écran courant — ils ne changent pas la vue. */
   private static readonly CHAT_OVERLAYS = new Set([
-    "session", "settings", "connview", "map", "components", "logs", "plugin",
+    "session", "settings", "connview", "map", "components", "logs", "stats", "plugin",
   ]);
 
   constructor() {
@@ -200,6 +200,9 @@ export class OverlayNav {
     } else if (id === "logs") {
       // Idem : le ✕ du panneau logs porte le close complet (poll stoppé).
       $("logs-close").click();
+    } else if (id === "stats") {
+      // Idem : le ✕ du panneau stats porte le close complet (inert levé).
+      $("stats-close").click();
     } else if (id === "plugin") {
       // Idem : le ✕ de la vue plugin démonte l'iframe (token éphémère).
       $("pv-close")?.click();

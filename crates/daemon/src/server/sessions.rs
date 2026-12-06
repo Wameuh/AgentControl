@@ -1970,6 +1970,28 @@ impl Daemon {
         // le worker survivant pinguerait une session morte à
         // sa prochaine échéance (send en échec, loggé).
         super::orch::acwait_cancel_session(&session);
+        // Stats d'usage (#448) : dernier scan du journal avant que le
+        // dossier disparaisse — une session créée puis supprimée entre
+        // deux passages du janitor perdrait sinon tout son historique,
+        // et la dernière tranche d'une session déjà scannée serait
+        // perdue. L'agent est tué : le journal est figé, le scan est
+        // cohérent. Meilleur effort : un échec ne bloque pas la
+        // suppression.
+        {
+            let m = s.meta_snapshot();
+            let target: crate::usage::ScanTarget = (
+                m.id.clone(),
+                s.dir.clone(),
+                m.agent.clone(),
+                m.model.clone(),
+            );
+            let u = self.usage.clone();
+            match tokio::task::spawn_blocking(move || u.scan_targets(&[target])).await {
+                Ok(Ok(())) => {}
+                Ok(Err(e)) => warn!("usage final scan {session}: {e:#}"),
+                Err(e) => warn!("usage final scan {session}: join: {e}"),
+            }
+        }
         // Un remove_dir_all en échec laisse meta.json sur
         // disque → la session ressuscite « interrompue » au
         // prochain boot du démon (orphelins post-restart,

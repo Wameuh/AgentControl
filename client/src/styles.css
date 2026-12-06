@@ -15,6 +15,7 @@
 @import "./styles/components.css"; /* panneau composants managés (§2.6) */
 @import "./styles/params.css";   /* vue pleine page des paramètres de composant */
 @import "./styles/logs.css";      /* panneau logs live client + démon */
+@import "./styles/stats.css";     /* panneau stats d'usage par jour */
 @import "./styles/mobile/base.css";    /* Android : chrome, scrim, cibles tactiles */
 @import "./styles/mobile/sheets.css";  /* Android : dialogs en bottom-sheet, menus */
 @import "./styles/mobile/sidebar.css"; /* Android : drawer sessions, groupes, PR */

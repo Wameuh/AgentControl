@@ -1697,6 +1697,34 @@ pub enum ReqKind {
         #[serde(default)]
         window: Option<String>,
     },
+    /// Statistiques d'usage agrégées PAR JOUR (usage.rs) : durée
+    /// active (intervalles « working »/« compacting » dérivés des
+    /// StatusChanged — waiting_input exclu, l'agent y attend
+    /// l'utilisateur),
+    /// messages, sessions et coûts par devise — par agent puis par
+    /// modèle quand le journal le permet (config_options). Le démon
+    /// scanne les journaux de façon incrémentale et persiste les
+    /// agrégats (`usage_stats.json`) : l'historique survit à la
+    /// suppression des sessions et à la compaction des journaux.
+    /// `days` = profondeur de fenêtre en jours (défaut 30, plafond
+    /// 366) ; `before` = borne haute EXCLUSIVE « AAAA-MM-JJ » pour
+    /// paginer vers l'arrière dans la fenêtre ; `limit` = nombre max
+    /// de jours par page (défaut 31, plafond 92 — la réponse reste
+    /// sous le cap de frame quelle que soit la cardinalité
+    /// agents×modèles). Réponse `{days, next_before, window_days,
+    /// generated_at}` — chaque jour : `{date, sessions, active_secs,
+    /// user_messages, agent_messages, costs, by_agent}` où `costs` et
+    /// les coûts par agent/modèle sont des maps devise→montant
+    /// (jamais additionnées entre devises hétérogènes). Extension
+    /// additive : démons anciens → erreur « req inconnue ».
+    UsageStats {
+        #[serde(default)]
+        days: Option<u32>,
+        #[serde(default)]
+        before: Option<String>,
+        #[serde(default)]
+        limit: Option<u32>,
+    },
     /// Tail incrémental du journal du démon (`<root>/logs/
     /// daemon.log.<date>` — rotation quotidienne) pour le panneau logs
     /// live du client : `file` = nom renvoyé par l'appel précédent
@@ -2027,6 +2055,7 @@ impl ReqKind {
             Self::OrchestratorConfig { .. } => "orchestrator_config",
             Self::ManagerSpawn { .. } => "manager_spawn",
             Self::BacklogMetrics { .. } => "backlog_metrics",
+            Self::UsageStats { .. } => "usage_stats",
             Self::DaemonLogTail { .. } => "daemon_log_tail",
             Self::DaemonStatus => "daemon_status",
             Self::UpdateDaemon { .. } => "update_daemon",

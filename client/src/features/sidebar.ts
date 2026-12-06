@@ -137,6 +137,7 @@ export class Sidebar {
   private logsPanel!: LogsPanel;
   private map!: MapView;
   private pluginViews!: PluginView;
+  private statsPanel?: { close(): void };
 
   /** PRs ouvertes par session ("conn\0sid") — rempli par refresh ;
    *  vide si le démon ne connaît pas pr_list (vieux démon → pas de badge). */
@@ -197,7 +198,7 @@ export class Sidebar {
   }
   private ctx = $("sctx");
 
-  bind(conns: ConnectionManager, groups: GroupStore, newSess: NewSessionDialog, chat: ChatView, settings: SettingsPanel, connView: ConnView, comps: ComponentsPanel, map: MapView, logsPanel: LogsPanel, pluginViews: PluginView) {
+  bind(conns: ConnectionManager, groups: GroupStore, newSess: NewSessionDialog, chat: ChatView, settings: SettingsPanel, connView: ConnView, comps: ComponentsPanel, map: MapView, logsPanel: LogsPanel, pluginViews: PluginView, statsPanel?: { close(): void }) {
     this.conns = conns;
     this.groups = groups;
     this.newSess = newSess;
@@ -208,6 +209,7 @@ export class Sidebar {
     this.map = map;
     this.logsPanel = logsPanel;
     this.pluginViews = pluginViews;
+    this.statsPanel = statsPanel;
     this.prsView.bind({
       openSession: (id) => this.openSession(id),
       connState: (k) => this.conns.state(k),
@@ -235,6 +237,7 @@ export class Sidebar {
     this.comps.close();
     this.map.close();
     this.logsPanel.close();
+    this.statsPanel?.close();
     this.pluginViews.close();
   }
 
