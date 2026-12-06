@@ -58,12 +58,22 @@ const hdrHidden = (path) => p.evaluate((x) => {
   const el = n?.closest(".grp-sub");
   return el ? getComputedStyle(el).display === "none" : null;
 }, path);
+// Lignes de l'arbre uniquement : la section « À traiter » (#437)
+// duplique en tête les sessions inference — un .sess n'appartient à
+// l'arbre que s'il suit un header .grp-conn (prédicat inline : les
+// evaluate sont sérialisés, pas de closure possible).
 const rowVisible = (txt) => p.evaluate((t) => {
-  const el = [...document.querySelectorAll(".sess")].find((s) => s.textContent.includes(t));
+  const el = [...document.querySelectorAll(".sess")]
+    .filter((s) => { for (let n = s.previousElementSibling; n; n = n.previousElementSibling)
+      if (n.classList.contains("grp-conn")) return true; return false; })
+    .find((s) => s.textContent.includes(t));
   return el ? getComputedStyle(el).display !== "none" : null;
 }, txt);
 const rowIndent = (txt) => p.evaluate((t) => {
-  const el = [...document.querySelectorAll(".sess")].find((s) => s.textContent.includes(t));
+  const el = [...document.querySelectorAll(".sess")]
+    .filter((s) => { for (let n = s.previousElementSibling; n; n = n.previousElementSibling)
+      if (n.classList.contains("grp-conn")) return true; return false; })
+    .find((s) => s.textContent.includes(t));
   return el ? parseInt(el.style.marginLeft || "0", 10) : null;
 }, txt);
 const padLeft = (path) => p.evaluate((x) => {

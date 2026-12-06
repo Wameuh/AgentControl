@@ -79,7 +79,9 @@ const pA = await initPage(SAVED_A, null);
 
 const clsA = () => pA.evaluate(() => [...document.documentElement.classList].join(" "));
 const titleA = () => pA.evaluate(() => document.title);
-const connHeaders = (p) => p.evaluate(() => [...document.querySelectorAll(".grp-head .grp-name")].map((n) => n.textContent.trim()));
+// Headers de CONNEXION uniquement : la section « À traiter » (#437)
+// ajoute un .grp-head.sess-todo-head en tête — exclu du comptage.
+const connHeaders = (p) => p.evaluate(() => [...document.querySelectorAll(".grp-head.grp-conn .grp-name")].map((n) => n.textContent.trim()));
 
 ok((await clsA()).includes("conn-tinted"), "A1 :root.conn-tinted posé (conn colorée liée)");
 ok((await clsA()).includes("theme-violet"), "A2 accent violet appliqué (couleur de la conn)");
@@ -89,7 +91,13 @@ ok((await titleA()) === "AgentControl — local", `A4 titre fenêtre nommé (${a
 ok((await pA.evaluate(() => document.querySelector("#titlebar-title")?.textContent)) === "AgentControl — local", "A5 titlebar custom nommée");
 const headsA = await connHeaders(pA);
 ok(headsA.length === 1 && headsA[0] === "local", `A6 une seule conn liée (${headsA})`);
-ok((await pA.evaluate(() => document.querySelectorAll(".sess").length)) === 4, "A7 sessions de la conn visibles");
+// Lignes de l'arbre uniquement : les sessions inference sont doublées
+// dans la section « À traiter » (#437) — un .sess n'appartient à
+// l'arbre que s'il suit un header .grp-conn.
+ok((await pA.evaluate(() => [...document.querySelectorAll("#session-list .sess")]
+  .filter((s) => { for (let n = s.previousElementSibling; n; n = n.previousElementSibling)
+    if (n.classList.contains("grp-conn")) return true; return false; }).length)) === 4,
+  "A7 sessions de la conn visibles");
 
 // ---------- Instance B : conn ssh-native couleur gold, visée par --conn ----------
 const SAVED_B = [{ kind: "local" }, { kind: "ssh", host: "me@pi5.local", remote_port: 7331, port: 22, native: true, color: "gold" }];
