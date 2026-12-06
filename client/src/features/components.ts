@@ -30,11 +30,14 @@ import { askUnsaved } from "../core/unsaved";
 import {
   ParamField,
   canonJson,
+  isCapParam,
   paramBool,
   paramJson,
   paramList,
   secLabel,
   validateParam,
+  type CapHooks,
+  type CapOption,
 } from "./params-form";
 import { ORCH_COMPONENT, ParamsView } from "./params-view";
 
@@ -99,6 +102,11 @@ export class ComponentsPanel {
     connParam: () => this.connParam(),
     pool: (cur, ps) => this.poolEditor(cur, ps, this.paramsCurrent),
     loadPool: () => this.loadPoolAgents(),
+    caps: {
+      opts: (key, vals, refill) => this.capOpts(key, vals, refill),
+      isProfile: (key) => key === "agent" || key.endsWith("_agent"),
+      inherit: (key, vals) => this.capInherit(key, vals),
+    },
     statusLine: (it) => this.metaText(it),
     reload: async (name) => {
       await this.refreshList(true);
@@ -717,6 +725,108 @@ export class ComponentsPanel {
     return (co?.options ?? []).map((o) => ({ v: o.value, n: o.name || o.value }));
   }
 
+  // -------------------------------------------------------------------
+  // Datalists « caps » des params spawn (modèle/effort/mode) — même
+  // source que le widget worker_pool (poolOpts), profil résolu par
+  // rôle via les `*_agent` du formulaire.
+  // -------------------------------------------------------------------
+
+  /** Famille caps d'une clé de param — null si hors sujet. */
+  private capField(key: string): "model" | "effort" | "mode" | null {
+    if (key === "thought_level") return "effort";
+    const m = key.match(/(^|_)(model|effort|mode)$/);
+    return m ? (m[2] as "model" | "effort" | "mode") : null;
+  }
+
+  /** Profil agent dont les caps suggèrent les valeurs de `key` :
+   *  `X_model`/`X_effort`/`X_mode` → `X_agent` (repli `agent`, le
+   *  rôle suit la même hiérarchie qu'au spawn) ; sans companion
+   *  `*_agent` (`implement_mode`…) ou clé globale → "" = union de
+   *  tous les profils, sauf formulaire mono-profil (review-queue :
+   *  ses `model`/`mode`/`thought_level` visent `agent`). */
+  private capProfile(key: string, vals: Record<string, string>): string {
+    const m = key.match(/^(.*)_(?:model|effort|mode)$/);
+    if (m) {
+      const comp = `${m[1]}_agent`;
+      if (vals[comp] !== undefined)
+        return vals[comp] || vals["agent"] || "";
+      return "";
+    }
+    const multi = Object.keys(vals).some(
+      (k) => k !== "agent" && k.endsWith("_agent"),
+    );
+    return multi ? "" : vals["agent"] || "";
+  }
+
+  /** Options d'une famille caps, tous profils confondus (union
+   *  dédupliquée par valeur — premier libellé vu faisant foi). */
+  private capUnion(field: "model" | "effort" | "mode"): CapOption[] {
+    const out = new Map<string, string>();
+    for (const id of this.poolAgents.keys())
+      for (const o of this.poolOpts(id, field))
+        if (!out.has(o.v)) out.set(o.v, o.n);
+    return [...out].map(([v, n]) => ({ v, n }));
+  }
+
+  /** `CapHooks.opts` : datalist d'un param spawn caps — caps du profil
+   *  résolu (sa variante catalogue-only est réchauffée comme dans les
+   *  lignes worker_pool, `refill` rejoue au retour de model_catalog) ;
+   *  profil non résolu → union ; profil connu sans caps → texte libre. */
+  private capOpts(
+    key: string,
+    vals: () => Record<string, string>,
+    refill: () => void,
+  ): CapOption[] {
+    const field = this.capField(key);
+    if (!field) return [];
+    const profile = this.capProfile(key, vals());
+    if (field === "model") {
+      const conn = apiConn(this.connKey()) ?? "";
+      if (profile) ensureCatalog(conn, profile, refill);
+      else for (const id of this.poolAgents.keys()) ensureCatalog(conn, id, refill);
+    }
+    if (profile) return this.poolOpts(profile, field);
+    return this.capUnion(field);
+  }
+
+  /** Valeur courante annoncée par les caps d'un profil (model/mode
+   *  courants, currentValue de la config_option effort) — base du
+   *  placeholder « valeur par défaut du profil ». */
+  private capCurrent(profile: string, field: "model" | "effort" | "mode"): string | null {
+    const a = this.poolAgents.get(profile);
+    if (!a) return null;
+    if (field === "model") return a.caps?.current_model || null;
+    if (field === "mode") return a.caps?.current_mode || null;
+    const co = (a.caps?.config_options ?? []).find((o) =>
+      /thought|effort|thinking/i.test(o.id),
+    );
+    return co?.currentValue || null;
+  }
+
+  /** `CapHooks.inherit` : valeur effective quand le champ est vide —
+   *  `*_model`/`*_effort` héritent des globaux `model`/`thought_level`
+   *  (puis du défaut du profil) ; `*_mode`/`mode` n'ont pas de global
+   *  (vide = défaut du profil) ; les clés globales n'affichent que le
+   *  courant du profil quand il est résolu sans ambiguïté. */
+  private capInherit(key: string, vals: () => Record<string, string>): string | null {
+    const field = this.capField(key);
+    if (!field) return null;
+    const v = vals();
+    const profile = this.capProfile(key, v);
+    const cur = profile ? this.capCurrent(profile, field) : null;
+    if (field === "mode") return cur;
+    if (key !== field && key !== "thought_level") {
+      // Clé de rôle : `X_model` → `model`, `X_effort` → `thought_level`.
+      const g = field === "effort" ? "thought_level" : field;
+      const gv = v[g]?.trim();
+      return gv || cur;
+    }
+    // Clé globale : `model` → courant du profil (mono-profil seulement,
+    // l'union multi-rôles n'a pas de profil unique) ; `thought_level`
+    // vide = ne rien poser → pas d'héritage à signaler.
+    return field === "model" ? cur : null;
+  }
+
   /** Widget « worker_pool » : une ligne par entrée
    *  `{profile,count,model,effort,mode}` — profil en select (choices
    *  = profils déclarés), count numérique, model/effort/mode en
@@ -911,8 +1021,14 @@ export class ComponentsPanel {
     fields.innerHTML = "";
     $("cp-title").textContent = title;
     dlgErr("cp-err", null);
-    if (schema.some((p) => p.key === "worker_pool")) await this.loadPoolAgents();
+    if (schema.some((p) => p.key === "worker_pool" || isCapParam(p)))
+      await this.loadPoolAgents();
     this.paramsCurrent = current;
+    const caps: CapHooks = {
+      opts: (key, vals, refill) => this.capOpts(key, vals, refill),
+      isProfile: (key) => key === "agent" || key.endsWith("_agent"),
+      inherit: (key, vals) => this.capInherit(key, vals),
+    };
     const inputs: ParamField[] = [];
     let lastGroup: string | null = null;
     for (const ps of schema) {
@@ -930,6 +1046,7 @@ export class ComponentsPanel {
       }
       const f = new ParamField(ps, current, {
         pool: (cur, p) => this.poolEditor(cur, p, current),
+        caps,
       });
       const lab = document.createElement("label");
       const head = document.createElement("span");
@@ -949,12 +1066,32 @@ export class ComponentsPanel {
       fields.appendChild(lab);
       inputs.push(f);
     }
+    // Datalists « caps » : valeurs courantes = `current` surchargé par
+    // la saisie vivante ; un `*_agent` (ou global caps) modifié
+    // repeuple les dépendants.
+    const vals = () => {
+      const o: Record<string, string> = { ...current };
+      for (const f of inputs)
+        o[f.ps.key] =
+          f.ps.kind === "bool"
+            ? (f.el as HTMLInputElement).checked
+              ? "true"
+              : "false"
+            : f.el.value;
+      return o;
+    };
+    const refill = () => inputs.forEach((f) => f.fillCaps(vals));
+    for (const f of inputs) {
+      f.fillCaps(vals);
+      if (f.isCap || caps.isProfile(f.ps.key)) f.onInput(refill);
+    }
     return await new Promise((resolve) => {
       let decided = false;
       const close = (v: Record<string, string> | null) => {
         if (decided) return;
         decided = true;
         dlg.close();
+        inputs.forEach((f) => f.dispose());
         resolve(v);
       };
       ($("cp-cancel") as HTMLButtonElement).onclick = () => close(null);
