@@ -283,7 +283,7 @@ fn bound_samples(samples: &[Value]) -> Vec<Value> {
     }
     // ceil : floor laisserait stride=1 pour BUDGET < total < 2*BUDGET
     // et la série repartirait entière, potentiellement > MAX_FRAME_BYTES.
-    let stride = (total + BUDGET - 1) / BUDGET;
+    let stride = total.div_ceil(BUDGET);
     let mut out = Vec::with_capacity(samples.len() / stride + 2);
     let mut i = 0;
     while i < samples.len() {

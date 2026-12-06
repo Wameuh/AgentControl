@@ -14,7 +14,7 @@ import type { PrEntry, SessionMeta } from "../core/types";
 import { getLang, t } from "../i18n";
 import { sessionBypass } from "./bypass";
 import { gemSVG } from "../crystal";
-import { aggregateIcon, AGG_ICON_ROLE, dotCls, dotIcon, sessionStateLabel, setAppIcon } from "./status";
+import { aggregateIcon, AGG_ICON_ROLE, dotCls, dotIcon, dotRole, sessionDisplayTitle, sessionStateLabel, setAppIcon } from "./status";
 import { icon } from "../ui/icons";
 import { bindCtx, hideSessCtx, menuBtn, placeMenu } from "../ui/ctxmenu";
 import { nav } from "../ui/nav";
@@ -464,7 +464,7 @@ export class Sidebar {
       // Session ouverte : l'event Error est déjà visible dans le chat —
       // le toast ne sert que quand l'échec arrive hors de la vue.
       if ((s.state === "dead" || s.state === "interrupted") && app.current?.id !== id) {
-        notify("warn", t("spawn_failed", { title: s.title }));
+        notify("warn", t("spawn_failed", { title: sessionDisplayTitle(s) }));
       }
       app.spawnWatch.delete(id);
     }
@@ -789,8 +789,41 @@ export class Sidebar {
       ...new Set([...(f ? [] : this.conns.knownConns()), ...byConn.keys()]),
     ].sort();
     let shown = 0;
+    // Section « À traiter » en tête (desktop — le mobile a son accueil
+    // par état dans inbox.ts, ce bloc en est la contrepartie sidebar) :
+    // les sessions qui attendent une action (waiting_input, failed,
+    // error — même rôle gemme « inference » que la section mobile)
+    // remontent ici EN PLUS de leur place dans l'arbre. Hors filtre
+    // uniquement pour les sessions offline exclues : une connexion
+    // morte n'a rien d'actionnable à traiter.
+    if (!isAndroid()) {
+      const todo = app.lastSessions
+        .filter(
+          (s) =>
+            !this.pendingDel.has(s.id) &&
+            !s.offline &&
+            dotRole(s.state, s.last_error) === "inference" &&
+            (!f ||
+              hit(sessionDisplayTitle(s)) || hit(s.title) || hit(s.agent) ||
+              hit(s.origin ?? "") || hit(s.group ? grpNorm(s.group) : "")),
+        )
+        .sort((a, b) => sessionDisplayTitle(a).localeCompare(sessionDisplayTitle(b)));
+      if (todo.length) {
+        const head = document.createElement("div");
+        head.className = "grp-head sess-todo-head";
+        head.innerHTML =
+          `<span class="grp-name">${esc(t("home_todo"))} · ${todo.length}</span>`;
+        el.appendChild(head);
+        for (const s of todo) {
+          el.appendChild(this.sessRow(s, s.conn ?? "default", 0, []));
+        }
+        // Elles comptent pour le « aucun résultat » du filtre.
+        shown += todo.length;
+      }
+    }
     for (const conn of connKeys) {
-      const sessions = (byConn.get(conn) ?? []).sort((a, b) => a.title.localeCompare(b.title));
+      const sessions = (byConn.get(conn) ?? []).sort((a, b) =>
+        sessionDisplayTitle(a).localeCompare(sessionDisplayTitle(b)));
       // Une connexion ou un groupe dont le NOM matche affiche toutes ses
       // sessions (sinon l'utilisateur ne verrait que les titres chanceux).
       // Le hit porte sur le chemin complet : « a » matche « a/b » — le
@@ -798,7 +831,8 @@ export class Sidebar {
       // étendue aux descendants).
       const connHit = !!f && hit(conn);
       const pass = (s: SessionMeta) =>
-        !f || connHit || hit(s.group ? grpNorm(s.group) : "") || hit(s.title) ||
+        !f || connHit || hit(s.group ? grpNorm(s.group) : "") ||
+        hit(sessionDisplayTitle(s)) || hit(s.title) ||
         hit(s.agent) || hit(s.origin ?? "");
 
       // Arbre des groupes : chemins stockés (groupes VIDES visibles hors
@@ -1070,7 +1104,7 @@ export class Sidebar {
    *  groupe / exit — fixe au point cliqué sur desktop, action-sheet ancrée
    *  en bas sur Android. */
   private openSessionCtx(x: number, y: number, s: SessionMeta, row: HTMLElement) {
-    this.ctx.innerHTML = `<div class="fctx-path">${esc(s.title)}</div>`;
+    this.ctx.innerHTML = `<div class="fctx-path">${esc(sessionDisplayTitle(s))}</div>`;
     menuBtn(this.ctx, t("ctx_rename"), "", () => {
       hideSessCtx();
       this.renameSessRow(s, row);
@@ -1275,7 +1309,8 @@ export class Sidebar {
     const div = document.createElement("div");
     div.dataset.sid = s.id;
     div.className = "sess" + (gDepth ? " in-grp" : "") + (depth > 0 ? " sub" : "") +
-      (s.offline ? " offline" : "") + (app.current?.id === s.id ? " active" : "");
+      (s.offline ? " offline" : "") + (app.current?.id === s.id ? " active" : "") +
+      (dotRole(s.state, s.last_error) === "inference" ? " needs" : "");
     // `chain` = clés de pliage gouvernant la ligne (conn + groupe
     // porteur + ancêtres) — indexées pour le toggle ciblé (#369).
     if (this.foldHidden(chain)) div.style.display = "none";
@@ -1325,7 +1360,27 @@ export class Sidebar {
     const bypassHtml = sessionBypass(s)
       ? `<span class="sess-bypass" title="${q(esc(t("bypass_tip")))}">${icon("warn")}<span>${esc(t("bypass_badge"))}</span></span>`
       : "";
-    div.innerHTML = `<span class="dot st-${dotCls(s.state, s.last_error)}" title="${q(esc(dotTip))}">${dotIcon(s.state, s.last_error)}</span><span class="t">${this.hl(s.title)}</span>${bypassHtml}${originHtml}${prHtml}<span class="a">${this.hl(s.agent)}</span>${sleepHtml}<button class="sess-del" title="${esc(t("delete"))}">${icon("close")}</button>`;
+    // Ligne session sur DEUX niveaux (#437) : titre pleine largeur
+    // (jamais tronqué au profit des métadonnées), puis une ligne
+    // « état · agent · #PR · via origine · bypass · âge » — l'état est
+    // écrit en toutes lettres, plus seulement la gemme.
+    const meta = [
+      `<span class="sess-st st-${dotCls(s.state, s.last_error)}">${esc(sessionStateLabel(s.state))}</span>`,
+      `<span class="a">${this.hl(s.agent)}</span>`,
+      prHtml,
+      originHtml,
+      bypassHtml,
+      sleepHtml,
+    ]
+      .filter(Boolean)
+      .join(`<span class="sess-sep" aria-hidden="true">·</span>`);
+    div.innerHTML =
+      `<span class="dot st-${dotCls(s.state, s.last_error)}" title="${q(esc(dotTip))}">${dotIcon(s.state, s.last_error)}</span>` +
+      `<span class="sess-col">` +
+      `<span class="sess-l1"><span class="t">${this.hl(sessionDisplayTitle(s))}</span>` +
+      `<button class="sess-del" title="${esc(t("delete"))}">${icon("close")}</button></span>` +
+      `<span class="sess-l2">${meta}</span>` +
+      `</span>`;
     div.onclick = () => {
       void this.openSession(s.id);
       // Mobile : l'écran Session glisse depuis la droite (retour ← /

@@ -1496,6 +1496,26 @@ export class Composer {
     b.setAttribute("aria-label", b.title);
   }
 
+  /** Placeholder selon la préférence d'envoi — ou le message « aucune
+   *  session » quand le composer est désactivé (#437). */
+  private inputPlaceholder(): string {
+    if (!app.current) return t("input_ph_none");
+    return sendPref() === "steer" ? t("input_ph_steer") : t("input_ph");
+  }
+
+  /** Composer sans destinataire : aucune session ouverte → champ,
+   *  envoi et accessories désactivés. Taper sans session n'enverrait
+   *  nulle part — l'empty-state porte le CTA (analyse UI #437). */
+  private syncComposerEnabled() {
+    const on = !!app.current;
+    const inp = $("input") as HTMLTextAreaElement;
+    inp.disabled = !on;
+    for (const id of ["btn-send", "btn-attach", "btn-mic", "btn-alt"]) {
+      ($(id) as HTMLButtonElement).disabled = !on;
+    }
+    if (!isAndroid()) inp.placeholder = this.inputPlaceholder();
+  }
+
   /** Hints clavier du champ — dépendent du mode d'envoi choisi. */
   refreshHints() {
     // Un placeholder plus long peut wrapper → refit, et le titre de la
@@ -1503,8 +1523,7 @@ export class Composer {
     this.fitInput(true);
     this.syncAltBtn(); // bouton alternatif : suit la préférence/langue
     if (isAndroid()) return; // placeholder mobile sans raccourcis
-    ($("input") as HTMLTextAreaElement).placeholder =
-      sendPref() === "steer" ? t("input_ph_steer") : t("input_ph");
+    ($("input") as HTMLTextAreaElement).placeholder = this.inputPlaceholder();
   }
 
   /** Session affichée changée : le brouillon comme les chips de pièces
@@ -1532,6 +1551,7 @@ export class Composer {
       this.setInput(next, { skipUndo: true });
     }
     this.attach.onSessionChanged();
+    this.syncComposerEnabled();
   }
 
   /** Session supprimée : son brouillon et ses pièces garées partent
@@ -1591,6 +1611,7 @@ export class Composer {
       setInput: (v, group) => this.setInput(v, group ? { undoGroup: group } : undefined),
     });
     this.refreshHints();
+    this.syncComposerEnabled();
     $("btn-send").onclick = () => this.sendInput(this.defaultMode());
     $("btn-alt").onclick = () => this.sendInput(this.altMode());
     $("input").addEventListener("keydown", (e) => {

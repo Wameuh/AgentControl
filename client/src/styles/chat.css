@@ -550,6 +550,9 @@ img.md-img {
   border: 1px solid var(--line); border-radius: 10px; padding: 9px 11px; font: inherit;
 }
 #input:focus { border-color: var(--accent); outline: none; }
+/* Aucune session ouverte → composer désactivé (#437) : le champ reste
+   visible (son placeholder explique) mais est grisé, pas supprimé. */
+#input:disabled { opacity: .55; cursor: default; }
 /* field-sizing:content = le navigateur dimensionne le champ sur son
    contenu (max-height posé par fitInput) — fini la mesure JS
    (scrollHeight = reflow forcé à chaque frappe). min-height reproduit
