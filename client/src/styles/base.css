@@ -43,9 +43,10 @@
   --code-bg: #0d1310;
   --accent: var(--sand);
   --accent-rgb: 205, 182, 140;
-  /* Liens = accent dans le fil sombre (teinte claire, contraste haut) ;
-     dans les bulles user, variante foncée par thème (--msg-user-link). */
-  --link: var(--accent);
+  /* Liens = accent éclairci vers l'encre (teintes pastel des accents
+     flashys sous le seuil AA sur le fond teinté) ; dans les bulles
+     user, variante foncée par thème (--msg-user-link). */
+  --link: color-mix(in srgb, var(--accent) 70%, var(--ink));
   --ok: var(--sage);
   --warn: var(--gold);
   --err: var(--red);
@@ -103,8 +104,12 @@ body {
      avec texte foncé — fini le brun-olive plein avec texte crème. */
   --msg-user-bg: color-mix(in srgb, var(--accent) 18%, #f6f3ea);
   --msg-user-fg: var(--ink);
-  --msg-user-link: color-mix(in srgb, var(--accent) 75%, var(--ink));
-  --link: var(--msg-user-link);
+  /* --link porte le mix une fois : --msg-user-link s'y réfère sans
+     circularité, et les overrides des blocs theme-X / accent-strong
+     du sombre (qui matchent aussi les elements .light) sont re-battus
+     par la règle groupée plus bas. */
+  --link: color-mix(in srgb, var(--accent) 60%, var(--ink));
+  --msg-user-link: var(--link);
   --on-accent: #f5f1e4;
 }
 :root.light ::-webkit-scrollbar-thumb { background: rgba(var(--tint-rgb), .2); }
@@ -179,7 +184,7 @@ body {
   --panel:       color-mix(in srgb, var(--accent) 7%,  rgba(240, 237, 228, .85));
   --panel-solid: color-mix(in srgb, var(--accent) 9%,  #efece2);
   --glass:       color-mix(in srgb, var(--accent) 7%,  rgba(233, 229, 216, .72));
-  --code-bg:     color-mix(in srgb, var(--accent) 10%, #d6d1bf);
+  --code-bg:     color-mix(in srgb, var(--accent) 10%, #e7e5db);
 }
 
 /* Intensité d'accent — seconde dimension orthogonale : la classe
@@ -230,6 +235,19 @@ body {
 :root.light.theme-red.accent-strong {
   --accent: #cf2a12; --accent-rgb: 207, 42, 18;
 }
+/* En clair, les --msg-user-* des blocs theme-X / accent-strong
+   (écrits pour le sombre, mais leurs sélecteurs matchent aussi les
+   elements .light) ne doivent pas gagner : bulle = teinte claire de
+   l'accent + texte foncé, liens dérivés — en accent choisi comme en
+   intensité forte. Placé après tous les blocs pour la cascade. */
+:root.light.accent-strong,
+:root.light.theme-gold, :root.light.theme-grey,
+:root.light.theme-violet, :root.light.theme-red,
+:root.light.theme-gold.accent-strong, :root.light.theme-grey.accent-strong,
+:root.light.theme-violet.accent-strong, :root.light.theme-red.accent-strong {
+  --msg-user-fg: var(--ink);
+  --msg-user-link: var(--link);
+}
 
 /* Surfaces en intensité forte : ~2× les mixes doux, bordures renforcées
    — la teinte colore visiblement le fond et les panneaux, pas seulement
@@ -252,7 +270,7 @@ body {
   --panel:       color-mix(in srgb, var(--accent) 13%, rgba(240, 237, 228, .85));
   --panel-solid: color-mix(in srgb, var(--accent) 16%, #efece2);
   --glass:       color-mix(in srgb, var(--accent) 13%, rgba(233, 229, 216, .72));
-  --code-bg:     color-mix(in srgb, var(--accent) 18%, #d6d1bf);
+  --code-bg:     color-mix(in srgb, var(--accent) 18%, #e7e5db);
 }
 
 ::selection { background: var(--accent); color: var(--bg); }

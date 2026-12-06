@@ -53,6 +53,8 @@ const probe = () =>
     };
     const bg = pick("--bg");
     const accentRgb = pick("--accent");
+    const link = pick("--link");
+    const userLink = pick("--msg-user-link");
     el.remove();
     return {
       accent: cs.getPropertyValue("--accent").trim(),
@@ -63,7 +65,14 @@ const probe = () =>
       mood: window.MeshBackground?.getMood?.(),
       checkbox: document.getElementById("s-bganim")?.checked,
       code: ccs ? { bg: ccs.backgroundColor, fg: ccs.color } : null,
-      user: ucs ? { bg: ucs.backgroundColor, fg: ucs.color } : null,
+      user: ucs
+        ? {
+            bg: ucs.backgroundColor,
+            fg: ucs.color,
+            link: userLink,
+          }
+        : null,
+      link,
     };
   });
 const openSettings = async () => {
@@ -170,13 +179,22 @@ const checkAccentBg = (theme, accent, int, st) => {
 // Bulle utilisateur : texte sur fond accent — AA texte (≥4.5:1) exigé
 // pour la variante forte ; un accent flashy peut exiger la bascule
 // clair/foncé de --msg-user-fg. En douce on ne touche pas aux couleurs
-// actuelles (défaut inchangé) : sage/gold clair sont à ~4.2 — plancher
-// de non-régression 4:1.
+// actuelles : plancher de non-régression 4:1 (le thème clair a sa
+// propre dérivation teinte claire + texte foncé, #441).
 const checkUser = (theme, accent, int, st) => {
   if (!st.user) { check(`user ${theme}/${accent}/${int}`, "absent", ".msg.user"); return; }
   const r = contrast(parseRgb(st.user.bg), parseRgb(st.user.fg));
   const min = int === "strong" ? 4.5 : 4;
   check(`user ${theme}/${accent}/${int} contraste ≥${min}`, r >= min, true);
+  // Liens dans la bulle (steer, « déplier », chemins) : même seuil AA —
+  // c'est le correctif du violet-sur-or à 3,4:1 (#441).
+  const rl = contrast(parseRgb(st.user.bg), parseRgb(st.user.link));
+  check(`user-link ${theme}/${accent}/${int} contraste ≥${min}`, rl >= min, true);
+};
+// --link (liens du fil, .flink, about-gh) sur --bg : AA texte.
+const checkLink = (theme, accent, int, st) => {
+  const r = contrast(parseRgb(st.link), parseRgb(st.bg));
+  check(`link/bg ${theme}/${accent}/${int} ≥4.5`, r >= 4.5, true);
 };
 
 await p.goto(`http://localhost:${PORT}/#desktop`, { waitUntil: "networkidle0" });
@@ -220,6 +238,7 @@ for (const theme of ["dark", "light"]) {
       checkCode(theme, accent, int, st);
       checkAccentBg(theme, accent, int, st);
       checkUser(theme, accent, int, st);
+      checkLink(theme, accent, int, st);
       if (int === "soft") {
         soft = st;
       } else {
