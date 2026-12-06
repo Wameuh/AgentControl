@@ -210,6 +210,12 @@ dialog input[type="checkbox"]:focus-visible {
 #gd-warns .gd-warn { color: var(--warn); font-size: 12.5px; margin: 0; }
 #dlg-grpdel button.danger { color: var(--red); }
 
+/* Confirmation « Bypass Permissions » : message d'avertissement + bouton
+   d'activation en rouge — le risque est nommé, pas un simple menu. */
+#dlg-bypass { max-width: 460px; }
+#dlg-bypass .dlg-msg { margin: 0; color: var(--muted); font-size: 13px; }
+#dlg-bypass button.danger { color: var(--red); }
+
 /* Appairage QR (B′) : la modale d'émission centre le canvas ; le warn
    rappelle le niveau d'accès offert par le code affiché. */
 #dlg-qr form { align-items: center; }

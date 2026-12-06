@@ -618,6 +618,10 @@ img.md-img {
   font: inherit; font-size: 12.5px; max-width: 190px;
 }
 #model-free { width: 130px; }
+/* Mode « bypass » sélectionné : le sélecteur lui-même passe en alerte
+   (en plus de la pastille #chat-bypass) — le choix le plus risqué ne
+   doit pas ressembler aux autres. */
+#mode-select.bp { color: var(--gold); border-color: rgba(224, 201, 150, .55); }
 /* Libellé discret devant le sélecteur auto-compact (#428) — le contrôle
    reste dans le header (réglage par session comme mode/modèle) mais
    annonce sa fonction au lieu d'un « inherit/on/off » cryptique. */

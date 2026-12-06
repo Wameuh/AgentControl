@@ -14,6 +14,7 @@ import { t } from "../i18n";
 import { call } from "../core/rpc";
 import { connLabel } from "../core/conn";
 import type { SessionMeta } from "../core/types";
+import { sessionBypass, isBypassMode } from "../features/bypass";
 import { dotIcon } from "../features/status";
 import { icon } from "../ui/icons";
 import type { SheetItem } from "../ui/nav";
@@ -154,6 +155,15 @@ const OPT_LABELS: Record<string, Parameters<typeof t>[0]> = {
 function renderOpts() {
   const host = $("ss-opts");
   host.innerHTML = "";
+  // « Bypass Permissions » actif : bandeau d'alerte en tête de feuille —
+  // la confirmation à l'activation ne suffit pas, l'état doit rester
+  // visible tant que le mode tourne (miroir de la pastille desktop).
+  if (sessionBypass(app.current)) {
+    const w = document.createElement("div");
+    w.className = "ss-bypass";
+    w.innerHTML = `${icon("warn")}<span>${esc(t("bypass_banner"))}</span>`;
+    host.appendChild(w);
+  }
   for (const el of $("chat-opts").children) {
     const h = el as HTMLElement;
     if (h.hidden) continue;
@@ -207,6 +217,9 @@ function optSection(
 ): HTMLElement {
   const sec = document.createElement("div");
   sec.className = "ss-sec";
+  // Section Mode en « bypass » : teinte d'alerte — même signal que la
+  // pastille permanente du header desktop.
+  if (sel.id === "mode-select" && isBypassMode(sel.value)) sec.classList.add("bp");
   // Le select réel porte le tooltip explicatif (ex. auto-compact :
   // état effectif + seuil) — la section mobile en hérite (#428).
   if (sel.title) sec.title = sel.title;

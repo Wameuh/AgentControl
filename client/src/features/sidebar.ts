@@ -12,6 +12,7 @@ import { isAndroid, meshSetMood } from "../core/chrome";
 import { connLabel } from "../core/conn";
 import type { PrEntry, SessionMeta } from "../core/types";
 import { getLang, t } from "../i18n";
+import { sessionBypass } from "./bypass";
 import { gemSVG } from "../crystal";
 import { aggregateIcon, AGG_ICON_ROLE, dotCls, dotIcon, sessionStateLabel, setAppIcon } from "./status";
 import { icon } from "../ui/icons";
@@ -1319,7 +1320,12 @@ export class Sidebar {
     const sleepHtml = sleepAge != null
       ? `<span class="sess-age" title="${q(esc(dotTip))}">${this.hl(fmtDur(sleepAge))}</span>`
       : "";
-    div.innerHTML = `<span class="dot st-${dotCls(s.state, s.last_error)}" title="${q(esc(dotTip))}">${dotIcon(s.state, s.last_error)}</span><span class="t">${this.hl(s.title)}</span>${originHtml}${prHtml}<span class="a">${this.hl(s.agent)}</span>${sleepHtml}<button class="sess-del" title="${esc(t("delete"))}">${icon("close")}</button>`;
+    // « Bypass Permissions » actif : pastille d'alerte permanente sur la
+    // ligne — le mode le plus risqué ne passe pas inaperçu dans la liste.
+    const bypassHtml = sessionBypass(s)
+      ? `<span class="sess-bypass" title="${q(esc(t("bypass_tip")))}">${icon("warn")}<span>${esc(t("bypass_badge"))}</span></span>`
+      : "";
+    div.innerHTML = `<span class="dot st-${dotCls(s.state, s.last_error)}" title="${q(esc(dotTip))}">${dotIcon(s.state, s.last_error)}</span><span class="t">${this.hl(s.title)}</span>${bypassHtml}${originHtml}${prHtml}<span class="a">${this.hl(s.agent)}</span>${sleepHtml}<button class="sess-del" title="${esc(t("delete"))}">${icon("close")}</button>`;
     div.onclick = () => {
       void this.openSession(s.id);
       // Mobile : l'écran Session glisse depuis la droite (retour ← /

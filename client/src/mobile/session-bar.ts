@@ -13,6 +13,7 @@ import { icon } from "../ui/icons";
 import { nav } from "../ui/nav";
 import { t } from "../i18n";
 import { dotCls, dotIcon } from "../features/status";
+import { sessionBypass } from "../features/bypass";
 import { joinModel } from "../features/modelbar";
 import { refreshSessionSheet } from "./session-sheet";
 
@@ -77,7 +78,11 @@ export function renderSessionBar() {
   }
   const subEl = $("m-sbar-sub");
   // Chevron = affordance « tap → feuille » (mockup : sous-titre ⌄).
-  const html = `<span class="m-sub-t">${esc(sub.join(" · "))}</span>${icon("chev-down")}`;
+  // « Bypass Permissions » : ⚠ dans le sous-titre — la barre mobile
+  // n'a pas la place d'une pastille, l'icône + tooltip suffisent.
+  const bp = sessionBypass(s);
+  const html = `${bp ? icon("warn") : ""}<span class="m-sub-t">${esc(sub.join(" · "))}</span>${icon("chev-down")}`;
   if (subEl.innerHTML !== html) subEl.innerHTML = html;
+  subEl.title = bp ? t("bypass_tip") : "";
   $("m-sbar-stop").hidden = ($("btn-cancel") as HTMLElement).hidden;
 }

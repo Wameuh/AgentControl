@@ -131,6 +131,12 @@ body.android #map-svg { touch-action: none; }
 .n.st-dead, .n.st-interrupted, .n.st-asleep { opacity: .55; }
 @keyframes mpulse { 50% { stroke-opacity: .3; } }
 
+/* Marqueur « Bypass Permissions » : pastille ⚠ en coin du nœud session —
+   même signal permanent que la pastille sidebar/header. Disque or +
+   glyphe en --bg (inverse lisible en thème clair comme sombre). */
+#map-svg .n-sess .nbp { fill: var(--gold); stroke: var(--panel-solid); stroke-width: 1; }
+#map-svg .n-sess.bp .ic-warn { color: var(--bg); }
+
 /* Pastille d'état en coin des nœuds composant. */
 .n-comp .nd { fill: var(--dim); }
 .n-comp.st-running .nd { fill: var(--sage); }

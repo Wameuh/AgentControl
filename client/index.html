@@ -76,6 +76,7 @@
             <span id="chat-title" data-i18n-title="title_dblclick">—</span>
             <span id="chat-state" class="badge"></span>
             <span id="chat-ctx" class="badge" hidden></span>
+            <span id="chat-bypass" class="badge warn" hidden></span>
             <div id="chat-opts">
               <span id="compact-lab" data-i18n="compact_lbl" hidden></span>
               <select id="compact-select" hidden></select>
@@ -1023,6 +1024,19 @@
           <button type="button" id="us-stay" data-i18n="unsaved_stay">Keep editing</button>
           <button type="button" id="us-discard" data-i18n="dirty_discard">Discard</button>
           <button type="button" id="us-save" class="primary" data-i18n="dirty_save">Save</button>
+        </menu>
+      </form>
+    </dialog>
+
+    <!-- Activation de « Bypass Permissions » : l'agent agirait sans
+         jamais demander d'autorisation — confirmation explicite. -->
+    <dialog id="dlg-bypass">
+      <form method="dialog">
+        <h3 data-i18n="bypass_h">Bypass Permissions</h3>
+        <p id="bypass-msg" class="dlg-msg"></p>
+        <menu>
+          <button type="button" id="bp-stay" data-i18n="cancel">Cancel</button>
+          <button type="button" id="bp-go" class="danger" data-i18n="bypass_go">Activate anyway</button>
         </menu>
       </form>
     </dialog>

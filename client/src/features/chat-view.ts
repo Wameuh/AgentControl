@@ -30,6 +30,7 @@ import {
   splitModel,
   thoughtLevelOpt,
 } from "./modelbar";
+import { sessionBypass } from "./bypass";
 import { costFor, ensureCosts } from "./modelcosts";
 import { notifications } from "./notifications";
 import { catalogFor, ensureCatalog } from "./modelcatalog";
@@ -954,6 +955,7 @@ export class ChatView {
       !this.deps.authCapable(app.current?.conn ?? "default");
     if (!app.current) {
       $("chat-ctx").hidden = true;
+      $("chat-bypass").hidden = true;
       $("chat-opts").hidden = true;
       $("btn-fresh").hidden = true;
       this.deps.syncAltBtn(); // sans session → bouton alternatif caché
@@ -1027,6 +1029,17 @@ export class ChatView {
     } else {
       ms.hidden = true;
     }
+
+    // « Bypass Permissions » : pastille d'alerte permanente dans le
+    // header — l'agent n'a plus de garde-fou, ça doit se voir de loin.
+    const bypass = sessionBypass(app.current);
+    const bp = $("chat-bypass") as HTMLElement;
+    bp.hidden = !bypass;
+    if (bypass) {
+      bp.textContent = t("bypass_badge");
+      bp.title = t("bypass_tip");
+    }
+    ms.classList.toggle("bp", bypass);
 
     const md = $("model-select") as HTMLSelectElement;
     const es = $("effort-select") as HTMLSelectElement;
