@@ -55,9 +55,11 @@ impl Session {
             m.mode = Some(mode.into());
             drop(m);
             self.save_meta();
-            self.emit(EventKind::System {
-                text: format!("mode={mode} stored — applied on resume"),
-            });
+            self.emit(EventKind::sys(
+                "opt_stored",
+                serde_json::json!({ "id": "mode", "value": mode }),
+                format!("mode={mode} stored — applied on resume"),
+            ));
             return Ok(());
         }
         self.set_mode_live(mode).await
@@ -127,12 +129,20 @@ impl Session {
     /// Accusé de changement de modèle — mentionne la résolution quand la
     /// valeur appliquée diffère de la demande.
     fn emit_model_applied(&self, applied: &str, wanted: &str) {
-        let text = if applied == wanted {
-            format!("model → {applied}")
-        } else {
+        let resolved = applied != wanted;
+        let text = if resolved {
             format!("model → {applied} (resolved from « {wanted} »)")
+        } else {
+            format!("model → {applied}")
         };
-        self.emit(EventKind::System { text });
+        self.emit(EventKind::sys(
+            "model_applied",
+            serde_json::json!({
+                "applied": applied,
+                "wanted": if resolved { Some(wanted) } else { None },
+            }),
+            text,
+        ));
     }
 
     /// Change de modèle. Route ACP selon ce que l'agent expose :
@@ -162,9 +172,11 @@ impl Session {
             m.model_source = Some("announced".into());
             drop(m);
             self.save_meta();
-            self.emit(EventKind::System {
-                text: format!("model={model} stored — applied on resume"),
-            });
+            self.emit(EventKind::sys(
+                "opt_stored",
+                serde_json::json!({ "id": "model", "value": model }),
+                format!("model={model} stored — applied on resume"),
+            ));
             return Ok(());
         }
         self.set_model_live(model).await
@@ -380,9 +392,13 @@ impl Session {
                     _ => continue,
                 };
                 if let Err(e) = self.push_config_option(id, &v).await {
-                    self.emit(EventKind::System {
-                        text: format!("{id}={v} not re-asserted on resume: {e:#}"),
-                    });
+                    self.emit(EventKind::sys(
+                        "opt_not_reasserted",
+                        serde_json::json!({
+                            "id": id, "value": v, "err": format!("{e:#}"),
+                        }),
+                        format!("{id}={v} not re-asserted on resume: {e:#}"),
+                    ));
                 }
                 continue;
             }
@@ -402,23 +418,31 @@ impl Session {
                     Resolve::Hit(v) => v,
                     Resolve::Ambiguous(c) => {
                         if id == "model" {
-                            self.emit(EventKind::System {
-                                text: format!(
+                            self.emit(EventKind::sys(
+                                "model_ambiguous",
+                                serde_json::json!({
+                                    "want": want, "candidates": c.join(", "),
+                                }),
+                                format!(
                                     "model={want} (requested at creation) ambiguous — candidates: {}",
                                     c.join(", ")
                                 ),
-                            });
+                            ));
                         }
                         continue;
                     }
                     Resolve::Unknown => {
                         if id == "model" {
-                            self.emit(EventKind::System {
-                                text: format!(
+                            self.emit(EventKind::sys(
+                                "model_absent",
+                                serde_json::json!({
+                                    "want": want, "values": join_known(&known),
+                                }),
+                                format!(
                                     "model={want} (requested at creation) absent from announced options — values: {}",
                                     join_known(&known)
                                 ),
-                            });
+                            ));
                         }
                         continue;
                     }
@@ -440,9 +464,13 @@ impl Session {
                 }
             };
             if let Err(e) = r {
-                self.emit(EventKind::System {
-                    text: format!("{id}={want} (requested at creation) not applied: {e:#}"),
-                });
+                self.emit(EventKind::sys(
+                    "opt_not_applied",
+                    serde_json::json!({
+                        "id": id, "want": want, "err": format!("{e:#}"),
+                    }),
+                    format!("{id}={want} (requested at creation) not applied: {e:#}"),
+                ));
             }
         }
     }
@@ -738,9 +766,11 @@ impl Session {
                 self.note_spawn_user_config("model");
             }
             self.save_meta();
-            self.emit(EventKind::System {
-                text: format!("{config_id}={value} stored — applied on resume"),
-            });
+            self.emit(EventKind::sys(
+                "opt_stored",
+                serde_json::json!({ "id": config_id, "value": value }),
+                format!("{config_id}={value} stored — applied on resume"),
+            ));
             self.emit(EventKind::ConfigOptions { options: opts });
             return Ok(());
         }
@@ -1038,12 +1068,16 @@ impl Session {
                         if rej.get(&k).map(String::as_str) != Some(v.as_str()) {
                             rej.insert(k.clone(), v.clone());
                             drop(rej);
-                            self.emit(EventKind::System {
-                                text: format!(
+                            self.emit(EventKind::sys(
+                                "config_dropped",
+                                serde_json::json!({
+                                    "id": k, "value": v, "err": format!("{e:#}"),
+                                }),
+                                format!(
                                     "config {k}={v} dropped — definitive agent refusal \
                                      (value outside announced list): {e:#}"
                                 ),
-                            });
+                            ));
                         }
                     } else {
                         self.emit(EventKind::Error {
@@ -1102,12 +1136,19 @@ impl Session {
         self.usage_seen
             .store(false, std::sync::atomic::Ordering::SeqCst);
         let eff = self.compact_policy();
-        self.emit(EventKind::System {
-            text: format!(
+        self.emit(EventKind::sys(
+            "compact_policy",
+            serde_json::json!({
+                "key": key, "value": value,
+                "enabled": eff.enabled,
+                "at_tokens": eff.at_tokens,
+                "at_pct": eff.at_pct,
+            }),
+            format!(
                 "ac.{key}={value} — effective compact threshold: {}",
                 describe_policy(&eff)
             ),
-        });
+        ));
         Ok(())
     }
 
@@ -1134,9 +1175,11 @@ impl Session {
             m.context_used = None;
         }
         self.save_meta();
-        self.emit(EventKind::System {
-            text: "context cleared — new agent session".into(),
-        });
+        self.emit(EventKind::sys(
+            "context_cleared",
+            serde_json::json!({}),
+            "context cleared — new agent session",
+        ));
         // Les étapes de la tâche appartiennent au cycle effacé — vidé
         // après le reset journal (l'event `steps` repart dans le
         // journal frais pour resynchroniser les clients live).

@@ -877,9 +877,11 @@ impl Daemon {
     /// Prompt « continue please » de la reprise post-crash : le sysline
     /// qui explique le contexte puis l'envoi utilisateur lui-même.
     async fn send_resume_prompt(self: &Arc<Self>, s: &Arc<Session>, sid: &str) {
-        s.emit(proto::EventKind::System {
-            text: "daemon restarted after an unclean shutdown — resuming work…".into(),
-        });
+        s.emit(proto::EventKind::sys(
+            "daemon_restarted",
+            serde_json::json!({}),
+            "daemon restarted after an unclean shutdown — resuming work…",
+        ));
         match s.send_prompt(AUTO_RESUME_PROMPT, false, false).await {
             // Rendormie entre le respawn et l'envoi : le prompt
             // en file déclenche quand même le réveil.
@@ -2052,13 +2054,15 @@ impl Daemon {
             let marker = proto::Event {
                 seq: ev.seq,
                 ts: ev.ts.clone(),
-                kind: proto::EventKind::System {
-                    text: format!(
+                kind: proto::EventKind::sys(
+                    "event_omitted",
+                    serde_json::json!({ "size": s.len(), "budget": proto::MAX_FRAME_BYTES }),
+                    format!(
                         "event omitted: serialized frame is {} B (budget {} B)",
                         s.len(),
                         proto::MAX_FRAME_BYTES
                     ),
-                },
+                ),
             };
             s = serde_json::to_string(&Push {
                 push: "event",

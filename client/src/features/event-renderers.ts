@@ -13,13 +13,52 @@ import { currentAccent, isAndroid } from "../core/chrome";
 import { app } from "../core/state";
 import type { AcEvent, CmdInfo, ConfigOption } from "../core/types";
 import { gemAccentSVG, gemSVG, type GemShape } from "../crystal";
-import { t } from "../i18n";
+import { t, type Key } from "../i18n";
+import { sysDisplayText, sysFoldable } from "./syslines";
 import { icon, qIco } from "../ui/icons";
 import { tick } from "../mobile/haptics";
 
 // Seuils au-delà desquels une bulle user est repliée par défaut.
 const USER_FOLD_CHARS = 480;
 const USER_FOLD_LINES = 5;
+
+/** Run de syslines techniques replié en une ligne « détails » — voir
+ *  le champ `sysRun` du renderer. */
+export interface SysRun {
+  el: HTMLElement;
+  items: string[];
+  lastSeq: number;
+}
+
+/** Badge d'un tool call : le statut ACP (pending/running/done/failed)
+ *  est traduit — un statut inconnu retombe sur la valeur brute. */
+function toolStatusLabel(status: string): string {
+  const k = `tool_st_${status}` as Key;
+  const s = t(k);
+  return s === k ? status : s;
+}
+
+// Types d'events qui ne rendent qu'un nœud hidden (état interne ou
+// affiché ailleurs) — ils ne coupent PAS un run de syslines replié.
+const SILENT_SYS = new Set([
+  "config_options",
+  "usage_update",
+  "queue_changed",
+  "steps",
+  "status_changed",
+  "commands_available",
+]);
+
+/** Peint le `<details>` du run de syslines : résumé = les 3 premières
+ *  lignes jointes par « · » (+ « … » au-delà), corps = le détail complet
+ *  de chaque event technique (le journal/Logs garde le texte brut). */
+function paintSysRun(el: HTMLElement, items: string[]) {
+  const shown =
+    items.slice(0, 3).join(" · ") + (items.length > 3 ? " …" : "");
+  el.innerHTML =
+    `<details class="th sysrun-d"><summary>${icon("chev-right", "ic-caret")} ${icon("sys")} ${esc(shown)}</summary>` +
+    `<div class="sysrun-list">${items.map((s) => `<div>${esc(s)}</div>`).join("")}</div></details>`;
+}
 
 // Dernier excerpt (snapshot cumulatif) reçu par bloc outil — les
 // tool_call_update portent la sortie COMPLÈTE à chaque fois : n'ajouter
@@ -70,6 +109,14 @@ export class EventRenderer {
    *  ou le replay tailCache rendent une fenêtre arbitraire : un post
    *  service mid-journal ([Backlog] item #N) ne doit pas être pillé. */
   headSeen = false;
+  /** Run de syslines techniques replié en UNE ligne « détails » : le
+   *  1er event du run crée l'élément `<details>`, les suivants
+   *  (consécutifs — aucune ligne visible entre eux) ne produisent
+   *  qu'un nœud hidden et alimentent la liste. `lastSeq` garantit
+   *  l'ordre : un prepend de page ancienne (seqs inférieures) ou un
+   *  trou comblé en milieu de vue ouvre un NOUVEAU run au lieu de
+   *  fusionner à tort. */
+  sysRun: SysRun | null = null;
 
   private deps = {
     /** Meta de la session affichée mutée par un event (mode/model/state…) →
@@ -124,6 +171,14 @@ export class EventRenderer {
 
   render(ev: AcEvent, live: boolean): HTMLElement {
     if (ev.seq === 1) this.headSeen = true;
+    // Sysline technique codée → run replié ; tout event visible
+    // (hors types « silencieux » qui ne rendent qu'un nœud hidden)
+    // referme le run en cours.
+    if (ev.type === "system") {
+      if (sysFoldable(ev)) return this.renderSysFold(ev);
+    } else if (!SILENT_SYS.has(ev.type)) {
+      this.sysRun = null;
+    }
     switch (ev.type) {
       case "user_message": {
         const txt = ev.text as string;
@@ -245,18 +300,23 @@ export class EventRenderer {
         return d;
       }
       case "commands_available": {
-        const d = mkEv("sysline", ev.seq);
-        const cmds = ev.commands as CmdInfo[];
-        d.textContent = t("cmds_avail", { n: cmds.length });
+        // L'agent annonce ses commandes une fois par spawn — signal
+        // interne comme config_options : la méta est à jour (composer),
+        // la ligne nepollue plus le fil.
         if (app.current) {
-          app.current.available_commands = cmds;
+          app.current.available_commands = ev.commands as CmdInfo[];
           this.deps.metaChanged();
         }
+        const d = mkEv("sysline", ev.seq);
+        d.hidden = true;
         return d;
       }
       case "status_changed": {
+        // Changement d'état : l'en-tête et la sidebar l'affichent déjà
+        // — plus de « state → working » dans le fil (débruitage #435).
+        // Nœud hidden conservé pour le tracking par seq.
         const d = mkEv("sysline", ev.seq);
-        d.textContent = t("state_arrow") + (ev.state as string);
+        d.hidden = true;
         // Seul un event LIVE met à jour l'état — rejouer l'historique du
         // journal écraserait alive/meta avec un état périmé ("working"
         // d'une session morte → bouton Reprendre masqué).
@@ -280,8 +340,11 @@ export class EventRenderer {
         return d;
       }
       case "system": {
+        this.sysRun = null;
         const d = mkEv("sysline", ev.seq);
-        d.innerHTML = `${icon("sys")} ${esc(ev.text as string)}`;
+        // Code i18n connu → phrase traduite ; sinon texte de repli
+        // (vieux démon, notice ACP texte libre).
+        d.innerHTML = `${icon("sys")} ${esc(sysDisplayText(ev))}`;
         return d;
       }
       case "history_replayed": {
@@ -301,6 +364,32 @@ export class EventRenderer {
         return d;
       }
     }
+  }
+
+  /// Sysline technique codée : première du run → élément `<details>`
+  /// replié ; suivante consécutive → nœud hidden + ligne ajoutée au
+  /// run ouvert (le seq reste tracké 1:1 pour dedup/trim/comptage).
+  private renderSysFold(ev: AcEvent): HTMLElement {
+    const full = sysDisplayText(ev);
+    const run = this.sysRun;
+    if (run && run.el.parentNode && ev.seq > run.lastSeq) {
+      run.items.push(full);
+      run.lastSeq = ev.seq;
+      // paintSysRun reconstruit l'innerHTML : préserver l'état ouvert
+      // du <details> (sinon chaque sysline ajoutée le referme).
+      const wasOpen = run.el.querySelector("details")?.open ?? false;
+      paintSysRun(run.el, run.items);
+      const det = run.el.querySelector("details");
+      if (det) det.open = wasOpen;
+      const d = mkEv("sysline", ev.seq);
+      d.hidden = true;
+      return d;
+    }
+    const d = mkEv("sysline sysrun", ev.seq);
+    const items = [full];
+    paintSysRun(d, items);
+    this.sysRun = { el: d, items, lastSeq: ev.seq };
+    return d;
   }
 
   /// Bulle user commune au rendu confirmé et à l'écho optimiste :
@@ -395,7 +484,7 @@ export class EventRenderer {
         ${icon("chev-right", "ic-caret")}
         <span class="tool-ico">${icon("tool")}</span>
         <span class="tool-title">${esc(ev.title as string)}</span>
-        <span class="badge st-${status}">${status}</span>
+        <span class="badge st-${status}">${esc(toolStatusLabel(status))}</span>
       </div>
       <div class="tool-body" hidden>
         ${ev.input ? '<pre class="tool-cmd"></pre>' : ""}
@@ -529,8 +618,9 @@ export class EventRenderer {
     this.anchorIfAbove(d, () => {
       const badge = d.querySelector<HTMLElement>(".tool-head .badge");
       if (badge && ev.status) {
-        badge.textContent = ev.status as string;
-        badge.className = `badge st-${ev.status}`;
+        const st = ev.status as string;
+        badge.textContent = toolStatusLabel(st);
+        badge.className = `badge st-${st}`;
       }
       const body = d.querySelector<HTMLElement>(".tool-body")!;
       const pre = d.querySelector<HTMLElement>(".tool-out")!;

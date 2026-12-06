@@ -253,6 +253,8 @@ impl PrVerifier {
                 self.negative_add(key);
                 self.emit(
                     &p,
+                    "pr_skipped_release",
+                    serde_json::json!({ "pr": p.r.display() }),
                     format!(
                         "PR {} skipped — release PR (out of registry)",
                         p.r.display()
@@ -263,6 +265,8 @@ impl PrVerifier {
                 self.negative_add(key);
                 self.emit(
                     &p,
+                    "pr_skipped_missing",
+                    serde_json::json!({ "pr": p.r.display(), "forge": p.r.forge }),
                     format!("PR {} skipped — not found on {}", p.r.display(), p.r.forge),
                 );
             }
@@ -276,7 +280,12 @@ impl PrVerifier {
     /// registre et l'event de confirmation de la session.
     fn apply(&self, p: &PendingRef) {
         match self.prs.detected(&p.sid, &p.r, p.strong) {
-            Ok(true) => self.emit(p, format!("PR detected and registered: {}", p.r.display())),
+            Ok(true) => self.emit(
+                p,
+                "pr_registered",
+                serde_json::json!({ "pr": p.r.display() }),
+                format!("PR detected and registered: {}", p.r.display()),
+            ),
             Ok(false) => {}
             Err(e) => warn!("[{}] prs.detected: {e:#}", p.sid),
         }
@@ -313,6 +322,8 @@ impl PrVerifier {
             );
             self.emit(
                 &p,
+                "pr_failed",
+                serde_json::json!({ "pr": p.r.display() }),
                 format!("PR {} not registered — forge unreachable", p.r.display()),
             );
         }
@@ -321,9 +332,9 @@ impl PrVerifier {
     /// Event journalisé sur la session porteuse si elle est encore
     /// vivante — la traçabilité du verdict (refus compris) est aussi
     /// précieuse que la détection elle-même.
-    fn emit(&self, p: &PendingRef, text: String) {
+    fn emit(&self, p: &PendingRef, code: &str, params: serde_json::Value, text: String) {
         if let Some(s) = p.session.upgrade() {
-            s.emit(EventKind::System { text });
+            s.emit(EventKind::sys(code, params, text));
         }
     }
 
@@ -883,9 +894,11 @@ fn scan_pr_event(
     for r in forges.extract_refs(text) {
         let disp = r.display();
         match verifier.submit(s, sid, r, strong) {
-            Ok(Submit::Applied(true)) => s.emit(EventKind::System {
-                text: format!("PR detected and registered: {disp}"),
-            }),
+            Ok(Submit::Applied(true)) => s.emit(EventKind::sys(
+                "pr_registered",
+                serde_json::json!({ "pr": disp }),
+                format!("PR detected and registered: {disp}"),
+            )),
             Ok(_) => {}
             Err(e) => warn!("[{sid}] prs.detected: {e:#}"),
         }
@@ -897,9 +910,11 @@ fn scan_pr_event(
     for (r, status) in crate::prs::extract_state_refs(text, forges) {
         let disp = r.display();
         match verifier.prs.state_seen(&r, status) {
-            Ok(true) => s.emit(EventKind::System {
-                text: format!("PR {disp} → {status}"),
-            }),
+            Ok(true) => s.emit(EventKind::sys(
+                "pr_state",
+                serde_json::json!({ "pr": disp, "status": status }),
+                format!("PR {disp} → {status}"),
+            )),
             Ok(false) => {}
             Err(e) => warn!("[{sid}] prs.state_seen: {e:#}"),
         }

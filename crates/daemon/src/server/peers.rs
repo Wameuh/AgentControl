@@ -239,12 +239,16 @@ impl Daemon {
         // La création elle-même est tracée dans les deux journaux
         // (le parent voit d'où vient la session, l'enfant qui l'a
         // créée) — distinct de la délégation de tâche ci-dessous.
-        creator.emit(EventKind::System {
-            text: format!("session created: {sid2} «{title}» (agent={agent_id})"),
-        });
-        session2.emit(EventKind::System {
-            text: format!("session created by «{}» ({from})", cm.title),
-        });
+        creator.emit(EventKind::sys(
+            "peer_session_created",
+            serde_json::json!({ "id": sid2, "title": title, "agent": agent_id }),
+            format!("session created: {sid2} «{title}» (agent={agent_id})"),
+        ));
+        session2.emit(EventKind::sys(
+            "peer_created_by",
+            serde_json::json!({ "title": cm.title, "from": from }),
+            format!("session created by «{}» ({from})", cm.title),
+        ));
 
         let mut deliver = FreshDeliver::None;
         if let Some(task) = prompt {
@@ -376,9 +380,11 @@ impl Daemon {
             return Ok(());
         }
         let r: Result<bool> = async {
-            s.emit(EventKind::System {
-                text: "agent relaunched (agent→agent message)".into(),
-            });
+            s.emit(EventKind::sys(
+                "agent_relaunched_peer",
+                serde_json::json!({}),
+                "agent relaunched (agent→agent message)",
+            ));
             self.respawn(&s, true).await?;
             s.send_peer_prompt(&wrapped, steer).await
         }

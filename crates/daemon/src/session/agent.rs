@@ -229,9 +229,11 @@ impl Session {
                         if self.meta_snapshot().state == "asleep" {
                             return Err(anyhow::anyhow!("session went to sleep during spawn"));
                         }
-                        self.emit(EventKind::System {
-                            text: format!("agent exited during init — retry ({last:#})"),
-                        });
+                        self.emit(EventKind::sys(
+                            "agent_init_retry",
+                            serde_json::json!({ "err": format!("{last:#}") }),
+                            format!("agent exited during init — retry ({last:#})"),
+                        ));
                         tokio::time::sleep(std::time::Duration::from_millis(800)).await;
                     }
                 }
@@ -427,9 +429,11 @@ impl Session {
         // « agent started » il peut s'écouler des dizaines de secondes
         // (initialize + session/new) — sans cette ligne le chat semble
         // figé pendant le handshake.
-        self.emit(EventKind::System {
-            text: "agent launched — ACP handshake…".into(),
-        });
+        self.emit(EventKind::sys(
+            "agent_launch",
+            serde_json::json!({}),
+            "agent launched — ACP handshake…",
+        ));
         // ACP handshake : initialize puis session/new|load. Un échec ne
         // doit pas laisser le process vivant — sinon is_alive() ment
         // (agent initialisé mais sans session liée : les envois
@@ -604,22 +608,37 @@ impl Session {
         if self.spawn_gen.load(Ordering::SeqCst) != gen {
             return Ok(false);
         }
-        self.emit(EventKind::System {
-            text: match (resume_native_id.is_some(), fell_back) {
-                (_, true) => "agent respawned (native session lost — fresh context)".into(),
-                (true, false) => {
-                    let n = self.replay_seen.load(Ordering::SeqCst);
-                    if n > 0 {
+        let (code, params, text) = match (resume_native_id.is_some(), fell_back) {
+            (_, true) => (
+                "agent_respawned_fresh",
+                serde_json::json!({}),
+                "agent respawned (native session lost — fresh context)".to_string(),
+            ),
+            (true, false) => {
+                let n = self.replay_seen.load(Ordering::SeqCst);
+                if n > 0 {
+                    (
+                        "agent_respawned",
+                        serde_json::json!({ "n": n, "load": supports_load }),
                         format!(
                             "agent respawned (session/load={supports_load}, resumed — {n} events replayed)"
-                        )
-                    } else {
-                        format!("agent respawned (session/load={supports_load}, resumed)")
-                    }
+                        ),
+                    )
+                } else {
+                    (
+                        "agent_respawned",
+                        serde_json::json!({ "load": supports_load }),
+                        format!("agent respawned (session/load={supports_load}, resumed)"),
+                    )
                 }
-                (false, _) => "agent started".into(),
-            },
-        });
+            }
+            (false, _) => (
+                "agent_started",
+                serde_json::json!({}),
+                "agent started".to_string(),
+            ),
+        };
+        self.emit(EventKind::sys(code, params, text));
         // Config demandée pendant que l'agent était mort : rejouer maintenant
         // (modèle/mode choisis hors-ligne appliqués au resume).
         // Réconciliation post-handshake : la valeur DEMANDÉE (snapshot
@@ -829,12 +848,16 @@ impl Session {
                     if rej.get(k).map(String::as_str) != Some(v) {
                         rej.insert(k.to_string(), v.to_string());
                         drop(rej);
-                        self.emit(EventKind::System {
-                            text: format!(
+                        self.emit(EventKind::sys(
+                            "config_dropped",
+                            serde_json::json!({
+                                "id": k, "value": v, "err": format!("{e:#}"),
+                            }),
+                            format!(
                                 "config {k}={v} dropped — definitive agent refusal \
                                  (value outside announced list): {e:#}"
                             ),
-                        });
+                        ));
                     }
                     PendingSettle::Done
                 } else {
@@ -972,9 +995,11 @@ impl Session {
         drop(at);
         // emit_live : pendant un replay « refill » le contenu est
         // journal-only (#300) mais la progression, elle, reste visible.
-        self.emit_live(EventKind::System {
-            text: format!("very long native session — loading context… {n} events replayed"),
-        });
+        self.emit_live(EventKind::sys(
+            "load_long",
+            serde_json::json!({ "n": n }),
+            format!("very long native session — loading context… {n} events replayed"),
+        ));
     }
 
     /// Abandon du contexte natif demandé (« resume --fresh », bouton
@@ -1050,9 +1075,11 @@ impl Session {
             // le compteur d'updates rejoués (#271) précise l'avancement.
             // emit_live : elle doit passer même en replay « refill »
             // (le contenu, lui, est journal-only — #300).
-            self.emit_live(EventKind::System {
-                text: "resuming the native session — loading context…".into(),
-            });
+            self.emit_live(EventKind::sys(
+                "load_resume",
+                serde_json::json!({}),
+                "resuming the native session — loading context…",
+            ));
             let t0 = std::time::Instant::now();
             let r = self
                 .acp_request_active(
@@ -1080,11 +1107,11 @@ impl Session {
                         "[{}] session/load impossible ({e:#}) — falling back to session/new",
                         meta.id
                     );
-                    self.emit(EventKind::System {
-                        text: format!(
-                            "native session lost ({e}) — agent relaunched on a fresh context"
-                        ),
-                    });
+                    self.emit(EventKind::sys(
+                        "native_lost_fresh",
+                        serde_json::json!({ "err": format!("{e}") }),
+                        format!("native session lost ({e}) — agent relaunched on a fresh context"),
+                    ));
                     info!("[{}] handshake: session/new (repli)…", meta.id);
                     let t0 = std::time::Instant::now();
                     let v = self
@@ -1234,9 +1261,11 @@ impl Session {
             };
             self.set_last_error("other", "agent process exited", count, None);
         }
-        self.emit(EventKind::System {
-            text: "agent process exited".into(),
-        });
+        self.emit(EventKind::sys(
+            "agent_exited",
+            serde_json::json!({}),
+            "agent process exited",
+        ));
     }
 
     pub(super) fn write_line(&self, v: &Value) -> Result<()> {
@@ -1653,6 +1682,18 @@ impl Session {
                 // (#412). Sans hold armé (compact initié par l'agent
                 // lui-même) end_compact est un no-op.
                 if !self.loading_replay.load(Ordering::SeqCst) {
+                    let outcome = if cancelled {
+                        "cancelled"
+                    } else if failed {
+                        "failed"
+                    } else {
+                        "done"
+                    };
+                    self.emit(EventKind::sys(
+                        "compact_agent",
+                        serde_json::json!({ "outcome": outcome }),
+                        text,
+                    ));
                     let reason = if cancelled {
                         "cancelled"
                     } else if failed {
@@ -1660,7 +1701,6 @@ impl Session {
                     } else {
                         "context compacted"
                     };
-                    self.emit(EventKind::System { text });
                     // Seule l'annulation explicite empêche la relance :
                     // un échec laisse repartir « continue your task »
                     // (comme le timeout) — le garde anti-boucle borne
@@ -1863,24 +1903,30 @@ impl Session {
     /// (sinon un nouvel envoi ré-acquerrait le flag pendant que
     /// l'ancienne tâche le libère aussi — double relâchement croisé).
     pub async fn sleep(&self) {
-        self.sleep_inner("session put to sleep — the agent will be relaunched on the next message")
-            .await;
+        self.sleep_inner(
+            "session_asleep",
+            "session put to sleep — the agent will be relaunched on the next message",
+        )
+        .await;
     }
 
     /// Sleep pour l'override catalogue : le relaunch est immédiat
     /// (override → respawn dans la même opération) — le message
     /// « relancé au prochain message » de sleep() serait trompeur.
     pub async fn sleep_for_override(&self) {
-        self.sleep_inner("session suspended — applying catalogue model…")
-            .await;
+        self.sleep_inner(
+            "session_asleep_override",
+            "session suspended — applying catalogue model…",
+        )
+        .await;
     }
 
-    async fn sleep_inner(&self, msg: &'static str) {
+    async fn sleep_inner(&self, code: &'static str, msg: &'static str) {
         self.set_state("asleep");
         self.take_compact_hold();
         self.kill_for_respawn().await;
         self.flush_text();
-        self.emit(EventKind::System { text: msg.into() });
+        self.emit(EventKind::sys(code, serde_json::json!({}), msg));
     }
 
     /// Sort de l'état "asleep" avant un spawn légitime (réveil auto ou

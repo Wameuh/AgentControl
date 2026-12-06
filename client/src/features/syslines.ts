@@ -1,0 +1,277 @@
+// ---------------------------------------------------------------------------
+// Syslines daemon→client : le démon émet un `code` stable + `params` JSON
+// (EventKind::System.code/params) et le client rédige la phrase dans la
+// langue de l'utilisateur — fini l'anglais codé en dur côté démon.
+//   - codes « techniques » (FOLD) : repliés dans UNE ligne « détails »
+//     par run d'events consécutifs (event-renderers.ts) ;
+//   - codes « notables » : sysline classique traduite — erreur,
+//     interruption, contexte perdu, action utilisateur à connaître ;
+//   - sans `code` (vieux démon, notice ACP…) : texte brut affiché tel quel.
+// ---------------------------------------------------------------------------
+
+import { getLang, t, type Key } from "../i18n";
+import type { AcEvent } from "../core/types";
+
+type Params = Record<string, unknown>;
+
+function paramsOf(ev: AcEvent): Params {
+  const p = ev.params;
+  return p && typeof p === "object" && !Array.isArray(p) ? (p as Params) : {};
+}
+
+function str(p: Params, k: string): string {
+  const v = p[k];
+  return v == null ? "" : String(v);
+}
+
+function num(p: Params, k: string): number {
+  const v = p[k];
+  return typeof v === "number" ? v : Number(v) || 0;
+}
+
+/** Formatage localisé des compteurs (« 11 729 » en fr). */
+function fmt(n: number): string {
+  try {
+    return new Intl.NumberFormat(getLang()).format(n);
+  } catch {
+    return String(n);
+  }
+}
+
+/** « 184 000 / 200 000 tokens » — variante sans taille connue. */
+function usageText(p: Params): string {
+  const used = fmt(num(p, "used"));
+  const size = num(p, "size");
+  return size > 0
+    ? t("sys_usage_full", { used, size: fmt(size) })
+    : t("sys_usage_part", { used });
+}
+
+/** Libellé du seuil compact effectif (compact_policy) — reconstruit
+ *  depuis les champs structurés plutôt que le fragment anglais du
+ *  démon (describe_policy). */
+function policyText(p: Params): string {
+  if (p.enabled !== true) return t("sys_pol_disabled");
+  const parts: string[] = [];
+  const tok = p.at_tokens;
+  const pct = p.at_pct;
+  if (typeof tok === "number" && tok > 0) {
+    parts.push(t("sys_pol_tokens", { n: fmt(tok) }));
+  }
+  if (typeof pct === "number" && pct > 0) {
+    parts.push(t("sys_pol_pct", { n: fmt(Math.round(pct * 100)) }));
+  }
+  if (!parts.length) return t("sys_pol_inert");
+  return parts.join(` ${t("sys_pol_or")} `);
+}
+
+/** Issue d'un compact initié par l'agent (compaction_update ACP). */
+const COMPACT_OUTCOME: Record<string, Key> = {
+  done: "sys_compact_agent_done",
+  failed: "sys_compact_agent_failed",
+  cancelled: "sys_compact_agent_cancelled",
+};
+
+/** Raison de fin de compact (end_compact / /compact manuel). */
+const COMPACT_REASON: Record<string, Key> = {
+  "context compacted": "sys_reason_compacted",
+  cancelled: "sys_reason_cancelled",
+  "compaction failed": "sys_reason_failed",
+  "command failed": "sys_reason_cmd_failed",
+};
+
+/** Traduit `sys_<code>` avec interpolation des params. Les clés à
+ *  variante (sous-états) sont résolues ici ; un code inconnu retombe
+ *  sur le texte de repli du démon (`ev.text`). */
+export function sysLineText(ev: AcEvent): string {
+  const code = typeof ev.code === "string" ? ev.code : "";
+  const p = paramsOf(ev);
+  const T = (k: Key, vars?: Record<string, string | number>) => t(k, vars);
+  switch (code) {
+    // ---- codes à variante -------------------------------------------------
+    case "agent_respawned": {
+      const n = num(p, "n");
+      return n > 0
+        ? T("sys_agent_respawned_n", { n: fmt(n) })
+        : T("sys_agent_respawned");
+    }
+    case "watchdog_silence": {
+      const secs = fmt(num(p, "secs"));
+      return num(p, "tools") > 0
+        ? T("sys_watchdog_silence_tools", { secs, tools: fmt(num(p, "tools")) })
+        : T("sys_watchdog_silence", { secs });
+    }
+    case "compact_agent": {
+      const k = COMPACT_OUTCOME[str(p, "outcome")] ?? "sys_compact_agent_done";
+      return T(k);
+    }
+    case "compact_done": {
+      const reason = str(p, "reason");
+      const rk = COMPACT_REASON[reason];
+      return rk
+        ? T("sys_compact_done", { reason: T(rk) })
+        : T("sys_compact_done_raw", { reason });
+    }
+    case "catalogue_model":
+      return p.busy === true
+        ? T("sys_catalogue_model_busy", { model: str(p, "model") })
+        : T("sys_catalogue_model", { model: str(p, "model") });
+    case "model_applied":
+      return p.wanted
+        ? T("sys_model_applied_resolved", {
+            applied: str(p, "applied"),
+            wanted: str(p, "wanted"),
+          })
+        : T("sys_model_applied", { applied: str(p, "applied") });
+    // ---- codes paramétrés simples ----------------------------------------
+    case "agent_init_retry":
+      return T("sys_agent_init_retry", { err: str(p, "err") });
+    case "config_dropped":
+      return T("sys_config_dropped", {
+        id: str(p, "id"), value: str(p, "value"), err: str(p, "err"),
+      });
+    case "opt_stored":
+      return T("sys_opt_stored", { id: str(p, "id"), value: str(p, "value") });
+    case "opt_not_reasserted":
+      return T("sys_opt_not_reasserted", {
+        id: str(p, "id"), value: str(p, "value"), err: str(p, "err"),
+      });
+    case "opt_not_applied":
+      return T("sys_opt_not_applied", {
+        id: str(p, "id"), want: str(p, "want"), err: str(p, "err"),
+      });
+    case "model_ambiguous":
+      return T("sys_model_ambiguous", {
+        want: str(p, "want"), candidates: str(p, "candidates"),
+      });
+    case "model_absent":
+      return T("sys_model_absent", {
+        want: str(p, "want"), values: str(p, "values"),
+      });
+    case "compact_policy":
+      return T("sys_compact_policy", {
+        key: str(p, "key"), value: str(p, "value"), threshold: policyText(p),
+      });
+    case "compact_threshold":
+    case "compact_threshold_off":
+    case "compact_unsupported":
+      return T(`sys_${code}` as Key, { usage: usageText(p) });
+    case "compact_suspended":
+      return T("sys_compact_suspended", { n: fmt(num(p, "n")) });
+    case "turn_no_output":
+      return T("sys_turn_no_output", { reason: str(p, "reason") });
+    case "turn_ended":
+      return T("sys_turn_ended", { reason: str(p, "reason") });
+    case "queue_cancelled":
+      return T("sys_queue_cancelled", { n: fmt(num(p, "n")) });
+    case "fork_done":
+      return T("sys_fork_done", { sid: str(p, "sid") });
+    case "fork_failed":
+    case "fork_source_lost":
+      return T(`sys_${code}` as Key, { err: str(p, "err") });
+    case "model_replay":
+      return T("sys_model_replay", {
+        sid: str(p, "sid"), model: str(p, "model"),
+      });
+    case "event_omitted":
+      return T("sys_event_omitted", {
+        size: fmt(num(p, "size")), budget: fmt(num(p, "budget")),
+      });
+    case "pr_skipped_release":
+      return T("sys_pr_skipped_release", { pr: str(p, "pr") });
+    case "pr_skipped_missing":
+      return T("sys_pr_skipped_missing", {
+        pr: str(p, "pr"), forge: str(p, "forge"),
+      });
+    case "pr_registered":
+      return T("sys_pr_registered", { pr: str(p, "pr") });
+    case "pr_state":
+      return T("sys_pr_state", { pr: str(p, "pr"), status: str(p, "status") });
+    case "pr_failed":
+      return T("sys_pr_failed", { pr: str(p, "pr") });
+    case "peer_session_created":
+      return T("sys_peer_session_created", {
+        id: str(p, "id"), title: str(p, "title"), agent: str(p, "agent"),
+      });
+    case "peer_created_by":
+      return T("sys_peer_created_by", {
+        title: str(p, "title"), from: str(p, "from"),
+      });
+    case "svc_session_created":
+      return T("sys_svc_session_created", { origin: str(p, "origin") });
+    case "advisor_set":
+      return T("sys_advisor_set", { advisor: str(p, "advisor") });
+    case "native_lost_fresh":
+      return T("sys_native_lost_fresh", { err: str(p, "err") });
+    case "err_rate_limit":
+    case "err_quota":
+    case "err_other":
+      return T(`sys_${code}` as Key, { kind: str(p, "kind"), msg: str(p, "msg") });
+    case "steer_refused":
+    case "steer_requeued":
+      return T(`sys_${code}` as Key, { err: str(p, "err") });
+    default:
+      break;
+  }
+  // Codes sans paramètre : la clé sys_<code> suffit.
+  const k = `sys_${code}` as Key;
+  const s = t(k);
+  return s === k ? "" : s;
+}
+
+/** Codes « notables » : err, interruption, contexte perdu, actions
+ *  utilisateur — sysline classique. Tout AUTRE code connu est technique
+ *  et rejoint le run replié. Un code inconnu (démon plus récent) est
+ *  traité comme notable : mieux vaut une ligne de trop qu'une alerte
+ *  cachée. */
+const NOTABLE = new Set([
+  "agent_exited",
+  "agent_respawned_fresh",
+  "native_lost_fresh",
+  "ctx_fresh_restart",
+  "context_cleared",
+  "rebound_reloaded",
+  "compact_agent",
+  "compact_done",
+  "compact_failed",
+  "compact_interrupted",
+  "compact_suspended",
+  "err_rate_limit",
+  "err_quota",
+  "err_other",
+  "fork_failed",
+  "fork_source_lost",
+  "wake_interrupted",
+  "daemon_restarted",
+  "pr_registered",
+  "pr_state",
+  "pr_failed",
+  "peer_session_created",
+  "peer_created_by",
+  "svc_session_created",
+  "catalogue_model",
+  "advisor_set",
+  "model_applied",
+  "session_asleep",
+  "session_asleep_override",
+  "queued_turn_end",
+  "queued_compact",
+  "queued_rate_limit",
+  "steer_sent",
+  "steer_refused",
+  "steer_requeued",
+  "queue_cancelled",
+]);
+
+/** Vrai si l'event est une sysline technique à replier dans le run. */
+export function sysFoldable(ev: AcEvent): boolean {
+  if (ev.type !== "system" || typeof ev.code !== "string") return false;
+  return !NOTABLE.has(ev.code);
+}
+
+/** Texte traduit d'une sysline à afficher — code connu → i18n, sinon
+ *  le texte de repli du démon (vieux client lit `text`, pas de code). */
+export function sysDisplayText(ev: AcEvent): string {
+  const s = sysLineText(ev);
+  return s || String(ev.text ?? "");
+}
