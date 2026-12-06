@@ -27,6 +27,7 @@ export const de: Record<Key, string> = {
   input_ph: "Nachricht… (Eingabe = senden, Alt+Eingabe = mitten im Turn einfügen, {mod}+Eingabe = erzwingen, / = Befehle)",
   input_ph_steer: "Nachricht… (Eingabe = steer mitten im Turn, Alt+Eingabe = Warteschlange, {mod}+Eingabe = erzwingen, / = Befehle)",
   input_ph_mobile: "Nachricht an den Agenten…",
+  input_ph_none: "Sitzung öffnen, um dem Agenten zu schreiben",
   input_expand: "Eingabe erweitern", input_collapse: "Eingabe einklappen",
   steer_title: "Nach dem aktuellen Tool-Aufruf einfügen — agentenabhängig",
   queue_title: "Einreihen — gesendet, wenn der Agent frei ist",

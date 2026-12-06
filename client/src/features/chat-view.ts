@@ -34,7 +34,7 @@ import { sessionBypass } from "./bypass";
 import { costFor, ensureCosts } from "./modelcosts";
 import { notifications } from "./notifications";
 import { catalogFor, ensureCatalog } from "./modelcatalog";
-import { sessionStateLabel } from "./status";
+import { sessionDisplayTitle, sessionStateLabel } from "./status";
 import type { EventRenderer, SysRun } from "./event-renderers";
 import { probeDomFlush, telemetryActive } from "./telemetry";
 import { TailCache } from "./tail-cache";
@@ -903,7 +903,7 @@ export class ChatView {
    *  crash qui avorterait open() en plein milieu. */
   setChatTitle() {
     const tl = document.getElementById("chat-title");
-    if (tl && app.current) tl.textContent = `${app.current.title} — ${app.current.agent}`;
+    if (tl && app.current) tl.textContent = `${sessionDisplayTitle(app.current)} — ${app.current.agent}`;
     this.deps.afterHeader();
   }
 

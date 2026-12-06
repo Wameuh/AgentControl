@@ -73,6 +73,20 @@ export function sessionStateLabel(state: string): string {
   return k ? t(k) : state;
 }
 
+/** Titre affiché d'une session : le défaut historique « session »
+ *  (meta.json écrite avant que le démon dérive le titre du prompt ou
+ *  du cwd — ou titre réellement choisi ainsi) est remplacé par le
+ *  nom du dossier de travail : trois lignes « session » ne se
+ *  distinguaient pas en sidebar (#437). Un titre explicite — même
+ *  « session » voulu — reste raw côté démon ; l'heuristique ne vise
+ *  que l'affichage. */
+export function sessionDisplayTitle(s: SessionMeta): string {
+  const raw = (s.title ?? "").trim();
+  if (raw && raw !== "session") return raw;
+  const base = (s.cwd ?? "").split(/[\\/]/).filter(Boolean).pop();
+  return base || raw || "session";
+}
+
 /** Classe `st-*` whitelistée pour l'attribut class : un état arbitraire
  *  (jamais prévu côté démon, mais la confiance n'est pas un filtre)
  *  retombe sur "dead" plutôt que d'être interpolé brut. */

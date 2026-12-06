@@ -26,6 +26,7 @@ export const fr: Record<Key, string> = {
   input_ph: "Message… (Entrée = envoyer, Alt+Entrée = injecter, {mod}+Entrée = forcer, / = cmds)",
   input_ph_steer: "Message… (Entrée = steer, Alt+Entrée = file, {mod}+Entrée = forcer, / = cmds)",
   input_ph_mobile: "Message à l'agent…",
+  input_ph_none: "Ouvrez une session pour écrire à un agent",
   input_expand: "Agrandir la saisie", input_collapse: "Réduire la saisie",
   steer_title: "Injecter après l'outil en cours — selon l'agent",
   queue_title: "Mettre en file — envoyé quand l'agent est libre",

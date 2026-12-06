@@ -194,7 +194,9 @@ impl Daemon {
         let meta = SessionMeta {
             id: proto::new_id("s"),
             agent: agent.clone(),
-            title: title.unwrap_or_else(|| "session".into()),
+            title: title
+                .filter(|t| !t.trim().is_empty())
+                .unwrap_or_else(|| default_session_title(prompt.as_deref(), &cwd)),
             cwd,
             reported_cwd: None,
             created_at: proto::now_iso(),
@@ -2265,6 +2267,32 @@ fn cap_long_strings(v: &mut Value, max: usize) {
         }
         _ => {}
     }
+}
+
+/// Titre par défaut d'une session créée sans titre explicite (#437) :
+/// 1re ligne du prompt initial quand il existe (service/CLI — même
+/// règle que h_peer_spawn), sinon le nom du dossier de travail.
+/// « session » ×N était illisible en sidebar ; le repli final ne sert
+/// que pour un cwd sans composant de nom (ex. "/").
+fn default_session_title(prompt: Option<&str>, cwd: &str) -> String {
+    if let Some(p) = prompt {
+        let t: String = p
+            .lines()
+            .next()
+            .unwrap_or("")
+            .trim()
+            .chars()
+            .take(48)
+            .collect();
+        if !t.is_empty() {
+            return t;
+        }
+    }
+    std::path::Path::new(cwd)
+        .file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+        .filter(|n| !n.is_empty())
+        .unwrap_or_else(|| "session".into())
 }
 
 /// Méta réduite aux scalaires — garde-fou par entrée (#421) : même

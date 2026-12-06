@@ -27,6 +27,7 @@ export const es: Record<Key, string> = {
   input_ph: "Mensaje… (Intro = enviar, Alt+Intro = inyectar en el turno, {mod}+Intro = forzar, / = cmds)",
   input_ph_steer: "Mensaje… (Intro = steer en el turno, Alt+Intro = cola, {mod}+Intro = forzar, / = cmds)",
   input_ph_mobile: "Mensaje al agente…",
+  input_ph_none: "Abre una sesión para escribir al agente",
   input_expand: "Ampliar la entrada", input_collapse: "Reducir la entrada",
   steer_title: "Inyectar tras la llamada de herramienta en curso — depende del agente",
   queue_title: "Encolar — se envía cuando el agente esté libre",

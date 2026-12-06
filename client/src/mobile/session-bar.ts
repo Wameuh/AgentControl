@@ -12,7 +12,7 @@ import { isAndroid } from "../core/chrome";
 import { icon } from "../ui/icons";
 import { nav } from "../ui/nav";
 import { t } from "../i18n";
-import { dotCls, dotIcon } from "../features/status";
+import { dotCls, dotIcon, sessionDisplayTitle } from "../features/status";
 import { sessionBypass } from "../features/bypass";
 import { joinModel } from "../features/modelbar";
 import { refreshSessionSheet } from "./session-sheet";
@@ -58,7 +58,7 @@ export function renderSessionBar() {
     gem.innerHTML = dotIcon(st, s.last_error);
   }
   gem.classList.toggle("spin", st === "working" || st === "compacting");
-  $("m-sbar-name").textContent = s.title;
+  $("m-sbar-name").textContent = sessionDisplayTitle(s);
   // « agent · modèle » + jauge contexte + état terminal — sous-titre
   // relu depuis le DOM du header masqué (même source d'information).
   const sub = [`${s.agent}`];

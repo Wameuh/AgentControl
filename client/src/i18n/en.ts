@@ -24,6 +24,7 @@ export const en = {
   input_ph: "Message… (Enter = send, Alt+Enter = inject mid-turn, {mod}+Enter = force, / = cmds)",
   input_ph_steer: "Message… (Enter = steer mid-turn, Alt+Enter = queue, {mod}+Enter = force, / = cmds)",
   input_ph_mobile: "Message to the agent…",
+  input_ph_none: "Open a session to message an agent",
   input_expand: "Expand input", input_collapse: "Collapse input",
   steer_title: "Inject after the current tool call — agent-dependent",
   queue_title: "Queue — sent when the agent is free",

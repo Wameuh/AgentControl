@@ -242,3 +242,21 @@ fn model_announced_distingue_extra_de_l_annonce_reelle() {
     // Hors de toute liste → pas annoncé.
     assert!(!model_announced(&m, &extras, "n-importe-quoi"));
 }
+
+/// `default_session_title` (#437) : 1re ligne du prompt prioritaire,
+/// sinon le dossier de travail, « session » en dernier repli.
+#[test]
+fn default_session_title_derives_prompt_then_cwd() {
+    // Prompt présent → sa 1re ligne, trim + bornée à 48 chars.
+    assert_eq!(
+        default_session_title(Some("fix login bug\n\ndetails…"), "/repo"),
+        "fix login bug"
+    );
+    let long = "x".repeat(80);
+    assert_eq!(default_session_title(Some(&long), "/repo").len(), 48);
+    // Prompt vide/blanc → repli cwd (basename, slash final ignoré).
+    assert_eq!(default_session_title(Some("  \n suite"), "/w/AgentControl/"), "AgentControl");
+    assert_eq!(default_session_title(None, "/home/dev/worktrees/ac-foo"), "ac-foo");
+    // cwd sans composant de nom → « session ».
+    assert_eq!(default_session_title(None, "/"), "session");
+}
