@@ -513,10 +513,14 @@ impl Session {
     pub(super) fn note_config_timeline(&self) {
         // Instantané effectif : meta.model/meta.mode font foi pour les
         // clés canoniques « model »/« mode » (uid catalogue, agents sans
-        // config_options, valeurs hors options ACP) ; les autres options
-        // via current_value. Les options id/catégorie model|mode sont
-        // couvertes par les clés canoniques — on ne garde que leur nom
-        // affiché.
+        // config_options, valeurs hors options ACP). Model canonicalise
+        // sur id OU catégorie — meta.model est synchronisé pour tout
+        // config_id modelish (config_is_model, chemin push). Mode se
+        // limite à l'id littéral : meta.mode n'a pas d'équivalent
+        // modelish, une option category=mode/id autre garderait une
+        // valeur que la clé canonique ne refléterait jamais — elle est
+        // suivie sous son propre id. Leur nom affiché est conservé
+        // comme label de la clé canonique.
         let (cur, labels) = {
             let m = self.meta.lock().unwrap();
             let mut cur = std::collections::BTreeMap::new();
@@ -524,7 +528,7 @@ impl Session {
             for o in &m.config_options {
                 let canon = if o.id == "model" || o.category == "model" {
                     Some("model")
-                } else if o.id == "mode" || o.category == "mode" {
+                } else if o.id == "mode" {
                     Some("mode")
                 } else {
                     None

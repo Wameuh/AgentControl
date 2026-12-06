@@ -1321,25 +1321,37 @@ fn config_timeline_diffs() {
                 current_value: "low".into(),
                 ..Default::default()
             },
+            // Alias category=mode/id autre : meta.mode ne le
+            // synchronise pas — il doit rester visible sous son id.
+            proto::ConfigOption {
+                id: "mode_alias".into(),
+                category: "mode".into(),
+                name: "Mode alias".into(),
+                current_value: "subtle".into(),
+                ..Default::default()
+            },
         ];
     }
     s.note_config_timeline();
-    // Clés canoniques triées : mode, model (label de l'option), puis
-    // l'option tierce — toutes sans `old` (premières occurrences).
+    // Clés triées : mode, mode_alias (« _ » < « l »), model (label de
+    // l'option), puis l'option tierce — sans `old` (1res occurrences).
     let evs = events(&dir);
-    assert_eq!(evs.len(), 3, "{evs:?}");
+    assert_eq!(evs.len(), 4, "{evs:?}");
     assert_eq!(evs[0]["id"], "mode");
     assert_eq!(evs[0]["new"], "plan");
     assert!(evs[0].get("old").is_none());
-    assert_eq!(evs[1]["id"], "model");
-    assert_eq!(evs[1]["new"], "alpha");
-    assert_eq!(evs[1]["label"], "Model");
-    assert_eq!(evs[2]["id"], "thought_level");
-    assert_eq!(evs[2]["new"], "low");
-    assert_eq!(evs[2]["label"], "Effort");
+    assert_eq!(evs[1]["id"], "mode_alias");
+    assert_eq!(evs[1]["new"], "subtle");
+    assert_eq!(evs[1]["label"], "Mode alias");
+    assert_eq!(evs[2]["id"], "model");
+    assert_eq!(evs[2]["new"], "alpha");
+    assert_eq!(evs[2]["label"], "Model");
+    assert_eq!(evs[3]["id"], "thought_level");
+    assert_eq!(evs[3]["new"], "low");
+    assert_eq!(evs[3]["label"], "Effort");
     // Re-pass à l'identique : aucun doublon.
     s.note_config_timeline();
-    assert_eq!(events(&dir).len(), 3);
+    assert_eq!(events(&dir).len(), 4);
     // Changement partiel : model + effort bougent, mode reste.
     {
         let mut m = s.meta.lock().unwrap();
@@ -1354,20 +1366,20 @@ fn config_timeline_diffs() {
     }
     s.note_config_timeline();
     let evs = events(&dir);
-    assert_eq!(evs.len(), 5, "{evs:?}");
-    assert_eq!(evs[3]["id"], "model");
-    assert_eq!(evs[3]["old"], "alpha");
-    assert_eq!(evs[3]["new"], "beta");
-    assert_eq!(evs[4]["id"], "thought_level");
-    assert_eq!(evs[4]["old"], "low");
-    assert_eq!(evs[4]["new"], "high");
+    assert_eq!(evs.len(), 6, "{evs:?}");
+    assert_eq!(evs[4]["id"], "model");
+    assert_eq!(evs[4]["old"], "alpha");
+    assert_eq!(evs[4]["new"], "beta");
+    assert_eq!(evs[5]["id"], "thought_level");
+    assert_eq!(evs[5]["old"], "low");
+    assert_eq!(evs[5]["new"], "high");
     // set_model_meta (voie catalogue) : même funnel, uid catalogue
     // journalisé tel quel.
     s.set_model_meta(Some("catalogue-uid".into()), Some("catalogue".into()));
     let evs = events(&dir);
-    assert_eq!(evs.len(), 6, "{evs:?}");
-    assert_eq!(evs[5]["id"], "model");
-    assert_eq!(evs[5]["old"], "beta");
-    assert_eq!(evs[5]["new"], "catalogue-uid");
+    assert_eq!(evs.len(), 7, "{evs:?}");
+    assert_eq!(evs[6]["id"], "model");
+    assert_eq!(evs[6]["old"], "beta");
+    assert_eq!(evs[6]["new"], "catalogue-uid");
     let _ = std::fs::remove_dir_all(&dir);
 }
