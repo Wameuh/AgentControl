@@ -581,6 +581,8 @@ export const de: Record<Key, string> = {
   sys_advisor_set: "Advisor → {advisor}",
   sys_model_applied: "Modell → {applied}",
   sys_model_applied_resolved: "Modell → {applied} (aufgelöst aus «{wanted}»)",
+  sys_config_changed: "{id} → {new}",
+  sys_config_changed_old: "{id}: {old} → {new}",
   sys_session_asleep: "Sitzung in den Ruhezustand versetzt — der Agent wird bei der nächsten Nachricht neu gestartet",
   sys_session_asleep_override: "Sitzung pausiert — Katalogmodell wird angewendet…",
   sys_queued_turn_end: "Nachricht in der Warteschlange — wird am Ende des Durchlaufs gesendet",

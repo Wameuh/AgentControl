@@ -123,6 +123,17 @@ export function sysLineText(ev: AcEvent): string {
             wanted: str(p, "wanted"),
           })
         : T("sys_model_applied", { applied: str(p, "applied") });
+    case "config_changed": {
+      // Timeline des changements de config (#447) : `old` absent =
+      // valeur effective initiale (première occurrence après spawn).
+      const id = str(p, "label") || str(p, "id");
+      const hasOld = p.old !== undefined && p.old !== null;
+      return hasOld
+        ? T("sys_config_changed_old", {
+            id, old: str(p, "old"), new: str(p, "new"),
+          })
+        : T("sys_config_changed", { id, new: str(p, "new") });
+    }
     // ---- codes paramétrés simples ----------------------------------------
     case "agent_init_retry":
       return T("sys_agent_init_retry", { err: str(p, "err") });

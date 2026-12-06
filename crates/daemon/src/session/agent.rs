@@ -163,6 +163,11 @@ impl Session {
             // tardive) — toutes les clés, ordre model → mode →
             // options, puis re-affirmation des options par-modèle.
             self.settle_spawn_window_config(cfg_gen0_spawn).await;
+            // Timeline config (#447) : une passe post-settle émet les
+            // valeurs effectives initiales (annonce handshake) et les
+            // diffs accumulés pendant le rejeu pending_config — les
+            // push intermédiaires ont déjà émis les leurs.
+            self.note_config_timeline();
         }
         self.spawning.store(false, Ordering::SeqCst);
         // Drain post-spawn ici, flag retombé : lancé depuis
@@ -844,6 +849,7 @@ impl Session {
                         }
                     }
                     self.save_meta();
+                    self.note_config_timeline();
                     let mut rej = self.config_rejected.lock().unwrap();
                     if rej.get(k).map(String::as_str) != Some(v) {
                         rej.insert(k.to_string(), v.to_string());
@@ -1545,6 +1551,18 @@ impl Session {
                         m.mode = Some(mode.clone());
                         drop(m);
                         self.save_meta();
+                        // mode_changed est déjà journalisé par l'event
+                        // lui-même — pré-enregistrer la valeur pour que
+                        // la passe n'émette que l'écart des AUTRES clés
+                        // (#447 ; sinon chaque current_mode_update
+                        // produirait deux lignes « mode »).
+                        self.config_timeline
+                            .lock()
+                            .unwrap()
+                            .insert("mode".into(), mode.clone());
+                        if !replaying {
+                            self.note_config_timeline();
+                        }
                     }
                     EventKind::CommandsAvailable { commands } => {
                         {
@@ -1587,6 +1605,12 @@ impl Session {
                         // Le cache profil suit le flux live — addition,
                         // pas remplacement (le probe reste la voie refresh).
                         self.caps.update_options(&agent, options);
+                        // Timeline config : l'annonce peut porter des
+                        // current_value différents (clamps, options
+                        // par-modèle) — seuls les écarts sont émis (#447).
+                        if !replaying {
+                            self.note_config_timeline();
+                        }
                     }
                     EventKind::UsageUpdate { used, size, .. } => {
                         let mut m = self.meta.lock().unwrap();
