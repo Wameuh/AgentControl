@@ -68,6 +68,9 @@ impl Daemon {
             // Idem pour ReqKind::ModelCosts (suffixes de prix
             // des selects de modèles — costs.rs).
             "model_costs": true,
+            // Idem pour ReqKind::UsageStats (stats d'usage par jour —
+            // usage.rs, #448).
+            "usage_stats": true,
             // Idem pour les capacités par profil agent : champ
             // `caps` de list_agents + RPC refresh_agent_caps
             // (bouton refresh mode/modèle du header).

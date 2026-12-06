@@ -461,6 +461,10 @@ pub struct Daemon {
     /// Coûts catalogue des modèles par profil agent (costs.rs) —
     /// sondes `devin models`… avec cache TTL, servis par ModelCosts.
     pub model_costs: CostCache,
+    /// Agrégats d'usage par jour (usage.rs, #448) — scan incrémental
+    /// des journaux + store persisté `usage_stats.json`, servi par
+    /// ReqKind::UsageStats.
+    pub usage: crate::usage::UsageStore,
     /// Catalogues complets par profil (`catalogue_cmd`) — sert les
     /// variantes hors annonce ACP via ReqKind::ModelCatalog et
     /// alimente les listes dynamiques orchestrateur (dyn_choices).
@@ -611,6 +615,7 @@ impl Daemon {
             host_sys: std::sync::Mutex::new(sysinfo::System::new()),
             slot_lock: tokio::sync::Mutex::new(()),
             model_costs: CostCache::default(),
+            usage: crate::usage::UsageStore::open(&root),
             catalogues,
             provision_skills,
             tcp_token: watch::channel(tcp_token).0,
@@ -1362,6 +1367,11 @@ impl Daemon {
             ReqKind::OrchestratorConfig { patch } => self.h_orch_config(patch).await,
             ReqKind::ManagerSpawn { repo } => self.h_manager_spawn(&repo).await,
             ReqKind::BacklogMetrics { window } => self.h_backlog_metrics(window).await,
+            ReqKind::UsageStats {
+                days,
+                before,
+                limit,
+            } => self.h_usage_stats(days, before, limit).await,
             ReqKind::Subscribe { session, after_seq } => self.h_subscribe(session, after_seq).await,
             ReqKind::ReviewReport {
                 session,
@@ -2434,6 +2444,25 @@ pub async fn janitor(daemon: Arc<Daemon>) {
                 Err(e) => warn!("purge blobs {}: {e}", s.meta_snapshot().id),
                 _ => {}
             }
+        }
+        // Stats d'usage (#448) : delta-scan des journaux — le curseur
+        // incrémental rend cette passe marginale ; les agrégats
+        // persistent au-delà de la purge des sessions ci-dessous.
+        {
+            let targets: Vec<crate::usage::ScanTarget> = sessions
+                .iter()
+                .map(|s| {
+                    let m = s.meta_snapshot();
+                    (
+                        m.id.clone(),
+                        s.dir.clone(),
+                        m.agent.clone(),
+                        m.model.clone(),
+                    )
+                })
+                .collect();
+            let u = daemon.usage.clone();
+            let _ = tokio::task::spawn_blocking(move || u.scan_targets(&targets)).await;
         }
         // Purge des sessions inactives (opt-in via purge_days)
         if r.purge_days > 0 {

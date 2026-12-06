@@ -12,12 +12,15 @@ import type { SheetItem } from "../ui/nav";
  *  masqués sur mobile. `compsCapable` est injecté (ComponentsPanel). */
 export function appMenuItems(
   compsCapable: () => boolean,
+  statsCapable: () => boolean,
   openUpdates: () => void,
 ): SheetItem[] {
   const items: SheetItem[] = [
     { icon: "map", label: t("map_title"), fn: () => $("tb-map").click() },
     { icon: "scroll", label: t("logs"), fn: () => $("tb-logs").click() },
   ];
+  if (statsCapable())
+    items.push({ icon: "activity", label: t("stats_title"), fn: () => $("tb-stats").click() });
   if (compsCapable())
     items.push({ icon: "tool", label: t("comp_h"), fn: () => $("tb-components").click() });
   items.push(

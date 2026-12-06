@@ -24,6 +24,8 @@ interface MenuItem {
 
 export interface OptionsMenuDeps {
   compsCapable: () => boolean;
+  /** Stats d'usage par jour connues du démon lié (usage_stats). */
+  statsCapable: () => boolean;
   /** Connexion liée (libellé d'hôte du groupe serveur), null = aucune. */
   connKey: () => string | null;
   openSettings: () => void;
@@ -94,6 +96,9 @@ export class OptionsMenu {
         { label: t("comp_h"), icon: "tool", hint: host, fn: () => void this.run(d.openComponents) },
         { label: t("orch_h"), icon: "users", fn: () => void this.run(d.openOrchestrator) },
       );
+    }
+    if (d.statsCapable()) {
+      out.push({ label: t("stats_title"), icon: "activity", fn: () => void this.run(() => $("tb-stats").click()) });
     }
     out.push(
       { label: t("logs"), icon: "scroll", hint: `${MOD} ⇧ L`, kbd: true, fn: () => void this.run(() => $("tb-logs").click()) },

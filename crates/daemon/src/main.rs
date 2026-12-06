@@ -16,6 +16,7 @@ mod session;
 mod skills;
 mod term;
 mod tui;
+mod usage;
 mod web;
 
 use anyhow::{Context, Result};
@@ -617,6 +618,9 @@ async fn serve(root: &std::path::Path) -> Result<()> {
     tokio::spawn(async move { server::janitor(d2).await });
     let d4 = daemon.clone();
     tokio::spawn(async move { server::watchdog(d4).await });
+    // Backfill stats d'usage (#448) : premier scan de tous les
+    // journaux en chunks bornés — après le bind, sans bloquer le boot.
+    daemon.usage_backfill();
 
     // Composants managés : orphelins d'un crash éventuel, autostarts et
     // boucle de sondes — après le bind des listeners : l'env injectée
