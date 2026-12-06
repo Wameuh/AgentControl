@@ -2415,6 +2415,27 @@ pub async fn janitor(daemon: Arc<Daemon>) {
     loop {
         tokio::time::sleep(interval).await;
         let sessions: Vec<Arc<Session>> = daemon.sessions.read().await.values().cloned().collect();
+        // Stats d'usage (#448) : delta-scan AVANT la compaction — des
+        // events compactés entre deux scans seraient perdus (le
+        // curseur a dépassé leur offset). Coût marginal grâce au
+        // curseur incrémental ; les agrégats persistent au-delà de
+        // la purge des sessions ci-dessous.
+        {
+            let targets: Vec<crate::usage::ScanTarget> = sessions
+                .iter()
+                .map(|s| {
+                    let m = s.meta_snapshot();
+                    (
+                        m.id.clone(),
+                        s.dir.clone(),
+                        m.agent.clone(),
+                        m.model.clone(),
+                    )
+                })
+                .collect();
+            let u = daemon.usage.clone();
+            let _ = tokio::task::spawn_blocking(move || u.scan_targets(&targets)).await;
+        }
         for s in &sessions {
             // Compaction = réécriture complète du journal + rebuild de
             // l'index : I/O disque synchrone, potentiellement des
@@ -2444,25 +2465,6 @@ pub async fn janitor(daemon: Arc<Daemon>) {
                 Err(e) => warn!("purge blobs {}: {e}", s.meta_snapshot().id),
                 _ => {}
             }
-        }
-        // Stats d'usage (#448) : delta-scan des journaux — le curseur
-        // incrémental rend cette passe marginale ; les agrégats
-        // persistent au-delà de la purge des sessions ci-dessous.
-        {
-            let targets: Vec<crate::usage::ScanTarget> = sessions
-                .iter()
-                .map(|s| {
-                    let m = s.meta_snapshot();
-                    (
-                        m.id.clone(),
-                        s.dir.clone(),
-                        m.agent.clone(),
-                        m.model.clone(),
-                    )
-                })
-                .collect();
-            let u = daemon.usage.clone();
-            let _ = tokio::task::spawn_blocking(move || u.scan_targets(&targets)).await;
         }
         // Purge des sessions inactives (opt-in via purge_days)
         if r.purge_days > 0 {

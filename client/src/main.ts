@@ -373,7 +373,7 @@ settings.serverLinks = () =>
     : [];
 const optionsMenu = new OptionsMenu({
   compsCapable: () => comps.capable(),
-  statsCapable: () => statsPanel.capable(conns.knownConns()[0] ?? "default"),
+  statsCapable: () => statsPanel.capable(app.current?.conn ?? conns.knownConns()[0] ?? "default"),
   connKey: () => conns.knownConns()[0] ?? null,
   openSettings: () => settings.open(),
   openComponents: () => comps.open(),
@@ -569,7 +569,7 @@ $("about-updates").onclick = () => {
 // Menus ⋮ (Android) : l'app-level ouvre Settings/About ; en session le
 // ⋮ du header ouvre la feuille Session (S2 — réglages + actions).
 $("tb-more").onclick = () =>
-  nav.sheet(appMenuItems(() => comps.capable(), () => statsPanel.capable(conns.knownConns()[0] ?? "default"), () => updates.open()));
+  nav.sheet(appMenuItems(() => comps.capable(), () => statsPanel.capable(app.current?.conn ?? conns.knownConns()[0] ?? "default"), () => updates.open()));
 $("chat-more").onclick = () => openSessionSheet();
 $("about-gh").addEventListener("click", (e) => {
   e.preventDefault();
