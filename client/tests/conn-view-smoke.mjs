@@ -116,7 +116,12 @@ await sleep(900);
 ok(!(await viewOpen(pA)), "C1 connexion réussie → vue fermée (retour discussion)");
 ok((await pA.evaluate(() => window.__calls.save.length)) === 1,
   "C2 connexion sauvegardée");
-ok((await pA.evaluate(() => document.querySelectorAll("#session-list .sess").length)) === 4,
+// Lignes de l'arbre uniquement : les sessions inference sont doublées
+// dans la section « À traiter » (#437) — un .sess n'appartient à
+// l'arbre que s'il suit un header .grp-conn.
+ok((await pA.evaluate(() => [...document.querySelectorAll("#session-list .sess")]
+  .filter((s) => { for (let n = s.previousElementSibling; n; n = n.previousElementSibling)
+    if (n.classList.contains("grp-conn")) return true; return false; }).length)) === 4,
   "C3 sessions de la conn listées");
 ok(!(await pA.evaluate(() => document.getElementById("empty-state").hidden))
   === false, "C4 empty-state refermé");
