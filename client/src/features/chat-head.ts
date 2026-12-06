@@ -59,11 +59,6 @@ const morePop = () => $("ch-more-pop") as HTMLElement;
 const optsBtn = () => $("agent-opts") as HTMLButtonElement;
 const moreBtn = () => $("chat-more") as HTMLButtonElement;
 
-export function closeChatHeadPops() {
-  closeOpts();
-  closeMore();
-}
-
 function placeUnder(btn: HTMLElement, pop: HTMLElement) {
   pop.hidden = false;
   const r = btn.getBoundingClientRect();
@@ -85,6 +80,8 @@ function closeMore() { setExpanded(moreBtn(), morePop(), false); }
 function renderOptsPanel() {
   lastOptsSig = optsSig();
   const body = $("aop-body");
+  // Re-rendu live (meta) : conserver la position de scroll du panneau.
+  const st = optsPop().scrollTop;
   renderOptsMirror(body, {
     // Fusion : le dialogue s'ouvre par le handler du select — le panneau
     // doit être refermé AVANT (deux popups ne se recouvrent pas proprement).
@@ -99,6 +96,7 @@ function renderOptsPanel() {
     w.innerHTML = `${icon("warn")}<span>${esc(t("bypass_banner"))}</span>`;
     body.prepend(w);
   }
+  optsPop().scrollTop = st;
 }
 
 function openOpts() {

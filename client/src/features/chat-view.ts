@@ -1287,6 +1287,7 @@ export class ChatView {
       if (o === modeOpt || o === modelOpt || o === boundThought || !(o.options?.length)) continue;
       const sel = document.createElement("select");
       sel.title = o.name || o.id;
+      sel.dataset.cfgid = o.id;
       for (const opt of o.options) {
         const el = document.createElement("option");
         el.value = opt.value;
