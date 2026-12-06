@@ -15,6 +15,14 @@ import type { AcEvent, CmdInfo, ConfigOption } from "../core/types";
 import { gemAccentSVG, gemSVG, type GemShape } from "../crystal";
 import { t, type Key } from "../i18n";
 import { sysDisplayText, sysFoldable } from "./syslines";
+import {
+  isExitPlanReq,
+  permOptionLabel,
+  permOptionTitle,
+  permPrimaryIndex,
+  sortPermOptions,
+  type PermOption,
+} from "./perm";
 import { icon, qIco } from "../ui/icons";
 import { tick } from "../mobile/haptics";
 
@@ -723,13 +731,24 @@ export class EventRenderer {
   private renderPermission(ev: AcEvent): HTMLElement {
     const d = mkEv("perm", ev.seq);
     d.dataset.req = ev.request_id as string;
-    const opts = (ev.options as { option_id: string; name: string; kind: string }[]) ?? [];
+    const opts = ((ev.options as PermOption[]) ?? []).map((o) => ({
+      option_id: o.option_id ?? "",
+      name: o.name ?? "",
+      kind: o.kind ?? "",
+    }));
     const kind = ev.kind as string | undefined;
     const detail = ev.detail as string | undefined;
     // ExitPlanMode : le détail EST le plan proposé (markdown) — le
     // rendre en markdown plutôt qu'en <pre> brute. Même heuristique
     // que le détecteur exit-plan de l'orchestrateur (titre/kind).
     const planMode = isExitPlanReq(ev.title as string, kind);
+    // Titre lu par le dock mobile sans le chip kind collé au texte.
+    d.dataset.ptitle = (ev.title as string) ?? "";
+    // Ordre et libellés normalisés (features/perm) — identiques à la
+    // carte « À traiter » et au dock : Refuser · Toujours · Autoriser
+    // une fois (principale), quel que soit l'ordre du agent.
+    const sorted = sortPermOptions(opts);
+    const primaryIdx = permPrimaryIndex(sorted);
     d.innerHTML =
       `<div class="perm-title">${icon("lock")} ${esc(ev.title as string)}` +
       (kind ? ` <span class="perm-kind">${esc(kind)}</span>` : "") +
@@ -739,24 +758,30 @@ export class EventRenderer {
           ? `<div class="perm-detail md perm-plan"></div>`
           : `<pre class="perm-detail">${esc(detail)}</pre>`
         : "") +
-      `<div class="perm-opts"></div>`;
+      `<div class="perm-opts"></div>` +
+      `<div class="perm-reminder">${esc(t("perm_dock_remind"))}</div>`;
     if (planMode && detail) {
       d.querySelector<HTMLElement>(".perm-plan")!.innerHTML = mdRender(detail);
     }
     const box = d.querySelector<HTMLElement>(".perm-opts")!;
-    for (const o of opts) {
+    sorted.forEach((o, i) => {
+      const label = permOptionLabel(o, planMode);
       const b = document.createElement("button");
-      b.textContent = o.name || o.option_id;
+      b.textContent = label;
+      const tip = permOptionTitle(o, label);
+      if (tip) b.title = tip;
       b.className = o.kind.startsWith("reject") ? "btn-reject" : "btn-allow";
-      // Lu par le dock mobile (perm-dock.ts) pour mettre allow_once en
-      // avant quel que soit l'ordre des options annoncé par l'agent.
+      if (i === primaryIdx) b.classList.add("perm-primary");
+      // Lus par le dock mobile (perm-dock.ts) : kind pour le tri de
+      // repli, oid pour la primaire, texte déjà localisé.
       b.dataset.kind = o.kind;
+      b.dataset.oid = o.option_id;
       b.onclick = () =>
         this.respondCard(ev.request_id as string, d, b, {
           option_id: o.option_id,
         });
       box.appendChild(b);
-    }
+    });
     this.applyReqState(d, ev.request_id as string);
     return d;
   }
@@ -959,14 +984,3 @@ function formatResolved(v: unknown): string {
   return s.length > 160 ? `${s.slice(0, 157)}…` : s;
 }
 
-/** Permission « sortie de plan » (ExitPlanMode / exit_plan_mode) :
- *  titre ou kind le signalent — le détail porte le plan lui-même. */
-function isExitPlanReq(title: string, kind: string | undefined): boolean {
-  const s = `${title} ${kind ?? ""}`.toLowerCase();
-  return (
-    s.includes("exit_plan") ||
-    s.includes("exit-plan") ||
-    s.includes("exit plan") ||
-    kind === "switch_mode"
-  );
-}

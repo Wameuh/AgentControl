@@ -245,6 +245,13 @@ body.android .mh-card-acts .btn-reject {
   background: transparent; color: var(--err);
   border-color: color-mix(in srgb, var(--err) 55%, transparent);
 }
+/* Action principale de la permission (allow_once, ou repli
+   allow_always) : plein accent — même hiérarchie que perm-primary
+   du fil et pd-primary du dock. */
+body.android .mh-card-acts .mh-primary {
+  background: var(--accent); border-color: transparent;
+  color: var(--msg-user-fg); font-weight: 600;
+}
 body.android .mh-card-acts.mh-q-row { flex-wrap: nowrap; }
 body.android .mh-card-acts .mh-q {
   flex: 1; min-width: 0; min-height: 44px; padding: 10px 12px;

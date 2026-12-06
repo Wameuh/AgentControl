@@ -77,18 +77,35 @@ pub(crate) async fn handle_permission(shared: &Arc<Shared>, ctrl_rid: Value, req
     });
 
     // ExitPlanMode : options de sortie de plan (upstream zed).
+    // Les `name` ne sont plus affichés tels quels par le client (libellés
+    // par kind, features/perm.ts) — ils restent l'infobulle : texte
+    // descriptif, sans les raccourcis du CLI (« option+tab ») sans sens
+    // hors de claude-code.
     let is_exit_plan = tool_name == "ExitPlanMode";
     let options = if is_exit_plan {
         vec![
-            json!({"optionId": "acceptEdits", "name": "Yes, and auto-accept edits (option+tab)", "kind": "allow_always"}),
+            json!({"optionId": "acceptEdits", "name": "Yes, and auto-accept edits", "kind": "allow_always"}),
             json!({"optionId": "default", "name": "Yes", "kind": "allow_once"}),
             json!({"optionId": "plan", "name": "No, keep planning", "kind": "reject_once"}),
             json!({"optionId": "request_changes", "name": "Request changes", "kind": "reject_once"}),
         ]
     } else {
+        // Portée réelle du « always » : la destination des règles
+        // suggérées par claude (session par défaut — cf.
+        // respond_permission), affichée entre parenthèses pour que le
+        // client puisse la traduire (perm_scope_*) dans le libellé.
+        let always_scope = suggestions
+            .as_ref()
+            .and_then(Value::as_array)
+            .and_then(|a| {
+                a.iter()
+                    .find_map(|o| o.get("destination").and_then(Value::as_str))
+            })
+            .filter(|d| !d.is_empty())
+            .unwrap_or("session");
         vec![
-            json!({"optionId": "allow_always", "name": "Always Allow", "kind": "allow_always"}),
-            json!({"optionId": "allow", "name": "Allow", "kind": "allow_once"}),
+            json!({"optionId": "allow_always", "name": format!("Always allow ({always_scope})"), "kind": "allow_always"}),
+            json!({"optionId": "allow", "name": "Allow once", "kind": "allow_once"}),
             json!({"optionId": "reject", "name": "Reject", "kind": "reject_once"}),
         ]
     };
