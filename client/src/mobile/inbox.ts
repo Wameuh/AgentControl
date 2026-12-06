@@ -12,7 +12,14 @@ import { dotRole } from "../features/status";
 import { parseAnswer } from "../features/event-renderers";
 import type { SessionMeta } from "../core/types";
 import type { Sidebar } from "../features/sidebar";
-import { findPending, respondPending, sortPermOptions, type PendingReq } from "./pending";
+import { findPending, respondPending, type PendingReq } from "./pending";
+import {
+  isExitPlanReq,
+  permOptionLabel,
+  permOptionTitle,
+  permPrimaryIndex,
+  sortPermOptions,
+} from "../features/perm";
 import { hintOnce } from "./hints";
 
 const PENDING_TTL = 30_000;
@@ -219,12 +226,22 @@ async function fillPending(body: HTMLElement, s: SessionMeta, row: HTMLElement) 
       (req.kind ? `<div class="mh-card-k">${esc(req.kind)}</div>` : "") +
       `<div class="mh-card-acts"></div>`;
     const acts = body.querySelector<HTMLElement>(".mh-card-acts")!;
-    for (const o of sortPermOptions(req.options)) {
+    // Mêmes libellés par kind, même ordre et même principale que la
+    // carte du fil et le dock (features/perm).
+    const exitPlan = isExitPlanReq(req.title, req.kind);
+    const sorted = sortPermOptions(req.options);
+    const primaryIdx = permPrimaryIndex(sorted);
+    sorted.forEach((o, i) => {
+      const label = permOptionLabel(o, exitPlan);
       const b = document.createElement("button");
       b.className = "btn " + (o.kind.startsWith("reject")
         ? "btn-reject"
         : o.kind === "allow_once" ? "btn-allow" : "");
-      b.textContent = o.name;
+      if (i === primaryIdx && !o.kind.startsWith("reject"))
+        b.classList.add("mh-primary");
+      b.textContent = label;
+      const tip = permOptionTitle(o, label);
+      if (tip) b.title = tip;
       b.onclick = () => {
         // Verrou visuel en vol : tous les boutons de la carte se
         // désactivent (respondPending déduplique aussi le RPC).
@@ -237,7 +254,7 @@ async function fillPending(body: HTMLElement, s: SessionMeta, row: HTMLElement) 
           });
       };
       acts.appendChild(b);
-    }
+    });
     return;
   }
   // question_request : message + champ + « Répondre » — sauf formulaire

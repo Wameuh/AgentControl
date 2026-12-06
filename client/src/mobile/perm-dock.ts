@@ -10,7 +10,11 @@ import { isAndroid } from "../core/chrome";
 import { app } from "../core/state";
 import { t } from "../i18n";
 import { icon } from "../ui/icons";
-import { findPending, sortPermOptions } from "./pending";
+import { findPending } from "./pending";
+import {
+  permPrimaryIndex,
+  sortPermOptions,
+} from "../features/perm";
 
 type JumpFn = (seq: number) => Promise<boolean>;
 
@@ -57,6 +61,19 @@ function pendingCards(): HTMLElement[] {
 function sync() {
   const d = dock();
   const cards = pendingCards();
+  // Le dock est la surface actionnable : les cartes permission du fil
+  // se réduisent à un rappel tant qu'il est affiché — jamais deux
+  // copies de la même demande avec deux ordres. (Les cartes question
+  // gardent leur formulaire : pas de .perm-opts/.perm-reminder.)
+  const willShow = cards.length > 0 || app.current?.state === "waiting_input";
+  for (const c of $("events").querySelectorAll<HTMLElement>(
+    ".ev.perm[data-req]:not(.done):not(.question)")) {
+    c.classList.toggle("pd-owned", willShow);
+  }
+  for (const c of $("events").querySelectorAll<HTMLElement>(".ev.perm.pd-owned")) {
+    if (!willShow || c.classList.contains("done") || c.classList.contains("question"))
+      c.classList.remove("pd-owned");
+  }
   if (!cards.length) {
     // Aucune carte dans le DOM mais l'agent attend une saisie : la demande
     // est plus haut dans l'historique (paginée) → ligne « Afficher ».
@@ -129,7 +146,11 @@ async function showOffscreen() {
 function head(card: HTMLElement, count: number, icn: "lock" | "question") {
   const h = document.createElement("div");
   h.className = "pd-head";
-  const title = card.querySelector(".perm-title")?.textContent?.trim() ?? "";
+  // dataset.ptitle posé au rendu : textContent de .perm-title concatène
+  // le chip kind au titre. Repli sur l'ancien chemin pour les cartes
+  // rendues avant ce champ.
+  const title = card.dataset.ptitle
+    ?? card.querySelector(".perm-title")?.textContent?.trim() ?? "";
   const kind = card.querySelector(".perm-kind")?.textContent?.trim() ?? "";
   h.innerHTML = `${icon(icn)}<span class="pd-title">${esc(title)}</span>` +
     (kind ? `<span class="pd-kind">${esc(kind)}</span>` : "");
@@ -178,16 +199,23 @@ function renderPerm(card: HTMLElement, count: number): HTMLElement {
     o,
     kind: o.dataset.kind ?? (o.classList.contains("btn-reject") ? "reject" : ""),
   })));
-  for (const { o, kind } of ordered) {
+  // Même action principale que la carte du fil : allow_once en dernier
+  // (trié), plein accent — permPrimaryIndex calcule le repli.
+  const primaryIdx = permPrimaryIndex(ordered);
+  ordered.forEach(({ o }, i) => {
     const b = document.createElement("button");
     b.type = "button";
+    // Libellé déjà localisé par kind côté carte (features/perm) —
+    // jamais le texte brut de l'agent.
     b.textContent = o.textContent;
+    const tip = o.title;
+    if (tip) b.title = tip;
     b.className = o.classList.contains("btn-reject") ? "btn-reject" : "btn-allow";
-    if (kind === "allow_once") b.classList.add("pd-primary");
+    if (i === primaryIdx) b.classList.add("pd-primary");
     b.disabled = pending;
     b.onclick = () => o.click(); // le RPC respond reste côté carte
     opts.appendChild(b);
-  }
+  });
   w.appendChild(opts);
   return w;
 }

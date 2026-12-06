@@ -54,17 +54,6 @@ export async function findPending(s: SessionMeta): Promise<PendingReq[]> {
   return out;
 }
 
-/** Ordre d'affichage des options d'une permission, partagé par la carte
- *  « À traiter » de l'accueil et le dock : reject_* à gauche, puis
- *  allow_always, et allow_once en dernier — l'action principale, sous le
- *  pouce. L'ordre annoncé par l'agent ne compte pas : « toujours
- *  autoriser » n'est jamais l'action mise en avant. */
-export function sortPermOptions<T extends { kind: string }>(opts: T[]): T[] {
-  const rank = (k: string) =>
-    k.startsWith("reject") ? 0 : k === "allow_always" ? 1 : 2;
-  return [...opts].sort((a, b) => rank(a.kind) - rank(b.kind));
-}
-
 /** Réponses `respond` en vol, clé `${conn}:${session}:${requestId}` —
  *  dédup des surfaces sans verrou propre (actions de notification,
  *  cartes « À traiter » de l'accueil) : un second appel pendant le
