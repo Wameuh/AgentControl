@@ -210,6 +210,18 @@ dialog input[type="checkbox"]:focus-visible {
 #gd-warns .gd-warn { color: var(--warn); font-size: 12.5px; margin: 0; }
 #dlg-grpdel button.danger { color: var(--red); }
 
+/* Suppression de session : même gabarit que dissolve+delete — le
+   dialogue nomme la session et ce qui sera perdu (journal + fichiers). */
+#sd-summary { margin: 0; font-size: 13px; }
+#sd-warns { display: flex; flex-direction: column; gap: 6px; }
+#sd-warns .gd-warn { color: var(--warn); font-size: 12.5px; margin: 0; }
+#dlg-sessdel button.danger { color: var(--red); }
+
+/* Enveloppe d'infobulle pour les entrées de menu désactivées (un
+   <button disabled> ne reçoit pas les événements pointeur). */
+#sctx .menu-tip { display: block; }
+#sctx .menu-tip button { width: 100%; }
+
 /* Confirmation « Bypass Permissions » : message d'avertissement + bouton
    d'activation en rouge — le risque est nommé, pas un simple menu. */
 #dlg-bypass { max-width: 460px; }

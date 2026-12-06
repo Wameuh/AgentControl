@@ -670,7 +670,8 @@ initFusionDialog();
 // no-op sous Android (barre session + feuille Session gardent la main).
 initChatHead({
   renameTitle: () => composer.renameTitle(),
-  deleteSession: (s) => sidebar.sessionAction(s, "delete"),
+  confirmDeleteSession: (s) => sidebar.openSessionDelDlg(s),
+  killSession: (s) => sidebar.killSession(s),
 });
 initStatus(() => {
   // Bouton « capacités agents » : visible dès qu'une conn connaît la

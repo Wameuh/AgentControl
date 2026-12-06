@@ -745,7 +745,7 @@ export class ConnView {
           ? `<button type="button" class="cv-qr" title="${q(esc(t("qr_share")))}">${icon("qr")}</button>`
           : "") +
         `<button type="button" class="cv-edit" title="${q(esc(t("edit_conn")))}">${icon("edit")}</button>` +
-        `<button type="button" class="cv-del danger" title="${q(esc(t("ctx_delete_conn")))}">${icon("close")}</button>` +
+        `<button type="button" class="cv-del danger" title="${q(esc(t("ctx_delete_conn")))}">${icon("trash")}</button>` +
         `</span>`;
       (li.querySelector(".cv-go") as HTMLButtonElement).onclick = () =>
         void this.go({ ...c });

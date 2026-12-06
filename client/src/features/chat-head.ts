@@ -25,9 +25,11 @@ import { renderOptsMirror } from "./opts-mirror";
 export interface ChatHeadDeps {
   /** Renommage inline du titre (Composer.renameTitle). */
   renameTitle: () => void;
-  /** Suppression de la session affichée (Sidebar.sessionAction "delete"
-   *  — gère déjà le markGone + le refresh de la liste). */
-  deleteSession: (s: SessionMeta) => void;
+  /** « Supprimer la session… » : ouvre le dialogue de confirmation
+   *  (Sidebar.openSessionDelDlg — nomme ce qui sera perdu). */
+  confirmDeleteSession: (s: SessionMeta) => void;
+  /** « Forcer l'arrêt » : kill_session (Sidebar.killSession). */
+  killSession: (s: SessionMeta) => void;
 }
 
 let deps: ChatHeadDeps;
@@ -112,6 +114,9 @@ interface HeadItem {
   label: string;
   icon: IconName;
   danger?: boolean;
+  /** Libellé du second clic pour les actions destructives sans dialogue
+   *  de confirmation (kill) — absent = exécution directe. */
+  armLabel?: string;
   fn: () => void;
 }
 
@@ -148,10 +153,17 @@ function headItems(): (HeadItem | "sep")[] {
     ...(sleepOk(s)
       ? [{ label: t("ctx_sleep"), icon: "sleep" as IconName, fn: () => $("btn-sleep").click() }]
       : []),
+    // « Forcer l'arrêt » = kill_session (process) — distinct de
+    // « Interrompre » (tour) et de « Mettre en veille » (sleep) :
+    // armement en deux temps, la session reste reprenable.
+    {
+      label: t("ctx_exit"), icon: "stop", danger: true,
+      armLabel: t("ss_kill_confirm"), fn: () => deps.killSession(s),
+    },
     "sep",
     {
       label: t("ctx_delete_sess"), icon: "trash", danger: true,
-      fn: () => deps.deleteSession(s),
+      fn: () => deps.confirmDeleteSession(s),
     },
   );
   return out;
@@ -169,11 +181,12 @@ function openMore() {
     b.className = it.danger ? "danger" : "";
     b.innerHTML = `${icon(it.icon)}<span class="tbm-l">${esc(it.label)}</span>`;
     b.onclick = () => {
-      // Suppression : armement en deux temps (même motif que ctx_exit) —
-      // le menu reste ouvert le temps de confirmer.
-      if (it.danger && !b.dataset.armed) {
+      // Action destructive à confirmation armée (kill) : le menu reste
+      // ouvert le temps de confirmer. La suppression, elle, passe par
+      // son dialogue qui nomme ce qui sera perdu.
+      if (it.armLabel && !b.dataset.armed) {
         b.dataset.armed = "1";
-        b.querySelector(".tbm-l")!.textContent = t("ctx_confirm");
+        b.querySelector(".tbm-l")!.textContent = it.armLabel;
         return;
       }
       closeMore();
