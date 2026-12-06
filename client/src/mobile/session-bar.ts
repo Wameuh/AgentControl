@@ -70,8 +70,11 @@ export function renderSessionBar() {
     sub.push(!es.hidden && es.value ? joinModel(ms.value, es.value) : ms.value);
   else if (!mf.hidden && mf.value) sub.push(mf.value);
   else if (s.model) sub.push(s.model);
-  const ctx = $("chat-ctx");
-  if (!ctx.hidden && ctx.textContent) sub.push(ctx.textContent);
+  // Jauge desktop = « Contexte N % » + barre : les tokens exacts vivent
+  // dans .ctx-tok (sous-titre mobile), .ctx-pct/.ctx-bar sont visuels.
+  const ctxTok = $("chat-ctx").querySelector(".ctx-tok");
+  const ctxTxt = ctxTok?.textContent || $("chat-ctx").textContent;
+  if (!$("chat-ctx").hidden && ctxTxt) sub.push(ctxTxt);
   if (st === "dead" || st === "failed" || st === "interrupted") {
     const badge = $("chat-state");
     if (badge.textContent) sub.push(badge.textContent);

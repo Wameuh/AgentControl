@@ -16,7 +16,7 @@ body.android #tb-options { display: none; }
 #tb-options > span { display: inline-flex; }
 
 /* Menu Options (ancré sous le bouton) */
-#tb-menu-pop {
+#tb-menu-pop, #ch-more-pop {
   position: fixed; z-index: 85; min-width: 250px;
   display: flex; flex-direction: column; padding: 5px;
   background: var(--panel-solid); border: 1px solid var(--line-strong);
@@ -24,22 +24,26 @@ body.android #tb-options { display: none; }
   animation: tbm-in .14s cubic-bezier(.2, .8, .2, 1);
 }
 @keyframes tbm-in { from { opacity: 0; transform: translateY(-4px); } }
-#tb-menu-pop button {
+#tb-menu-pop button, #ch-more-pop button {
   display: flex; align-items: center; gap: 10px; width: 100%;
   border: 0; background: transparent; border-radius: 7px;
   padding: 7px 10px; color: var(--ink); font-size: 13px; text-align: left;
 }
-#tb-menu-pop button:hover:not(:disabled), #tb-menu-pop button:focus-visible {
+#tb-menu-pop button:hover:not(:disabled), #tb-menu-pop button:focus-visible,
+#ch-more-pop button:hover:not(:disabled), #ch-more-pop button:focus-visible {
   background: rgba(var(--accent-rgb), .14); border-color: transparent; outline: none;
 }
-#tb-menu-pop button .ic { width: 15px; height: 15px; color: var(--dim); flex: none; }
-#tb-menu-pop .tbm-l { flex: 1; min-width: 0; }
-#tb-menu-pop .tbm-hint { color: var(--dim); font-size: 11.5px; max-width: 120px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-#tb-menu-pop .tbm-kbd {
+#tb-menu-pop button .ic, #ch-more-pop button .ic { width: 15px; height: 15px; color: var(--dim); flex: none; }
+#tb-menu-pop .tbm-l, #ch-more-pop .tbm-l { flex: 1; min-width: 0; }
+#tb-menu-pop .tbm-hint, #ch-more-pop .tbm-hint { color: var(--dim); font-size: 11.5px; max-width: 120px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+#tb-menu-pop .tbm-kbd, #ch-more-pop .tbm-kbd {
   font-family: Mono, ui-monospace, monospace; font-size: 10.5px; color: var(--dim);
   border: 1px solid var(--line-strong); border-bottom-width: 2px; border-radius: 5px; padding: 0 5px;
 }
-#tb-menu-pop hr { border: 0; border-top: 1px solid var(--line); margin: 4px 6px; width: auto; }
+#tb-menu-pop hr, #ch-more-pop hr { border: 0; border-top: 1px solid var(--line); margin: 4px 6px; width: auto; }
+#ch-more-pop button.danger { color: var(--red); }
+#ch-more-pop button.danger .ic { color: var(--red); }
+#ch-more-pop button.danger[data-armed] { background: color-mix(in srgb, var(--red) 14%, transparent); }
 
 /* Pastille de version : ouvre la fenêtre Mises à jour (plus d'install direct). */
 .tb-update[aria-expanded="true"] { animation: none; }
@@ -97,7 +101,7 @@ body.android #upd-pop {
 #side-view.sv-narrow .sv { justify-content: center; }
 
 @media (prefers-reduced-motion: reduce) {
-  #tb-menu-pop, #upd-pop { animation: none; }
+  #tb-menu-pop, #ch-more-pop, #upd-pop { animation: none; }
 }
 
 /* Thème clair : voir la note en fin de settings.css. */

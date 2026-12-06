@@ -107,6 +107,10 @@ const SHAPES: Record<string, string> = {
     '<rect x="9" y="2.5" width="6" height="11" rx="3"/>' +
     '<path d="M5.5 11.5a6.5 6.5 0 0 0 13 0"/><path d="M12 18v3.5"/>',
   stop: '<rect x="7" y="7" width="10" height="10" rx="1.5" fill="currentColor" stroke="none"/>',
+  trash:
+    '<path d="M4 6.5h16"/><path d="M9 6.5V4.5a1.5 1.5 0 0 1 1.5-1.5h3A1.5 1.5 0 0 1 15 4.5v2"/>' +
+    '<path d="M6.5 6.5 7.4 20a1.5 1.5 0 0 0 1.5 1.4h6.2a1.5 1.5 0 0 0 1.5-1.4l.9-13.5"/>' +
+    '<path d="M10 10.5v6M14 10.5v6"/>',
   // Lecture vocale d'un message agent (TTS)
   speaker:
     '<path d="M11 5 6.5 9H3v6h3.5L11 19.5V5Z"/>' +

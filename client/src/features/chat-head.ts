@@ -1,0 +1,260 @@
+// ---------------------------------------------------------------------------
+// En-tête de session desktop (refonte P1-4) : trois grappes —
+//   identité  : gemme + titre ▾ (clic → renommage) + état + jauge contexte ;
+//   réglages  : UN bouton résumé « agent · modèle ▾ » → panneau
+//               « Réglages de l'agent » où chaque option est libellée
+//               (miroir des <select> réels via features/opts-mirror.ts,
+//               même rendu que la feuille Session mobile) ;
+//   actions   : ■ Interrompre + 🔍 + 📁 + ▣ + ⋯ (menu regroupant
+//               première publication, épinglés, étapes, rechargement,
+//               cycle de vie et suppression).
+// Android : no-op — la barre session + la feuille Session (S1/S2)
+// gardent leur rôle, les contrôles réels restent dans #chat-opts-host.
+// ---------------------------------------------------------------------------
+
+import { $, esc } from "../core/dom";
+import { isAndroid } from "../core/chrome";
+import { app } from "../core/state";
+import { t } from "../i18n";
+import { icon, type IconName } from "../ui/icons";
+import type { SessionMeta } from "../core/types";
+import { sessionBypass } from "./bypass";
+import { joinModel } from "./modelbar";
+import { renderOptsMirror } from "./opts-mirror";
+
+export interface ChatHeadDeps {
+  /** Renommage inline du titre (Composer.renameTitle). */
+  renameTitle: () => void;
+  /** Suppression de la session affichée (Sidebar.sessionAction "delete"
+   *  — gère déjà le markGone + le refresh de la liste). */
+  deleteSession: (s: SessionMeta) => void;
+}
+
+let deps: ChatHeadDeps;
+
+export function initChatHead(d: ChatHeadDeps) {
+  deps = d;
+  if (isAndroid()) return;
+  // Le clic sur #chat-title → renommage est câblé par Composer.init
+  // (listener addEventListener — pas d'onclick ici pour ne pas doubler).
+  const more = $("chat-more") as HTMLButtonElement;
+  more.onclick = () => (morePop().hidden ? openMore() : closeMore());
+  const opts = $("agent-opts") as HTMLButtonElement;
+  opts.onclick = () => (optsPop().hidden ? openOpts() : closeOpts());
+  $("aop-close").onclick = () => closeOpts();
+  document.addEventListener("mousedown", (e) => {
+    const tgt = e.target as Node;
+    if (!optsPop().hidden && !optsPop().contains(tgt) && !opts.contains(tgt)) closeOpts();
+    if (!morePop().hidden && !morePop().contains(tgt) && !more.contains(tgt)) closeMore();
+  });
+  document.addEventListener("keydown", (e) => {
+    if (e.key !== "Escape") return;
+    if (!optsPop().hidden) { closeOpts(); opts.focus(); }
+    else if (!morePop().hidden) { closeMore(); more.focus(); }
+  });
+}
+
+const optsPop = () => $("agent-opts-pop") as HTMLElement;
+const morePop = () => $("ch-more-pop") as HTMLElement;
+const optsBtn = () => $("agent-opts") as HTMLButtonElement;
+const moreBtn = () => $("chat-more") as HTMLButtonElement;
+
+export function closeChatHeadPops() {
+  closeOpts();
+  closeMore();
+}
+
+function placeUnder(btn: HTMLElement, pop: HTMLElement) {
+  pop.hidden = false;
+  const r = btn.getBoundingClientRect();
+  const w = pop.getBoundingClientRect().width;
+  pop.style.left = `${Math.max(8, Math.min(r.left, window.innerWidth - w - 8))}px`;
+  pop.style.top = `${r.bottom + 6}px`;
+}
+
+function setExpanded(btn: HTMLElement, pop: HTMLElement, open: boolean) {
+  btn.setAttribute("aria-expanded", open ? "true" : "false");
+  pop.hidden = !open;
+}
+
+function closeOpts() { setExpanded(optsBtn(), optsPop(), false); }
+function closeMore() { setExpanded(moreBtn(), morePop(), false); }
+
+// ── Panneau « Réglages de l'agent » ──────────────────────────────────────
+
+function renderOptsPanel() {
+  lastOptsSig = optsSig();
+  const body = $("aop-body");
+  renderOptsMirror(body, {
+    // Fusion : le dialogue s'ouvre par le handler du select — le panneau
+    // doit être refermé AVANT (deux popups ne se recouvrent pas proprement).
+    beforePick: (v) => { if (v === "__fusion") closeOpts(); },
+    afterPick: () => { if (!optsPop().hidden) renderOptsPanel(); },
+  });
+  // « Bypass Permissions » actif : bandeau d'alerte en tête de panneau —
+  // miroir de la pastille header et de la feuille mobile.
+  if (sessionBypass(app.current)) {
+    const w = document.createElement("div");
+    w.className = "aop-bypass";
+    w.innerHTML = `${icon("warn")}<span>${esc(t("bypass_banner"))}</span>`;
+    body.prepend(w);
+  }
+}
+
+function openOpts() {
+  closeMore();
+  renderOptsPanel();
+  placeUnder(optsBtn(), optsPop());
+  setExpanded(optsBtn(), optsPop(), true);
+}
+
+// ── Menu ⋯ : actions regroupées ──────────────────────────────────────────
+
+interface HeadItem {
+  label: string;
+  icon: IconName;
+  danger?: boolean;
+  fn: () => void;
+}
+
+/** « Mettre en veille » possible ? — mêmes exclusions que le menu
+ *  contextuel sidebar (session déjà endunie/morte ou hors ligne). */
+function sleepOk(s: SessionMeta): boolean {
+  return app.alive && !s.offline &&
+    !["asleep", "wait-asleep", "dead", "interrupted"].includes(s.state ?? "");
+}
+
+function headItems(): (HeadItem | "sep")[] {
+  const s = app.current;
+  if (!s) return [];
+  const out: (HeadItem | "sep")[] = [];
+  const push = (id: string, label: string, ic: IconName) => {
+    const b = $(id) as HTMLElement;
+    if (!b.hidden) out.push({ label, icon: ic, fn: () => b.click() });
+  };
+  // Recherche/Fichiers : toujours visibles en session ; Terminal suit sa
+  // capability comme les autres actions à gate (bouton hidden).
+  push("btn-search", t("search_title"), "search");
+  push("btn-files", t("files_title"), "folder");
+  push("btn-term", t("term_title"), "terminal");
+  out.push("sep");
+  push("btn-first", t("first_post"), "top");
+  push("btn-pins", t("pins_title"), "pin");
+  push("btn-steps", t("steps_title"), "steps");
+  out.push("sep", { label: t("refresh_title"), icon: "refresh", fn: () => $("btn-refresh").click() });
+  push("btn-resume", t("resume"), "play");
+  push("btn-auth", t("auth_btn"), "key");
+  push("btn-fresh", t("fresh_ctx"), "refresh");
+  out.push(
+    { label: t("ctx_rename"), icon: "edit", fn: () => deps.renameTitle() },
+    ...(sleepOk(s)
+      ? [{ label: t("ctx_sleep"), icon: "sleep" as IconName, fn: () => $("btn-sleep").click() }]
+      : []),
+    "sep",
+    {
+      label: t("ctx_delete_sess"), icon: "trash", danger: true,
+      fn: () => deps.deleteSession(s),
+    },
+  );
+  return out;
+}
+
+function openMore() {
+  closeOpts();
+  const pop = morePop();
+  pop.innerHTML = "";
+  for (const it of headItems()) {
+    if (it === "sep") { pop.appendChild(document.createElement("hr")); continue; }
+    const b = document.createElement("button");
+    b.type = "button";
+    b.setAttribute("role", "menuitem");
+    b.className = it.danger ? "danger" : "";
+    b.innerHTML = `${icon(it.icon)}<span class="tbm-l">${esc(it.label)}</span>`;
+    b.onclick = () => {
+      // Suppression : armement en deux temps (même motif que ctx_exit) —
+      // le menu reste ouvert le temps de confirmer.
+      if (it.danger && !b.dataset.armed) {
+        b.dataset.armed = "1";
+        b.querySelector(".tbm-l")!.textContent = t("ctx_confirm");
+        return;
+      }
+      closeMore();
+      it.fn();
+    };
+    pop.appendChild(b);
+  }
+  placeUnder(moreBtn(), pop);
+  setExpanded(moreBtn(), pop, true);
+  pop.querySelector<HTMLButtonElement>("button")?.focus();
+}
+
+// ── Synchro header (appelée via afterHeader, fin d'updateHeader) ────────
+
+/** Signature des contrôles réels visibles — saute le re-rendu du panneau
+ *  ouvert quand rien n'a changé (updateHeader tourne à chaque meta). */
+let lastOptsSig = "";
+function optsSig(): string {
+  const parts: string[] = [];
+  for (const el of ($("chat-opts") as HTMLElement).children) {
+    const h = el as HTMLElement;
+    if (h instanceof HTMLSelectElement || h instanceof HTMLInputElement) {
+      parts.push(`${h.id}:${h.hidden ? 0 : 1}:${(h as HTMLSelectElement).value ?? ""}`);
+    } else if (h.id === "dyn-opts") {
+      for (const sel of h.querySelectorAll<HTMLSelectElement>("select")) {
+        parts.push(`${sel.id || sel.dataset.cfgid || "dyn"}:${sel.hidden ? 0 : 1}:${sel.value}`);
+      }
+    } else {
+      parts.push(`${h.id}:${h.hidden ? 0 : 1}`);
+    }
+  }
+  return parts.join("|");
+}
+
+/** Libellé « agent · modèle(+effort) » du bouton résumé — même source
+ *  que le sous-titre de la barre session mobile. */
+function optsSummary(): string {
+  const s = app.current;
+  if (!s) return "";
+  const parts = [s.agent];
+  const ms = $("model-select") as HTMLSelectElement;
+  const es = $("effort-select") as HTMLSelectElement;
+  const mf = $("model-free") as HTMLInputElement;
+  if (!ms.hidden && ms.value === "__fusion") parts.push(s.model ?? "");
+  else if (!ms.hidden && ms.value)
+    parts.push(!es.hidden && es.value ? joinModel(ms.value, es.value) : ms.value);
+  else if (!mf.hidden && mf.value) parts.push(mf.value);
+  else if (s.model) parts.push(s.model);
+  return parts.filter(Boolean).join(" · ");
+}
+
+/** Resynchronise les contrôles du header depuis app.current + le DOM
+ *  des selects (déjà rendus par updateHeader). No-op hors desktop. */
+export function syncChatHead() {
+  if (isAndroid()) return;
+  const s = app.current;
+  moreBtn().hidden = !s;
+  const btn = optsBtn();
+  btn.hidden = !s;
+  if (s) {
+    const txt = btn.querySelector(".ao-txt") as HTMLElement;
+    const label = optsSummary();
+    if (txt.textContent !== label) txt.textContent = label;
+    btn.title = t("agent_opts_h");
+  }
+  // Panneau ouvert : re-rendu seulement si les contrôles miroités ont
+  // changé (valeurs/options/visibilité) — et jamais pendant la saisie
+  // dans un champ du panneau (focus input/textarea).
+  if (!optsPop().hidden && s) {
+    const sig = optsSig();
+    const ae = document.activeElement as HTMLElement | null;
+    const typing = !!(ae && optsPop().contains(ae) &&
+      (ae.tagName === "INPUT" || ae.tagName === "TEXTAREA"));
+    if (sig !== lastOptsSig && !typing) {
+      lastOptsSig = sig;
+      renderOptsPanel();
+    }
+  } else if (!s) {
+    closeOpts();
+    closeMore();
+  }
+}

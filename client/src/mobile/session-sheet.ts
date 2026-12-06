@@ -14,7 +14,8 @@ import { t } from "../i18n";
 import { call } from "../core/rpc";
 import { connLabel } from "../core/conn";
 import type { SessionMeta } from "../core/types";
-import { sessionBypass, isBypassMode } from "../features/bypass";
+import { sessionBypass } from "../features/bypass";
+import { renderOptsMirror } from "../features/opts-mirror";
 import { dotIcon } from "../features/status";
 import { icon } from "../ui/icons";
 import type { SheetItem } from "../ui/nav";
@@ -103,8 +104,11 @@ function subLine(s: SessionMeta): string {
   const parts = [s.agent];
   if (s.conn) parts.push(connLabel(s.conn));
   if (s.cwd) parts.push(s.cwd);
+  // Jauge desktop = « Contexte N % » + barre : sous-ligne = tokens
+  // exacts (.ctx-tok), pas le libellé pourcentage.
   const ctx = $("chat-ctx");
-  if (!ctx.hidden && ctx.textContent) parts.push(ctx.textContent);
+  const ctxTok = ctx.querySelector(".ctx-tok")?.textContent || ctx.textContent;
+  if (!ctx.hidden && ctxTok) parts.push(ctxTok);
   return parts.join(" · ");
 }
 
@@ -143,158 +147,27 @@ function renameTitle(s: SessionMeta) {
 }
 
 // ── Options : miroir des contrôles de #chat-opts, dans leur ordre ───────
-
-const OPT_LABELS: Record<string, Parameters<typeof t>[0]> = {
-  "compact-select": "ss_compact",
-  "mode-select": "ss_mode",
-  "model-select": "ss_model",
-  "effort-select": "ss_effort",
-  "advisor-select": "ss_advisor",
-};
+// Le rendu libellé des sections est partagé avec le panneau desktop
+// « Réglages de l'agent » (features/opts-mirror.ts).
 
 function renderOpts() {
   const host = $("ss-opts");
-  host.innerHTML = "";
+  renderOptsMirror(host, {
+    // Fusion : le dialogue s'ouvre par le handler du select — la feuille
+    // doit être refermée AVANT (deux modales ne se recouvrent pas).
+    beforePick: (v) => { if (v === "__fusion") closeSheet(); },
+    afterPick: () => refreshSessionSheet(),
+  });
   // « Bypass Permissions » actif : bandeau d'alerte en tête de feuille —
   // la confirmation à l'activation ne suffit pas, l'état doit rester
   // visible tant que le mode tourne (miroir de la pastille desktop).
+  // Ajouté APRÈS le miroir : renderOptsMirror reconstruit host.innerHTML.
   if (sessionBypass(app.current)) {
     const w = document.createElement("div");
     w.className = "ss-bypass";
     w.innerHTML = `${icon("warn")}<span>${esc(t("bypass_banner"))}</span>`;
-    host.appendChild(w);
+    host.prepend(w);
   }
-  for (const el of $("chat-opts").children) {
-    const h = el as HTMLElement;
-    if (h.hidden) continue;
-    if (h instanceof HTMLSelectElement) {
-      host.appendChild(optSection(
-        OPT_LABELS[h.id] ? t(OPT_LABELS[h.id]) : h.title || h.id,
-        h, h.id === "model-select"));
-    } else if (h.id === "model-free") {
-      host.appendChild(freeSection(h as HTMLInputElement));
-    } else if (h.id === "dyn-opts") {
-      // Les selects enfants peuvent être masqués un à un (option sans
-      // valeur pour l'agent courant) — même filtre que le parent.
-      for (const sel of h.querySelectorAll<HTMLSelectElement>("select")) {
-        if (sel.hidden) continue;
-        host.appendChild(optSection(sel.title || sel.id, sel));
-      }
-    }
-    // #btn-fusion-edit / #btn-caps-refresh : rendus dans la section Modèle.
-  }
-}
-
-/** Libellé de section d'options ; `refresh` ajoute le bouton « re-sonder
- *  les caps » — pertinent seulement sur la section Modèle (il re-scrute
- *  modes/modèles, pas chaque select). */
-function optLabel(labelText: string, refresh = false): HTMLElement {
-  const lab = document.createElement("div");
-  lab.className = "ss-label";
-  const txt = document.createElement("span");
-  txt.textContent = labelText;
-  lab.appendChild(txt);
-  const caps = $("btn-caps-refresh") as HTMLButtonElement;
-  if (refresh && !caps.hidden) {
-    const r = document.createElement("button");
-    r.type = "button";
-    r.className = "ss-refresh";
-    r.title = caps.title;
-    r.setAttribute("aria-label", caps.title);
-    r.innerHTML = icon("sync");
-    r.onclick = () => caps.click();
-    lab.appendChild(r);
-  }
-  return lab;
-}
-
-/** Section d'un <select> : segmenté si ≤4 options courtes, sinon liste
- *  radio. Le choix délègue au select réel (value + "change"). */
-function optSection(
-  labelText: string,
-  sel: HTMLSelectElement,
-  refresh = false,
-): HTMLElement {
-  const sec = document.createElement("div");
-  sec.className = "ss-sec";
-  // Section Mode en « bypass » : teinte d'alerte — même signal que la
-  // pastille permanente du header desktop.
-  if (sel.id === "mode-select" && isBypassMode(sel.value)) sec.classList.add("bp");
-  // Le select réel porte le tooltip explicatif (ex. auto-compact :
-  // état effectif + seuil) — la section mobile en hérite (#428).
-  if (sel.title) sec.title = sel.title;
-  sec.appendChild(optLabel(labelText, refresh));
-  const items = [...sel.options].map((o) => {
-    const txt = o.textContent ?? o.value;
-    const i = txt.indexOf(" · ");
-    return { v: o.value, name: i < 0 ? txt : txt.slice(0, i), note: i < 0 ? "" : txt.slice(i + 3) };
-  });
-  const pick = (v: string) => {
-    // Fusion : le dialogue s'ouvre par le handler du select — la feuille
-    // doit être refermée AVANT (deux modales ne se recouvrent pas).
-    if (v === "__fusion") closeSheet();
-    sel.value = v;
-    sel.dispatchEvent(new Event("change", { bubbles: true }));
-    refreshSessionSheet();
-  };
-  const seg = items.length <= 4 && items.every((i) => i.name.length <= 12);
-  const body = document.createElement("div");
-  body.className = seg ? "ss-seg" : "ss-radios";
-  for (const it of items) {
-    const b = document.createElement("button");
-    b.type = "button";
-    if (seg) {
-      b.className = "ss-seg-item" + (it.v === sel.value ? " on" : "");
-      b.textContent = it.name;
-    } else {
-      b.className = "ss-radio" + (it.v === sel.value ? " on" : "");
-      b.innerHTML = `<span class="ss-dot"></span><span class="ss-rn">${esc(it.name)}</span>` +
-        (it.note ? `<span class="ss-note">${esc(it.note)}</span>` : "");
-    }
-    b.onclick = () => pick(it.v);
-    body.appendChild(b);
-  }
-  sec.appendChild(body);
-  // Fusion déjà active : l'option du select ne re-tire pas « change » —
-  // ligne dédiée qui délègue au bouton ⚙ du header.
-  const fusion = $("btn-fusion-edit") as HTMLButtonElement;
-  if (sel.id === "model-select" && !fusion.hidden) {
-    const f = document.createElement("button");
-    f.type = "button";
-    f.className = "ss-radio ss-fusion";
-    f.innerHTML = `${icon("merge")}<span class="ss-rn">${esc(t("ss_fusion"))}</span>`;
-    f.onclick = () => { closeSheet(); fusion.click(); };
-    sec.appendChild(f);
-  }
-  return sec;
-}
-
-/** Section « modèle libre » (agent sans liste annoncée) : champ + Apply
- *  qui rejoue le keydown Enter du #model-free réel. */
-function freeSection(mf: HTMLInputElement): HTMLElement {
-  const sec = document.createElement("div");
-  sec.className = "ss-sec";
-  sec.appendChild(optLabel(t("ss_model"), true));
-  const row = document.createElement("div");
-  row.className = "ss-free";
-  const inp = document.createElement("input");
-  inp.value = mf.value;
-  inp.placeholder = mf.placeholder;
-  const go = document.createElement("button");
-  go.type = "button";
-  go.className = "ss-apply";
-  go.textContent = t("ss_apply");
-  const apply = () => {
-    mf.value = inp.value.trim();
-    mf.dispatchEvent(new KeyboardEvent("keydown", { key: "Enter" }));
-  };
-  go.onclick = apply;
-  inp.addEventListener("keydown", (e) => {
-    if (e.key === "Enter") apply();
-  });
-  row.append(inp, go);
-  sec.appendChild(row);
-  return sec;
 }
 
 // ── Actions : grille 4 colonnes + ligne danger ───────────────────────────

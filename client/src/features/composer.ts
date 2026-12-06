@@ -1850,43 +1850,50 @@ export class Composer {
     // ⟳ = vrai rechargement : le cache de conversation est ignoré.
     $("btn-refresh").onclick = () => app.current && this.chat.open(app.current.id, true);
 
-    // Double-clic sur le titre → renommage inline. La session est capturée
-    // au début : app.current peut changer pendant l'édition (clic sur une
-    // autre ligne → blur → done), et le RPC doit viser la session éditée.
-    $("chat-title").addEventListener("dblclick", () => {
-      if (!app.current) return;
-      const sess = app.current;
-      const tl = $("chat-title");
-      const parent = tl.parentElement;
-      const inp = document.createElement("input");
-      inp.className = "title-edit";
-      inp.value = sess.title;
-      tl.replaceWith(inp);
-      inp.focus();
-      inp.select();
-      let finished = false;
-      const done = async (save: boolean) => {
-        if (finished) return;
-        finished = true;
-        const v = inp.value.trim();
-        // Restaurer le titre quoiqu'il arrive : si l'input a été détaché
-        // par un chemin externe, replaceWith ne remettrait rien et le
-        // header resterait sans #chat-title (setChatTitle en no-op).
-        if (inp.isConnected) inp.replaceWith(tl);
-        else if (parent && !tl.isConnected) parent.appendChild(tl);
-        if (save && v && v !== sess.title) {
-          sess.title = v;
-          if (app.current?.id === sess.id) this.chat.setChatTitle();
-          await call("rename_session", { session: sess.id, title: v, conn: sess.conn })
-            .catch((e) => showErr(String(e)));
-          void this.refresh();
-        }
-      };
-      inp.addEventListener("keydown", (e) => {
-        if (e.key === "Enter") done(true);
-        if (e.key === "Escape") done(false);
-      });
-      inp.addEventListener("blur", () => done(true));
+    // Clic sur le titre → renommage inline (le ▾ du bouton annonce
+    // l'action ; le double-clic historique est couvert par le clic).
+    $("chat-title").addEventListener("click", () => this.renameTitle());
+  }
+
+  /** Renommage inline du titre dans le header — appelé par le clic sur
+   *  #chat-title et par le menu ⋯ (« Renommer »). La session est capturée
+   *  au début : app.current peut changer pendant l'édition (clic sur une
+   *  autre ligne → blur → done), et le RPC doit viser la session éditée. */
+  renameTitle() {
+    if (!app.current) return;
+    const sess = app.current;
+    const tl = $("chat-title");
+    // Déjà en édition (input en place de #chat-title) → ne rien faire.
+    if (!tl) return;
+    const parent = tl.parentElement;
+    const inp = document.createElement("input");
+    inp.className = "title-edit";
+    inp.value = sess.title;
+    tl.replaceWith(inp);
+    inp.focus();
+    inp.select();
+    let finished = false;
+    const done = async (save: boolean) => {
+      if (finished) return;
+      finished = true;
+      const v = inp.value.trim();
+      // Restaurer le titre quoiqu'il arrive : si l'input a été détaché
+      // par un chemin externe, replaceWith ne remettrait rien et le
+      // header resterait sans #chat-title (setChatTitle en no-op).
+      if (inp.isConnected) inp.replaceWith(tl);
+      else if (parent && !tl.isConnected) parent.appendChild(tl);
+      if (save && v && v !== sess.title) {
+        sess.title = v;
+        if (app.current?.id === sess.id) this.chat.setChatTitle();
+        await call("rename_session", { session: sess.id, title: v, conn: sess.conn })
+          .catch((e) => showErr(String(e)));
+        void this.refresh();
+      }
+    };
+    inp.addEventListener("keydown", (e) => {
+      if (e.key === "Enter") done(true);
+      if (e.key === "Escape") done(false);
     });
+    inp.addEventListener("blur", () => done(true));
   }
 }

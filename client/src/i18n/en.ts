@@ -64,6 +64,8 @@ export const en = {
   model_free_ph: "model…", model_free_title: "Model name (Enter to apply)",
   effort_title: "Effort level", thought_label: "Thinking", delete: "Delete", delete_confirm: "del?",
   title_dblclick: "Double-click to rename",
+  title_rename: "Rename session", hdr_interrupt: "Interrupt",
+  agent_opts_h: "Agent settings",
   // dialogs
   new_session_h: "New agent", agent: "Agent", workdir: "Working directory",
   title_label: "Title", title_ph: "my session", mode_label: "Mode",
@@ -499,6 +501,7 @@ export const en = {
   ctx_del_conn_armed: "delete conn + {n} session(s)?",
   ctx_dissolve_armed: "ungroup {n} session(s)?",
   ctx_title: "context: {used} / {size} tokens ({pct}%)",
+  ctx_pct: "Context {pct} %",
   compact_lbl: "auto-compact",
   compact_opt_inherit: "default — {state}", compact_opt_on: "enabled", compact_opt_off: "disabled",
   compact_src_session: "session", compact_src_inherit: "global",
