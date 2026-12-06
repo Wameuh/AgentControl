@@ -255,8 +255,14 @@ fn default_session_title_derives_prompt_then_cwd() {
     let long = "x".repeat(80);
     assert_eq!(default_session_title(Some(&long), "/repo").len(), 48);
     // Prompt vide/blanc → repli cwd (basename, slash final ignoré).
-    assert_eq!(default_session_title(Some("  \n suite"), "/w/AgentControl/"), "AgentControl");
-    assert_eq!(default_session_title(None, "/home/dev/worktrees/ac-foo"), "ac-foo");
+    assert_eq!(
+        default_session_title(Some("  \n suite"), "/w/AgentControl/"),
+        "AgentControl"
+    );
+    assert_eq!(
+        default_session_title(None, "/home/dev/worktrees/ac-foo"),
+        "ac-foo"
+    );
     // cwd sans composant de nom → « session ».
     assert_eq!(default_session_title(None, "/"), "session");
 }
