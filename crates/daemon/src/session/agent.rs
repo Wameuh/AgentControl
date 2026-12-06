@@ -1551,11 +1551,15 @@ impl Session {
                         m.mode = Some(mode.clone());
                         drop(m);
                         self.save_meta();
-                        // Timeline config : mode_changed est déjà
-                        // journalisé — la passe émet l'écart des
-                        // AUTRES clés effective au passage (#447) et
-                        // resynchronise « mode » si un chemin non-ACP
-                        // l'a posée sans event.
+                        // mode_changed est déjà journalisé par l'event
+                        // lui-même — pré-enregistrer la valeur pour que
+                        // la passe n'émette que l'écart des AUTRES clés
+                        // (#447 ; sinon chaque current_mode_update
+                        // produirait deux lignes « mode »).
+                        self.config_timeline
+                            .lock()
+                            .unwrap()
+                            .insert("mode".into(), mode.clone());
                         if !replaying {
                             self.note_config_timeline();
                         }
