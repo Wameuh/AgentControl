@@ -43,13 +43,21 @@
   --code-bg: #0d1310;
   --accent: var(--sand);
   --accent-rgb: 205, 182, 140;
+  /* Liens = accent dans le fil sombre (teinte claire, contraste haut) ;
+     dans les bulles user, variante foncée par thème (--msg-user-link). */
+  --link: var(--accent);
   --ok: var(--sage);
   --warn: var(--gold);
   --err: var(--red);
   --border: var(--line);
   --msg-user-bg: var(--accent);
   --msg-user-fg: #1a1d16;
-  --msg-user-link: #5b3f7d;
+  /* Bronze foncé dérivé de l'accent sable — la fin du violet sur or
+     (4,3:1, sous le seuil) ; ≈5,5:1 sur la bulle. */
+  --msg-user-link: #54380d;
+  /* Texte posé sur un bloc --accent plein (perm-primary, CTA) —
+     distinct de --msg-user-fg, qui ne vise plus que la bulle. */
+  --on-accent: #1a1d16;
   --radius: 14px;
 }
 
@@ -88,16 +96,18 @@ body {
   --glass: rgba(233, 229, 216, .72);
   --panel: rgba(240, 237, 228, .85);
   --panel-solid: #efece2;
-  /* Puits de code papier : plus creux que --bg (comme #0d1310 sous
-     #121614 en sombre) — sinon texte --ink sombre sur puits noir. */
-  --code-bg: #d6d1bf;
+  /* Puits de code gris très clair — neutre, ni kaki ni lavande. */
+  --code-bg: #e7e5db;
   --accent-rgb: 138, 111, 62;
-  --msg-user-bg: var(--accent);
-  --msg-user-fg: #f5f1e4;
-  --msg-user-link: #dccdf0;
+  /* Bulle = teinte claire de l'accent (suit les themes via color-mix)
+     avec texte foncé — fini le brun-olive plein avec texte crème. */
+  --msg-user-bg: color-mix(in srgb, var(--accent) 18%, #f6f3ea);
+  --msg-user-fg: var(--ink);
+  --msg-user-link: color-mix(in srgb, var(--accent) 75%, var(--ink));
+  --link: var(--msg-user-link);
+  --on-accent: #f5f1e4;
 }
 :root.light ::-webkit-scrollbar-thumb { background: rgba(var(--tint-rgb), .2); }
-:root.light .msg.agent { background: rgba(107, 77, 140, .08); border-color: rgba(107, 77, 140, .3); }
 :root.light button { background: rgba(var(--tint-rgb), .05); }
 
 /* Couleur d'accent — dimension orthogonale à dark/light : la classe
@@ -107,10 +117,10 @@ body {
    (valeurs :root, famille khaki/olive de la gemme neutre). Les vars gemme
    --sage/--gold/--violet/--red gardent leur sens d'état (badges, dots,
    toasts) — l'accent ne les réassigne pas. Sombre : accent clair + bulle
-   à texte foncé ; clair : accent soutenu + bulle à texte clair. */
+   à texte foncé ; clair : bulle = teinte claire de l'accent, texte foncé. */
 :root.theme-gold {
   --accent: #e0c996; --accent-rgb: 224, 201, 150;
-  --msg-user-fg: #1a1d16; --msg-user-link: #5b3f7d;
+  --msg-user-fg: #1a1d16; --msg-user-link: #5c3f00;
 }
 :root.theme-grey {
   /* Slate froid, plus clair que --muted/--dim pour rester distinct. */
@@ -126,23 +136,22 @@ body {
   --accent: #f2a79a; --accent-rgb: 242, 167, 154;
   --msg-user-fg: #1a1d16; --msg-user-link: #70313a;
 }
+/* Thème clair : la bulle et ses liens sont dérivés de l'accent par les
+   règles :root.light ci-dessus (teinte claire + texte foncé) — les
+   overrides par accent ne portent plus que --accent/--accent-rgb. */
 :root.light.theme-gold {
   /* Ambre soutenu, distinct du sable olive #8a6f3e. */
   --accent: #8a6a1a; --accent-rgb: 138, 106, 26;
-  --msg-user-fg: #f5f1e4; --msg-user-link: #e6d8f5;
 }
 :root.light.theme-grey {
   --accent: #5d6b78; --accent-rgb: 93, 107, 120;
-  --msg-user-fg: #f5f1e4; --msg-user-link: #d7e3f2;
 }
 :root.light.theme-violet {
   --accent: #6b4d8c; --accent-rgb: 107, 77, 140;
-  --msg-user-fg: #f5f1e4; --msg-user-link: #dccdf0;
 }
 :root.light.theme-red {
   /* Brique foncée — contraste sur papier, distincte de --err. */
   --accent: #a03d33; --accent-rgb: 160, 61, 51;
-  --msg-user-fg: #f5f1e4; --msg-user-link: #f4d3d6;
 }
 
 /* Palette de surfaces dérivée de l'accent — l'UI entière suit la couleur
@@ -208,23 +217,18 @@ body {
 }
 :root.light.accent-strong {
   --accent: #5f7310; --accent-rgb: 95, 115, 16;
-  --msg-user-fg: #f5f1e4; --msg-user-link: #e0ecb8;
 }
 :root.light.theme-gold.accent-strong {
   --accent: #986000; --accent-rgb: 152, 96, 0;
-  --msg-user-fg: #f5f1e4; --msg-user-link: #ffe4b0;
 }
 :root.light.theme-grey.accent-strong {
   --accent: #2f6cb2; --accent-rgb: 47, 108, 178;
-  --msg-user-fg: #f5f1e4; --msg-user-link: #d5e7ff;
 }
 :root.light.theme-violet.accent-strong {
   --accent: #7d28d4; --accent-rgb: 125, 40, 212;
-  --msg-user-fg: #f5f1e4; --msg-user-link: #ecd9ff;
 }
 :root.light.theme-red.accent-strong {
   --accent: #cf2a12; --accent-rgb: 207, 42, 18;
-  --msg-user-fg: #f5f1e4; --msg-user-link: #ffd9d2;
 }
 
 /* Surfaces en intensité forte : ~2× les mixes doux, bordures renforcées

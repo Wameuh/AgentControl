@@ -167,7 +167,7 @@ body:not(.android) .s-row.chk > input[type="checkbox"]::after, body:not(.android
 }
 body:not(.android) .s-row.chk > input[type="checkbox"]:checked, body:not(.android) input.s-sw:checked { background: var(--accent); }
 body:not(.android) .s-row.chk > input[type="checkbox"]:checked::after, body:not(.android) input.s-sw:checked::after {
-  transform: translateX(14px); background: var(--msg-user-fg);
+  transform: translateX(14px); background: var(--on-accent);
 }
 body:not(.android) .s-row.chk > input[type="checkbox"]:disabled, body:not(.android) input.s-sw:disabled { opacity: .4; cursor: default; }
 body:not(.android) .s-row.chk > input[type="checkbox"]:focus-visible, body:not(.android) input.s-sw:focus-visible {
@@ -243,7 +243,7 @@ body:not(.android) .s-row.chk > input[type="checkbox"]:focus-visible, body:not(.
   padding: 4px 12px; font-size: 12.5px;
 }
 .s-seg button:hover:not(:disabled) { background: rgba(var(--tint-rgb), .08); color: var(--ink); }
-.s-seg button[aria-checked="true"] { background: var(--accent); color: var(--msg-user-fg); font-weight: 600; }
+.s-seg button[aria-checked="true"] { background: var(--accent); color: var(--on-accent); font-weight: 600; }
 
 /* ---- Matrice des alertes (événements × canaux) ---- */
 .s-mx-wrap { overflow-x: auto; }
@@ -299,7 +299,7 @@ body:not(.android) .s-row.chk > input[type="checkbox"]:focus-visible, body:not(.
 .s-act { font-size: 12.5px; padding: 5px 14px; border-radius: 8px; }
 .s-act:disabled { opacity: .4; cursor: default; }
 button.primary, .s-act.primary {
-  background: var(--accent); border-color: var(--accent); color: var(--msg-user-fg); font-weight: 600;
+  background: var(--accent); border-color: var(--accent); color: var(--on-accent); font-weight: 600;
 }
 button.primary:hover:not(:disabled), .s-act.primary:hover:not(:disabled) {
   background: var(--accent); border-color: var(--accent); filter: brightness(1.06);

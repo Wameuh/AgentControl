@@ -84,7 +84,7 @@ const EXPECT = {
 // Teinte « agent » du mesh par mood quand l'accent est le défaut (preset
 // conservé : bicolore sable/sauge = identité). Sous accent choisi, elle
 // doit au contraire dériver de l'accent (famille de teinte, jamais vert).
-const AGENT_PRESET = { dark: [147, 173, 140], light: [88, 118, 78] };
+const AGENT_PRESET = { dark: [147, 173, 140], light: [160, 170, 195] };
 // Même convention que rgbToHsl (core/chrome.ts) : h 0-360, s/l 0-100.
 const hslOf = ([r, g, b]) => {
   r /= 255; g /= 255; b /= 255;

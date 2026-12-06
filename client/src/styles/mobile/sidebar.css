@@ -105,7 +105,7 @@ body.android #side-view #sv-count, body.android #side-view #sv-bcount {
   position: absolute; top: 1px; left: calc(50% + 10px);
   display: inline-flex; align-items: center; justify-content: center;
   min-width: 19px; height: 19px; padding: 0 6px; border-radius: 10px;
-  background: var(--accent); color: var(--msg-user-fg);
+  background: var(--accent); color: var(--on-accent);
   font-size: 12px; line-height: 1;
 }
 
@@ -116,7 +116,7 @@ body.android #btn-new-session {
   display: none; align-items: center; justify-content: center; gap: 9px;
   height: 52px; padding: 0 22px; border: 0; border-radius: 16px;
   font: inherit; font-size: 15px; font-weight: 600; cursor: pointer;
-  background: var(--accent); color: var(--msg-user-fg);
+  background: var(--accent); color: var(--on-accent);
   box-shadow: 0 6px 20px rgba(0, 0, 0, .4);
 }
 body.android.m-home #btn-new-session:not([hidden]) { display: flex; }
@@ -238,7 +238,7 @@ body.android .mh-card-acts .btn {
 }
 body.android .mh-card-acts .btn-allow {
   background: var(--accent); border-color: transparent;
-  color: var(--msg-user-fg); font-weight: 600;
+  color: var(--on-accent); font-weight: 600;
 }
 body.android .mh-card-acts .btn-reject {
   background: transparent; color: var(--err);
@@ -249,7 +249,7 @@ body.android .mh-card-acts .btn-reject {
    du fil et pd-primary du dock. */
 body.android .mh-card-acts .mh-primary {
   background: var(--accent); border-color: transparent;
-  color: var(--msg-user-fg); font-weight: 600;
+  color: var(--on-accent); font-weight: 600;
 }
 body.android .mh-card-acts.mh-q-row { flex-wrap: nowrap; }
 body.android .mh-card-acts .mh-q {
@@ -267,7 +267,7 @@ body.android .sess-acts {
 body.android .sess-acts .sact {
   flex: 1; border: 0; font: inherit; font-size: 11px; font-weight: 600;
   line-height: 1.15; padding: 0 4px;
-  color: var(--msg-user-fg); cursor: pointer;
+  color: var(--on-accent); cursor: pointer;
 }
 body.android .sess-acts .sact:disabled { opacity: .45; }
 body.android .sess-acts .sact-sleep { background: var(--muted); }

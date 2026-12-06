@@ -28,9 +28,11 @@
     ember: { base: [21, 19, 18], light: [197, 111, 106], agent: [147, 173, 140] },
     lichen: { base: [16, 21, 18], light: [160, 186, 150], agent: [205, 182, 140] },
     night: { base: [12, 15, 20], light: [116, 138, 172], agent: [147, 173, 140] },
-    // Thème clair : même maillage, fond papier, accents nettement plus
-    // foncés que la base → lumière "négative" (facettes sombres, sobre)
-    paper: { base: [233, 229, 216], light: [138, 111, 62], agent: [88, 118, 78], dark: true },
+    // Thème clair : même maillage, fond papier. Les "lumières" du preset
+    // sont SOUSTRAITES de la base (mood.dark) — des teintes froides
+    // gardent le résidu dans la famille chaude de l'UI (crème/or) au
+    // lieu du gris-lavande qui jurait avec la palette papier.
+    paper: { base: [233, 229, 216], light: [150, 155, 180], agent: [160, 170, 195], dark: true },
   };
   const MAX_AGENTS = 4;
   const IDLE_AFTER_MS = 3000;

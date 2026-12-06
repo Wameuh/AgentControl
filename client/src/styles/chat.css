@@ -1,6 +1,7 @@
-/* Liens de fichiers cliquables dans les messages */
-.flink { color: var(--violet); text-decoration: underline dotted; cursor: pointer; }
-.flink:hover { color: var(--accent); }
+/* Liens de fichiers cliquables dans les messages — une seule couleur
+   de lien, dérivée de l'accent (--link, base.css). */
+.flink { color: var(--link); text-decoration: underline dotted; cursor: pointer; }
+.flink:hover { color: var(--link); text-decoration-style: solid; }
 
 
 /* Chat */
@@ -8,7 +9,10 @@
 
 /* Bouton flottant "revenir au dernier message" (visible si scrollé haut) */
 #btn-bottom {
-  position: absolute; right: 18px; bottom: 100px; z-index: 15;
+  /* Accroché au bord droit de la colonne de lecture (~900 px centrée),
+     pas à celui de la fenêtre : 50% - 416px = bord de colonne moins
+     padding 16 et marge 18 ; 34 px en dessous de la colonne. */
+  position: absolute; right: max(34px, calc(50% - 416px)); bottom: 100px; z-index: 15;
   border-radius: 999px; padding: 7px 14px; font-size: 14px;
   background: var(--panel-solid); border: 1px solid var(--line-strong);
   color: var(--accent); cursor: pointer; box-shadow: 0 4px 18px rgba(0, 0, 0, .4);
@@ -274,7 +278,26 @@ body:not(.android) #chat-more { display: inline-flex; }
 #empty-txt { max-width: 380px; }
 #empty-cta { pointer-events: auto; margin-top: 8px; }
 
-#events { flex: 1; overflow-y: auto; padding: 12px 16px; display: flex; flex-direction: column; gap: 3px; }
+#events {
+  flex: 1; overflow-y: auto; padding: 12px 16px;
+  display: flex; flex-direction: column; gap: 3px;
+}
+/* Colonne de lecture centrée (~900 px bord à bord) : fil, file et
+   composer partagent la même largeur — les bulles user s'alignent à
+   droite DE LA COLONNE, plus au bord de la fenêtre (fini les ~600 px
+   de vide en grand écran). Les panneaux du fil (file, épinglés,
+   étapes) suivent la colonne ; le terminal reste pleine largeur. */
+#events, #queue-bar, #queue-panel, #pins-panel, #steps-panel, #composer {
+  /* width:100% requis : sans taille transverse définie, les marges
+     auto absorbent tout l'espace libre et l'item se shrink-wrappe
+     (fit-content) au lieu de s'étirer puis se centrer. */
+  width: 100%; max-width: 900px; margin-inline: auto;
+}
+/* Voile sous le fil : la mosaïque est réservée à l'accueil, aux
+   marges de la colonne et aux surfaces glass — dès qu'un event est
+   rendu, le fil repose sur un fond opaque (modèle « surfaces pleines »
+   de la vue Orchestrateur). */
+#events:has(> .ev) { background: var(--bg); }
 .ev { line-height: 1.45; }
 .msg, .sysline, .errline { padding: 5px 10px; }
 #scroll-sentinel { height: 1px; }
@@ -312,7 +335,7 @@ body:not(.android) #chat-more { display: inline-flex; }
 .sr-row:hover { background: rgba(var(--tint-rgb), .06); }
 .sr-row.cur { background: rgba(var(--accent-rgb), .14); }
 .sr-type {
-  flex: none; font-size: 10.5px; color: var(--violet);
+  flex: none; font-size: 10.5px; color: var(--muted);
   border: 1px solid var(--line); border-radius: 6px; padding: 1px 6px;
 }
 .sr-ts { flex: none; color: var(--dim); font-size: 11px; }
@@ -333,7 +356,9 @@ body:not(.android) #chat-more { display: inline-flex; }
 }
 .ev.hit-flash { animation: hit-flash 1.6s ease-out; border-radius: 8px; }
 
-.ev { max-width: 860px; width: fit-content; }
+/* Largeur des events : la colonne #events fait le plafond — plus de
+   cap propre (860 px) qui décalait la lecture par rapport au composer. */
+.ev { max-width: 100%; width: fit-content; }
 .msg { padding: 9px 14px; border-radius: 14px; white-space: pre-wrap; word-break: break-word; }
 .msg.user {
   background: var(--msg-user-bg); color: var(--msg-user-fg); align-self: flex-end;
@@ -381,17 +406,28 @@ body:not(.android) #chat-more { display: inline-flex; }
   color: var(--msg-user-link); vertical-align: 1px; opacity: .85;
 }
 /* pastille « via <service> » sur un user_message émis par un service
-   (session créée avec origin) — violet : provenance programme, pas humain. */
+   (session créée avec origin) — teinte lien de la bulle : provenance
+   programme, pas humain. */
 .origin-badge {
   display: inline-block; font-size: 10px; font-weight: 700; letter-spacing: .4px;
   padding: 1px 6px; margin-right: 2px;
-  border-radius: 999px; border: 1px solid var(--violet);
-  color: var(--violet); vertical-align: 1px; opacity: .9;
+  border-radius: 999px; border: 1px solid var(--msg-user-link);
+  color: var(--msg-user-link); vertical-align: 1px; opacity: .9;
 }
 .msg.agent {
-  background: rgba(196, 169, 220, .1);
-  border: 1px solid rgba(196, 169, 220, .22);
-  border-radius: 14px 14px 14px 4px;
+  /* Message agent = texte plein sur le voile, sans carte : le modèle
+     « surfaces pleines » de la vue Orchestrateur — fini les cartes
+     mauves translucides qui laissaient voir la mosaïque à travers. */
+  width: 100%;
+  background: none; border: 0; border-radius: 0;
+  padding: 6px 0;
+}
+/* Pensée repliée : même colonne pleine largeur que les messages. */
+.thought { width: 100%; }
+/* Mesure de lecture : la prose courante reste ~72 caractères ; le code,
+   les tableaux et les images prennent toute la largeur de la colonne. */
+:is(.msg.agent, .thought) .md > :is(p, .mdl, .mdh, blockquote) {
+  max-width: 72ch;
 }
 /* Message agent→agent : teinte verte + en-tête cliquable (aller à la session pair) */
 .msg.peer {
@@ -469,7 +505,7 @@ body:not(.android) #chat-more { display: inline-flex; }
 .md .mdt th, .md .mdt td { border: 1px solid var(--line); padding: 4px 10px; text-align: left; }
 .md .mdt th { background: rgba(var(--tint-rgb), .08); }
 .md hr { border: none; border-top: 1px solid var(--line); margin: 10px 0; }
-.md a { color: var(--sage); }
+.md a { color: var(--link); }
 /* Images inline (option Settings) — cliquables via l'<a> englobant */
 img.md-img {
   display: block; max-width: 100%; max-height: 340px;
@@ -505,7 +541,7 @@ img.md-img {
 
 /* Tool calls pliables */
 .tool {
-  min-width: 320px; max-width: 860px;
+  width: 100%; min-width: 320px;
   border: 1px solid var(--line); border-radius: 12px;
   background: var(--panel); backdrop-filter: blur(8px); overflow: hidden;
 }
@@ -517,7 +553,7 @@ img.md-img {
 .tool-body { border-top: 1px solid var(--line); padding: 9px 12px; }
 .tool-cmd { margin: 0 0 8px; padding: 6px 9px; font: 12px/1.5 Mono, ui-monospace, monospace; white-space: pre-wrap; word-break: break-all; color: var(--fg); background: rgba(var(--tint-rgb), .05); border-left: 2px solid var(--accent); border-radius: 6px; }
 .tool-out { margin: 0; font: 12px/1.5 Mono, ui-monospace, monospace; white-space: pre-wrap; word-break: break-all; color: var(--muted); max-height: 400px; overflow-y: auto; }
-.tool-diff { margin: 8px 0 0; font: 12px Mono, ui-monospace, monospace; color: var(--violet); white-space: pre-wrap; }
+.tool-diff { margin: 8px 0 0; font: 12px Mono, ui-monospace, monospace; color: var(--muted); white-space: pre-wrap; }
 .btn-more, .btn-cmd { margin-top: 7px; font-size: 12px; }
 
 /* Permissions / questions — la demande est l'élément le plus
@@ -525,6 +561,7 @@ img.md-img {
    titre en en-tête séparé, boutons espacés de 8 px, action
    principale (allow_once) en plein. */
 .perm {
+  width: 100%;
   border: 1px solid color-mix(in srgb, var(--gold) 45%, var(--line));
   border-left: 3px solid var(--gold);
   border-radius: 12px;
@@ -554,7 +591,7 @@ img.md-img {
    pd-primary du dock mobile. */
 .perm-opts .perm-primary {
   background: var(--accent); border-color: var(--accent);
-  color: var(--msg-user-fg); font-weight: 500;
+  color: var(--on-accent); font-weight: 500;
 }
 .perm-opts .perm-primary:hover:not(:disabled) {
   background: var(--accent); border-color: var(--accent);
@@ -1077,7 +1114,7 @@ body.android .ev.pinned .pin-tag { opacity: 1; }
 .pin-ico { flex: none; color: var(--accent); display: inline-flex; }
 .pin-ico .ic { width: 12px; height: 12px; }
 .pin-type {
-  flex: none; font-size: 10.5px; color: var(--violet);
+  flex: none; font-size: 10.5px; color: var(--muted);
   border: 1px solid var(--line); border-radius: 6px; padding: 1px 6px;
 }
 .pin-ex {
@@ -1212,7 +1249,7 @@ body.android .ev.pinned .pin-tag { opacity: 1; }
 #cv-welcome[hidden] { display: none; }
 .cv-welcome-txt { margin: 0; font-size: 13px; color: var(--muted); max-width: 52ch; }
 #cv-restore {
-  background: var(--accent); color: var(--msg-user-fg); border: none;
+  background: var(--accent); color: var(--on-accent); border: none;
   border-radius: 8px; padding: 9px 16px; font: inherit; font-weight: 600;
   cursor: pointer;
 }

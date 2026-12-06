@@ -387,7 +387,7 @@ body.android .pd-opts button {
 body.android .pd-opts .btn-reject { color: var(--red); }
 body.android .pd-opts .pd-primary {
   background: var(--accent); border-color: var(--accent);
-  color: var(--msg-user-fg); font-weight: 500;
+  color: var(--on-accent); font-weight: 500;
 }
 body.android .pd-qrow { display: flex; gap: 8px; margin-top: 8px; }
 body.android .pd-qrow input {
@@ -402,7 +402,7 @@ body.android .pd-qrow button {
 body.android .pd-qrow .btn-reject { color: var(--red); }
 body.android .pd-qrow .pd-primary {
   background: var(--accent); border-color: var(--accent);
-  color: var(--msg-user-fg); font-weight: 500;
+  color: var(--on-accent); font-weight: 500;
 }
 /* Demande hors DOM (paginée plus haut) : ligne discrète + bouton Show. */
 body.android .pd-off {
@@ -449,7 +449,7 @@ body.android #btn-send {
   width: 46px; height: 46px; min-width: 46px; min-height: 46px; flex: none;
   align-self: flex-end; padding: 0; border-radius: 50%;
   display: inline-flex; align-items: center; justify-content: center;
-  background: var(--accent); color: var(--msg-user-fg); font-size: 15px;
+  background: var(--accent); color: var(--on-accent); font-size: 15px;
 }
 body.android #btn-send .ic { width: 20px; height: 20px; }
 /* Le micro garde son carré mais remplace Envoyer tant que le champ est
