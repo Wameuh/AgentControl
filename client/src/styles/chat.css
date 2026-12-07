@@ -409,14 +409,17 @@ body:not(.android) #chat-more { display: inline-flex; }
   width: 2px; border-radius: 2px;
   background: var(--dim); opacity: .3; transition: opacity .15s, background .15s;
 }
-#read-col-grip:hover::before, #read-col-grip:focus-visible::before {
-  opacity: .8;
-}
+#read-col-grip:hover::before { opacity: .8; }
 #read-col-grip.drag::before, #read-col-grip.drag {
   opacity: 1;
 }
 #read-col-grip.drag::before { background: var(--accent); }
+/* Focus clavier : filet accent — l'outline est retiré mais l'indicateur
+   reste visible (le grip est un séparateur redimensionnable). */
 #read-col-grip:focus-visible { outline: none; }
+#read-col-grip:focus-visible::before {
+  opacity: .9; background: var(--accent);
+}
 body.android #read-col-grip { display: none !important; }
 
 /* Voile sous le fil : teinte --bg à alpha élevé (--thread-bg, base.css)

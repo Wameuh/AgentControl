@@ -573,6 +573,9 @@ export class SettingsPanel {
       apply: () => {
         setLang(($("s-lang") as HTMLSelectElement).value as Lang);
         this.langChanged();
+        // L'option « Personnalisée » injectée porte un libellé t() —
+        // applyStatic ne la retraduit pas (pas de data-i18n) : reconstruit.
+        this.syncColwSelect();
         this.snav.render();
         // setLang → applyStatic a retraduit les options → lire leurs
         // libellés après coup pour les résumés de section.

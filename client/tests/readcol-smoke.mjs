@@ -101,6 +101,26 @@ await sleep(500);
 let w2 = await colW(p);
 check("persistance reload", Math.abs(w2 - w1) < 4, `w=${w2.toFixed(1)}`);
 
+// — 3b. croissance du composer : #events rétrécit sans que #chat bouge —
+//    la poignée (RO sur #events) doit suivre ses bornes, pas déborder —
+const boundsOk = () =>
+  p.evaluate(() => {
+    const g = document.getElementById("read-col-grip").getBoundingClientRect();
+    const e = document.getElementById("events").getBoundingClientRect();
+    return g.top >= e.top - 1 && g.bottom <= e.bottom + 1 && g.height > 50;
+  });
+check("bornes poignée = #events", await boundsOk());
+await p.click("#input");
+await p.keyboard.type("x".repeat(400));
+await sleep(400);
+check("bornes après croissance composer", await boundsOk());
+await p.evaluate(() => {
+  const i = document.getElementById("input");
+  i.value = "";
+  i.dispatchEvent(new Event("input", { bubbles: true }));
+});
+await sleep(300);
+
 // — 4. paliers dans Paramètres → Discussion —
 await p.evaluate(() => document.getElementById("tb-settings").click());
 await sleep(400);

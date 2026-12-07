@@ -203,8 +203,14 @@ export function initReadColGrip() {
     );
   });
 
-  // Repositionnement : resize fenêtre / sidebar (chat change de largeur).
-  new ResizeObserver(placeReadColGrip).observe(chat);
+  // Repositionnement : #chat suit les changements de largeur (fenêtre,
+  // sidebar) ; #events suit les changements de hauteur/bord (composer
+  // qui grandit à la frappe, barre de recherche, panneaux file/épinglés/
+  // étapes) — sans ça la poignée garderait des bornes périmées et
+  // déborderait dans ces zones.
+  const ro = new ResizeObserver(placeReadColGrip);
+  ro.observe(chat);
+  ro.observe(col);
   window.addEventListener("resize", placeReadColGrip);
   placeReadColGrip();
 }
