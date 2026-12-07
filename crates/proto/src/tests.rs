@@ -145,11 +145,7 @@ fn rpc_methods_wire() {
     let msg = err.to_string();
     assert!(msg.contains("unknown variant"), "{msg}");
     let expected_at = msg.find("expected").expect("liste des variants");
-    let mut serde_names: Vec<&str> = msg[expected_at..]
-        .split('`')
-        .skip(1)
-        .step_by(2)
-        .collect();
+    let mut serde_names: Vec<&str> = msg[expected_at..].split('`').skip(1).step_by(2).collect();
     serde_names.sort_unstable();
     let mut listed: Vec<&str> = RPC_METHODS.to_vec();
     listed.sort_unstable();
