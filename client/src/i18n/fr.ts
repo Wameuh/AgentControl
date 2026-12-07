@@ -285,7 +285,7 @@ export const fr: Record<Key, string> = {
   prefetch_1m: "Chaque minute",
   prefetch_5m: "Toutes les 5 min",
   colw_label: "Largeur de la colonne de lecture",
-  colw_desc: "Largeur de la colonne de discussion — ou glissez son bord droit dans le chat",
+  colw_desc: "Largeur de la colonne de discussion — paliers, ou glissez son bord droit (desktop)",
   colw_comfort: "Confortable (~900 px)",
   colw_large: "Large (~1200 px)",
   colw_full: "Pleine largeur",

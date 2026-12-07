@@ -22,6 +22,8 @@ const RX = /^(\d+(?:\.\d+)?)(px|%)$/;
 
 export const READ_W_PRESETS = ["900px", "1200px", "100%"] as const;
 
+export const isReadWidthCss = (v: string) => RX.test(v);
+
 export function readWidthCss(): string {
   const v = localStorage.getItem(READ_W_KEY);
   return v !== null && RX.test(v) ? v : "900px";
@@ -90,7 +92,17 @@ export function placeReadColGrip() {
     return;
   }
   const er = col.getBoundingClientRect();
-  const leftEdge = Math.min(er.right, chr.right - GRIP_HIT - 2);
+  // Largeur de la scrollbar de #events (rect border-box − clientWidth ;
+  // 0 sur les scrollbars overlay). La zone de saisie évite toujours ses
+  // 9 px : dans la marge quand elle existe, sinon dans le padding droit
+  // de la colonne, à gauche de la scrollbar — y compris en « Pleine
+  // largeur » où la marge est nulle.
+  const sbw = Math.max(0, er.width - col.clientWidth);
+  const margin = chr.right - er.right;
+  const leftEdge =
+    margin >= GRIP_HIT + 2
+      ? er.right
+      : Math.max(er.right - sbw - GRIP_HIT - 2, chr.left + 2);
   grip.style.left = `${leftEdge - chr.left}px`;
   grip.style.top = `${er.top - chr.top}px`;
   grip.style.bottom = "auto";

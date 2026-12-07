@@ -285,7 +285,7 @@ export const en = {
   prefetch_1m: "Every minute",
   prefetch_5m: "Every 5 min",
   colw_label: "Reading column width",
-  colw_desc: "Width of the conversation column — or drag its right edge in the chat",
+  colw_desc: "Width of the conversation column — presets, or drag its right edge (desktop)",
   colw_comfort: "Comfortable (~900 px)",
   colw_large: "Wide (~1200 px)",
   colw_full: "Full width",

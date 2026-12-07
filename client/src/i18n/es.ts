@@ -288,7 +288,7 @@ export const es: Record<Key, string> = {
   prefetch_1m: "Cada minuto",
   prefetch_5m: "Cada 5 min",
   colw_label: "Anchura de la columna de lectura",
-  colw_desc: "Anchura de la columna de conversación — o arrastra su borde derecho en el chat",
+  colw_desc: "Anchura de la columna de conversación — presets, o arrastra su borde derecho (desktop)",
   colw_comfort: "Cómoda (~900 px)",
   colw_large: "Ancha (~1200 px)",
   colw_full: "Ancho completo",

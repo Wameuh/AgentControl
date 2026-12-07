@@ -41,7 +41,7 @@ import { DlModelsPanel } from "./dl-models";
 import type { Tts } from "./tts";
 import { setTelemetryPref, telemetryPref } from "./telemetry";
 import { PREFETCH_KEY, prefetchIntervalMs } from "./session-prefetch";
-import { applyReadWidth, readWidthCss, READ_W_PRESETS } from "../core/readwidth";
+import { applyReadWidth, readWidthCss, isReadWidthCss, READ_W_PRESETS } from "../core/readwidth";
 
 /** Préférence d'envoi : "queue" (file FIFO, défaut) | "steer" (injection
  *  mid-turn quand l'agent tourne ; idle → envoi normal côté démon). */
@@ -193,11 +193,16 @@ export class SettingsPanel {
   /** Select « largeur de colonne » : reflète la préférence « ac-read-w ».
    *  Une valeur posée à la souris (px libre, #457) n'est pas un palier —
    *  une option « Personnalisée » est injectée pour la représenter ;
-   *  choisir un palier la remplace. */
-  private syncColwSelect() {
+   *  choisir un palier la remplace. `preserveStaged` garde la sélection
+   *  en cours (palier ou custom stagé non enregistré) au lieu de relire
+   *  la préférence persistée — sinon un « Enregistrer » groupant langue
+   *  + largeur perdrait le choix de largeur (apply de s-lang rejoue ce
+   *  sync en cours de save). */
+  private syncColwSelect(preserveStaged = false) {
     const sel = $("s-colw") as HTMLSelectElement;
+    const keep = preserveStaged ? sel.value : "";
     for (const o of [...sel.options]) if (o.dataset.custom) o.remove();
-    const cur = readWidthCss();
+    const cur = keep !== "" && isReadWidthCss(keep) ? keep : readWidthCss();
     if (!(READ_W_PRESETS as readonly string[]).includes(cur)) {
       const o = document.createElement("option");
       o.value = cur;
@@ -574,8 +579,10 @@ export class SettingsPanel {
         setLang(($("s-lang") as HTMLSelectElement).value as Lang);
         this.langChanged();
         // L'option « Personnalisée » injectée porte un libellé t() —
-        // applyStatic ne la retraduit pas (pas de data-i18n) : reconstruit.
-        this.syncColwSelect();
+        // applyStatic ne la retraduit pas (pas de data-i18n) : reconstruite
+        // en préservant la sélection stagée (largeur modifiée + langue
+        // enregistrées dans le même « Enregistrer »).
+        this.syncColwSelect(true);
         this.snav.render();
         // setLang → applyStatic a retraduit les options → lire leurs
         // libellés après coup pour les résumés de section.

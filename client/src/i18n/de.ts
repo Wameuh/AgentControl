@@ -288,7 +288,7 @@ export const de: Record<Key, string> = {
   prefetch_1m: "Jede Minute",
   prefetch_5m: "Alle 5 min",
   colw_label: "Breite der Lesespalte",
-  colw_desc: "Breite der Gesprächsspalte — oder rechten Rand im Chat ziehen",
+  colw_desc: "Breite der Gesprächsspalte — Vorgaben, oder rechten Rand ziehen (Desktop)",
   colw_comfort: "Komfortabel (~900 px)",
   colw_large: "Breit (~1200 px)",
   colw_full: "Volle Breite",

@@ -155,6 +155,18 @@ await p.evaluate(() => document.getElementById("settings-close").click());
 await sleep(300);
 const [w4, cw4] = await Promise.all([colW(p), chatW(p)]);
 check("pleine largeur = chat", Math.abs(w4 - cw4) < 4, `col=${w4.toFixed(1)} chat=${cw4.toFixed(1)}`);
+// En pleine largeur la marge est nulle : la zone de saisie doit migrer
+// dans le padding, à gauche de la scrollbar de #events — jamais dessus.
+const sbClear = await p.evaluate(() => {
+  const g = document.getElementById("read-col-grip").getBoundingClientRect();
+  const e = document.getElementById("events");
+  const er = e.getBoundingClientRect();
+  const sbw = Math.max(0, er.width - e.clientWidth);
+  return { gRight: g.right, sbLeft: er.right - sbw, margin: er.right - document.getElementById("chat").getBoundingClientRect().right };
+});
+check("pleine largeur : poignée hors scrollbar",
+  sbClear.gRight <= sbClear.sbLeft + 0.5,
+  `grip.right=${sbClear.gRight.toFixed(1)} scrollbar.left=${sbClear.sbLeft.toFixed(1)}`);
 
 // — 6. clavier sur la poignée (focus + ArrowLeft depuis 100 %) —
 await p.evaluate(() => {
