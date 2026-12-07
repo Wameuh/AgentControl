@@ -839,7 +839,7 @@ export const es: Record<Key, string> = {
   stats_title: "Estadísticas de uso", stats_win_title: "Ventana",
   stats_win: "{n} días", stats_conn: "Conexión del demonio",
   stats_refresh: "Actualizar", stats_older: "Días anteriores",
-  stats_old: "Demonio demasiado antiguo para las estadísticas de uso — actualízalo para activar esta vista.",
+  stats_old: "Demonio{v} demasiado antiguo para las estadísticas de uso — actualiza este servidor para activar esta vista.",
   stats_empty: "sin uso registrado en esta ventana",
   stats_model_unknown: "(modelo desconocido)",
   comp_view: "Abrir vista",

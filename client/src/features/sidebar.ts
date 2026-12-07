@@ -217,7 +217,7 @@ export class Sidebar {
     this.backlogView.bind({
       // Composants = 1 démon lié — même convention que la map-view.
       conn: () => this.conns.knownConns()[0] ?? "",
-      componentsCapable: (c) => this.conns.cap(c)?.components === true,
+      componentsCapable: (c) => this.conns.rpcCapable(c, "list_components", "components"),
       openSession: (id, conn) => {
         this.closeChatOverlays();
         void this.chat.open(id, false, conn);

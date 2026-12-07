@@ -122,6 +122,14 @@ impl Daemon {
             // Idem pour ReqKind::RestartDaemon (restart à la demande —
             // débloque pending_restart sans nouvelle update).
             "restart_daemon": true,
+            // Liste exhaustive des méthodes RPC connues (proto::
+            // RPC_METHODS, #459) : le client gate chaque feature
+            // récente sur la présence de SA méthode — plus jamais
+            // d'« unknown variant » visible pour une feature dont le
+            // démon est incapable. Additive : les vieux clients
+            // ignorent le champ, les vieux démons ne l'ont pas (le
+            // client retombe sur les flags booléens par feature).
+            "methods": proto::RPC_METHODS,
         }))
     }
 

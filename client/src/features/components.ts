@@ -173,7 +173,7 @@ export class ComponentsPanel {
   }
   /** Capability gate : le démon connaît les ReqKind Component*. */
   capable(): boolean {
-    return this.conns.cap(this.connKey())?.components === true;
+    return this.conns.rpcCapable(this.connKey(), "list_components", "components");
   }
   /** Visibilité du bouton titlebar — rejouée sur chaque capsChanged. */
   syncBtn() {

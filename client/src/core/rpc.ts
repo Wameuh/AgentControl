@@ -31,6 +31,21 @@ export function initRpc(d: {
   connGone = d.connGone ?? (() => false);
 }
 
+/** Vrai si l'erreur signifie « le démon ne connaît pas cette méthode »
+ *  — parse: unknown variant `x` (vieux ReqKind, #421) ou unknown method
+ *  (formes voisines). À traiter comme une INCAPACITÉ du démon, jamais
+ *  comme une erreur à montrer brute (#459). Volontairement plus large
+ *  que le isUnknownVariant du transport web : ici toute couche
+ *  (bridge Tauri, WS, acctl) peut produire le libellé. */
+export function isUnknownMethod(e: unknown): boolean {
+  const m = String(e);
+  return (
+    m.includes("unknown variant") ||
+    m.includes("unknown method") ||
+    m.includes("unrecognized")
+  );
+}
+
 /** Erreur « conn perdue » du fast-fail/gate : flaggée pour distinguer le
  *  transitoire d'un échec applicatif sans matcher le libellé i18n. */
 function connLostErr(): Error {

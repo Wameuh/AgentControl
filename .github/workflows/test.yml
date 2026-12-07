@@ -100,7 +100,8 @@ jobs:
         working-directory: client
         run: |
           for t in tests/att-dnd-smoke.mjs tests/att-upload-dedup-smoke.mjs tests/backlog-metrics-smoke.mjs tests/input-expand-test.mjs \
-                   tests/conn-view-smoke.mjs tests/grptree-smoke.mjs tests/multi-inst-smoke.mjs tests/sounds-smoke.mjs; do
+                   tests/conn-view-smoke.mjs tests/grptree-smoke.mjs tests/multi-inst-smoke.mjs tests/sounds-smoke.mjs \
+                   tests/usage-stats-smoke.mjs; do
             echo "=== $t"
             node "$t"
           done

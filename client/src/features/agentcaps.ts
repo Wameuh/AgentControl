@@ -75,6 +75,10 @@ export class AgentCapsDialog {
   /** Ouvre le dialogue d'auth guidée pour un profil (item #402 —
    *  injecté depuis main.ts : AuthDialog.open). */
   openAuth: (agent: string, conn: string) => void = () => {};
+  /** La conn sélectionnée connaît-elle auth_agent_status (#459) ?
+   *  Sans elle, le bouton « auth » des cartes mènerait à un
+   *  « unknown variant » — on le masque (injecté depuis main.ts). */
+  authCapable: (conn: string) => boolean = () => true;
 
   private agents: AgentOpt[] = [];
   private conn = "";
@@ -148,13 +152,19 @@ export class AgentCapsDialog {
       const installBtn = installable
         ? `<button type="button" class="ac-probe ac-install" ${this.installing.has(a.id) ? "disabled" : ""}>${esc(this.installing.has(a.id) ? t("agent_installing") : t("agent_install"))}</button>`
         : "";
+      // « auth » = flux guidé (#402) : gated par connexion comme le
+      // header — un démon sans auth_agent_status afficherait sinon
+      // l'erreur brute « unknown variant » (#459).
+      const authBtn = this.authCapable(this.conn)
+        ? `<button type="button" class="ac-probe ac-authbtn">${esc(t("auth_btn"))}</button>`
+        : "";
       card.innerHTML = `
         <header class="ac-head">
           <strong>${esc(a.name)}</strong> <code>${esc(a.id)}</code>
           ${badges.join(" ")}
           <span class="ac-sp"></span>
           ${installBtn}
-          <button type="button" class="ac-probe ac-authbtn">${esc(t("auth_btn"))}</button>
+          ${authBtn}
           <button type="button" class="ac-probe" ${this.probing.has(a.id) || a.available === false ? "disabled" : ""}>
             ${esc(this.probing.has(a.id) ? t("caps_probing") : t("caps_reprobe"))}
           </button>
