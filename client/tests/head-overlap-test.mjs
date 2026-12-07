@@ -28,7 +28,7 @@ const CHROME = process.env.CHROMIUM ?? process.env.CHROME ?? process.env.CHROME_
   return existsSync("/usr/bin/chromium") ? "/usr/bin/chromium" : "/usr/bin/google-chrome";
 })();
 
-const { base } = await startVitePreview();
+const { server, base } = await startVitePreview();
 const b = await puppeteer.launch({
   executablePath: CHROME, headless: true,
   args: ["--no-sandbox", "--disable-dev-shm-usage"],
@@ -143,9 +143,14 @@ for (const w of WIDTHS) {
 }
 
 await b.close();
+// server.kill + exit explicite : les pipes du child gardent sinon
+// l'event loop vivante et le process ne rend jamais la main (timeout
+// du job CI — le test lui-même était vert).
+server.kill();
 if (fails.length) {
   console.error(`\n${fails.length} échec(s):`);
   for (const f of fails) console.error(`  - ${f}`);
   process.exit(1);
 }
 console.log("\nOK — aucune superposition ni coupe nette sur toutes les largeurs.");
+process.exit(0);
