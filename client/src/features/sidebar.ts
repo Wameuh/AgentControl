@@ -12,7 +12,6 @@ import { isAndroid, meshSetMood } from "../core/chrome";
 import { connLabel } from "../core/conn";
 import type { PrEntry, SessionMeta } from "../core/types";
 import { getLang, t } from "../i18n";
-import { sessionBypass } from "./bypass";
 import { gemSVG } from "../crystal";
 import { aggregateIcon, AGG_ICON_ROLE, dotCls, dotIcon, dotRole, sessionDisplayTitle, sessionStateLabel, setAppIcon } from "./status";
 import { icon } from "../ui/icons";
@@ -1388,21 +1387,15 @@ export class Sidebar {
     const sleepHtml = sleepAge != null
       ? `<span class="sess-age" title="${q(esc(dotTip))}">${this.hl(fmtDur(sleepAge))}</span>`
       : "";
-    // « Bypass Permissions » actif : pastille d'alerte permanente sur la
-    // ligne — le mode le plus risqué ne passe pas inaperçu dans la liste.
-    const bypassHtml = sessionBypass(s)
-      ? `<span class="sess-bypass" title="${q(esc(t("bypass_tip")))}">${icon("warn")}<span>${esc(t("bypass_badge"))}</span></span>`
-      : "";
     // Ligne session sur DEUX niveaux (#437) : titre pleine largeur
     // (jamais tronqué au profit des métadonnées), puis une ligne
-    // « état · agent · #PR · via origine · bypass · âge » — l'état est
+    // « état · agent · #PR · via origine · âge » — l'état est
     // écrit en toutes lettres, plus seulement la gemme.
     const meta = [
       `<span class="sess-st st-${dotCls(s.state, s.last_error)}">${esc(sessionStateLabel(s.state))}</span>`,
       `<span class="a">${this.hl(s.agent)}</span>`,
       prHtml,
       originHtml,
-      bypassHtml,
       sleepHtml,
     ]
       .filter(Boolean)

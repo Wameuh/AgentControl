@@ -298,7 +298,7 @@ impl UsageStore {
         let topup_to = now.min(last_ts_f + OPEN_GRACE_SECS);
         if let Some(p) = st.pending.clone() {
             if topup_to > p.flushed {
-                self.attribute_active(sid, agent, &p.model, &p.state, p.flushed, topup_to, &mut g);
+                Self::attribute_active(sid, agent, &p.model, &p.state, p.flushed, topup_to, &mut g);
                 st.pending = Some(Pending {
                     flushed: topup_to,
                     ..p
@@ -362,7 +362,7 @@ impl UsageStore {
                         // Clôt l'intervalle ouvert sous l'ancien état,
                         // puis rouvre sous le nouveau.
                         if let Some(p) = st.pending.take() {
-                            self.attribute_active(sid, agent, &p.model, &p.state, p.flushed, f, g);
+                            Self::attribute_active(sid, agent, &p.model, &p.state, p.flushed, f, g);
                         }
                         st.pending = Some(Pending {
                             state: state.clone(),
@@ -377,7 +377,7 @@ impl UsageStore {
                                 // Split de l'intervalle ouvert sur le
                                 // changement de modèle.
                                 if let Some(p) = st.pending.as_mut() {
-                                    self.attribute_active(
+                                    Self::attribute_active(
                                         sid, agent, &p.model, &p.state, p.flushed, f, g,
                                     );
                                     p.model = Some(new.to_string());
@@ -429,7 +429,6 @@ impl UsageStore {
     /// Impute [from, to) d'un intervalle d'état sur les jours UTC,
     /// par modèle — ne produit rien pour les états non actifs.
     fn attribute_active(
-        &self,
         sid: &str,
         agent: &str,
         model: &Option<String>,
@@ -708,7 +707,7 @@ fn day_json(date: &str, sessions: &BTreeMap<String, DaySession>) -> Value {
     let mut by_agent: BTreeMap<String, (usize, ModelUse)> = BTreeMap::new();
     // (agent, modèle) → ModelUse — pour la sous-liste modèles.
     let mut by_model: BTreeMap<(String, String), ModelUse> = BTreeMap::new();
-    for (_sid, s) in sessions {
+    for s in sessions.values() {
         let aentry = by_agent
             .entry(s.agent.clone())
             .or_insert_with(|| (0usize, ModelUse::default()));
@@ -716,7 +715,7 @@ fn day_json(date: &str, sessions: &BTreeMap<String, DaySession>) -> Value {
         for (model, u) in &s.models {
             merge_use(&mut aentry.1, u);
             merge_use(
-                &mut by_model
+                by_model
                     .entry((s.agent.clone(), model.clone()))
                     .or_default(),
                 u,
