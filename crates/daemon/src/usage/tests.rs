@@ -117,7 +117,7 @@ fn first_cost_is_baseline_then_deltas_count() {
     {
         let g = st.inner.lock().unwrap();
         // Baseline seule → aucun jour créé (rien de mesurable).
-        assert!(g.days.get("2026-12-05").is_none());
+        assert!(!g.days.contains_key("2026-12-05"));
     }
     // …puis le delta suivant compte normalement.
     append_event(&s, &usage(8, "2026-12-05T11:00:00.000Z", 9.5, "USD"));
