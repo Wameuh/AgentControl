@@ -117,9 +117,14 @@ pub(crate) struct ClipImage {
 
 /// `None` = pas d'image dans le presse-papier (collage texte ou
 /// clipboard vide) — le client laisse alors le défaut webview.
+/// Async + spawn_blocking : la lecture clipboard X11/Wayland attend le
+/// process propriétaire de la sélection (secondes possibles) et
+/// l'encodage PNG d'une capture est coûteux — hors thread principal.
 #[tauri::command]
-pub(crate) fn clipboard_image_read() -> Result<Option<ClipImage>, String> {
-    clipboard_image_read_impl()
+pub(crate) async fn clipboard_image_read() -> Result<Option<ClipImage>, String> {
+    tauri::async_runtime::spawn_blocking(clipboard_image_read_impl)
+        .await
+        .map_err(|e| e.to_string())?
 }
 
 #[cfg(target_os = "linux")]
@@ -133,8 +138,15 @@ fn clipboard_image_read_impl() -> Result<Option<ClipImage>, String> {
         Err(arboard::Error::ContentNotAvailable) => return Ok(None),
         Err(e) => return Err(e.to_string()),
     };
-    // arboard rend du RGBA8 brut — PNG via le crate `png` déjà dans
-    // l'arbre (tauri), format unique pour la suite côté client.
+    // Borne mémoire : le PNG/base64 complet transite en une réponse
+    // IPC avant le contrôle MAX_BYTES côté client — même plafond que
+    // l'upload (256 Mio) sur les pixels bruts RGBA.
+    if img.bytes.len() > 256 * 1024 * 1024 {
+        return Err("clipboard image too large".into());
+    }
+    // arboard rend du RGBA8 brut — PNG via le crate `png` (0.18,
+    // partagé avec la chaîne `image` d'arboard), format unique pour
+    // la suite côté client.
     let mut png = Vec::new();
     {
         let mut enc =

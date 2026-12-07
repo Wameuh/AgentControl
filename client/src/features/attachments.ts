@@ -599,13 +599,19 @@ function isLinuxDesktop(): boolean {
   );
 }
 
-/// Le clipboard du paste porte-t-il du texte/HTML que la webview
-/// insérerait par défaut ? Oui → le repli image ne s'arme pas (un
-/// collage mixte texte+image garde le comportement texte).
+/// Le clipboard du paste porte-t-il du texte que la webview insérerait
+/// par défaut ? Oui → le repli image ne s'arme pas (un collage mixte
+/// texte+image garde le comportement texte). Seuls text/plain et
+/// text comptent : une copie d'image depuis un navigateur dépose
+/// image/* + text/html (balise <img>) SANS text/plain — inclure
+/// text/html rendrait le repli inopérant pour ce cas courant, et les
+/// copies riches destinées au texte portent de toute façon une forme
+/// plain. Présence de données, pas contenu non blanc : un collage
+/// d'espaces doit garder son insertion par défaut.
 function clipboardHasText(cd: DataTransfer): boolean {
-  return ["text/plain", "text", "text/html"].some((mime) => {
+  return ["text/plain", "text"].some((mime) => {
     try {
-      return !!cd.getData(mime).trim();
+      return cd.getData(mime).length > 0;
     } catch {
       return false;
     }
