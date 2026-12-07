@@ -8,7 +8,8 @@
     "build": "tsc && vite build",
     "build:bin": "tauri build --no-bundle",
     "check": "tsc && cargo check --manifest-path src-tauri/Cargo.toml",
-    "tauri": "tauri"
+    "tauri": "tauri",
+    "gallery": "npm run build && node tests/ui-gallery.mjs"
   },
   "dependencies": {
     "@tauri-apps/api": "^2",

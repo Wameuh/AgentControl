@@ -61,6 +61,12 @@
   .ms .w b { color: var(--warn); }
   .ms .x b { color: var(--bad); }
   .fail { color: var(--bad); font-size: 12px; margin-top: 4px; }
+  .fails { margin: 0 0 14px; border: 1px solid var(--line-2); border-radius: var(--r); padding: 8px 12px;
+    color: var(--dim); font-size: 12.5px; }
+  .fails summary { cursor: pointer; color: var(--warn); font-weight: 600; }
+  .fails ul { margin: 8px 0 2px; padding-left: 18px; }
+  .fails li { margin: 3px 0; }
+  .fails code { font: 11.5px ui-monospace, monospace; color: var(--ink); }
 
   /* Comparer : une rangée par écran, tous les contextes côte à côte. */
   .cmp-row { margin-bottom: 34px; }
@@ -101,6 +107,7 @@
     <div class="grp"><span>Affichage</span>
       <div class="seg" id="mode"><button data-v="grid" aria-pressed="true">Grille</button><button data-v="cmp" aria-pressed="false">Comparer</button></div></div>
     <div class="grp"><span>Scénario</span><div class="seg" id="scen"></div></div>
+    <div class="grp" id="agentGrp" hidden><span>Agent</span><div id="agents" style="display:flex;gap:6px;flex-wrap:wrap"></div></div>
     <div class="grp"><span>Vue</span><div id="views" style="display:flex;gap:6px;flex-wrap:wrap"></div></div>
     <div class="grp"><span>Thème</span><div id="themes" style="display:flex;gap:6px"></div></div>
     <input type="search" id="q" placeholder="Filtrer les écrans (/)" aria-label="Filtrer les écrans">
@@ -109,6 +116,7 @@
 </header>
 <main>
   <p class="count" id="count"></p>
+  <div id="fails"></div>
   <div id="out"></div>
 </main>
 <dialog id="lb" aria-label="Capture agrandie">
@@ -134,8 +142,9 @@ const M = /*__MANIFEST__*/null;
 const $ = (s) => document.querySelector(s);
 const esc = (s) => String(s ?? "").replace(/[&<>"]/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;" })[c]);
 const THEME = { dark: "Sombre", light: "Clair" };
-const state = { mode: "grid", scen: Object.keys(M.scenarios)[0], views: new Set(Object.keys(M.views)),
-  themes: new Set(M.themes), q: "", onlyWarn: false };
+const AGENT = M.agents ?? {};
+const state = { mode: "grid", scen: Object.keys(M.scenarios)[0], agents: new Set(Object.keys(AGENT)),
+  views: new Set(Object.keys(M.views)), themes: new Set(M.themes), q: "", onlyWarn: false };
 $("#gen").textContent = `${M.shots.length} captures · générée le ${new Date(M.generated_at).toLocaleString("fr-FR")} · langue ${M.lang}`;
 
 function seg(el, items, cur, on) {
@@ -151,6 +160,10 @@ function chips(el, items, set) {
 }
 seg($("#scen"), Object.entries(M.scenarios), state.scen, (v) => { state.scen = v; render(); });
 seg($("#mode"), [["grid", "Grille"], ["cmp", "Comparer"]], "grid", (v) => { state.mode = v; render(); });
+if (Object.keys(AGENT).length) {
+  $("#agentGrp").hidden = false;
+  chips($("#agents"), Object.entries(AGENT), state.agents);
+}
 chips($("#views"), Object.entries(M.views), state.views);
 chips($("#themes"), M.themes.map((t) => [t, THEME[t] ?? t]), state.themes);
 $("#q").oninput = (e) => { state.q = e.target.value.toLowerCase(); render(); };
@@ -160,7 +173,8 @@ addEventListener("keydown", (e) => {
 });
 
 let visible = [];
-const ctxLabel = (s) => `${M.views[s.view] ?? s.view} · ${THEME[s.theme] ?? s.theme}`;
+const agentLabel = (a) => AGENT[a] ?? a;
+const ctxLabel = (s) => `${s.agent ? agentLabel(s.agent) + " · " : ""}${M.views[s.view] ?? s.view} · ${THEME[s.theme] ?? s.theme}`;
 function metrics(s) {
   if (!s.m) return "";
   const m = s.m;
@@ -181,10 +195,20 @@ function fig(s, i) {
     `</figcaption></figure>`;
 }
 function render() {
-  visible = M.shots.filter((s) => s.scen === state.scen && state.views.has(s.view) && state.themes.has(s.theme) &&
+  visible = M.shots.filter((s) => s.scen === state.scen && (!s.agent || state.agents.has(s.agent)) &&
+    state.views.has(s.view) && state.themes.has(s.theme) &&
     (!state.q || (s.title + " " + s.id).toLowerCase().includes(state.q)) &&
     (!state.onlyWarn || !s.ok || (s.m && s.m.overflow > 0) || (s.lint && s.lint.length)));
   $("#count").textContent = `${visible.length} capture${visible.length > 1 ? "s" : ""}`;
+  // Résumé des échecs : toutes les cellules en échec de la galerie
+  // (pas seulement les visibles) — une capture ratée est toujours
+  // signalée, jamais silencieuse.
+  const failed = M.shots.filter((s) => !s.ok);
+  $("#fails").innerHTML = failed.length
+    ? `<details class="fails"><summary>${failed.length} capture${failed.length > 1 ? "s" : ""} en échec</summary><ul>` +
+      failed.map((s) => `<li><code>${esc(s.scen)}/${esc(s.agent ?? "-")}/${esc(s.view)}-${esc(s.theme)}/${esc(s.id)}</code> — ${esc(s.err)}</li>`).join("") +
+      `</ul></details>`
+    : "";
   const out = $("#out");
   if (!visible.length) { out.innerHTML = `<p class="empty">Aucune capture pour ces filtres. Élargis la vue ou le thème.</p>`; return; }
   if (state.mode === "grid") {
@@ -212,10 +236,11 @@ function open(i) {
   $("#lbT").textContent = s.title; $("#lbC").textContent = `${M.scenarios[s.scen]} · ${ctxLabel(s)}`;
   $("#lbM").innerHTML = metrics(s);
   $("#lbD").innerHTML = (s.ok ? "" : `<p class="fail">Capture incomplète : ${esc(s.err)}</p>`) +
-    list("Débordements de contenu", s.lint?.map((l) => `${l.kind} ${l.sel} ${l.detail}${l.text ? ` — «${l.text}»` : ""}`)) +
     list("Hors écran", s.m?.overflowList) + list("En bande défilante (sans barre visible ?)", s.m?.scrolledList) +
     list("Icônes sans texte", s.m?.iconOnlyList) +
-    list("Cibles < 24 px", s.m?.smallList) + list("Erreurs JS", s.errors);
+    list("Cibles < 24 px", s.m?.smallList) +
+    list("Débordements de contenu", s.lint?.map((l) => `${l.kind} ${l.sel} ${l.detail}${l.text ? ` — «${l.text}»` : ""}`)) +
+    list("Erreurs JS", s.errors);
   if (!lb.open) lb.showModal();
 }
 $("#lbPrev").onclick = () => open(cur - 1);

@@ -29,6 +29,10 @@
 - Touched `client/`? `cd client && npm run build` (tsc + vite);
   `client/src-tauri/` → also `cd client && npm run check`.
 - Full app bundle: `cd client && npm install && npx tauri build`.
+- UI screenshot gallery (manual review tool, no CI): `cd client &&
+  npm run gallery` — matrix scenario × agent × viewport × theme,
+  per-cell failure tolerant, navigable index in `ui-gallery/`
+  (gitignored). See `client/tests/ui-gallery.mjs` header for flags.
 
 ## Pull requests
 
