@@ -341,7 +341,10 @@ body.android #s-savebar { padding-bottom: calc(10px + env(safe-area-inset-bottom
    alignés sous leurs en-têtes (la cellule « Événement » disparaît). */
 body.android .s-mx, body.android .s-mx thead, body.android .s-mx tbody { display: block; }
 body.android .s-mx tr {
-  display: grid; grid-template-columns: minmax(0, 1fr) 96px;
+  /* Colonne OS en `auto` : le bouton « Envoyer un test » dépasse les
+     96 px fixes — la piste prend la largeur max-content de ses cellules
+     (la colonne événement en minmax(0,1fr) absorbe le reste). */
+  display: grid; grid-template-columns: minmax(0, 1fr) minmax(96px, auto);
   border-bottom: 1px solid var(--line);
 }
 body.android .s-mx tr:last-child { border-bottom: 0; }
@@ -351,6 +354,28 @@ body.android .s-mx th.mx-ev { display: none; }
 body.android .s-mx td.mx-ev { grid-column: 1 / -1; padding-bottom: 0; }
 body.android .mx-cell .s-preset { width: 120px; }
 body.android .mx-head { flex-wrap: wrap; }
+/* Cellules de la matrice : les enfants flex ne doivent pas pousser leur
+   contenu hors de la piste grid (colonne OS = 96 px sur Android). */
+.mx-head > *, .mx-sub > *, .mx-cell > * { min-width: 0; }
+.mx-head > span, .mx-sub > span {
+  overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
+}
+/* Lignes de réglages : un select à libellés longs peut occuper toute la
+   largeur — sans repli, .s-txt était réduit à quelques pixels et son
+   texte débordait de sa boîte. Libellé sur une ligne, contrôles dessous. */
+body.android .s-row:not(.chk) { flex-wrap: wrap; row-gap: 8px; }
+body.android .s-row:not(.chk) > .s-txt { flex: 1 1 100%; }
+body.android .s-row:not(.chk) > select,
+body.android .s-row:not(.chk) > input[type="text"] {
+  min-width: 0; max-width: 100%;
+}
+/* Ligne « Volume » de la matrice : libellé + slider 110 px + valeur
+   dépassaient la piste grid — le slider passe sous le libellé et
+   reprend toute la largeur de la cellule. */
+body.android .mx-snd { flex-wrap: wrap; }
+body.android .mx-snd #s-snd-vol {
+  flex: 1 1 60px; width: auto; min-width: 0;
+}
 
 /* Fenêtre étroite (desktop) : le rail devient une bande horizontale. */
 @media (max-width: 760px) {

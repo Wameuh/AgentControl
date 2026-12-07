@@ -188,6 +188,8 @@ body.android #m-sbar-nav {
 }
 body.android #m-sbar-gem {
   width: 26px; height: 26px; flex: none; margin: 0 4px; align-self: center;
+  /* gemspin (rotateY) : clip pour borner le scroll-overflow fantôme. */
+  overflow: hidden;
 }
 body.android #m-sbar-gem svg { width: 100%; height: 100%; display: block; }
 body.android #m-sbar-gem.spin svg { animation: gemspin 1.4s ease-in-out infinite; }
@@ -222,7 +224,7 @@ body.android #dlg-session form { gap: 6px; }
 body.android #ss-head {
   display: flex; align-items: center; gap: 12px; padding: 2px 2px 8px;
 }
-body.android #ss-head .ss-gem { width: 30px; height: 30px; flex: none; }
+body.android #ss-head .ss-gem { width: 30px; height: 30px; flex: none; overflow: hidden; }
 body.android #ss-head .ss-gem svg { width: 100%; height: 100%; display: block; }
 body.android #ss-head .ss-gem.spin svg { animation: gemspin 1.4s ease-in-out infinite; }
 body.android #ss-titles { flex: 1; min-width: 0; }
@@ -294,11 +296,11 @@ body.android .ss-free { display: flex; gap: 8px; }
 body.android .ss-free input { flex: 1; min-width: 0; }
 body.android .ss-free .ss-apply { flex: none; padding: 6px 14px; }
 body.android .ss-grid {
-  display: grid; grid-template-columns: repeat(4, 1fr); gap: 6px 2px;
+  display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 6px 2px;
 }
 body.android .ss-act {
   display: flex; flex-direction: column; align-items: center; gap: 5px;
-  min-height: 56px; padding: 8px 2px; border-radius: 12px;
+  min-width: 0; min-height: 56px; padding: 8px 2px; border-radius: 12px;
   font-size: 11.5px; color: var(--fg); text-align: center;
 }
 body.android .ss-act:active { background: rgba(var(--tint-rgb), .07); }

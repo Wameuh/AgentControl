@@ -7,6 +7,10 @@ body.android #sidebar {
   flex: 1; width: auto; min-width: 0; border-right: 0;
   padding: 6px 12px 0;
 }
+/* État d'accueil : même contrat de scroll que #session-list — sans
+   overflow-y, les sections (flotte, files, agents) dépassaient le bas
+   du sidebar sans recours (lint d'overflow #453). */
+body.android #m-home-state { flex: 1; min-height: 0; overflow-y: auto; }
 /* Écran Session / overlays : #chat glisse depuis la droite. Il reste
    dans le DOM (pas de display:none) : xterm, le fil et leurs mesures
    restent valides ; visibility libère la surface sans tout démonter. */

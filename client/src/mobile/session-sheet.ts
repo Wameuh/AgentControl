@@ -92,7 +92,7 @@ function renderHead(s: SessionMeta) {
   const head = $("ss-head");
   const spin = s.state === "working" || s.state === "compacting";
   head.innerHTML =
-    `<span class="ss-gem${spin ? " spin" : ""}">${dotIcon(s.state, s.last_error)}</span>` +
+    `<span class="ss-gem${spin ? " spin" : ""}" data-lint-ok>${dotIcon(s.state, s.last_error)}</span>` +
     `<div id="ss-titles"><div id="ss-title-row">` +
     `<span id="ss-title">${esc(sessionDisplayTitle(s))}</span>` +
     `<button id="ss-rename" type="button" title="${esc(t("ctx_rename"))}" aria-label="${esc(t("ctx_rename"))}">${icon("edit")}</button>` +
