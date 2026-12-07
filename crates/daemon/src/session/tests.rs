@@ -609,7 +609,9 @@ fn compact_reject_text() {
     assert!(compact_reject_text("Impossible de compacter le contexte"));
     assert!(compact_reject_text("La compaction n'est pas possible"));
     // Pas un refus.
-    assert!(!compact_reject_text("Compaction terminée — contexte compacté"));
+    assert!(!compact_reject_text(
+        "Compaction terminée — contexte compacté"
+    ));
     assert!(!compact_reject_text("Je continue la tâche"));
     assert!(!compact_reject_text("compacte le fichier en deux"));
 }
