@@ -121,6 +121,13 @@ jobs:
             echo "=== $t"
             node "$t"
           done
+      # Lint d'overflow (#453) : la galerie rend les 180 écrans
+      # (scénarios × vues × thèmes) et fait échouer la suite si un
+      # élément déborde de son conteneur — régression CSS impossible
+      # à rater. vite preview sur port éphémère (helper partagé).
+      - name: Lint overflow (galerie UI)
+        working-directory: client
+        run: node tests/ui-gallery.mjs --lint
 
   # -----------------------------------------------------------------
   # E2E démon réel (*-daemon-e2e.py) : bootent le binaire

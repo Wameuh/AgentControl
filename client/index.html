@@ -65,7 +65,7 @@
         <main id="chat">
           <header id="m-sbar">
             <button id="m-sbar-nav" data-icon="back" data-i18n-title="comp_back" title="Back"></button>
-            <span id="m-sbar-gem"></span>
+            <span id="m-sbar-gem" data-lint-ok></span>
             <button id="m-sbar-title" type="button">
               <span id="m-sbar-name">—</span>
               <span id="m-sbar-sub"></span>
@@ -77,7 +77,7 @@
                  réglages agent (UN bouton résumé → panneau libellé),
                  actions (Interrompre + icônes + ⋯ regroupant le reste). -->
             <div class="ch-cl ch-id">
-              <span id="chat-gem" hidden></span>
+              <span id="chat-gem" hidden data-lint-ok></span>
               <button id="chat-title" type="button" data-i18n-title="title_rename" title="Rename">
                 <span class="ct-txt">—</span><span class="ct-chev" data-icon="chev-down"></span>
               </button>
@@ -148,7 +148,7 @@
           <div id="events">
             <div id="scroll-sentinel"></div>
             <div id="empty-state" hidden>
-              <span class="load-gem" id="empty-gem"></span>
+              <span class="load-gem" id="empty-gem" data-lint-ok></span>
               <div id="empty-h"></div>
               <div id="empty-txt"></div>
               <button id="empty-cta" hidden></button>
@@ -1135,7 +1135,11 @@
       </form>
     </dialog>
 
-    <div id="toasts"></div>
+    <!-- data-lint-ok="x" : l'animation d'entrée (translateX) gonfle
+         scrollWidth de #toasts pendant ~180 ms — mesure transitoire,
+         pas un débordement ; seul l'axe x est exempté, le wrap vertical
+         reste linté (.toast-msg a déjà ses gardes). -->
+    <div id="toasts" data-lint-ok="x"></div>
 
     <dialog id="dlg-qr">
       <form method="dialog">
@@ -1255,7 +1259,10 @@
         <div id="ss-head"></div>
         <div id="ss-opts"></div>
         <div id="ss-acts"></div>
-        <menu><button value="cancel" data-i18n="close">Close</button></menu>
+        <!-- data-lint-ok : la barre sticky déborde volontairement du form
+             (marges négatives = pleine largeur de la sheet) — le lint
+             d'overflow ne doit pas la compter comme une faute du form. -->
+        <menu data-lint-ok><button value="cancel" data-i18n="close">Close</button></menu>
       </form>
     </dialog>
 
