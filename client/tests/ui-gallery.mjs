@@ -8,6 +8,10 @@
 //   --out DIR          dossier de sortie (défaut ../ui-gallery)
 //   --scenarios a,b    demo (mock des tests) · real (tests/fixtures/
 //                      ui-scenario.js : parc réaliste) — défaut: real,demo
+//   --agents a,b       agents de la dimension agent (scénario real
+//                      uniquement — les écrans de session sont capturés
+//                      une fois par agent avec ses caps réalistes) —
+//                      défaut: tous les agents connus
 //   --views a,b        desktop (1440) · wide (2000) · narrow (1100) ·
 //                      android (412) — défaut: toutes
 //   --themes a,b       dark · light — défaut: dark,light
@@ -42,6 +46,18 @@ const HERE = new URL(".", import.meta.url).pathname;
 const CLIENT = resolve(HERE, "..");
 const OUT = resolve(CLIENT, arg("out", "../ui-gallery"));
 const SCENARIOS = list("scenarios", "real,demo");
+// Agents de la dimension « agent » — must mirror AGENT_DEFS in
+// fixtures/ui-scenario.js (labels d'affichage dans l'index).
+const AGENT_LABELS = {
+  devin: "Devin", claude: "Claude", codex: "Codex", cursor: "Cursor",
+  gemini: "Gemini", opencode: "OpenCode", mock: "Mock",
+};
+const AGENTS = list("agents", Object.keys(AGENT_LABELS).join(","))
+  .filter((a) => {
+    if (AGENT_LABELS[a]) return true;
+    console.error(`agent inconnu « ${a} » — ignoré (connus : ${Object.keys(AGENT_LABELS).join(", ")})`);
+    return false;
+  });
 const VIEWS = list("views", "desktop,wide,narrow,android");
 const THEMES = list("themes", "dark,light");
 const ONLY = list("only", "");
@@ -71,11 +87,41 @@ const VIEW = {
   android: { w: 412, h: 915, dpr: 2, hash: "", mobile: true, label: "Android 412" },
 };
 const SCEN = {
-  real: { label: "Réaliste", main: "r5", wait: "r6", dead: "r8", asleep: "r4", starting: "r12", queue: "r3" },
-  demo: { label: "Démo (mock des tests)", main: "s1", wait: "s4", dead: "s3", asleep: null, starting: null, queue: "s1" },
+  real: { label: "Réaliste", main: "r5", wait: "r6", dead: "r8", asleep: "r4", starting: "r12", queue: "r3", plan: "r15", compact: "r7", error: "r16" },
+  demo: { label: "Démo (mock des tests)", main: "s1", wait: "s4", dead: "s3", asleep: null, starting: null, queue: "s1", plan: null, compact: null, error: null },
 };
 const MOCK = readFileSync(join(HERE, "tauri-mock.js"), "utf8");
 const SCENARIO_JS = readFileSync(join(HERE, "fixtures/ui-scenario.js"), "utf8");
+// Capacités d'un démon COURANT, posées sur toutes les captures (demo
+// comme real) : le mock partagé date d'avant frame_cap (#415/#421) —
+// sans ce patch le client affiche la bannière « démon obsolète » et
+// masque les fonctions récentes (steps, agent_caps, model_costs…).
+// Volontairement dans la galerie, pas dans tauri-mock.js : les tests
+// legacy gardent leur baseline. Les RPC correspondantes retombent
+// sur le mock (null) si jamais sollicitées.
+const CAPS_PATCH = `(() => {
+  const ti = window.__TAURI_INTERNALS__;
+  if (!ti) return;
+  const CUR = {
+    frame_cap: true, supervised: true, queue_clear: true, queue_get: true,
+    model_costs: true, usage_stats: true, agent_caps: true,
+    daemon_logs: true, agent_install: true, model_catalog: true,
+    steps: true, rollback: true, auth_agents: true,
+  };
+  const patch = (r) => {
+    if (!r || typeof r !== "object") return r;
+    const o = { ...r, ...CUR };
+    if (o.local && typeof o.local === "object") o.local = { ...o.local, ...CUR };
+    return o;
+  };
+  const inv = ti.invoke.bind(ti);
+  ti.invoke = (cmd, args, opts) => {
+    if (cmd === "connect") return inv(cmd, args, opts).then(patch);
+    if (cmd === "call" && args?.method === "daemon_status")
+      return inv(cmd, args, opts).then(patch);
+    return inv(cmd, args, opts);
+  };
+})();`;
 const ORCH = readFileSync(join(HERE, "fixtures/orch-params.json"), "utf8");
 const RQ = readFileSync(join(HERE, "fixtures/review-queue.json"), "utf8");
 // Schéma complet des params de l'orchestrateur (vue « Configurer »),
@@ -116,28 +162,38 @@ const ORCH_OVERLAY = `(() => {
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 const D = ["desktop", "wide", "narrow"];
 const A = ["android"];
-/** @type {{id:string,title:string,views:string[],scen?:string[],run:(c:any)=>Promise<void>}[]} */
+/** @type {{id:string,title:string,views:string[],scen?:string[],agents?:boolean,run:(c:any)=>Promise<void>}[]} */
+// `agents: true` = écran dépendant de l'agent de la session ouverte
+// (fil, sélecteurs mode/modèle/effort, permissions, syslines) — capturé
+// une fois par agent de --agents dans le scénario real. Les écrans
+// agent-agnostiques (réglages, backlog, repos, diagramme, dialogs)
+// restent factorisés une seule fois.
 const SCREENS = [
   // — desktop —
   { id: "accueil", title: "Accueil (aucune session ouverte)", views: D, run: async () => {} },
-  { id: "session", title: "Session — bas du fil", views: D, run: async (c) => { await c.open(c.s.main); await c.scroll("bottom"); } },
-  { id: "session-debut", title: "Session — début du fil", views: ["desktop"], run: async (c) => { await c.open(c.s.main); await c.scroll("top"); } },
-  { id: "permission", title: "Demande de permission", views: D, run: async (c) => { await c.open(c.s.wait); await c.scroll("bottom"); } },
-  { id: "demarrage", title: "Session en démarrage (reprise longue)", views: ["desktop"], scen: ["real"], run: async (c) => { await c.open(c.s.starting); } },
-  { id: "session-morte", title: "Session morte", views: ["desktop"], run: async (c) => { await c.open(c.s.dead); await c.scroll("bottom"); } },
-  { id: "session-veille", title: "Session en veille", views: ["desktop"], scen: ["real"], run: async (c) => { await c.open(c.s.asleep); } },
-  { id: "file-attente", title: "File d'attente (panneau)", views: ["desktop"], run: async (c) => {
+  { id: "session", title: "Session — bas du fil", views: D, agents: true, run: async (c) => { await c.open(c.s.main); await c.scroll("bottom"); } },
+  { id: "session-debut", title: "Session — début du fil", views: ["desktop"], agents: true, run: async (c) => { await c.open(c.s.main); await c.scroll("top"); } },
+  { id: "permission", title: "Demande de permission", views: D, agents: true, run: async (c) => { await c.open(c.s.wait); await c.scroll("bottom"); } },
+  { id: "permission-plan", title: "Sortie de plan (ExitPlanMode)", views: D, agents: true, scen: ["real"], run: async (c) => { await c.open(c.s.plan); await c.scroll("bottom"); } },
+  { id: "demarrage", title: "Session en démarrage (reprise longue)", views: ["desktop"], scen: ["real"], agents: true, run: async (c) => { await c.open(c.s.starting); } },
+  { id: "session-morte", title: "Session morte", views: ["desktop"], agents: true, run: async (c) => { await c.open(c.s.dead); await c.scroll("bottom"); } },
+  { id: "session-erreur", title: "Session en erreur (rate limit)", views: ["desktop"], scen: ["real"], agents: true, run: async (c) => { await c.open(c.s.error); await c.scroll("bottom"); } },
+  { id: "session-compactage", title: "Session en compactage", views: ["desktop"], scen: ["real"], agents: true, run: async (c) => { await c.open(c.s.compact); await c.scroll("bottom"); } },
+  { id: "session-veille", title: "Session en veille", views: ["desktop"], scen: ["real"], agents: true, run: async (c) => { await c.open(c.s.asleep); } },
+  { id: "file-attente", title: "File d'attente (panneau)", views: ["desktop"], agents: true, run: async (c) => {
     await c.open(c.s.queue); await c.scroll("bottom");
     await c.p.evaluate(() => document.querySelector("#queue-bar button")?.click()); await sleep(400); } },
-  { id: "menu-options", title: "Menu Options", views: ["desktop"], run: async (c) => { await c.open(c.s.main); await c.hclick("tb-options"); } },
+  { id: "menu-options", title: "Menu Options", views: ["desktop"], agents: true, run: async (c) => { await c.open(c.s.main); await c.hclick("tb-options"); } },
   { id: "menu-session", title: "Clic droit sur une session", views: ["desktop"], run: async (c) => { await c.ctx(`.sess[data-sid="${c.s.main}"]`); } },
-  { id: "menu-connexion", title: "Clic droit sur la connexion", views: ["desktop"], run: async (c) => { await c.ctx(".grp-head"); } },
+  // .grp-conn requis : .grp-head seul matche aussi l'en-tête « À
+  // traiter » (sidebar.ts) et le clic droit tomberait à côté.
+  { id: "menu-connexion", title: "Clic droit sur la connexion", views: ["desktop"], run: async (c) => { await c.ctx(".grp-head.grp-conn"); } },
   { id: "nouvel-agent", title: "Dialogue Nouvel agent", views: ["desktop"], run: async (c) => { await c.hclick("btn-new-session"); } },
-  { id: "commandes", title: "Commandes « / »", views: ["desktop"], run: async (c) => { await c.open(c.s.main); await c.p.click("#input"); await c.p.keyboard.type("/"); } },
-  { id: "recherche", title: "Recherche dans l'historique", views: ["desktop"], run: async (c) => {
+  { id: "commandes", title: "Commandes « / »", views: ["desktop"], agents: true, run: async (c) => { await c.open(c.s.main); await c.p.click("#input"); await c.p.keyboard.type("/"); } },
+  { id: "recherche", title: "Recherche dans l'historique", views: ["desktop"], agents: true, run: async (c) => {
     await c.open(c.s.main); await c.hclick("btn-search"); await c.p.keyboard.type("coût"); await sleep(500); } },
-  { id: "etapes", title: "Étapes de la tâche", views: ["desktop"], scen: ["real"], run: async (c) => { await c.open(c.s.main); await c.hclick("btn-steps"); } },
-  { id: "fichiers", title: "Explorateur de fichiers", views: D, run: async (c) => {
+  { id: "etapes", title: "Étapes de la tâche", views: ["desktop"], scen: ["real"], agents: true, run: async (c) => { await c.open(c.s.main); await c.hclick("btn-steps"); } },
+  { id: "fichiers", title: "Explorateur de fichiers", views: D, agents: true, run: async (c) => {
     await c.open(c.s.main); await c.hclick("btn-files"); await sleep(600);
     await c.clickText(".fnode", "README"); await sleep(600); } },
   { id: "repos", title: "Onglet Repos (PR)", views: D, run: async (c) => { await c.hclick("sv-repos"); } },
@@ -171,15 +227,15 @@ const SCREENS = [
   { id: "a-propos", title: "À propos", views: ["desktop"], run: async (c) => { await c.hclick("tb-about"); } },
   // — Android —
   { id: "m-accueil", title: "Accueil Agents", views: A, run: async () => {} },
-  { id: "m-session", title: "Session", views: A, run: async (c) => { await c.open(c.s.main); await c.scroll("bottom"); } },
-  { id: "m-permission", title: "Demande de permission", views: A, run: async (c) => { await c.open(c.s.wait); await c.scroll("bottom"); } },
-  { id: "m-feuille-session", title: "Feuille Session", views: A, run: async (c) => { await c.open(c.s.main); await c.tap("#m-sbar-title"); } },
+  { id: "m-session", title: "Session", views: A, agents: true, run: async (c) => { await c.open(c.s.main); await c.scroll("bottom"); } },
+  { id: "m-permission", title: "Demande de permission", views: A, agents: true, run: async (c) => { await c.open(c.s.wait); await c.scroll("bottom"); } },
+  { id: "m-feuille-session", title: "Feuille Session", views: A, agents: true, run: async (c) => { await c.open(c.s.main); await c.tap("#m-sbar-title"); } },
   { id: "m-menu", title: "Menu ⋮", views: A, run: async (c) => { await c.tap("#tb-more"); } },
   { id: "m-connexion", title: "Feuille connexion", views: A, run: async (c) => { await c.tap("#m-conn"); } },
   { id: "m-repos", title: "Dépôts", views: A, run: async (c) => { await c.hclick("sv-repos"); } },
   { id: "m-backlog", title: "Backlog", views: A, run: async (c) => { await c.hclick("sv-backlog"); } },
   { id: "m-diagramme", title: "Diagramme", views: A, run: async (c) => { await c.hclick("sv-map"); await sleep(600); } },
-  { id: "m-fichiers", title: "Fichiers", views: A, run: async (c) => {
+  { id: "m-fichiers", title: "Fichiers", views: A, agents: true, run: async (c) => {
     await c.open(c.s.main); await c.tap("#m-sbar-title");
     await c.clickText("#dlg-session .ss-act", "fichier|files"); await sleep(700); } },
   { id: "m-parametres", title: "Paramètres", views: A, run: async (c) => {
@@ -348,17 +404,43 @@ for (const scen of SCENARIOS) for (const view of VIEWS) for (const theme of THEM
   for (const sc of SCREENS) {
     if (!sc.views.includes(view) || (sc.scen && !sc.scen.includes(scen))) continue;
     if (ONLY.length && !ONLY.some((o) => sc.id.includes(o))) continue;
-    jobs.push({ scen, view, theme, sc });
+    // Dimension agent : écrans de session × agents connus (scénario
+    // real seul — le mock demo a des agents fixes). Un agent inconnu
+    // de --agents est simplement ignoré côté scénario.
+    const agents = scen === "real" && sc.agents ? AGENTS : [null];
+    for (const agent of agents) jobs.push({ scen, view, theme, sc, agent });
   }
 }
 console.log(`${jobs.length} captures → ${OUT}`);
 mkdirSync(OUT, { recursive: true });
 
-async function shoot({ scen, view, theme, sc }) {
+async function shoot({ scen, view, theme, sc, agent }) {
   const v = VIEW[view];
-  const p = await browser.newPage();
+  // Contexte de navigation dédié par capture : localStorage (thème,
+  // langue, groupes, sessions ouvertes…) est isolé par origine —
+  // sans lui, jusqu'à JOBS pages partagent le storage du browser et
+  // une capture light peut écraser ac-theme pendant le boot d'une
+  // capture dark (matrice thème non déterministe).
+  // Tolérance à la cellule : TOUTE erreur de cette capture (page qui
+  // n'ouvre pas, crash, timeout) est capturée dans `err` — la fournée
+  // continue, l'échec est rapporté dans l'index et le résumé final.
+  let ctx = null;
+  let p = null;
   const errors = [];
+  const fail = (err, m = null) => ({
+    scen, view, theme, agent: agent ?? null, id: sc.id, title: sc.title,
+    file: agent ? `${scen}/${agent}/${view}-${theme}/${sc.id}.webp` : `${scen}/${view}-${theme}/${sc.id}.webp`,
+    ok: false, err, errors: errors.slice(0, 5), m,
+  });
+  try {
+    ctx = await browser.createBrowserContext();
+    p = await ctx.newPage();
+  } catch (e) {
+    await ctx?.close().catch(() => {});
+    return fail(`newPage: ${String(e.message ?? e).split("\n")[0]}`);
+  }
   p.on("pageerror", (e) => errors.push(e.message));
+  p.on("error", (e) => errors.push(`page crash: ${e.message}`));
   if (v.mobile) {
     await p.setUserAgent("Mozilla/5.0 (Linux; Android 15; SM-S931B) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Mobile Safari/537.36");
   }
@@ -372,7 +454,13 @@ async function shoot({ scen, view, theme, sc }) {
     } catch { /* iframes sandboxées */ }
   }, theme, LANG);
   await p.evaluateOnNewDocument(MOCK);
-  if (scen === "real") await p.evaluateOnNewDocument(SCENARIO_JS);
+  await p.evaluateOnNewDocument(CAPS_PATCH);
+  if (scen === "real") {
+    // L'agent demandé est posé AVANT le scénario : il choisit les caps
+    // des sessions ouvertes (AGENT_DEFS de ui-scenario.js).
+    await p.evaluateOnNewDocument(
+      `window.__GALLERY_AGENT = ${JSON.stringify(agent ?? "")};\n${SCENARIO_JS}`);
+  }
   await p.evaluateOnNewDocument(ORCH_OVERLAY);
   const c = {
     p, s: SCEN[scen],
@@ -397,8 +485,8 @@ async function shoot({ scen, view, theme, sc }) {
       await sleep(350);
     },
   };
-  const file = `${scen}/${view}-${theme}/${sc.id}.webp`;
-  mkdirSync(join(OUT, scen, `${view}-${theme}`), { recursive: true });
+  const file = agent ? `${scen}/${agent}/${view}-${theme}/${sc.id}.webp` : `${scen}/${view}-${theme}/${sc.id}.webp`;
+  mkdirSync(join(OUT, agent ? `${scen}/${agent}/${view}-${theme}` : `${scen}/${view}-${theme}`), { recursive: true });
   let ok = true, err = "";
   try {
     await p.goto(`${base}/${v.hash}`, { waitUntil: "networkidle0", timeout: 20000 });
@@ -431,9 +519,10 @@ async function shoot({ scen, view, theme, sc }) {
   // Mode --lint : le parcours du DOM est le test — pas de capture.
   if (!LINT)
     await p.screenshot({ path: join(OUT, file), type: "webp", quality: 82 }).catch((e) => { ok = false; err ||= e.message; });
-  await p.close();
-  const rec = { scen, view, theme, id: sc.id, title: sc.title, file, ok, err, errors: errors.slice(0, 5), m, lint };
-  console.log(`${ok ? "✓" : "✗"} ${scen}/${view}-${theme}/${sc.id}${err ? "  — " + err : ""}${lint.length ? `  (${lint.length} débord.)` : ""}`);
+  // ctx.close() ferme aussi la page — libère le storage isolé.
+  await ctx.close().catch(() => {});
+  const rec = { scen, view, theme, agent: agent ?? null, id: sc.id, title: sc.title, file, ok, err, errors: errors.slice(0, 5), m, lint };
+  console.log(`${ok ? "✓" : "✗"} ${scen}/${agent ?? "-"}/${view}-${theme}/${sc.id}${err ? "  — " + err : ""}${lint.length ? `  (${lint.length} débord.)` : ""}`);
   return rec;
 }
 
@@ -444,7 +533,8 @@ await Promise.all(Array.from({ length: Math.max(1, JOBS) }, async () => {
     const j = jobs[next++];
     // Une relance : sous charge parallèle, la connexion simulée peut
     // dépasser le délai d'attente des sessions (échec sans rapport
-    // avec l'écran capturé).
+    // avec l'écran capturé). shoot() ne rejette jamais — une cellule
+    // en échec est rapportée, jamais fatale pour la fournée.
     let r = await shoot(j);
     if (!r.ok) r = await shoot(j);
     results.push(r);
@@ -459,7 +549,7 @@ if (LINT) {
   const dirty = results.filter((r) => r.lint?.length);
   const total = results.reduce((n, r) => n + (r.lint?.length ?? 0), 0);
   for (const r of dirty) {
-    console.log(`✗ ${r.scen}/${r.view}-${r.theme}/${r.id} — ${r.title}`);
+    console.log(`✗ ${r.scen}/${r.agent ?? "-"}/${r.view}-${r.theme}/${r.id} — ${r.title}`);
     for (const l of r.lint)
       console.log(`    ${l.kind} ${l.sel} ${l.detail}${l.text ? ` «${l.text}»` : ""}`);
   }
@@ -468,28 +558,36 @@ if (LINT) {
 }
 
 // Régénération partielle : les captures non refaites restent dans la
-// galerie (même clé scénario/vue/thème/écran = remplacée).
-const key = (r) => `${r.scen}/${r.view}-${r.theme}/${r.id}`;
+// galerie (même clé scénario/agent/vue/thème/écran = remplacée).
+const key = (r) => `${r.scen}/${r.agent ?? "-"}/${r.view}-${r.theme}/${r.id}`;
 const prev = existsSync(join(OUT, "manifest.json"))
   ? JSON.parse(readFileSync(join(OUT, "manifest.json"), "utf8")) : null;
-if (prev && (ONLY.length || SCENARIOS.length < 2 || VIEWS.length < 4 || THEMES.length < 2)) {
+if (prev && (ONLY.length || SCENARIOS.length < 2 || AGENTS.length < Object.keys(AGENT_LABELS).length ||
+    VIEWS.length < 4 || THEMES.length < 2)) {
   const fresh = new Set(results.map(key));
   for (const r of prev.shots ?? []) if (!fresh.has(key(r))) results.push(r);
 }
 const allScen = [...new Set(results.map((r) => r.scen))];
+const allAgents = [...new Set(results.map((r) => r.agent).filter(Boolean))];
 const allViews = Object.keys(VIEW).filter((v) => results.some((r) => r.view === v));
 const allThemes = ["dark", "light"].filter((t) => results.some((r) => r.theme === t));
 const order = (r) => SCREENS.findIndex((s) => s.id === r.id);
+const agentIdx = (a) => allAgents.indexOf(a);
 results.sort((a, b) => allScen.indexOf(a.scen) - allScen.indexOf(b.scen) || order(a) - order(b) ||
+  agentIdx(a.agent) - agentIdx(b.agent) ||
   allViews.indexOf(a.view) - allViews.indexOf(b.view) || allThemes.indexOf(a.theme) - allThemes.indexOf(b.theme));
 const manifest = {
   generated_at: new Date().toISOString(), lang: LANG,
   scenarios: Object.fromEntries(allScen.map((s) => [s, SCEN[s].label])),
+  agents: Object.fromEntries(allAgents.map((a) => [a, AGENT_LABELS[a] ?? a])),
   views: Object.fromEntries(allViews.map((v) => [v, VIEW[v].label])),
   themes: allThemes, shots: results,
 };
 writeFileSync(join(OUT, "manifest.json"), JSON.stringify(manifest, null, 1));
 writeFileSync(join(OUT, "index.html"), readFileSync(join(HERE, "fixtures/ui-gallery.html"), "utf8")
   .replace("/*__MANIFEST__*/null", JSON.stringify(manifest)));
-const bad = results.filter((r) => !r.ok).length;
-console.log(`Terminé : ${results.length - bad}/${results.length} captures · ${join(OUT, "index.html")}`);
+// Résumé final : X/Y capturées + liste des cellules en échec (une
+// capture ratée ne tue pas la fournée — exigence du pipeline).
+const failed = results.filter((r) => !r.ok);
+console.log(`Terminé : ${results.length - failed.length}/${results.length} captures · ${join(OUT, "index.html")}`);
+for (const f of failed) console.log(`  ✗ ${key(f)} — ${f.err}`);

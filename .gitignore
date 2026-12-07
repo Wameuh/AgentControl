@@ -36,3 +36,6 @@ graphify-out/
 .claude/skills/
 .cursor/skills/
 .agents/skills/
+
+# Captures de la galerie UI (npm run gallery — sortie locale)
+ui-gallery/

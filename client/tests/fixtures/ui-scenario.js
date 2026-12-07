@@ -7,11 +7,20 @@
 // outils), options de config dynamiques (Bypass Permissions, effort,
 // vitesse, auto-compact) et jauge de contexte. Le mock partagé par les
 // tests reste intact ; les RPC non couvertes ici retombent sur lui.
+//
+// Dimension « agent » : ui-gallery.mjs pose window.__GALLERY_AGENT
+// avant ce script ("" = flotte mixte). Les sessions que les écrans de
+// la galerie ouvrent (SCEN du runner : r3,r4,r5,r6,r8,r12,r15)
+// prennent alors les caps de cet agent — modes, modèles, effort,
+// kinds de permission et syslines de spawn varient par profil
+// (AGENT_DEFS, calqué sur les profils built-in/registre du démon :
+// agents_cfg.rs + agents_auto.rs, et l'annonce réelle d'acp-claude).
 (function () {
   const ti = window.__TAURI_INTERNALS__;
   if (!ti) return;
   const CONN = /Android/i.test(navigator.userAgent)
     ? "ssh-native:pi5.local:22" : "ssh:pi5.local:22";
+  const WANT = window.__GALLERY_AGENT || "";
   const now = Date.now() / 1000;
   const H = 3600;
 
@@ -21,24 +30,238 @@
   } catch { /* iframes sandboxées */ }
 
   const opt = (v, n) => ({ value: v, name: n ?? v });
-  const DEVIN_OPTS = (mode, model) => [
-    { id: "mode", name: "Mode", category: "mode", type: "select", currentValue: mode,
-      options: [opt("normal", "Normal"), opt("plan", "Plan"), opt("bypass", "Bypass Permissions")] },
-    { id: "model", name: "Model", category: "model", type: "select", currentValue: model,
-      options: [opt("swe-21-free", "SWE-21-Free"), opt("swe-21", "SWE-21"), opt("opus", "opus")] },
-    { id: "thought_level", name: "Thinking", category: "thought_level", type: "select", currentValue: "max",
-      options: [opt("low", "Low"), opt("medium", "Medium"), opt("high", "High"), opt("max", "Max")] },
-    { id: "speed", name: "Speed", type: "select", currentValue: "standard",
-      options: [opt("standard", "Standard"), opt("fast", "Fast")] },
-    { id: "auto_compact", name: "auto-compact", type: "select", currentValue: "disabled",
-      options: [opt("disabled"), opt("80%"), opt("90%")] },
-  ];
-  const CLAUDE_OPTS = [
-    { id: "mode", name: "Mode", category: "mode", type: "select", currentValue: "default",
-      options: [opt("default", "Default"), opt("acceptEdits", "Accept edits"), opt("plan", "Plan"), opt("bypassPermissions", "Bypass permissions")] },
-    { id: "model", name: "Model", category: "model", type: "select", currentValue: "opus",
-      options: [opt("opus", "opus"), opt("sonnet", "sonnet"), opt("haiku", "haiku")] },
-  ];
+  const co = (id, name, category, currentValue, options) => ({
+    id, name, category, type: "select", currentValue, options,
+  });
+  const MODELS = (list) => list.map(([v, n]) => opt(v, n));
+
+  // Profils d'agents — un par agent connu du démon (built-in devin /
+  // cursor, registre auto claude / codex / gemini / opencode, + mock
+  // des tests). `plan` = le agent sait sortir du mode plan (permission
+  // ExitPlanMode) ; `advisor` = Profils `advisor_models` non vides.
+  const AGENT_DEFS = {
+    devin: {
+      label: "Devin CLI", via: "builtin",
+      commands: [["devin", "acp"]],
+      modes: ["normal", "plan", "bypass"],
+      models: [
+        ["swe-2-max", "SWE-2 Max"], ["swe-2-high", "SWE-2 High"],
+        ["swe-2-medium", "SWE-2 Medium"], ["swe-2-flash-max", "SWE-2 Flash Max"],
+        ["adaptive", "Adaptive"],
+        ["fusion-swe-2-max-high-sidekick-swe-2-medium-medium", "Fusion SWE-2 Max ↔ SWE-2 Medium"],
+      ],
+      plan: true, advisor: false,
+      opts: (mode, model) => [
+        co("mode", "Mode", "mode", mode,
+          [opt("normal", "Normal"), opt("plan", "Plan"), opt("bypass", "Bypass Permissions")]),
+        co("model", "Model", "model", model, MODELS(AGENT_DEFS.devin.models)),
+        co("thought_level", "Thinking", "thought_level", "max",
+          [opt("low", "Low"), opt("medium", "Medium"), opt("high", "High"), opt("max", "Max")]),
+        co("speed", "Speed", undefined, "standard",
+          [opt("standard", "Standard"), opt("fast", "Fast")]),
+        co("auto_compact", "auto-compact", undefined, "disabled",
+          [opt("disabled"), opt("80%"), opt("90%")]),
+      ],
+      perm: [
+        { option_id: "always", name: "Always Allow", kind: "allow_always" },
+        { option_id: "once", name: "Allow", kind: "allow_once" },
+        { option_id: "no", name: "Reject", kind: "reject_once" },
+      ],
+      spawn: [
+        "agent launched — ACP handshake…",
+        "resuming the native session — loading context…",
+        "agent respawned (session/load=true, resumed — 11734 events replayed)",
+      ],
+    },
+    claude: {
+      label: "Claude", via: "auto",
+      commands: [["acp-claude"]],
+      modes: ["default", "acceptEdits", "plan", "dontAsk", "bypassPermissions"],
+      models: [
+        ["opus", "Opus"], ["sonnet", "Sonnet"], ["haiku", "Haiku"], ["fable", "Fable"],
+        ["claude-opus-4-8", "Opus 4.8"], ["claude-sonnet-4-6", "Sonnet 4.6"],
+        ["claude-haiku-4-5-20251001", "Haiku 4.5"],
+      ],
+      plan: true, advisor: true,
+      opts: (mode, model) => [
+        co("mode", "Mode", "mode", mode,
+          [opt("default", "Default"), opt("acceptEdits", "Accept Edits"),
+           opt("plan", "Plan Mode"), opt("dontAsk", "Don't Ask"),
+           opt("bypassPermissions", "Bypass Permissions")]),
+        co("model", "Model", "model", model, MODELS(AGENT_DEFS.claude.models)),
+        co("thought_level", "Effort", "thought_level", "high",
+          [opt("low", "Low"), opt("medium", "Medium"), opt("high", "High"), opt("max", "Max")]),
+      ],
+      perm: [
+        { option_id: "yes", name: "Yes", kind: "allow_once" },
+        { option_id: "always", name: "Yes, and don't ask again for Bash(npm test) in this project",
+          kind: "allow_always" },
+        { option_id: "no", name: "No", kind: "reject_once" },
+      ],
+      spawn: [
+        "acp-claude spawned — claude -p --input-format stream-json…",
+        "resuming native session — replaying history…",
+        "agent respawned (session/load, 9821 events replayed)",
+      ],
+    },
+    codex: {
+      label: "Codex CLI", via: "auto",
+      commands: [["codex-acp"]],
+      // codex-acp : modes ACP read-only/auto/full-access ; les variantes
+      // d'effort sont des [params] dans l'id modèle, pas un contrôle
+      // d'effort dédié (cf. splitModel côté client).
+      modes: ["read-only", "auto", "full-access"],
+      models: [
+        ["gpt-5.1-codex[reasoning=high]", "GPT-5.1-Codex · reasoning=high"],
+        ["gpt-5.1-codex[reasoning=medium]", "GPT-5.1-Codex · reasoning=medium"],
+        ["gpt-5.1-codex-mini", "GPT-5.1-Codex mini"],
+        ["gpt-5.1", "GPT-5.1"],
+      ],
+      plan: false, advisor: false,
+      opts: (mode, model) => [
+        co("mode", "Mode", "mode", mode,
+          [opt("read-only", "Read-only"), opt("auto", "Auto"), opt("full-access", "Full access")]),
+        co("model", "Model", "model", model, MODELS(AGENT_DEFS.codex.models)),
+      ],
+      perm: [
+        { option_id: "accept", name: "Accept", kind: "allow_once" },
+        { option_id: "accept_session", name: "Accept for session", kind: "allow_always" },
+        { option_id: "decline", name: "Decline", kind: "reject_once" },
+      ],
+      spawn: [
+        "codex-acp spawned — adapter npm…",
+        "resuming rollout — loading context…",
+        "agent respawned (thread/resume, 6110 events replayed)",
+      ],
+    },
+    cursor: {
+      label: "Cursor CLI", via: "builtin",
+      commands: [["cursor-agent", "acp"]],
+      // cursor-agent acp : mode/model appliqués via set_config_option
+      // post-spawn (sous-commande ACP cachée, pas de placeholder argv).
+      modes: ["agent", "ask", "plan"],
+      models: [
+        ["auto", "Auto"], ["composer-1", "Composer 1"],
+        ["gpt-5.2[effort=high]", "GPT-5.2 · effort=high"], ["gpt-5.2", "GPT-5.2"],
+        ["claude-sonnet-4.5", "Claude Sonnet 4.5"],
+      ],
+      plan: true, advisor: false,
+      opts: (mode, model) => [
+        co("mode", "Mode", "mode", mode,
+          [opt("agent", "Agent"), opt("ask", "Ask"), opt("plan", "Plan")]),
+        co("model", "Model", "model", model, MODELS(AGENT_DEFS.cursor.models)),
+      ],
+      perm: [
+        { option_id: "allow", name: "Allow once", kind: "allow_once" },
+        { option_id: "always", name: "Always allow (this session)", kind: "allow_always" },
+        { option_id: "reject", name: "Reject", kind: "reject_once" },
+      ],
+      spawn: [
+        "cursor-agent acp spawned…",
+        "resuming chat — loading context…",
+        "agent respawned (resume, 4310 events replayed)",
+      ],
+    },
+    gemini: {
+      label: "Gemini CLI", via: "auto",
+      commands: [["gemini", "--experimental-acp"]],
+      // Gemini n'annonce que peu de config : modèle seul, pas de mode.
+      modes: [],
+      models: [["gemini-2.5-pro", "Gemini 2.5 Pro"], ["gemini-2.5-flash", "Gemini 2.5 Flash"]],
+      plan: false, advisor: false,
+      opts: (mode, model) => [
+        co("model", "Model", "model", model, MODELS(AGENT_DEFS.gemini.models)),
+      ],
+      perm: [
+        { option_id: "allow", name: "Allow once", kind: "allow_once" },
+        { option_id: "always", name: "Always allow", kind: "allow_always" },
+        { option_id: "deny", name: "Deny", kind: "reject_once" },
+      ],
+      spawn: [
+        "gemini --experimental-acp spawned…",
+        "resuming session — loading context…",
+        "agent respawned (resume, 2204 events replayed)",
+      ],
+    },
+    opencode: {
+      label: "OpenCode", via: "auto",
+      commands: [["opencode", "acp"]],
+      modes: [],
+      models: [
+        ["anthropic/claude-sonnet-4-5", "Claude Sonnet 4.5"],
+        ["openai/gpt-5.1-codex", "GPT-5.1-Codex"],
+        ["google/gemini-2.5-pro", "Gemini 2.5 Pro"],
+      ],
+      plan: false, advisor: false,
+      opts: (mode, model) => [
+        co("model", "Model", "model", model, MODELS(AGENT_DEFS.opencode.models)),
+      ],
+      perm: [
+        { option_id: "allow", name: "Allow", kind: "allow_once" },
+        { option_id: "always", name: "Always", kind: "allow_always" },
+        { option_id: "reject", name: "Reject", kind: "reject_once" },
+      ],
+      spawn: [
+        "opencode acp spawned…",
+        "resuming session — loading context…",
+        "agent respawned (resume, 1877 events replayed)",
+      ],
+    },
+    mock: {
+      label: "Mock agent", via: "config",
+      commands: [["acp-mock"]],
+      // Le mock des tests n'annonce rien : selects masqués, modèle en
+      // saisie libre — le rendu « caps vides » de référence.
+      modes: [], models: [], plan: false, advisor: false,
+      opts: () => undefined,
+      perm: [
+        { option_id: "ok", name: "Approve", kind: "allow_once" },
+        { option_id: "no", name: "Deny", kind: "reject_once" },
+      ],
+      spawn: ["mock agent spawned…", "agent respawned (mock)"],
+    },
+  };
+
+  /** Champs SessionMeta propres à un agent : mode/model courants
+   *  (champs persistés du proto), config_options annoncées,
+   *  modes/modèles déclarés, advisor (claude). `cur` = mode/modèle
+   *  courants souhaités (défaut : premiers de la liste). Tout champ
+   *  absent de la réponse est volontairement omis — l'appelant doit
+   *  l'effacer avant de fusionner (un agent sans advisor ne doit pas
+   *  hériter advisor_models de l'agent d'origine). */
+  function agentCaps(id, cur) {
+    const d = AGENT_DEFS[id];
+    if (!d) return {};
+    const mode = cur?.mode ?? d.modes[0];
+    const model = cur?.model ?? d.models.find(([v]) => !v.startsWith("fusion-"))?.[0] ?? d.models[0]?.[0];
+    const out = {
+      agent: id,
+      available_modes: [...d.modes],
+      available_models: d.models.map(([v]) => v),
+    };
+    if (mode) out.mode = mode;
+    if (model) out.model = model;
+    const opts = d.opts(mode, model);
+    if (opts) out.config_options = opts;
+    if (d.advisor) {
+      // Profil claude « configuré » : le registre auto laisse
+      // advisor_models vide par défaut — on couvre ici la variante
+      // où l'utilisateur a déclaré des choix advisor.
+      out.advisor_models = ["fable", "opus", "sonnet"];
+      out.advisor = cur?.advisor ?? "opus";
+    }
+    return out;
+  }
+  // Pas de cache : les config_options sont sérialisées en JSON à
+  // chaque RPC, mais un objet partagé entre sessions pourrait être
+  // muté en place par le client — une copie fraîche par session.
+  const capsOf = (id, cur) => agentCaps(id, cur);
+
+  // Sessions que les écrans de la galerie ouvrent — sous --agents
+  // elles prennent les caps de l'agent demandé ; les autres sessions
+  // de la flotte gardent leur agent attitré (variété des badges).
+  const OPEN_IDS = new Set(["r3", "r4", "r5", "r6", "r7", "r8", "r12", "r15", "r16"]);
+
   const base = (o) => ({
     conn: CONN, cwd: "/home/dev/projets/agentcontrol", created_at: "2026-11-30T09:00:00Z",
     available_modes: [], available_models: [], available_commands: [
@@ -50,43 +273,90 @@
     ...o,
   });
   const SESSIONS = [
-    base({ id: "r1", agent: "claude", title: "Afférent - road map", group: "Afferent",
-      state: "asleep", state_since: now - 17 * H - 53 * 60, config_options: CLAUDE_OPTS,
+    base({ id: "r1", ...capsOf("claude"), title: "Afférent - road map", group: "Afferent",
+      state: "asleep", state_since: now - 17 * H - 53 * 60,
       context_used: 41000, context_size: 200000 }),
-    base({ id: "r2", agent: "claude", title: "workspace", group: "Afferent",
-      state: "idle", state_since: now - 2 * H, config_options: CLAUDE_OPTS }),
-    base({ id: "r3", agent: "devin", title: "Orchestrator", group: "AgentBacklog",
-      state: "working", state_since: now - 120, config_options: DEVIN_OPTS("normal", "swe-21"),
+    base({ id: "r2", ...capsOf("claude"), title: "workspace", group: "Afferent",
+      state: "idle", state_since: now - 2 * H }),
+    base({ id: "r3", ...capsOf("devin"), title: "Orchestrator", group: "AgentBacklog",
+      state: "working", state_since: now - 120,
       context_used: 98000, context_size: 262000 }),
-    base({ id: "r4", agent: "devin", title: "Admin", group: "AgentControl",
-      state: "asleep", state_since: now - 6 * H, config_options: DEVIN_OPTS("normal", "swe-21") }),
-    base({ id: "r5", agent: "devin", title: "Manager", group: "AgentControl",
-      state: "idle", state_since: now - 300, config_options: DEVIN_OPTS("bypass", "swe-21-free"),
+    base({ id: "r4", ...capsOf("cursor", { mode: "agent" }), title: "Admin", group: "AgentControl",
+      state: "asleep", state_since: now - 6 * H }),
+    base({ id: "r5", ...capsOf("devin", { mode: "bypass", model: "swe-2-max" }), title: "Manager", group: "AgentControl",
+      state: "idle", state_since: now - 300,
       context_used: 156000, context_size: 262000 }),
-    base({ id: "r6", agent: "claude", title: "Worker #429 — coûts des modèles", group: "AgentControl",
+    base({ id: "r6", ...capsOf("claude", { model: "opus" }), title: "Worker #429 — coûts des modèles", group: "AgentControl",
       spawned_by: "r5", origin: "component:backlog-orchestrator",
-      state: "waiting_input", state_since: now - 540, config_options: CLAUDE_OPTS,
+      state: "waiting_input", state_since: now - 540,
       context_used: 212000, context_size: 262000 }),
-    base({ id: "r7", agent: "devin", title: "General", group: "AgentReviewer",
-      state: "compacting", state_since: now - 40, config_options: DEVIN_OPTS("normal", "swe-21") }),
-    base({ id: "r8", agent: "devin", title: "Timer", group: "WoW_Ext",
+    base({ id: "r7", ...capsOf("codex"), title: "General", group: "AgentReviewer",
+      state: "compacting", state_since: now - 40 }),
+    base({ id: "r8", ...capsOf("cursor", { mode: "agent" }), title: "Timer", group: "WoW_Ext",
       state: "dead", state_since: now - 26 * H,
       last_error: { message: "agent process exited (code 137)", kind: "crash", at: "2026-12-05T08:00:00Z", count: 1 } }),
-    base({ id: "r9", agent: "devin", title: "ac430-bypass-test",
-      state: "asleep", state_since: now - 17 * H - 53 * 60, config_options: DEVIN_OPTS("bypass", "swe-21-free") }),
-    base({ id: "r10", agent: "devin", title: "ac430-plan-model",
+    base({ id: "r9", ...capsOf("gemini"), title: "ac430-bypass-test",
+      state: "asleep", state_since: now - 17 * H - 53 * 60 }),
+    base({ id: "r10", ...capsOf("opencode"), title: "ac430-plan-model",
       state: "asleep", state_since: now - 17 * H - 34 * 60 }),
-    base({ id: "r11", agent: "devin", title: "ac430-plan-test", state: "interrupted", state_since: now - 3 * H }),
-    base({ id: "r12", agent: "devin", title: "session", state: "starting", state_since: now - 75 }),
-    base({ id: "r13", agent: "claude", title: "session", state: "idle", state_since: now - 50 * 60 }),
-    base({ id: "r14", agent: "claude", title: "session", state: "idle", state_since: now - 49 * 60 }),
+    base({ id: "r11", ...capsOf("mock"), title: "ac430-plan-test", state: "interrupted", state_since: now - 3 * H }),
+    base({ id: "r12", ...capsOf("devin"), title: "session", state: "starting", state_since: now - 75 }),
+    base({ id: "r13", ...capsOf("codex"), title: "session", state: "idle", state_since: now - 50 * 60 }),
+    base({ id: "r14", ...capsOf("claude"), title: "session", state: "idle", state_since: now - 49 * 60 }),
+    base({ id: "r15", ...capsOf("claude", { mode: "plan", model: "sonnet" }), title: "Revue du plan de migration", group: "AgentControl",
+      state: "waiting_input", state_since: now - 95,
+      context_used: 88000, context_size: 200000 }),
+    base({ id: "r16", ...capsOf("devin"), title: "Import du historique Forgejo", group: "AgentControl",
+      state: "error", state_since: now - 320,
+      last_error: { message: "rate limit reached — retry in 4m", kind: "rate_limit",
+        at: new Date((now - 320) * 1000).toISOString(), count: 2, retry_at: now + 240 },
+      context_used: 143000, context_size: 262000 }),
   ];
+  // Dimension agent : les sessions ouvertes par les écrans prennent
+  // les caps de l'agent demandé (WANT vide = affectations ci-dessus).
+  if (WANT && AGENT_DEFS[WANT]) {
+    const d = AGENT_DEFS[WANT];
+    // Mode/modèle « signature » de certaines sessions, conservés quand
+    // l'agent les connaît (r5 bypass → pastille d'alerte, r15 plan →
+    // sortie de plan, r6 opus → advisor claude).
+    const WANT_CUR = {
+      r5: { devin: "bypass", claude: "bypassPermissions" },
+      r15: { devin: "plan", claude: "plan", cursor: "plan" },
+      r6: { claude: "opus" },
+    };
+    // Tout champ de capacité est effacé avant réassignation : les
+    // sessions de la flotte naissent avec les caps de leur agent
+    // d'origine (r6/r15 claude → advisor_models, config_options…) —
+    // un Object.assign seul laisserait les champs absents du profil
+    // cible (mock sans config_options, non-claude sans advisor) et
+    // la cellule afficherait des sélecteurs impossibles pour l'agent
+    // demandé. Liste alignée sur les champs SessionMeta du proto.
+    const CAP_FIELDS = [
+      "mode", "model", "model_source", "model_override_sid",
+      "available_modes", "available_models", "advisor", "advisor_models",
+      "config_options", "pending_config",
+    ];
+    for (const s of SESSIONS) {
+      if (!OPEN_IDS.has(s.id)) continue;
+      const w = WANT_CUR[s.id]?.[WANT];
+      const cur = {};
+      if (w && d.modes.includes(w)) cur.mode = w;
+      else if (w && d.models.some(([v]) => v === w)) cur.model = w;
+      for (const k of CAP_FIELDS) delete s[k];
+      Object.assign(s, capsOf(WANT, Object.keys(cur).length ? cur : undefined));
+    }
+  }
   const meta = (id) => SESSIONS.find((s) => s.id === id) ?? SESSIONS[4];
+  const agentOf = (id) => meta(id).agent;
 
   let seq = 0;
   const E = (o) => ({ seq: ++seq, ts: "14:" + String(10 + (seq % 50)).padStart(2, "0"), ...o });
   const st = (s) => E({ type: "status_changed", state: s });
   const sys = (t) => E({ type: "system", text: t });
+  const spawnLines = (id, n = 3) => {
+    const l = AGENT_DEFS[agentOf(id)]?.spawn ?? AGENT_DEFS.devin.spawn;
+    return l.slice(0, n);
+  };
   // Journal bavard type « session longue reprise » — reproduit le flux
   // réel : états, pensées en anglais, outils, réponses, redémarrage.
   function manager() {
@@ -112,17 +382,18 @@
       st("idle"),
       sys("agent resumed"),
       st("interrupted"),
-      sys("agent launched — ACP handshake…"),
-      sys("resuming the native session — loading context…"),
-      sys("very long native session — loading context… 11729 events replayed"),
-      sys("agent respawned (session/load=true, resumed — 11734 events replayed)"),
+      ...spawnLines("r5").map(sys),
       st("idle"),
       sys("ac.compact_enabled=off — effective compact threshold: disabled"),
       E({ type: "usage_update", used: 156000, size: 262000 }),
     ];
   }
+  // Permission de commande : options/kinds propres à l'agent de la
+  // session (allow_once/allow_always/reject_once partout, libellés
+  // et portées variables — tri et libellés normalisés côté client).
   function worker() {
     seq = 0;
+    const perm = AGENT_DEFS[agentOf("r6")]?.perm ?? AGENT_DEFS.devin.perm;
     return [
       E({ type: "user_message", text: "Item #429 : les frames model_costs dépassent le budget RPC. Corrige et ajoute un test." }),
       st("working"),
@@ -132,12 +403,55 @@
       E({ type: "tool_call", call_id: "w3", title: "Run cargo test -p agentcontrol-daemon", status: "running", excerpt: "" }),
       st("waiting_input"),
       E({ type: "permission_request", request_id: "p1", title: "Autoriser l'exécution de cargo test -p agentcontrol-daemon ?",
-        options: [
-          { option_id: "always", name: "Always Allow", kind: "allow_always" },
-          { option_id: "once", name: "Allow", kind: "allow_once" },
-          { option_id: "no", name: "Reject", kind: "reject_once" },
-        ] }),
+        options: perm }),
       E({ type: "usage_update", used: 212000, size: 262000 }),
+    ];
+  }
+  // Sortie de plan (ExitPlanMode) : kind switch_mode + option_id
+  // stables de l'adaptateur — le client rend le plan en markdown et
+  // localise les choix (features/perm.ts). Sans mode plan, repli sur
+  // une permission de commande générique pour garder l'écran peuplé.
+  function plan() {
+    seq = 0;
+    const hasPlan = AGENT_DEFS[agentOf("r15")]?.plan;
+    const ev = [
+      E({ type: "user_message", text: "Prépare le plan de migration des coûts par agent." }),
+      st("working"),
+      E({ type: "agent_thought", text: "I'll draft the migration plan and ask before touching anything." }),
+      E({ type: "agent_text", text: "Voici le plan proposé — je n'ai encore rien modifié.\n\n1. Paginer `model_costs` côté démon\n2. Ajouter le test de non-régression\n3. Mettre à jour les docs" }),
+      st("waiting_input"),
+    ];
+    if (hasPlan) {
+      ev.push(E({
+        type: "permission_request", request_id: "p9", kind: "switch_mode",
+        title: "Exit plan mode?",
+        detail: "## Plan de migration\n\n- Paginer la frame `model_costs` en pages de 32 Ko\n- Test de non-régression dans `server/tests.rs`\n- Note dans `docs/maintainer.md`",
+        options: [
+          { option_id: "acceptEdits", name: "Yes, and auto-accept edits", kind: "allow_always" },
+          { option_id: "default", name: "Yes", kind: "allow_once" },
+          { option_id: "plan", name: "No, keep planning", kind: "reject_once" },
+          { option_id: "request_changes", name: "Request changes", kind: "reject_once" },
+        ],
+      }));
+    } else {
+      const perm = AGENT_DEFS[agentOf("r15")]?.perm ?? AGENT_DEFS.devin.perm;
+      ev.push(E({ type: "permission_request", request_id: "p9",
+        title: "Autoriser l'écriture de docs/maintainer.md ?", options: perm }));
+    }
+    ev.push(E({ type: "usage_update", used: 88000, size: 200000 }));
+    return ev;
+  }
+  // Tour mort sur rate limit : le client affiche l'état error +
+  // compte à rebours de retry (last_error.retry_at).
+  function errorSess() {
+    seq = 0;
+    return [
+      E({ type: "user_message", text: "Migre les 400 issues du Forgejo vers le backlog." }),
+      st("working"),
+      E({ type: "tool_call", call_id: "e1", title: "Read crates/forgesync/src/lib.rs", status: "done", excerpt: "" }),
+      E({ type: "agent_text", text: "Je pagine l'API Forgejo par lots de 50." }),
+      E({ type: "error", message: "429 Too Many Requests — rate limit reached" }),
+      st("error"),
     ];
   }
   function dead() {
@@ -148,7 +462,7 @@
       E({ type: "agent_text", text: "Timer configuré." }),
       st("idle"),
       st("asleep"),
-      sys("agent launched — ACP handshake…"),
+      ...spawnLines("r8", 1).map(sys),
       E({ type: "error", message: "agent process exited (code 137) — killed by OOM?" }),
       st("dead"),
     ];
@@ -156,9 +470,7 @@
   function starting() {
     seq = 0;
     return [
-      sys("agent launched — ACP handshake…"),
-      sys("resuming the native session — loading context…"),
-      sys("very long native session — loading context… 4210 events replayed"),
+      ...spawnLines("r12").map(sys),
       st("starting"),
     ];
   }
@@ -175,8 +487,17 @@
   const EVENTS = (id) => {
     if (id === "r5" || id === "r9") return manager();
     if (id === "r6") return worker();
+    if (id === "r15") return plan();
+    if (id === "r16") return errorSess();
     if (id === "r8") return dead();
     if (id === "r12") return starting();
+    if (id === "r7") {
+      // Compactage en cours : le fil se termine sur l'état compacting
+      // (la meta l'annonce déjà — cohérence journal/état).
+      const ev = generic(meta(id).title);
+      ev[ev.length - 1] = st("compacting");
+      return ev;
+    }
     return generic(meta(id).title);
   };
   const STEPS = [
@@ -211,14 +532,27 @@
       const a = args?.params ?? args ?? {};
       switch (m) {
         case "list_sessions": return Promise.resolve(SESSIONS);
-        case "list_agents": return Promise.resolve([
-          { id: "devin", name: "Devin" }, { id: "claude", name: "Claude" }, { id: "codex", name: "Codex" }]);
+        case "list_agents": return Promise.resolve(
+          Object.entries(AGENT_DEFS).map(([id, d]) => ({
+            id, name: d.label, via: d.via, available: true,
+            commands: d.commands,
+            caps: {
+              updated_at: new Date(now * 1000 - H * 5).toISOString(),
+              modes: d.modes.map((v) => opt(v)),
+              models: d.models.map(([v, n]) => opt(v, n)),
+              config_options: d.opts(d.modes[0], d.models[0]?.[0]),
+              current_mode: d.modes[0],
+              current_model: d.models[0]?.[0],
+            },
+          })));
         case "session_info": {
           const s = meta(a.session);
           const ev = EVENTS(s.id);
+          const pending = s.state === "waiting_input"
+            ? (s.id === "r15" ? ["p9"] : ["p1"]) : [];
           return Promise.resolve({
             meta: s, alive: !["dead", "asleep", "interrupted"].includes(s.state),
-            pending: s.state === "waiting_input" ? ["p1"] : [],
+            pending,
             last_seq: ev.length, steps: s.id === "r5" ? STEPS : undefined,
           });
         }
