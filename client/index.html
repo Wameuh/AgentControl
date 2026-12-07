@@ -1135,10 +1135,11 @@
       </form>
     </dialog>
 
-    <!-- data-lint-ok : l'animation d'entrée (translateX) gonfle
+    <!-- data-lint-ok="x" : l'animation d'entrée (translateX) gonfle
          scrollWidth de #toasts pendant ~180 ms — mesure transitoire,
-         pas un débordement ; .toast-msg a déjà ses gardes wrap. -->
-    <div id="toasts" data-lint-ok></div>
+         pas un débordement ; seul l'axe x est exempté, le wrap vertical
+         reste linté (.toast-msg a déjà ses gardes). -->
+    <div id="toasts" data-lint-ok="x"></div>
 
     <dialog id="dlg-qr">
       <form method="dialog">

@@ -28,7 +28,7 @@
 // dans la galerie. Rien n'est envoyé hors de la machine : le démon est
 // simulé (tests/tauri-mock.js), le serveur est un vite preview local.
 import puppeteer from "puppeteer-core";
-import { spawn } from "node:child_process";
+import { startVitePreview } from "./lib/vite-preview.mjs";
 import { readFileSync, writeFileSync, mkdirSync, existsSync, readdirSync } from "node:fs";
 import { homedir } from "node:os";
 import { join, resolve } from "node:path";
@@ -48,7 +48,6 @@ const ONLY = list("only", "");
 const LANG = arg("lang", "fr");
 const LINT = process.argv.includes("--lint");
 const JOBS = Number(arg("jobs", "4"));
-const PORT = Number(process.env.GALLERY_PORT || 4791);
 
 if (!existsSync(join(CLIENT, "dist/index.html"))) {
   console.error("dist/ absent — lancer d'abord `npm run build`.");
@@ -255,7 +254,13 @@ function lintOverflow() {
   const bad = [];
   for (const e of document.querySelectorAll("body *")) {
     if (!(e instanceof HTMLElement)) continue; // SVG et cie
-    if (e.closest("[data-lint-ok]")) continue;
+    // [data-lint-ok] : opt-out global, ou scopé par axe
+    // (data-lint-ok="x" / "y") — ex. #toasts n'exempte que le débordement
+    // horizontal transitoire de son animation d'entrée.
+    const okEl = e.closest("[data-lint-ok]");
+    const okV = okEl ? okEl.getAttribute("data-lint-ok") || "" : null;
+    const okX = okV !== null && (okV === "" || okV.includes("x"));
+    const okY = okV !== null && (okV === "" || okV.includes("y"));
     const r = e.getBoundingClientRect();
     if (r.width < 1 || r.height < 1) continue;
     const cs = getComputedStyle(e);
@@ -275,7 +280,7 @@ function lintOverflow() {
       }
       return false;
     };
-    if (e.scrollWidth > e.clientWidth + TOL) {
+    if (!okX && e.scrollWidth > e.clientWidth + TOL) {
       if (cs.overflowX === "visible" && !scroller("x"))
         bad.push({ e, kind: "spill-x", detail: `${e.scrollWidth}>${e.clientWidth}` });
       else if ((cs.overflowX === "hidden" || cs.overflowX === "clip") &&
@@ -283,7 +288,7 @@ function lintOverflow() {
         bad.push({ e, kind: "clip-x", detail: `${e.scrollWidth}>${e.clientWidth}` });
       // auto|scroll : bande défilante voulue.
     }
-    if (e.scrollHeight > e.clientHeight + TOL) {
+    if (!okY && e.scrollHeight > e.clientHeight + TOL) {
       if (cs.overflowY === "visible" && !scroller("y"))
         bad.push({ e, kind: "spill-y", detail: `${e.scrollHeight}>${e.clientHeight}` });
       else if ((cs.overflowY === "hidden" || cs.overflowY === "clip") &&
@@ -311,7 +316,10 @@ function lintOverflow() {
       const dr = d.getBoundingClientRect();
       const over = x ? dr.right > limit + TOL : dr.bottom > limit + TOL;
       if (!over) continue;
-      if (d.closest("[data-lint-ok]")) exemptCause = true;
+      const axis = x ? "x" : "y";
+      const dov = d.closest("[data-lint-ok]");
+      const dv = dov ? dov.getAttribute("data-lint-ok") || "" : null;
+      if (dv !== null && (dv === "" || dv.includes(axis))) exemptCause = true;
       else realCause = true;
     }
     return exemptCause && !realCause;
@@ -323,13 +331,10 @@ function lintOverflow() {
 }
 
 // ---------- exécution ----------
-const server = spawn("npx", ["vite", "preview", "--port", String(PORT), "--strictPort"], {
-  cwd: CLIENT, stdio: "ignore", detached: true,
-});
-const stopServer = () => { try { process.kill(-server.pid); } catch {} };
-process.on("exit", stopServer);
-process.on("SIGINT", () => process.exit(130));
-await sleep(2000);
+// Port éphémère via le helper partagé (même infra que les smokes/e2e) —
+// pas de collision avec un autre worktree ou un process local.
+process.chdir(CLIENT); // vite preview résout node_modules depuis cwd
+const { base } = await startVitePreview();
 const browser = await puppeteer.launch({
   executablePath: CHROME, headless: "new",
   args: ["--no-sandbox", "--disable-dev-shm-usage", "--font-render-hinting=none"],
@@ -396,7 +401,7 @@ async function shoot({ scen, view, theme, sc }) {
   mkdirSync(join(OUT, scen, `${view}-${theme}`), { recursive: true });
   let ok = true, err = "";
   try {
-    await p.goto(`http://localhost:${PORT}/${v.hash}`, { waitUntil: "networkidle0", timeout: 20000 });
+    await p.goto(`${base}/${v.hash}`, { waitUntil: "networkidle0", timeout: 20000 });
     // Connexion auto (saved_connections du mock) ; repli formulaire
     // seulement si le formulaire est réellement affiché.
     await p.waitForSelector(".sess", { visible: true, timeout: 15000 }).catch(async () => {
@@ -446,7 +451,7 @@ await Promise.all(Array.from({ length: Math.max(1, JOBS) }, async () => {
   }
 }));
 await browser.close();
-stopServer();
+// vite preview meurt avec le process (handler du helper startVitePreview).
 
 // Mode --lint : verdict de test — chaque débordement est listé et
 // fait échouer la commande (CI). Pas de manifeste : rien à fusionner.
