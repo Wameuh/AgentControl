@@ -89,6 +89,7 @@ import { appMenuItems } from "./mobile/app-menu";
 import { Pins } from "./features/pins";
 import { Steps, type SessionStep } from "./features/steps";
 import { initTelemetry } from "./features/telemetry";
+import { applyReadWidth, initReadColGrip } from "./core/readwidth";
 import { initLang, t, applyStatic } from "./i18n";
 import { engineReport, debugNoCv } from "./core/engine";
 import type { AcEvent, SavedConn } from "./core/types";
@@ -100,6 +101,9 @@ applyTheme(themePref());
 applyAccent(accentPref());
 // Intensité d'accent — dimension orthogonale, classe accent-strong.
 applyAccentStrong(accentStrongPref(), false);
+// Largeur de colonne de lecture (préférence locale « ac-read-w », #457) —
+// variables posées avant le premier rendu, comme le thème.
+applyReadWidth();
 applyStatic();
 // Capacités du moteur de rendu (field-sizing / content-visibility /
 // contain) — détectées au boot, loguées et affichées dans « À propos »
@@ -642,6 +646,7 @@ initModelCosts({ capable: (c) => conns.rpcCapable(c, "model_costs", "model_costs
 initModelCatalog({ capable: (c) => conns.rpcCapable(c, "model_catalog", "model_catalog") });
 pins.init();
 steps.init();
+initReadColGrip();
 // Barre + feuille Session mobiles (S1/S2) : câblage des conditions —
 // mêmes gates capability que l'ancien menu ⋮ du header.
 initSessionSheet({

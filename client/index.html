@@ -155,6 +155,10 @@
             </div>
           </div>
           <button id="btn-bottom" hidden data-icon="down" data-i18n-title="bottom_title" title="Latest"></button>
+          <!-- Poignée de redimensionnement de la colonne de lecture (#457) :
+               positionnée par core/readwidth.ts sur le bord droit de la
+               colonne ; masquée sur Android et fenêtre étroite. -->
+          <div id="read-col-grip" role="separator" aria-orientation="vertical" tabindex="0" data-i18n-aria="colw_grip" aria-label="Resize reading column" hidden></div>
           <div id="queue-bar" hidden></div>
           <div id="queue-panel" hidden>
             <header id="qp-head">
@@ -339,6 +343,14 @@
                       <option value="30" data-i18n="prefetch_30s">Every 30 s</option>
                       <option value="60" data-i18n="prefetch_1m">Every minute</option>
                       <option value="300" data-i18n="prefetch_5m">Every 5 min</option>
+                    </select>
+                  </label>
+                  <label class="s-row"><span class="s-txt"><span data-i18n="colw_label">Reading column width</span>
+                      <small class="s-desc" data-i18n="colw_desc">Width of the conversation column — or drag its right edge in the chat</small></span>
+                    <select id="s-colw">
+                      <option value="900px" data-i18n="colw_comfort">Comfortable (~900 px)</option>
+                      <option value="1200px" data-i18n="colw_large">Wide (~1200 px)</option>
+                      <option value="100%" data-i18n="colw_full">Full width</option>
                     </select>
                   </label>
                   <label class="s-row"><span class="s-txt"><span data-i18n="images_label">Remote images in chat</span>

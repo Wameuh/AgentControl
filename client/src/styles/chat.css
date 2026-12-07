@@ -9,10 +9,12 @@
 
 /* Bouton flottant "revenir au dernier message" (visible si scrollé haut) */
 #btn-bottom {
-  /* Accroché au bord droit de la colonne de lecture (~900 px centrée),
-     pas à celui de la fenêtre : 50% - 416px = bord de colonne moins
-     padding 16 et marge 18 ; 34 px en dessous de la colonne. */
-  position: absolute; right: max(34px, calc(50% - 416px)); bottom: 100px; z-index: 15;
+  /* Accroché au bord droit de la colonne de lecture (centrée, largeur
+     --read-col-w — 900 px par défaut, cf. core/readwidth.ts #457), pas à
+     celui de la fenêtre : 50% - demi-largeur + 34 px = bord de colonne
+     moins padding 16 et marge 18. Le max() garde 34 px sous le bord sur
+     les fenêtres étroites et en pleine largeur. */
+  position: absolute; right: max(34px, calc(50% - var(--read-col-h, 450px) + 34px)); bottom: 100px; z-index: 15;
   border-radius: 999px; padding: 7px 14px; font-size: 14px;
   background: var(--panel-solid); border: 1px solid var(--line-strong);
   color: var(--accent); cursor: pointer; box-shadow: 0 4px 18px rgba(0, 0, 0, .4);
@@ -383,9 +385,43 @@ body:not(.android) #chat-more { display: inline-flex; }
 #events, #queue-bar, #queue-panel, #pins-panel, #steps-panel, #composer {
   /* width:100% requis : sans taille transverse définie, les marges
      auto absorbent tout l'espace libre et l'item se shrink-wrappe
-     (fit-content) au lieu de s'étirer puis se centrer. */
-  width: 100%; max-width: 900px; margin-inline: auto;
+     (fit-content) au lieu de s'étirer puis se centrer.
+     --read-col-w : préférence locale « ac-read-w » (core/readwidth.ts,
+     #457) — 900 px défaut, 1200 px / 100 % / px libre au choix. */
+  width: 100%; max-width: var(--read-col-w, 900px); margin-inline: auto;
 }
+
+/* Poignée de redimensionnement de la colonne (#457) : fine ligne vertical
+   sur le bord droit de la colonne, zone de saisie de 14 px DANS LA MARGE
+   (left/top/height posés en JS par core/readwidth.ts — jamais sur la
+   scrollbar de #events). Sous les overlays
+   (#chat.*-open, z 25) et masquée par le JS sur Android / fenêtre
+   étroite — le réglage « Pleine largeur » reste accessible dans les
+   Paramètres → Discussion. */
+#read-col-grip {
+  position: absolute; z-index: 6; width: 14px;
+  cursor: col-resize; touch-action: none;
+}
+#read-col-grip::before {
+  /* La boîte de saisie est dans la marge (à droite du bord de colonne) —
+     le filet se peint sur le bord lui-même, à gauche de la boîte. */
+  content: ""; position: absolute; top: 0; bottom: 0; left: 0;
+  width: 2px; border-radius: 2px;
+  background: var(--dim); opacity: .3; transition: opacity .15s, background .15s;
+}
+#read-col-grip:hover::before { opacity: .8; }
+#read-col-grip.drag::before, #read-col-grip.drag {
+  opacity: 1;
+}
+#read-col-grip.drag::before { background: var(--accent); }
+/* Focus clavier : filet accent — l'outline est retiré mais l'indicateur
+   reste visible (le grip est un séparateur redimensionnable). */
+#read-col-grip:focus-visible { outline: none; }
+#read-col-grip:focus-visible::before {
+  opacity: .9; background: var(--accent);
+}
+body.android #read-col-grip { display: none !important; }
+
 /* Voile sous le fil : teinte --bg à alpha élevé (--thread-bg, base.css)
    — la triangulation du mesh transparaît en filigrane sans compromettre
    la lecture, et sans backdrop-filter (coût scroll sur grande surface).

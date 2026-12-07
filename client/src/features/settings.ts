@@ -41,6 +41,7 @@ import { DlModelsPanel } from "./dl-models";
 import type { Tts } from "./tts";
 import { setTelemetryPref, telemetryPref } from "./telemetry";
 import { PREFETCH_KEY, prefetchIntervalMs } from "./session-prefetch";
+import { applyReadWidth, readWidthCss, isReadWidthCss, READ_W_PRESETS } from "../core/readwidth";
 
 /** Préférence d'envoi : "queue" (file FIFO, défaut) | "steer" (injection
  *  mid-turn quand l'agent tourne ; idle → envoi normal côté démon). */
@@ -189,6 +190,31 @@ export class SettingsPanel {
     return !$("settings-view").hidden;
   }
 
+  /** Select « largeur de colonne » : reflète la préférence « ac-read-w ».
+   *  Une valeur posée à la souris (px libre, #457) n'est pas un palier —
+   *  une option « Personnalisée » est injectée pour la représenter ;
+   *  choisir un palier la remplace. `preserveStaged` garde la sélection
+   *  en cours (palier ou custom stagé non enregistré) au lieu de relire
+   *  la préférence persistée — sinon un « Enregistrer » groupant langue
+   *  + largeur perdrait le choix de largeur (apply de s-lang rejoue ce
+   *  sync en cours de save). */
+  private syncColwSelect(preserveStaged = false) {
+    const sel = $("s-colw") as HTMLSelectElement;
+    const keep = preserveStaged ? sel.value : "";
+    for (const o of [...sel.options]) if (o.dataset.custom) o.remove();
+    const cur = keep !== "" && isReadWidthCss(keep) ? keep : readWidthCss();
+    if (!(READ_W_PRESETS as readonly string[]).includes(cur)) {
+      const o = document.createElement("option");
+      o.value = cur;
+      o.dataset.custom = "1";
+      o.textContent = t("colw_custom", {
+        px: Math.round(parseFloat(cur) || 0),
+      });
+      sel.append(o);
+    }
+    sel.value = cur;
+  }
+
   /** Rend les éléments recouverts de #chat inertes (clics + tabulation) —
    *  le <dialog> modal captait le focus, un <div> doit le faire à la main. */
   private setChatInert(v: boolean) {
@@ -211,6 +237,7 @@ export class SettingsPanel {
     ($("s-prefetch") as HTMLSelectElement).value = String(
       Math.round(prefetchIntervalMs() / 1000),
     );
+    this.syncColwSelect();
     ($("s-autoconn") as HTMLInputElement).checked =
       localStorage.getItem("ac-autoconnect") !== "0";
     if (!isWeb) void this.refreshPairConns();
@@ -551,6 +578,11 @@ export class SettingsPanel {
       apply: () => {
         setLang(($("s-lang") as HTMLSelectElement).value as Lang);
         this.langChanged();
+        // L'option « Personnalisée » injectée porte un libellé t() —
+        // applyStatic ne la retraduit pas (pas de data-i18n) : reconstruite
+        // en préservant la sélection stagée (largeur modifiée + langue
+        // enregistrées dans le même « Enregistrer »).
+        this.syncColwSelect(true);
         this.snav.render();
         // setLang → applyStatic a retraduit les options → lire leurs
         // libellés après coup pour les résumés de section.
@@ -589,6 +621,17 @@ export class SettingsPanel {
           Math.round(prefetchIntervalMs() / 1000),
         );
       },
+    });
+    this.stage("s-colw", {
+      apply: () => {
+        applyReadWidth(($("s-colw") as HTMLSelectElement).value, true);
+        this.syncSecStates();
+      },
+      reset: () => this.syncColwSelect(),
+      // Aperçu live : la colonne change de largeur sans persister —
+      // « Annuler »/fermeture rejoue reset + preview (retour au persisté).
+      preview: () =>
+        applyReadWidth(($("s-colw") as HTMLSelectElement).value, false),
     });
     this.stage("s-autoconn", {
       apply: () => {
@@ -869,7 +912,7 @@ export class SettingsPanel {
     $("s-st-appearance").textContent =
       `${opt("s-theme")} · ${opt("s-accent")} · ${opt("s-accent-int")}`;
     $("s-st-chat").textContent =
-      `${opt("s-sendmode")} · ${opt("s-images")} · ${opt("s-prefetch")}`;
+      `${opt("s-sendmode")} · ${opt("s-images")} · ${opt("s-prefetch")} · ${opt("s-colw")}`;
     const sndOn = ($("s-snd") as HTMLInputElement).checked;
     const notifOn = !isWeb && ($("s-notif") as HTMLInputElement).checked;
     $("s-st-notif").textContent = [
