@@ -461,7 +461,7 @@ body.android #btn-mic { align-self: flex-end; }
 
 /* « Bypass Permissions » : bandeau d'alerte permanent en tête de la
    feuille Session + section Mode teintée — miroir mobile de la pastille
-   desktop (#chat-bypass / .sess-bypass). */
+   desktop (#chat-bypass). */
 body.android .ss-bypass {
   display: flex; align-items: center; gap: 9px;
   margin: 4px 2px 8px; padding: 10px 12px; border-radius: 10px;

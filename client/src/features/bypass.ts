@@ -2,9 +2,9 @@
 // « Bypass Permissions » : mode où l'agent agit SANS jamais demander
 // d'autorisation — le réglage le plus risqué de l'app. Détection par la
 // valeur du mode ("bypass" devin, "bypassPermissions" claude — tout id
-// contenant « bypass »), pastille d'alerte permanente (header, ligne
-// sidebar, diagramme, feuille Session mobile) et confirmation explicite
-// à l'activation via #dlg-bypass.
+// contenant « bypass »), signal d'alerte permanent dans les vues de
+// session (header, feuille Session mobile, barre mobile) et confirmation
+// explicite à l'activation via #dlg-bypass.
 // ---------------------------------------------------------------------------
 
 import { $ } from "../core/dom";
