@@ -232,7 +232,8 @@ body:not(.android) #chat-more { display: inline-flex; }
   /* « Interrompre » passe icône-seule quand il ne reste plus la place
      que pour l'essentiel (gemme/jauge effacées plus bas — la règle
      display:none doit passer APRÈS leurs display:inline-flex). */
-  #btn-cancel { padding: 0 10px; }
+  /* icône-seule : même silhouette 30×30 que les act-ico voisines. */
+  #btn-cancel { width: 30px; padding: 0; }
   #btn-cancel [data-i18n] { display: none; }
 }
 
