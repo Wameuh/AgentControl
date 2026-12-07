@@ -102,7 +102,11 @@ let w2 = await colW(p);
 check("persistance reload", Math.abs(w2 - w1) < 4, `w=${w2.toFixed(1)}`);
 
 // — 3b. croissance du composer : #events rétrécit sans que #chat bouge —
-//    la poignée (RO sur #events) doit suivre ses bornes, pas déborder —
+//    la poignée (RO sur #events) doit suivre ses bornes, pas déborder.
+//    #input est désactivé sans session ouverte → on en ouvre une (le mock
+//    en fournit) pour que la frappe fasse réellement grandir le composer.
+await p.evaluate(() => document.querySelector(".sess")?.click());
+await sleep(1200);
 const boundsOk = () =>
   p.evaluate(() => {
     const g = document.getElementById("read-col-grip").getBoundingClientRect();
@@ -110,9 +114,15 @@ const boundsOk = () =>
     return g.top >= e.top - 1 && g.bottom <= e.bottom + 1 && g.height > 50;
   });
 check("bornes poignée = #events", await boundsOk());
+const evH0 = await p.evaluate(
+  () => document.getElementById("events").getBoundingClientRect().height);
 await p.click("#input");
 await p.keyboard.type("x".repeat(400));
 await sleep(400);
+const evH1 = await p.evaluate(
+  () => document.getElementById("events").getBoundingClientRect().height);
+check("composer a grandi (#events rétréci)", evH1 < evH0 - 10,
+  `events ${evH0.toFixed(0)} → ${evH1.toFixed(0)}`);
 check("bornes après croissance composer", await boundsOk());
 await p.evaluate(() => {
   const i = document.getElementById("input");
