@@ -1217,9 +1217,17 @@ impl Session {
         }
         // Pop sous le lock : une entrée retirée ici ne peut pas être
         // livrée en double par le runner (le drain repart d'un push ou
-        // du re-queue explicite ci-dessous).
+        // du re-queue explicite ci-dessous). /compact occupé : Held AVANT
+        // le retrait — jamais steer-injecté (#461), file strictement
+        // inchangée (pas de trou FIFO ni d'orphelin si le runner sort
+        // entre la lecture et la réinsertion).
         let (text, src) = {
             let mut q = self.prompt_queue.lock().unwrap();
+            if self.busy.load(Ordering::SeqCst)
+                && q.get(idx).is_some_and(|(t, _)| is_compact_cmd(t))
+            {
+                return SteerOutcome::Held("busy");
+            }
             match q.remove(idx) {
                 Some(e) => e,
                 None => return SteerOutcome::Gone,
@@ -1265,17 +1273,26 @@ impl Session {
         }
         // /compact ne peut pas être steer-injecté : l'agent ne compacte
         // pas pendant un tour — le refus serait textuel (jamais d'erreur
-        // RPC) et la retenue armée deviendrait fantôme (#461). Remise à
-        // sa place : le drain le livrera en fin de tour.
+        // RPC) et la retenue armée deviendrait fantôme (#461). File
+        // quasi toujours déjà filtrée AVANT le pop ci-dessus — cette
+        // branche ne couvre que la fenêtre où busy a basculé entre les
+        // deux lectures : remise à sa place avec l'invariant des
+        // branches voisines (busy.swap sous le lock + drain si le
+        // runner était déjà parti), puis Held.
         if is_compact_cmd(&text) {
             if self.is_waking() {
                 self.arm_wake_pending();
             }
-            let mut q = self.prompt_queue.lock().unwrap();
-            let at = idx.min(q.len());
-            q.insert(at, (text, src));
-            drop(q);
+            let was_busy = {
+                let mut q = self.prompt_queue.lock().unwrap();
+                let at = idx.min(q.len());
+                q.insert(at, (text, src));
+                self.busy.swap(true, Ordering::SeqCst)
+            };
             self.emit_queue_changed();
+            if !was_busy {
+                self.spawn_drain();
+            }
             return SteerOutcome::Held("busy");
         }
         // Génération capturée AVANT le spawn : une tâche schedulée après

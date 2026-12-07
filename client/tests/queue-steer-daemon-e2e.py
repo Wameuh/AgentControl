@@ -12,6 +12,11 @@ Scénarios couverts :
   4. index périmé   → « gone » sur file vide.
   5. entrée peer    → queue_steer fonctionne sans émettre de
      user_message (le peer_message existe déjà).
+  6. #461           → /compact jamais steer-injecté pendant un tour :
+     en file + sysline compact_deferred, queue_steer → held/busy sans
+     mutation ; refus textuel de démarrage → compact_done soldé
+     immédiatement (reason « command rejected »), sans timeout
+     fantôme ni relance « continue your task ».
 
 Usage : cargo build --release -p agentcontrol-daemon &&
         python3 client/tests/queue-steer-daemon-e2e.py
@@ -313,126 +318,92 @@ def main():
                   for e in evs),
               str([e.get("text") for e in evs if e["type"] == "system"]))
 
-        # --- 2b. Régression : steer refusé d'un /compact --------------------
-        # arm_compact tiré par le steer puis prompt refusé → la retenue
-        # doit être désarmée (sinon la file reste bloquée ~180 s).
+        # --- 2b. Régression #461 : /compact jamais steer-injecté -----------
+        # Pendant un tour occupé, un /compact n'est plus steer-injecté :
+        # il part en file (sysline dédiée compact_deferred) et queue_steer
+        # répond held/busy SANS mutation — file strictement inchangée,
+        # rien n'atteint l'agent (le refus textuel de l'agent rendait la
+        # retenue fantôme jusqu'au timeout avant ce fix).
+        n_cpt = prompts_count("/compact")
         c.result("send", session=sid, text="/compact")
-        q = wait_for(lambda: "/compact" in
-                     c.result("queue_list", session=sid)["queue"], 5)
-        check("/compact en file pour le steer", q,
+        q = wait_for(lambda: c.result("queue_list", session=sid)["queue"]
+                     == ["third", "/compact"], 5)
+        check("/compact en file derrière third", q,
               str(c.result("queue_list", session=sid)["queue"]))
+        evs = c.result("events", session=sid, limit=100)["events"]
+        check("sysline « compact requested — queued for end of turn »",
+              any(e["type"] == "system" and e.get("code") == "compact_deferred"
+                  for e in evs),
+              str([e.get("code") for e in evs if e["type"] == "system"]))
         r = c.result("queue_steer", session=sid, index=1)
-        check("/compact refusé → requeued", r["delivered"] == "requeued", str(r))
-        c.result("send", session=sid, text="after-cmd")
-        r = c.result("queue_steer", session=sid, index=2)
-        check("retenue désarmée : steer suivant pas held/compact",
-              r["delivered"] == "requeued" and r.get("reason") != "compact", str(r))
-        st = c.result("session_info", session=sid).get("meta", {}).get("state")
-        check("état pas resté « compacting »", st != "compacting", st)
-        # Nettoie « after-cmd » (restant en file) — la phase compact suit.
-        c.result("queue_drop", session=sid, index=2)
+        check("/compact steer → held/busy", r["delivered"] == "held"
+              and r.get("reason") == "busy", str(r))
+        check("held/busy : file inchangée", r.get("queue") == ["third", "/compact"],
+              str(r))
+        time.sleep(0.3)
+        check("/compact jamais injecté à l'agent",
+              prompts_count("/compact") == n_cpt,
+              f"prompts={prompts_count('/compact')} attendu={n_cpt}")
+        # Purge la file pour la suite — le tour « first » tourne encore.
         c.result("queue_drop", session=sid, index=1)
-        q = wait_for(lambda: c.result("queue_list", session=sid)["queue"] == ["third"], 5)
-        check("file purgée pour la phase compact", q,
+        c.result("queue_drop", session=sid, index=0)
+        q = wait_for(lambda: c.result("queue_list", session=sid)["queue"] == [], 5)
+        check("file purgée avant la phase rejet", q,
               str(c.result("queue_list", session=sid)["queue"]))
 
-        # --- 2c. Régression : refus tardif en dernier volant -----------------
-        # /compact steeré retenu côté agent (holderr) pendant que le tour
-        # « first » finit : à l'erreur tardive le steer est le dernier
-        # prompt en vol → prompt_rpc a posé « compacting » sur la retenue
-        # armée. Le désarmement doit redresser l'état ET relancer le drain
-        # — busy est resté vrai sans runner, la seule réinsertion
-        # laisserait l'entrée orpheline indéfiniment.
-        c.result("queue_drop", session=sid, index=0)   # « third » — file vide
-        set_mode("holderr")        # retenir + répondre en erreur au release
-        c.result("send", session=sid, text="/compact")
-        q = wait_for(lambda: c.result("queue_list", session=sid)
-                     ["queue"] == ["/compact"], 5)
-        check("/compact en file pour le refus tardif", q,
-              str(c.result("queue_list", session=sid)["queue"]))
-        r = c.result("queue_steer", session=sid, index=0)
-        check("steer retenu côté agent → verdict optimiste",
-              r["delivered"] == "steer", str(r))
+        # --- 2c. Refus textuel de démarrage → retenue soldée immédiatement -
+        # send+steer d'un /compact pendant le tour : en file (compact_
+        # deferred), livré par le drain en fin de tour avec armement au
+        # drain. L'agent répond « Cannot compact while the agent is
+        # working. » en TEXTE — le RPC reste Ok. La retenue doit être
+        # soldée aussitôt (reason « command rejected »), jamais après le
+        # timeout, et sans relance « continue your task ».
         set_mode("hold")
-        release()                  # « first » rend la main — succès
-        time.sleep(0.5)
-        set_mode("holderr")
-        release()                  # refus tardif du /compact steeré — dernier volant
-        # Refus → remise en file puis drain : /compact est re-livré à
-        # l'agent (retenu sous holderr) — la file retombe vite à vide.
-        q = wait_for(lambda: c.result("queue_list", session=sid)["queue"] == [], 10)
-        check("refus tardif : /compact re-livré par le drain (pas orphelin)", q,
-              str(c.result("queue_list", session=sid)["queue"]))
-        st = c.result("session_info", session=sid).get("meta", {}).get("state")
-        check("état pas resté « compacting » fantôme", st != "compacting", st)
-        release()                  # /compact re-livré → erreur terminale
-        # Échec de tour terminal (kind « other » — stub -32000) : depuis
-        # #486 un échec sans retry auto (rate_limit / agent mort) n'est
-        # PLUS remis en file — le message reste journalisé comme envoi
-        # échoué, l'utilisateur décide (forced send, set_model, resume).
-        # La retenue d'erreur suspend la file jusqu'à action explicite.
-        ok = wait_for(lambda: c.result("session_info", session=sid)
-                      .get("meta", {}).get("state") == "error", 5)
-        st = c.result("session_info", session=sid).get("meta", {}).get("state")
-        check("refus drain : état error (retenue posée)", st == "error", st)
-        q = c.result("queue_list", session=sid)["queue"]
-        check("refus drain : file vide (échec terminal non re-queué, #486)",
-              ok and q == [], f"state={st} queue={q}")
-        # Un envoi forcé lève la retenue — la file est déjà vide (le
-        # /compact fautif n'est pas re-queué : kind « other » sans retry).
-        set_mode("accept")
-        c.result("send", session=sid, text="flush2c", force=True)
-        ok = wait_for(lambda: c.result("session_info", session=sid)
-                      .get("meta", {}).get("state") == "idle", 10)
-        check("session de retour idle après le refus tardif", ok,
-              c.result("session_info", session=sid).get("meta", {}).get("state"))
-        q = c.result("queue_list", session=sid)["queue"]
-        check("file vide en fin de refus tardif", q == [], str(q))
-
-        # --- 2d. Régression : send+steer d'un /compact refusé -----------------
-        # Même scénario via send_prompt (steer d'un send classique) : la
-        # remise en file doit rester inconditionnelle — conditionner le
-        # drain au désarmement par « || » court-circuiterait l'enfilement
-        # et perdrait la commande. Détection : le stub journalise chaque
-        # prompt reçu — un /compact remis puis re-livré compte 2 envois.
-        set_mode("hold")
-        c.result("send", session=sid, text="t2d")
-        ok = wait_for(lambda: c.result("session_info", session=sid)
-                      .get("meta", {}).get("state") == "working", 5)
-        check("tour t2d retenu (session busy)", ok,
-              c.result("session_info", session=sid).get("meta", {}).get("state"))
         n_cpt = prompts_count("/compact")
         c.result("send", session=sid, text="/compact", steer=True)
-        ok = wait_for(lambda: prompts_count("/compact") > n_cpt, 5)
-        check("send+steer : /compact remis à l'agent", ok,
-              f"prompts={prompts_count('/compact')} attendu>{n_cpt}")
-        release()                     # fin du tour t2d — succès (mode hold)
-        time.sleep(0.5)
-        set_mode("holderr")
-        release()                     # refus tardif du /compact — dernier volant
-        ok = wait_for(lambda: prompts_count("/compact") >= n_cpt + 2, 10)
-        check("send+steer : /compact remis en file ET re-livré", ok,
-              f"prompts={prompts_count('/compact')} attendu>={n_cpt + 2}")
-        release()                     # /compact re-livré → erreur terminale
-        ok = wait_for(lambda: c.result("session_info", session=sid)
-                      .get("meta", {}).get("state") == "error", 5)
-        st = c.result("session_info", session=sid).get("meta", {}).get("state")
-        check("send+steer : état error (retenue posée)", st == "error", st)
-        q = c.result("queue_list", session=sid)["queue"]
-        check("send+steer : file vide (échec terminal non re-queué, #486)",
-              ok and q == [], f"state={st} queue={q}")
-        set_mode("accept")
-        c.result("send", session=sid, text="flush2d", force=True)
+        q = wait_for(lambda: c.result("queue_list", session=sid)["queue"]
+                     == ["/compact"], 5)
+        check("send+steer /compact : en file", q,
+              str(c.result("queue_list", session=sid)["queue"]))
+        time.sleep(0.2)
+        check("send+steer /compact : pas injecté", prompts_count("/compact") == n_cpt,
+              f"prompts={prompts_count('/compact')}")
+        release()                     # « first » rend la main → drain livre /compact
+        ok = wait_for(lambda: prompts_count("/compact") == n_cpt + 1, 5)
+        check("fin de tour : /compact livré par le drain", ok,
+              f"prompts={prompts_count('/compact')}")
+        # La retenue est armée : un prompt suivant est retenu en file.
+        c.result("send", session=sid, text="during-compact")
+        q = wait_for(lambda: c.result("queue_list", session=sid)["queue"]
+                     == ["during-compact"], 5)
+        check("message retenu pendant la retenue compact", q,
+              str(c.result("queue_list", session=sid)["queue"]))
+        # L'agent « répond » le refus métier en texte — jamais d'erreur RPC.
+        say("Cannot compact while the agent is working.")
+        ok = wait_for(lambda: any(
+            e["type"] == "system" and e.get("code") == "compact_done"
+            and (e.get("params") or {}).get("reason") == "command rejected"
+            for e in c.result("events", session=sid, limit=200)["events"]), 5)
+        check("refus texte → compact_done « command rejected » immédiat", ok,
+              str([e.get("params") for e in c.result("events", session=sid,
+                                                     limit=200)["events"]
+                   if e["type"] == "system" and e.get("code") == "compact_done"]))
+        check("pas de « continue your task » après rejet",
+              prompts_count("continue your task") == 0,
+              f"prompts={prompts_count('continue your task')}")
+        release()                     # tour /compact → end_turn → drain « during-compact »
+        q = wait_for(lambda: c.result("queue_list", session=sid)["queue"] == [], 10)
+        check("rejet : file drainée (pas de timeout fantôme)", q,
+              str(c.result("queue_list", session=sid)["queue"]))
+        release()                     # tour during-compact → end_turn
         ok = wait_for(lambda: c.result("session_info", session=sid)
                       .get("meta", {}).get("state") == "idle", 10)
-        check("session de retour idle après send+steer", ok,
-              c.result("session_info", session=sid).get("meta", {}).get("state"))
-        q = c.result("queue_list", session=sid)["queue"]
-        check("file vide en fin de send+steer", q == [], str(q))
+        st = c.result("session_info", session=sid).get("meta", {}).get("state")
+        check("session idle après le refus de compact", ok, st)
 
         # --- 3. Compact hold --------------------------------------------------
-        # Les phases 2c/2d ont soldé file + retenue d'erreur (send forcé)
-        # — re-stage un tour retenu pour remettre la session busy.
+        # La phase 2c a soldé file + retenue compact (rejet texte) —
+        # re-stage un tour retenu pour remettre la session busy.
         set_mode("hold")
         c.result("send", session=sid, text="t3")        # livré direct (idle) → retenu
         ok = wait_for(lambda: c.result("session_info", session=sid)

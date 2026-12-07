@@ -1204,7 +1204,7 @@ impl Session {
     ///   `ac.compact_enabled`      on|off|inherit (défaut|auto|vide = hérité)
     ///   `ac.compact_at_tokens`    N|0 (règle off)|off (hérité)
     ///   `ac.compact_at_pct`       0<p≤1|0 (règle off)|off (hérité)
-    ///   `ac.compact_timeout_secs` N (garde-fou de la retenue, #461)|0|off (défaut)
+    ///   `ac.compact_timeout_secs` N (garde-fou de la retenue, #461)|0 (borne par défaut)|off (hérité)
     /// Écriture disque AVANT la mutation mémoire : une erreur est un
     /// no-op réel (pas d'override actif non persisté). Puis reset de la
     /// baseline live : si le seuil franchi était déjà dépassé (compact

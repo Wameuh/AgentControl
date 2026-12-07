@@ -233,7 +233,7 @@ impl Session {
             return;
         }
         // Agent qui annonce ses commandes sans y lister /compact : le
-        // prompt tomberait dans le timeout de 180 s pour rien —
+        // prompt serait retenu jusqu'à la borne du garde-fou pour rien —
         // court-circuit. Liste vide = agent muet sur ses capacités →
         // on tente quand même (le timeout borne l'échec).
         {

@@ -728,12 +728,35 @@ async fn compact_timeout_override() {
         .await
         .unwrap();
     assert_eq!(s.compact_policy().effective_timeout_secs(), 300);
-    // « off » = retour au défaut.
+    // « off » = hérité (pas « défaut ») : avec une borne globale posée,
+    // off retombe sur elle ; « 0 » force la borne par défaut. L'off
+    // efface d'abord l'override persisté pour que la session rouverte
+    // parte de la seule source globale.
     s.set_config_option("ac.compact_timeout_secs", "off")
         .await
         .unwrap();
     assert_eq!(
         s.compact_policy().effective_timeout_secs(),
+        crate::server::CompactPolicy::DEFAULT_TIMEOUT_SECS
+    );
+    let src900 = CompactSrc {
+        global: crate::server::CompactCfg {
+            timeout_secs: Some(900),
+            ..crate::server::CompactCfg::default()
+        },
+        by_agent: Default::default(),
+    };
+    let s_g = Session::open(dir.clone(), &src900, CapsRegistry::in_memory()).unwrap();
+    assert_eq!(s_g.compact_policy().effective_timeout_secs(), 900);
+    s_g.set_config_option("ac.compact_timeout_secs", "off")
+        .await
+        .unwrap();
+    assert_eq!(s_g.compact_policy().effective_timeout_secs(), 900);
+    s_g.set_config_option("ac.compact_timeout_secs", "0")
+        .await
+        .unwrap();
+    assert_eq!(
+        s_g.compact_policy().effective_timeout_secs(),
         crate::server::CompactPolicy::DEFAULT_TIMEOUT_SECS
     );
     // Persisté : la réouverture relit compact.json.

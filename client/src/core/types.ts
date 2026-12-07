@@ -53,10 +53,14 @@ export interface SessionMeta {
     enabled: boolean;
     at_tokens?: number | null;
     at_pct?: number | null;
+    /** Garde-fou de la retenue compact en secondes (défaut démon
+     *  600 — #461) ; absente sur les vieux démons. */
+    timeout_secs?: number;
     override?: {
       enabled?: boolean;
       at_tokens?: number | null;
       at_pct?: number | null;
+      timeout_secs?: number | null;
     };
   };
   /** Session créatrice (spawn agent→agent) — affichage imbriqué sidebar. */
