@@ -138,15 +138,44 @@
 #agent-opts .ao-chev { display: inline-flex; flex: none; color: var(--dim); }
 #agent-opts .ao-chev .ic { width: 11px; height: 11px; }
 
-/* « Interrompre » libellé (état occupé) — icône stop + texte. */
+/* « Interrompre » libellé (état occupé) — action destructive douce :
+   même boîte que les icônes voisines (--line, pas de bordure
+   renforcée, 30 px de haut), l'alerte vit dans la teinte err de
+   l'icône — visible sans être un panneau d'alarme. Le survol passe
+   texte + icône en --err avec une bordure err à mi-force ; l'appui
+   assombrit légèrement. */
 #btn-cancel {
   display: inline-flex; align-items: center; gap: 6px;
-  padding: 5px 12px; border: 1px solid var(--line-strong); border-radius: 8px;
+  height: 30px; padding: 0 12px;
+  border: 1px solid var(--line); border-radius: 8px;
   background: var(--panel-solid); color: var(--ink);
   font: inherit; font-size: 12.5px; cursor: pointer;
 }
-#btn-cancel .ic { width: 11px; height: 11px; }
-#btn-cancel:hover { border-color: var(--err); color: var(--err); }
+/* Le sélecteur #chat-header button .ic (spécificité supérieure) pose
+   15 px sur toute icône du header — on vise juste en dessous des
+   act-ico (14 px) pour la silhouette « libellé + icône ». */
+#chat-header #btn-cancel .ic {
+  width: 13px; height: 13px; flex: none;
+  color: color-mix(in srgb, var(--err) 55%, var(--dim));
+}
+#btn-cancel:hover {
+  color: var(--err);
+  border-color: color-mix(in srgb, var(--err) 50%, var(--line-strong));
+}
+#chat-header #btn-cancel:hover .ic,
+#chat-header #btn-cancel:focus-visible .ic { color: var(--err); }
+#btn-cancel:active { filter: brightness(.95); }
+#btn-cancel:focus-visible { outline: 2px solid var(--accent); outline-offset: 1px; }
+
+/* Focus clavier + appui pour toute la grappe d'actions : même langage
+   partout (anneau accent, enfoncement léger) — avant, seuls les
+   hovers étaient stylés. */
+#chat-header .act-ico:focus-visible, #chat-header #chat-more:focus-visible,
+#agent-opts:focus-visible {
+  outline: 2px solid var(--accent); outline-offset: 1px;
+}
+#chat-header .act-ico:active, #chat-header #chat-more:active,
+#agent-opts:active { filter: brightness(.96); }
 
 /* Icônes d'action du header : une seule taille de contrôle (B8) —
    #btn-cancel (libellé) et #chat-title gardent leur propre style. */
@@ -199,7 +228,7 @@ body:not(.android) #chat-more { display: inline-flex; }
   /* « Interrompre » passe icône-seule quand il ne reste plus la place
      que pour l'essentiel (gemme/jauge effacées plus bas — la règle
      display:none doit passer APRÈS leurs display:inline-flex). */
-  #btn-cancel { padding: 5px 10px; }
+  #btn-cancel { padding: 0 10px; }
   #btn-cancel [data-i18n] { display: none; }
 }
 
