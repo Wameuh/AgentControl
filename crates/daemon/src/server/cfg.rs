@@ -1236,6 +1236,12 @@ impl Default for A2aCfg {
     }
 }
 
+/// Borne par défaut de la retenue compact (#461) : une compaction
+/// légitime a été observée à ~150 s — 180 s la faisait basculer en
+/// faux « timeout ». 10 min laisse la marge sans retenir la file
+/// indéfiniment quand l'agent ne confirme jamais.
+const COMPACT_TIMEOUT_DEFAULT_SECS: u64 = 600;
+
 /// Compact forcé automatique (section [compact] de config.toml) : quand
 /// la jauge contexte rapportée par l'agent (usage_update, en tokens)
 /// franchit le seuil, le démon enfile un `/compact` en tête de file —
@@ -1259,6 +1265,12 @@ pub struct CompactCfg {
     /// règle % » en TOML) ; hors [0,1] → ignoré + warn au démarrage.
     #[serde(default = "dpct09")]
     pub at_pct: Option<f64>,
+    /// Garde-fou de la retenue compact en secondes (défaut
+    /// `COMPACT_TIMEOUT_DEFAULT_SECS`) — borne au-delà de laquelle une
+    /// compaction jamais confirmée est soldée « timeout ». `0`/absent
+    /// = défaut.
+    #[serde(default)]
+    pub timeout_secs: Option<u64>,
 }
 
 fn dpct09() -> Option<f64> {
@@ -1271,6 +1283,7 @@ impl Default for CompactCfg {
             enabled: true,
             at_tokens: None,
             at_pct: Some(0.9),
+            timeout_secs: None,
         }
     }
 }
@@ -1289,6 +1302,8 @@ pub struct CompactPartial {
     pub at_tokens: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub at_pct: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub timeout_secs: Option<u64>,
 }
 
 /// Seuil compact effectif d'une session — global + overrides résolus.
@@ -1297,9 +1312,20 @@ pub struct CompactPolicy {
     pub enabled: bool,
     pub at_tokens: Option<u64>,
     pub at_pct: Option<f64>,
+    /// Garde-fou de la retenue compact — None = défaut
+    /// (`COMPACT_TIMEOUT_DEFAULT_SECS`).
+    pub timeout_secs: Option<u64>,
 }
 
 impl CompactPolicy {
+    /// Borne de repli de la retenue compact quand rien n'est configuré.
+    pub const DEFAULT_TIMEOUT_SECS: u64 = COMPACT_TIMEOUT_DEFAULT_SECS;
+
+    /// Borne de la retenue compact, résolue (défaut si non configuré).
+    pub fn effective_timeout_secs(&self) -> u64 {
+        self.timeout_secs.unwrap_or(Self::DEFAULT_TIMEOUT_SECS)
+    }
+
     /// `used` tokens a franchi le seuil : OU des deux règles — la
     /// première atteinte déclenche. Le % exige une fenêtre connue
     /// (`size > 0`, sinon seuls les tokens comptent).
@@ -1327,13 +1353,17 @@ impl CompactPolicy {
 impl CompactPartial {
     /// Tous les champs absents — rien à sériser dans `[agents.*.compact]`.
     pub fn is_empty(&self) -> bool {
-        self.enabled.is_none() && self.at_tokens.is_none() && self.at_pct.is_none()
+        self.enabled.is_none()
+            && self.at_tokens.is_none()
+            && self.at_pct.is_none()
+            && self.timeout_secs.is_none()
     }
 
     /// Applique les champs posés à la politique courante (merge par
     /// champ — un override peut ne toucher qu'une seule règle).
     /// `0`/hors borne = « off » : la règle héritée est retirée — borne
     /// un compact.json trafiqué à la main autant qu'un TOML douteux.
+    /// Pour `timeout_secs`, `0` retire l'override → borne par défaut.
     pub fn apply_to(&self, p: &mut CompactPolicy) {
         if let Some(v) = self.enabled {
             p.enabled = v;
@@ -1343,6 +1373,9 @@ impl CompactPartial {
         }
         if let Some(v) = self.at_pct {
             p.at_pct = (v > 0.0 && v <= 1.0).then_some(v);
+        }
+        if let Some(v) = self.timeout_secs {
+            p.timeout_secs = (v > 0).then_some(v);
         }
     }
 }
@@ -1369,6 +1402,7 @@ impl CompactSrc {
             enabled: self.global.enabled,
             at_tokens: self.global.at_tokens.filter(|v| *v > 0),
             at_pct: self.global.at_pct.filter(|v| *v > 0.0 && *v <= 1.0),
+            timeout_secs: self.global.timeout_secs.filter(|v| *v > 0),
         };
         if let Some(part) = self.by_agent.get(agent) {
             part.apply_to(&mut p);

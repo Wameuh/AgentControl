@@ -1669,7 +1669,7 @@ impl Daemon {
     /// tardif retombe en file, event système + prochain refresh),
     /// "sent" (plus de tour → livraison directe par le drain), "requeued"
     /// (refus rapide → remise à sa position), "held" (retenue — reason :
-    /// compact|asleep|waking|spawning|not_ready), "gone" (index périmé).
+    /// compact|busy|asleep|waking|spawning|not_ready), "gone" (index périmé).
     /// `queue` est renvoyée à jour dans tous les cas.
     pub(super) async fn h_queue_steer(
         self: &Arc<Self>,
@@ -1758,6 +1758,7 @@ impl Daemon {
                 "enabled": pol.enabled,
                 "at_tokens": pol.at_tokens,
                 "at_pct": pol.at_pct,
+                "timeout_secs": pol.effective_timeout_secs(),
                 "override": s.compact_override_snapshot(),
             });
         }

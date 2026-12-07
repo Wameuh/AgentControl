@@ -6,10 +6,6 @@
 use super::*;
 use proto::EventKind;
 
-/// Garde-fou de la retenue compact si l'agent ne signale jamais la fin
-/// (ni usage_update réduit, ni message "compacted", ni cancel).
-const COMPACT_TIMEOUT_SECS: u64 = 180;
-
 /// Auto-compacts AUTOMatiques consécutifs sans réduction de jauge
 /// constatée avant que le déclencheur ne se taise (#412) : un compact
 /// qui ne réduit pas le contexte ne doit pas être retenté en boucle —
@@ -161,6 +157,41 @@ pub(super) fn compact_done_text(text: &str) -> bool {
     compact && done
 }
 
+/// Refus métier de DÉMARRAGE d'un compact (#461) : l'agent répond en
+/// texte — jamais d'erreur RPC — quand il ne peut pas compacter
+/// (ex. devin « Cannot compact while the agent is working. » émis en
+/// réponse à un /compact steer pendant un tour). Sans détection, la
+/// retenue armée restait fantôme jusqu'au timeout. Le hold n'étant
+/// armé qu'autour d'un /compact délivré, un tel message dans la
+/// fenêtre est un refus de démarrage, pas un contenu de compaction.
+pub(super) fn compact_reject_text(text: &str) -> bool {
+    let l = text.to_lowercase();
+    const REFUSALS: &[&str] = &[
+        "cannot compact",
+        "can't compact",
+        "can not compact",
+        "could not compact",
+        "couldn't compact",
+        "unable to compact",
+        "not able to compact",
+        "won't compact",
+        "will not compact",
+        "cannot be compacted",
+        "can't be compacted",
+        "unable to be compacted",
+        "compact is not supported",
+        "compaction is not supported",
+        "compact not supported",
+        "impossible de compacter",
+        "ne peut pas compacter",
+        "pas possible de compacter",
+        "compaction impossible",
+        "compaction n'est pas possible",
+        "compactage impossible",
+    ];
+    REFUSALS.iter().any(|p| l.contains(p))
+}
+
 impl Session {
     /// Seuil de contexte franchi : enfile `/compact` EN TÊTE de file
     /// (provenance Auto — livré sans user_message, la retenue s'armera
@@ -258,6 +289,11 @@ impl Session {
     /// de fin (contexte réduit, message agent, cancel) ou au timeout.
     /// `auto` = déclenché par le seuil démon → la fin relance l'agent.
     pub(super) fn arm_compact(&self, auto: bool) {
+        // Borne du garde-fou : politique compact (session > agent >
+        // global, `ac.compact_timeout_secs` / `[compact] timeout_secs`)
+        // — une compaction réelle peut dépasser l'ancienne borne fixe
+        // de 180 s (#461).
+        let timeout_secs = self.compact_policy().effective_timeout_secs();
         let mut c = self.compacting.lock().unwrap();
         if let Some(old) = c.take() {
             old.timer.abort();
@@ -265,7 +301,7 @@ impl Session {
         let used_at_start = self.meta.lock().unwrap().context_used;
         let me = self.me.clone();
         let timer = tokio::spawn(async move {
-            tokio::time::sleep(std::time::Duration::from_secs(COMPACT_TIMEOUT_SECS)).await;
+            tokio::time::sleep(std::time::Duration::from_secs(timeout_secs)).await;
             if let Some(s) = me.upgrade() {
                 s.end_compact("timeout", false);
             }
@@ -274,6 +310,7 @@ impl Session {
             used_at_start,
             timer,
             auto,
+            timeout_secs,
         });
         // Garde anti-boucle : un armement AUTO ouvre la fenêtre de
         // mesure (min de jauge + u0 en attente de verdict) ; un
@@ -328,11 +365,25 @@ impl Session {
         let Some(h) = self.take_hold() else {
             return;
         };
-        self.emit(EventKind::sys(
-            "compact_done",
-            serde_json::json!({ "reason": reason }),
-            format!("compact done — {reason}"),
-        ));
+        // Timeout : rien n'a jamais confirmé la compaction — message de
+        // repli honnête (« aucune confirmation après X s ») et borne
+        // exposée au client, plutôt qu'un « compact done » qui laisse
+        // croire à une compaction réussie (#461).
+        let mut params = serde_json::json!({ "reason": reason });
+        let text = match reason {
+            "timeout" => {
+                params["secs"] = serde_json::json!(h.timeout_secs);
+                format!(
+                    "compact hold released — no compaction confirmation after {}s",
+                    h.timeout_secs
+                )
+            }
+            "command rejected" => {
+                "compact rejected — the agent refused to start compaction".to_string()
+            }
+            _ => format!("compact done — {reason}"),
+        };
+        self.emit(EventKind::sys("compact_done", params, text));
         if h.auto && !cancelled {
             self.emit(EventKind::sys(
                 "compact_resumed",

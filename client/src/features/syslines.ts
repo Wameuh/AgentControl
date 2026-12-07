@@ -108,6 +108,16 @@ export function sysLineText(ev: AcEvent): string {
     }
     case "compact_done": {
       const reason = str(p, "reason");
+      // Timeout : aucune confirmation reçue — phrase honnête avec la
+      // borne écoulée (exposée par le démon en `secs`), pas un
+      // « compact done » qui laisserait croire à une compaction
+      // réussie (#461). Rejet métier : la compaction n'a jamais démarré.
+      if (reason === "timeout") {
+        return T("sys_compact_done_timeout", { secs: fmt(num(p, "secs")) });
+      }
+      if (reason === "command rejected") {
+        return T("sys_compact_rejected");
+      }
       const rk = COMPACT_REASON[reason];
       return rk
         ? T("sys_compact_done", { reason: T(rk) })
@@ -281,6 +291,7 @@ const NOTABLE = new Set([
   "session_asleep_override",
   "queued_turn_end",
   "queued_compact",
+  "compact_deferred",
   "queued_rate_limit",
   "steer_sent",
   "steer_refused",

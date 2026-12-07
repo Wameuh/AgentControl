@@ -424,7 +424,12 @@ impl Session {
             self.enqueue_prompt(text, force, PromptSrc::User);
             return Ok(false);
         }
-        if steer && !force && self.busy.load(Ordering::SeqCst) {
+        // /compact n'est JAMAIS steer-injecté : les agents ne peuvent
+        // pas compacter pendant un tour — le refus est textuel (jamais
+        // d'erreur RPC), la retenue armée deviendrait fantôme jusqu'au
+        // timeout (#461). Il tombe dans le chemin normal : en file,
+        // livré par le drain en fin de tour avec sysline explicite.
+        if steer && !force && !is_compact_cmd(text) && self.busy.load(Ordering::SeqCst) {
             // Le user_message est journalisé dès la remise à l'agent —
             // le RPC session/prompt ne rend la main qu'à la fin du tour,
             // attendre son retour cacherait le message jusqu'à idle.
@@ -441,9 +446,6 @@ impl Session {
                 if s.spawn_gen.load(Ordering::SeqCst) != gen {
                     return;
                 }
-                if is_compact_cmd(&text) {
-                    s.arm_compact(false);
-                }
                 s.emit(EventKind::UserMessage {
                     text: text.clone(),
                     steer: true,
@@ -453,41 +455,24 @@ impl Session {
                 // Reprise en main utilisateur — même levée du garde
                 // anti-boucle compact que le drain.
                 s.note_user_turn();
-                match s.prompt_rpc(&text).await {
-                    Ok(_) => {}
-                    Err(e) => {
-                        if s.spawn_gen.load(Ordering::SeqCst) != gen {
-                            return;
-                        }
-                        // /compact armé ci-dessus puis refusé : désarmer —
-                        // sinon la retenue fantôme bloque la file jusqu'au
-                        // timeout (même fix que le drain sur commande en
-                        // échec). « compacting » posé par la sortie du
-                        // dernier prompt en vol doit être redressé : le
-                        // garde-fou vient d'être avorté, plus rien ne le
-                        // corrigerait (state != compacting → un autre
-                        // prompt vole encore, ne pas toucher).
-                        let disarmed = is_compact_cmd(&text) && s.take_compact_hold();
-                        if disarmed && s.meta_snapshot().state == "compacting" {
-                            s.set_state("idle");
-                        }
-                        s.emit(EventKind::sys(
-                            "steer_refused",
-                            serde_json::json!({ "err": format!("{e}") }),
-                            format!("steer refused ({e}) — message queued"),
-                        ));
-                        // Remise en file inconditionnelle (la condition
-                        // de drain ne doit pas la sauter — un /compact
-                        // refusé désarmé perdrait le message). La
-                        // retenue laissait busy vrai sans runner (le
-                        // drain s'arrête sur compacting en conservant
-                        // busy) : après désarmement, le « runner déjà
-                        // là » supposé par enqueue_prompt est faux —
-                        // drain explicite pour ne pas orpheliner la file.
-                        let already = s.enqueue_prompt(&text, false, PromptSrc::UserJournaled);
-                        if disarmed || !already {
-                            s.drain_queue().await;
-                        }
+                if let Err(e) = s.prompt_rpc(&text).await {
+                    if s.spawn_gen.load(Ordering::SeqCst) != gen {
+                        return;
+                    }
+                    s.emit(EventKind::sys(
+                        "steer_refused",
+                        serde_json::json!({ "err": format!("{e}") }),
+                        format!("steer refused ({e}) — message queued"),
+                    ));
+                    // Remise en file inconditionnelle (la condition
+                    // de drain ne doit pas la sauter). Un runner est
+                    // supposé présent (busy vrai = tour en vol ou
+                    // steer concurrent) ; si le pop du runner est déjà
+                    // passé, son propre relais livrera — drain
+                    // explicite seulement quand la file était vide.
+                    let already = s.enqueue_prompt(&text, false, PromptSrc::UserJournaled);
+                    if !already {
+                        s.drain_queue().await;
                     }
                 }
             });
@@ -521,11 +506,22 @@ impl Session {
         }
         let already = self.enqueue_prompt(text, false, PromptSrc::User);
         if already {
-            self.emit(EventKind::sys(
-                "queued_turn_end",
-                serde_json::json!({}),
-                "message queued — sent at end of turn",
-            ));
+            // /compact demandé pendant un tour (steer ou non) : sysline
+            // dédiée — le compact partira à la fin du tour, pas en
+            // steer (#461).
+            if is_compact_cmd(text) {
+                self.emit(EventKind::sys(
+                    "compact_deferred",
+                    serde_json::json!({}),
+                    "compact requested — queued for end of turn",
+                ));
+            } else {
+                self.emit(EventKind::sys(
+                    "queued_turn_end",
+                    serde_json::json!({}),
+                    "message queued — sent at end of turn",
+                ));
+            }
             return Ok(false); // un runner existe déjà
         }
         self.spawn_drain();
@@ -1267,6 +1263,21 @@ impl Session {
             self.emit_queue_changed();
             return SteerOutcome::Held("compact");
         }
+        // /compact ne peut pas être steer-injecté : l'agent ne compacte
+        // pas pendant un tour — le refus serait textuel (jamais d'erreur
+        // RPC) et la retenue armée deviendrait fantôme (#461). Remise à
+        // sa place : le drain le livrera en fin de tour.
+        if is_compact_cmd(&text) {
+            if self.is_waking() {
+                self.arm_wake_pending();
+            }
+            let mut q = self.prompt_queue.lock().unwrap();
+            let at = idx.min(q.len());
+            q.insert(at, (text, src));
+            drop(q);
+            self.emit_queue_changed();
+            return SteerOutcome::Held("busy");
+        }
         // Génération capturée AVANT le spawn : une tâche schedulée après
         // un clear est périmée d'emblée (comme le steer de send_prompt).
         let gen = self.spawn_gen.load(Ordering::SeqCst);
@@ -1281,11 +1292,6 @@ impl Session {
             let Some(s) = me.upgrade() else { return };
             if s.spawn_gen.load(Ordering::SeqCst) != gen {
                 return;
-            }
-            // Même arme que le drain : un /compact auto en file reste
-            // auto (relance « continue your task » à la fin).
-            if is_compact_cmd(&text) {
-                s.arm_compact(src == PromptSrc::Auto);
             }
             s.emit(EventKind::sys(
                 "promoted_steer",
@@ -1318,20 +1324,6 @@ impl Session {
                         let _ = ack_tx.send(Some(format!("{e}")));
                         return;
                     }
-                    // /compact armé ci-dessus puis refusé : désarmer —
-                    // la retenue fantôme bloquerait la file jusqu'au
-                    // timeout et relancerait un « continue your task »
-                    // spurieux pour un auto jamais exécuté (même fix
-                    // que le drain : take_compact_hold sur commande
-                    // en échec). « compacting » posé par la sortie du
-                    // dernier prompt en vol doit être redressé : le
-                    // garde-fou vient d'être avorté, plus rien ne le
-                    // corrigerait (state != compacting → un autre
-                    // prompt vole encore, ne pas toucher).
-                    let disarmed = is_compact_cmd(&text) && s.take_compact_hold();
-                    if disarmed && s.meta_snapshot().state == "compacting" {
-                        s.set_state("idle");
-                    }
                     s.emit(EventKind::sys(
                         "steer_requeued",
                         serde_json::json!({ "err": format!("{e}") }),
@@ -1362,12 +1354,12 @@ impl Session {
                     // ack APRÈS la réinsertion : la file renvoyée avec
                     // « requeued » contient déjà l'entrée restaurée.
                     let _ = ack_tx.send(Some(format!("{e}")));
-                    // Retenue désarmée : busy vrai peut survivre sans
-                    // runner (le drain s'arrête sur compacting en
-                    // conservant busy) — le « runner déjà là » supposé
-                    // par was_busy est alors faux → drain explicite
-                    // pour ne pas orpheliner l'entrée remise.
-                    if disarmed || !was_busy {
+                    // busy vrai peut survivre sans runner (le drain
+                    // s'arrête sur une retenue en conservant busy) —
+                    // le « runner déjà là » supposé par was_busy est
+                    // alors faux → drain explicite pour ne pas
+                    // orpheliner l'entrée remise.
+                    if !was_busy {
                         s.drain_queue().await;
                     }
                 }
@@ -1481,7 +1473,8 @@ pub enum SteerOutcome {
     /// L'agent a refusé rapidement — entrée remise à sa position.
     Requeued(String),
     /// Livraison impossible pour l'instant — file inchangée :
-    /// "compact" | "asleep" | "waking" | "spawning" | "not_ready".
+    /// "compact" | "busy" (/compact non steer-injectable, #461) |
+    /// "asleep" | "waking" | "spawning" | "not_ready".
     Held(&'static str),
     /// Index hors file — entrée déjà livrée ou retirée entre
     /// l'affichage et le clic.

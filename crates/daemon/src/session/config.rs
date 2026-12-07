@@ -1201,9 +1201,10 @@ impl Session {
     /// Option daemon-side `ac.<key>` (préfixe déjà consommé) — override
     /// de session persisté en `compact.json`, effectif immédiatement
     /// (compact_policy relit l'override à chaque usage_update).
-    ///   `ac.compact_enabled`   on|off|inherit (défaut|auto|vide = hérité)
-    ///   `ac.compact_at_tokens` N|0 (règle off)|off (hérité)
-    ///   `ac.compact_at_pct`    0<p≤1|0 (règle off)|off (hérité)
+    ///   `ac.compact_enabled`      on|off|inherit (défaut|auto|vide = hérité)
+    ///   `ac.compact_at_tokens`    N|0 (règle off)|off (hérité)
+    ///   `ac.compact_at_pct`       0<p≤1|0 (règle off)|off (hérité)
+    ///   `ac.compact_timeout_secs` N (garde-fou de la retenue, #461)|0|off (défaut)
     /// Écriture disque AVANT la mutation mémoire : une erreur est un
     /// no-op réel (pas d'override actif non persisté). Puis reset de la
     /// baseline live : si le seuil franchi était déjà dépassé (compact
@@ -1219,6 +1220,7 @@ impl Session {
             "compact_enabled" => o.enabled = parse_on_off_opt(value)?,
             "compact_at_tokens" => o.at_tokens = parse_opt_u64(value)?,
             "compact_at_pct" => o.at_pct = parse_opt_pct(value)?,
+            "compact_timeout_secs" => o.timeout_secs = parse_opt_u64(value)?,
             _ => anyhow::bail!("unknown daemon option: ac.{key}"),
         }
         // .tmp + rename : pas de compact.json tronqué si le démon meurt
@@ -1239,6 +1241,7 @@ impl Session {
                 "enabled": eff.enabled,
                 "at_tokens": eff.at_tokens,
                 "at_pct": eff.at_pct,
+                "timeout_secs": eff.timeout_secs,
             }),
             format!(
                 "ac.{key}={value} — effective compact threshold: {}",
