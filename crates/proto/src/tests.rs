@@ -132,3 +132,29 @@ fn request_client_wire() {
         "client=unknown vunknown os=unknown"
     );
 }
+
+/// `RPC_METHODS` (annoncé par `daemon_status.methods`, #459) doit être
+/// exactement l'ensemble des variants `ReqKind` : serde énumère les
+/// variants attendus dans l'erreur « unknown variant » — on les en
+/// extrait et on compare aux deux sens. Un variant ajouté sans mettre
+/// la liste à jour (ou inversement) fait échouer ce test.
+#[test]
+fn rpc_methods_wire() {
+    let err = serde_json::from_str::<Request>(r#"{"id":1,"req":"__probe__"}"#)
+        .expect_err("variant inconnu doit être rejeté");
+    let msg = err.to_string();
+    assert!(msg.contains("unknown variant"), "{msg}");
+    let expected_at = msg.find("expected").expect("liste des variants");
+    let mut serde_names: Vec<&str> = msg[expected_at..]
+        .split('`')
+        .skip(1)
+        .step_by(2)
+        .collect();
+    serde_names.sort_unstable();
+    let mut listed: Vec<&str> = RPC_METHODS.to_vec();
+    listed.sort_unstable();
+    listed.dedup();
+    assert_eq!(listed, serde_names, "RPC_METHODS ≠ variants ReqKind");
+    // Pas de doublon dans la liste annoncée.
+    assert_eq!(RPC_METHODS.len(), listed.len());
+}

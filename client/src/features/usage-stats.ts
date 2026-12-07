@@ -13,7 +13,7 @@
 // ---------------------------------------------------------------------------
 
 import { $, esc } from "../core/dom";
-import { call } from "../core/rpc";
+import { call, isUnknownMethod } from "../core/rpc";
 import { app } from "../core/state";
 import { t } from "../i18n";
 import { icon } from "../ui/icons";
@@ -101,10 +101,32 @@ export class StatsPanel {
     return app.current?.conn ?? this.conns.knownConns()[0] ?? "default";
   }
 
-  /** Capability gate : le démon connaît ReqKind::UsageStats
-   *  (daemon_status.usage_stats — #448). */
+  /** Capability gate : le démon connaît ReqKind::UsageStats —
+   *  `daemon_status.methods` (#459) avec repli sur le flag booléen
+   *  `usage_stats` des builds #448→#459. */
   capable(k: string): boolean {
-    return this.conns.cap(k)?.usage_stats === true;
+    return this.conns.rpcCapable(k, "usage_stats", "usage_stats");
+  }
+
+  /** Conns que le démon a quand même refusées (« unknown variant »)
+   *  malgré la capability annoncée — caps périmées (downgrade,
+   *  mauvais routage). L'erreur est une INCAPACITÉ, pas une panne :
+   *  la note « démon trop ancien » s'affiche à la place du toast
+   *  brut. La valeur mémorisée est la signature des caps au moment
+   *  du refus : un rafraîchissement (update du démon) permet une
+   *  nouvelle tentative. */
+  private refused = new Map<string, string>();
+
+  /** Capacité effective pour le rendu : annoncée ET pas encore
+   *  réfutée par une erreur « unknown method » SUR CETTE annonce.
+   *  Caps changées → le refus est purgé (le démon a peut-être été
+   *  mis à jour entre-temps). */
+  private effectiveCapable(k: string): boolean {
+    const sig = this.conns.capSig(k);
+    if (this.refused.get(k) !== undefined && this.refused.get(k) !== sig) {
+      this.refused.delete(k);
+    }
+    return this.capable(k) && !this.refused.has(k);
   }
 
   private setChatInert(v: boolean) {
@@ -168,7 +190,7 @@ export class StatsPanel {
     const conn = this.selectedConn();
     const days = this.days;
     const id = ++this.reqSeq;
-    if (!this.capable(conn)) {
+    if (!this.effectiveCapable(conn)) {
       // Vieux démon : la note « trop ancien » suffit — pas de RPC
       // vouée à l'erreur « unknown variant ».
       this.rows = [];
@@ -191,7 +213,11 @@ export class StatsPanel {
       });
       if (id === this.reqSeq) this.apply(r);
     } catch (e) {
-      if (id === this.reqSeq) this.err = String(e);
+      if (id !== this.reqSeq) return;
+      // « unknown method/variant » = incapacité du démon, pas une
+      // erreur : bascule sur la note « trop ancien » (#459).
+      if (isUnknownMethod(e)) this.refused.set(conn, this.conns.capSig(conn));
+      else this.err = String(e);
     } finally {
       if (--this.busy === 0) {
         this.loading = false;
@@ -220,7 +246,9 @@ export class StatsPanel {
       });
       if (id === this.reqSeq) this.apply(r, true);
     } catch (e) {
-      if (id === this.reqSeq) this.err = String(e);
+      if (id !== this.reqSeq) return;
+      if (isUnknownMethod(e)) this.refused.set(conn, this.conns.capSig(conn));
+      else this.err = String(e);
     } finally {
       if (--this.busy === 0) this.loading = false;
       this.render();
@@ -271,9 +299,23 @@ export class StatsPanel {
     sel.value = String(this.days);
   }
 
-  /** Note « démon trop vieux » — capability par conn, pas globale. */
+  /** Note « démon trop vieux » — capability par conn, pas globale.
+   *  Appelée à l'ouverture/changement de conn ET à chaque render :
+   *  un « unknown method » peut basculer la conn en incapacité en
+   *  cours de route (#459). */
   private syncNote() {
-    $("stats-old-note").hidden = this.capable(this.selectedConn());
+    const note = $("stats-old-note") as HTMLElement;
+    const k = this.selectedConn();
+    const capable = this.effectiveCapable(k);
+    note.hidden = capable;
+    if (!capable) {
+      // Version du démon rapportée (absente = statut illisible) —
+      // « vX » rend la note actionnable (« ≥ vX » implicite).
+      const v = this.conns.cap(k)?.version;
+      note.textContent = t("stats_old", {
+        v: typeof v === "string" && v ? ` v${v}` : "",
+      });
+    }
   }
 
   // -------------------------------------------------------------------
@@ -303,7 +345,8 @@ export class StatsPanel {
     const body = $("stats-body");
     body.innerHTML = "";
     $("stats-older").hidden = !this.nextBefore || this.loading;
-    if (!this.capable(this.selectedConn())) return; // note dédiée affichée
+    this.syncNote();
+    if (!this.effectiveCapable(this.selectedConn())) return; // note dédiée affichée
     if (this.err) {
       body.innerHTML = `<div class="stats-note err">${esc(this.err)}</div>`;
       return;

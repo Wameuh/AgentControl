@@ -54,7 +54,7 @@ export class PluginView {
   /** Capability gate : le démon connaît PluginViewToken + sert
    *  /plugin/<name>/ (daemon_status.plugin_views). */
   capable(ck: string): boolean {
-    return this.conns.cap(ck)?.plugin_views === true;
+    return this.conns.rpcCapable(ck, "plugin_view_token", "plugin_views");
   }
 
   /** Base HTTP du démon pour cette connexion : en mode web la SPA est

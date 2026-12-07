@@ -839,7 +839,7 @@ export const de: Record<Key, string> = {
   stats_title: "Nutzungsstatistik", stats_win_title: "Zeitraum",
   stats_win: "{n} Tage", stats_conn: "Daemon-Verbindung",
   stats_refresh: "Aktualisieren", stats_older: "Ältere Tage",
-  stats_old: "Daemon zu alt für Nutzungsstatistiken — bitte aktualisieren.",
+  stats_old: "Daemon{v} zu alt für Nutzungsstatistiken — bitte diesen Server aktualisieren.",
   stats_empty: "keine Nutzung in diesem Zeitraum erfasst",
   stats_model_unknown: "(unbekanntes Modell)",
   comp_view: "Ansicht öffnen",

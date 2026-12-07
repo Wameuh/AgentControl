@@ -229,18 +229,18 @@ chat.bind(renderer, {
   connCount: () => conns.knownConns().length,
   connsDownOrNone: () => !conns.anyUp(),
   connHome: () => connView.maybeAutoShow(),
-  firstPostCapable: (c) => conns.cap(c)?.first_post === true,
-  termCapable: (c) => conns.cap(c)?.terminal === true,
-  pinCapable: (c) => conns.cap(c)?.pinned === true,
-  stepsCapable: (c) => conns.cap(c)?.steps === true,
-  capsCapable: (c) => conns.cap(c)?.agent_caps === true,
-  authCapable: (c) => conns.cap(c)?.auth_agents === true,
+  firstPostCapable: (c) => conns.rpcCapable(c, "first_post", "first_post"),
+  termCapable: (c) => conns.rpcCapable(c, "term_open", "terminal"),
+  pinCapable: (c) => conns.rpcCapable(c, "list_pinned", "pinned"),
+  stepsCapable: (c) => conns.rpcCapable(c, "session_set_steps", "steps"),
+  capsCapable: (c) => conns.rpcCapable(c, "refresh_agent_caps", "agent_caps"),
+  authCapable: (c) => conns.rpcCapable(c, "auth_agent_status", "auth_agents"),
   pinsMark: (el) => pins.markNode(el),
   afterHeader: () => { renderSessionBar(); syncChatHead(); },
 });
 search.bind({ jumpToSeq: (seq) => chat.jumpToSeq(seq) });
 pins.bind({
-  capable: (c) => conns.cap(c)?.pinned === true,
+  capable: (c) => conns.rpcCapable(c, "list_pinned", "pinned"),
   jumpToSeq: (seq) => chat.jumpToSeq(seq),
 });
 // Steps n'a pas besoin de deps injectées — la capability gate vit dans
@@ -306,10 +306,10 @@ tts.openSettings = () => {
   sec.scrollIntoView({ block: "start" });
 };
 settings.tts = tts;
-composer.bindAttachCapable((c) => conns.cap(c ?? "default")?.files === true);
-composer.bindQueueSteerCapable((c) => conns.cap(c ?? "default")?.queue_steer === true);
-composer.bindQueueClearCapable((c) => conns.cap(c ?? "default")?.queue_clear === true);
-composer.bindQueueGetCapable((c) => conns.cap(c ?? "default")?.queue_get === true);
+composer.bindAttachCapable((c) => conns.rpcCapable(c ?? "default", "write_file", "files"));
+composer.bindQueueSteerCapable((c) => conns.rpcCapable(c ?? "default", "queue_steer", "queue_steer"));
+composer.bindQueueClearCapable((c) => conns.rpcCapable(c ?? "default", "queue_clear", "queue_clear"));
+composer.bindQueueGetCapable((c) => conns.rpcCapable(c ?? "default", "queue_get", "queue_get"));
 // Bouton « Ré-authentifier » du header (error:auth — item #402).
 composer.bindOpenAuth((o) => authDialog.open(o));
 authDialog.init();
@@ -459,7 +459,7 @@ settings.themeChanged = () => {
   pluginViews.onThemeChanged();
 };
 term.bind({
-  termCapable: (c) => conns.cap(c)?.terminal === true,
+  termCapable: (c) => conns.rpcCapable(c, "term_open", "terminal"),
   // "default" n'est résoluble en clé réelle qu'en mono-connexion.
   defaultConn: () => {
     const k = conns.knownConns();
@@ -469,7 +469,7 @@ term.bind({
 map.bind({
   // 1 instance = 1 connexion liée — le diagramme montre son écosystème.
   conn: () => conns.knownConns()[0] ?? "",
-  componentsCapable: (c) => conns.cap(c)?.components === true,
+  componentsCapable: (c) => conns.rpcCapable(c, "list_components", "components"),
   openSession: (id, conn) => void chat.open(id, false, conn),
   onOpening: () => { settings.close(); connView.close(); comps.close(); logsPanel.close(); statsPanel.close(); pluginViews.close(); },
   onToggle: (open) => sidebar.setMapOpen(open),
@@ -633,9 +633,9 @@ logsPanel.init();
 statsPanel.init();
 pluginViews.init();
 notifications.init();
-initFirstPost((c) => conns.cap(c)?.first_post === true);
-initModelCosts({ capable: (c) => conns.cap(c)?.model_costs === true });
-initModelCatalog({ capable: (c) => conns.cap(c)?.model_catalog === true });
+initFirstPost((c) => conns.rpcCapable(c, "first_post", "first_post"));
+initModelCosts({ capable: (c) => conns.rpcCapable(c, "model_costs", "model_costs") });
+initModelCatalog({ capable: (c) => conns.rpcCapable(c, "model_catalog", "model_catalog") });
 pins.init();
 steps.init();
 // Barre + feuille Session mobiles (S1/S2) : câblage des conditions —
@@ -644,10 +644,10 @@ initSessionSheet({
   openSearch: () => search.open(),
   openPath: () => quick.open("path"),
   termSupported: () => term.supported(),
-  firstPostCapable: (c) => conns.cap(c)?.first_post === true,
-  pinCapable: (c) => conns.cap(c)?.pinned === true,
-  stepsCapable: (c) => conns.cap(c)?.steps === true,
-  authCapable: (c) => conns.cap(c)?.auth_agents === true,
+  firstPostCapable: (c) => conns.rpcCapable(c, "first_post", "first_post"),
+  pinCapable: (c) => conns.rpcCapable(c, "list_pinned", "pinned"),
+  stepsCapable: (c) => conns.rpcCapable(c, "session_set_steps", "steps"),
+  authCapable: (c) => conns.rpcCapable(c, "auth_agent_status", "auth_agents"),
   openAuth: (s) =>
     authDialog.open({ conn: s.conn, agent: s.agent, sessionId: s.id }),
   onRenamed: () => { chat.setChatTitle(); void sidebar.refresh(); },
@@ -688,7 +688,7 @@ initStatus(() => {
   // boutons à gate).
   $("btn-agent-caps").hidden = !conns
     .knownConns()
-    .some((c) => conns.cap(c)?.agent_caps === true);
+    .some((c) => conns.rpcCapable(c, "refresh_agent_caps", "agent_caps"));
   // Bloc host du démon de la conn affichée (session ouverte), sinon de
   // la conn liée — absent sur vieux démon → segment masqué.
   const k = app.current?.conn ?? conns.knownConns()[0] ?? "default";

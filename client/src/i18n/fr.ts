@@ -836,7 +836,7 @@ export const fr: Record<Key, string> = {
   stats_title: "Stats d'usage", stats_win_title: "Fenêtre",
   stats_win: "{n} jours", stats_conn: "Connexion du démon",
   stats_refresh: "Actualiser", stats_older: "Jours plus anciens",
-  stats_old: "Démon trop ancien pour les stats d'usage — mets-le à jour pour activer cette vue.",
+  stats_old: "Démon{v} trop ancien pour les stats d'usage — mets ce serveur à jour pour activer cette vue.",
   stats_empty: "aucune utilisation enregistrée sur cette fenêtre",
   stats_model_unknown: "(modèle inconnu)",
   comp_view: "Ouvrir la vue",

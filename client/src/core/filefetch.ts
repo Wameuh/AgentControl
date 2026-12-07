@@ -52,9 +52,11 @@ export async function readFileBytes(
     if (i > 0 && (off >= total || off >= maxBytes)) break;
     const r = await callBg<{
       path?: string;
-      offset: number;
-      size: number;
+      offset?: number;
+      size?: number;
       data?: string;
+      content?: string;
+      truncated?: boolean;
     }>("read_file", {
       session: sid,
       conn,
@@ -63,7 +65,26 @@ export async function readFileBytes(
       limit: FILE_CHUNK,
     });
     if (resolved === "" && r.path) resolved = r.path;
-    total = r.size;
+    // Démon sans read_file chunké (offset/limit ignorés à la
+    // désérialisation — #459) : la réponse est la forme legacy
+    // {content} texte ou {data(b64), size, truncated} SANS `offset`.
+    // La prendre telle quelle — boucler dessus donne NaN et des
+    // milliers d'appels identiques.
+    if (typeof r.offset !== "number") {
+      const raw = r.data != null
+        ? b64decode(r.data)
+        : new TextEncoder().encode(r.content ?? "");
+      const size = typeof r.size === "number" ? r.size : raw.length;
+      const cut = raw.length > maxBytes ? raw.subarray(0, maxBytes) : raw;
+      return {
+        path: r.path ?? path,
+        size,
+        bytes: cut,
+        truncated:
+          r.truncated === true || cut.length < size || raw.length > maxBytes,
+      };
+    }
+    total = r.size ?? total;
     const b = b64decode(r.data ?? "");
     parts.push(b);
     off = r.offset + b.length;

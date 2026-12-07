@@ -169,14 +169,42 @@ export class ConnectionManager {
       (k === "default" && this.caps.size === 1 ? [...this.caps.values()][0] : undefined);
   }
 
+  /** Capability par MÉTHODE RPC (#459) : `daemon_status.methods`
+   *  (proto::RPC_METHODS) énumère tout ce que le démon sait
+   *  désérialiser — le gate fiable pour les features récentes, au
+   *  lieu de découvrir « unknown variant » à l'appel.
+   *  `legacyFlag` = repli pour les démons postérieurs à la feature
+   *  mais antérieurs à l'annonce `methods` (flags booléens par
+   *  feature, ex. "usage_stats" pour les builds #448→#459) ; sans
+   *  flag ni liste → false = incapacité (feature récente). */
+  rpcCapable(k: string, method: string, legacyFlag?: string): boolean {
+    const c = this.cap(k);
+    const ms = c?.methods;
+    if (Array.isArray(ms)) return ms.includes(method);
+    return legacyFlag != null && c?.[legacyFlag] === true;
+  }
+
+  /** Signature des capabilities d'une conn — même empreinte que
+   *  capFlags() mais exposée : un panneau peut mémoriser « refusé
+   *  pour CETTE annonce » et purger le refus quand le statut change
+   *  (update du démon → nouvelle tentative licite, #459). */
+  capSig(k: string): string {
+    return this.capFlags(this.caps.get(k) ?? {});
+  }
+
   /** Flags de capability = les champs booléens du daemon_status. La
    *  comparaison évite de notifier capsChanged à chaque tick du watchdog
    *  (updateHeader = RPC queue_list + rebuild des selects, toutes les
    *  10 s sinon — y compris dropdown ouvert). */
   private capFlags(v: Record<string, unknown>): string {
-    return JSON.stringify(
-      Object.fromEntries(Object.entries(v).filter(([, x]) => typeof x === "boolean")),
+    const flags = Object.fromEntries(
+      Object.entries(v).filter(([, x]) => typeof x === "boolean"),
     );
+    // `methods` n'est pas booléen mais EST une capability (#459) :
+    // sans sa trace, un démon qui n'ajoute que la liste (mêmes flags)
+    // ne déclencherait pas capsChanged → gates methods restées figées.
+    if (Array.isArray(v.methods)) flags.__methods = v.methods.length;
+    return JSON.stringify(flags);
   }
   private setCaps(k: string, v: Record<string, unknown>) {
     if (this.capFlags(this.caps.get(k) ?? {}) === this.capFlags(v)) {

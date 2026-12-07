@@ -837,7 +837,7 @@ export const en = {
   stats_title: "Usage stats", stats_win_title: "Window",
   stats_win: "{n} days", stats_conn: "Daemon connection",
   stats_refresh: "Refresh", stats_older: "Older days",
-  stats_old: "Daemon too old for usage stats — update it to enable this view.",
+  stats_old: "Daemon{v} too old for usage stats — update this server to enable the view.",
   stats_empty: "no usage recorded in this window",
   stats_model_unknown: "(unknown model)",
   comp_view: "Open view",

@@ -81,7 +81,7 @@ export class LogsPanel {
    *  l'onglet Démon est masqué sinon (vieux démon → erreur « req
    *  inconnue » à chaque poll). */
   daemonCapable(k: string): boolean {
-    return this.conns.cap(k)?.daemon_logs === true;
+    return this.conns.rpcCapable(k, "daemon_log_tail", "daemon_logs");
   }
 
   private setChatInert(v: boolean) {
