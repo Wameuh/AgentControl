@@ -226,6 +226,7 @@ body:not(.android) #chat-more { display: inline-flex; }
 }
 @media (max-width: 950px) {
   #chat-ctx .ctx-bar { display: none; }
+  #chat-rl .rl-bar { display: none; }
   #agent-opts { max-width: 170px; }
 }
 @media (max-width: 640px) {
@@ -1020,12 +1021,19 @@ select option { background: var(--panel-solid); color: var(--ink); }
    mobile. */
 @media (max-width: 640px) {
   #chat-gem, #chat-ctx { display: none; }
+  /* Rate limit : la barre est déjà partie à 950 px ; on ne garde
+     que l'alerte severe (quota réellement atteint — l'info qui
+     explique un agent muet), le warn/ok est du bruit face au
+     titre. La règle vise l'ID pour battre son display:inline-flex. */
+  #chat-rl:not(.severe) { display: none; }
 }
 @media (max-width: 420px) {
   .ch-id .badge { display: none; }
-  /* #chat-bypass a son propre display:inline-flex (ID) — il faut le
-     nommer pour que le palier l'emporte sur la cascade. */
-  #chat-bypass { display: none; }
+  /* #chat-bypass et #chat-rl ont leur propre display:inline-flex
+     (ID) — il faut les nommer pour que le palier l'emporte ;
+     .severe explicite car #chat-rl:not(.severe) du palier 640 px a
+     une spécificité supérieure au simple ID. */
+  #chat-bypass, #chat-rl, #chat-rl.severe { display: none; }
 }
 
 

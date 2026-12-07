@@ -720,16 +720,17 @@ fn rate_limit_update(info: &Value) -> Value {
                 .collect::<Vec<_>>()
         })
         .unwrap_or_default();
-    // Sans unifiedWindows, les champs top-level portent déjà statut et
-    // reset de la fenêtre nommée par rateLimitType — les exposer pour
-    // que la jauge ne reste pas à « —% » alors que l'info existe.
+    // Sans unifiedWindows, les champs top-level portent déjà statut,
+    // utilisation et reset de la fenêtre nommée par rateLimitType —
+    // les exposer pour que la jauge ne reste pas à « —% »/0 % alors
+    // que l'info existe.
     if windows.is_empty() {
         if let Some(name) = info.get("rateLimitType").and_then(Value::as_str) {
             if !name.is_empty() {
                 windows.push(json!({
                     "name": name,
                     "status": info.get("status").and_then(Value::as_str).unwrap_or(""),
-                    "utilization": 0.0,
+                    "utilization": info.get("utilization").and_then(Value::as_f64).unwrap_or(0.0),
                     "resetsAt": info.get("resetsAt"),
                 }));
             }

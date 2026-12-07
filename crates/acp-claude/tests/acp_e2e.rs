@@ -1353,3 +1353,61 @@ async fn rate_limit_event_becomes_structured_update() {
         "notice brute interdite: {updates:?}"
     );
 }
+
+#[tokio::test]
+async fn rate_limit_event_without_unified_windows() {
+    // #460 revue : certaines auth (API key, Bedrock, Vertex) ou
+    // versions n'envoient pas unifiedWindows — le top-level porte
+    // alors status/utilization/resetsAt, qui doivent être propagés
+    // dans la fenêtre synthétique au lieu d'un utilization 0.0.
+    let turn = json!([
+        {"type":"rate_limit_event",
+         "rate_limit_info":{
+            "status":"rejected",
+            "rateLimitType":"five_hour",
+            "resetsAt":1796645400u64,
+            "utilization":0.97,
+            "isUsingOverage":false,
+            "overageStatus":"rejected"
+         }},
+        {"type":"result","subtype":"success","is_error":false,"stop_reason":"end_turn",
+         "usage":{"input_tokens":1,"output_tokens":1},"total_cost_usd":0.0}
+    ]);
+    let mut scen = init_scenario(json!([turn]));
+    scen["default_turn"] = json!([]);
+    let (mut c, _d) = start(scen).await;
+    let r = handshake(&mut c).await;
+    let sid = r["sessionId"].as_str().unwrap().to_string();
+
+    let id = c.next_id;
+    c.next_id += 1;
+    c.send(
+        json!({"jsonrpc":"2.0","id":id,"method":"session/prompt","params":{
+        "sessionId":sid,"prompt":[{"type":"text","text":"hi"}]}}),
+    )
+    .await;
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(30);
+    let mut updates = Vec::new();
+    let mut resp = None;
+    while resp.is_none() {
+        let v = c.recv(deadline).await;
+        if v.get("id") == Some(&json!(id)) {
+            resp = Some(v);
+            continue;
+        }
+        if let Some(u) = v.pointer("/params/update") {
+            updates.push(u.clone());
+        }
+    }
+    let rl = updates
+        .iter()
+        .find(|u| u["sessionUpdate"] == "rate_limit_update")
+        .expect("rate_limit_update attendu");
+    assert_eq!(rl["status"], "rejected");
+    let wins = rl["windows"].as_array().unwrap();
+    assert_eq!(wins.len(), 1, "{wins:?}");
+    assert_eq!(wins[0]["name"], "five_hour");
+    assert_eq!(wins[0]["status"], "rejected");
+    assert_eq!(wins[0]["utilization"].as_f64().unwrap(), 0.97);
+    assert_eq!(wins[0]["resetsAt"], 1796645400u64);
+}
