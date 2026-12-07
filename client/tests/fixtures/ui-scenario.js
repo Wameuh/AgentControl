@@ -222,9 +222,13 @@
     },
   };
 
-  /** Champs SessionMeta propres à un agent : config_options annoncées,
+  /** Champs SessionMeta propres à un agent : mode/model courants
+   *  (champs persistés du proto), config_options annoncées,
    *  modes/modèles déclarés, advisor (claude). `cur` = mode/modèle
-   *  courants souhaités (défaut : premiers de la liste). */
+   *  courants souhaités (défaut : premiers de la liste). Tout champ
+   *  absent de la réponse est volontairement omis — l'appelant doit
+   *  l'effacer avant de fusionner (un agent sans advisor ne doit pas
+   *  hériter advisor_models de l'agent d'origine). */
   function agentCaps(id, cur) {
     const d = AGENT_DEFS[id];
     if (!d) return {};
@@ -235,9 +239,14 @@
       available_modes: [...d.modes],
       available_models: d.models.map(([v]) => v),
     };
+    if (mode) out.mode = mode;
+    if (model) out.model = model;
     const opts = d.opts(mode, model);
     if (opts) out.config_options = opts;
     if (d.advisor) {
+      // Profil claude « configuré » : le registre auto laisse
+      // advisor_models vide par défaut — on couvre ici la variante
+      // où l'utilisateur a déclaré des choix advisor.
       out.advisor_models = ["fable", "opus", "sonnet"];
       out.advisor = cur?.advisor ?? "opus";
     }
@@ -315,12 +324,25 @@
       r15: { devin: "plan", claude: "plan", cursor: "plan" },
       r6: { claude: "opus" },
     };
+    // Tout champ de capacité est effacé avant réassignation : les
+    // sessions de la flotte naissent avec les caps de leur agent
+    // d'origine (r6/r15 claude → advisor_models, config_options…) —
+    // un Object.assign seul laisserait les champs absents du profil
+    // cible (mock sans config_options, non-claude sans advisor) et
+    // la cellule afficherait des sélecteurs impossibles pour l'agent
+    // demandé. Liste alignée sur les champs SessionMeta du proto.
+    const CAP_FIELDS = [
+      "mode", "model", "model_source", "model_override_sid",
+      "available_modes", "available_models", "advisor", "advisor_models",
+      "config_options", "pending_config",
+    ];
     for (const s of SESSIONS) {
       if (!OPEN_IDS.has(s.id)) continue;
       const w = WANT_CUR[s.id]?.[WANT];
       const cur = {};
       if (w && d.modes.includes(w)) cur.mode = w;
       else if (w && d.models.some(([v]) => v === w)) cur.model = w;
+      for (const k of CAP_FIELDS) delete s[k];
       Object.assign(s, capsOf(WANT, Object.keys(cur).length ? cur : undefined));
     }
   }
@@ -405,7 +427,7 @@
         title: "Exit plan mode?",
         detail: "## Plan de migration\n\n- Paginer la frame `model_costs` en pages de 32 Ko\n- Test de non-régression dans `server/tests.rs`\n- Note dans `docs/maintainer.md`",
         options: [
-          { option_id: "acceptEdits", name: "Yes, and auto-accept edits", kind: "allow_once" },
+          { option_id: "acceptEdits", name: "Yes, and auto-accept edits", kind: "allow_always" },
           { option_id: "default", name: "Yes", kind: "allow_once" },
           { option_id: "plan", name: "No, keep planning", kind: "reject_once" },
           { option_id: "request_changes", name: "Request changes", kind: "reject_once" },
