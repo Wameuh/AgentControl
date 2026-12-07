@@ -40,6 +40,11 @@
   --glass: rgba(15, 20, 17, .72);
   --panel: rgba(13, 19, 15, .82);
   --panel-solid: #161c18;
+  /* Voile du fil de discussion : --bg à alpha élevé — la triangulation
+     du mesh transparaît en filigrane sans nuire au contraste du texte.
+     Alpha seul, pas de backdrop-filter : le flou sur une grande surface
+     scrollable coûte en fps (déjà désarmé sur Android, mobile/base.css). */
+  --thread-bg: color-mix(in srgb, var(--bg) 85%, transparent);
   --code-bg: #0d1310;
   --accent: var(--sand);
   --accent-rgb: 205, 182, 140;
@@ -97,6 +102,9 @@ body {
   --glass: rgba(233, 229, 216, .72);
   --panel: rgba(240, 237, 228, .85);
   --panel-solid: #efece2;
+  /* Même voile que le sombre, alpha un peu plus haut : le papier doit
+     rester la surface de lecture dominante face aux facettes du mesh. */
+  --thread-bg: color-mix(in srgb, var(--bg) 88%, transparent);
   /* Puits de code gris très clair — neutre, ni kaki ni lavande. */
   --code-bg: #e7e5db;
   --accent-rgb: 138, 111, 62;

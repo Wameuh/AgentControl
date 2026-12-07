@@ -293,11 +293,11 @@ body:not(.android) #chat-more { display: inline-flex; }
      (fit-content) au lieu de s'étirer puis se centrer. */
   width: 100%; max-width: 900px; margin-inline: auto;
 }
-/* Voile sous le fil : la mosaïque est réservée à l'accueil, aux
-   marges de la colonne et aux surfaces glass — dès qu'un event est
-   rendu, le fil repose sur un fond opaque (modèle « surfaces pleines »
-   de la vue Orchestrateur). */
-#events:has(> .ev) { background: var(--bg); }
+/* Voile sous le fil : teinte --bg à alpha élevé (--thread-bg, base.css)
+   — la triangulation du mesh transparaît en filigrane sans compromettre
+   la lecture, et sans backdrop-filter (coût scroll sur grande surface).
+   Les marges de la colonne et l'accueil laissent le mesh plein. */
+#events:has(> .ev) { background: var(--thread-bg); }
 .ev { line-height: 1.45; }
 .msg, .sysline, .errline { padding: 5px 10px; }
 #scroll-sentinel { height: 1px; }
