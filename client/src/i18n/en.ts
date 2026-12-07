@@ -63,6 +63,7 @@ export const en = {
   att_unsupported: "Daemon too old for attachments (needs files RPC)",
   att_clip_web: "Pasting a file from a file manager needs the desktop app",
   att_clip_fail: "Could not read the pasted file",
+  att_img_name: "clipboard image",
   model_free_ph: "model…", model_free_title: "Model name (Enter to apply)",
   effort_title: "Effort level", thought_label: "Thinking", delete: "Delete", delete_confirm: "del?",
   title_dblclick: "Double-click to rename",

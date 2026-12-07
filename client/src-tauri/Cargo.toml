@@ -48,3 +48,13 @@ tauri-plugin-haptics = "2"
 
 [target.'cfg(target_os = "windows")'.dependencies]
 windows-sys = { version = "0.61", features = ["Win32_UI_Shell"] }
+
+# Repli collage image presse-papier : WebKitGTK/Linux n'expose pas
+# l'image en File dans le paste — lecture directe du clipboard système
+# (arboard, X11/Wayland) ré-encodée en PNG (crate png déjà dans l'arbre
+# via tauri). Linux uniquement : ailleurs le chemin File suffit.
+[target.'cfg(target_os = "linux")'.dependencies]
+# wayland-data-control : sans cette feature arboard ne fait que X11 —
+# la session Wayland (GNOME/KDE) doit être couverte aussi.
+arboard = { version = "3", features = ["wayland-data-control"] }
+png = "0.18"

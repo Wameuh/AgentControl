@@ -98,3 +98,63 @@ pub(crate) fn clipboard_file_read(uri: String, offset: u64, limit: u64) -> Resul
         .map_err(|e| e.to_string())?;
     Ok(base64::engine::general_purpose::STANDARD.encode(&buf))
 }
+
+// ---- Image du presse-papier : repli WebKitGTK/Linux -------------------
+// Sous Linux/WebKitGTK, une image copiée (capture d'écran, copie depuis
+// une app) n'arrive pas en File dans l'event paste — la webview ne
+// voit ni items ni files exploitables. Ce repli lit le presse-papier
+// système directement (arboard : X11/Wayland, Wayland ET X11 couverts
+// par le backend choisi selon la session) et ré-encode en PNG.
+
+/// Image lue dans le presse-papier — `data` = PNG base64, `mime`
+/// toujours « image/png » (ré-encodage uniforme quel que soit le
+/// format source).
+#[derive(serde::Serialize)]
+pub(crate) struct ClipImage {
+    mime: String,
+    data: String,
+}
+
+/// `None` = pas d'image dans le presse-papier (collage texte ou
+/// clipboard vide) — le client laisse alors le défaut webview.
+#[tauri::command]
+pub(crate) fn clipboard_image_read() -> Result<Option<ClipImage>, String> {
+    clipboard_image_read_impl()
+}
+
+#[cfg(target_os = "linux")]
+fn clipboard_image_read_impl() -> Result<Option<ClipImage>, String> {
+    use base64::Engine;
+    let mut cb = arboard::Clipboard::new().map_err(|e| e.to_string())?;
+    // ContentNotAvailable = clipboard vide ou contenu non-image
+    // (collage texte) → None, le client laisse le défaut webview.
+    let img = match cb.get_image() {
+        Ok(i) => i,
+        Err(arboard::Error::ContentNotAvailable) => return Ok(None),
+        Err(e) => return Err(e.to_string()),
+    };
+    // arboard rend du RGBA8 brut — PNG via le crate `png` déjà dans
+    // l'arbre (tauri), format unique pour la suite côté client.
+    let mut png = Vec::new();
+    {
+        let mut enc =
+            png::Encoder::new(&mut png, img.width as u32, img.height as u32);
+        enc.set_color(png::ColorType::Rgba);
+        enc.set_depth(png::BitDepth::Eight);
+        let mut w = enc.write_header().map_err(|e| e.to_string())?;
+        w.write_image_data(img.bytes.as_ref())
+            .map_err(|e| e.to_string())?;
+    }
+    Ok(Some(ClipImage {
+        mime: "image/png".into(),
+        data: base64::engine::general_purpose::STANDARD.encode(&png),
+    }))
+}
+
+/// Hors Linux le chemin File de la webview couvre le collage image —
+/// la commande reste enregistrée (le handler Tauri est commun) mais
+/// refuse proprement.
+#[cfg(not(target_os = "linux"))]
+fn clipboard_image_read_impl() -> Result<Option<ClipImage>, String> {
+    Err("clipboard image read is linux-only".into())
+}
