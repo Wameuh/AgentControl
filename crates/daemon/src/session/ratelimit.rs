@@ -44,23 +44,32 @@ fn class_of(status: &str) -> Class {
 
 /// Classe la plus restrictive d'un instantané : le statut global
 /// prime, les fenêtres et l'overage ne comptent que s'il est vide.
-/// L'overage n'est pénalisant que réellement utilisé — un
-/// `overageStatus: rejected` avec `isUsingOverage: false` est
-/// l'état normal (forfait payant indisponible), pas un blocage.
+/// Fenêtre « rejected » COUVERTE par l'overage (`isUsingOverage`
+/// vrai, overage non rejeté) = Warn : l'extra usage sert l'appel,
+/// l'agent répond encore — pas de sysline « atteint ». Seul un
+/// overage lui-même épuisé/rejeté laisse le Limited franc.
 fn snapshot_class(info: &RateLimitInfo) -> Class {
-    if !info.status.is_empty() {
-        return class_of(&info.status);
-    }
-    let mut c = info
-        .windows
-        .iter()
-        .map(|w| class_of(&w.status))
-        .max()
-        .unwrap_or(Class::Ok);
-    if info.is_using_overage == Some(true) {
-        if let Some(o) = info.overage_status.as_deref() {
-            c = c.max(class_of(o));
+    let mut c = if !info.status.is_empty() {
+        class_of(&info.status)
+    } else {
+        let mut w = info
+            .windows
+            .iter()
+            .map(|w| class_of(&w.status))
+            .max()
+            .unwrap_or(Class::Ok);
+        if info.is_using_overage == Some(true) {
+            if let Some(o) = info.overage_status.as_deref() {
+                w = w.max(class_of(o));
+            }
         }
+        w
+    };
+    if c == Class::Limited
+        && info.is_using_overage == Some(true)
+        && info.overage_status.as_deref().map(class_of) != Some(Class::Limited)
+    {
+        c = Class::Warn;
     }
     c
 }

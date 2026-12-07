@@ -935,13 +935,23 @@ export class ChatView {
     // côté démon (statut global > fenêtres > overage utilisé).
     const cls = (s?: string | null) =>
       !s || s === "allowed" ? 0 : s === "rejected" || s === "limited" ? 2 : 1;
-    const sev = rl.status
+    let sev = rl.status
       ? cls(rl.status)
       : Math.max(
           0,
           ...wins.map((w) => cls(w.status)),
           rl.is_using_overage === true ? cls(rl.overage_status) : 0,
         );
+    // « rejected » couvert par l'overage (extra usage actif, overage
+    // non rejeté) : l'agent répond encore → warn, pas severe — même
+    // règle que snapshot_class côté démon.
+    if (
+      sev === 2 &&
+      rl.is_using_overage === true &&
+      cls(rl.overage_status) !== 2
+    ) {
+      sev = 1;
+    }
     el.hidden = false;
     el.innerHTML =
       `<span class="rl-pct">${esc(t("rl_badge", { pct: pct ?? "—" }))}</span>` +

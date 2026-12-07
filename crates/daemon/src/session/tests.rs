@@ -1513,3 +1513,59 @@ fn rate_limit_warning_not_limited_and_blocking_reset() {
     assert_eq!(sysl[1].0, "rate_limit_cleared");
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+/// #460 revue round 3 : `status: rejected` + `isUsingOverage: true`
+/// = quota nominal dépassé mais servi par l'extra usage — l'agent
+/// répond encore → Warn, pas de sysline « atteint ». Le Limited ne
+/// revient que quand l'overage est lui-même rejeté.
+#[test]
+fn rate_limit_overage_covered_is_warn() {
+    let (s, dir) = tmp_session("ratelimit-overage");
+    let mk = |using: bool, over: &str| proto::RateLimitInfo {
+        status: "rejected".into(),
+        rate_limit_type: Some("five_hour".into()),
+        resets_at: Some(4_000_000_000),
+        is_using_overage: Some(using),
+        overage_status: Some(over.into()),
+        windows: vec![proto::RateLimitWindow {
+            name: "five_hour".into(),
+            status: "rejected".into(),
+            utilization: 1.0,
+            resets_at: Some(4_000_000_000),
+        }],
+        ..Default::default()
+    };
+    // rejected couvert par l'overage (status allowed) : event mais
+    // aucune sysline — l'agent est toujours servi.
+    s.note_rate_limit(mk(true, "allowed"));
+    // Overage lui-même rejeté : le blocage devient réel → sysline.
+    s.note_rate_limit(mk(true, "rejected"));
+    // Retour allowed : cleared.
+    s.note_rate_limit(proto::RateLimitInfo {
+        status: "allowed".into(),
+        ..Default::default()
+    });
+
+    let j = Journal::open(&dir).unwrap();
+    let page = j.read_page(&dir, None, 100).unwrap();
+    let codes: Vec<Option<&str>> = page
+        .iter()
+        .filter_map(|e| match &e.kind {
+            EventKind::System { code, .. } => Some(code.as_deref()),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        codes,
+        [Some("rate_limited"), Some("rate_limit_cleared")],
+        "warn overage silencieux, limited+cleared : {codes:?}"
+    );
+    // Les trois snapshots ont quand même produit des events
+    // rate_limit (signature change à chaque étape).
+    let rl_events = page
+        .iter()
+        .filter(|e| e.kind.type_tag() == "rate_limit")
+        .count();
+    assert_eq!(rl_events, 3, "{rl_events}");
+    let _ = std::fs::remove_dir_all(&dir);
+}
