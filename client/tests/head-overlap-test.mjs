@@ -128,11 +128,12 @@ for (const w of WIDTHS) {
     if (m.spill.length) fails.push(`${tag} hors header: ${m.spill.join(" ; ")}`);
     if (m.clipped.length) fails.push(`${tag} rogné sans ellipsis: ${m.clipped.join(" ; ")}`);
     // Pastille bypass : texte entier au-delà de 1100 px, icône seule
-    // entre 421 et 1000 px, pastille entière effacée ≤ 420 px.
+    // entre 421 et 1100 px (palier CSS = max-width:1100 inclus),
+    // pastille entière effacée ≤ 420 px.
     if (sid === "hx-bypass") {
       if (w >= 1200 && m.bpTxtShown !== true) fails.push(`${tag} bypass: texte attendu visible`);
-      if (w > 420 && w <= 1000 && m.bpTxtShown !== false) fails.push(`${tag} bypass: icône seule attendue (bp-txt display=${m.bpTxtShown})`);
-      if (w > 420 && w <= 1000 && (m.bpW === null || m.bpW > 60)) fails.push(`${tag} bypass: pastille trop large (${m.bpW}px)`);
+      if (w > 420 && w <= 1100 && m.bpTxtShown !== false) fails.push(`${tag} bypass: icône seule attendue (bp-txt display=${m.bpTxtShown})`);
+      if (w > 420 && w <= 1100 && (m.bpW === null || m.bpW > 60)) fails.push(`${tag} bypass: pastille trop large (${m.bpW}px)`);
       if (w <= 420 && m.bpW) fails.push(`${tag} bypass: pastille attendue effacée (${m.bpW}px)`);
     }
     console.log(`${fails.length ? "✗" : "✓"} ${tag}  [${m.items.join(" ")}]` +

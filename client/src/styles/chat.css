@@ -949,8 +949,8 @@ select option { background: var(--panel-solid); color: var(--ink); }
    chips pour ~100 px ; l'état reste porté par la pastille .badge.
    ≤420 px (navigateur très étroit — la fenêtre bureau est bornée à
    700 px) : les pastilles d'identité s'effacent aussi ; l'alerte
-   bypass reste visible dans la ligne sidebar, le panneau Réglages et
-   la feuille Session mobile. */
+   bypass reste visible dans le panneau Réglages et la feuille Session
+   mobile. */
 @media (max-width: 640px) {
   #chat-gem, #chat-ctx { display: none; }
 }
