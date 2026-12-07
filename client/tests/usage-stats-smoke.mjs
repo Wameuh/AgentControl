@@ -109,7 +109,10 @@ const open = async (pre) => {
   await p.evaluateOnNewDocument(PATCH_CONN);
   await p.evaluateOnNewDocument(PATCH);
   if (pre) await p.evaluateOnNewDocument(pre);
-  await p.goto(BASE + "/", { waitUntil: "networkidle0" });
+  // #desktop : sans lui platform() renvoie « android » et le menu
+  // options (#tb-options) n'est pas câblé — l'assertion « entrée
+  // absente » serait vacante.
+  await p.goto(BASE + "/#desktop", { waitUntil: "networkidle0" });
   // Laisse la conn « local » se lier (auto-connect au boot).
   await sleep(600);
   await p.evaluate(() => document.querySelector("#tb-stats")?.click());

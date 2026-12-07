@@ -426,6 +426,10 @@ agentCaps.knownConns = () => conns.knownConns();
 // statut puis lance le flux de login sur la conn de la carte.
 agentCaps.openAuth = (agent, conn) =>
   authDialog.open({ conn, agent });
+// Bouton « auth » des cartes : même gate que le header, par connexion
+// (le dialogue a son propre select — #459).
+agentCaps.authCapable = (c) =>
+  conns.rpcCapable(c, "auth_agent_status", "auth_agents");
 authDialog.knownConns = () => conns.knownConns();
 // Après un login validé, « Reprendre la session » refait le chemin
 // du bouton Reprendre : resume_session puis réouverture du journal.
