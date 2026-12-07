@@ -61,6 +61,10 @@ export async function readFileBytes(
       session: sid,
       conn,
       path,
+      // binaire : ignoré par la branche limit (data déjà base64) mais
+      // sur un démon d'avant offset/limit il produit {data(b64)} au
+      // lieu du {content} texte UTF-8 lossy (#459).
+      binary: true,
       offset: off,
       limit: FILE_CHUNK,
     });

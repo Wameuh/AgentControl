@@ -42,7 +42,7 @@ const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 
 // Conn « local » liée : aligne connKey/caps comme le reste des smokes.
 const PATCH_CONN = `(() => {
-  const inv = window.__TAuri_INTERNALS__.invoke;
+  const inv = window.__TAURI_INTERNALS__.invoke;
   window.__TAURI_INTERNALS__.invoke = (cmd, args) =>
     cmd === "saved_connections" ? Promise.resolve([{ kind: "local" }]) : inv(cmd, args);
 })();`;

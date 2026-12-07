@@ -189,7 +189,11 @@ export class ConnectionManager {
    *  pour CETTE annonce » et purger le refus quand le statut change
    *  (update du démon → nouvelle tentative licite, #459). */
   capSig(k: string): string {
-    return this.capFlags(this.caps.get(k) ?? {});
+    // Même résolution que cap() (fallback « default » mono-conn) +
+    // version : un upgrade/downgrade change l'empreinte même si les
+    // flags coïncident → le refus « unknown method » est purgé.
+    const c = this.cap(k) ?? {};
+    return `${this.capFlags(c)}|${String(c.version ?? "")}`;
   }
 
   /** Flags de capability = les champs booléens du daemon_status. La
