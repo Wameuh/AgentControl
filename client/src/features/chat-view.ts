@@ -1055,7 +1055,9 @@ export class ChatView {
     const bp = $("chat-bypass") as HTMLElement;
     bp.hidden = !bypass;
     if (bypass) {
-      bp.textContent = t("bypass_badge");
+      // Le texte vit dans .bp-txt : en largeur contrainte la pastille
+      // bascule icône-seule (⚠ + title) sans perdre l'alerte.
+      bp.innerHTML = `${icon("warn")}<span class="bp-txt">${esc(t("bypass_badge"))}</span>`;
       bp.title = t("bypass_tip");
     }
     ms.classList.toggle("bp", bypass);

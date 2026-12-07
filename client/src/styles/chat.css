@@ -83,12 +83,25 @@
 }
 .ch-cl { display: flex; align-items: center; gap: 8px; min-width: 0; }
 .ch-id { flex: 1 1 auto; }
-.ch-id .badge { flex: none; }
-.ch-set, .ch-act { flex: none; }
-.ch-act { gap: 6px; }
+/* Badges de l'identité : jamais de dépassement — ils rétrécissent avec
+   ellipsis APRÈS le titre (le flex-shrink est proportionnel à la taille
+   de base : le titre, plus large, absorbe l'essentiel de la perte).
+   Sans quoi leur débordement recouvrait la grappe réglages (#455). */
+.ch-id .badge {
+  flex: 0 1 auto; min-width: 0; max-width: 100%;
+  overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
+}
+/* Réglages agent : rétrécissables aussi — le texte « agent · modèle »
+   ellipsise dans #agent-opts au lieu de déborder sur les actions.
+   Plancher = min-content du bouton (padding + chevron : ~40 px) —
+   en dessous le contenu serait rogné sans ellipsis possible (#455). */
+.ch-set { flex: 0 1 auto; min-width: 0; }
+.ch-set:has(> #agent-opts:not([hidden])) { min-width: 42px; }
+.ch-act { flex: none; gap: 6px; }
 
 /* Titre = bouton « titre ▾ » : clic → renommage inline. Le texte vit
-   dans .ct-txt (tronqué en priorité — les autres grappes sont flex:none). */
+   dans .ct-txt (tronqué en priorité — c'est l'élément le plus large
+   de la grappe identité, il absorbe l'essentiel du rétrécissement). */
 #chat-title {
   display: inline-flex; align-items: center; gap: 5px; min-width: 0;
   max-width: 100%; padding: 3px 6px; border: 0; border-radius: 7px;
@@ -106,13 +119,16 @@
    #agent-opts-pop, voir plus bas). */
 #agent-opts {
   display: inline-flex; align-items: center; gap: 6px; max-width: 240px;
+  min-width: 42px; overflow: hidden;
   padding: 5px 10px; border: 1px solid var(--line); border-radius: 8px;
   background: var(--panel-solid); color: var(--ink);
   font: inherit; font-size: 12.5px; cursor: pointer;
 }
 #agent-opts:hover { border-color: var(--line-strong); }
 #agent-opts[aria-expanded="true"] { border-color: var(--accent); }
-#agent-opts .ao-txt { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+#agent-opts .ao-txt {
+  min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
+}
 #agent-opts .ao-chev { display: inline-flex; flex: none; color: var(--dim); }
 #agent-opts .ao-chev .ic { width: 11px; height: 11px; }
 
@@ -146,6 +162,29 @@ body:not(.android) #chat-more { display: inline-flex; }
    restent toujours visibles. */
 @media (max-width: 900px) {
   #btn-search, #btn-files, #btn-term { display: none !important; }
+}
+
+/* Dégradation progressive de l'en-tête (#455) — ordre de sacrifice :
+   1. le titre ellipsise en premier (flex, voir .ch-id) ;
+   2. les chips secondaires allègent leur texte : pastille bypass →
+      icône ⚠ seule (le title garde l'explication, comme les icônes
+      d'action), jauge contexte → sans sa barre ;
+   3. les actions secondaires rejoignent le menu ⋯ (media 900 px
+      ci-dessus) et les textes restants ellipsisent. */
+@media (max-width: 1100px) {
+  #chat-bypass { padding: 3px 8px; }
+  #chat-bypass .bp-txt { display: none; }
+}
+@media (max-width: 950px) {
+  #chat-ctx .ctx-bar { display: none; }
+  #agent-opts { max-width: 170px; }
+}
+@media (max-width: 640px) {
+  /* « Interrompre » passe icône-seule quand il ne reste plus la place
+     que pour l'essentiel (gemme/jauge effacées plus bas — la règle
+     display:none doit passer APRÈS leurs display:inline-flex). */
+  #btn-cancel { padding: 5px 10px; }
+  #btn-cancel [data-i18n] { display: none; }
 }
 
 /* Panneau « Réglages de l'agent » (desktop) : ancré sous #agent-opts,
@@ -874,12 +913,28 @@ select option { background: var(--panel-solid); color: var(--ink); }
 .badge.warn, .badge.st-interrupted { color: var(--gold); border-color: rgba(224, 201, 150, .4); }
 .badge.st-asleep { color: var(--violet); border-color: rgba(196, 169, 220, .45); }
 .badge.st-failed, .badge.st-dead, .badge.st-error { color: var(--err); border-color: rgba(232, 148, 134, .45); cursor: pointer; }
-#chat-ctx { cursor: default; flex: none; display: inline-flex; align-items: center; gap: 7px; }
+/* Pastille « Sans confirmation » (Bypass Permissions) : icône + texte ;
+   le texte ellipsise avant que la pastille ne doive disparaître, et le
+   media 1100 px la réduit à l'icône seule (info-bulle conservée). */
+#chat-bypass {
+  display: inline-flex; align-items: center; gap: 6px;
+  min-width: 30px; /* plancher = icône + padding : le ⚠ n'est jamais rogné */
+}
+#chat-bypass .ic { width: 12px; height: 12px; flex: none; }
+#chat-bypass .bp-txt {
+  min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
+}
+#chat-ctx { cursor: default; display: inline-flex; align-items: center; gap: 7px; min-width: 0; }
 #chat-ctx.ctx-hot { color: var(--err); border-color: rgba(232, 148, 134, .45); }
 /* Jauge contexte : « Contexte N % » + mini-barre — les tokens exacts
    restent dans .ctx-tok (lu par la barre/sous-titre mobile, jamais
-   affiché ici : le % + la barre suffisent, le détail est en infobulle). */
-#chat-ctx .ctx-pct { font-family: inherit; }
+   affiché ici : le % + la barre suffisent, le détail est en infobulle).
+   En largeur contrainte c'est le % qui ellipsise, la barre (flex:none)
+   reste entière — la pastille ne déborde jamais (#455). */
+#chat-ctx .ctx-pct {
+  font-family: inherit; min-width: 0;
+  overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
+}
 #chat-ctx .ctx-bar {
   display: inline-block; width: 52px; height: 5px; flex: none;
   border-radius: 3px; background: rgba(var(--tint-rgb), .14); overflow: hidden;
@@ -887,6 +942,24 @@ select option { background: var(--panel-solid); color: var(--ink); }
 #chat-ctx .ctx-bar i { display: block; height: 100%; background: var(--accent); border-radius: 3px; }
 #chat-ctx.ctx-hot .ctx-bar i { background: var(--err); }
 #chat-ctx .ctx-tok { display: none; }
+
+/* Paliers bas de l'en-tête (#455) — placés APRÈS les display:inline-flex
+   de #chat-gem / #chat-ctx pour gagner la cascade :
+   ≤640 px : la jauge contexte et la gemme animée s'effacent — trop de
+   chips pour ~100 px ; l'état reste porté par la pastille .badge.
+   ≤420 px (navigateur très étroit — la fenêtre bureau est bornée à
+   700 px) : les pastilles d'identité s'effacent aussi ; l'alerte
+   bypass reste visible dans le panneau Réglages et la feuille Session
+   mobile. */
+@media (max-width: 640px) {
+  #chat-gem, #chat-ctx { display: none; }
+}
+@media (max-width: 420px) {
+  .ch-id .badge { display: none; }
+  /* #chat-bypass a son propre display:inline-flex (ID) — il faut le
+     nommer pour que le palier l'emporte sur la cascade. */
+  #chat-bypass { display: none; }
+}
 
 
 /* Diff inline dans les messages (sinon les --- ressemblent à des barres) */
