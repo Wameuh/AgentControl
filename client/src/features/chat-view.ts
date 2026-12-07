@@ -11,7 +11,7 @@ import { expandImgPh, fmtDur, fmtTok } from "../core/format";
 import { flinkAbsPath, flinkRelPath } from "../core/paths";
 import { bgErr, call, callBg, connOp } from "../core/rpc";
 import { app } from "../core/state";
-import type { AcEvent, SessionMeta } from "../core/types";
+import type { AcEvent, RateLimitWindow, SessionMeta } from "../core/types";
 import { gemSVG } from "../crystal";
 import { t } from "../i18n";
 import { icon, type IconName } from "../ui/icons";
@@ -905,6 +905,66 @@ export class ChatView {
     el.classList.toggle("ctx-hot", pct >= 80 || overOff);
   }
 
+  /** Pastille rate limit provider dans le header (#460) : pire
+   *  utilisation des fenêtres + statut — l'état vit dans
+   *  app.current.rate_limit (session_info à l'ouverture, event
+   *  `rate_limit` dédupliqué en live, rejeu du journal au scroll).
+   *  Teint warn quand le statut n'est plus « allowed » ou que la
+   *  pire fenêtre dépasse 80 % ; le détail (par fenêtre, reset) est
+   *  en infobulle. */
+  updateRateLimit() {
+    const el = $("chat-rl");
+    const rl = app.current?.rate_limit;
+    if (!rl) {
+      el.hidden = true;
+      return;
+    }
+    const wins = rl.windows ?? [];
+    const worst = wins.reduce<RateLimitWindow | undefined>(
+      (a, b) => ((b.utilization ?? 0) > (a?.utilization ?? -1) ? b : a),
+      undefined,
+    );
+    const pct = worst ? Math.round((worst.utilization ?? 0) * 100) : null;
+    const limited =
+      (!!rl.status && rl.status !== "allowed") ||
+      wins.some((w) => !!w.status && w.status !== "allowed") ||
+      (rl.overage_status != null && rl.overage_status !== "allowed");
+    el.hidden = false;
+    el.innerHTML =
+      `<span class="rl-pct">${esc(t("rl_badge", { pct: pct ?? "—" }))}</span>` +
+      `<span class="rl-bar"><i style="width:${Math.min(100, pct ?? 0)}%"></i></span>`;
+    el.classList.toggle("rl-hot", limited || (pct ?? 0) >= 80);
+    el.classList.toggle("severe", limited);
+    // Infobulle : statut + une ligne par fenêtre (utilisation, statut,
+    // heure de reset) + prochaine fenêtre de reset.
+    const now = Date.now() / 1000;
+    const lines = wins.map((w) => {
+      const u = Math.round((w.utilization ?? 0) * 100);
+      const rs =
+        w.resets_at != null && w.resets_at > now
+          ? new Date(w.resets_at * 1000).toLocaleTimeString([], {
+              hour: "2-digit",
+              minute: "2-digit",
+            })
+          : "—";
+      const st = w.status && w.status !== "allowed" ? ` · ${w.status}` : "";
+      return `${w.name}: ${u}%${st} · ${rs}`;
+    });
+    const reset =
+      rl.resets_at != null && rl.resets_at > now
+        ? ` · ${t("rl_reset_in", { d: fmtDur(rl.resets_at - now) })}`
+        : "";
+    el.title =
+      [
+        rl.status ? `status: ${rl.status}` : "",
+        rl.rate_limit_type ? `window: ${rl.rate_limit_type}` : "",
+        rl.is_using_overage ? t("rl_overage") : "",
+        ...lines,
+      ]
+        .filter(Boolean)
+        .join("\n") + reset;
+  }
+
   /** "titre — agent" dans le header. La garde `tl` compte : un renommage
    *  inline en cours remplace #chat-title par un input → l'écriture est
    *  un no-op (done() réécrira via cette même méthode) plutôt qu'un
@@ -975,6 +1035,7 @@ export class ChatView {
       !this.deps.authCapable(app.current?.conn ?? "default");
     if (!app.current) {
       $("chat-ctx").hidden = true;
+      $("chat-rl").hidden = true;
       $("chat-bypass").hidden = true;
       $("btn-fresh").hidden = true;
       this.deps.syncAltBtn(); // sans session → bouton alternatif caché
@@ -983,6 +1044,7 @@ export class ChatView {
     }
     this.deps.refreshQueue();
     this.updateCtx();
+    this.updateRateLimit();
     const st = $("chat-state");
     // « compacting » porte sa durée en direct — la retenue peut
     // durer jusqu'au timeout démon (3 min) sans event, sans ça la

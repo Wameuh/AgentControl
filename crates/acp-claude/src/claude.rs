@@ -689,15 +689,47 @@ async fn handle_claude_msg(shared: &Arc<Shared>, v: &Value) {
         "user" => handle_user(shared, v).await,
         "result" => handle_result(shared, v).await,
         "rate_limit_event" => {
+            // Quota provider : les champs sont extraits en update
+            // structuré — le démon en fait un indicateur d'état, plus
+            // une notice JSON brute dans le fil (#460).
             if let Some(info) = v.get("rate_limit_info") {
-                shared.update(json!({
-                    "sessionUpdate": "notice",
-                    "message": format!("rate limit: {}", info),
-                }));
+                shared.update(rate_limit_update(info));
             }
         }
         _ => {}
     }
+}
+
+/// `rate_limit_info` brut → sessionUpdate `rate_limit_update` structuré
+/// (statut, fenêtres unifiées, resets) — consommé par le démon comme
+/// état de session, pas comme message.
+fn rate_limit_update(info: &Value) -> Value {
+    let windows = info
+        .get("unifiedWindows")
+        .and_then(Value::as_object)
+        .map(|m| {
+            m.iter()
+                .map(|(name, w)| {
+                    json!({
+                        "name": name,
+                        "status": w.get("status").and_then(Value::as_str).unwrap_or(""),
+                        "utilization": w.get("utilization").and_then(Value::as_f64).unwrap_or(0.0),
+                        "resetsAt": w.get("resetsAt"),
+                    })
+                })
+                .collect::<Vec<_>>()
+        })
+        .unwrap_or_default();
+    json!({
+        "sessionUpdate": "rate_limit_update",
+        "status": info.get("status").and_then(Value::as_str).unwrap_or(""),
+        "rateLimitType": info.get("rateLimitType"),
+        "resetsAt": info.get("resetsAt"),
+        "isUsingOverage": info.get("isUsingOverage"),
+        "overageStatus": info.get("overageStatus"),
+        "overageDisabledReason": info.get("overageDisabledReason"),
+        "windows": windows,
+    })
 }
 
 async fn handle_system(shared: &Arc<Shared>, v: &Value) {

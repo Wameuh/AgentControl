@@ -1761,6 +1761,10 @@ impl Daemon {
                 "override": s.compact_override_snapshot(),
             });
         }
+        // Instantané rate limit provider (rate_limit_update) — additif,
+        // null tant qu'aucun event agent n'en a rapporté (#460) : le
+        // client en fait la jauge du header.
+        meta_v["rate_limit"] = serde_json::to_value(s.rate_limit_snapshot())?;
         let (queue, queue_trunc) = s.queue_snapshot_flagged();
         let mut out = json!({
             "meta": meta_v,

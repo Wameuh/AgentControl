@@ -996,6 +996,19 @@ select option { background: var(--panel-solid); color: var(--ink); }
 #chat-ctx .ctx-bar i { display: block; height: 100%; background: var(--accent); border-radius: 3px; }
 #chat-ctx.ctx-hot .ctx-bar i { background: var(--err); }
 #chat-ctx .ctx-tok { display: none; }
+/* Pastille rate limit provider (#460) — même langage que la jauge
+   contexte : libellé i18n + mini-barre, warn quand ça coince. */
+#chat-rl { cursor: default; flex: none; display: inline-flex; align-items: center; gap: 7px; }
+#chat-rl.rl-hot { color: var(--gold); border-color: rgba(224, 201, 150, .4); }
+#chat-rl.rl-hot.severe { color: var(--err); border-color: rgba(232, 148, 134, .45); }
+#chat-rl .rl-pct { font-family: inherit; }
+#chat-rl .rl-bar {
+  display: inline-block; width: 40px; height: 5px; flex: none;
+  border-radius: 3px; background: rgba(var(--tint-rgb), .14); overflow: hidden;
+}
+#chat-rl .rl-bar i { display: block; height: 100%; background: var(--accent); border-radius: 3px; }
+#chat-rl.rl-hot .rl-bar i { background: var(--gold); }
+#chat-rl.rl-hot.severe .rl-bar i { background: var(--err); }
 
 /* Paliers bas de l'en-tête (#455) — placés APRÈS les display:inline-flex
    de #chat-gem / #chat-ctx pour gagner la cascade :

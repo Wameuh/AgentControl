@@ -1383,3 +1383,66 @@ fn config_timeline_diffs() {
     assert_eq!(evs[6]["new"], "catalogue-uid");
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+/// #460 : rate_limit_update — l'instantané est toujours stocké
+/// (session_info frais) mais l'event `rate_limit` n'est journalisé
+/// qu'au changement significatif ; les transitions ok ↔ limited
+/// laissent une sysline i18n, le reste reste silencieux.
+#[test]
+fn rate_limit_dedup_and_transition_syslines() {
+    let (s, dir) = tmp_session("ratelimit");
+    let mk = |status: &str, util: f64| proto::RateLimitInfo {
+        status: status.into(),
+        rate_limit_type: Some("five_hour".into()),
+        resets_at: Some(4_000_000_000),
+        windows: vec![proto::RateLimitWindow {
+            name: "five_hour".into(),
+            status: status.into(),
+            utilization: util,
+            resets_at: Some(4_000_000_000),
+        }],
+        ..Default::default()
+    };
+    // État initial allowed : event rate_limit, pas de sysline.
+    s.note_rate_limit(mk("allowed", 0.05));
+    // Dérive dans le même palier 5 % : rien d'émis, mais l'instantané
+    // stocké suit (session_info).
+    s.note_rate_limit(mk("allowed", 0.07));
+    assert_eq!(
+        s.rate_limit_snapshot().unwrap().windows[0].utilization,
+        0.07
+    );
+    // Palier franchi : nouvel event, toujours pas de sysline.
+    s.note_rate_limit(mk("allowed", 0.12));
+    // Transition limited : event + sysline rate_limited.
+    s.note_rate_limit(mk("rejected", 1.0));
+    // Identique à l'identique : dédupliqué.
+    s.note_rate_limit(mk("rejected", 1.0));
+    // Retour allowed : event + sysline rate_limit_cleared.
+    s.note_rate_limit(mk("allowed", 0.0));
+
+    let j = Journal::open(&dir).unwrap();
+    let page = j.read_page(&dir, None, 100).unwrap();
+    let tags: Vec<&str> = page.iter().map(|e| e.kind.type_tag()).collect();
+    assert_eq!(
+        tags,
+        [
+            "rate_limit",
+            "rate_limit",
+            "rate_limit",
+            "system",
+            "rate_limit",
+            "system"
+        ],
+        "{tags:?}"
+    );
+    let codes: Vec<Option<&str>> = page
+        .iter()
+        .filter_map(|e| match &e.kind {
+            EventKind::System { code, .. } => Some(code.as_deref()),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(codes, [Some("rate_limited"), Some("rate_limit_cleared")]);
+    let _ = std::fs::remove_dir_all(&dir);
+}

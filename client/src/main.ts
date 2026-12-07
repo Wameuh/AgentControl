@@ -247,7 +247,10 @@ pins.bind({
 // chat.updateHeader (btn-steps) et le sheet ⋮.
 renderer.bind({
   metaChanged: () => chat.updateHeader(),
-  ctxChanged: () => chat.updateCtx(),
+  ctxChanged: () => {
+    chat.updateCtx();
+    chat.updateRateLimit();
+  },
   statusChanged: () => void sidebar.refresh(),
   openSession: (id) => void chat.open(id),
   agentText: (el, ev) => tts.attachMsg(el, ev),

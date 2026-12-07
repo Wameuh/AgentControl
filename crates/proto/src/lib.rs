@@ -167,6 +167,16 @@ pub enum EventKind {
     Steps {
         steps: Vec<SessionStep>,
     },
+    /// Instantané rate limit du provider (rate_limit_update ACP,
+    /// ex. claude `rate_limit_event`) : état de session, pas un
+    /// message — le client l'affiche en indicateur de header et le
+    /// fil ne voit qu'une sysline i18n aux transitions significatives.
+    /// Le démon n'émet que sur changement significatif (statut,
+    /// fenêtre de reset, palier d'utilisation) ; l'état complet est
+    /// aussi relu par session_info (`rate_limit`).
+    RateLimit {
+        info: RateLimitInfo,
+    },
     /// La file de prompts a muté : enqueue, pop de livraison,
     /// ré-enfilement sur échec, edit/drop/promote/clear, steer.
     /// Signal léger SANS payload — le client recharge la file via
@@ -261,6 +271,7 @@ impl EventKind {
             Self::ConfigOptions { .. } => "config_options",
             Self::UsageUpdate { .. } => "usage_update",
             Self::Steps { .. } => "steps",
+            Self::RateLimit { .. } => "rate_limit",
             Self::QueueChanged {} => "queue_changed",
             Self::StatusChanged { .. } => "status_changed",
             Self::Error { .. } => "error",
@@ -346,6 +357,7 @@ impl EventKind {
                 .join("\n"),
             Self::ConfigOptions { .. }
             | Self::UsageUpdate { .. }
+            | Self::RateLimit { .. }
             | Self::QueueChanged {}
             | Self::ModeChanged { .. }
             | Self::StatusChanged { .. }
@@ -519,6 +531,52 @@ impl StepStatus {
 pub struct SessionStep {
     pub name: String,
     pub status: StepStatus,
+}
+
+// ---------------------------------------------------------------------------
+// Rate limit provider (rate_limit_update ACP — ex. claude rate_limit_event)
+// ---------------------------------------------------------------------------
+
+/// Fenêtre de rate limit unifiée (claude `unifiedWindows` : five_hour,
+/// seven_day…) — utilisation 0..1, statut et prochain reset epoch s.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct RateLimitWindow {
+    pub name: String,
+    /// "allowed" | "limited" | "rejected" | … — "" = non rapporté.
+    #[serde(default)]
+    pub status: String,
+    /// Fraction de la fenêtre consommée (0..1).
+    #[serde(default)]
+    pub utilization: f64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub resets_at: Option<u64>,
+}
+
+/// Instantané rate limit du provider — état de session rapporté par
+/// l'agent, pas un message : indicateur de header côté client, sysline
+/// i18n dans le fil uniquement aux transitions significatives.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct RateLimitInfo {
+    /// Statut global ("allowed", "rejected", …) — "" = inconnu.
+    #[serde(default)]
+    pub status: String,
+    /// Type de fenêtre mis en avant par l'agent (ex. "five_hour").
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rate_limit_type: Option<String>,
+    /// Prochain reset epoch s — fenêtre la plus contraignante.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub resets_at: Option<u64>,
+    #[serde(default)]
+    pub windows: Vec<RateLimitWindow>,
+    /// L'agent puise dans l'overage (facturation à l'usage) si rapporté.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub is_using_overage: Option<bool>,
+    /// Statut overage ("rejected", …) quand le provider le rapporte.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub overage_status: Option<String>,
+    /// Raison de désactivation d'overage si rapportée.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub overage_disabled_reason: Option<String>,
 }
 
 // ---------------------------------------------------------------------------

@@ -10,6 +10,7 @@
 // ---------------------------------------------------------------------------
 
 import { getLang, t, type Key } from "../i18n";
+import { fmtDur } from "../core/format";
 import type { AcEvent } from "../core/types";
 
 type Params = Record<string, unknown>;
@@ -218,6 +219,17 @@ export function sysLineText(ev: AcEvent): string {
     case "err_quota":
     case "err_other":
       return T(`sys_${code}` as Key, { kind: str(p, "kind"), msg: str(p, "msg") });
+    case "rate_limited": {
+      // Transition quota provider (#460) — `secs` = secondes avant le
+      // prochain reset (absent/null = pas de fenêtre datée).
+      const w = str(p, "window") || "provider";
+      const secs = num(p, "secs");
+      return secs > 0
+        ? T("sys_rate_limited", { window: w, d: fmtDur(secs) })
+        : T("sys_rate_limited_anytime", { window: w });
+    }
+    case "rate_limit_cleared":
+      return T("sys_rate_limit_cleared");
     case "steer_refused":
     case "steer_requeued":
       return T(`sys_${code}` as Key, { err: str(p, "err") });
@@ -250,6 +262,8 @@ const NOTABLE = new Set([
   "err_rate_limit",
   "err_quota",
   "err_other",
+  "rate_limited",
+  "rate_limit_cleared",
   "fork_failed",
   "fork_source_lost",
   "wake_interrupted",

@@ -1270,3 +1270,86 @@ async fn thought_level_absent_without_effort_capability() {
         "configOptions devrait rester mode+model"
     );
 }
+
+#[tokio::test]
+async fn rate_limit_event_becomes_structured_update() {
+    // #460 : le rate_limit_event claude ne doit plus partir en notice
+    // JSON brute — l'adaptateur émet un rate_limit_update structuré.
+    let rl = |status: &str, util: f64| {
+        json!({
+            "type":"rate_limit_event",
+            "rate_limit_info":{
+                "isUsingOverage":false,
+                "overageDisabledReason":"org_level_disabled",
+                "overageStatus":"rejected",
+                "rateLimitType":"five_hour",
+                "resetsAt":1796645400u64,
+                "status":status,
+                "unifiedWindows":{
+                    "five_hour":{"resetsAt":1796645400u64,"status":status,"utilization":util},
+                    "seven_day":{"resetsAt":1797000000u64,"status":"allowed","utilization":0.42}
+                }
+            }
+        })
+    };
+    let turn = json!([
+        rl("allowed", 0.05),
+        rl("rejected", 1.0),
+        {"type":"result","subtype":"success","is_error":false,"stop_reason":"end_turn",
+         "usage":{"input_tokens":1,"output_tokens":1},"total_cost_usd":0.0}
+    ]);
+    let mut scen = init_scenario(json!([turn]));
+    scen["default_turn"] = json!([]);
+    let (mut c, _d) = start(scen).await;
+    let r = handshake(&mut c).await;
+    let sid = r["sessionId"].as_str().unwrap().to_string();
+
+    let id = c.next_id;
+    c.next_id += 1;
+    c.send(
+        json!({"jsonrpc":"2.0","id":id,"method":"session/prompt","params":{
+        "sessionId":sid,"prompt":[{"type":"text","text":"hi"}]}}),
+    )
+    .await;
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(30);
+    let mut updates = Vec::new();
+    let mut resp = None;
+    while resp.is_none() {
+        let v = c.recv(deadline).await;
+        if v.get("id") == Some(&json!(id)) {
+            resp = Some(v);
+            continue;
+        }
+        if let Some(u) = v.pointer("/params/update") {
+            updates.push(u.clone());
+        }
+    }
+    let rl_updates: Vec<&Value> = updates
+        .iter()
+        .filter(|u| u["sessionUpdate"] == "rate_limit_update")
+        .collect();
+    assert_eq!(rl_updates.len(), 2, "updates: {updates:?}");
+    let u = rl_updates[0];
+    assert_eq!(u["status"], "allowed");
+    assert_eq!(u["rateLimitType"], "five_hour");
+    assert_eq!(u["resetsAt"], 1796645400u64);
+    assert_eq!(u["overageStatus"], "rejected");
+    assert_eq!(u["windows"].as_array().unwrap().len(), 2);
+    let five = u["windows"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|w| w["name"] == "five_hour")
+        .unwrap();
+    assert_eq!(five["utilization"].as_f64().unwrap(), 0.05);
+    assert_eq!(five["resetsAt"], 1796645400u64);
+    assert_eq!(rl_updates[1]["status"], "rejected");
+    // Aucune notice avec le JSON brut.
+    assert!(
+        !updates.iter().any(|u| {
+            u["sessionUpdate"] == "notice"
+                && u["message"].as_str().unwrap_or("").contains("rate limit")
+        }),
+        "notice brute interdite: {updates:?}"
+    );
+}

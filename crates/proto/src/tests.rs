@@ -79,6 +79,35 @@ fn steps_wire() {
     assert_eq!(evj["steps"][0]["status"], "todo");
 }
 
+/// Event `rate_limit` (#460) : état provider sérialisé à plat —
+/// additif, les anciens clients ignoraient le type inconnu.
+#[test]
+fn rate_limit_event_wire() {
+    let ev = EventKind::RateLimit {
+        info: RateLimitInfo {
+            status: "allowed".into(),
+            rate_limit_type: Some("five_hour".into()),
+            resets_at: Some(1796645400),
+            windows: vec![RateLimitWindow {
+                name: "five_hour".into(),
+                status: "allowed".into(),
+                utilization: 0.05,
+                resets_at: Some(1796645400),
+            }],
+            is_using_overage: Some(false),
+            overage_status: Some("rejected".into()),
+            overage_disabled_reason: Some("org_level_disabled".into()),
+        },
+    };
+    assert_eq!(ev.type_tag(), "rate_limit");
+    let evj = serde_json::to_value(&ev).unwrap();
+    assert_eq!(evj["type"], "rate_limit");
+    assert_eq!(evj["info"]["status"], "allowed");
+    assert_eq!(evj["info"]["windows"][0]["utilization"], 0.05);
+    // searchable_text vide : métadonnée technique, pas du contenu.
+    assert_eq!(ev.searchable_text(), "");
+}
+
 /// `Request.client` : un client récent l'envoie (y compris sur la ligne
 /// `auth` TCP), un client ancien reste `None` — jamais une rupture.
 #[test]
