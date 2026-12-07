@@ -1446,3 +1446,70 @@ fn rate_limit_dedup_and_transition_syslines() {
     assert_eq!(codes, [Some("rate_limited"), Some("rate_limit_cleared")]);
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+/// #460 revue : `allowed_warning` n'est PAS une limitation — ni
+/// sysline « atteint », ni masquage de la transition rejected qui
+/// suit. Et le délai de la sysline vient de la fenêtre BLOQUANTE
+/// (seven_day), pas du reset five_hour plus proche.
+#[test]
+fn rate_limit_warning_not_limited_and_blocking_reset() {
+    let (s, dir) = tmp_session("ratelimit-warn");
+    let now = prompt::unix_secs(std::time::SystemTime::now()) as u64;
+    let mk = |status: &str, wins: Vec<proto::RateLimitWindow>| proto::RateLimitInfo {
+        status: status.into(),
+        rate_limit_type: Some("seven_day".into()),
+        resets_at: None,
+        windows: wins,
+        ..Default::default()
+    };
+    let five = |status: &str| proto::RateLimitWindow {
+        name: "five_hour".into(),
+        status: status.into(),
+        utilization: 0.4,
+        resets_at: Some(now + 3600),
+    };
+    let seven = |status: &str| proto::RateLimitWindow {
+        name: "seven_day".into(),
+        status: status.into(),
+        utilization: 0.95,
+        resets_at: Some(now + 3 * 86400),
+    };
+
+    // allowed → allowed_warning : event (jauge warn) mais AUCUNE
+    // sysline — le quota n'est pas atteint.
+    s.note_rate_limit(mk("allowed", vec![five("allowed"), seven("allowed")]));
+    s.note_rate_limit(mk(
+        "allowed_warning",
+        vec![five("allowed_warning"), seven("allowed_warning")],
+    ));
+    // allowed_warning → rejected : la VRAIE transition doit émettre
+    // rate_limited (le warn ne doit pas l'avoir masquée), avec le
+    // reset seven_day (~3 j), pas five_hour (~1 h).
+    s.note_rate_limit(mk("rejected", vec![five("allowed"), seven("rejected")]));
+    // rejected → allowed : sysline cleared.
+    s.note_rate_limit(mk("allowed", vec![five("allowed"), seven("allowed")]));
+
+    let j = Journal::open(&dir).unwrap();
+    let page = j.read_page(&dir, None, 100).unwrap();
+    let sysl: Vec<(&str, &serde_json::Value)> = page
+        .iter()
+        .filter_map(|e| match &e.kind {
+            EventKind::System {
+                code,
+                params: Some(p),
+                ..
+            } => Some((code.as_deref().unwrap_or(""), p)),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(sysl.len(), 2, "warn silencieux, limited+cleared : {sysl:?}");
+    assert_eq!(sysl[0].0, "rate_limited");
+    assert_eq!(sysl[0].1["window"], "seven_day");
+    let secs = sysl[0].1["secs"].as_u64().unwrap();
+    assert!(
+        (3 * 86400 - 60..=3 * 86400).contains(&secs),
+        "reset de la fenêtre bloquante seven_day (~3j), got {secs}s"
+    );
+    assert_eq!(sysl[1].0, "rate_limit_cleared");
+    let _ = std::fs::remove_dir_all(&dir);
+}

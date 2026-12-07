@@ -704,7 +704,7 @@ async fn handle_claude_msg(shared: &Arc<Shared>, v: &Value) {
 /// (statut, fenêtres unifiées, resets) — consommé par le démon comme
 /// état de session, pas comme message.
 fn rate_limit_update(info: &Value) -> Value {
-    let windows = info
+    let mut windows = info
         .get("unifiedWindows")
         .and_then(Value::as_object)
         .map(|m| {
@@ -720,6 +720,21 @@ fn rate_limit_update(info: &Value) -> Value {
                 .collect::<Vec<_>>()
         })
         .unwrap_or_default();
+    // Sans unifiedWindows, les champs top-level portent déjà statut et
+    // reset de la fenêtre nommée par rateLimitType — les exposer pour
+    // que la jauge ne reste pas à « —% » alors que l'info existe.
+    if windows.is_empty() {
+        if let Some(name) = info.get("rateLimitType").and_then(Value::as_str) {
+            if !name.is_empty() {
+                windows.push(json!({
+                    "name": name,
+                    "status": info.get("status").and_then(Value::as_str).unwrap_or(""),
+                    "utilization": 0.0,
+                    "resetsAt": info.get("resetsAt"),
+                }));
+            }
+        }
+    }
     json!({
         "sessionUpdate": "rate_limit_update",
         "status": info.get("status").and_then(Value::as_str).unwrap_or(""),

@@ -908,10 +908,16 @@ export class ChatView {
   /** Pastille rate limit provider dans le header (#460) : pire
    *  utilisation des fenêtres + statut — l'état vit dans
    *  app.current.rate_limit (session_info à l'ouverture, event
-   *  `rate_limit` dédupliqué en live, rejeu du journal au scroll).
-   *  Teint warn quand le statut n'est plus « allowed » ou que la
-   *  pire fenêtre dépasse 80 % ; le détail (par fenêtre, reset) est
-   *  en infobulle. */
+   *  `rate_limit` dédupliqué en live ; le rejeu d'historique ne
+   *  l'écrase pas — session_info porte déjà le snapshot frais).
+   *  Classes calquées sur le démon : allowed/vide = ok,
+   *  allowed_warning/inconnu = warn, rejected/limited = severe ;
+   *  le statut global prime sur les fenêtres, et l'overage ne
+   *  compte que réellement utilisé (is_using_overage) — un
+   *  overageStatus "rejected" avec isUsingOverage false est
+   *  l'état normal, pas un blocage. Teint warn ≥ warn ou
+   *  utilisation ≥ 80 %, severe = limited ; le détail (par
+   *  fenêtre, reset) est en infobulle. */
   updateRateLimit() {
     const el = $("chat-rl");
     const rl = app.current?.rate_limit;
@@ -925,16 +931,23 @@ export class ChatView {
       undefined,
     );
     const pct = worst ? Math.round((worst.utilization ?? 0) * 100) : null;
-    const limited =
-      (!!rl.status && rl.status !== "allowed") ||
-      wins.some((w) => !!w.status && w.status !== "allowed") ||
-      (rl.overage_status != null && rl.overage_status !== "allowed");
+    // 0 ok / 1 warn / 2 limited — même priorité que snapshot_class
+    // côté démon (statut global > fenêtres > overage utilisé).
+    const cls = (s?: string | null) =>
+      !s || s === "allowed" ? 0 : s === "rejected" || s === "limited" ? 2 : 1;
+    const sev = rl.status
+      ? cls(rl.status)
+      : Math.max(
+          0,
+          ...wins.map((w) => cls(w.status)),
+          rl.is_using_overage === true ? cls(rl.overage_status) : 0,
+        );
     el.hidden = false;
     el.innerHTML =
       `<span class="rl-pct">${esc(t("rl_badge", { pct: pct ?? "—" }))}</span>` +
       `<span class="rl-bar"><i style="width:${Math.min(100, pct ?? 0)}%"></i></span>`;
-    el.classList.toggle("rl-hot", limited || (pct ?? 0) >= 80);
-    el.classList.toggle("severe", limited);
+    el.classList.toggle("rl-hot", sev > 0 || (pct ?? 0) >= 80);
+    el.classList.toggle("severe", sev === 2);
     // Infobulle : statut + une ligne par fenêtre (utilisation, statut,
     // heure de reset) + prochaine fenêtre de reset.
     const now = Date.now() / 1000;

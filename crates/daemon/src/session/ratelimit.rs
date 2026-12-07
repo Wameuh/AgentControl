@@ -21,41 +21,77 @@ use proto::{RateLimitInfo, RateLimitWindow};
 /// absorber le bruit d'une fenêtre qui se remplit doucement.
 const UTIL_BUCKET: f64 = 0.05;
 
-/// Classe d'état ramenée à « ok » vs « limited » : tout statut non
-/// "allowed"/vide (rejected, limited, allowed_warning…) est traité
-/// comme une restriction — le détail reste dans l'instantané.
-fn limited(status: &str) -> bool {
-    !status.is_empty() && status != "allowed"
+/// Classe d'état ramenée à trois paliers : Ok (allowed/vide), Warn
+/// (allowed_warning, statut inconnu non bloquant — l'agent répond
+/// encore) et Limited (rejected/limited — réellement freiné).
+/// `allowed_warning` n'est PAS une limitation : la traiter comme
+/// telle afficherait « rate limit atteint » alors que l'agent
+/// répond, et masquerait la vraie transition vers rejected.
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+enum Class {
+    Ok,
+    Warn,
+    Limited,
 }
 
-/// Statut le plus restrictif d'un instantané : le statut global prime,
-/// les fenêtres et l'overage ne comptent que s'il est vide.
-fn snapshot_limited(info: &RateLimitInfo) -> bool {
-    if !info.status.is_empty() {
-        return limited(&info.status);
+fn class_of(status: &str) -> Class {
+    match status {
+        "" | "allowed" => Class::Ok,
+        "rejected" | "limited" => Class::Limited,
+        _ => Class::Warn,
     }
-    info.windows.iter().any(|w| limited(&w.status))
-        || info.overage_status.as_deref().is_some_and(limited)
 }
 
-/// Fenêtre la plus utile à signaler : celle qui consomme le plus
-/// (utilization max), à statut égal la première venue.
-fn worst_window(info: &RateLimitInfo) -> Option<&RateLimitWindow> {
-    info.windows.iter().max_by(|a, b| {
-        a.utilization
-            .partial_cmp(&b.utilization)
-            .unwrap_or(std::cmp::Ordering::Equal)
-    })
+/// Classe la plus restrictive d'un instantané : le statut global
+/// prime, les fenêtres et l'overage ne comptent que s'il est vide.
+/// L'overage n'est pénalisant que réellement utilisé — un
+/// `overageStatus: rejected` avec `isUsingOverage: false` est
+/// l'état normal (forfait payant indisponible), pas un blocage.
+fn snapshot_class(info: &RateLimitInfo) -> Class {
+    if !info.status.is_empty() {
+        return class_of(&info.status);
+    }
+    let mut c = info
+        .windows
+        .iter()
+        .map(|w| class_of(&w.status))
+        .max()
+        .unwrap_or(Class::Ok);
+    if info.is_using_overage == Some(true) {
+        if let Some(o) = info.overage_status.as_deref() {
+            c = c.max(class_of(o));
+        }
+    }
+    c
 }
 
-/// Prochain reset epoch s : min des resets_at futurs parmi le top-level
-/// et les fenêtres (un reset passé est ignoré — la fenêtre a tourné).
+/// Fenêtre la plus contraignante : statut limited d'abord, puis
+/// plus forte utilisation — c'est elle dont le reset explique le
+/// blocage (annoncer le reset five_hour quand c'est seven_day qui
+/// refuse serait trop optimiste).
+fn blocking_window(info: &RateLimitInfo) -> Option<&RateLimitWindow> {
+    info.windows
+        .iter()
+        .filter(|w| w.resets_at.is_some())
+        .max_by(|a, b| {
+            (class_of(&a.status) == Class::Limited)
+                .cmp(&(class_of(&b.status) == Class::Limited))
+                .then_with(|| {
+                    a.utilization
+                        .partial_cmp(&b.utilization)
+                        .unwrap_or(std::cmp::Ordering::Equal)
+                })
+        })
+}
+
+/// Prochain reset epoch s à annoncer : `resets_at` top-level (reset
+/// de la fenêtre nommée par `rate_limit_type`) en priorité, sinon
+/// celui de la fenêtre bloquante — jamais le min global des fenêtres.
 fn next_reset(info: &RateLimitInfo, now: u64) -> Option<u64> {
-    info.resets_at
-        .into_iter()
-        .chain(info.windows.iter().filter_map(|w| w.resets_at))
-        .filter(|&t| t > now)
-        .min()
+    if let Some(t) = info.resets_at.filter(|&t| t > now) {
+        return Some(t);
+    }
+    blocking_window(info).and_then(|w| w.resets_at.filter(|&t| t > now))
 }
 
 /// Signature de l'état significatif : classe globale, fenêtre de
@@ -63,7 +99,11 @@ fn next_reset(info: &RateLimitInfo, now: u64) -> Option<u64> {
 /// à signature égale ne produisent ni event ni sysline.
 fn signature(info: &RateLimitInfo) -> String {
     let mut parts = vec![
-        if snapshot_limited(info) { "L" } else { "ok" }.to_string(),
+        match snapshot_class(info) {
+            Class::Ok => "ok".to_string(),
+            Class::Warn => "warn".to_string(),
+            Class::Limited => "L".to_string(),
+        },
         info.resets_at.map(|t| t.to_string()).unwrap_or_default(),
         info.rate_limit_type.clone().unwrap_or_default(),
         info.overage_status.clone().unwrap_or_default(),
@@ -78,7 +118,11 @@ fn signature(info: &RateLimitInfo) -> String {
             format!(
                 "{}:{}:{:.2}:{:?}",
                 w.name,
-                if limited(&w.status) { "L" } else { "ok" },
+                match class_of(&w.status) {
+                    Class::Ok => "ok",
+                    Class::Warn => "warn",
+                    Class::Limited => "L",
+                },
                 (w.utilization / UTIL_BUCKET).floor(),
                 w.resets_at
             )
@@ -100,9 +144,9 @@ impl Session {
     /// l'event `rate_limit` que si la signature significative a changé.
     /// Les transitions ok ↔ limited laissent en outre une sysline.
     pub(super) fn note_rate_limit(&self, info: RateLimitInfo) {
-        let prev_limited = {
+        let prev_class = {
             let mut cur = self.rate_limit.lock().unwrap();
-            let prev = cur.as_ref().map(snapshot_limited).unwrap_or(false);
+            let prev = cur.as_ref().map(snapshot_class).unwrap_or(Class::Ok);
             *cur = Some(info.clone());
             prev
         };
@@ -115,23 +159,28 @@ impl Session {
             *last = Some(sig);
         }
         self.emit(EventKind::RateLimit { info: info.clone() });
-        let now_limited = snapshot_limited(&info);
-        if now_limited == prev_limited {
+        let now_class = snapshot_class(&info);
+        // Sysline uniquement sur bascule vers/depuis Limited — Warn
+        // (allowed_warning) change la jauge via l'event mais ne
+        // prétend pas que le quota est atteint.
+        let was_limited = prev_class == Class::Limited;
+        let is_limited = now_class == Class::Limited;
+        if was_limited == is_limited {
             return;
         }
         // Transition significative → sysline i18n (pattern #435) : le
-        // reset le plus proche explique « pourquoi l'agent ne répond
-        // plus » et « quand ça revient ».
+        // reset de la fenêtre bloquante explique « pourquoi l'agent
+        // ne répond plus » et « quand ça revient ».
         let now = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .map(|d| d.as_secs())
             .unwrap_or(0);
         let reset = next_reset(&info, now).map(|t| t.saturating_sub(now));
-        let window = worst_window(&info)
+        let window = blocking_window(&info)
             .map(|w| w.name.clone())
             .filter(|n| !n.is_empty())
             .or_else(|| info.rate_limit_type.clone());
-        if now_limited {
+        if is_limited {
             self.emit(EventKind::sys(
                 "rate_limited",
                 serde_json::json!({

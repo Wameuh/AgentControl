@@ -310,11 +310,14 @@ export class EventRenderer {
       }
       case "rate_limit": {
         // Instantané quota provider — pas un message : la pastille du
-        // header est rafraîchie (replay : la dernière valeur de la
-        // page gagne, comme usage_update). Sysline masquée pour le
-        // tracking par seq ; le fil ne voit que les transitions
-        // significatives (sys rate_limited / rate_limit_cleared).
-        if (app.current) {
+        // header est rafraîchie. Application réservée au flux LIVE :
+        // au replay (ouverture, scroll-up) les chunks anciens sont
+        // rendus après le plus récent et écraseraient le snapshot
+        // frais déjà fourni par session_info.meta.rate_limit — la
+        // dernière valeur live gagne, comme usage_update. Sysline
+        // masquée pour le tracking par seq ; le fil ne voit que les
+        // transitions significatives (sys rate_limited / cleared).
+        if (live && app.current) {
           app.current.rate_limit = ev.info as RateLimitInfo;
           this.deps.ctxChanged();
         }
