@@ -67,9 +67,14 @@ function colEl() {
   return $("events") as HTMLElement;
 }
 
-/** Positionne la poignée sur le bord droit de la colonne : centrée sur le
- *  bord, jamais au-delà du bord du chat (colonne pleine largeur : elle reste
- *  saisissable pour rétrécir), masquée sous GRIP_MIN_CHAT et sur Android. */
+/** Positionne la poignée dans la MARGE à droite de la colonne : ancrée sur
+ *  le bord droit de #events, jamais sur sa scrollbar (9 px rendue dans le
+ *  bord droit du conteneur scrollable — une poignée centrée sur le bord la
+ *  masquerait presque entièrement). Bornée au chat : en « pleine largeur »
+ *  (marge nulle) elle glisse sur le padding droit du contenu et reste
+ *  saisissable pour rétrécir. Masquée sous GRIP_MIN_CHAT et sur Android.
+ *  Ses bornes verticales = le viewport de #events exactement (ni la barre
+ *  de recherche, ni le composer). */
 export function placeReadColGrip() {
   const grip = $("read-col-grip") as HTMLElement | null;
   if (!grip) return;
@@ -84,19 +89,20 @@ export function placeReadColGrip() {
     grip.hidden = true;
     return;
   }
-  const cr = col.getBoundingClientRect();
-  const hdr = ($("chat-header") as HTMLElement).getBoundingClientRect().height;
-  // Bord droit de la colonne ramené dans le chat avec une marge de saisie.
-  const edge = Math.min(cr.right, chr.right - GRIP_HIT / 2 - 2);
-  grip.style.left = `${edge - chr.left - GRIP_HIT / 2}px`;
-  grip.style.top = `${hdr + 4}px`;
-  grip.style.bottom = "4px";
+  const er = col.getBoundingClientRect();
+  const leftEdge = Math.min(er.right, chr.right - GRIP_HIT - 2);
+  grip.style.left = `${leftEdge - chr.left}px`;
+  grip.style.top = `${er.top - chr.top}px`;
+  grip.style.bottom = "auto";
+  grip.style.height = `${er.height}px`;
   grip.hidden = false;
   // Valeur « live » (drag en cours = variables posées sans persistance) :
   // la lecture inline prime sur la préférence enregistrée.
   const cur =
     document.documentElement.style.getPropertyValue("--read-col-w").trim() ||
     readWidthCss();
+  grip.setAttribute("aria-valuemin", String(READ_W_MIN));
+  grip.setAttribute("aria-valuemax", String(Math.round(chr.width)));
   grip.setAttribute(
     "aria-valuenow",
     String(Math.round(widthPx(cur, chr.width))),
@@ -111,7 +117,17 @@ export function initReadColGrip() {
   const chat = chatEl();
   const col = colEl();
 
-  let drag: { startX: number; startW: number; moved: boolean } | null = null;
+  /** Drag en cours : géométrie figée au pointerdown — le bord droit de la
+   *  colonne doit suivre le curseur 1:1 (grabDX = décalage de saisie dans
+   *  la poignée), d'où une largeur = 2 × (bord − centre) pour une colonne
+   *  centrée : le dx souris déplace le bord de dx et la largeur de 2·dx. */
+  let drag: {
+    chatLeft: number;
+    chatW: number;
+    grabDX: number;
+    startX: number;
+    moved: boolean;
+  } | null = null;
 
   /** px → longueur stockée : au conteneur (−8 px de hisse) = pleine largeur. */
   const cssFromWidth = (w: number, chatW: number) =>
@@ -128,13 +144,13 @@ export function initReadColGrip() {
     if (e.button !== 0) return;
     e.preventDefault();
     grip.setPointerCapture(e.pointerId);
-    const cr = col.getBoundingClientRect();
+    const er = col.getBoundingClientRect();
     const chr = chat.getBoundingClientRect();
-    // Largeur de départ = largeur RÉELLE de la colonne (un px stocké peut
-    // dépasser le conteneur — la colonne est alors pleine largeur).
     drag = {
+      chatLeft: chr.left,
+      chatW: chr.width,
+      grabDX: e.clientX - er.right,
       startX: e.clientX,
-      startW: widthPx(readWidthCss(), cr.width),
       moved: false,
     };
     grip.classList.add("drag");
@@ -142,14 +158,17 @@ export function initReadColGrip() {
 
   grip.addEventListener("pointermove", (e) => {
     if (!drag) return;
-    const chr = chat.getBoundingClientRect();
+    // Bord droit visé = curseur − offset de saisie ; colonne centrée :
+    // largeur = 2 × distance du bord au bord gauche du chat ramenée au
+    // centre — soit 2·(bord droit − chatLeft) − chatW.
+    const edgeFromLeft = e.clientX - drag.grabDX - drag.chatLeft;
     const w = Math.min(
-      Math.max(drag.startW + (e.clientX - drag.startX), READ_W_MIN),
-      chr.width,
+      Math.max(2 * edgeFromLeft - drag.chatW, READ_W_MIN),
+      drag.chatW,
     );
     if (Math.abs(e.clientX - drag.startX) > 2) drag.moved = true;
     // Aperçu live : variables posées, persistance au relâchement.
-    const css = cssFromWidth(w, chr.width);
+    const css = cssFromWidth(w, drag.chatW);
     const root = document.documentElement;
     root.style.setProperty("--read-col-w", css);
     root.style.setProperty("--read-col-h", halfOf(css));

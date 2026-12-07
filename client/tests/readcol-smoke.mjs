@@ -55,6 +55,8 @@ async function newPage() {
 
 const colW = (p) =>
   p.evaluate(() => document.getElementById("events").getBoundingClientRect().width);
+const colRight = (p) =>
+  p.evaluate(() => document.getElementById("events").getBoundingClientRect().right);
 const chatW = (p) =>
   p.evaluate(() => document.getElementById("chat").getBoundingClientRect().width);
 const stored = (p) =>
@@ -72,7 +74,9 @@ const gripBox = await p.evaluate(() => {
 check("poignée visible", gripBox.display !== "none" && gripBox.h > 100,
   `display=${gripBox.display} h=${gripBox.h.toFixed(0)}`);
 
-// — 2. drag +200 px → ~1100 px, persisté —
+// — 2. drag +200 px → bord +200 px / largeur +400 px (colonne centrée :
+//    le bord suit le curseur 1:1, la largeur bouge de 2× le dx), persisté —
+const edge0 = await colRight(p);
 {
   const b = await (await p.$("#read-col-grip")).boundingBox();
   const cx = b.x + b.width / 2, cy = b.y + Math.min(200, b.height / 2);
@@ -83,7 +87,10 @@ check("poignée visible", gripBox.display !== "none" && gripBox.h > 100,
   await sleep(300);
 }
 let w1 = await colW(p);
-check("drag +200 px", Math.abs(w1 - (w0 + 200)) < 12, `w=${w1.toFixed(1)}`);
+const edge1 = await colRight(p);
+check("drag : bord sous le curseur", Math.abs(edge1 - (edge0 + 200)) < 8,
+  `edge ${edge0.toFixed(1)} → ${edge1.toFixed(1)}`);
+check("drag +200 px → +400 px", Math.abs(w1 - (w0 + 400)) < 14, `w=${w1.toFixed(1)}`);
 let s1 = await stored(p);
 check("drag persisté", s1 !== null && /^\d+px$/.test(s1), `ac-read-w=${s1}`);
 

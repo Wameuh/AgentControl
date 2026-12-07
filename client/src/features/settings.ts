@@ -902,7 +902,7 @@ export class SettingsPanel {
     $("s-st-appearance").textContent =
       `${opt("s-theme")} · ${opt("s-accent")} · ${opt("s-accent-int")}`;
     $("s-st-chat").textContent =
-      `${opt("s-sendmode")} · ${opt("s-images")} · ${opt("s-prefetch")}`;
+      `${opt("s-sendmode")} · ${opt("s-images")} · ${opt("s-prefetch")} · ${opt("s-colw")}`;
     const sndOn = ($("s-snd") as HTMLInputElement).checked;
     const notifOn = !isWeb && ($("s-notif") as HTMLInputElement).checked;
     $("s-st-notif").textContent = [

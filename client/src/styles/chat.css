@@ -392,8 +392,9 @@ body:not(.android) #chat-more { display: inline-flex; }
 }
 
 /* Poignée de redimensionnement de la colonne (#457) : fine ligne vertical
-   sur le bord droit de la colonne, zone de saisie de 14 px gérée par
-   core/readwidth.ts (left/top/bottom posés en JS). Sous les overlays
+   sur le bord droit de la colonne, zone de saisie de 14 px DANS LA MARGE
+   (left/top/height posés en JS par core/readwidth.ts — jamais sur la
+   scrollbar de #events). Sous les overlays
    (#chat.*-open, z 25) et masquée par le JS sur Android / fenêtre
    étroite — le réglage « Pleine largeur » reste accessible dans les
    Paramètres → Discussion. */
@@ -402,8 +403,10 @@ body:not(.android) #chat-more { display: inline-flex; }
   cursor: col-resize; touch-action: none;
 }
 #read-col-grip::before {
-  content: ""; position: absolute; top: 0; bottom: 0; left: 50%;
-  width: 2px; transform: translateX(-50%); border-radius: 2px;
+  /* La boîte de saisie est dans la marge (à droite du bord de colonne) —
+     le filet se peint sur le bord lui-même, à gauche de la boîte. */
+  content: ""; position: absolute; top: 0; bottom: 0; left: 0;
+  width: 2px; border-radius: 2px;
   background: var(--dim); opacity: .3; transition: opacity .15s, background .15s;
 }
 #read-col-grip:hover::before, #read-col-grip:focus-visible::before {
