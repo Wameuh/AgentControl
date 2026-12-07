@@ -38,15 +38,15 @@ the components deployed on this repository's own setup is kept in
 #  rewritten by the editing RPCs)
 
 [[components]]
-name = "agentreviewer"
+name = "my-watcher"
 kind = "process"                 # internal | process | external | tool
-command = ["~/.local/bin/agent-reviewer", "--watch"]
+command = ["~/.local/bin/my-watcher", "--watch"]
 cwd = "~"
 autostart = true
 restart = "on-failure"           # always | on-failure | never
 restart_sec = 5                  # base backoff (exponential ×2, 60 s cap)
 healthcheck = { kind = "process" }  # none | process | tcp | http | command
-description = "Auto-review watcher driving this daemon"
+description = "Custom watcher driving this daemon"
 
 [components.env]
 AGENTCONTROL_TCP = "127.0.0.1:7331"
@@ -61,7 +61,7 @@ description = "FIFO feature queue (SQLite ~/.agentbacklog/backlog.db)"
 | `kind` | Meaning | Lifecycle | Examples |
 | --- | --- | --- | --- |
 | `internal` | feature compiled into the daemon | no process; state derived from config (web active if `bind_http`, a2a if enabled…) | mcp-serve, prs, web, janitor, backlog-orchestrator, agents |
-| `process` | long-running program managed by the daemon | spawn/stop/restart/healthcheck/logs | agentreviewer, future MCPs/scripts |
+| `process` | long-running program managed by the daemon | spawn/stop/restart/healthcheck/logs | custom watchers/scripts, future MCPs |
 | `external` | declared, managed elsewhere | observed via healthcheck only — the daemon never touches its lifecycle | supervisord, sshd, cron, review-bot, systemd unit |
 | `tool` | stateless CLI/install | presence + version (`command --version` probe); no long process — `installed`/`absent` states | agentbacklog, acctl, graphify |
 
@@ -81,18 +81,17 @@ only retained for an `installed` tool: `absent` invalidates both caches
 reinstall), just like a spec upsert, until the next pass.
 
 **Managed-tool version** (`process`/`external` too): a spec may declare
-`version_argv = ["agent-reviewer", "--version"]` — the argv probed on
+`version_argv = ["my-tool", "--version"]` — the argv probed on
 the same 30 s cadence, lifecycle-independent (an installed version is
 displayed even for a stopped process). For a `tool`, `version_argv`
 overrides `command` as the probe. `min_version = "0.3"` declares a
 floor: a probed version below it is reported `version_outdated` and the
 health verdict becomes `"outdated"` — an explicit degraded signal
 ("update the tool"), not a silent failure. The catalog stamps both
-fields on `suggested_spec` (agentreviewer: `version_argv` +
-`min_version = "0.3"`, the first multi-repo release); a catalog-backed
-component whose persisted spec predates the fields inherits them from
-the homonymous entry at read time. Probe failure/absent → no version,
-no error.
+fields on `suggested_spec` when an entry needs a floor; a
+catalog-backed component whose persisted spec predates the fields
+inherits them from the homonymous entry at read time. Probe
+failure/absent → no version, no error.
 
 ### 2.2 Lifecycle of a managed `process`
 
@@ -229,18 +228,11 @@ upstream source.
   `{{key}}` placeholders — each is a declared catalog `param` resolved
   at install time (provided > `[catalog.<name>]` config > declared
   default); the consumed keys land in the spec's `params` so the
-  installed component keeps its provenance. Examples:
+  installed component keeps its provenance. Example:
   - `agentbacklog`: `uv tool install {{install_spec}}` — `install_spec`
     defaults to `git+https://github.com/<canonical repo>` but accepts
     an index package name, a `git+<url>` or a local path → the source
     is a parameter, never a URL sealed in the argv + `tool` spec.
-  - `agentreviewer`: same `uv tool install {{install_spec}}` shape
-    (packaged upstream: pyproject + console script) + rendered
-    `config.toml` + `process` spec (`agent-reviewer --watch`, in-process
-    loop — it receives the injected `AGENTCONTROL_SOCK`/`AGENTCONTROL_TCP`
-    and creates its reviews as `origin=component:agentreviewer`
-    sessions, "AgentReviewer" group; SIGTERM from `component stop`
-    reaches the real process, no external loop orphan).
 - **Catalog overrides** (`[catalog.<name>]` in `config.toml`):
   `repo` (upstream probed for `latest_version`, GitHub `owner/name`
   format), `homepage` (doc link shown by the client — derived from
@@ -304,41 +296,14 @@ configuration.
 - **`params` in response = effective values** (defaults ∪ set values),
   not the stored diff.
 
-`agentreviewer` example: `repo*` + `repo_dir*` required;
-`worktree_root` (`~/.local/state/agentreviewer/worktrees`), `repos`
-(json — list of `{repo, repo_dir, worktree_root?, trigger?, group?,
-max_parallel?, agent?}` objects rendered `repos = [ { … } ]`,
-extra repos of multi-repo agent-reviewer ≥ 0.3), `trigger`
-(`/mr review`), `group` (`AgentReviewer`), `max_parallel` (1),
-`review_timeout` (3h), `keep_sessions`, `mode` (enum daemon|systemd,
-empty = auto), `daemon`, `agent.command` (`devin`), `agent.profile`,
-`agent.model` — rendered into `~/.config/agentreviewer/config.toml`.
-
-#### 2.5.2 Local pre-push review — agent surface
-
-Upstream ≥ 0.3 exposes a generic local review CLI:
-`agent-reviewer [--config cfg] review --path <worktree> --base <ref>
-[--out FILE] [--timeout SEC] [--detach]` — the `<base>...HEAD` diff is
-already materialized (no worktree created), the full review goes to
-stdout and the exit code encodes the verdict: `0` APPROVED, `4`
-CONDITIONAL, `5` REJECTED, `3` no verdict, `2` usage/infra.
-Backend: daemon session (`new_session`, "AgentReviewer" group, verdict
-re-read via `events`, `kill_session` on timeout, `keep_sessions`
-honored) when an endpoint is reachable, foreground agent otherwise — no
-PR nor forge comment. Use case: a backlog worker has its diff reviewed
-before pushing.
-
-AgentControl-side surface — settled choice: **documenting the CLI path
-in the built-in worker prompt** (`server/orch.rs::PROMPT`, overridable
-via `[backlog_orchestrator] prompt`). The worker calls the CLI like an
-ordinary tool; in `daemon` mode the upstream review session shows up in
-the "AgentReviewer" group like PR reviews. The alternatives were
-dismissed: an audited `queries` is a fixed synchronous argv (no
-parameters, short timeout) — a review is long and parameterized; a
-dedicated component RPC/action would add proto surface for a need
-covered by the already-installed binary (the component stays
-self-contained, zero extra coupling — AgentReviewer keeps its generic
-interface).
+`agentbacklog` example: a single `install_spec` string param (default
+`git+https://github.com/<canonical repo>`, overridable to an index
+package name, a `git+<url>` or a local path) consumed by the recipe's
+`{{install_spec}}` placeholder. An entry needing richer user config
+declares `required` keys, typed kinds and a `render` template — e.g. a
+hypothetical watcher might expose `repo*` + `repo_dir*` plus optional
+tuning (`trigger`, `group`, `max_parallel`…) rendered into
+`~/.config/<name>/config.toml`.
 
 ### 2.6 Client UI — "Components" panel
 
@@ -416,7 +381,6 @@ generic selection logic: `internal` for what is already compiled in,
 | agentbacklog | `tool` | stateless CLI — passive node + version + catalog install |
 | acctl | `tool` | same |
 | a host supervisor (supervisord/systemd/cron) | `external` | container/host infra — never managed (the daemon doesn't touch its own supervisor) |
-| agentreviewer | **managed `process`** | watcher of the same daemon it drives — `AGENTCONTROL_*` env injected, reviews as grouped sessions (a watcher of another daemon/host would stay `external`) |
 | the daemon itself | root node, not a component | the system doesn't supervise itself |
 
 ### 2.9 "Manager" — per-workspace backlog stewardship

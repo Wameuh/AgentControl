@@ -949,8 +949,8 @@ pub enum ReqKind {
         origin: Option<String>,
         /// Groupe d'appartenance posé à la création (même normalisation
         /// que set_session_group : vide/blank → None) — évite un second
-        /// RPC aux services qui rangent leurs sessions (ex. le watcher
-        /// AgentReviewer groupe ses reviews). Ignoré par les démons
+        /// RPC aux services qui rangent leurs sessions (ex. un watcher
+        /// externe qui groupe ses reviews). Ignoré par les démons
         /// anciens (dégradation douce : session non groupée).
         #[serde(default)]
         group: Option<String>,

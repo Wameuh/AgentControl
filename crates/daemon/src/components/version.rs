@@ -37,7 +37,7 @@ pub(super) fn min_version(spec: &ComponentSpec) -> Option<String> {
 }
 
 /// Composantes numériques du premier groupe de chiffres pointés
-/// (« agent-reviewer 0.3.1 » → [0,3,1] ; « v2 » → [2]) — le préfixe
+/// (« widget 0.3.1 » → [0,3,1] ; « v2 » → [2]) — le préfixe
 /// textuel et le suffixe (qualifier, build metadata) sont ignorés.
 /// Aucun chiffre → None.
 pub(super) fn nums(s: &str) -> Option<Vec<u64>> {
@@ -79,7 +79,7 @@ mod tests {
     /// préfixe texte et le suffixe, et n'invente rien sans chiffre.
     #[test]
     fn nums_premier_groupe_de_chiffres() {
-        assert_eq!(nums("agent-reviewer 0.3.1").unwrap(), [0, 3, 1]);
+        assert_eq!(nums("widget 0.3.1").unwrap(), [0, 3, 1]);
         assert_eq!(nums("v2").unwrap(), [2]);
         assert_eq!(nums("0.3.0-rc.1").unwrap(), [0, 3, 0]);
         assert_eq!(nums("no digits"), None);
@@ -91,9 +91,9 @@ mod tests {
     /// indéchiffrable.
     #[test]
     fn version_below_min_comparaison() {
-        assert!(version_below_min("agent-reviewer 0.2.0", "0.3"));
-        assert!(!version_below_min("agent-reviewer 0.3.0", "0.3"));
-        assert!(!version_below_min("agent-reviewer 0.3.1", "0.3"));
+        assert!(version_below_min("widget 0.2.0", "0.3"));
+        assert!(!version_below_min("widget 0.3.0", "0.3"));
+        assert!(!version_below_min("widget 0.3.1", "0.3"));
         assert!(!version_below_min("0.10.0", "0.3"));
         assert!(version_below_min("1.9", "2"));
         assert!(!version_below_min("illiso", "0.3"));

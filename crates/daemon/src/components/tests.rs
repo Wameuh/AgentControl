@@ -2,10 +2,10 @@ use super::*;
 
 fn base_spec() -> ComponentSpec {
     ComponentSpec {
-        name: "agentreviewer".into(),
+        name: "widget".into(),
         kind: ComponentKind::Process,
-        command: vec!["agent-reviewer".into(), "--watch".into()],
-        version_argv: Some(vec!["agent-reviewer".into(), "--version".into()]),
+        command: vec!["widget".into(), "--watch".into()],
+        version_argv: Some(vec!["widget".into(), "--version".into()]),
         min_version: Some("0.3".into()),
         env: HashMap::new(),
         cwd: None,
@@ -15,7 +15,7 @@ fn base_spec() -> ComponentSpec {
         healthcheck: Healthcheck::None,
         description: Some("desc".into()),
         queries: HashMap::new(),
-        catalog: Some("agentreviewer".into()),
+        catalog: Some("widgetcat".into()),
         params_schema: Vec::new(),
         params: HashMap::new(),
         render: None,
@@ -67,8 +67,7 @@ fn champs_scelles_detectes() {
     // ou forgées) sont recopiées de la courante — ni effacées ni
     // forgées par un upsert.
     let mut cur = base_spec();
-    cur.params
-        .insert("repo".into(), "Wameuh/AgentReviewer".into());
+    cur.params.insert("repo".into(), "acme/widget".into());
     cur.params_schema.push(proto::ParamSpec {
         choice_set: None,
         key: "repo".into(),
@@ -94,8 +93,8 @@ fn champs_scelles_detectes() {
     forged.render = None;
     forged.params_schema = Vec::new();
     preserve_catalog_meta(&cur, &mut forged).unwrap();
-    assert_eq!(forged.catalog.as_deref(), Some("agentreviewer"));
-    assert_eq!(forged.params["repo"], "Wameuh/AgentReviewer");
+    assert_eq!(forged.catalog.as_deref(), Some("widgetcat"));
+    assert_eq!(forged.params["repo"], "acme/widget");
     assert!(forged.render.is_some());
     assert_eq!(forged.params_schema.len(), 1);
     assert!(sealed_fields_changed(&forged, &cur).is_empty());
@@ -154,4 +153,76 @@ fn choice_sets_factorisent_les_enums_dupliques() {
         .unwrap()
         .is_empty());
     assert!(solo.params_schema[0].choice_set.is_none());
+}
+
+/// Migration douce : une spec persistée adossée à une entrée catalogue
+/// disparue du binaire (ex. `agentreviewer`, retiré du catalogue — la
+/// review PR est désormais interne via `orch_review`) est conservée
+/// comme composant ordinaire : pas de resync, pas de crash ; les params
+/// et le schéma hérités de l'époque survivent, seule l'origine
+/// `catalog` est purgée.
+#[tokio::test]
+async fn spec_d_un_catalogue_disparu_reste_un_composant() {
+    let root = std::env::temp_dir().join(format!(
+        "ac-orphancat-{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    std::fs::create_dir_all(&root).unwrap();
+    let mut spec = base_spec();
+    spec.name = "agentreviewer".into();
+    spec.catalog = Some("agentreviewer".into());
+    spec.params_schema = vec![enum_param("repo", &["o/r".into()], &[])];
+    spec.params = HashMap::from([
+        ("repo".to_string(), "o/r".to_string()),
+        ("zombie".to_string(), "x".to_string()),
+    ]);
+    spec.render = Some(proto::ConfigRender {
+        path: "~/.config/agentreviewer/config.toml".into(),
+        template: "repo = {{repo}}".into(),
+    });
+    let txt = toml::to_string_pretty(&proto::ComponentsFile {
+        components: vec![spec],
+    })
+    .unwrap();
+    std::fs::write(root.join("components.toml"), txt).unwrap();
+
+    let web: Arc<tokio::sync::RwLock<Option<serde_json::Value>>> =
+        Arc::new(tokio::sync::RwLock::new(None));
+    let c = Components::open(
+        &root,
+        "127.0.0.1:0".into(),
+        false,
+        web,
+        Arc::new(crate::server::OrchProbe::open(
+            crate::server::OrchCfg::default(),
+        )),
+        Arc::new(crate::server::RqProbe::open(
+            crate::server::ReviewQueueCfg::default(),
+            std::env::temp_dir(),
+        )),
+        Arc::new(tokio::sync::RwLock::new(std::collections::HashMap::new())),
+        Arc::new(std::sync::RwLock::new(crate::forges::ForgeLive::new(
+            vec![],
+        ))),
+        crate::caps::CapsRegistry::in_memory(),
+        Arc::new(crate::catalogue::CatalogueCache::default()),
+        std::collections::HashMap::new(),
+    );
+    let specs = c.specs.read().await;
+    let s = specs
+        .get("agentreviewer")
+        .expect("spec d'un catalogue disparu doit être conservée");
+    // Origine catalogue purgée ; contenu de la spec intact (pas de
+    // resync → pas de purge de params, schéma et rendu préservés).
+    assert!(s.catalog.is_none());
+    assert_eq!(s.params["repo"], "o/r");
+    assert_eq!(s.params["zombie"], "x");
+    assert_eq!(s.params_schema.len(), 1);
+    assert!(s.render.is_some());
+    drop(specs);
+    let _ = std::fs::remove_dir_all(&root);
 }
