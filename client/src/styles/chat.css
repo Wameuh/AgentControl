@@ -169,10 +169,14 @@
 
 /* Focus clavier + appui pour toute la grappe d'actions : même langage
    partout (anneau accent, enfoncement léger) — avant, seuls les
-   hovers étaient stylés. */
-#chat-header .act-ico:focus-visible, #chat-header #chat-more:focus-visible,
-#agent-opts:focus-visible {
+   hovers étaient stylés. #agent-opts a besoin d'un outline rentrant :
+   son conteneur .ch-set porte overflow:hidden, un offset positif
+   serait clippé (pattern summary settings, outline-offset:-2px). */
+#chat-header .act-ico:focus-visible, #chat-header #chat-more:focus-visible {
   outline: 2px solid var(--accent); outline-offset: 1px;
+}
+#agent-opts:focus-visible {
+  outline: 2px solid var(--accent); outline-offset: -2px;
 }
 #chat-header .act-ico:active, #chat-header #chat-more:active,
 #agent-opts:active { filter: brightness(.96); }
