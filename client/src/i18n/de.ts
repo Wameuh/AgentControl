@@ -66,6 +66,7 @@ export const de: Record<Key, string> = {
   att_unsupported: "Daemon zu alt für Anhänge (Datei-RPC)",
   att_clip_web: "Einfügen einer Datei aus dem Dateimanager erfordert die Desktop-App",
   att_clip_fail: "Lesen der eingefügten Datei fehlgeschlagen",
+  att_img_name: "Bild aus der Zwischenablage",
   model_free_ph: "Modell…", model_free_title: "Modellname (Eingabe zum Übernehmen)",
   effort_title: "Effort-Stufe", thought_label: "Denken", delete: "Löschen", delete_confirm: "löschen?",
   title_dblclick: "Doppelklick zum Umbenennen",

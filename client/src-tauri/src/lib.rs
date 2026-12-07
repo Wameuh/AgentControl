@@ -172,6 +172,7 @@ pub fn run() {
             commands::files::write_download,
             commands::files::clipboard_file_stat,
             commands::files::clipboard_file_read,
+            commands::files::clipboard_image_read,
             commands::saved::saved_connections,
             commands::saved::save_connection,
             commands::saved::remove_connection,

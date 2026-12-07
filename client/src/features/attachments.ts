@@ -2,7 +2,8 @@
 // Pièces jointes du composer : bouton « + » (file picker natif, Android
 // compris), glisser-déposer sur la zone chat/composer, collage depuis le
 // presse-papier (images/File objects ET fichiers copiés depuis un
-// gestionnaire — URI file:// lues via les commandes Tauri clipboard_*).
+// gestionnaire — URI file:// lues via les commandes Tauri clipboard_* ;
+// image non exposée en File sous WebKitGTK/Linux → clipboard_image_read).
 // Chaque fichier part en tranches dans
 // <cwd>/.ac-uploads/<sid>/<ts>-<nom> via les RPC fichiers existants
 // (create_path exclusif + write_file par offset — pas de nouveau RPC) ;
@@ -160,6 +161,16 @@ export class Attachments {
         if (isWeb) return;
         e.preventDefault();
         void this.addClipboardUris(uris);
+        return;
+      }
+      // Image copiée non exposée en File : WebKitGTK/Linux ne livre ni
+      // File ni URI dans le paste — repli sur la lecture directe du
+      // presse-papier système (commande Tauri clipboard_image_read,
+      // PNG base64). Un collage texte garde la priorité : le repli ne
+      // s'arme que clipboard vide de texte.
+      if (isLinuxDesktop() && !clipboardHasText(cd)) {
+        e.preventDefault();
+        void this.addClipboardImage();
       }
     });
     // Glisser-déposer : pas de DnD fichier sur Android (bouton seul).
@@ -336,6 +347,35 @@ export class Attachments {
       } catch (e) {
         showErr(t("att_clip_fail") + " — " + String(e));
       }
+    }
+  }
+
+  /** Image du presse-papier lue côté système (repli WebKitGTK/Linux) :
+   *  la commande Tauri renvoie un PNG base64 — reconstruit en File
+   *  pour la pipeline d'upload standard (mêmes tranches, mêmes chips).
+   *  Silencieux quand le presse-papier ne porte pas d'image : l'event
+   *  était vide de texte, le preventDefault a suffi. */
+  private async addClipboardImage() {
+    this.syncSession();
+    if (!this.sid) {
+      notify("warn", t("att_no_session"));
+      return;
+    }
+    if (!this.capable(app.current?.conn)) {
+      notify("warn", t("att_unsupported"));
+      return;
+    }
+    try {
+      const img = await invoke<{ mime: string; data: string } | null>(
+        "clipboard_image_read",
+      );
+      if (!img) return;
+      const file = new File([unb64(img.data)], `${t("att_img_name")}.png`, {
+        type: img.mime || "image/png",
+      });
+      this.addFiles([file]);
+    } catch {
+      // Clipboard indisponible ou image illisible : rien à joindre.
     }
   }
 
@@ -546,6 +586,36 @@ function suffixName(name: string, n: number): string {
   const dot = name.lastIndexOf(".");
   if (dot <= 0) return `${name}-${n + 1}`;
   return `${name.slice(0, dot)}-${n + 1}${name.slice(dot)}`;
+}
+
+/// Desktop Linux (WebKitGTK) : la webview n'expose pas toujours l'image
+/// collée en File — le repli clipboard_image_read n'a de sens que là
+/// (le chemin File couvre Windows/macOS, Android a sa WebView, le web
+/// n'a pas de clipboard système). Détection UA synchrone, même
+/// convention que core/chrome.
+function isLinuxDesktop(): boolean {
+  return (
+    !isWeb && !isAndroid() && /Linux/i.test(navigator.userAgent)
+  );
+}
+
+/// Le clipboard du paste porte-t-il du texte que la webview insérerait
+/// par défaut ? Oui → le repli image ne s'arme pas (un collage mixte
+/// texte+image garde le comportement texte). Seuls text/plain et
+/// text comptent : une copie d'image depuis un navigateur dépose
+/// image/* + text/html (balise <img>) SANS text/plain — inclure
+/// text/html rendrait le repli inopérant pour ce cas courant, et les
+/// copies riches destinées au texte portent de toute façon une forme
+/// plain. Présence de données, pas contenu non blanc : un collage
+/// d'espaces doit garder son insertion par défaut.
+function clipboardHasText(cd: DataTransfer): boolean {
+  return ["text/plain", "text"].some((mime) => {
+    try {
+      return cd.getData(mime).length > 0;
+    } catch {
+      return false;
+    }
+  });
 }
 
 /// URI file:// portées par un DataTransfer (clipboard du paste ou
