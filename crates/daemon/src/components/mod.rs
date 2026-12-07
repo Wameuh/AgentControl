@@ -203,6 +203,22 @@ impl Components {
             // (params/autostart/description) préservés (catalog.rs).
             if let Some(entry) = catalog::entry_named(&spec.name) {
                 catalog::resync(&mut spec, entry);
+            } else if spec
+                .catalog
+                .as_deref()
+                .is_some_and(|c| catalog::entry_named(c).is_none())
+            {
+                // Entrée catalogue disparue du binaire (composant
+                // retiré) : la spec reste un composant ordinaire —
+                // aucun resync, aucun crash — mais l'origine catalogue
+                // est purgée (prochain save() l'efface du toml) et le
+                // warn garde la trace.
+                let cat = spec.catalog.take().unwrap_or_default();
+                warn!(
+                    "component « {} »: catalog entry « {cat} » no longer \
+                     exists — kept as a regular component",
+                    spec.name
+                );
             }
             expand_home_fields(&mut spec);
             if let Err(e) = check_usable(&spec) {

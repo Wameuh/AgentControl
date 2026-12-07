@@ -264,7 +264,7 @@ command = ["codex-acp"]
 
 # ---------------------------------------------------------------------------
 # Component catalog — [catalog.<name>] overrides per embedded entry
-# (names known at boot: agentbacklog, agentreviewer…). Repoint the
+# (names known at boot: agentbacklog…). Repoint the
 # install/metadata source to a fork, a mirror or a local path without
 # recompiling the daemon. Unknown names or param keys → warn at
 # startup, ignored.
@@ -282,7 +282,4 @@ command = ["codex-acp"]
 # [catalog.agentbacklog]
 # repo = "acme/AgentBacklog"
 # params.install_spec = "git+https://git.acme.corp/AgentBacklog"
-#
-# [catalog.agentreviewer]
-# params.install_spec = "/opt/checkouts/agentreviewer"
 # ---------------------------------------------------------------------------

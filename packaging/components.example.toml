@@ -12,23 +12,23 @@
 # Full reference of kinds/fields: docs/components-integration.md §2.1.
 
 # ---------------------------------------------------------------------------
-# agentreviewer — typical use case: a watcher that used to live under
-# supervisord moves under the daemon's lifecycle (start/stop/restart,
-# healthcheck, paged logs via component_logs).
+# my-watcher — typical use case: a long-running watcher/script that used
+# to live under supervisord moves under the daemon's lifecycle
+# (start/stop/restart, healthcheck, paged logs via component_logs).
 # NB: "backlog-orchestrator" is a RESERVED name (native internal
 # component) — upsert/install on it fails; its supervisord → internal
 # migration is in packaging/INSTALL.md §5.
 # ---------------------------------------------------------------------------
 [[components]]
-name = "agentreviewer"
+name = "my-watcher"
 kind = "process"                    # internal | process | external | tool
-command = ["~/.local/bin/agent-reviewer", "--watch"]
+command = ["~/.local/bin/my-watcher", "--watch"]
 cwd = "~"                           # default: <AGENTCONTROL_HOME>
 autostart = true
 restart = "on-failure"              # always | on-failure | never
 restart_sec = 5                     # base backoff (×2, cap 60 s)
 healthcheck = { kind = "process" }  # none | process | tcp | http | command
-description = "Review watcher driving this daemon"
+description = "Custom watcher driving this daemon"
 
 # Additional env (optional). AGENTCONTROL_SOCK/TCP/HOME/COMPONENT are
 # injected by the daemon anyway and OVERRIDE this block — a component

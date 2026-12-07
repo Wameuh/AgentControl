@@ -8,20 +8,15 @@ fn les_specs_du_catalogue_sont_upsertables() {
     for e in CATALOG.iter() {
         super::super::check_editable(&e.suggested_spec)
             .unwrap_or_else(|err| panic!("catalog spec « {} »: {err}", e.name));
+        assert!(!e.suggested_spec.command.is_empty());
+        // Un composant managé découvre le démon via l'env injectée —
+        // la spec ne doit pas porter d'endpoint dupliqué qui dériverait.
+        assert!(!e
+            .suggested_spec
+            .env
+            .keys()
+            .any(|k| k.starts_with("AGENTCONTROL_")));
     }
-    let ar = CATALOG
-        .iter()
-        .find(|e| e.name == "agentreviewer")
-        .expect("agentreviewer entry missing from the catalog");
-    assert_eq!(ar.suggested_spec.kind, ComponentKind::Process);
-    assert!(!ar.suggested_spec.command.is_empty());
-    // Le `process` managé découvre le démon via l'env injectée —
-    // la spec ne doit pas porter d'endpoint dupliqué qui dériverait.
-    assert!(!ar
-        .suggested_spec
-        .env
-        .keys()
-        .any(|k| k.starts_with("AGENTCONTROL_")));
 }
 
 /// Spec persistée figée (snapshot pré-params ou schéma d'une
@@ -30,42 +25,53 @@ fn les_specs_du_catalogue_sont_upsertables() {
 /// les params devenus inutilisables purgés.
 #[test]
 fn resync_spec_depuis_le_catalogue() {
-    let entry = entry_named("agentreviewer").unwrap();
-    // Snapshot d'avant les params : ni catalog/params_schema/render,
-    // healthcheck d'époque — + params posés depuis (valeur user,
-    // clé zombie, valeur invalide sous le schéma courant).
+    let entry = entry_named("agentbacklog").unwrap();
+    // Snapshot d'avant les params : ni catalog/params_schema —
+    // healthcheck/version_argv/min_version « d'époque » à rafraîchir,
+    // + params posés depuis (valeur user, clé zombie, valeur invalide
+    // sous le schéma courant).
     let mut spec = entry.suggested_spec.clone();
     spec.catalog = None;
     spec.params_schema = Vec::new();
-    spec.render = None;
-    spec.healthcheck = Healthcheck::None;
-    // Sonde/seuil « d'époque » — à rafraîchir comme les autres
-    // champs catalogue-owned.
-    spec.version_argv = None;
+    spec.render = Some(proto::ConfigRender {
+        path: "~/x.toml".into(),
+        template: "t".into(),
+    });
+    spec.healthcheck = Healthcheck::Command {
+        argv: vec!["true".into()],
+    };
+    spec.version_argv = Some(vec!["old".into()]);
     spec.min_version = Some("9.9".into());
     spec.autostart = true;
     spec.description = Some("my description".into());
     spec.params = HashMap::from([
-        ("repo".to_string(), "Wameuh/AgentControl".to_string()),
+        (
+            "install_spec".to_string(),
+            "git+https://git.acme.corp/ab".to_string(),
+        ),
         ("zombie".to_string(), "x".to_string()),
-        ("max_parallel".to_string(), "abc".to_string()),
+        ("meta".to_string(), "libre".to_string()),
     ]);
     resync(&mut spec, entry);
-    // Champs catalogue rafraîchis (dont `repos`, ajouté après).
-    assert_eq!(spec.catalog.as_deref(), Some("agentreviewer"));
+    // Champs catalogue rafraîchis depuis l'entrée.
+    assert_eq!(spec.catalog.as_deref(), Some("agentbacklog"));
     assert_eq!(spec.params_schema.len(), entry.params.len());
-    assert!(spec.params_schema.iter().any(|p| p.key == "repos"));
-    assert!(spec.render.is_some());
+    assert!(spec.render.is_none());
     assert_eq!(spec.healthcheck, entry.suggested_spec.healthcheck);
     assert_eq!(spec.command, entry.suggested_spec.command);
     assert_eq!(spec.version_argv, entry.suggested_spec.version_argv);
     assert_eq!(spec.min_version, entry.suggested_spec.min_version);
-    // Choix utilisateur préservés ; zombie + invalide purgés.
+    // Choix utilisateur préservés ; zombie purgé (schéma déclaré).
     assert!(spec.autostart);
     assert_eq!(spec.description.as_deref(), Some("my description"));
-    assert_eq!(spec.params["repo"], "Wameuh/AgentControl");
+    assert_eq!(spec.params["install_spec"], "git+https://git.acme.corp/ab");
     assert!(!spec.params.contains_key("zombie"));
-    assert!(!spec.params.contains_key("max_parallel"));
+    assert!(!spec.params.contains_key("meta"));
+    // Valeur rejetée par le schéma → retirée (pas de spec entière perdue).
+    let mut bad = entry.suggested_spec.clone();
+    bad.params.insert("install_spec".into(), "-x".into());
+    resync(&mut bad, entry);
+    assert!(!bad.params.contains_key("install_spec"));
     // Description absente → reprise du catalogue.
     let mut bare = entry.suggested_spec.clone();
     bare.description = None;
@@ -223,15 +229,18 @@ fn overrides_repo_homepage_et_defauts() {
 /// identique — le resync au chargement est idempotent.
 #[test]
 fn resync_spec_deja_a_jour_est_idempotent() {
-    let entry = entry_named("agentreviewer").unwrap();
+    let entry = entry_named("agentbacklog").unwrap();
     let mut spec = materialize_spec(
         entry,
-        &HashMap::from([("repo".to_string(), "o/r".to_string())]),
+        &HashMap::from([(
+            "install_spec".to_string(),
+            "git+https://git.acme.corp/ab".to_string(),
+        )]),
     );
     let before = serde_json::to_value(&spec).unwrap();
     resync(&mut spec, entry);
     assert_eq!(serde_json::to_value(&spec).unwrap(), before);
-    assert_eq!(spec.params["repo"], "o/r");
+    assert_eq!(spec.params["install_spec"], "git+https://git.acme.corp/ab");
 }
 
 /// Chaque `{{clé}}` d'un template de rendu doit être déclarée dans

@@ -13,8 +13,8 @@ fn new_session_group_wire() {
             model: None,
             mode: None,
             prompt: None,
-            origin: Some("component:agentreviewer".into()),
-            group: Some("AgentReviewer".into()),
+            origin: Some("component:acme-watcher".into()),
+            group: Some("AcmeWatch".into()),
         },
         client: None,
     };
@@ -23,8 +23,8 @@ fn new_session_group_wire() {
     let ReqKind::NewSession { group, origin, .. } = back.req else {
         panic!("variant inattendue");
     };
-    assert_eq!(group.as_deref(), Some("AgentReviewer"));
-    assert_eq!(origin.as_deref(), Some("component:agentreviewer"));
+    assert_eq!(group.as_deref(), Some("AcmeWatch"));
+    assert_eq!(origin.as_deref(), Some("component:acme-watcher"));
 
     // Un client ancien n'envoie pas `group` → None, pas d'erreur.
     let legacy = r#"{"id":2,"req":"new_session","agent":"devin","cwd":"/w"}"#;
