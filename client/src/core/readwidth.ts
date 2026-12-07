@@ -1,0 +1,191 @@
+// ---------------------------------------------------------------------------
+// Largeur de la colonne de lecture (#457) : préférence LOCALE (localStorage
+// "ac-read-w"), jamais un réglage démon — chaque client choisit sa largeur.
+// La valeur stockée est une longueur CSS : "900px" (défaut ~72 ch), "1200px",
+// "100%" (pleine largeur — choix assumé, la lecture se dégrade au-delà de
+// ~110 ch) ou un px libre posé par la poignée de drag (#read-col-grip).
+// Deux variables pilotent le CSS : --read-col-w (max-width de la colonne,
+// chat.css) et --read-col-h (sa moitié, pour le positionnement des éléments
+// accrochés au bord — #btn-bottom).
+// ---------------------------------------------------------------------------
+
+import { $ } from "./dom";
+
+export const READ_W_KEY = "ac-read-w";
+/** Plancher de la poignée : en dessous la lecture et le composer deviennent
+ *  ingérables (le réglage « confort » reste le défaut à 900 px). */
+export const READ_W_MIN = 560;
+/** Sous cette largeur de zone chat, la colonne est déjà quasi pleine —
+ *  la poignée n'a plus de marge à mordre, on la masque. */
+const GRIP_MIN_CHAT = 700;
+const RX = /^(\d+(?:\.\d+)?)(px|%)$/;
+
+export const READ_W_PRESETS = ["900px", "1200px", "100%"] as const;
+
+export function readWidthCss(): string {
+  const v = localStorage.getItem(READ_W_KEY);
+  return v !== null && RX.test(v) ? v : "900px";
+}
+
+/** Largeur effective en px : un % (ou une valeur invalide) = conteneur. */
+function widthPx(css: string, containerW: number): number {
+  const m = RX.exec(css);
+  if (!m || m[2] === "%") return containerW;
+  return Math.min(parseFloat(m[1]), containerW);
+}
+
+/** Moitié de la largeur pour les calculs `50% - …` du CSS — même unité. */
+function halfOf(css: string): string {
+  const m = RX.exec(css);
+  if (!m) return "450px";
+  return `${parseFloat(m[1]) / 2}${m[2]}`;
+}
+
+/** Applique la largeur (variables CSS) et la persiste sauf `persist=false`
+ *  (aperçu live des Réglages, pattern staging #190). "900px" = défaut :
+ *  la clé est retirée plutôt que figée. */
+export function applyReadWidth(css = readWidthCss(), persist = true) {
+  const root = document.documentElement;
+  root.style.setProperty("--read-col-w", css);
+  root.style.setProperty("--read-col-h", halfOf(css));
+  if (persist) {
+    if (css === "900px") localStorage.removeItem(READ_W_KEY);
+    else localStorage.setItem(READ_W_KEY, css);
+  }
+  placeReadColGrip();
+}
+
+// --- Poignée de drag ---------------------------------------------------------
+
+const GRIP_HIT = 14; // zone de saisie — le filet visible est plus étroit
+
+function chatEl() {
+  return $("chat") as HTMLElement;
+}
+
+function colEl() {
+  return $("events") as HTMLElement;
+}
+
+/** Positionne la poignée sur le bord droit de la colonne : centrée sur le
+ *  bord, jamais au-delà du bord du chat (colonne pleine largeur : elle reste
+ *  saisissable pour rétrécir), masquée sous GRIP_MIN_CHAT et sur Android. */
+export function placeReadColGrip() {
+  const grip = $("read-col-grip") as HTMLElement | null;
+  if (!grip) return;
+  if (document.body.classList.contains("android")) {
+    grip.hidden = true;
+    return;
+  }
+  const chat = chatEl();
+  const col = colEl();
+  const chr = chat.getBoundingClientRect();
+  if (chr.width < GRIP_MIN_CHAT) {
+    grip.hidden = true;
+    return;
+  }
+  const cr = col.getBoundingClientRect();
+  const hdr = ($("chat-header") as HTMLElement).getBoundingClientRect().height;
+  // Bord droit de la colonne ramené dans le chat avec une marge de saisie.
+  const edge = Math.min(cr.right, chr.right - GRIP_HIT / 2 - 2);
+  grip.style.left = `${edge - chr.left - GRIP_HIT / 2}px`;
+  grip.style.top = `${hdr + 4}px`;
+  grip.style.bottom = "4px";
+  grip.hidden = false;
+  // Valeur « live » (drag en cours = variables posées sans persistance) :
+  // la lecture inline prime sur la préférence enregistrée.
+  const cur =
+    document.documentElement.style.getPropertyValue("--read-col-w").trim() ||
+    readWidthCss();
+  grip.setAttribute(
+    "aria-valuenow",
+    String(Math.round(widthPx(cur, chr.width))),
+  );
+}
+
+/** Câble la poignée : drag horizontal (aperçu live, persisté au
+ *  relâchement), flèches ±20 px / ±100 px avec Maj, Home/End = bornes. */
+export function initReadColGrip() {
+  const grip = $("read-col-grip") as HTMLElement | null;
+  if (!grip) return;
+  const chat = chatEl();
+  const col = colEl();
+
+  let drag: { startX: number; startW: number; moved: boolean } | null = null;
+
+  /** px → longueur stockée : au conteneur (−8 px de hisse) = pleine largeur. */
+  const cssFromWidth = (w: number, chatW: number) =>
+    w >= chatW - 8 ? "100%" : `${Math.round(w)}px`;
+
+  /** Valeur « live » = ce que le dernier pointermove a posé sur la racine,
+   *  relue plutôt que recalculée pour coller exactement à l'aperçu. */
+  const liveCss = () =>
+    getComputedStyle(document.documentElement)
+      .getPropertyValue("--read-col-w")
+      .trim() || readWidthCss();
+
+  grip.addEventListener("pointerdown", (e) => {
+    if (e.button !== 0) return;
+    e.preventDefault();
+    grip.setPointerCapture(e.pointerId);
+    const cr = col.getBoundingClientRect();
+    const chr = chat.getBoundingClientRect();
+    // Largeur de départ = largeur RÉELLE de la colonne (un px stocké peut
+    // dépasser le conteneur — la colonne est alors pleine largeur).
+    drag = {
+      startX: e.clientX,
+      startW: widthPx(readWidthCss(), cr.width),
+      moved: false,
+    };
+    grip.classList.add("drag");
+  });
+
+  grip.addEventListener("pointermove", (e) => {
+    if (!drag) return;
+    const chr = chat.getBoundingClientRect();
+    const w = Math.min(
+      Math.max(drag.startW + (e.clientX - drag.startX), READ_W_MIN),
+      chr.width,
+    );
+    if (Math.abs(e.clientX - drag.startX) > 2) drag.moved = true;
+    // Aperçu live : variables posées, persistance au relâchement.
+    const css = cssFromWidth(w, chr.width);
+    const root = document.documentElement;
+    root.style.setProperty("--read-col-w", css);
+    root.style.setProperty("--read-col-h", halfOf(css));
+    placeReadColGrip();
+  });
+
+  const endDrag = (e: PointerEvent) => {
+    if (!drag) return;
+    const moved = drag.moved;
+    drag = null;
+    grip.classList.remove("drag");
+    if (moved && e.type === "pointerup") applyReadWidth(liveCss(), true);
+    else applyReadWidth(readWidthCss(), false);
+  };
+  grip.addEventListener("pointerup", endDrag);
+  grip.addEventListener("pointercancel", endDrag);
+
+  grip.addEventListener("keydown", (e) => {
+    const step = e.shiftKey ? 100 : 20;
+    const chr = chat.getBoundingClientRect();
+    const base = widthPx(readWidthCss(), chr.width);
+    let w: number;
+    if (e.key === "ArrowRight") w = base + step;
+    else if (e.key === "ArrowLeft") w = base - step;
+    else if (e.key === "Home") w = READ_W_MIN;
+    else if (e.key === "End") w = chr.width;
+    else return;
+    e.preventDefault();
+    applyReadWidth(
+      cssFromWidth(Math.min(Math.max(w, READ_W_MIN), chr.width), chr.width),
+      true,
+    );
+  });
+
+  // Repositionnement : resize fenêtre / sidebar (chat change de largeur).
+  new ResizeObserver(placeReadColGrip).observe(chat);
+  window.addEventListener("resize", placeReadColGrip);
+  placeReadColGrip();
+}
