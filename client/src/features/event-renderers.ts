@@ -38,6 +38,12 @@ export interface SysRun {
   lastSeq: number;
 }
 
+/** Statuts ACP « invocation en cours » — SEULE source de l'animation
+ *  de la clé outil (`tool-active`). `has-new` (sortie arrivée bloc
+ *  replié) reste un signal statique « non lu », jamais animé : deux
+ *  sens distincts ne doivent pas partager la même pulse. */
+const TOOL_ACTIVE = new Set(["pending", "running"]);
+
 /** Badge d'un tool call : le statut ACP (pending/running/done/failed)
  *  est traduit — un statut inconnu retombe sur la valeur brute. */
 function toolStatusLabel(status: string): string {
@@ -355,6 +361,10 @@ export class EventRenderer {
           if (!Number.isNaN(sts)) app.current.state_since = sts / 1000;
           app.alive = ev.state !== "dead" && ev.state !== "asleep" &&
             ev.state !== "interrupted";
+          // La mort de session coupe l'animation des outils encore
+          // « running » dans le journal (pas de statut terminal
+          // synthétisé côté démon) — resynchroniser tous les blocs.
+          this.syncToolActivity();
           this.deps.metaChanged();
           this.deps.statusChanged();
         }
@@ -501,6 +511,28 @@ export class EventRenderer {
   // Tool calls : bloc pliable + expand blob
   // -------------------------------------------------------------------------
 
+  /// Synchronise `tool-active` sur tous les blocs outils affichés —
+  /// appelé quand `app.alive` bascule (mort/réveil de session, retour
+  /// sur une conversation cachée) : l'animation suit le statut ACP
+  /// SEUL tant que le process est vivant.
+  syncToolActivity() {
+    for (const d of this.toolBlocks.values()) this.syncToolHead(d);
+  }
+
+  /// Pose/retire `tool-active` sur le head d'un bloc outil. Le statut
+  /// est mémorisé dans `dataset.toolStatus` (rejeu, resync alive) ;
+  /// `app.alive` conditionne l'animation : un « running » journalisé
+  /// d'une session morte ne doit pas promettre une activité. Le badge
+  /// texte, lui, reflète toujours le statut ACP brut.
+  private syncToolHead(d: HTMLElement, status?: string) {
+    if (typeof status === "string") d.dataset.toolStatus = status;
+    const st = d.dataset.toolStatus;
+    d.querySelector(".tool-head")?.classList.toggle(
+      "tool-active",
+      !!st && TOOL_ACTIVE.has(st) && app.alive,
+    );
+  }
+
   private renderToolCall(ev: AcEvent): HTMLElement {
     const d = mkEv("tool", ev.seq);
     const status = ev.status as string;
@@ -548,9 +580,13 @@ export class EventRenderer {
     }
     const diffPre = d.querySelector<HTMLElement>(".tool-diff");
     if (diffPre && ev.diff != null) diffPre.textContent = ev.diff as string;
+    this.syncToolHead(d, status);
     d.querySelector(".tool-head")!.addEventListener("click", () => {
       body.hidden = !body.hidden;
       d.classList.toggle("open", !body.hidden);
+      // Le bloc déplié a « lu » la sortie : la pastille has-new tombe.
+      if (!body.hidden)
+        d.querySelector(".tool-head")!.classList.remove("has-new");
     });
     const btn = d.querySelector<HTMLButtonElement>(".btn-more");
     if (btn && ev.blob) {
@@ -643,10 +679,15 @@ export class EventRenderer {
     d.dataset.updSeq = String(ev.seq);
     this.anchorIfAbove(d, () => {
       const badge = d.querySelector<HTMLElement>(".tool-head .badge");
-      if (badge && ev.status) {
+      if (ev.status) {
         const st = ev.status as string;
-        badge.textContent = toolStatusLabel(st);
-        badge.className = `badge st-${st}`;
+        if (badge) {
+          badge.textContent = toolStatusLabel(st);
+          badge.className = `badge st-${st}`;
+        }
+        // Statut terminal → la clé cesse d'animer immédiatement ;
+        // pending/running → elle pulse (session vivante requise).
+        this.syncToolHead(d, st);
       }
       const body = d.querySelector<HTMLElement>(".tool-body")!;
       const pre = d.querySelector<HTMLElement>(".tool-out")!;

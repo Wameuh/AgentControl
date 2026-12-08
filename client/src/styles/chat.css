@@ -679,8 +679,24 @@ img.md-img {
 }
 .tool-head { display: flex; align-items: center; gap: 8px; padding: 8px 12px; cursor: pointer; user-select: none; }
 .tool-head:hover { background: rgba(var(--tint-rgb), .05); }
-.tool-head.has-new .tool-ico { animation: pulse 1.2s infinite; color: var(--accent); }
-.tool-ico { flex: none; }
+.tool-ico { flex: none; position: relative; }
+/* Activité d'invocation : la clé pulse tant que le tool est
+   pending/running (classe tool-active posée par le renderer, synchronisée
+   à chaque tool_call_update et à la mort de session). Distincte de
+   has-new : sortie arrivée bloc replié = pastille statique, jamais
+   animée — « non lu » ne doit pas se déguiser en « ça tourne ». */
+.tool-head.tool-active .tool-ico { animation: pulse 1.2s infinite; color: var(--accent); }
+.tool-head.has-new .tool-ico { color: var(--accent); }
+.tool-head.has-new .tool-ico::after {
+  content: ""; position: absolute; top: -2px; right: -4px;
+  width: 6px; height: 6px; border-radius: 50%;
+  background: var(--accent);
+}
+@media (prefers-reduced-motion: reduce) {
+  /* L'icône garde l'accent statique : l'activité reste lisible sans
+     mouvement. */
+  .tool-head.tool-active .tool-ico { animation: none; }
+}
 .tool-title { flex: 1; font-family: Mono, ui-monospace, monospace; font-size: 12.5px; color: var(--accent); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .tool-body { border-top: 1px solid var(--line); padding: 9px 12px; }
 .tool-cmd { margin: 0 0 8px; padding: 6px 9px; font: 12px/1.5 Mono, ui-monospace, monospace; white-space: pre-wrap; word-break: break-all; color: var(--fg); background: rgba(var(--tint-rgb), .05); border-left: 2px solid var(--accent); border-radius: 6px; }

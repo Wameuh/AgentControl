@@ -1,0 +1,205 @@
+// E2E « clé outil = activité » — la classe tool-active (animation de la
+// clé) suit le statut ACP pending/running tant que la session est
+// vivante : running → pulse, tool_call_update terminal → statique,
+// has-new (sortie non lue, bloc replié) reste une pastille SANS
+// animation, status_changed dead coupe l'animation d'un « running »
+// journalisé, et le rejeu d'un journal soldé ne réanime rien.
+// Usage : npm run build && node tests/tool-active-e2e.mjs
+import puppeteer from "puppeteer-core";
+import { startVitePreview } from "./lib/vite-preview.mjs";
+
+const CHROMIUM = process.env.CHROMIUM ?? "/usr/bin/chromium";
+
+// Journal mutable : les events live poussés y sont ajoutés pour que le
+// rechargement (rejeu d'historique) reparte du même état.
+const MOCK = `(function () {
+  const SESS = { id: "s1", conn: "local", agent: "devin", title: "Tools",
+    cwd: "/w", created_at: "2026-10-20T10:00:00Z",
+    available_modes: [], available_models: [], available_commands: [],
+    config_options: [], state: "working" };
+  // Journal persistant (localStorage) : les events live poussés survivent
+  // au rechargement — le rejeu d'historique repart du même état.
+  const saved = (() => { try { return JSON.parse(localStorage.getItem("__tl") || "null"); } catch { return null; } })();
+  window.__EVENTS = saved?.events ?? [
+    { seq: 1, ts: "x", type: "user_message", text: "lance un shell long" },
+    { seq: 2, ts: "x", type: "tool_call", call_id: "c1",
+      title: "Run make release", status: "running", excerpt: "" },
+    { seq: 3, ts: "x", type: "tool_call", call_id: "c2",
+      title: "Read README.md", status: "done", excerpt: "readme" },
+  ];
+  window.__STATE = saved?.state ?? "working";
+  window.__rpc = [];
+  function rpc(method, args) {
+    window.__rpc.push({ method, args });
+    switch (method) {
+      case "list_sessions": return [SESS];
+      case "list_agents": return [{ id: "devin", name: "Devin" }];
+      case "session_info": return { meta: { ...SESS, state: window.__STATE },
+        pending: [], alive: window.__STATE !== "dead", last_seq: window.__EVENTS.length };
+      case "events": return { events: window.__EVENTS.slice(), last_seq: window.__EVENTS.length };
+      case "queue_list": return { queue: [] };
+      case "daemon_status": return { version: "0.9.0", sessions: 1 };
+      case "pr_list": return [];
+      case "list_components": return [];
+      case "list_pinned": return { pinned: [] };
+      case "other_instances": return [];
+      default: return null;
+    }
+  }
+  let cbId = 0;
+  const callbacks = new Map();
+  window.__acListeners = {};
+  window.__TAURI_INTERNALS__ = {
+    metadata: { currentWindow: { label: "main" }, currentWebview: { label: "main" } },
+    transformCallback(cb) { const id = ++cbId; callbacks.set(id, cb); return id; },
+    runCallback(id, data) { callbacks.get(id)?.(data); },
+    convertFileSrc(p) { return p; },
+    invoke(cmd, args) {
+      const p = Promise.resolve();
+      if (cmd === "platform") return p.then(() => "linux");
+      if (cmd === "app_version") return p.then(() => "0.9.0");
+      if (cmd === "plugin:event|listen") {
+        window.__acListeners[args.event] = args.handler;
+        return p.then(() => ++cbId);
+      }
+      if (cmd === "plugin:event|unlisten") return p.then(() => null);
+      if (cmd.startsWith("plugin:")) return p.then(() => null);
+      switch (cmd) {
+        case "connect": return p.then(() => ({ version: "0.9.0", sessions: 1, servers: 1 }));
+        case "call": return p.then(() => rpc(args.method, args.params ?? {}));
+        case "subscribe": return p.then(() => null);
+        case "saved_connections": case "ssh_hosts": return p.then(() => []);
+        case "other_instances": return p.then(() => []);
+        case "cli_conn": return p.then(() => null);
+        case "ssh_pubkey": return p.then(() => "ssh-ed25519 AAAA x");
+        case "check_update": return p.then(() => { throw new Error("offline"); });
+        default: return p.then(() => null);
+      }
+    },
+  };
+})();`;
+
+const { server, base: BASE } = await startVitePreview();
+const b = await puppeteer.launch({ executablePath: CHROMIUM, headless: true, args: ["--no-sandbox"] });
+const p = await b.newPage();
+await p.setViewport({ width: 1280, height: 860 });
+p.on("pageerror", (e) => console.log("[pageerror]", (e.stack || e.message)));
+
+let failures = 0;
+const check = (name, ok, extra = "") => {
+  console.log(`${ok ? "ok  " : "FAIL"} ${name}${extra ? ` — ${extra}` : ""}`);
+  if (!ok) failures++;
+};
+const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+const ev = (fn, ...args) => p.evaluate(fn, ...args);
+
+// État DOM du bloc outil c1 : classes du head + animation calculée de
+// l'icône + pastille has-new.
+const toolState = (callId) => ev((cid) => {
+  const d = document.querySelector(`.ev.tool[data-call-id="${cid}"]`);
+  if (!d) return null;
+  const head = d.querySelector(".tool-head");
+  const ico = d.querySelector(".tool-ico");
+  return {
+    active: head.classList.contains("tool-active"),
+    hasNew: head.classList.contains("has-new"),
+    badge: head.querySelector(".badge")?.className ?? "",
+    anim: getComputedStyle(ico).animationName,
+    open: d.classList.contains("open"),
+  };
+}, callId);
+
+// Pousse un event live (session-event) ET l'ajoute au journal mocké.
+const emit = (event) => ev((e) => {
+  window.__EVENTS.push(e);
+  localStorage.setItem("__tl", JSON.stringify({ events: window.__EVENTS, state: window.__STATE }));
+  const id = window.__acListeners["session-event"];
+  window.__TAURI_INTERNALS__.runCallback(id, {
+    event: "session-event", payload: { session: "s1", event: e } });
+}, event);
+
+await p.evaluateOnNewDocument(MOCK);
+await p.goto(BASE + "/", { waitUntil: "networkidle0" });
+await p.waitForSelector("#btn-connect", { timeout: 15000 });
+await ev(() => document.getElementById("btn-connect").click());
+await sleep(300);
+await p.type("#c-host", "local");
+await ev(() => document.getElementById("c-go").click());
+await sleep(1200);
+await ev(() => document.querySelector(".sess")?.click());
+await sleep(1200);
+
+// --- Rejeu initial : c1 running → animée ; c2 done → statique ------------
+let s1 = await toolState("c1");
+check("rejeu : tool running → tool-active", s1?.active === true, JSON.stringify(s1));
+check("rejeu : tool running → pulse sur la clé", s1?.anim === "pulse", s1?.anim);
+let s2 = await toolState("c2");
+check("rejeu : tool done → pas de tool-active", s2?.active === false, JSON.stringify(s2));
+check("rejeu : tool done → aucune animation", s2?.anim === "none", s2?.anim);
+
+// --- Update running avec sortie, bloc replié → actif + has-new ----------
+await emit({ seq: 4, ts: "x", type: "tool_call_update", call_id: "c1",
+  status: "running", excerpt: "gcc -o app main.c\n" });
+await sleep(400);
+s1 = await toolState("c1");
+check("update running : tool-active conservé", s1?.active === true, JSON.stringify(s1));
+check("update running : has-new posé (non lu)", s1?.hasNew === true, JSON.stringify(s1));
+check("update running : pulse toujours liée à l'activité", s1?.anim === "pulse", s1?.anim);
+
+// --- Update terminal done + sortie → animation coupée, has-new reste ---
+await emit({ seq: 5, ts: "x", type: "tool_call_update", call_id: "c1",
+  status: "done", excerpt: "gcc -o app main.c\nbuild ok\n" });
+await sleep(400);
+s1 = await toolState("c1");
+check("update done : tool-active retiré", s1?.active === false, JSON.stringify(s1));
+check("update done : badge st-done", s1?.badge.includes("st-done"), s1?.badge);
+check("update done : plus d'animation sur la clé", s1?.anim === "none", s1?.anim);
+check("update done : has-new conservé (pastille statique)", s1?.hasNew === true, JSON.stringify(s1));
+
+// has-new ne doit JAMAIS animer : même replié, la clé ne pulse pas.
+check("has-new seul : animation none", s1?.anim === "none", s1?.anim);
+
+// --- Déplier le bloc → la pastille « non lu » tombe ---------------------
+await ev(() => document.querySelector('.ev.tool[data-call-id="c1"] .tool-head')?.click());
+await sleep(200);
+s1 = await toolState("c1");
+check("ouverture : has-new retiré", s1?.hasNew === false && s1?.open === true, JSON.stringify(s1));
+
+// --- Session meurt avec un tool « running » → animation coupée ---------
+await emit({ seq: 6, ts: "x", type: "tool_call", call_id: "c3",
+  title: "Run make test", status: "running", excerpt: "" });
+await sleep(400);
+const s3a = await toolState("c3");
+check("tool running live : tool-active posé", s3a?.active === true, JSON.stringify(s3a));
+await emit({ seq: 7, ts: "x", type: "status_changed", state: "dead" });
+await sleep(400);
+const s3b = await toolState("c3");
+check("session dead : tool-active retiré malgré status running",
+  s3b?.active === false, JSON.stringify(s3b));
+check("session dead : plus d'animation", s3b?.anim === "none", s3b?.anim);
+
+// --- Rejeu complet (rechargement) : journal soldé → rien ne pulse ------
+await ev(() => {
+  window.__STATE = "dead";
+  localStorage.setItem("__tl", JSON.stringify({ events: window.__EVENTS, state: "dead" }));
+});
+await p.reload({ waitUntil: "networkidle0" });
+await p.waitForSelector("#btn-connect", { timeout: 15000 });
+await ev(() => document.getElementById("btn-connect").click());
+await sleep(300);
+await p.type("#c-host", "local");
+await ev(() => document.getElementById("c-go").click());
+await sleep(1200);
+await ev(() => document.querySelector(".sess")?.click());
+await sleep(1500);
+const r1 = await toolState("c1");
+const r3 = await toolState("c3");
+check("rejeu soldé : c1 done → statique", r1?.active === false && r1?.anim === "none",
+  JSON.stringify(r1));
+check("rejeu session morte : c3 running journalisé → pas d'animation",
+  r3?.active === false && r3?.anim === "none", JSON.stringify(r3));
+
+await b.close();
+server.kill();
+console.log(failures ? `\n${failures} échec(s)` : "\nOK");
+process.exit(failures ? 1 : 0);

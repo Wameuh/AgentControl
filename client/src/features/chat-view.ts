@@ -624,6 +624,9 @@ export class ChatView {
       return;
     }
     app.alive = info.alive;
+    // Le fragment restauré du cache peut porter des tool-active posés
+    // quand la session était vivante — resynchroniser sur l'état réel.
+    this.renderer.syncToolActivity();
     // listMeta absente → current était null pendant le chargement : la
     // session affichée ne devient celle-ci qu'ici — refire le
     // changement (brouillon du composer, recherche, chips garés).
@@ -656,6 +659,9 @@ export class ChatView {
         });
         if (stale()) { sys.remove(); return; }
         app.alive = info2.alive;
+        // Pas de syncToolActivity ici : le respawn a tué les outils
+        // « running » du journal — les animer serait une promesse
+        // trompeuse (leurs events n'avaient pas de statut terminal).
         app.current = info2.meta;
         if (!app.current.conn && connHint) app.current.conn = connHint;
         sys.innerHTML = `${icon("check")} ${esc(t("resume_ok"))}`;
