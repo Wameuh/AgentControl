@@ -244,7 +244,7 @@ body.android #ss-rename {
 }
 body.android #ss-rename .ic { width: 15px; height: 15px; }
 body.android #ss-sub {
-  font-family: Mono, ui-monospace, monospace; font-size: 12px; color: var(--dim);
+  font-size: 12px; color: var(--dim);
   margin-top: 3px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
 }
 body.android .ss-sec { display: flex; flex-direction: column; }
