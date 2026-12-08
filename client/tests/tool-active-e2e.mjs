@@ -211,57 +211,15 @@ check("session dead : tool-active retiré malgré status running",
   s3b?.active === false, JSON.stringify(s3b));
 check("session dead : plus d'animation", s3b?.anim === "none", s3b?.anim);
 
-// --- Vue ancrée (saut de recherche) : fenêtre sans la frontière ------
-// c5 running seq9 ; 40 syslines ; mort seq50 ; retour vie seq51 ; 38
-// syslines ; c6 running seq90. Un saut sur seq9 rend seq1..49 : la
-// frontière seq50 est HORS fenêtre → toolBoundarySeq=0 dans la vue.
-// Sans suspension, c5 pulserait à tort (status running + session
-// vivante) — exactement le faux signal visé par la PR.
-await emit({ seq: 8, ts: "x", type: "status_changed", state: "working" });
-await emit({ seq: 9, ts: "x", type: "tool_call", call_id: "c5",
-  title: "Run anchored shell", status: "running", excerpt: "" });
-const filler = (from, to) =>
-  Array.from({ length: to - from + 1 }, (_, i) => ({
-    seq: from + i, ts: "x", type: "system", text: `sysline ${from + i}` }));
-await emitMany(filler(10, 49));
-await emit({ seq: 50, ts: "x", type: "status_changed", state: "dead" });
-await emit({ seq: 51, ts: "x", type: "status_changed", state: "working" });
-await emitMany(filler(52, 89));
-await emit({ seq: 90, ts: "x", type: "tool_call", call_id: "c6",
-  title: "Run tail job", status: "running", excerpt: "" });
-await sleep(500);
-const s5live = await toolState("c5");
-check("pré-saut : c5 orphelin (mort seq50) → statique",
-  s5live?.active === false, JSON.stringify(s5live));
-
-// Saut de recherche sur « anchored » → jumpToSeq(9) → fenêtre 1..49.
-await ev(() => document.getElementById("btn-search").click());
-await p.type("#search-input", "anchored");
-await sleep(800); // debounce 300 ms + search_events + jumpToSeq
-await ev(() => document.querySelector('.ev.tool[data-call-id="c5"]')
-  ?.scrollIntoView());
-await sleep(300);
-const a5 = await toolState("c5");
-check("vue ancrée : c5 running mais fenêtre sans frontière → suspendu",
-  a5 != null && a5.active === false && a5.anim === "none", JSON.stringify(a5));
-
-// Retour au présent (⇥) : la queue complète est rechargée — c5 reste
-// orphelin (frontière seq50 maintenant connue), c6 post-frontière pulse.
-await ev(() => document.getElementById("btn-bottom")?.click());
-await sleep(1200);
-const b5 = await toolState("c5");
-const b6 = await toolState("c6");
-check("retour présent : c5 orphelin toujours statique",
-  b5?.active === false && b5?.anim === "none", JSON.stringify(b5));
-check("retour présent : c6 post-frontière → tool-active + pulse",
-  b6?.active === true && b6?.anim === "pulse", JSON.stringify(b6));
-
 // --- Rejeu complet (rechargement) : session morte → AUTO-RESUME ------
 // Le scénario du review : session rouverte alors que __STATE=dead →
 // openInner reprend l'agent (resume_session → vivante) AVANT de rendre
 // l'historique. Le tool c3 « running » journalisé seq6 est orphelin
 // (frontière status_changed dead seq7) : il ne doit PAS ré-animer même
 // avec app.alive === true — le process qui le portait est mort.
+// Placé ICI, journal encore petit (seqs 1..7) : après reload la page
+// initiale (200 events) rend c1/c3 — la section ancrée ci-dessous
+// portera le journal à ~300 events et les évincent de la queue.
 await ev(() => {
   window.__STATE = "dead";
   localStorage.setItem("__tl", JSON.stringify({ events: window.__EVENTS, state: "dead" }));
@@ -284,9 +242,9 @@ check("rejeu soldé : c1 done → statique", r1?.active === false && r1?.anim ==
 check("auto-resume : c3 running orphelin → pas d'animation",
   r3?.active === false && r3?.anim === "none", JSON.stringify(r3));
 
-// Un tool du NOUVEAU cycle (post-frontière) doit, lui, animer : la
-// frontière ne doit pas bloquer l'activité légitime.
-await emit({ seq: 91, ts: "x", type: "tool_call", call_id: "c4",
+// Un tool du NOUVEAU cycle (post-frontière seq7) doit, lui, animer :
+// la frontière ne doit pas bloquer l'activité légitime.
+await emit({ seq: 8, ts: "x", type: "tool_call", call_id: "c4",
   title: "Run npm test", status: "running", excerpt: "" });
 await sleep(400);
 const r4 = await toolState("c4");
@@ -294,6 +252,91 @@ check("post-resume : nouveau tool running → tool-active",
   r4?.active === true && r4?.anim === "pulse", JSON.stringify(r4));
 check("post-resume : orphelin c3 toujours statique",
   (await toolState("c3"))?.active === false);
+
+// --- Vue ancrée (saut de recherche) : fenêtre sans la frontière ------
+// Journal poussé à ~300 events : TOUS rendus en live (les syslines se
+// replient mais chaque seq garde son nœud) — un saut sur un seq déjà
+// rendu prendrait le fast-path et ne testerait rien. Deux sauts :
+//   A) « gcc » → 1er match = seq4 (tool_call_update, SANS nœud propre)
+//      → vrai jumpToSeq → fenêtre seqs 1..44, c5 évincé du DOM ;
+//   B) « anchored » → c5 seq150 absent → vrai jumpToSeq → fenêtre
+//      seqs 111..190. La frontière seq250 (mort) est HORS fenêtre →
+//      toolBoundarySeq=0 → sans suspension, c5 pulserait à tort
+//      (status running + session vivante) : le faux signal visé.
+// Layout : c4 running seq8 (post-resume) < c5 running seq150 <
+// frontière dead seq250 < c6 running seq280 < fin seq299.
+const filler = (from, to) =>
+  Array.from({ length: to - from + 1 }, (_, i) => ({
+    seq: from + i, ts: "x", type: "system", text: `sysline ${from + i}` }));
+await emitMany(filler(9, 149));
+await emit({ seq: 150, ts: "x", type: "tool_call", call_id: "c5",
+  title: "Run anchored shell", status: "running", excerpt: "" });
+await emitMany(filler(151, 249));
+await emit({ seq: 250, ts: "x", type: "status_changed", state: "dead" });
+await emit({ seq: 251, ts: "x", type: "status_changed", state: "working" });
+await emitMany(filler(252, 279));
+await emit({ seq: 280, ts: "x", type: "tool_call", call_id: "c6",
+  title: "Run tail job", status: "running", excerpt: "" });
+await emitMany(filler(281, 299));
+await sleep(600);
+const s5live = await toolState("c5");
+check("pré-saut : c5 orphelin (mort seq250) → statique",
+  s5live?.active === false, JSON.stringify(s5live));
+const s6live = await toolState("c6");
+check("pré-saut : c6 post-frontière → tool-active",
+  s6live?.active === true && s6live?.anim === "pulse", JSON.stringify(s6live));
+
+// Saut A : « gcc » matche seq4 (tool_call_update sans nœud .ev) →
+// jumpToSeq prend le vrai chemin (fetch before/after + clearConv).
+await ev(() => document.getElementById("btn-search").click());
+await p.type("#search-input", "gcc");
+await sleep(1200); // debounce + search_events + jumpToSeq(4)
+const evicted = await ev(() =>
+  document.querySelector('.ev.tool[data-call-id="c5"]') === null);
+check("saut A : fenêtre 1..44 → c5 évincé du DOM", evicted === true);
+
+// Saut B : « anchored » → jumpToSeq(150) → fenêtre 111..190 sans la
+// frontière seq250. L'input est vidé puis retapé (auto-goto(0)).
+await ev(() => {
+  const i = document.getElementById("search-input");
+  i.value = "";
+  i.dispatchEvent(new Event("input", { bubbles: true }));
+});
+await sleep(400);
+await p.type("#search-input", "anchored");
+await sleep(1200);
+const a5 = await toolState("c5");
+check("vue ancrée : c5 running, fenêtre sans frontière → suspendu",
+  a5 != null && a5.active === false && a5.anim === "none", JSON.stringify(a5));
+const anchored = await ev(() => ({
+  btn: !document.getElementById("btn-bottom")?.hidden,
+}));
+check("vue ancrée : bouton retour-au-présent affiché", anchored.btn === true,
+  JSON.stringify(anchored));
+
+// Preuve comportementale de l'ancrage : un event live (seq300) est
+// tamponné dans pendingLive, PAS rendu — hasMoreNewer déroute
+// appendEvent. Sans ancrage il apparaîtrait dans le DOM.
+await emit({ seq: 300, ts: "x", type: "system", text: "post-jump marker" });
+await sleep(400);
+const buffered = await ev(() =>
+  document.querySelector('.ev[data-seq="300"]') === null);
+check("vue ancrée : event live tamponné (seq300 absent)", buffered === true);
+
+// Retour au présent (⇥) : queue complète rechargée — frontière seq250
+// connue → c5 orphelin statique ; c6 post-frontière re-pulse ; le
+// tampon seq300 est rendu.
+await ev(() => document.getElementById("btn-bottom")?.click());
+await sleep(1500);
+const b5 = await toolState("c5");
+const b6 = await toolState("c6");
+check("retour présent : c5 orphelin toujours statique",
+  b5?.active === false && b5?.anim === "none", JSON.stringify(b5));
+check("retour présent : c6 post-frontière → tool-active + pulse",
+  b6?.active === true && b6?.anim === "pulse", JSON.stringify(b6));
+const flushed = await ev(() =>
+  document.querySelector('.ev[data-seq="300"]') !== null);
+check("retour présent : tampon seq300 rendu", flushed === true);
 
 await b.close();
 server.kill();

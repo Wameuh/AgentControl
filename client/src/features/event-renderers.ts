@@ -560,12 +560,14 @@ export class EventRenderer {
     for (const d of this.toolBlocks.values()) this.syncToolHead(d);
   }
 
-  /// Suspended ⇄ : suspendre coupe les animations en cours ; lever
-  /// re-synchronise (la fenêtre rendue connaît-elle la frontière ?).
+  /// Suspended ⇄ : re-synchronise dans les deux sens — suspendre retire
+  /// tool-active des blocs déjà rendus (jumpToSeq pose la suspension
+  /// APRÈS avoir rendu la fenêtre, clearConv l'ayant levée), lever
+  /// recalcule avec la frontière éventuellement connue.
   setToolSuspended(v: boolean) {
     if (this.toolActivitySuspended === v) return;
     this.toolActivitySuspended = v;
-    if (!v) this.syncToolActivity();
+    this.syncToolActivity();
   }
 
   /// Frontière de cycle agent encountered à `seq` : les outils actifs
