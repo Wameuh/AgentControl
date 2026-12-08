@@ -126,6 +126,12 @@ pub struct PromptQueue {
     late_results: VecDeque<Instant>,
     /// Dernière notice « claude silent » émise (anti-spam watchdog).
     silence_notice_at: Option<Instant>,
+    /// Nombre de prompts résolus (result, fallback, kill) — mark de
+    /// corrélation pour le watchdog de cancel : un cancel n'est soldé
+    /// que quand le tour interrompu a produit sa résolution, pas quand
+    /// la file entière est vide (un prompt suivant ne doit pas payer
+    /// la deadline d'un interrupt déjà abouti).
+    resolved: u64,
 }
 
 /// État partagé session : accessible aux handlers ACP et à l'acteur
@@ -154,9 +160,10 @@ pub struct Shared {
     /// un waiter ac-wait fd-leaké #425/#503 ne peut ni fabriquer ni
     /// masquer ce signal).
     pub last_activity: Mutex<Instant>,
-    /// session/cancel en attente de son `result` — deadline après
-    /// laquelle le watchdog tue le process wedged.
-    pub cancel_at: Mutex<Option<Instant>>,
+    /// session/cancel en attente de la résolution du tour interrompu
+    /// — (deadline, mark `resolved` au moment du cancel). Le watchdog
+    /// tue le process si la résolution n'arrive pas sous cancel_grace.
+    pub cancel_at: Mutex<Option<(Instant, u64)>>,
     pub timings: Timings,
 }
 
@@ -218,11 +225,18 @@ impl Shared {
 
     /// `session/cancel` : interrupt claude + débloque les permissions
     /// en vol (deny interrupt) pour que le tour avorte proprement.
-    /// Le watchdog tue le process si aucun `result` n'arrive sous
-    /// `cancel_grace` — un interrupt ignoré = process wedged.
+    /// Le watchdog tue le process si le tour interrompu n'est pas
+    /// résolu sous `cancel_grace` — un interrupt ignoré = process
+    /// wedged. Armé uniquement s'il y a un tour en vol : sans waiter,
+    /// il n'y a rien à interrompre et aucune deadline à courir.
     pub fn cancel(&self) {
         self.ctrl_cast(json!({"subtype": "interrupt"}));
-        *self.cancel_at.lock().unwrap() = Some(Instant::now() + self.timings.cancel_grace);
+        let mark = {
+            let q = self.prompts.lock().unwrap();
+            (!q.waiters.is_empty()).then_some(q.resolved)
+        };
+        *self.cancel_at.lock().unwrap() =
+            mark.map(|m| (Instant::now() + self.timings.cancel_grace, m));
         let senders: Vec<oneshot::Sender<()>> = {
             let mut v = self.perm_cancel.lock().unwrap();
             v.drain(..).map(|(_, tx)| tx).collect()
@@ -245,7 +259,12 @@ impl Shared {
             i.dead = true;
         }
         let err = || RpcError::internal("claude process killed");
-        let prompts: Vec<_> = self.prompts.lock().unwrap().waiters.drain(..).collect();
+        let prompts: Vec<_> = {
+            let mut q = self.prompts.lock().unwrap();
+            let v: Vec<_> = q.waiters.drain(..).collect();
+            q.resolved += v.len() as u64;
+            v
+        };
         for tx in prompts {
             let _ = tx.send(Err(err()));
         }
@@ -697,7 +716,12 @@ async fn finish_dead(shared: &Shared) {
         i.dead = true;
     }
     let err = || RpcError::internal("claude process exited");
-    let prompts: Vec<_> = shared.prompts.lock().unwrap().waiters.drain(..).collect();
+    let prompts: Vec<_> = {
+        let mut q = shared.prompts.lock().unwrap();
+        let v: Vec<_> = q.waiters.drain(..).collect();
+        q.resolved += v.len() as u64;
+        v
+    };
     for tx in prompts {
         let _ = tx.send(Err(err()));
     }
@@ -745,29 +769,30 @@ fn track_turn_end(shared: &Arc<Shared>, msg: &Value) {
         // les fins de tour éventuellement armées.
         None => return,
     };
+    // stop_reason explicite non terminal (tool_use, pause_turn…) :
+    // le tour continue — on n'arme rien. Les fins de tour DÉJÀ
+    // armées ne sont JAMAIS désarmées ici : avec des prompts
+    // queued/steered, l'activité qui suit un end_turn peut
+    // appartenir au tour SUIVANT, pas à celui qui vient de finir —
+    // les vider casserait le fallback du tour précédent.
+    let Some(acp_stop) = terminal_stop_reason(stop) else {
+        return;
+    };
     let mut q = shared.prompts.lock().unwrap();
-    match terminal_stop_reason(stop) {
-        Some(acp_stop) => {
-            q.pending_ends.push_back(PendingEnd {
-                stop: acp_stop,
-                armed_at: Instant::now(),
-            });
-            drop(q);
-            // Timer de grâce : à l'échéance on draine les fins de tour
-            // dues (le drain est idempotent — un result déjà arrivé a
-            // dépilé l'entrée).
-            let grace = shared.timings.result_grace;
-            let sh = shared.clone();
-            tokio::spawn(async move {
-                tokio::time::sleep(grace).await;
-                drain_overdue_ends(&sh);
-            });
-        }
-        // stop_reason explicite non terminal (tool_use, pause_turn…) :
-        // le tour continue — désarme les fins de tour armées (un
-        // end_turn suivi d'activité = fin prématurée).
-        None => q.pending_ends.clear(),
-    }
+    q.pending_ends.push_back(PendingEnd {
+        stop: acp_stop,
+        armed_at: Instant::now(),
+    });
+    drop(q);
+    // Timer de grâce : à l'échéance on draine les fins de tour
+    // dues (le drain est idempotent — un result déjà arrivé a
+    // dépilé l'entrée).
+    let grace = shared.timings.result_grace;
+    let sh = shared.clone();
+    tokio::spawn(async move {
+        tokio::time::sleep(grace).await;
+        drain_overdue_ends(&sh);
+    });
 }
 
 /// Résout par fallback tout `pending_end` dont la grâce est écoulée
@@ -788,6 +813,7 @@ fn drain_overdue_ends(shared: &Shared) {
             let pe = q.pending_ends.pop_front().unwrap();
             if let Some(tx) = q.waiters.pop_front() {
                 q.late_results.push_back(now);
+                q.resolved += 1;
                 resolved.push((pe.stop, tx));
             }
             // Fin de tour sans waiter (result déjà passé ou prompt
@@ -835,11 +861,18 @@ async fn watchdog_tick(shared: &Shared) {
     // ne doit pas laisser une fin de tour échu sans résolution.
     drain_overdue_ends(shared);
     let now = Instant::now();
-    // Cancel en attente de son result ?
-    let cancel_deadline = *shared.cancel_at.lock().unwrap();
-    if let Some(dl) = cancel_deadline {
-        let waiting = !shared.prompts.lock().unwrap().waiters.is_empty();
-        if !waiting {
+    // Cancel en attente de la résolution du tour interrompu ? Le mark
+    // `resolved` avance dès que N'IMPORTE quel prompt est résolu — le
+    // premier résultat post-cancel est forcément celui du tour
+    // interrompu (FIFO), donc un prompt suivant ne paie jamais la
+    // deadline d'un interrupt déjà abouti.
+    let cancel_pending = *shared.cancel_at.lock().unwrap();
+    if let Some((dl, mark)) = cancel_pending {
+        let (waiting, resolved) = {
+            let q = shared.prompts.lock().unwrap();
+            (!q.waiters.is_empty(), q.resolved)
+        };
+        if !waiting || resolved > mark {
             *shared.cancel_at.lock().unwrap() = None;
         } else if now >= dl {
             let grace = shared.timings.cancel_grace;
@@ -1365,7 +1398,11 @@ async fn handle_result(shared: &Arc<Shared>, v: &Value) {
         if !had_pending && !abnormal && q.late_results.pop_front().is_some() {
             Pop::Late
         } else {
-            Pop::Waiter(q.waiters.pop_front())
+            let tx = q.waiters.pop_front();
+            if tx.is_some() {
+                q.resolved += 1;
+            }
+            Pop::Waiter(tx)
         }
     };
     let tx = match pop {
