@@ -380,6 +380,16 @@ check("rejeu idle : c7 running orphelin → statique",
 check("rejeu idle : c8 post-frontière → tool-active + pulse",
   j8?.active === true && j8?.anim === "pulse", JSON.stringify(j8));
 
+// --- Session supprimée : session_deleted → markGone → plus d'anim --
+// Éphémère, jamais journalisé : aucune frontière par seq ne couvre ce
+// cas — markGone doit éteindre tool-active explicitement (process
+// tué côté serveur, vue figée mais lisible).
+await emit({ seq: 304, ts: "x", type: "session_deleted" });
+await sleep(500);
+const g8 = await toolState("c8");
+check("session supprimée : tool-active retiré (vue figée)",
+  g8 != null && g8.active === false && g8.anim === "none", JSON.stringify(g8));
+
 await b.close();
 server.kill();
 console.log(failures ? `\n${failures} échec(s)` : "\nOK");

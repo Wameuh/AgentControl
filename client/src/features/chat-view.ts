@@ -845,6 +845,11 @@ export class ChatView {
     const goneId = app.current.id;
     this.dropConv(goneId);
     app.current = null;
+    // Process tué côté serveur : plus rien ne tourne — couper
+    // tool-active (session_deleted est éphémère, jamais journalisé :
+    // aucune frontière par seq ne couvre ce cas).
+    app.alive = false;
+    this.renderer.syncToolActivity();
     this.deps.onSessionChanged();
     this.deps.onSessionGone(goneId);
     this.unseenBelow = 0;

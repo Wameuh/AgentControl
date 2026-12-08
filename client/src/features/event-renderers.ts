@@ -44,14 +44,16 @@ export interface SysRun {
  *  sens distincts ne doivent pas partager la même pulse. */
 const TOOL_ACTIVE = new Set(["pending", "running"]);
 
-/** Frontières de fin d'invocation : les états sans process vivant
- *  (mort, endormie, interrompue, erreur — le respawn ne rejoue pas les
- *  tool calls) ET `idle`, fin de tour : le démon solde les tools « en
- *  vol » à la fin du dernier prompt, un pending/running antérieur est
- *  un reliquat (tool interrompu ou update terminal jamais arrivé). Un
- *  agent non conforme qui continuerait d'émettre des updates verrait
- *  son statutSeq postérieur à la frontière → resynchronisation
- *  naturelle. */
+/** Frontières de fin d'invocation : les états de mort/endormissement
+ *  du process (le respawn ne rejoue pas les tool calls — `error`
+ *  approximé : le process peut survivre à un steer concurrent, mais
+ *  un outil de ce tour est de toute façon soldé ou va resynchroniser
+ *  sur sa prochaine update), et `idle`, fin de tour : le démon solde
+ *  les tools « en vol » à la fin du dernier prompt, un
+ *  pending/running antérieur est un reliquat (tool interrompu ou
+ *  update terminal jamais arrivé). Un agent non conforme qui
+ *  continuerait d'émettre des updates verrait son statutSeq
+ *  postérieur à la frontière → resynchronisation naturelle. */
 const TOOL_BOUNDARY_STATES = new Set([
   "dead", "asleep", "wait-asleep", "interrupted", "error", "idle",
 ]);
