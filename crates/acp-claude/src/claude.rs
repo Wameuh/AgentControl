@@ -11,6 +11,7 @@ use std::path::Path;
 use std::process::Stdio;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
+use std::time::Instant;
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::process::{Child, Command};
 use tokio::sync::{mpsc, oneshot};
@@ -53,6 +54,80 @@ pub struct Info {
     pub dead: bool,
 }
 
+/// Réglages temporels du fallback de completion et du watchdog —
+/// surchargeables par env (tests, tuning prod).
+#[derive(Debug, Clone, Copy)]
+pub struct Timings {
+    /// Grâce laissée au `result` normal après un stop_reason terminal
+    /// avant de synthétiser la completion (fallback).
+    pub result_grace: Duration,
+    /// Âge max d'un crédit de late-result : un `result` arrivant après
+    /// le fallback solde le tour DÉJÀ résolu, pas le prompt suivant.
+    /// Un crédit dont le result n'arrive jamais expire pour ne pas
+    /// absorber les results des tours suivants.
+    pub late_result_ttl: Duration,
+    /// Silence stdout de claude avec prompt en vol → notice diagnostic
+    /// (cas sans end_turn NI result — ex. anthropics/claude-code#39700).
+    pub silence_warn: Duration,
+    /// Délai après session/cancel sans `result` → kill du process
+    /// wedged (l'interrupt a été ignoré ; la session reste reprenable
+    /// via --resume).
+    pub cancel_grace: Duration,
+    /// Période du watchdog.
+    pub watchdog_tick: Duration,
+}
+
+impl Timings {
+    fn from_env() -> Self {
+        fn ms(name: &str, default: u64) -> Duration {
+            std::env::var(name)
+                .ok()
+                .and_then(|v| v.parse::<u64>().ok())
+                .map(Duration::from_millis)
+                .unwrap_or_else(|| Duration::from_millis(default))
+        }
+        Self {
+            result_grace: ms("ACPD_RESULT_GRACE_MS", 3_000),
+            late_result_ttl: ms("ACPD_LATE_RESULT_TTL_MS", 60_000),
+            silence_warn: ms("ACPD_SILENCE_WARN_MS", 120_000),
+            cancel_grace: ms("ACPD_CANCEL_GRACE_MS", 30_000),
+            watchdog_tick: ms("ACPD_WATCHDOG_TICK_MS", 10_000),
+        }
+    }
+}
+
+/// Fin de tour détectée côté messages assistant (stop_reason
+/// terminal) en attente du `result` qui devrait suivre.
+struct PendingEnd {
+    /// stopReason ACP synthétisé (end_turn|max_tokens|refusal).
+    stop: &'static str,
+    /// Instant d'armement — l'échéance de fallback est
+    /// armed_at + result_grace.
+    armed_at: Instant,
+}
+
+/// File des prompts `session/prompt` en attente de leur `result`
+/// (FIFO — claude traite les user messages dans l'ordre d'arrivée) +
+/// état de corrélation fin de tour / fallback. Un seul mutex pour
+/// waiters + pending_ends + crédits : le fallback et `handle_result`
+/// ne peuvent pas s'entrelacer.
+#[derive(Default)]
+pub struct PromptQueue {
+    waiters: VecDeque<oneshot::Sender<Result<Value, RpcError>>>,
+    /// stop_reasons terminaux vus sur la chaîne principale, en
+    /// attente du `result` qui devrait suivre chacun — FIFO comme les
+    /// tours. Plusieurs entrées sont possibles précisément dans le
+    /// scénario du bug (result manquant puis tour suivant).
+    pending_ends: VecDeque<PendingEnd>,
+    /// Crédits de late-result : un `result` arrivant APRÈS un fallback
+    /// solde le tour déjà résolu — il ne doit pas être attribué au
+    /// prompt suivant. Horodaté (TTL) : si le result n'arrive jamais,
+    /// le crédit expire au lieu d'absorber les résultats suivants.
+    late_results: VecDeque<Instant>,
+    /// Dernière notice « claude silent » émise (anti-spam watchdog).
+    silence_notice_at: Option<Instant>,
+}
+
 /// État partagé session : accessible aux handlers ACP et à l'acteur
 /// qui lit stdout du process Claude.
 pub struct Shared {
@@ -63,9 +138,9 @@ pub struct Shared {
     /// control_request en vol → oneshot de la réponse `control_response`.
     pub ctrl_pending: Mutex<HashMap<String, oneshot::Sender<Result<Value, RpcError>>>>,
     pub ctrl_next: AtomicU64,
-    /// Prompts `session/prompt` en attente de leur `result` (FIFO —
-    /// claude traite les user messages dans l'ordre d'arrivée).
-    pub prompts: Mutex<VecDeque<oneshot::Sender<Result<Value, RpcError>>>>,
+    /// Prompts `session/prompt` en attente de leur `result` + état du
+    /// fallback end_turn (cf. PromptQueue).
+    pub prompts: Mutex<PromptQueue>,
     /// Permission requests ACP en vol : cancel → deny interrupt.
     pub perm_cancel: Mutex<Vec<(String, oneshot::Sender<()>)>>,
     pub perm_next: AtomicU64,
@@ -74,6 +149,15 @@ pub struct Shared {
     /// mort détectée ; `wait()` y est fait pour ne pas laisser de
     /// zombie. `kill_on_drop` en garde-fou.
     pub child: tokio::sync::Mutex<Child>,
+    /// Dernière ligne stdout lue — base du diagnostic « claude
+    /// silent » du watchdog (activité du process, PAS des pipes :
+    /// un waiter ac-wait fd-leaké #425/#503 ne peut ni fabriquer ni
+    /// masquer ce signal).
+    pub last_activity: Mutex<Instant>,
+    /// session/cancel en attente de son `result` — deadline après
+    /// laquelle le watchdog tue le process wedged.
+    pub cancel_at: Mutex<Option<Instant>>,
+    pub timings: Timings,
 }
 
 impl Shared {
@@ -128,14 +212,17 @@ impl Shared {
     /// Enregistre un prompt en attente de son `result`.
     pub fn push_prompt(&self) -> oneshot::Receiver<Result<Value, RpcError>> {
         let (tx, rx) = oneshot::channel();
-        self.prompts.lock().unwrap().push_back(tx);
+        self.prompts.lock().unwrap().waiters.push_back(tx);
         rx
     }
 
     /// `session/cancel` : interrupt claude + débloque les permissions
     /// en vol (deny interrupt) pour que le tour avorte proprement.
+    /// Le watchdog tue le process si aucun `result` n'arrive sous
+    /// `cancel_grace` — un interrupt ignoré = process wedged.
     pub fn cancel(&self) {
         self.ctrl_cast(json!({"subtype": "interrupt"}));
+        *self.cancel_at.lock().unwrap() = Some(Instant::now() + self.timings.cancel_grace);
         let senders: Vec<oneshot::Sender<()>> = {
             let mut v = self.perm_cancel.lock().unwrap();
             v.drain(..).map(|(_, tx)| tx).collect()
@@ -158,7 +245,7 @@ impl Shared {
             i.dead = true;
         }
         let err = || RpcError::internal("claude process killed");
-        let prompts: Vec<_> = self.prompts.lock().unwrap().drain(..).collect();
+        let prompts: Vec<_> = self.prompts.lock().unwrap().waiters.drain(..).collect();
         for tx in prompts {
             let _ = tx.send(Err(err()));
         }
@@ -550,9 +637,12 @@ pub async fn spawn(
         write_tx,
         ctrl_pending: Mutex::new(HashMap::new()),
         ctrl_next: AtomicU64::new(1),
-        prompts: Mutex::new(VecDeque::new()),
+        prompts: Mutex::new(PromptQueue::default()),
         perm_cancel: Mutex::new(Vec::new()),
         perm_next: AtomicU64::new(1),
+        last_activity: Mutex::new(Instant::now()),
+        cancel_at: Mutex::new(None),
+        timings: Timings::from_env(),
         info: Mutex::new(Info {
             native_id: acp_id.to_string(),
             mode: "default".into(),
@@ -567,6 +657,9 @@ pub async fn spawn(
         }),
     });
     let shared = shared_placeholder.clone();
+    // Watchdog : diagnostic silence + récupération cancel→kill —
+    // indépendant de la forme exacte du hang.
+    tokio::spawn(watchdog_loop(shared_placeholder.clone()));
     let lines = BufReader::new(stdout).lines();
     tokio::spawn(run_actor(shared.clone(), lines));
 
@@ -586,6 +679,7 @@ async fn run_actor<R: tokio::io::AsyncRead + Unpin>(
         if line.is_empty() {
             continue;
         }
+        *shared.last_activity.lock().unwrap() = Instant::now();
         let Ok(v) = serde_json::from_str::<Value>(&line) else {
             continue;
         };
@@ -603,7 +697,7 @@ async fn finish_dead(shared: &Shared) {
         i.dead = true;
     }
     let err = || RpcError::internal("claude process exited");
-    let prompts: Vec<_> = shared.prompts.lock().unwrap().drain(..).collect();
+    let prompts: Vec<_> = shared.prompts.lock().unwrap().waiters.drain(..).collect();
     for tx in prompts {
         let _ = tx.send(Err(err()));
     }
@@ -619,6 +713,184 @@ async fn finish_dead(shared: &Shared) {
     }
     // Permissions en vol : deny interrupt pour débloquer claude.
     shared.cancel();
+}
+
+// ---------------------------------------------------------------------------
+// Fallback de completion + watchdog
+// ---------------------------------------------------------------------------
+
+/// stop_reason terminal d'un message assistant principal → stopReason
+/// ACP. Exclus : tool_use/null (le tour continue), pause_turn (tour
+/// suspendu qui reprendra — pas une fin).
+fn terminal_stop_reason(s: &str) -> Option<&'static str> {
+    match s {
+        "end_turn" | "stop_sequence" => Some("end_turn"),
+        "max_tokens" => Some("max_tokens"),
+        "refusal" => Some("refusal"),
+        _ => None,
+    }
+}
+
+/// Suit le stop_reason des messages assistant de la chaîne PRINCIPALE
+/// (jamais sidechain/`parent_tool_use_id`, jamais isReplay — filtrés
+/// en amont) pour armer le fallback de completion : claude n'émet
+/// pas toujours le `result` final (anthropics/claude-code#30333,
+/// #1920, #39700 — end_turn visible puis silence). Sans ça le RPC
+/// session/prompt reste ouvert et le démon affiche « working » à
+/// jamais alors que le contenu final est déjà streamé.
+fn track_turn_end(shared: &Arc<Shared>, msg: &Value) {
+    let stop = match msg.get("stop_reason").and_then(Value::as_str) {
+        Some(s) => s,
+        // stop_reason absent/null : pas de verdict — ne pas désarmer
+        // les fins de tour éventuellement armées.
+        None => return,
+    };
+    let mut q = shared.prompts.lock().unwrap();
+    match terminal_stop_reason(stop) {
+        Some(acp_stop) => {
+            q.pending_ends.push_back(PendingEnd {
+                stop: acp_stop,
+                armed_at: Instant::now(),
+            });
+            drop(q);
+            // Timer de grâce : à l'échéance on draine les fins de tour
+            // dues (le drain est idempotent — un result déjà arrivé a
+            // dépilé l'entrée).
+            let grace = shared.timings.result_grace;
+            let sh = shared.clone();
+            tokio::spawn(async move {
+                tokio::time::sleep(grace).await;
+                drain_overdue_ends(&sh);
+            });
+        }
+        // stop_reason explicite non terminal (tool_use, pause_turn…) :
+        // le tour continue — désarme les fins de tour armées (un
+        // end_turn suivi d'activité = fin prématurée).
+        None => q.pending_ends.clear(),
+    }
+}
+
+/// Résout par fallback tout `pending_end` dont la grâce est écoulée
+/// et dont le `result` n'est pas arrivé — dans l'ordre FIFO. Chaque
+/// résolution pose un crédit de late-result : le vrai `result`, s'il
+/// arrive ensuite, solde ce tour-ci SANS dépiler le waiter suivant.
+/// Appelé par les timers de grâce ET en backstop par le watchdog.
+fn drain_overdue_ends(shared: &Shared) {
+    let grace = shared.timings.result_grace;
+    let now = Instant::now();
+    let mut resolved: Vec<(&'static str, oneshot::Sender<Result<Value, RpcError>>)> = Vec::new();
+    {
+        let mut q = shared.prompts.lock().unwrap();
+        while let Some(pe) = q.pending_ends.front() {
+            if pe.armed_at + grace > now {
+                break;
+            }
+            let pe = q.pending_ends.pop_front().unwrap();
+            if let Some(tx) = q.waiters.pop_front() {
+                q.late_results.push_back(now);
+                resolved.push((pe.stop, tx));
+            }
+            // Fin de tour sans waiter (result déjà passé ou prompt
+            // jamais enregistré) : rien à résoudre, pas de crédit.
+        }
+    }
+    for (stop, tx) in resolved {
+        // Trace explicite : ce n'est PAS le chemin nominal — le bug
+        // upstream (result absent) reste visible dans les logs et le fil.
+        tracing::warn!("claude result missing — {stop} fallback");
+        shared.update(json!({
+            "sessionUpdate": "notice",
+            "message": format!(
+                "claude result missing — {stop} fallback: prompt resolved without upstream result"
+            ),
+        }));
+        let _ = tx.send(Ok(json!({"stopReason": stop})));
+    }
+}
+
+/// Watchdog périodique — couvre les hangs SANS stop_reason terminal
+/// (milieu de tour figé, anthropics/claude-code#39700) que le fallback
+/// ne peut pas deviner :
+///
+/// - silence stdout prolongé avec prompt en vol → notice visible ;
+/// - cancel sans `result` sous cancel_grace → kill du process wedged
+///   (la session reste reprenable : le transcript vit côté claude).
+///
+/// La mesure porte sur l'activité stdout de claude — jamais sur les
+/// pipes : un waiter ac-wait fd-leaké (#425/#503) ne peut ni fabriquer
+/// ni masquer ce diagnostic, et ne bloque pas la résolution d'un
+/// prompt dont le `result` arrive normalement.
+async fn watchdog_loop(shared: Arc<Shared>) {
+    loop {
+        tokio::time::sleep(shared.timings.watchdog_tick).await;
+        if shared.is_dead() {
+            return;
+        }
+        watchdog_tick(&shared).await;
+    }
+}
+
+async fn watchdog_tick(shared: &Shared) {
+    // Backstop du fallback : un timer de grâce perdu (ordonnancement)
+    // ne doit pas laisser une fin de tour échu sans résolution.
+    drain_overdue_ends(shared);
+    let now = Instant::now();
+    // Cancel en attente de son result ?
+    let cancel_deadline = *shared.cancel_at.lock().unwrap();
+    if let Some(dl) = cancel_deadline {
+        let waiting = !shared.prompts.lock().unwrap().waiters.is_empty();
+        if !waiting {
+            *shared.cancel_at.lock().unwrap() = None;
+        } else if now >= dl {
+            let grace = shared.timings.cancel_grace;
+            tracing::warn!("claude ignored interrupt for {grace:?} — killing wedged process");
+            shared.update(json!({
+                "sessionUpdate": "notice",
+                "message": format!(
+                    "claude did not answer interrupt within {}s — process killed; the session can be resumed (session/load)",
+                    grace.as_secs()
+                ),
+            }));
+            shared.kill().await;
+        }
+        return;
+    }
+    // Silence stdout avec prompt en vol ? (permission ou control en
+    // attente = attente LÉGITIME côté claude — pas de diagnostic.)
+    let (waiting, silent_for, last_notice) = {
+        let q = shared.prompts.lock().unwrap();
+        let waiting = !q.waiters.is_empty() || !q.pending_ends.is_empty();
+        let blocked = !shared.perm_cancel.lock().unwrap().is_empty()
+            || !shared.ctrl_pending.lock().unwrap().is_empty();
+        let last = *shared.last_activity.lock().unwrap();
+        (
+            waiting && !blocked,
+            now.duration_since(last),
+            q.silence_notice_at,
+        )
+    };
+    if !waiting {
+        shared.prompts.lock().unwrap().silence_notice_at = None;
+        return;
+    }
+    let warn = shared.timings.silence_warn;
+    if silent_for < warn {
+        return;
+    }
+    let rewarn = last_notice
+        .map(|t| now.duration_since(t) >= warn)
+        .unwrap_or(true);
+    if rewarn {
+        shared.prompts.lock().unwrap().silence_notice_at = Some(now);
+        tracing::warn!("claude stdout silent for {silent_for:?} with prompt pending");
+        shared.update(json!({
+            "sessionUpdate": "notice",
+            "message": format!(
+                "claude silent for {}s with a prompt in flight — possible hang; send session/cancel to interrupt",
+                silent_for.as_secs()
+            ),
+        }));
+    }
 }
 
 async fn handle_claude_msg(shared: &Arc<Shared>, v: &Value) {
@@ -901,6 +1173,12 @@ async fn handle_assistant(shared: &Arc<Shared>, v: &Value) {
         Some(c) => c,
         None => return,
     };
+    // Sidechain (Task / background subagents) : ni jauge contexte ni
+    // suivi de fin de tour — leurs end_turn ne concernent pas le
+    // prompt principal.
+    let sidechain = v
+        .get("parent_tool_use_id")
+        .is_some_and(|p| !p.is_null() && p.as_str() != Some(""));
     for block in content {
         if block.get("type").and_then(Value::as_str) != Some("tool_use") {
             continue;
@@ -935,9 +1213,6 @@ async fn handle_assistant(shared: &Arc<Shared>, v: &Value) {
     // signal fiable pour la jauge. Les messages de sidechain (Task et
     // autres sous-agents, parent_tool_use_id renseigné) ne font pas
     // partie du contexte principal : exclus.
-    let sidechain = v
-        .get("parent_tool_use_id")
-        .is_some_and(|p| !p.is_null() && p.as_str() != Some(""));
     if !sidechain {
         if let Some(u) = usage_of(msg.get("usage")) {
             let (used, size) = context_usage(shared, &u);
@@ -945,6 +1220,9 @@ async fn handle_assistant(shared: &Arc<Shared>, v: &Value) {
             let cost = shared.info.lock().unwrap().cost_total;
             shared.emit_usage(used, size, cost);
         }
+        // stop_reason terminal → armement du fallback de completion
+        // (le `result` final n'est pas garanti upstream).
+        track_turn_end(shared, msg);
     }
 }
 
@@ -1060,7 +1338,43 @@ async fn handle_result(shared: &Arc<Shared>, v: &Value) {
     let stop_reason = v.get("stop_reason").and_then(Value::as_str);
     let aborted = terminal.starts_with("aborted")
         || matches!(stop_reason, Some("cancelled") | Some("canceled"));
-    let tx = shared.prompts.lock().unwrap().pop_front();
+
+    // Corrélation FIFO / late-result. Un `result` arrivant APRÈS un
+    // fallback end_turn solde le tour DÉJÀ résolu — il ne doit pas
+    // être attribué au prompt suivant. Règles :
+    // - une fin de tour armée existe → ce result solde le plus vieux
+    //   tour non résolu (le result d'un tour plus récent ne peut pas
+    //   devancer les résultats plus anciens) → pop normal ;
+    // - sinon, result « propre » + crédit de late-result frais →
+    //   absorbé SANS dépiler (le tour qu'il solde est déjà résolu) ;
+    // - results anormaux (abort/error) → toujours le tour courant :
+    //   un cancel ou un échec ne doit jamais être absorbé par un
+    //   crédit stale.
+    enum Pop {
+        Waiter(Option<oneshot::Sender<Result<Value, RpcError>>>),
+        Late,
+    }
+    let pop = {
+        let mut q = shared.prompts.lock().unwrap();
+        let had_pending = q.pending_ends.pop_front().is_some();
+        let ttl = shared.timings.late_result_ttl;
+        while q.late_results.front().is_some_and(|t| t.elapsed() > ttl) {
+            q.late_results.pop_front();
+        }
+        let abnormal = aborted || is_error || subtype.starts_with("error");
+        if !had_pending && !abnormal && q.late_results.pop_front().is_some() {
+            Pop::Late
+        } else {
+            Pop::Waiter(q.waiters.pop_front())
+        }
+    };
+    let tx = match pop {
+        Pop::Late => {
+            tracing::info!("claude result absorbed by post-fallback late-result credit");
+            return;
+        }
+        Pop::Waiter(tx) => tx,
+    };
     let Some(tx) = tx else { return };
 
     if aborted {
