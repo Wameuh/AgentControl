@@ -666,7 +666,7 @@ fn prune_instance_logs_in(dir: &Path, live: &[String], keep: usize) {
             (ms, b.clone())
         })
         .collect();
-    dead.sort_by(|a, b| b.0.cmp(&a.0));
+    dead.sort_by_key(|b| std::cmp::Reverse(b.0));
     for (_, base) in dead.into_iter().skip(keep) {
         if let Some(files) = groups.remove(&base) {
             for f in files {
