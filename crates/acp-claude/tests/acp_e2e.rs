@@ -1871,6 +1871,98 @@ async fn answered_interrupt_does_not_kill_next_prompt() {
     assert_eq!(v2["result"]["stopReason"], "end_turn");
 }
 
+#[tokio::test]
+async fn steer_sent_before_end_turn_keeps_pending_fallback() {
+    // Régression review : P2 (steer) envoyé PENDANT le tour de P1,
+    // AVANT son end_turn. La fin de P1 est armée alors que 2 waiters
+    // sont déjà en file — les frames du tour de P2 ne doivent PAS la
+    // désarmer (attribution ambiguë → on garde, le fallback FIFO
+    // tranche). Sinon P1 perd son fallback et P2 reste pendu.
+    // Tour 1 : 300 ms de tour puis end_turn, JAMAIS de result.
+    // Tour 2 : end_turn + result(max_tokens) — le result solde P1
+    // (FIFO), le fallback solde P2.
+    let turn1 = json!([
+        {"_sleep":0.3},
+        asst_end("one"),
+    ]);
+    let turn2 = json!([asst_end("two"), ok_result_sr("max_tokens")]);
+    let mut scen = init_scenario(json!([turn1, turn2]));
+    scen["default_turn"] = json!([]);
+    scen["_env"] = fast_env();
+    let (mut c, _d) = start(scen).await;
+    let r = handshake(&mut c).await;
+    let sid = r["sessionId"].as_str().unwrap().to_string();
+
+    let id1 = c.next_id;
+    c.next_id += 1;
+    c.send(
+        json!({"jsonrpc":"2.0","id":id1,"method":"session/prompt","params":{
+        "sessionId":sid,"prompt":[{"type":"text","text":"one"}]}}),
+    )
+    .await;
+    // P2 part PENDANT le sleep du tour 1 — avant tout end_turn.
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    let id2 = c.next_id;
+    c.next_id += 1;
+    c.send(
+        json!({"jsonrpc":"2.0","id":id2,"method":"session/prompt","params":{
+        "sessionId":sid,"prompt":[{"type":"text","text":"two"}]}}),
+    )
+    .await;
+
+    let mut stops = std::collections::HashMap::new();
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(30);
+    while stops.len() < 2 {
+        let v = c.recv(deadline).await;
+        if v.get("id") == Some(&json!(id1)) || v.get("id") == Some(&json!(id2)) {
+            let stop = v["result"]["stopReason"]
+                .as_str()
+                .unwrap_or("?")
+                .to_string();
+            stops.insert(v["id"].as_u64().unwrap(), stop);
+        }
+    }
+    // Les deux prompts se résolvent — pas de hang. P1 soldé par le
+    // result du tour 2 (FIFO dégradé), P2 par son fallback.
+    assert_eq!(stops[&id1], "max_tokens", "P1: {stops:?}");
+    assert_eq!(stops[&id2], "end_turn", "P2: {stops:?}");
+    assert_eq!(fallback_notices(&c).len(), 1, "{:?}", fallback_notices(&c));
+}
+
+#[tokio::test]
+async fn refusal_retry_does_not_fallback_prematurely() {
+    // stop_reason=refusal n'est PAS une borne de tour fiable : claude
+    // peut enchainer sur un fallback model (model_refusal_fallback)
+    // avec un silence > grâce. Le fallback ne doit pas tirer sur
+    // refusal — le end_turn de la continuation arme la grâce, et le
+    // result final solde nominalement.
+    let turn = json!([
+        {"type":"system","subtype":"model_refusal_fallback",
+         "fallback_model":"claude-haiku-9"},
+        {"type":"assistant","message":{"role":"assistant","content":[
+            {"type":"text","text":"no"}],
+            "stop_reason":"refusal"}},
+        // Latence de retry > grâce (200 ms) : aucune frame pendant.
+        {"_sleep":0.4},
+        asst_end("two"),
+        ok_result(),
+    ]);
+    let mut scen = init_scenario(json!([turn]));
+    scen["default_turn"] = json!([]);
+    scen["_env"] = fast_env();
+    let (mut c, _d) = start(scen).await;
+    let r = handshake(&mut c).await;
+    let sid = r["sessionId"].as_str().unwrap().to_string();
+
+    let v = send_prompt(&mut c, &sid, "one").await;
+    assert_eq!(v["result"]["stopReason"], "end_turn");
+    assert!(
+        fallback_notices(&c).is_empty(),
+        "fallback prématuré sur refusal/retry: {:?}",
+        fallback_notices(&c)
+    );
+}
+
 /// Helpers frames `system` hook (--include-hook-events).
 fn hook_started() -> Value {
     json!({"type":"system","subtype":"hook_started",
