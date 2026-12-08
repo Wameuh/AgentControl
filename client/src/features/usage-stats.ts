@@ -59,8 +59,18 @@ interface StatsResp {
 }
 
 const LS_WIN = "ac-stats-win";
-const WINS = [7, 30, 90] as const;
-const PAGE_DAYS = 31;
+/** Paliers demandés (#467) : 1j / 7j / 15j / 30j / 1 an (365 jours —
+ *  sous le plafond RPC `days` ≤ 366). Les pages restent bornées côté
+ *  démon (~44 Kio) : refresh() les enchaîne jusqu'à épuisement. */
+const WINS = [1, 7, 15, 30, 365] as const;
+const PAGE_LIMIT = 92; // max accepté par la RPC (`limit` ≤ 92)
+
+/** Premier jour UTC couvert par la fenêtre glissante. */
+function windowStart(days: number): string {
+  const d = new Date();
+  d.setUTCDate(d.getUTCDate() - (days - 1));
+  return d.toISOString().slice(0, 10);
+}
 
 export class StatsPanel {
   private conns!: ConnectionManager;
@@ -85,7 +95,12 @@ export class StatsPanel {
 
   constructor() {
     const v = Number(localStorage.getItem(LS_WIN));
-    this.days = (WINS as readonly number[]).includes(v) ? v : 30;
+    // Repli : valeur d'avant #467 (90j) → fenêtre la plus proche (1 an).
+    this.days = (WINS as readonly number[]).includes(v)
+      ? v
+      : v === 90
+        ? 365
+        : 30;
   }
 
   bind(conns: ConnectionManager) {
@@ -206,12 +221,28 @@ export class StatsPanel {
     this.loaded = false;
     this.render();
     try {
-      const r = await call<StatsResp>("usage_stats", {
-        conn: apiConn(conn),
-        days,
-        limit: PAGE_DAYS,
-      });
-      if (id === this.reqSeq) this.apply(r);
+      // Pages enchaînées dans la même génération : sur 1 an, ~4-12
+      // requêtes bornées (~44 Kio max chacune côté démon) plutôt
+      // qu'une réponse géante — un changement de fenêtre interrompt
+      // la suite (id !== reqSeq ⇒ abandon silencieux).
+      let before: string | undefined;
+      let first = true;
+      do {
+        const r = await call<StatsResp>("usage_stats", {
+          conn: apiConn(conn),
+          days,
+          before,
+          limit: PAGE_LIMIT,
+        });
+        if (id !== this.reqSeq) return;
+        this.apply(r, !first);
+        first = false;
+        before = this.nextBefore ?? undefined;
+        // Rendu progressif : les pages déjà reçues s'affichent pendant
+        // que la suite se charge (le « … » ne dure qu'un instant).
+        this.loaded = true;
+        this.render();
+      } while (before);
     } catch (e) {
       if (id !== this.reqSeq) return;
       // « unknown method/variant » = incapacité du démon, pas une
@@ -223,34 +254,6 @@ export class StatsPanel {
         this.loading = false;
         this.loaded = true;
       }
-      this.render();
-    }
-  }
-
-  /** Ajoute la page suivante (jours plus anciens, `before` exclusif). */
-  private async older() {
-    const before = this.nextBefore;
-    if (this.busy || !before) return;
-    const conn = this.selectedConn();
-    const days = this.days;
-    const id = ++this.reqSeq;
-    this.busy++;
-    this.loading = true;
-    this.render();
-    try {
-      const r = await call<StatsResp>("usage_stats", {
-        conn: apiConn(conn),
-        days,
-        before,
-        limit: PAGE_DAYS,
-      });
-      if (id === this.reqSeq) this.apply(r, true);
-    } catch (e) {
-      if (id !== this.reqSeq) return;
-      if (isUnknownMethod(e)) this.refused.set(conn, this.conns.capSig(conn));
-      else this.err = String(e);
-    } finally {
-      if (--this.busy === 0) this.loading = false;
       this.render();
     }
   }
@@ -293,7 +296,14 @@ export class StatsPanel {
     for (const w of WINS) {
       const o = document.createElement("option");
       o.value = String(w);
-      o.textContent = t("stats_win", { n: w });
+      // « 1 jour » / « 1 an » ont leur propre libellé — pas de
+      // pluriel géré par t(), et « 365 jours » serait illisible.
+      o.textContent =
+        w === 1
+          ? t("stats_win_1")
+          : w === 365
+            ? t("stats_win_year")
+            : t("stats_win", { n: w });
       sel.appendChild(o);
     }
     sel.value = String(this.days);
@@ -343,8 +353,9 @@ export class StatsPanel {
 
   private render() {
     const body = $("stats-body");
+    const cov = $("stats-cov") as HTMLElement;
     body.innerHTML = "";
-    $("stats-older").hidden = !this.nextBefore || this.loading;
+    cov.hidden = true;
     this.syncNote();
     if (!this.effectiveCapable(this.selectedConn())) return; // note dédiée affichée
     if (this.err) {
@@ -365,6 +376,17 @@ export class StatsPanel {
       tbl.appendChild(this.dayBlock(d));
     }
     body.appendChild(tbl);
+    // Couverture honnête (#467) : la fenêtre peut être plus large que
+    // l'historique agrégé (feature récente, sessions supprimées,
+    // démon neuf). Une fois toutes les pages drainées, le jour le
+    // plus ancien affiché est le premier jour AVEC usage — s'il est
+    // postérieur au début de la fenêtre, on le dit au lieu de laisser
+    // croire à une année complète.
+    const oldest = this.rows[this.rows.length - 1].date;
+    if (!this.loading && oldest > windowStart(this.days)) {
+      cov.textContent = t("stats_cov", { date: oldest });
+      cov.hidden = false;
+    }
   }
 
   /** Un jour = ligne résumé cliquable + sous-lignes agents/modèles
@@ -423,7 +445,6 @@ export class StatsPanel {
   init() {
     $("stats-close").onclick = () => this.close();
     $("stats-refresh").onclick = () => void this.refresh();
-    $("stats-older").onclick = () => void this.older();
     ($("stats-win") as HTMLSelectElement).onchange = (e) => {
       this.days = Number((e.target as HTMLSelectElement).value) || 30;
       localStorage.setItem(LS_WIN, String(this.days));
