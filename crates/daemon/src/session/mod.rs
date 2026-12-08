@@ -66,6 +66,14 @@ struct ErrorHold {
     timer: Option<tokio::task::JoinHandle<()>>,
 }
 
+/// Vérification post-application d'une valeur de config (#471) :
+/// `want` = valeur demandée, `seq` = génération d'armement (un
+/// ré-armement sur la même clé invalide le timer de l'ancienne).
+struct ConfigVerify {
+    want: String,
+    seq: u64,
+}
+
 /// Mode/modèle à (ré-)affirmer via ACP après le handshake de spawn.
 /// `quiet` : true pour les ré-affirmations de respawn (resume/wake/
 /// clear/fork/boot) — la valeur peut venir d'un report agent hors des
@@ -260,6 +268,25 @@ pub struct Session {
     /// clé est appliquée avec succès, et par revive_rejected_config
     /// quand une annonce fraîche la rend à nouveau résolvable.
     config_rejected: Mutex<HashMap<String, String>>,
+    /// Vérifications post-application en attente (#471) :
+    /// `config_id` → valeur demandée dont l'application a réussi mais
+    /// n'a produit aucune configOptions en retour (ni réponse
+    /// set_config_option ni session/set_model — canal sans read-back).
+    /// La prochaine annonce configOptions tranche via
+    /// `check_config_verify` ; à l'échéance `expire_config_verify`
+    /// signale l'incertitude au lieu de laisser croire à une
+    /// confirmation. En mémoire seule : un restart démon abandonne
+    /// les vérifications en vol (elles sont re-armées au prochain
+    /// apply).
+    config_verify: Mutex<HashMap<String, ConfigVerify>>,
+    /// Séquence d'armement des vérifications — une ré-armement
+    /// (nouvelle tentative sur la même clé) invalide le timer de
+    /// l'ancienne.
+    config_verify_seq: AtomicU64,
+    /// Divergences demandée/rapportée déjà signalées — déduplique les
+    /// syslines `config_mismatch` quand le même écart est re-joué à
+    /// chaque spawn via desired_config/pending_config.
+    config_mismatch_seen: Mutex<HashSet<String>>,
     /// Baseline du seuil compact : vrai dès qu'un usage_update LIVE a
     /// été vu depuis le dernier spawn. Reset au spawn → le premier
     /// update live compte comme un franchissement quand il est déjà au
@@ -478,6 +505,9 @@ impl Session {
             spawn_gen: AtomicU64::new(0),
             config_gen: AtomicU64::new(0),
             config_rejected: Mutex::new(HashMap::new()),
+            config_verify: Mutex::new(HashMap::new()),
+            config_verify_seq: AtomicU64::new(0),
+            config_mismatch_seen: Mutex::new(HashSet::new()),
             config_timeline: Mutex::new(BTreeMap::new()),
             usage_seen: std::sync::atomic::AtomicBool::new(false),
             supplant_mark: AtomicU64::new(0),

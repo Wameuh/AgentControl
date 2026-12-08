@@ -7,6 +7,7 @@
 import { $, showErr } from "../core/dom";
 import { call } from "../core/rpc";
 import { app } from "../core/state";
+import { t } from "../i18n";
 import type { CmdInfo, ConfigOption, SessionMeta } from "../core/types";
 import { confirmBypass, isBypassMode, sessionMode } from "./bypass";
 import { costFor } from "./modelcosts";
@@ -107,7 +108,78 @@ export function fusionParts(v: string): [string, string, string, string] | null 
   return [pb, pe, sb, se];
 }
 
-const modelOpts = (): { v: string }[] => JSON.parse(($("model-select") as HTMLSelectElement).dataset.opts || "[]");
+/** Retire le suffixe badge catalogue (« · catalogue ») — il qualifie
+ *  la SOURCE de la valeur dans les listes de choix, pas l'identité du
+ *  modèle dans les résumés (« agent · modèle · effort »). */
+export const stripCatalogBadge = (l: string): string => {
+  const suf = ` · ${t("catalog_badge")}`;
+  return l.endsWith(suf) ? l.slice(0, -suf.length) : l;
+};
+
+/** Libellé de l'option sélectionnée d'un select de config — `data-lbl`
+ *  posé au remplissage (libellé sans suffixe coût ni badge catalogue) ;
+ *  repli sur la valeur brute si le dataset est absent. */
+export function selOptionLabel(sel: HTMLSelectElement): string {
+  return sel.selectedOptions[0]?.dataset.lbl || sel.value;
+}
+
+/** Libellé humain d'une valeur modèle — d'abord la correspondance
+ *  EXACTE dans les options annoncées (variante complète « swe-2-1-
+ *  medium » → son nom propre, comme les options du dialogue de
+ *  création), puis le groupe dédupliqué (base + effort à part),
+ *  sinon modelLabel. Jamais l'id brut quand un libellé est connu. */
+export function modelValueLabel(v: string): string {
+  const opts = modelOpts();
+  const exact = opts.find((o) => o.v === v);
+  if (exact) {
+    return exact.label
+      ? stripCatalogBadge(exact.label)
+      : modelLabel(exact.v, exact.name);
+  }
+  const g = groupModelOpts(opts).find(
+    (g) => g.base === v || g.id === v || splitModel(v)[0] === g.base,
+  );
+  return g ? stripCatalogBadge(g.label) : modelLabel(v);
+}
+
+/** Résumé « agent · modèle · effort » — source unique du header
+ *  desktop (chat-head) et de la barre mobile (session-bar) :
+ *  libellés des options sélectionnées (`data-lbl`), jamais d'id
+ *  interne brut ni de pseudo-id « modèle-effort » fabriqué
+ *  (joinModel). Deux régimes, calqués sur le dialogue de création :
+ *  - thought_level orthogonal → « modèle · effort », libellé de
+ *    groupe + nom de l'option d'effort ;
+ *  - effort = variante du modèle (suffixe/[params]) → libellé de la
+ *    variante complète réellement rapportée (meta.model), la même
+ *    identité que l'option choisie à la création. */
+export function sessionConfigParts(s: SessionMeta): string[] {
+  const parts = [s.agent];
+  const ms = $("model-select") as HTMLSelectElement;
+  const es = $("effort-select") as HTMLSelectElement;
+  const mf = $("model-free") as HTMLInputElement;
+  if (!ms.hidden && ms.value === "__fusion") {
+    if (s.model) parts.push(modelValueLabel(s.model));
+  } else if (!ms.hidden && ms.value) {
+    if (thoughtLevelOpt(s.config_options)) {
+      parts.push(selOptionLabel(ms));
+      if (es.value) parts.push(selOptionLabel(es));
+    } else {
+      // meta.model = variante complète rapportée (vérité agent) ;
+      // repli sur la reconstruction select quand absente.
+      const full =
+        s.model || (es.value ? joinModel(ms.value, es.value) : ms.value);
+      parts.push(modelValueLabel(full));
+    }
+  } else if (!mf.hidden && mf.value) {
+    parts.push(mf.value);
+  } else if (s.model) {
+    parts.push(modelValueLabel(s.model));
+  }
+  return parts.filter(Boolean);
+}
+
+const modelOpts = (): { v: string; name?: string; label?: string }[] =>
+  JSON.parse(($("model-select") as HTMLSelectElement).dataset.opts || "[]");
 
 /** Remplit le select d'effort pour une base de modèle donnée. */
 export function effortsFor(base: string): string[] {
@@ -138,6 +210,9 @@ export function fillEfforts(base: string, cur: string) {
     // "[context=…,effort=…]" → contenu lisible sans les crochets
     // ("[]" de cursor = variante par défaut → garder "[]" plutôt que vide)
     const label = e.startsWith("[") ? e.slice(1, -1) || e : e;
+    // Libellé pur pour les résumés (sessionConfigParts) — sans le
+    // suffixe coût ajouté au textContent.
+    o.dataset.lbl = label;
     // Coût catalogue du modèle complet (base + effort) quand dispo —
     // suffixe indicatif, absent si le provider n'expose rien.
     const cost = costFor(joinModel(base, e));
@@ -202,6 +277,7 @@ export function fillThoughtLevels(sel: HTMLSelectElement, opt: ConfigOption) {
     const el = document.createElement("option");
     el.value = o.value;
     el.textContent = o.name || o.value;
+    el.dataset.lbl = o.name || o.value;
     sel.appendChild(el);
   }
   sel.value = opt.currentValue ?? "";

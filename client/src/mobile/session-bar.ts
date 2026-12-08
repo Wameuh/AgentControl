@@ -14,7 +14,7 @@ import { nav } from "../ui/nav";
 import { t } from "../i18n";
 import { dotCls, dotIcon, sessionDisplayTitle } from "../features/status";
 import { sessionBypass } from "../features/bypass";
-import { joinModel } from "../features/modelbar";
+import { sessionConfigParts } from "../features/modelbar";
 import { refreshSessionSheet } from "./session-sheet";
 
 let gemCls = "";
@@ -59,17 +59,10 @@ export function renderSessionBar() {
   }
   gem.classList.toggle("spin", st === "working" || st === "compacting");
   $("m-sbar-name").textContent = sessionDisplayTitle(s);
-  // « agent · modèle » + jauge contexte + état terminal — sous-titre
-  // relu depuis le DOM du header masqué (même source d'information).
-  const sub = [`${s.agent}`];
-  const ms = $("model-select") as HTMLSelectElement;
-  const es = $("effort-select") as HTMLSelectElement;
-  const mf = $("model-free") as HTMLInputElement;
-  if (!ms.hidden && ms.value === "__fusion") sub.push(s.model ?? "");
-  else if (!ms.hidden && ms.value)
-    sub.push(!es.hidden && es.value ? joinModel(ms.value, es.value) : ms.value);
-  else if (!mf.hidden && mf.value) sub.push(mf.value);
-  else if (s.model) sub.push(s.model);
+  // « agent · modèle · effort » — libellés des options sélectionnées
+  // (sessionConfigParts, source unique avec le header desktop ; les
+  // selects restent la référence pour le reste du sous-titre).
+  const sub = sessionConfigParts(s);
   // Jauge desktop = « Contexte N % » + barre : les tokens exacts vivent
   // dans .ctx-tok (sous-titre mobile), .ctx-pct/.ctx-bar sont visuels.
   const ctxTok = $("chat-ctx").querySelector(".ctx-tok");

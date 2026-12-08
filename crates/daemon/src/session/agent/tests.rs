@@ -2376,3 +2376,187 @@ async fn set_mode_prefers_config_option() {
     s.kill().await;
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+/// #471 — faux agent « clamp » : annonce une configOption model
+/// (default|swe-2-high) et répond Ok à session/set_config_option MAIS
+/// joint des configOptions dont le currentValue reste « default » —
+/// le RPC a réussi, la valeur retenue est une autre. Le démon doit
+/// aligner meta.model sur le RAPPORTÉ et émettre une sysline
+/// explicite « demandé X — agent rapporte Y », pas un succès muet.
+fn fake_agent_model_clamp(dir: &Path) -> PathBuf {
+    let script = dir.join("fake-agent-clamp.py");
+    std::fs::write(
+        &script,
+        r#"import sys, json
+
+CONFIG = [{"id": "model", "name": "Model", "category": "model",
+           "currentValue": "default",
+           "options": [{"value": "default", "name": "Default"},
+                       {"value": "swe-2-high", "name": "SWE-2 High"}]}]
+
+def ok(mid, result):
+    print(json.dumps({"jsonrpc": "2.0", "id": mid, "result": result}), flush=True)
+
+for line in sys.stdin:
+    line = line.strip()
+    if not line:
+        continue
+    msg = json.loads(line)
+    mid = msg.get("id")
+    method = msg.get("method")
+    params = msg.get("params") or {}
+    if mid is None:
+        continue
+    if method == "initialize":
+        ok(mid, {"protocolVersion": 1,
+                 "agentCapabilities": {"loadSession": True}})
+    elif method == "session/load":
+        ok(mid, {"sessionId": params.get("sessionId"),
+                 "configOptions": CONFIG})
+    elif method == "session/set_config_option":
+        # Clamp silencieux : succès RPC, currentValue rapporté = « default ».
+        ok(mid, {"configOptions": [dict(CONFIG[0], currentValue="default")]})
+    elif method == "session/set_model":
+        ok(mid, {})
+    elif method == "session/prompt":
+        ok(mid, {"stopReason": "end_turn"})
+"#,
+    )
+    .unwrap();
+    script
+}
+
+#[tokio::test]
+async fn set_model_clamp_reports_actual() {
+    let Some(py) = python() else {
+        eprintln!("python missing — test skipped");
+        return;
+    };
+    let (s, dir) = tmp_session("modelclamp", "native-clamp");
+    let agent = fake_agent_model_clamp(&dir);
+    let cmd = vec![py, agent.display().to_string()];
+    let ok = s
+        .spawn_agent(
+            &cmd,
+            &Default::default(),
+            Some("native-clamp".into()),
+            true,
+            json!([]),
+            None,
+            SpawnHints::default(),
+        )
+        .await
+        .unwrap();
+    assert!(ok && s.is_alive());
+    s.set_model("swe-2-high").await.unwrap();
+    // La valeur demandée n'est PAS retenue : meta reflète le rapporté.
+    assert_eq!(s.meta_snapshot().model.as_deref(), Some("default"));
+    let texts = script_texts(&dir);
+    assert!(
+        texts
+            .iter()
+            .any(|t| t.contains("requested — agent reports")),
+        "config_mismatch sysline missing: {texts:?}"
+    );
+    assert!(
+        texts.iter().any(|t| t.contains("model → default")),
+        "model_applied should carry the reported value: {texts:?}"
+    );
+    s.kill().await;
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// #471 — session/set_model n'a pas de read-back : la valeur demandée
+/// est armée pour vérification ; la config_option_update suivante
+/// (ici rapportant une valeur différente) doit trancher — meta aligné
+/// sur le rapporté + sysline de divergence.
+fn fake_agent_model_verify(dir: &Path) -> PathBuf {
+    let script = dir.join("fake-agent-verify.py");
+    std::fs::write(
+        &script,
+        r#"import sys, json
+
+def ok(mid, result):
+    print(json.dumps({"jsonrpc": "2.0", "id": mid, "result": result}), flush=True)
+
+def notify(update):
+    print(json.dumps({"jsonrpc": "2.0", "method": "session/update",
+                      "params": update}), flush=True)
+
+for line in sys.stdin:
+    line = line.strip()
+    if not line:
+        continue
+    msg = json.loads(line)
+    mid = msg.get("id")
+    method = msg.get("method")
+    params = msg.get("params") or {}
+    if mid is None:
+        continue
+    if method == "initialize":
+        ok(mid, {"protocolVersion": 1,
+                 "agentCapabilities": {"loadSession": True}})
+    elif method == "session/load":
+        # configOptions NON vide mais sans option « model » : set_model
+        # passe par session/set_model (pas de read-back → armé #471).
+        ok(mid, {"sessionId": params.get("sessionId"),
+                 "configOptions": [
+                     {"id": "other", "name": "Other", "category": "other",
+                      "currentValue": "o1",
+                      "options": [{"value": "o1"}, {"value": "o2"}]}]})
+    elif method == "session/set_model":
+        ok(mid, {})
+        # Le compte-rendu tardif : l'agent rapporte une autre valeur.
+        notify({"sessionId": params.get("sessionId"),
+                "update": {"sessionUpdate": "config_option_update",
+                           "configOptions": [
+                               {"id": "model", "name": "Model",
+                                "category": "model",
+                                "currentValue": "reported-y",
+                                "options": [{"value": "reported-y"},
+                                            {"value": "wanted-x"}]}]}})
+    elif method == "session/prompt":
+        ok(mid, {"stopReason": "end_turn"})
+"#,
+    )
+    .unwrap();
+    script
+}
+
+#[tokio::test]
+async fn set_model_verify_via_config_update() {
+    let Some(py) = python() else {
+        eprintln!("python missing — test skipped");
+        return;
+    };
+    let (s, dir) = tmp_session("modelverify", "native-verify");
+    let agent = fake_agent_model_verify(&dir);
+    let cmd = vec![py, agent.display().to_string()];
+    let ok = s
+        .spawn_agent(
+            &cmd,
+            &Default::default(),
+            Some("native-verify".into()),
+            true,
+            json!([]),
+            None,
+            SpawnHints::default(),
+        )
+        .await
+        .unwrap();
+    assert!(ok && s.is_alive());
+    s.set_model("wanted-x").await.unwrap();
+    // L'annonce de vérification arrive en notification — laisser le
+    // reader la digérer avant d'affirmer.
+    tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+    assert_eq!(s.meta_snapshot().model.as_deref(), Some("reported-y"));
+    let texts = script_texts(&dir);
+    assert!(
+        texts
+            .iter()
+            .any(|t| t.contains("requested — agent reports")),
+        "config_mismatch sysline missing: {texts:?}"
+    );
+    s.kill().await;
+    let _ = std::fs::remove_dir_all(&dir);
+}

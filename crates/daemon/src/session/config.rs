@@ -233,8 +233,13 @@ impl Session {
                         // (rejeu drain/apply) — la barrière « park » est
                         // déjà passée en amont.
                         match self.set_config_option_live("model", &v, true).await {
-                            Ok(()) => {
-                                self.emit_model_applied(&v, wanted);
+                            Ok(rep) => {
+                                // #471 — la configOptions de la réponse
+                                // fait foi : clamp/fallback rapporté →
+                                // le compte-rendu porte le rapporté,
+                                // pas la demande.
+                                let applied = rep.unwrap_or_else(|| v.clone());
+                                self.emit_model_applied(&applied, wanted);
                                 return Ok(());
                             }
                             Err(e) => {
@@ -265,7 +270,7 @@ impl Session {
                 }
             }
         };
-        self.send_set_model(&model, wanted).await
+        self.send_set_model(&model, wanted).await.map(|_| ())
     }
 
     /// Envoi `session/set_model` d'une valeur déjà résolue, avec repli
@@ -275,11 +280,22 @@ impl Session {
     /// résolus). Une erreur backend (modèle refusé, auth expirée,
     /// validation impossible) est propagée avec sa cause : le repli
     /// /model n'est tenté que sur method-not-found.
-    async fn send_set_model(&self, model: &str, wanted: &str) -> Result<()> {
+    /// `session/set_model` n'a pas de read-back : la valeur retenue
+    /// sera vérifiée par la prochaine annonce configOptions
+    /// (`arm_config_verify`, #471) ou signalée incertaine à
+    /// l'échéance. Retourne la valeur rapportée quand le canal la
+    /// fournit (None ici — session/set_model ne renvoie rien).
+    async fn send_set_model(&self, model: &str, wanted: &str) -> Result<Option<String>> {
         let sid = self
             .meta_snapshot()
             .native_session_id
             .context("no native session id")?;
+        // #471 — une config_option_update ingérée PENDANT le RPC peut
+        // déjà porter le compte-rendu post-application : config_gen
+        // borne la fenêtre, son current_value « model » fait foi sur
+        // la demande (même règle que la configOptions de réponse de
+        // session/set_config_option).
+        let gen0 = self.config_gen.load(Ordering::SeqCst);
         match self
             .acp_request(
                 "session/set_model",
@@ -288,13 +304,36 @@ impl Session {
             .await
         {
             Ok(_) => {
+                let reported = if self.config_gen.load(Ordering::SeqCst) != gen0 {
+                    self.meta
+                        .lock()
+                        .unwrap()
+                        .config_options
+                        .iter()
+                        .find(|o| o.id == "model" || o.category == "model")
+                        .map(|o| o.current_value.clone())
+                } else {
+                    None
+                };
+                let effective = reported.clone().unwrap_or_else(|| model.to_string());
                 let mut m = self.meta.lock().unwrap();
-                m.model = Some(model.into());
+                m.model = Some(effective.clone());
                 m.model_source = Some("announced".into());
                 drop(m);
                 self.save_meta();
                 self.note_config_timeline();
-                self.emit_model_applied(model, wanted);
+                match &reported {
+                    // Annonce fraîche pendant le RPC : vérification
+                    // soldée sur-le-champ, meta alignée sur le rapporté.
+                    Some(r) if r != model => {
+                        self.note_config_divergence("model", model, r);
+                    }
+                    Some(_) => {}
+                    // Pas de compte-rendu : la prochaine annonce
+                    // configOptions (ou son absence) tranche.
+                    None => self.arm_config_verify("model", model),
+                }
+                self.emit_model_applied(&effective, wanted);
                 // Action explicite de réparation : un changement de
                 // modèle lève la retenue d'erreur (kind model/auth —
                 // c'est précisément le geste attendu pour débloquer).
@@ -304,7 +343,7 @@ impl Session {
                     self.spawn_drain();
                 }
                 self.config_rejected.lock().unwrap().remove("model");
-                Ok(())
+                Ok(reported)
             }
             Err(e) => {
                 let msg = format!("{e:#}").to_lowercase();
@@ -324,6 +363,7 @@ impl Session {
                     .await
                     .map(|_| {
                         self.config_rejected.lock().unwrap().remove("model");
+                        None
                     })
             }
         }
@@ -867,19 +907,25 @@ impl Session {
             self.emit(EventKind::ConfigOptions { options: opts });
             return Ok(());
         }
-        self.set_config_option_live(config_id, value, report).await
+        self.set_config_option_live(config_id, value, report)
+            .await
+            .map(|_| ())
     }
 
     /// Corps live de `set_config_option` (garde-fou de résolution +
     /// push) — voir `set_mode_live` : les rejeux internes et
     /// `set_model_live` l'appellent pendant que `spawning` est vrai,
     /// la barrière « park » est passée en amont.
+    /// Retourne la `current_value` rapportée par l'agent pour cette
+    /// clé quand sa réponse joint les configOptions (None sinon —
+    /// #471 : la valeur demandée n'est pas nécessairement celle
+    /// retenue).
     pub(super) async fn set_config_option_live(
         &self,
         config_id: &str,
         value: &str,
         report: bool,
-    ) -> Result<()> {
+    ) -> Result<Option<String>> {
         // Garde-fou : si le configId est annoncé dans config_options avec
         // une liste, la valeur est résolue contre elle (exact, casse,
         // préfixe univoque) — jamais de valeur absente de la liste envoyée
@@ -941,7 +987,7 @@ impl Session {
         let value = value.as_str();
         let known: Vec<String> = known.into_iter().map(|(v, _)| v).collect();
         match self.push_config_option(config_id, value).await {
-            Ok(()) => Ok(()),
+            Ok(r) => Ok(r),
             Err(e) => {
                 let hint = if known.is_empty() {
                     String::new()
@@ -969,7 +1015,12 @@ impl Session {
     /// Error émis — l'appelant choisit sa forme de compte-rendu (Error
     /// détaillé pour l'action utilisateur, warn discret pour la
     /// ré-affirmation de respawn).
-    async fn push_config_option(&self, config_id: &str, value: &str) -> Result<()> {
+    /// Retourne la `current_value` rapportée par l'agent pour cette
+    /// clé quand la réponse joint les configOptions (#471) : la
+    /// valeur demandée n'est pas nécessairement celle retenue —
+    /// clamp/fallback provider → meta et compte-rendu suivent le
+    /// rapporté, et la divergence est signalée (`config_mismatch`).
+    async fn push_config_option(&self, config_id: &str, value: &str) -> Result<Option<String>> {
         // L'agent a déjà répondu « method not found » à cette méthode
         // (claude-code-acp n'implémente pas session/set_config_option) :
         // soldé localement — les appelants rejouent par les setters
@@ -1021,6 +1072,20 @@ impl Session {
         if has_fresh {
             self.config_gen.fetch_add(1, Ordering::SeqCst);
         }
+        // #471 — vérité rapportée : quand la réponse joint les
+        // configOptions, le `current_value` de CETTE clé est la valeur
+        // réellement retenue (le RPC peut réussir tout en clamppant ou
+        // substituant). Lu avant que `fresh` ne soit déplacé dans meta.
+        let reported = fresh
+            .iter()
+            .find(|o| o.id == config_id || o.category == config_id)
+            .map(|o| o.current_value.clone());
+        // Valeur effective pour les champs canoniques meta : la
+        // rapportée quand elle existe, la demandée sinon (optimiste —
+        // `arm_config_verify` tranchera à la prochaine annonce ou
+        // signalera l'incertitude). `desired_config` garde `value` :
+        // c'est l'intention à rejouer, pas l'état.
+        let effective = reported.clone().unwrap_or_else(|| value.to_string());
         // Sync la méta tout de suite — l'agent renverra sans doute un
         // config_option_update, mais l'UI doit rester cohérente même
         // s'il n'en envoie pas.
@@ -1042,7 +1107,7 @@ impl Session {
                         _ => {}
                     }
                 }
-                m.config_options = fresh;
+                m.config_options = fresh.clone();
                 // Realignement catalogue (même règle qu'au handshake et
                 // dans le handler ConfigOptions) : current_value
                 // rapporté = valeur clampée — remettre l'uid catalogue
@@ -1060,16 +1125,16 @@ impl Session {
             // (« model ») — les deux comptent pour meta.model/source.
             let modelish = config_is_model(&m, config_id);
             match config_id {
-                "mode" => m.mode = Some(value.into()),
+                "mode" => m.mode = Some(effective.clone()),
                 "model" => {
-                    m.model = Some(value.into());
+                    m.model = Some(effective.clone());
                     m.model_source = Some("announced".into());
                 }
                 // Sticky : rejoué à chaque spawn — un session/load qui
                 // restaure la valeur persistée côté agent ne doit pas
                 // perdre la condition (thought_level…).
                 _ if modelish => {
-                    m.model = Some(value.into());
+                    m.model = Some(effective.clone());
                     m.model_source = Some("announced".into());
                 }
                 _ => {
@@ -1100,7 +1165,177 @@ impl Session {
             self.spawn_drain();
         }
         self.config_rejected.lock().unwrap().remove(config_id);
-        Ok(())
+        // #471 — vérification post-application : la valeur rapportée
+        // par les configOptions de la réponse fait foi ; à défaut la
+        // prochaine annonce tranchera (config_verify) ou l'échéance
+        // signalera l'incertitude. L'annonce fraîche résout aussi les
+        // autres vérifications armées.
+        match &reported {
+            Some(r) if r.as_str() == value => {
+                self.config_verify.lock().unwrap().remove(config_id);
+            }
+            Some(r) => {
+                self.config_verify.lock().unwrap().remove(config_id);
+                self.note_config_divergence(config_id, value, r);
+            }
+            None => self.arm_config_verify(config_id, value),
+        }
+        if has_fresh {
+            self.check_config_verify(&fresh);
+        }
+        Ok(reported)
+    }
+
+    /// #471 — divergence demandée/rapportée : l'agent a accepté la
+    /// valeur mais rapporte une autre `current_value` (clamp, fallback
+    /// provider). Sysline honnête, dédupliquée par
+    /// (clé, demandée, rapportée) — le même écart rejoué à chaque
+    /// spawn via desired_config ne réémet pas. Source catalogue
+    /// exclue : ses current_value sont des clamps assumés du
+    /// side-channel, pas des substitutions à signaler.
+    fn note_config_divergence(&self, config_id: &str, want: &str, got: &str) {
+        if self.is_model_config_id(config_id)
+            && self.meta.lock().unwrap().model_source.as_deref() == Some("catalogue")
+        {
+            return;
+        }
+        let key = format!("{config_id}|{want}|{got}");
+        if !self.config_mismatch_seen.lock().unwrap().insert(key) {
+            return;
+        }
+        self.emit(EventKind::sys(
+            "config_mismatch",
+            serde_json::json!({ "id": config_id, "want": want, "got": got }),
+            format!("{config_id} «{want}» requested — agent reports «{got}»"),
+        ));
+    }
+
+    /// #471 — vérification post-application : le RPC a réussi mais
+    /// rien ne prouve la valeur retenue (réponse sans configOptions,
+    /// ou session/set_model qui n'a pas de read-back). La prochaine
+    /// annonce configOptions tranche via `check_config_verify` ; à
+    /// l'échéance `expire_config_verify` signale l'incertitude au
+    /// lieu de laisser croire à une confirmation. Réservé aux clés
+    /// modèle — seule dont la vérité conditionne l'affichage et le
+    /// spawn — et ignoré en source catalogue (current_value y sont
+    /// des clamps assumés).
+    fn arm_config_verify(&self, config_id: &str, want: &str) {
+        if !self.is_model_config_id(config_id) {
+            return;
+        }
+        if self.meta.lock().unwrap().model_source.as_deref() == Some("catalogue") {
+            return;
+        }
+        let seq = self.config_verify_seq.fetch_add(1, Ordering::SeqCst) + 1;
+        self.config_verify.lock().unwrap().insert(
+            config_id.to_string(),
+            ConfigVerify {
+                want: want.to_string(),
+                seq,
+            },
+        );
+        const VERIFY_TTL: std::time::Duration = std::time::Duration::from_secs(15);
+        if let Some(s) = self.me.upgrade() {
+            let cid = config_id.to_string();
+            let w = want.to_string();
+            tokio::spawn(async move {
+                tokio::time::sleep(VERIFY_TTL).await;
+                s.expire_config_verify(&cid, seq, &w);
+            });
+        }
+    }
+
+    /// Échéance d'une vérification post-application (#471) : la
+    /// valeur demandée n'a jamais été confirmée ni contredite par une
+    /// annonce configOptions. Encore due (pending/desired à la même
+    /// valeur) → la tentative à venir ré-armera sa propre vérification,
+    /// rien à signaler. Agent sans aucun canal configOptions → rien à
+    /// vérifier non plus (l'absence de reporting est structurelle).
+    /// Sinon : sysline d'incertitude — la valeur demandée reste
+    /// affichée mais son application n'est pas prouvée.
+    fn expire_config_verify(&self, config_id: &str, seq: u64, want: &str) {
+        let armed = {
+            let mut v = self.config_verify.lock().unwrap();
+            match v.get(config_id) {
+                Some(e) if e.seq == seq => v.remove(config_id).is_some(),
+                _ => false,
+            }
+        };
+        if !armed {
+            return;
+        }
+        {
+            let m = self.meta.lock().unwrap();
+            if m.pending_config.contains_key(config_id)
+                || m.desired_config.get(config_id).map(String::as_str) == Some(want)
+            {
+                return;
+            }
+            if m.config_options.is_empty() {
+                return;
+            }
+        }
+        self.emit(EventKind::sys(
+            "config_unverified",
+            serde_json::json!({ "id": config_id, "want": want }),
+            format!("{config_id} «{want}» applied — agent reports no current value to verify"),
+        ));
+    }
+
+    /// #471 — une annonce configOptions fraîche (handshake,
+    /// config_option_update, réponse set_config_option) départage la
+    /// valeur demandée de la valeur réellement rapportée pour chaque
+    /// vérification armée. Clé couverte = soldée : `current_value`
+    /// identique à la demande = confirmation silencieuse ; écart =
+    /// sysline `config_mismatch` (meta déjà alignée sur le rapporté
+    /// par les handlers d'annonce). Clé encore due (pending/desired à
+    /// la même valeur) : son application est en file — le compte-rendu
+    /// appartiendra à sa propre tentative, pas de verdict prématuré.
+    pub(super) fn check_config_verify(&self, options: &[proto::ConfigOption]) {
+        let armed: Vec<(String, String, u64)> = {
+            let v = self.config_verify.lock().unwrap();
+            v.iter()
+                .map(|(k, e)| (k.clone(), e.want.clone(), e.seq))
+                .collect()
+        };
+        if armed.is_empty() {
+            return;
+        }
+        let due: std::collections::HashSet<String> = {
+            let m = self.meta.lock().unwrap();
+            armed
+                .iter()
+                .filter(|(k, w, _)| {
+                    // pending = demande brute encore en file (spawn en
+                    // cours) — sa propre tentative ré-armera ; desired =
+                    // intention collante à la même valeur résolue.
+                    m.pending_config.contains_key(k)
+                        || m.desired_config.get(k).map(String::as_str) == Some(w.as_str())
+                })
+                .map(|(k, _, _)| k.clone())
+                .collect()
+        };
+        for (k, want, seq) in armed {
+            if due.contains(&k) {
+                continue;
+            }
+            let Some(o) = options.iter().find(|o| o.id == k || o.category == k) else {
+                continue;
+            };
+            // Soldée — retire seulement si la même génération est
+            // encore armée (un ré-armement concurrent garde sa
+            // propre échéance).
+            {
+                let mut v = self.config_verify.lock().unwrap();
+                if v.get(&k).map(|e| e.seq) == Some(seq) {
+                    v.remove(&k);
+                }
+            }
+            let got = o.current_value.clone();
+            if got != want {
+                self.note_config_divergence(&k, &want, &got);
+            }
+        }
     }
 
     /// Re-pousse les conditions PAR-MODÈLE (`desired_config` + reliquats

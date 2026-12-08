@@ -19,7 +19,7 @@ import { t } from "../i18n";
 import { icon, type IconName } from "../ui/icons";
 import type { SessionMeta } from "../core/types";
 import { sessionBypass } from "./bypass";
-import { joinModel } from "./modelbar";
+import { sessionConfigParts } from "./modelbar";
 import { renderOptsMirror } from "./opts-mirror";
 
 export interface ChatHeadDeps {
@@ -222,20 +222,11 @@ function optsSig(): string {
 }
 
 /** Libellé « agent · modèle(+effort) » du bouton résumé — même source
- *  que le sous-titre de la barre session mobile. */
+ *  que le sous-titre de la barre session mobile (modelbar). */
 function optsSummary(): string {
   const s = app.current;
   if (!s) return "";
-  const parts = [s.agent];
-  const ms = $("model-select") as HTMLSelectElement;
-  const es = $("effort-select") as HTMLSelectElement;
-  const mf = $("model-free") as HTMLInputElement;
-  if (!ms.hidden && ms.value === "__fusion") parts.push(s.model ?? "");
-  else if (!ms.hidden && ms.value)
-    parts.push(!es.hidden && es.value ? joinModel(ms.value, es.value) : ms.value);
-  else if (!mf.hidden && mf.value) parts.push(mf.value);
-  else if (s.model) parts.push(s.model);
-  return parts.filter(Boolean).join(" · ");
+  return sessionConfigParts(s).join(" · ");
 }
 
 /** Resynchronise les contrôles du header depuis app.current + le DOM
