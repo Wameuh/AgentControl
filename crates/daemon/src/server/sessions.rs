@@ -2407,6 +2407,7 @@ fn session_meta_json(m: &SessionMeta, s: &Arc<Session>) -> Result<Value> {
 /// 2. filet générique `fit_json_budget` : toute chaîne restante est
 ///    tronquée avec marqueur '…' ; si même le plancher ne tient pas,
 ///    l'event est remplacé par un marqueur `error` borné.
+///
 /// `SINGLE_EVENT_BYTES` < budget page (48 Kio) pour qu'un event seul
 /// tienne toujours dans la frame avec l'enveloppe.
 fn cap_events(dir: &std::path::Path, events: Vec<proto::Event>) -> Vec<proto::Event> {
