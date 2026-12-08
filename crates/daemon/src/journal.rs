@@ -487,9 +487,32 @@ impl Journal {
 
 /// Écrit (append) un blob de sortie volumineux. Retourne le nom relatif.
 pub fn write_blob(dir: &Path, name: &str, data: &[u8]) -> Result<String> {
+    let (path, rel) = blob_path(dir, name);
+    std::fs::create_dir_all(path.parent().unwrap_or(dir))?;
+    let mut f = OpenOptions::new().create(true).append(true).open(&path)?;
+    f.write_all(data)?;
+    Ok(rel)
+}
+
+/// `write_blob` idempotent : si le fichier existe déjà, le contenu
+/// est supposé identique et rien n'est réécrit — `write_blob` fait de
+/// l'append, donc externaliser le MÊME event à chaque lecture d'une
+/// page `events` dupliquerait le blob et fausserait `total_size`
+/// (`read_blob`) (#465).
+pub fn write_blob_once(dir: &Path, name: &str, data: &[u8]) -> Result<String> {
+    let (path, rel) = blob_path(dir, name);
+    if !path.exists() {
+        std::fs::create_dir_all(path.parent().unwrap_or(dir))?;
+        let mut f = OpenOptions::new().create(true).append(true).open(&path)?;
+        f.write_all(data)?;
+    }
+    Ok(rel)
+}
+
+/// Chemin absolu + nom relatif sanitizé d'un blob (pas de traversal :
+/// alphanum + `-_.`, le reste → '_').
+fn blob_path(dir: &Path, name: &str) -> (PathBuf, String) {
     let bdir = dir.join("blobs");
-    std::fs::create_dir_all(&bdir)?;
-    // Sanitize : pas de traversal
     let safe: String = name
         .chars()
         .map(|c| {
@@ -500,10 +523,7 @@ pub fn write_blob(dir: &Path, name: &str, data: &[u8]) -> Result<String> {
             }
         })
         .collect();
-    let path = bdir.join(&safe);
-    let mut f = OpenOptions::new().create(true).append(true).open(&path)?;
-    f.write_all(data)?;
-    Ok(format!("blobs/{safe}"))
+    (bdir.join(&safe), format!("blobs/{safe}"))
 }
 
 /// Lit une tranche de blob [offset, offset+limit). Retourne (data, total_size).

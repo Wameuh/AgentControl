@@ -1181,3 +1181,464 @@ async fn queue_trunc_flag_and_get_pages() {
         .expect("serve_conn task")
         .unwrap();
 }
+
+/// Méta de session minimale pour les fixtures events (#465).
+fn test_meta(id: &str) -> proto::SessionMeta {
+    proto::SessionMeta {
+        id: id.into(),
+        agent: "test".into(),
+        title: id.into(),
+        cwd: "/tmp".into(),
+        reported_cwd: None,
+        created_at: proto::now_iso(),
+        native_session_id: None,
+        mode: None,
+        model: None,
+        model_source: None,
+        model_override_sid: None,
+        supports_load: None,
+        available_modes: vec![],
+        available_commands: vec![],
+        available_models: vec![],
+        advisor: None,
+        advisor_models: vec![],
+        config_options: vec![],
+        pending_config: Default::default(),
+        desired_config: Default::default(),
+        state: "idle".into(),
+        group: None,
+        spawned_by: None,
+        origin: None,
+        context_used: None,
+        context_size: None,
+        last_error: None,
+        wait: None,
+        state_since: None,
+    }
+}
+
+/// #465 (acceptance) : un SEUL event historique avec `diff` inline
+/// >100 Kio — le cas réel des journaux d'avant l'externalisation #302
+/// (~107 Ko observés) — ne doit plus faire sauter la frame `events`.
+/// Le diff part en blob à la LECTURE (diff_blob/diff_size + extrait),
+/// `get_blob` ressert le contenu intégral, et la réponse tient sous
+/// MAX_FRAME_BYTES malgré le `bound_events_page` « au moins un event ».
+#[tokio::test]
+#[allow(unused_assignments)]
+async fn events_giant_inline_diff_bounded() {
+    let d = daemon_test("evcap").await;
+    let dir = crate::session::Session::create_dir(&d.root, &test_meta("s-ev")).unwrap();
+    let s = crate::session::Session::open(dir, &d.compact, std::sync::Arc::clone(&d.caps)).unwrap();
+    // Fixture obligatoire : diff inline >100 Kio journalisé tel quel
+    // (ligne JSONL ~111 Ko comme les journaux de novembre).
+    let giant = format!("{}{}", "d".repeat(60 * 1024), "é".repeat(60 * 1024));
+    assert!(
+        giant.len() > 110 * 1024,
+        "fixture >110 Kio : {}",
+        giant.len()
+    );
+    s.journal
+        .append(proto::EventKind::ToolCallUpdate {
+            call_id: "c-giant".into(),
+            status: proto::ToolStatus::Done,
+            excerpt: None,
+            blob: None,
+            size: None,
+            diff: Some(giant.clone()),
+            diff_blob: None,
+            diff_size: None,
+        })
+        .unwrap();
+    s.journal
+        .append(proto::EventKind::AgentText {
+            text: "après le géant".into(),
+        })
+        .unwrap();
+    d.sessions.write().await.insert("s-ev".into(), s);
+
+    let (client, server) = tokio::io::duplex(4 * 1024 * 1024);
+    let mut serve = {
+        let d = Arc::clone(&d);
+        tokio::spawn(async move {
+            d.serve_conn(server, "unix#evcap", None, super::conn_meta())
+                .await
+        })
+    };
+    let (rd, mut wr) = tokio::io::split(client);
+    let mut rd = BufReader::new(rd);
+    let mut next_id = 1u64;
+    macro_rules! call {
+        ($body:expr) => {{
+            let id = next_id;
+            next_id += 1;
+            rpc_call(&mut rd, &mut wr, &mut serve, id, $body).await
+        }};
+    }
+
+    let (elen, ev) = call!(r#""req":"events","session":"s-ev""#);
+    assert_eq!(ev["ok"], true, "{ev}");
+    assert!(
+        elen <= proto::MAX_FRAME_BYTES + 64,
+        "events avec un event >110 Kio = {elen} o"
+    );
+    let events = ev["result"]["events"].as_array().unwrap();
+    assert_eq!(events.len(), 2, "{events:?}");
+    let e0 = &events[0];
+    assert_eq!(e0["type"], "tool_call_update", "{e0}");
+    // Diff externalisé à la lecture : extrait borné + blob + taille.
+    let blob = e0["diff_blob"].as_str().expect("diff_blob");
+    assert!(blob.starts_with("blobs/ev1-c-giant"), "{blob}");
+    assert_eq!(e0["diff_size"].as_u64().unwrap() as usize, giant.len());
+    let excerpt = e0["diff"].as_str().unwrap();
+    assert!(excerpt.len() < 8 * 1024, "extrait = {} o", excerpt.len());
+    assert!(excerpt.starts_with("ddd"), "{excerpt:.40}");
+    // Le second event passe intact.
+    assert_eq!(events[1]["type"], "agent_text", "{events:?}");
+
+    // Récupération à la demande : get_blob pagine le diff intégral
+    // (data = texte, size = octets lus, total = taille blob).
+    let mut got = String::new();
+    let mut boff = 0u64;
+    let mut total = 0u64;
+    for _ in 0..16 {
+        let body = format!(
+            r#""req":"get_blob","session":"s-ev","blob":"{blob}","offset":{boff},"limit":65536"#
+        );
+        let (blen, b) = call!(&body);
+        assert_eq!(b["ok"], true, "{b}");
+        assert!(blen <= proto::MAX_FRAME_BYTES + 64, "get_blob = {blen} o");
+        let r = &b["result"];
+        total = r["total"].as_u64().unwrap();
+        let chunk = r["data"].as_str().unwrap();
+        let n = r["size"].as_u64().unwrap() as usize;
+        got.push_str(chunk);
+        if n == 0 || (boff as usize) + n >= total as usize {
+            break;
+        }
+        boff += n as u64;
+    }
+    assert_eq!(total as usize, giant.len(), "taille blob ≠ diff");
+    assert_eq!(got, giant, "blob ≠ diff journalisé");
+
+    // Relecture (2e page events) : write_blob_once n'empile pas de
+    // doublon — taille blob stable.
+    let (_, ev2) = call!(r#""req":"events","session":"s-ev""#);
+    assert_eq!(ev2["ok"], true, "{ev2}");
+    let (_, b2) = call!(&format!(
+        r#""req":"get_blob","session":"s-ev","blob":"{blob}","offset":0,"limit":16"#
+    ));
+    assert_eq!(
+        b2["result"]["total"].as_u64().unwrap() as usize,
+        giant.len(),
+        "blob dupliqué par une relecture ?"
+    );
+
+    drop(wr);
+    drop(rd);
+    tokio::time::timeout(std::time::Duration::from_secs(5), serve)
+        .await
+        .expect("serve_conn stuck")
+        .expect("serve_conn task")
+        .unwrap();
+}
+
+/// #465 (acceptance) : `component_info` proto ≥ COMPONENTS_LITE est
+/// borné par construction même avec un catalogue de choix large +
+/// enums à usage unique + descriptions longues — les `choice_sets`
+/// volumineuses deviennent `{external, key, total}` et
+/// `component_choices` les sert par pages. Proto 3 : forme #429
+/// (factorisation seule) inchangée.
+#[tokio::test]
+#[allow(unused_assignments)]
+async fn component_info_lite_bounded_and_choices_paged() {
+    let d = daemon_test("complite").await;
+    // Fixture « pire cas » : 4 enums dupliqués (factorisés #429) + 1
+    // enum à usage unique de 800 choix (~30 Kio — non factorisé avant
+    // ce fix) + descriptions longues + ~60 params de schéma.
+    let choices: Vec<String> = (0..800)
+        .map(|i| format!("model-family-{i}-{}", "x".repeat(20)))
+        .collect();
+    let labels: Vec<String> = (0..800).map(|i| format!("Modèle {i}")).collect();
+    let shared_param = |key: &str| proto::ParamSpec {
+        key: key.into(),
+        label: key.into(),
+        description: Some("d".repeat(2_000)),
+        required: false,
+        kind: proto::ParamKind::Enum,
+        default: None,
+        secret: false,
+        validation: None,
+        choices: choices[..400].to_vec(),
+        choice_labels: labels[..400].to_vec(),
+        open_enum: false,
+        group: None,
+        choice_set: None,
+    };
+    let unique_param = proto::ParamSpec {
+        key: "unique_enum".into(),
+        label: "unique".into(),
+        description: None,
+        required: false,
+        kind: proto::ParamKind::Enum,
+        default: None,
+        secret: false,
+        validation: None,
+        choices: choices.clone(),
+        choice_labels: labels.clone(),
+        open_enum: false,
+        group: None,
+        choice_set: None,
+    };
+    let mut schema: Vec<proto::ParamSpec> = vec![
+        shared_param("a"),
+        shared_param("b"),
+        shared_param("c"),
+        unique_param,
+    ];
+    for i in 0..60 {
+        schema.push(proto::ParamSpec {
+            key: format!("p{i}"),
+            label: format!("p{i}"),
+            description: Some("desc ".repeat(60)),
+            required: false,
+            kind: proto::ParamKind::String,
+            default: None,
+            secret: false,
+            validation: None,
+            choices: vec![],
+            choice_labels: vec![],
+            open_enum: false,
+            group: None,
+            choice_set: None,
+        });
+    }
+    let spec = proto::ComponentSpec {
+        name: "lite-comp".into(),
+        kind: proto::ComponentKind::External,
+        command: vec![],
+        version_argv: None,
+        min_version: None,
+        env: Default::default(),
+        cwd: None,
+        autostart: false,
+        restart: proto::RestartPolicy::OnFailure,
+        restart_sec: 5,
+        healthcheck: proto::Healthcheck::None,
+        description: Some("spec volontairement grasse".into()),
+        queries: Default::default(),
+        catalog: None,
+        params_schema: schema,
+        params: Default::default(),
+        render: None,
+        view_dir: None,
+    };
+    d.components
+        .clone()
+        .upsert("lite-comp", spec)
+        .await
+        .expect("upsert lite-comp");
+
+    let (client, server) = tokio::io::duplex(4 * 1024 * 1024);
+    let mut serve = {
+        let d = Arc::clone(&d);
+        tokio::spawn(async move {
+            d.serve_conn(server, "unix#complite", None, super::conn_meta())
+                .await
+        })
+    };
+    let (rd, mut wr) = tokio::io::split(client);
+    let mut rd = BufReader::new(rd);
+    let mut next_id = 1u64;
+    macro_rules! call {
+        ($body:expr) => {{
+            let id = next_id;
+            next_id += 1;
+            rpc_call(&mut rd, &mut wr, &mut serve, id, $body).await
+        }};
+    }
+
+    // Proto 3 (factorisation #429 seule) : forme complète — peut
+    // dépasser le cap strict → erreur bornée, jamais de frame géante.
+    let (_, info3) =
+        call!(r#""req":"component_info","name":"lite-comp","client":{"kind":"t","proto":3}"#);
+    // (accepté ou refusé borné — les deux sont cap-safe ; on ne fige
+    // pas le verdict, la forme proto 3 est couverte par le test #429.)
+    let _ = info3;
+
+    // Proto 4 : borné par construction.
+    let (ilen, info) =
+        call!(r#""req":"component_info","name":"lite-comp","client":{"kind":"t","proto":4}"#);
+    assert_eq!(info["ok"], true, "{info}");
+    assert!(
+        ilen <= proto::MAX_FRAME_BYTES + 64,
+        "component_info lite = {ilen} o"
+    );
+    let sets = info["result"]["choice_sets"]
+        .as_object()
+        .expect("choice_sets");
+    // Tous les enums (dupliqués ET unique) sont factorisés en lite ;
+    // les volumineux sont externalisés avec leur clé de param.
+    let external: Vec<_> = sets
+        .values()
+        .filter(|s| s["external"].as_bool().unwrap_or(false))
+        .collect();
+    assert!(!external.is_empty(), "aucun set externalisé : {sets:?}");
+    for s in &external {
+        assert!(s["key"].as_str().is_some_and(|k| !k.is_empty()), "{s}");
+        assert!(s["total"].as_u64().unwrap_or(0) > 0, "{s}");
+    }
+    // La spec reste présente (le cœur + schéma léger sont conservés).
+    assert!(info["result"]["spec"].is_object(), "{info}");
+
+    // component_choices : sert le jeu externalisé par pages.
+    let (clen, c0) =
+        call!(r#""req":"component_choices","name":"lite-comp","key":"unique_enum","limit":100"#);
+    assert_eq!(c0["ok"], true, "{c0}");
+    assert!(clen <= proto::MAX_FRAME_BYTES + 64, "choices = {clen} o");
+    assert_eq!(c0["result"]["choices"].as_array().unwrap().len(), 100);
+    assert_eq!(c0["result"]["total"].as_u64().unwrap(), 800);
+    assert!(c0["result"]["next_offset"].as_u64().is_some(), "{c0}");
+    // Toutes les pages → 800 choix intégraux, sans trou.
+    let mut got = c0["result"]["choices"].as_array().unwrap().clone();
+    let mut off = c0["result"]["next_offset"].as_u64();
+    while let Some(o) = off {
+        let body = format!(
+            r#""req":"component_choices","name":"lite-comp","key":"unique_enum","offset":{o},"limit":500"#
+        );
+        let (_, page) = call!(&body);
+        assert_eq!(page["ok"], true, "{page}");
+        got.extend(page["result"]["choices"].as_array().unwrap().clone());
+        off = page["result"]["next_offset"].as_u64();
+    }
+    assert_eq!(got.len(), 800, "pages incomplètes");
+    assert_eq!(got[0], "model-family-0-xxxxxxxxxxxxxxxxxxxx");
+    assert_eq!(got[799], format!("model-family-799-{}", "x".repeat(20)));
+    // Un set partagé (clé « a ») résout la même liste.
+    let (_, ca) = call!(r#""req":"component_choices","name":"lite-comp","key":"a","limit":10"#);
+    assert_eq!(ca["ok"], true, "{ca}");
+    assert_eq!(ca["result"]["total"].as_u64().unwrap(), 400);
+
+    drop(wr);
+    drop(rd);
+    tokio::time::timeout(std::time::Duration::from_secs(5), serve)
+        .await
+        .expect("serve_conn stuck")
+        .expect("serve_conn task")
+        .unwrap();
+}
+
+/// #465 (acceptance) : `model_catalog` proto ≥ COMPONENTS_LITE est
+/// paginé — un catalogue synthétique de 1500 modèles (>64 Kio en
+/// forme plate) se lit par pages `offset`/`next_offset`/`total`,
+/// chaque frame sous MAX_FRAME_BYTES. Proto 3 : forme plate — la
+/// garde Outbox la refuse bornée si elle dépasse (cap-safe).
+#[tokio::test]
+#[allow(unused_assignments)]
+async fn model_catalog_paginated() {
+    let d = daemon_test("catpage").await;
+    // Sonde catalogue : script qui émet 1500 lignes modèle au format
+    // « <uid>  <label> » indenté (parse_catalog).
+    let dir = d.root.join("catbin");
+    std::fs::create_dir_all(&dir).unwrap();
+    let script = dir.join("models.sh");
+    let mut body = String::from("#!/bin/sh\n");
+    for i in 0..1500 {
+        body.push_str(&format!(
+            " echo ' model-{i}-{}  Label {i}'\n",
+            "y".repeat(30)
+        ));
+    }
+    std::fs::write(&script, body).unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+    }
+    let mut profile = advisor_profile(&[]);
+    profile.name = "catagent".into();
+    profile.catalogue_cmd = Some(script.display().to_string());
+    profile.model_override_cmd = Some("true".into());
+    d.agents.write().await.insert("catagent".into(), profile);
+
+    let (client, server) = tokio::io::duplex(4 * 1024 * 1024);
+    let mut serve = {
+        let d = Arc::clone(&d);
+        tokio::spawn(async move {
+            d.serve_conn(server, "unix#catpage", None, super::conn_meta())
+                .await
+        })
+    };
+    let (rd, mut wr) = tokio::io::split(client);
+    let mut rd = BufReader::new(rd);
+    let mut next_id = 1u64;
+    macro_rules! call {
+        ($body:expr) => {{
+            let id = next_id;
+            next_id += 1;
+            rpc_call(&mut rd, &mut wr, &mut serve, id, $body).await
+        }};
+    }
+
+    // Proto 4 : première page bornée + curseur.
+    let (plen, p0) = call!(
+        r#""req":"model_catalog","agent":"catagent","limit":200,"client":{"kind":"t","proto":4}"#
+    );
+    assert_eq!(p0["ok"], true, "{p0}");
+    assert!(
+        plen <= proto::MAX_FRAME_BYTES + 64,
+        "model_catalog page = {plen} o"
+    );
+    assert_eq!(p0["result"]["total"].as_u64().unwrap(), 1500, "{p0}");
+    let first = p0["result"]["models"].as_array().unwrap();
+    assert!(!first.is_empty());
+    assert!(p0["result"]["next_offset"].as_u64().is_some(), "{p0}");
+
+    // Toutes les pages → 1500 entrées, ordre stable, aucune frame
+    // au-dessus du cap.
+    let mut all: Vec<String> = first
+        .iter()
+        .map(|m| m["value"].as_str().unwrap().to_string())
+        .collect();
+    let mut off = p0["result"]["next_offset"].as_u64();
+    while let Some(o) = off {
+        let body = format!(
+            r#""req":"model_catalog","agent":"catagent","offset":{o},"limit":500,"client":{{"kind":"t","proto":4}}"#
+        );
+        let (l, page) = call!(&body);
+        assert_eq!(page["ok"], true, "{page}");
+        assert!(l <= proto::MAX_FRAME_BYTES + 64, "page = {l} o");
+        all.extend(
+            page["result"]["models"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|m| m["value"].as_str().unwrap().to_string()),
+        );
+        off = page["result"]["next_offset"].as_u64();
+    }
+    assert_eq!(all.len(), 1500, "pages incomplètes");
+    assert_eq!(all[0], format!("model-0-{}", "y".repeat(30)));
+    assert_eq!(all[1499], format!("model-1499-{}", "y".repeat(30)));
+
+    // Proto 3 : forme plate historique — 1500 modèles ≈ >64 Kio →
+    // refus borné par la garde Outbox (cap-safe, pas de frame
+    // géante), jamais de troncature silencieuse.
+    let (_, flat) =
+        call!(r#""req":"model_catalog","agent":"catagent","client":{"kind":"t","proto":3}"#);
+    assert_eq!(flat["ok"], false, "{flat}");
+    assert!(
+        flat["error"]
+            .as_str()
+            .unwrap_or_default()
+            .contains("too large"),
+        "{flat}"
+    );
+
+    drop(wr);
+    drop(rd);
+    tokio::time::timeout(std::time::Duration::from_secs(5), serve)
+        .await
+        .expect("serve_conn stuck")
+        .expect("serve_conn task")
+        .unwrap();
+}

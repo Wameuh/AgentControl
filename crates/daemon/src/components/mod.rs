@@ -349,11 +349,16 @@ impl Components {
     /// Item `ListComponents` pour une spec (toml) ou un internal.
     /// `shared` = proto ≥ CLIENT_PROTO_COMPONENTS : factorisation des
     /// enums dupliqués en `choice_sets` (voir `item_json_opt`).
-    async fn item_of(&self, name: &str, shared: bool) -> Option<Value> {
+    async fn item_of(&self, name: &str, shared: bool, lite: bool) -> Option<Value> {
         if let Some(spec) = self.specs.read().await.get(name).cloned() {
             let st = self.status_of(&spec).await;
-            let mut item =
-                item_json_opt(&render::masked_spec(&spec), &st, "components.toml", shared);
+            let mut item = item_json_opt(
+                &render::masked_spec(&spec),
+                &st,
+                "components.toml",
+                shared,
+                lite,
+            );
             // Vue plugin effective (spec.view_dir ou convention
             // components/<name>/web/) — le client n'affiche le bouton
             // « ouvrir la vue » que si ce flag est vrai.
@@ -437,7 +442,7 @@ impl Components {
                 state: self.orch.component_state(),
                 ..Default::default()
             };
-            let mut item = item_json_opt(&spec, &st, "internal", shared);
+            let mut item = item_json_opt(&spec, &st, "internal", shared, lite);
             item["orchestrator"] = self.orch.status_json();
             return Some(item);
         }
@@ -473,7 +478,7 @@ impl Components {
                 state: ComponentState::Running,
                 ..Default::default()
             };
-            return Some(item_json_opt(&spec, &st, "internal", shared));
+            return Some(item_json_opt(&spec, &st, "internal", shared, lite));
         }
         if name == rq::COMPONENT_NAME {
             // File de revue locale : params_schema/params de la
@@ -512,7 +517,7 @@ impl Components {
                 state: self.rq.component_state(),
                 ..Default::default()
             };
-            let mut item = item_json_opt(&spec, &st, "internal", shared);
+            let mut item = item_json_opt(&spec, &st, "internal", shared, lite);
             item["review_queue"] = self.rq.status_json();
             return Some(item);
         }
@@ -555,7 +560,7 @@ impl Components {
                 state: ComponentState::Running,
                 ..Default::default()
             };
-            return Some(item_json_opt(&spec, &st, "internal", shared));
+            return Some(item_json_opt(&spec, &st, "internal", shared, lite));
         }
         if let Some(i) = INTERNALS.iter().find(|i| i.name == name) {
             let running = self.internal_active(name).await;
@@ -587,7 +592,7 @@ impl Components {
                 },
                 ..Default::default()
             };
-            return Some(item_json_opt(&spec, &st, "internal", shared));
+            return Some(item_json_opt(&spec, &st, "internal", shared, lite));
         }
         None
     }
@@ -697,7 +702,7 @@ impl Components {
             let v = if lean {
                 self.summary_of(&n).await
             } else {
-                self.item_of(&n, false).await
+                self.item_of(&n, false, false).await
             };
             if let Some(v) = v {
                 out.push(v);
@@ -708,10 +713,58 @@ impl Components {
 
     /// Spec + état détaillé (`ComponentInfo`). `shared` : factorisation
     /// `choice_sets` des enums dupliqués (proto ≥ COMPONENTS).
-    pub async fn info(&self, name: &str, shared: bool) -> Result<Value> {
-        self.item_of(name, shared)
+    /// `lite` = proto ≥ CLIENT_PROTO_COMPONENTS_LITE : item borné sous
+    /// le cap de frame — les `choice_sets` volumineuses sont
+    /// externalisées (`external`/`key`/`total`, servies par
+    /// `component_choices`) et les longues chaînes tronquées (#465).
+    pub async fn info(&self, name: &str, shared: bool, lite: bool) -> Result<Value> {
+        self.item_of(name, shared, lite)
             .await
             .with_context(|| format!("unknown component: {name}"))
+    }
+
+    /// Page des choix d'un param `enum` — résout la spec COMPLÈTE en
+    /// rejouant `item_of` non-lite (factorisation `choice_sets`
+    /// reconstruite, internes inclus) puis pagine `choices`/`choice_labels`
+    /// alignées. Un param dont le jeu est factorisé lit
+    /// `choice_sets[choice_set]` ; sinon ses `choices` inline.
+    /// Sert les `choice_sets` marqués `external` par `component_info`
+    /// proto ≥ CLIENT_PROTO_COMPONENTS_LITE (#465).
+    pub async fn choices_of(
+        &self,
+        name: &str,
+        key: &str,
+        offset: Option<u64>,
+        limit: Option<u32>,
+    ) -> Result<Value> {
+        let item = self
+            .item_of(name, true, false)
+            .await
+            .with_context(|| format!("unknown component: {name}"))?;
+        let schema = item
+            .pointer("/spec/params_schema")
+            .and_then(Value::as_array)
+            .context("component has no params_schema")?;
+        let p = schema
+            .iter()
+            .find(|p| p.get("key").and_then(Value::as_str) == Some(key))
+            .with_context(|| format!("unknown param key: {key}"))?;
+        let (choices, labels) = match p.get("choice_set").and_then(Value::as_str) {
+            Some(id) => {
+                let set = item
+                    .pointer(&format!("/choice_sets/{id}"))
+                    .with_context(|| format!("missing choice_set: {id}"))?;
+                (
+                    set.get("choices").cloned().unwrap_or(Value::Null),
+                    set.get("choice_labels").cloned().unwrap_or(Value::Null),
+                )
+            }
+            None => (
+                p.get("choices").cloned().unwrap_or(Value::Null),
+                p.get("choice_labels").cloned().unwrap_or(Value::Null),
+            ),
+        };
+        Ok(page_str_lists(&choices, &labels, offset, limit))
     }
 
     // -------------------------------------------------------------------
@@ -1380,23 +1433,38 @@ fn item_json(spec: &ComponentSpec, st: &ComponentStatus, source: &str) -> Value 
 /// param — le schéma orchestrateur dupliquait ~12 fois les mêmes
 /// listes de modèles/modes (~50 Ko → ~5 Ko). Le client réinjecte les
 /// listes à la lecture ; les vieux proto gardent la forme à plat.
-fn item_json_opt(spec: &ComponentSpec, st: &ComponentStatus, source: &str, shared: bool) -> Value {
+fn item_json_opt(
+    spec: &ComponentSpec,
+    st: &ComponentStatus,
+    source: &str,
+    shared: bool,
+    lite: bool,
+) -> Value {
     if !shared {
         return item_json(spec, st, source);
     }
     let mut s = spec.clone();
-    let sets = share_spec_choices(&mut s);
+    // `lite` (#465) : TOUT enum est factorisé, pas seulement les
+    // dupliqués — un jeu à usage unique mais volumineux doit pouvoir
+    // être externalisé (`external`/`key` → component_choices), sinon
+    // `params_schema` resterait non borné.
+    let sets = share_spec_choices(&mut s, lite);
     let mut item = item_json(&s, st, source);
     if !sets.as_object().is_some_and(|m| m.is_empty()) {
         item["choice_sets"] = sets;
+    }
+    if lite {
+        bound_component_item(&mut item, &s);
     }
     item
 }
 
 /// Remplace les `choices`/`choice_labels` dupliqués (≥2 params à
 /// contenu identique) par des `choice_set` et retourne l'objet
-/// `choice_sets` (vide = rien à factoriser).
-fn share_spec_choices(spec: &mut ComponentSpec) -> Value {
+/// `choice_sets` (vide = rien à factoriser). `all` = proto LITE :
+/// chaque enum non vide est factorisé, même à usage unique — un jeu
+/// volumineux unique doit rester externalisable (#465).
+fn share_spec_choices(spec: &mut ComponentSpec, all: bool) -> Value {
     let mut counts: HashMap<String, usize> = HashMap::new();
     for p in &spec.params_schema {
         if p.choices.is_empty() {
@@ -1412,7 +1480,7 @@ fn share_spec_choices(spec: &mut ComponentSpec) -> Value {
             continue;
         }
         let key = serde_json::to_string(&(&p.choices, &p.choice_labels)).unwrap_or_default();
-        if counts.get(&key).copied().unwrap_or(0) < 2 {
+        if !all && counts.get(&key).copied().unwrap_or(0) < 2 {
             continue;
         }
         let id = match ids.get(&key) {
@@ -1440,6 +1508,132 @@ fn share_spec_choices(spec: &mut ComponentSpec) -> Value {
         p.choice_labels = Vec::new();
     }
     Value::Object(sets)
+}
+
+// -------------------------------------------------------------------
+// Borne `component_info` proto ≥ CLIENT_PROTO_COMPONENTS_LITE (#465)
+// -------------------------------------------------------------------
+
+/// Budget OCTETS de la réponse `component_info` bornée — même marge
+/// que les pages events/catalogues (~44 Kio, enveloppe incluse sous
+/// `proto::MAX_FRAME_BYTES`).
+const INFO_BUDGET: usize = 44 * 1024;
+/// Un `choice_set` inline au-delà de cette taille est externalisé :
+/// ses choix sont resservis à la demande par `component_choices`.
+const SET_INLINE_BYTES: usize = 4 * 1024;
+
+/// Borne `component_info` par construction (#465) : la factorisation
+/// #429 déduplique mais n'empêche pas la croissance (catalogues
+/// dynamiques de modèles/workspaces, descriptions longues, params
+/// nombreux — 89 Ko observés). Étages :
+/// 1. externalisation des `choice_sets` > `SET_INLINE_BYTES` en
+///    `{external, key, total}` — `key` = clé du param déclarant le
+///    jeu (stable ; `component_choices` le résout) ;
+/// 2. `fit_json_budget` sur le reste (sauf `choice_sets`, dont les
+///    valeurs inline ne doivent jamais être tronquées — une valeur
+///    coupée ne matcherait plus le param) ;
+/// 3. si le budget ne tient toujours pas, TOUS les sets restants
+///    passent en marqueurs externes puis nouvelle tentative ;
+/// 4. dernier recours : `spec` retiré — la fiche garde nom/état et
+///    les marqueurs `external` restent résolubles via
+///    `component_choices` (qui reconstruit la spec complète).
+fn bound_component_item(item: &mut Value, spec: &ComponentSpec) {
+    // set_id → clé du premier param l'utilisant (les sets partagés
+    // ont des listes identiques : n'importe quelle clé résout).
+    let mut set_key: HashMap<String, String> = HashMap::new();
+    for p in &spec.params_schema {
+        if let Some(id) = &p.choice_set {
+            set_key.entry(id.clone()).or_insert_with(|| p.key.clone());
+        }
+    }
+    externalize_sets(item, &set_key, SET_INLINE_BYTES);
+    if let Some(fit) = crate::jsonutil::fit_json_budget(item, INFO_BUDGET, &["choice_sets"]) {
+        *item = fit;
+        return;
+    }
+    externalize_sets(item, &set_key, 0);
+    if let Some(fit) = crate::jsonutil::fit_json_budget(item, INFO_BUDGET, &["choice_sets"]) {
+        *item = fit;
+        return;
+    }
+    if let Some(o) = item.as_object_mut() {
+        o.remove("spec");
+    }
+    if let Some(fit) = crate::jsonutil::fit_json_budget(item, INFO_BUDGET, &[]) {
+        *item = fit;
+    }
+}
+
+/// Remplace les `choice_sets` de plus de `threshold` octets
+/// sérialisés par `{external: true, key, total}` — `threshold` 0
+/// externalise tout (un set non vide dépasse toujours 0 octet).
+fn externalize_sets(item: &mut Value, set_key: &HashMap<String, String>, threshold: usize) {
+    let Some(sets) = item.get_mut("choice_sets").and_then(Value::as_object_mut) else {
+        return;
+    };
+    for (id, set) in sets.iter_mut() {
+        let size = serde_json::to_string(set).map(|s| s.len()).unwrap_or(0);
+        if size <= threshold {
+            continue;
+        }
+        let total = set
+            .get("choices")
+            .and_then(Value::as_array)
+            .map(|a| a.len() as u64)
+            .unwrap_or(0);
+        let key = set_key.get(id).cloned().unwrap_or_default();
+        *set = json!({ "external": true, "key": key, "total": total });
+    }
+}
+
+/// Pagination d'une paire `choices`/`choice_labels` (tables JSON de
+/// chaînes) — fenêtre `offset`/`limit` ET budget octets, même contrat
+/// que `catalogue::page_catalog` : {choices, choice_labels,
+/// next_offset, total}. Les labels sont paginés alignés (Null quand
+/// le param n'en déclare pas).
+fn page_str_lists(
+    choices: &Value,
+    labels: &Value,
+    offset: Option<u64>,
+    limit: Option<u32>,
+) -> Value {
+    const PAGE_BYTES: usize = 40 * 1024;
+    const DEFAULT_LIMIT: u64 = 500;
+    const MAX_LIMIT: u64 = 5000;
+    let arr = choices.as_array().cloned().unwrap_or_default();
+    let labs = labels.as_array().cloned().unwrap_or_default();
+    let total = arr.len() as u64;
+    let start = offset.unwrap_or(0).min(total) as usize;
+    let maxn = limit
+        .map(|l| l as u64)
+        .unwrap_or(DEFAULT_LIMIT)
+        .clamp(1, MAX_LIMIT);
+    let mut out_c = Vec::new();
+    let mut out_l = Vec::new();
+    let mut bytes = 0usize;
+    let mut end = start;
+    while end < arr.len() && (end - start) < maxn as usize {
+        let sz = crate::jsonutil::json_str_cost(&arr[end].to_string())
+            + labs
+                .get(end)
+                .map(|l| crate::jsonutil::json_str_cost(&l.to_string()))
+                .unwrap_or(0)
+            + 8;
+        if end > start && bytes + sz > PAGE_BYTES {
+            break;
+        }
+        bytes += sz;
+        out_c.push(arr[end].clone());
+        out_l.push(labs.get(end).cloned().unwrap_or(Value::Null));
+        end += 1;
+    }
+    let next = (end < arr.len()).then_some(end as u64);
+    json!({
+        "choices": out_c,
+        "choice_labels": out_l,
+        "next_offset": next,
+        "total": total,
+    })
 }
 
 pub(crate) fn kind_name(k: ComponentKind) -> &'static str {

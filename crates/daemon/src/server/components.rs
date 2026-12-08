@@ -29,6 +29,10 @@ impl Daemon {
     /// `ComponentInfo{name}` — spec complète + état détaillé.
     /// Proto ≥ COMPONENTS : enums dupliqués factorisés en
     /// `choice_sets` (item.choice_sets + params_schema[].choice_set).
+    /// Proto ≥ COMPONENTS_LITE : item borné sous le cap de frame —
+    /// choice_sets volumineuses externalisées (`external`/`key`/`total`,
+    /// resservies par `component_choices`), longues chaînes tronquées
+    /// (#465).
     pub(super) async fn h_component_info(
         self: &Arc<Self>,
         name: String,
@@ -36,8 +40,24 @@ impl Daemon {
     ) -> Result<Value> {
         self.reload_agent_profiles().await;
         self.reload_forges().await;
-        let shared = proto.unwrap_or(0) >= proto::CLIENT_PROTO_COMPONENTS;
-        self.components.info(&name, shared).await
+        let level = proto.unwrap_or(0);
+        let shared = level >= proto::CLIENT_PROTO_COMPONENTS;
+        let lite = level >= proto::CLIENT_PROTO_COMPONENTS_LITE;
+        self.components.info(&name, shared, lite).await
+    }
+
+    /// `ComponentChoices{name, key, offset?, limit?}` — page des choix
+    /// d'un param `enum` dont le `choice_set` de `component_info`
+    /// proto ≥ COMPONENTS_LITE est marqué `external` (#465) :
+    /// {choices, choice_labels, next_offset, total}.
+    pub(super) async fn h_component_choices(
+        self: &Arc<Self>,
+        name: String,
+        key: String,
+        offset: Option<u64>,
+        limit: Option<u32>,
+    ) -> Result<Value> {
+        self.components.choices_of(&name, &key, offset, limit).await
     }
 
     /// `ComponentStart{name}` → {name, state} — `process` seulement

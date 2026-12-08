@@ -1270,10 +1270,12 @@ fn wire_identity(identity: &ClientIdentity) -> Option<ClientIdentity> {
     }
     let mut i = identity.sanitized();
     // Niveau max de CE code : catalogues élidés + session_catalogs +
-    // list_components allégée / model_costs paginé (#429).
+    // list_components allégée / model_costs paginé (#429) +
+    // component_info bornée (choice_sets externalisés →
+    // component_choices) / model_catalog paginé (#465).
     // Un appelant qui déclare explicitement un niveau moindre (acctl,
     // pont MCP — pas de fusion des catalogues) le conserve.
-    i.proto = Some(i.proto.unwrap_or(proto::CLIENT_PROTO_COMPONENTS));
+    i.proto = Some(i.proto.unwrap_or(proto::CLIENT_PROTO_COMPONENTS_LITE));
     Some(i)
 }
 
@@ -1593,6 +1595,7 @@ fn req_dedupable(name: &str) -> bool {
             | "component_logs"
             | "component_catalog"
             | "component_query"
+            | "component_choices"
             | "forge_list"
             | "pr_list"
             | "pr_list_page"

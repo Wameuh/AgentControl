@@ -134,7 +134,7 @@ fn choice_sets_factorisent_les_enums_dupliques() {
         enum_param("c", &choices, &labels),
         enum_param("d", &other, &[]),
     ];
-    let sets = share_spec_choices(&mut spec);
+    let sets = share_spec_choices(&mut spec, false);
     // Un seul set pour les trois params identiques ; « d » intact.
     assert_eq!(sets.as_object().unwrap().len(), 1);
     assert_eq!(sets["cs0"]["choices"].as_array().unwrap().len(), 60);
@@ -148,7 +148,7 @@ fn choice_sets_factorisent_les_enums_dupliques() {
     // Rien à factoriser → objet vide (item_json_opt n'émet pas la clé).
     let mut solo = base_spec();
     solo.params_schema = vec![enum_param("a", &choices, &labels)];
-    assert!(share_spec_choices(&mut solo)
+    assert!(share_spec_choices(&mut solo, false)
         .as_object()
         .unwrap()
         .is_empty());

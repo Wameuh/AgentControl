@@ -72,6 +72,49 @@ impl CatalogueCache {
     }
 }
 
+/// Page bornée d'un `CatalogList` pour `model_catalog` (proto ≥
+/// CLIENT_PROTO_COMPONENTS_LITE, #465) : fenêtre `offset`/`limit`
+/// dans l'ordre du catalogue SONDÉ (stable tant que le cache vit) ET
+/// budget octets — un catalogue large (1000+ modèles) dépassait le
+/// cap de frame. `next_offset` = rang de la prochaine entrée, null =
+/// fin. Même contrat que `costs::page_costs`.
+pub fn page_catalog(
+    list: &[CatalogEntry],
+    offset: Option<u64>,
+    limit: Option<u32>,
+) -> serde_json::Value {
+    /// Budget OCTETS d'une page — même marge que les pages sessions
+    /// (~44 Kio, enveloppe incluse sous le cap de frame).
+    const PAGE_BYTES: usize = 44 * 1024;
+    const DEFAULT_LIMIT: u64 = 500;
+    const MAX_LIMIT: u64 = 5000;
+    let total = list.len() as u64;
+    let start = offset.unwrap_or(0).min(total) as usize;
+    let maxn = limit
+        .map(|l| l as u64)
+        .unwrap_or(DEFAULT_LIMIT)
+        .clamp(1, MAX_LIMIT);
+    let mut models = Vec::new();
+    let mut bytes = 0usize;
+    let mut end = start;
+    while end < list.len() && (end - start) < maxn as usize {
+        let e = &list[end];
+        let sz = e.value.len() + e.label.len() + 16;
+        if end > start && bytes + sz > PAGE_BYTES {
+            break;
+        }
+        bytes += sz;
+        models.push(serde_json::json!({ "value": e.value, "label": e.label }));
+        end += 1;
+    }
+    let next = (end < list.len()).then_some(end as u64);
+    serde_json::json!({
+        "models": models,
+        "next_offset": next,
+        "total": total,
+    })
+}
+
 /// `catalogue_cmd` est une ligne de commande simple (« devin models
 /// list ») : split whitespace, pas de shell — la config est de
 /// confiance mais rester argv-vec évite toute injection par valeur.

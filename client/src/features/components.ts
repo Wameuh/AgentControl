@@ -599,36 +599,84 @@ export class ComponentsPanel {
    *  formulaire voie des choices normales. */
   private async ensureSpec(it: ComponentItem): Promise<ComponentItem> {
     if (it.spec) {
-      this.resolveChoiceSets(it);
+      await this.resolveChoiceSets(it);
       return it;
     }
     const info = await call<ComponentItem>("component_info", {
       name: it.name,
       conn: this.connParam(),
     });
-    this.resolveChoiceSets(info);
+    await this.resolveChoiceSets(info);
     return info;
   }
 
   /** Réinjecte `choice_sets` dans `spec.params_schema` — un param
    *  `choice_set: "csN"` pioche choices/choice_labels dans
    *  `item.choice_sets.csN` (factorisation des enums dupliqués,
-   *  proto ≥ COMPONENTS). Mutant l'objet reçu. */
-  private resolveChoiceSets(it: ComponentItem) {
+   *  proto ≥ COMPONENTS). Mutant l'objet reçu.
+   *  Proto ≥ COMPONENTS_LITE : un set `{external, key, total}` est
+   *  résolu à la demande via `component_choices` (pages
+   *  offset/limit — #465 ; un catalogue de 1000+ modèles ne tient
+   *  plus dans la frame component_info). */
+  private async resolveChoiceSets(it: ComponentItem) {
     const sets = it.choice_sets;
     const schema = it.spec?.params_schema;
     if (!sets || !schema) return;
+    // Sets externes partagés par plusieurs params : un seul fetch.
+    const extCache = new Map<
+      string,
+      Promise<{ choices: string[]; labels: string[] }>
+    >();
     for (const p of schema) {
       const id = p.choice_set;
       if (!id) continue;
       const set = sets[id];
-      if (set) {
+      if (set?.external) {
+        const key = set.key ?? "";
+        let pr = extCache.get(key);
+        if (!pr) {
+          pr = this.fetchChoices(it.name, key);
+          extCache.set(key, pr);
+        }
+        const { choices, labels } = await pr;
+        p.choices = choices;
+        p.choice_labels = labels;
+      } else if (set) {
         p.choices = set.choices ?? [];
         p.choice_labels = set.choice_labels ?? [];
       }
       delete p.choice_set;
     }
     delete it.choice_sets;
+  }
+
+  /** Toutes les pages `component_choices` d'un param enum —
+   *  accumulate jusqu'à `next_offset: null` (plafond 100 pages :
+   *  un catalogue déraisonnable échoue borné, pas en boucle). */
+  private async fetchChoices(
+    name: string,
+    key: string,
+  ): Promise<{ choices: string[]; labels: string[] }> {
+    const choices: string[] = [];
+    const labels: string[] = [];
+    let offset: number | undefined;
+    for (let i = 0; i < 100; i++) {
+      const r = await call<{
+        choices?: string[];
+        choice_labels?: (string | null)[];
+        next_offset?: number | null;
+      }>("component_choices", {
+        name,
+        key,
+        conn: this.connParam(),
+        ...(offset != null ? { offset } : {}),
+      });
+      choices.push(...(r?.choices ?? []));
+      labels.push(...(r?.choice_labels ?? []).map((l) => l ?? ""));
+      offset = r?.next_offset ?? undefined;
+      if (offset == null) break;
+    }
+    return { choices, labels };
   }
 
   /** « Configurer » : vue pleine page des params déclarés (onglets par

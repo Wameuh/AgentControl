@@ -39,6 +39,7 @@ const DEDUP_METHODS = new Set([
   "list_native_sessions", "get_blob", "read_file", "download_path",
   "daemon_log_tail", "list_components", "component_info",
   "component_logs", "component_catalog", "component_query",
+  "component_choices",
   "forge_list", "pr_list", "pr_list_page", "pr_sync", "backlog_metrics",
   "usage_stats", "list_sessions_page", "session_catalogs",
   "subscribe",
