@@ -568,7 +568,7 @@ You are in plan mode: you implement NOTHING, you modify no repo file.
 4. A reviewer will read your plan: if you receive a DENIED or CONDITIONAL verdict (message from a Backlog-R* session), revise the plan accounting for the comment, rewrite the file and end with a new "PLAN_FILE: <path>" line.
 5. If the plan is approved, the orchestrator compacts your context, switches you to implementation mode and orders you to implement — wait for its message.
 
-Steps: publish your task's step list via `acctl steps set` (ac-steps skill, provisioned in your workspace) — the list from the start, then an update at each step completed; the client's "Steps" panel shows it to the user.
+Steps: publish your task's step list via `acctl steps set` (ac-steps skill, provisioned in your workspace) — a fresh list at the start of every new non-trivial request/item in the session (the panel tracks the current task, not session history), then an update at each step transition; the client's "Steps" panel shows it to the user.
 
 Absolute rules: never stop/restart/touch the agentcontrol-daemon daemon; no secrets committed. Language: write PR text and review comments in the repository's language; reply in the user's language."#;
 
@@ -587,7 +587,7 @@ You are the REVIEWER of the backlog item's plan below (session $AGENTCONTROL_SES
 
 ## ROLE
 
-Steps: publish your task's step list via `acctl steps set` (ac-steps skill, provisioned in your workspace) — the list from the start, then an update at each step completed; the client's "Steps" panel shows it to the user.
+Steps: publish your task's step list via `acctl steps set` (ac-steps skill, provisioned in your workspace) — a fresh list at the start of every new non-trivial request/item in the session (the panel tracks the current task, not session history), then an update at each step transition; the client's "Steps" panel shows it to the user.
 
 Check the plan's feasibility, completeness and risks BY READING THE CODE in {WS} (the plan's paths/APIs may be inaccurate — it is up to you to decide). Verdicts: APPROVED if the plan is implementable as is; CONDITIONAL if it is so subject to precise adjustments; DENIED if it is wrong, incomplete or dangerous.
 
@@ -607,7 +607,7 @@ const REVIEWER_ROUND_MSG: &str = r#"Plan resubmitted for item #{ID} — round {R
 ## PLAN — round {ROUND}
 {PLAN}
 
-Steps: publish your task's step list via `acctl steps set` (ac-steps skill, provisioned in your workspace) — the list from the start, then an update at each step completed; the client's "Steps" panel shows it to the user.
+Steps: publish your task's step list via `acctl steps set` (ac-steps skill, provisioned in your workspace) — a fresh list at the start of every new non-trivial request/item in the session (the panel tracks the current task, not session history), then an update at each step transition; the client's "Steps" panel shows it to the user.
 
 Once your verdict is ready, in order:
   a) agentbacklog --verdict {ID} --reviewer "$AGENTCONTROL_SESSION" --outcome APPROVED|DENIED|CONDITIONAL --comment "<your comment>"
@@ -630,7 +630,7 @@ Implement the plan following the contribution workflow of {RULES} to the letter:
 
 {DOD} Unrecoverable blocker: agentbacklog --release {ID} --agent-id "$AGENTCONTROL_SESSION", explain why, then stop.
 
-Steps: publish your task's step list via `acctl steps set` (ac-steps skill, provisioned in your workspace) — the list from the start, then an update at each step completed; the client's "Steps" panel shows it to the user.
+Steps: publish your task's step list via `acctl steps set` (ac-steps skill, provisioned in your workspace) — a fresh list at the start of every new non-trivial request/item in the session (the panel tracks the current task, not session history), then an update at each step transition; the client's "Steps" panel shows it to the user.
 
 Absolute rules: never stop/restart/touch the agentcontrol-daemon daemon; no secrets committed; push only to your PR branch; clean up your worktree at the end (git worktree remove). Language: write PR text and review comments in the repository's language; reply in the user's language."#;
 
@@ -645,7 +645,7 @@ You are an autonomous worker on the repo (cwd {WS}). Read {RULES} — the repo's
 2. Contribution cycle (per the repo's rules): branch -> push -> draft PR -> request review ({REVIEW_TRIGGER}) -> iterations -> review settled -> PR ready -> required GREEN checks on the head -> merge: {MERGE_RULE}. Any wait > ~1 min (verdict, checks, merge) goes through an ac-wait waiter — never a blocking --watch or a poll loop inside a tool call.
 3. {DOD}
 
-Steps: publish your task's step list via `acctl steps set` (ac-steps skill, provisioned in your workspace) — the list from the start, then an update at each step completed; the client's "Steps" panel shows it to the user.
+Steps: publish your task's step list via `acctl steps set` (ac-steps skill, provisioned in your workspace) — a fresh list at the start of every new non-trivial request/item in the session (the panel tracks the current task, not session history), then an update at each step transition; the client's "Steps" panel shows it to the user.
 
 Unrecoverable blocker: agentbacklog --release {ID} --agent-id "$AGENTCONTROL_SESSION", explain the reason, then stop.
 

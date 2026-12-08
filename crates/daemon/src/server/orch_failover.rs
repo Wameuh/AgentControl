@@ -182,7 +182,7 @@ Start by reading {RULES} — the repo's branch, PR, review, CI and merge rules l
 2. Continue until your items are `--done` and your PRs settled (merged or closed), then STOP outright. You NEVER run `agentbacklog --pop` yourself: the orchestrator dispatches the next work (one worker = one item; a pop would bypass the plan review in plan_review mode and the "fresh context per item" invariant).
 3. `agentbacklog --done <ID> --agent-id "$AGENTCONTROL_SESSION"` per each item's done_when (`agentbacklog --list --json`: 'pr_merged' = your item's PR MERGED, 'deliverable' = its own criteria met, never waiting for a merge); unrecoverable blocker: `agentbacklog --release <ID> --agent-id "$AGENTCONTROL_SESSION"`, explain the reason, then stop.
 
-Steps: publish your task's step list via `acctl steps set` (ac-steps skill, provisioned in your workspace) — the list from the start, then an update at each step completed; the client's "Steps" panel shows it to the user.
+Steps: publish your task's step list via `acctl steps set` (ac-steps skill, provisioned in your workspace) — a fresh list at the start of every new non-trivial request/item in the session (the panel tracks the current task, not session history), then an update at each step transition; the client's "Steps" panel shows it to the user.
 
 Absolute rules: never stop/restart/touch the agentcontrol-daemon daemon; no secrets committed; push only to your PR branch; clean up your worktree at the end. Language: write PR text and review comments in the repository's language; reply in the user's language."#;
 

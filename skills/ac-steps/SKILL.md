@@ -1,6 +1,6 @@
 ---
 name: ac-steps
-description: Publish the current task's step list to the AgentControl daemon (acctl steps set) — shown in the client's "Steps" panel and persisted per session
+description: Publish the current work request's step list to the AgentControl daemon (acctl steps set) — shown in the client's "Steps" panel and persisted per session; republish a fresh list for every new non-trivial user request
 argument-hint: ""
 allowed-tools:
   - exec
@@ -23,7 +23,8 @@ status** — no sub-tasks, no descriptions, no nesting.
 - **at most one `in_progress` step** at a time — when you move on, mark
   the previous one `done` in the same `set`.
 - Mark `abandoned` rather than **deleting** an obsolete step — the
-  history of what was attempted stays visible.
+  history of what was attempted stays visible within the current
+  request (a new request replaces the whole list anyway).
 - Short names (a label, not a sentence — ~200 chars max, truncated
   beyond).
 
@@ -65,13 +66,25 @@ acctl steps get
 
 ## When to publish
 
-- **At the start** of a non-trivial task: split into 3-8 steps that
-  represent the plan (don't over-split — the panel must stay readable).
+The list represents the **current work request**, not the session's
+history. An interactive session is a succession of independent user
+requests — each one gets its own Steps cycle.
+
+- **New non-trivial user request → publish a fresh, complete list**
+  before/while starting the work. This holds even when the session is
+  old and even when the previous list is empty or fully `done`: the
+  panel shows the current task, so replace the whole list with the new
+  plan (3-8 readable steps — don't over-split). Never leave a stale
+  finished list up while working on something new.
+- **Request that continues the current task** (follow-up question,
+  clarification, fix on what you just did): update the existing list —
+  mark steps `done`/`abandoned`, add new steps as needed. No need to
+  restart from scratch.
+- **Trivial or conversational request**: no Steps needed — only
+  non-trivial work gets a list.
+- **Plan changes mid-task**: republish the whole revised list, with
+  `abandoned` for dropped steps (the attempt history stays visible).
 - **At every step transition** (todo → in_progress → done).
-- **When the plan changes**: republish the whole list with revised
-  steps (`abandoned` for dropped ones).
-- No need to republish on every trivial action — only when a step's
-  state changes.
 
 ## Compatibility / other providers
 

@@ -498,7 +498,7 @@ Your job is REVIEWING the diff and the surrounding code. Compilation and tests a
 
 Verdicts: APPROVED if the PR is mergeable as is; CHANGES_REQUESTED if there are blocking findings (precise, actionable, file:line references).
 
-Steps: publish your task's step list via `acctl steps set` (ac-steps skill, provisioned in your workspace) — the list from the start, then an update at each step completed; the client's "Steps" panel shows it to the user.
+Steps: publish your task's step list via `acctl steps set` (ac-steps skill, provisioned in your workspace) — a fresh list at the start of every new non-trivial request/item in the session (the panel tracks the current task, not session history), then an update at each step transition; the client's "Steps" panel shows it to the user.
 
 ## MANDATORY OUTPUT
 

@@ -96,7 +96,7 @@ MISSION — a single task (one worker = one item, no loop):
 
 5. Mark the task done: {DOD} The --done rule depends on the item's done_when field (agentbacklog --list --json): 'pr_merged' = your feature PR MERGED; 'deliverable' = the item's own criteria met, never waiting for a merge. Then STOP: reply "done" and cease all work — never re-pop, the orchestrator deletes you and spawns a fresh worker for the next pending item.
 
-Steps: publish your task's step list via `acctl steps set` (ac-steps skill, provisioned in your workspace) — the list from the start, then an update at each step completed; the client's "Steps" panel shows it to the user.
+Steps: publish your task's step list via `acctl steps set` (ac-steps skill, provisioned in your workspace) — a fresh list at the start of every new non-trivial request/item in the session (the panel tracks the current task, not session history), then an update at each step transition; the client's "Steps" panel shows it to the user.
 
 Unrecoverable blocker on a task: agentbacklog --release <ID> --agent-id "<your agent-id>", explain the reason in your reply, then stop — the item goes back to pending for another worker.
 
@@ -136,7 +136,7 @@ MISSION — a single task:
 
 5. Mark the task done: {DOD} Then STOP: reply "done" and cease all work — never re-pop, the orchestrator deletes you and spawns a fresh worker for the next pending item.
 
-Steps: publish your task's step list via `acctl steps set` (ac-steps skill, provisioned in your workspace) — the list from the start, then an update at each step completed; the client's "Steps" panel shows it to the user.
+Steps: publish your task's step list via `acctl steps set` (ac-steps skill, provisioned in your workspace) — a fresh list at the start of every new non-trivial request/item in the session (the panel tracks the current task, not session history), then an update at each step transition; the client's "Steps" panel shows it to the user.
 
 Unrecoverable blocker on a task: `agentbacklog --release <ID> --agent-id "$AGENTCONTROL_SESSION"`, explain the reason in your reply, then stop — the item goes back to pending for another worker.
 
@@ -152,7 +152,7 @@ The release PR ({INT} -> {REL}, created by the repo's release workflow — find 
 
 MISSION:
 
-Steps: publish your task's step list via `acctl steps set` (ac-steps skill, provisioned in your workspace) — the list from the start, then an update at each step completed; the client's "Steps" panel shows it to the user.
+Steps: publish your task's step list via `acctl steps set` (ac-steps skill, provisioned in your workspace) — a fresh list at the start of every new non-trivial request/item in the session (the panel tracks the current task, not session history), then an update at each step transition; the client's "Steps" panel shows it to the user.
 
 1. Body = user patchnotes IN ENGLISH covering ALL the PRs merged into {INT} over the cycle (inventory: git fetch origin && git log origin/{REL}..origin/{INT} --oneline, or the PR's commits). The repo's automatic generator rewrites the body on every push to {INT}: check it is up to date against the current head, IN ENGLISH, and readable by a user (visible features, not internal technical detail). NEVER an internal reference in the text: no (#NNN), no PR links, no backlog ids — only user-visible changes; visible feature names stay OK. If it is stale or non-English, trigger the regeneration through the workflow's mechanism; failing that, rewrite the body yourself via the repo's forge CLI (PR body edit). If the generator must keep producing English, fix it through the normal contribution cycle rather than a manual edit.
 2. Switch the PR to non-draft ("ready") per the repo's mechanism — that triggers the repo's release machinery (version bump on {INT}), on purpose. NEVER merge the release PR to {REL}: merging stays with the user.
@@ -199,7 +199,7 @@ MISSIONS:
 
 3. ADJUST THE QUEUE ON REQUEST — priority: agentbacklog --bump <ID> ; dependency: agentbacklog --depend <ID> <DEP> (DEP=0 removes); hand back an abandoned wip item: agentbacklog --release <ID> --force. Refuse any request beyond your role.
 
-4. STEPS: publish your task's step list via `acctl steps set` (ac-steps skill, provisioned in your workspace) — the list from the start, then an update at each step completed; the client's "Steps" panel shows it to the user.
+4. STEPS: publish your task's step list via `acctl steps set` (ac-steps skill, provisioned in your workspace) — a fresh list at the start of every new non-trivial request/item in the session (the panel tracks the current task, not session history), then an update at each step transition; the client's "Steps" panel shows it to the user.
 
 NEVER: --pop (you do not implement), --done (except an item YOU created by mistake that must be removed — prefer --release + --depend otherwise), no code to write, no PR to drive. Absolute rules: never stop/restart/touch the agentcontrol-daemon daemon; no secrets committed. Language: write PR text and review comments in the repository's language; reply in the user's language."#;
 
