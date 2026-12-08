@@ -75,6 +75,12 @@ pub struct Timings {
     pub cancel_grace: Duration,
     /// Période du watchdog.
     pub watchdog_tick: Duration,
+    /// Borne du report du fallback pendant un Stop hook en vol : un
+    /// Stop hook s'exécute APRÈS le end_turn et AVANT le result — le
+    /// tour n'est pas fini tant qu'il n'a pas répondu. Au-delà de
+    /// cette grâce (hook lui-même wedged) on laisse le fallback
+    /// tirer plutôt que de recréer un hang éternel.
+    pub stop_hook_grace: Duration,
 }
 
 impl Timings {
@@ -92,6 +98,7 @@ impl Timings {
             silence_warn: ms("ACPD_SILENCE_WARN_MS", 120_000),
             cancel_grace: ms("ACPD_CANCEL_GRACE_MS", 30_000),
             watchdog_tick: ms("ACPD_WATCHDOG_TICK_MS", 10_000),
+            stop_hook_grace: ms("ACPD_STOP_HOOK_GRACE_MS", 120_000),
         }
     }
 }
@@ -104,6 +111,11 @@ struct PendingEnd {
     /// Instant d'armement — l'échéance de fallback est
     /// armed_at + result_grace.
     armed_at: Instant,
+    /// `prompt_seq` au moment de l'armement — une frame main-chain
+    /// postérieure dans la MÊME époque (aucun prompt plus récent
+    /// poussé) prouve que le tour continue (Stop hook
+    /// decision=block / additionalContext) et désarme cette fin.
+    seq: u64,
 }
 
 /// File des prompts `session/prompt` en attente de leur `result`
@@ -111,6 +123,14 @@ struct PendingEnd {
 /// état de corrélation fin de tour / fallback. Un seul mutex pour
 /// waiters + pending_ends + crédits : le fallback et `handle_result`
 /// ne peuvent pas s'entrelacer.
+///
+/// Limite assumée : dans le scénario dégradé « result manquant puis
+/// tour suivant » (le bug upstream que ce fallback répare), l'ordre
+/// d'arrivée des `result` ne permet pas de distinguer à quel prompt
+/// ils appartiennent — le FIFO peut donc attribuer le result du tour
+/// N au prompt N-1 déjà résolu par fallback (absorbé par le crédit)
+/// et les stopReason peuvent se croiser. Mieux vaut une attribution
+/// approximative qu'un hang ; les notices fallback gardent la trace.
 #[derive(Default)]
 pub struct PromptQueue {
     waiters: VecDeque<oneshot::Sender<Result<Value, RpcError>>>,
@@ -132,6 +152,16 @@ pub struct PromptQueue {
     /// la file entière est vide (un prompt suivant ne doit pas payer
     /// la deadline d'un interrupt déjà abouti).
     resolved: u64,
+    /// Nombre de prompts poussés — watermark d'époque pour distinguer
+    /// la continuation d'un même tour (Stop hook block) de l'activité
+    /// d'un prompt plus récent (queued/steer).
+    prompt_seq: u64,
+    /// Stop hooks en vol (`--include-hook-events`, hook_event=Stop) :
+    /// ils tournent après le end_turn et avant le result — le tour
+    /// n'est pas fini tant qu'ils n'ont pas répondu. `since` = début
+    /// du plus ancien hook en vol (borne stop_hook_grace).
+    stop_hooks: u32,
+    stop_hook_since: Option<Instant>,
 }
 
 /// État partagé session : accessible aux handlers ACP et à l'acteur
@@ -219,7 +249,9 @@ impl Shared {
     /// Enregistre un prompt en attente de son `result`.
     pub fn push_prompt(&self) -> oneshot::Receiver<Result<Value, RpcError>> {
         let (tx, rx) = oneshot::channel();
-        self.prompts.lock().unwrap().waiters.push_back(tx);
+        let mut q = self.prompts.lock().unwrap();
+        q.prompt_seq += 1;
+        q.waiters.push_back(tx);
         rx
     }
 
@@ -592,6 +624,10 @@ pub async fn spawn(
         "stream-json",
         "--verbose",
         "--include-partial-messages",
+        // Cycle de vie des hooks (hook_started/hook_response) : un
+        // Stop hook s'exécute entre le end_turn et le result et peut
+        // bloquer la fin — le fallback doit le savoir.
+        "--include-hook-events",
         "--permission-prompt-tool",
         "stdio",
     ])
@@ -755,6 +791,82 @@ fn terminal_stop_reason(s: &str) -> Option<&'static str> {
     }
 }
 
+/// Désarme les fins de tour de l'époque COURANTE (`prompt_seq`) :
+/// une frame main-chain postérieure à un end_turn que aucun prompt
+/// plus récent ne peut expliquer prouve que le tour continue —
+/// Stop hook `decision=block` / `additionalContext`, reprise après
+/// hook. Les fins des époques antérieures (prompts queued/steer)
+/// ne sont pas touchées : leur activité ne peut pas être distinguée
+/// de celle du prompt suivant, et le fallback les résoudra.
+/// Les fins de même époque forment un suffixe de la deque.
+fn disarm_current_epoch_ends(q: &mut PromptQueue) {
+    let seq = q.prompt_seq;
+    while q.pending_ends.back().is_some_and(|e| e.seq == seq) {
+        q.pending_ends.pop_back();
+    }
+}
+
+/// Cycle de vie des Stop hooks (`--include-hook-events`) : un Stop
+/// hook s'exécute APRÈS le end_turn et AVANT le result — il peut être
+/// lent, et surtout renvoyer decision=block / additionalContext ou
+/// sortir en code 2 : le tour continue alors (le end_turn était
+/// prématuré). Sans ce suivi le fallback résoudrait le prompt pendant
+/// que claude produit encore la suite.
+fn track_stop_hook(shared: &Shared, subtype: &str, v: &Value) {
+    if v.get("hook_event").and_then(Value::as_str) != Some("Stop") {
+        return;
+    }
+    let mut q = shared.prompts.lock().unwrap();
+    match subtype {
+        "hook_started" => {
+            if q.stop_hooks == 0 {
+                q.stop_hook_since = Some(Instant::now());
+            }
+            q.stop_hooks += 1;
+        }
+        "hook_progress" => {
+            // Hook long mais vivant : la borne court à partir de la
+            // dernière activité du hook.
+            if q.stop_hooks > 0 {
+                q.stop_hook_since = Some(Instant::now());
+            }
+        }
+        "hook_response" => {
+            q.stop_hooks = q.stop_hooks.saturating_sub(1);
+            if q.stop_hooks == 0 {
+                q.stop_hook_since = None;
+            }
+            // Sortie bloquante → le tour continue : les fins armées de
+            // cette époque sont prématurées (la suite du tour réarmera
+            // sa propre fin sur son end_turn).
+            if stop_hook_blocks(v) {
+                disarm_current_epoch_ends(&mut q);
+            }
+        }
+        _ => {}
+    }
+}
+
+/// Le `hook_response` Stop indique-t-il une poursuite du tour ?
+/// exit_code 2, `decision: "block"` ou `additionalContext` dans le
+/// JSON de sortie du hook (contrat documenté des Stop hooks).
+fn stop_hook_blocks(v: &Value) -> bool {
+    if v.get("exit_code").and_then(Value::as_i64) == Some(2) {
+        return true;
+    }
+    let out = v
+        .get("stdout")
+        .or_else(|| v.get("output"))
+        .and_then(Value::as_str)
+        .unwrap_or("");
+    let Ok(j) = serde_json::from_str::<Value>(out.trim()) else {
+        return false;
+    };
+    j.get("decision").and_then(Value::as_str) == Some("block")
+        || j.pointer("/hookSpecificOutput/additionalContext")
+            .is_some_and(|c| !c.is_null())
+}
+
 /// Suit le stop_reason des messages assistant de la chaîne PRINCIPALE
 /// (jamais sidechain/`parent_tool_use_id`, jamais isReplay — filtrés
 /// en amont) pour armer le fallback de completion : claude n'émet
@@ -779,9 +891,11 @@ fn track_turn_end(shared: &Arc<Shared>, msg: &Value) {
         return;
     };
     let mut q = shared.prompts.lock().unwrap();
+    let seq = q.prompt_seq;
     q.pending_ends.push_back(PendingEnd {
         stop: acp_stop,
         armed_at: Instant::now(),
+        seq,
     });
     drop(q);
     // Timer de grâce : à l'échéance on draine les fins de tour
@@ -806,6 +920,15 @@ fn drain_overdue_ends(shared: &Shared) {
     let mut resolved: Vec<(&'static str, oneshot::Sender<Result<Value, RpcError>>)> = Vec::new();
     {
         let mut q = shared.prompts.lock().unwrap();
+        // Stop hook en vol et frais : le end_turn qui a armé ces fins
+        // n'était pas la fin du tour — on reporte le fallback. Passé
+        // stop_hook_grace (hook wedged) on laisse tirer quand même.
+        if q.stop_hooks > 0
+            && q.stop_hook_since
+                .is_some_and(|t| now.duration_since(t) < shared.timings.stop_hook_grace)
+        {
+            return;
+        }
         while let Some(pe) = q.pending_ends.front() {
             if pe.armed_at + grace > now {
                 break;
@@ -1136,6 +1259,9 @@ async fn handle_system(shared: &Arc<Shared>, v: &Value) {
                 }));
             }
         }
+        "hook_started" | "hook_progress" | "hook_response" => {
+            track_stop_hook(shared, subtype, v);
+        }
         "api_retry" => {
             let attempt = v.get("attempt").and_then(Value::as_u64).unwrap_or(0);
             let delay = v.get("retry_delay_ms").and_then(Value::as_u64).unwrap_or(0);
@@ -1253,6 +1379,10 @@ async fn handle_assistant(shared: &Arc<Shared>, v: &Value) {
             let cost = shared.info.lock().unwrap().cost_total;
             shared.emit_usage(used, size, cost);
         }
+        // Activité main-chain postérieure à une fin armée de la même
+        // époque = le tour continue (Stop hook block, reprise…)
+        // → désarme les fins prématurées avant d'évaluer ce stop.
+        disarm_current_epoch_ends(&mut shared.prompts.lock().unwrap());
         // stop_reason terminal → armement du fallback de completion
         // (le `result` final n'est pas garanti upstream).
         track_turn_end(shared, msg);
@@ -1277,6 +1407,14 @@ async fn handle_user(shared: &Arc<Shared>, v: &Value) {
         Value::String(_) => return, // écho de notre propre prompt
         _ => vec![],
     };
+    // tool_result / feedback de hook postérieurs à une fin armée de
+    // la même époque = le tour continue → désarme (sidechain exclu).
+    let sidechain = v
+        .get("parent_tool_use_id")
+        .is_some_and(|p| !p.is_null() && p.as_str() != Some(""));
+    if !sidechain {
+        disarm_current_epoch_ends(&mut shared.prompts.lock().unwrap());
+    }
     for block in blocks {
         if block.get("type").and_then(Value::as_str) != Some("tool_result") {
             continue;

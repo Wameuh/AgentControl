@@ -1871,6 +1871,79 @@ async fn answered_interrupt_does_not_kill_next_prompt() {
     assert_eq!(v2["result"]["stopReason"], "end_turn");
 }
 
+/// Helpers frames `system` hook (--include-hook-events).
+fn hook_started() -> Value {
+    json!({"type":"system","subtype":"hook_started",
+           "hook_event":"Stop","hook_name":"Stop","hook_id":"h1"})
+}
+
+fn hook_response(stdout: &str) -> Value {
+    json!({"type":"system","subtype":"hook_response",
+           "hook_event":"Stop","hook_name":"Stop","hook_id":"h1",
+           "outcome":"success","exit_code":0,"stdout":stdout})
+}
+
+#[tokio::test]
+async fn stop_hook_block_continuation_waits_for_result() {
+    // Un Stop hook s'exécute APRÈS end_turn et AVANT result. S'il
+    // bloque (decision=block), le tour continue : le fallback ne doit
+    // ni résoudre pendant le hook ni sur le end_turn prématuré — le
+    // result final reste la résolution nominale, sans notice.
+    let turn = json!([
+        asst_end("one"),
+        hook_started(),
+        {"_sleep":0.4}, // hook long : end_turn déjà échu à 200 ms
+        hook_response("{\"decision\":\"block\",\"reason\":\"keep going\"}"),
+        // Continuation : les frames main-chain désarment la fin
+        // prématurée et le nouvel end_turn réarme la grâce.
+        {"type":"assistant","message":{"role":"assistant","content":[
+            {"type":"text","text":"suite"}],
+            "stop_reason":"tool_use"}},
+        asst_end("two"),
+        ok_result(),
+    ]);
+    let mut scen = init_scenario(json!([turn]));
+    scen["default_turn"] = json!([]);
+    scen["_env"] = fast_env();
+    let (mut c, _d) = start(scen).await;
+    let r = handshake(&mut c).await;
+    let sid = r["sessionId"].as_str().unwrap().to_string();
+
+    let v = send_prompt(&mut c, &sid, "one").await;
+    assert_eq!(v["result"]["stopReason"], "end_turn");
+    assert!(
+        fallback_notices(&c).is_empty(),
+        "fallback prématuré pendant/après Stop hook: {:?}",
+        fallback_notices(&c)
+    );
+}
+
+#[tokio::test]
+async fn stop_hook_allow_then_missing_result_still_falls_back() {
+    // Stop hook qui laisse finir (pas de decision=block) suivi d'un
+    // result manquant : le fallback doit tirer APRÈS la réponse du
+    // hook — les hooks ne doivent pas désarmer le fix #470.
+    let turn = json!([
+        asst_end("one"),
+        hook_started(),
+        {"_sleep":0.3},
+        hook_response("{}"),
+        // rien d'autre — pas de result (le bug upstream).
+    ]);
+    let mut scen = init_scenario(json!([turn]));
+    scen["default_turn"] = json!([]);
+    scen["_env"] = fast_env();
+    let (mut c, _d) = start(scen).await;
+    let r = handshake(&mut c).await;
+    let sid = r["sessionId"].as_str().unwrap().to_string();
+
+    let v = send_prompt(&mut c, &sid, "one").await;
+    assert_eq!(v["result"]["stopReason"], "end_turn");
+    let notices = fallback_notices(&c);
+    assert_eq!(notices.len(), 1, "notices: {notices:?}");
+    assert!(notices[0].contains("end_turn fallback"), "{notices:?}");
+}
+
 #[tokio::test]
 async fn silent_mid_turn_warns_then_cancel_kill_recovers() {
     // Hang SANS end_turn ni result : tool_use puis silence total
