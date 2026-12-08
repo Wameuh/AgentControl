@@ -38,7 +38,27 @@ const MOCK = `(function () {
         pending: [], alive: window.__STATE !== "dead", last_seq: window.__EVENTS.length };
       // Auto-resume : le process repart → la session redevient vivante.
       case "resume_session": window.__STATE = "working"; return { session: "s1" };
-      case "events": return { events: window.__EVENTS.slice(), last_seq: window.__EVENTS.length };
+      case "events": {
+        // Contrat réel : before_seq/after_seq exclusifs + limit ; sans
+        // curseur = queue du journal (bornée).
+        let out = window.__EVENTS;
+        if (args.before_seq != null)
+          out = out.filter((e) => e.seq < args.before_seq).slice(-args.limit);
+        else if (args.after_seq != null)
+          out = out.filter((e) => e.seq > args.after_seq).slice(0, args.limit);
+        else out = out.slice(-args.limit ?? out.length);
+        return { events: out, last_seq: window.__EVENTS.length,
+          more: args.before_seq != null && out.length >= args.limit };
+      }
+      case "search_events": {
+        const q = String(args.query ?? "").toLowerCase();
+        const matches = window.__EVENTS
+          .filter((e) => JSON.stringify(e).toLowerCase().includes(q))
+          .map((e) => ({ seq: e.seq, ts: e.ts, type: e.type,
+            excerpt: String(e.text ?? e.title ?? "").slice(0, 80) }))
+          .slice(0, args.limit ?? 100);
+        return { matches, next_before: 0, done: true, scanned: window.__EVENTS.length };
+      }
       case "queue_list": return { queue: [] };
       case "daemon_status": return { version: "0.9.0", sessions: 1 };
       case "pr_list": return [];
@@ -119,6 +139,17 @@ const emit = (event) => ev((e) => {
   window.__TAURI_INTERNALS__.runCallback(id, {
     event: "session-event", payload: { session: "s1", event: e } });
 }, event);
+// Variante batch : un seul evaluate pour N events (les syslines de
+// remplissage ne doivent pas coûter un round-trip chacune).
+const emitMany = (events) => ev((list) => {
+  const id = window.__acListeners["session-event"];
+  for (const e of list) {
+    window.__EVENTS.push(e);
+    window.__TAURI_INTERNALS__.runCallback(id, {
+      event: "session-event", payload: { session: "s1", event: e } });
+  }
+  localStorage.setItem("__tl", JSON.stringify({ events: window.__EVENTS, state: window.__STATE }));
+}, events);
 
 await p.evaluateOnNewDocument(MOCK);
 await p.goto(BASE + "/", { waitUntil: "networkidle0" });
@@ -180,6 +211,51 @@ check("session dead : tool-active retiré malgré status running",
   s3b?.active === false, JSON.stringify(s3b));
 check("session dead : plus d'animation", s3b?.anim === "none", s3b?.anim);
 
+// --- Vue ancrée (saut de recherche) : fenêtre sans la frontière ------
+// c5 running seq9 ; 40 syslines ; mort seq50 ; retour vie seq51 ; 38
+// syslines ; c6 running seq90. Un saut sur seq9 rend seq1..49 : la
+// frontière seq50 est HORS fenêtre → toolBoundarySeq=0 dans la vue.
+// Sans suspension, c5 pulserait à tort (status running + session
+// vivante) — exactement le faux signal visé par la PR.
+await emit({ seq: 8, ts: "x", type: "status_changed", state: "working" });
+await emit({ seq: 9, ts: "x", type: "tool_call", call_id: "c5",
+  title: "Run anchored shell", status: "running", excerpt: "" });
+const filler = (from, to) =>
+  Array.from({ length: to - from + 1 }, (_, i) => ({
+    seq: from + i, ts: "x", type: "system", text: `sysline ${from + i}` }));
+await emitMany(filler(10, 49));
+await emit({ seq: 50, ts: "x", type: "status_changed", state: "dead" });
+await emit({ seq: 51, ts: "x", type: "status_changed", state: "working" });
+await emitMany(filler(52, 89));
+await emit({ seq: 90, ts: "x", type: "tool_call", call_id: "c6",
+  title: "Run tail job", status: "running", excerpt: "" });
+await sleep(500);
+const s5live = await toolState("c5");
+check("pré-saut : c5 orphelin (mort seq50) → statique",
+  s5live?.active === false, JSON.stringify(s5live));
+
+// Saut de recherche sur « anchored » → jumpToSeq(9) → fenêtre 1..49.
+await ev(() => document.getElementById("btn-search").click());
+await p.type("#search-input", "anchored");
+await sleep(800); // debounce 300 ms + search_events + jumpToSeq
+await ev(() => document.querySelector('.ev.tool[data-call-id="c5"]')
+  ?.scrollIntoView());
+await sleep(300);
+const a5 = await toolState("c5");
+check("vue ancrée : c5 running mais fenêtre sans frontière → suspendu",
+  a5 != null && a5.active === false && a5.anim === "none", JSON.stringify(a5));
+
+// Retour au présent (⇥) : la queue complète est rechargée — c5 reste
+// orphelin (frontière seq50 maintenant connue), c6 post-frontière pulse.
+await ev(() => document.getElementById("btn-bottom")?.click());
+await sleep(1200);
+const b5 = await toolState("c5");
+const b6 = await toolState("c6");
+check("retour présent : c5 orphelin toujours statique",
+  b5?.active === false && b5?.anim === "none", JSON.stringify(b5));
+check("retour présent : c6 post-frontière → tool-active + pulse",
+  b6?.active === true && b6?.anim === "pulse", JSON.stringify(b6));
+
 // --- Rejeu complet (rechargement) : session morte → AUTO-RESUME ------
 // Le scénario du review : session rouverte alors que __STATE=dead →
 // openInner reprend l'agent (resume_session → vivante) AVANT de rendre
@@ -210,7 +286,7 @@ check("auto-resume : c3 running orphelin → pas d'animation",
 
 // Un tool du NOUVEAU cycle (post-frontière) doit, lui, animer : la
 // frontière ne doit pas bloquer l'activité légitime.
-await emit({ seq: 8, ts: "x", type: "tool_call", call_id: "c4",
+await emit({ seq: 91, ts: "x", type: "tool_call", call_id: "c4",
   title: "Run npm test", status: "running", excerpt: "" });
 await sleep(400);
 const r4 = await toolState("c4");

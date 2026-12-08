@@ -377,6 +377,7 @@ export class ChatView {
     }
     this.renderer.toolBlocks = new Map();
     this.renderer.toolBoundarySeq = 0;
+    this.renderer.setToolSuspended(false);
     this.renderer.pendingToolUpdates = new Map();
     this.renderer.answered = new Set();
     this.renderer.pending = new Set();
@@ -480,6 +481,9 @@ export class ChatView {
     this.eventsEl.appendChild(c.frag);
     this.renderer.toolBlocks = c.toolBlocks;
     this.renderer.toolBoundarySeq = c.toolBoundarySeq;
+    // Vue ancrée restaurée : la fenêtre peut ignorer la frontière de
+    // cycle — tool-active reste suspendu jusqu'au retour au présent.
+    this.renderer.setToolSuspended(c.hasMoreNewer);
     this.renderer.pendingToolUpdates = c.pendingToolUpdates;
     this.renderer.answered = c.answered;
     this.renderer.pending = c.pending;
@@ -1796,6 +1800,10 @@ export class ChatView {
       this.unseenBelow = this.pendingLive.length;
       this.hasMoreNewer =
         this.maxRendered < after.last_seq || this.pendingLive.length > 0;
+      // Fenêtre de recherche : si elle ne rejoint pas la fin du journal,
+      // la frontière de cycle peut manquer → tool-active suspendu tant
+      // que la vue est ancrée (re-synchronisé à la sortie d'ancre).
+      this.renderer.setToolSuspended(this.hasMoreNewer);
       if (!this.hasMoreNewer) this.flushPendingLive();
       const target = node() ?? this.closestEv(seq);
       if (target) this.scrollToNode(target);
@@ -1853,6 +1861,9 @@ export class ChatView {
       for (const ev of page.events) this.appendEvent(ev, false);
       if (this.maxRendered >= page.last_seq) {
         this.hasMoreNewer = false;
+        // Retour au présent : la fenêtre couvre la fin du journal —
+        // les frontières connues sont exactes, réarmer tool-active.
+        this.renderer.setToolSuspended(false);
         this.flushPendingLive();
       }
     } catch (e) {
@@ -1887,6 +1898,7 @@ export class ChatView {
       // dans pendingLive (clearConv l'a recréée) → concat, pas écrasement.
       this.pendingLive = [...pending, ...this.pendingLive];
       this.hasMoreNewer = false;
+      this.renderer.setToolSuspended(false);
       this.scrollBottom();
       this.flushPendingLive();
     } catch (e) {

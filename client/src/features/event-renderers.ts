@@ -125,6 +125,11 @@ export class EventRenderer {
    *  (son process est mort) : tool-active ne se re-pose jamais, même
    *  après un auto-resume. Swapé avec le reste de l'état de rendu. */
   toolBoundarySeq = 0;
+  /** Vue ancrée (saut de recherche) : la fenêtre rendue peut ignorer la
+   *  frontière de cycle — impossible d'y distinguer un « running »
+   *  orphelin d'un vrai. tool-active est suspendu jusqu'au retour au
+   *  présent ; chat-view pilote via setToolSuspended. */
+  toolActivitySuspended = false;
   answered = new Set<string>();
   /** Réponses dont le RPC `respond` est en vol — verrou anti double-envoi
    *  distinct d'`answered` (rempli par les events *_resolved) : sans lui,
@@ -555,6 +560,14 @@ export class EventRenderer {
     for (const d of this.toolBlocks.values()) this.syncToolHead(d);
   }
 
+  /// Suspended ⇄ : suspendre coupe les animations en cours ; lever
+  /// re-synchronise (la fenêtre rendue connaît-elle la frontière ?).
+  setToolSuspended(v: boolean) {
+    if (this.toolActivitySuspended === v) return;
+    this.toolActivitySuspended = v;
+    if (!v) this.syncToolActivity();
+  }
+
   /// Frontière de cycle agent encountered à `seq` : les outils actifs
   /// antérieurs sont orphelins (process mort — le respawn ne rejoue
   /// pas leurs tool calls). Re-synchronise les blocs déjà rendus ; les
@@ -586,7 +599,8 @@ export class EventRenderer {
       this.toolBoundarySeq > 0 && stSeq > 0 && stSeq < this.toolBoundarySeq;
     d.querySelector(".tool-head")?.classList.toggle(
       "tool-active",
-      !!st && TOOL_ACTIVE.has(st) && app.alive && !orphan,
+      !!st && TOOL_ACTIVE.has(st) && app.alive && !orphan &&
+        !this.toolActivitySuspended,
     );
   }
 
