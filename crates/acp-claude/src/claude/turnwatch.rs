@@ -68,11 +68,18 @@ impl Timings {
 /// Fin de tour détectée côté messages assistant (stop_reason
 /// terminal) en attente du `result` qui devrait suivre.
 pub(crate) struct PendingEnd {
-    /// stopReason ACP synthétisé (end_turn|max_tokens|refusal).
+    /// stopReason ACP synthétisé (end_turn — seul stop armant).
     stop: &'static str,
     /// Instant d'armement — l'échéance de fallback est
     /// armed_at + result_grace.
     armed_at: Instant,
+    /// Un Stop hook a été armé JUSTE APRÈS ce end_turn
+    /// (hook_started) : une réponse bloquante prouve que CETTE fin
+    /// était prématurée — elle est désarmée quel que soit le nombre
+    /// de waiters (contrairement aux frames de continuation, une
+    /// réponse de hook est sans ambiguïté : elle appartient au tour
+    /// qui vient de finir).
+    hooked: bool,
 }
 
 /// File des prompts `session/prompt` en attente de leur `result`
@@ -172,6 +179,12 @@ pub(crate) fn track_stop_hook(shared: &Shared, subtype: &str, v: &Value) {
                 q.stop_hook_since = Some(Instant::now());
             }
             q.stop_hooks += 1;
+            // Le hook a été déclenché par le end_turn le plus récent
+            // (dos de la deque) — on le marque pour qu'une réponse
+            // bloquante sache quelle fin est prématurée.
+            if let Some(e) = q.pending_ends.back_mut() {
+                e.hooked = true;
+            }
         }
         "hook_progress" => {
             // Hook long mais vivant : la borne court à partir de la
@@ -185,10 +198,15 @@ pub(crate) fn track_stop_hook(shared: &Shared, subtype: &str, v: &Value) {
             if q.stop_hooks == 0 {
                 q.stop_hook_since = None;
             }
-            // Sortie bloquante → le tour continue : les fins armées
-            // sont prématurées (la suite du tour réarmera sa propre
-            // fin sur son end_turn).
+            // Sortie bloquante → le tour continue : la fin qui a
+            // déclenché ce hook était prématurée — désarmée par
+            // identité (marque `hooked`), indépendamment du nombre
+            // de waiters : un prompt queued ne peut pas avoir
+            // commencé, la réponse prouve à quel tour elle appartient.
+            // Repli sur la règle « un seul prompt en vol » pour les
+            // fins non rattachées à un hook.
             if stop_hook_blocks(v) {
+                q.pending_ends.retain(|e| !e.hooked);
                 disarm_ends_on_continuation(&mut q);
             }
         }
@@ -197,23 +215,31 @@ pub(crate) fn track_stop_hook(shared: &Shared, subtype: &str, v: &Value) {
 }
 
 /// Le `hook_response` Stop indique-t-il une poursuite du tour ?
-/// exit_code 2, `decision: "block"` ou `additionalContext` dans le
-/// JSON de sortie du hook (contrat documenté des Stop hooks).
+/// `decision: "block"` ou `additionalContext` dans le JSON de sortie
+/// du hook, ou exit_code 2 — MAIS `continue: false` dans ce JSON
+/// prend le dessus sur tout (y compris exit 2) : ce n'est alors PAS
+/// une continuation.
 fn stop_hook_blocks(v: &Value) -> bool {
-    if v.get("exit_code").and_then(Value::as_i64) == Some(2) {
-        return true;
-    }
     let out = v
         .get("stdout")
         .or_else(|| v.get("output"))
         .and_then(Value::as_str)
         .unwrap_or("");
-    let Ok(j) = serde_json::from_str::<Value>(out.trim()) else {
-        return false;
-    };
-    j.get("decision").and_then(Value::as_str) == Some("block")
-        || j.pointer("/hookSpecificOutput/additionalContext")
-            .is_some_and(|c| !c.is_null())
+    if let Ok(j) = serde_json::from_str::<Value>(out.trim()) {
+        let cont = j
+            .get("continue")
+            .or_else(|| j.pointer("/hookSpecificOutput/continue"));
+        if cont.and_then(Value::as_bool) == Some(false) {
+            return false;
+        }
+        if j.get("decision").and_then(Value::as_str) == Some("block")
+            || j.pointer("/hookSpecificOutput/additionalContext")
+                .is_some_and(|c| !c.is_null())
+        {
+            return true;
+        }
+    }
+    v.get("exit_code").and_then(Value::as_i64) == Some(2)
 }
 
 /// Suit le stop_reason des messages assistant de la chaîne PRINCIPALE
@@ -243,6 +269,7 @@ pub(crate) fn track_turn_end(shared: &Arc<Shared>, msg: &Value) {
     q.pending_ends.push_back(PendingEnd {
         stop: acp_stop,
         armed_at: Instant::now(),
+        hooked: false,
     });
     drop(q);
     // Timer de grâce : à l'échéance on draine les fins de tour

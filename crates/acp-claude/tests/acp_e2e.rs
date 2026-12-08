@@ -1963,6 +1963,131 @@ async fn refusal_retry_does_not_fallback_prematurely() {
     );
 }
 
+#[tokio::test]
+async fn late_result_credit_skips_next_turn_result() {
+    // Régression review : P1 end_turn sans result → fallback + crédit
+    // de late-result. P1 n'émet JAMAIS son result ; P2 part dans la
+    // fenêtre du crédit et finit par max_tokens (stop n'armant PAS
+    // de pending_end). Son result ne doit PAS être absorbé par le
+    // crédit — sinon P2 n'a ni result ni fallback → hang.
+    let turn1 = json!([
+        asst_end("one"),
+        {"_sleep":0.6}, // P2 envoyé pendant ce sleep
+        // pas de result — le bug upstream.
+    ]);
+    // max_tokens n'arme pas de pending_end : seule la corrélation
+    // result↔waiter peut résoudre P2.
+    let turn2 = json!([
+        {"type":"assistant","message":{"role":"assistant","content":[
+            {"type":"text","text":"maxed"}],
+            "stop_reason":"max_tokens"}},
+        ok_result_sr("max_tokens"),
+    ]);
+    let mut scen = init_scenario(json!([turn1, turn2]));
+    scen["default_turn"] = json!([]);
+    scen["_env"] = fast_env();
+    let (mut c, _d) = start(scen).await;
+    let r = handshake(&mut c).await;
+    let sid = r["sessionId"].as_str().unwrap().to_string();
+
+    let v1 = send_prompt(&mut c, &sid, "one").await;
+    assert_eq!(v1["result"]["stopReason"], "end_turn");
+
+    // P2 part pendant le sleep du tour 1 — son result (~610 ms) est
+    // dans la fenêtre du crédit (TTL 5 s) mais stop=max_tokens → ne
+    // doit pas être absorbé.
+    let id2 = c.next_id;
+    c.next_id += 1;
+    c.send(
+        json!({"jsonrpc":"2.0","id":id2,"method":"session/prompt","params":{
+        "sessionId":sid,"prompt":[{"type":"text","text":"two"}]}}),
+    )
+    .await;
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(30);
+    let mut resp2 = None;
+    while resp2.is_none() {
+        let v = c.recv(deadline).await;
+        if v.get("id") == Some(&json!(id2)) {
+            resp2 = Some(v);
+        }
+    }
+    assert_eq!(resp2.unwrap()["result"]["stopReason"], "max_tokens");
+    // Un seul fallback (P1) — P2 résolu par son propre result.
+    assert_eq!(fallback_notices(&c).len(), 1, "{:?}", fallback_notices(&c));
+}
+
+#[tokio::test]
+async fn stop_hook_block_with_steered_prompt_disarms() {
+    // Régression review : Stop hook decision=block alors que P2 est
+    // déjà steeré (2 waiters). La réponse bloquante n'est PAS
+    // ambiguë — elle prouve que le end_turn appartient au tour qui
+    // vient de finir : la fin prématurée est désarmée par identité
+    // (marque `hooked`), pas par le nombre de waiters. Sinon le
+    // fallback résoudrait P1 pendant la continuation et P2 serait
+    // soldé par le fallback de la fin suivante.
+    let turn1 = json!([
+        asst_end("one"),
+        hook_started(),
+        {"_sleep":0.3}, // hook long — P2 envoyé pendant ce sleep
+        hook_response("{\"decision\":\"block\",\"reason\":\"keep going\"}"),
+        asst_end("two"),
+        ok_result(),
+    ]);
+    // Tour de P2 : long + result max_tokens — large pour qu'un
+    // fallback parasite de la fin de P1 ait le temps de tirer.
+    let turn2 = json!([
+        {"_sleep":0.5},
+        asst_end("three"),
+        ok_result_sr("max_tokens"),
+    ]);
+    let mut scen = init_scenario(json!([turn1, turn2]));
+    scen["default_turn"] = json!([]);
+    scen["_env"] = fast_env();
+    let (mut c, _d) = start(scen).await;
+    let r = handshake(&mut c).await;
+    let sid = r["sessionId"].as_str().unwrap().to_string();
+
+    let id1 = c.next_id;
+    c.next_id += 1;
+    c.send(
+        json!({"jsonrpc":"2.0","id":id1,"method":"session/prompt","params":{
+        "sessionId":sid,"prompt":[{"type":"text","text":"one"}]}}),
+    )
+    .await;
+    // P2 steeré pendant le hook — 2 waiters quand la réponse block
+    // arrive.
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    let id2 = c.next_id;
+    c.next_id += 1;
+    c.send(
+        json!({"jsonrpc":"2.0","id":id2,"method":"session/prompt","params":{
+        "sessionId":sid,"prompt":[{"type":"text","text":"two"}]}}),
+    )
+    .await;
+
+    let mut stops = std::collections::HashMap::new();
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(30);
+    while stops.len() < 2 {
+        let v = c.recv(deadline).await;
+        if v.get("id") == Some(&json!(id1)) || v.get("id") == Some(&json!(id2)) {
+            let stop = v["result"]["stopReason"]
+                .as_str()
+                .unwrap_or("?")
+                .to_string();
+            stops.insert(v["id"].as_u64().unwrap(), stop);
+        }
+    }
+    // P1 résolu par le result de son tour (end_turn), P2 par le
+    // sien (max_tokens) — aucun fallback parasite.
+    assert_eq!(stops[&id1], "end_turn", "P1: {stops:?}");
+    assert_eq!(stops[&id2], "max_tokens", "P2: {stops:?}");
+    assert!(
+        fallback_notices(&c).is_empty(),
+        "fallback parasite: {:?}",
+        fallback_notices(&c)
+    );
+}
+
 /// Helpers frames `system` hook (--include-hook-events).
 fn hook_started() -> Value {
     json!({"type":"system","subtype":"hook_started",

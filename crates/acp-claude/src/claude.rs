@@ -1155,7 +1155,16 @@ async fn handle_result(shared: &Arc<Shared>, v: &Value) {
             q.late_results.pop_front();
         }
         let abnormal = aborted || is_error || subtype.starts_with("error");
-        if !had_pending && !abnormal && q.late_results.pop_front().is_some() {
+        // Le crédit n'absorbe que les results cohérents avec la fin
+        // armée (end_turn/stop_sequence) : un result max_tokens ou
+        // refusal est forcément celui du tour SUIVANT — le tour soldé
+        // par fallback avait un stop terminal end_turn, le sien ne
+        // peut pas être max_tokens. Sans ce garde-fou, le result
+        // propre de P2 serait absorbé et P2 resterait pendu (ces
+        // stops n'arment pas de pending_end → pas de fallback non
+        // plus).
+        let absorbable = matches!(stop_reason, Some("end_turn") | Some("stop_sequence"));
+        if !had_pending && !abnormal && absorbable && q.late_results.pop_front().is_some() {
             Pop::Late
         } else {
             let tx = q.waiters.pop_front();
