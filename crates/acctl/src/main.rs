@@ -102,9 +102,11 @@ fn client_identity() -> proto::ClientIdentity {
         platform: Some(std::env::consts::OS.into()),
         // acctl route list_sessions/pr_list sur les variantes paginées
         // et son lecteur tolère les frames bornées (#415/#421) ;
-        // proto ≥ COMPONENTS pour list_components allégée et
-        // model_costs paginé (#429 — comp.rs réinjecte choice_sets).
-        proto: Some(proto::CLIENT_PROTO_COMPONENTS),
+        // proto ≥ COMPONENTS_LITE pour list_components allégée,
+        // model_costs/model_catalog paginés et component_info bornée
+        // (comp.rs réinjecte choice_sets, externalisés résolus via
+        // component_choices — #429/#465).
+        proto: Some(proto::CLIENT_PROTO_COMPONENTS_LITE),
     }
 }
 

@@ -816,6 +816,7 @@ export const de: Record<Key, string> = {
   comp_f_hc: "Healthcheck", comp_f_hc_addr: "TCP-Adresse",
   comp_f_hc_url: "HTTP-URL", comp_f_hc_argv: "Prüfbefehl (ein Argument pro Zeile)",
   comp_save: "Speichern",
+  comp_degraded_edit: "Spec von « {name} » wurde vom Frame-Limit gekürzt — Bearbeitung verweigert, um keine amputierten Werte zurückzuschreiben",
   comp_saved: "« {name} » gespeichert", comp_removed: "« {name} » entfernt",
   comp_name_invalid: "ungültiger Name ([a-z0-9-]+ erwartet)",
   comp_cmd_required: "Befehl erforderlich für kind={kind}",

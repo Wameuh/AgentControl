@@ -816,6 +816,7 @@ export const es: Record<Key, string> = {
   comp_f_hc: "Sonda de salud", comp_f_hc_addr: "Dirección TCP",
   comp_f_hc_url: "URL HTTP", comp_f_hc_argv: "Comando sonda (un argumento por línea)",
   comp_save: "Guardar",
+  comp_degraded_edit: "La spec de « {name} » fue truncada por el límite de frame — edición rechazada para no reescribir valores amputados",
   comp_saved: "« {name} » guardado", comp_removed: "« {name} » eliminado",
   comp_name_invalid: "nombre inválido ([a-z0-9-]+ esperado)",
   comp_cmd_required: "comando requerido para kind={kind}",

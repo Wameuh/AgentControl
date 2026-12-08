@@ -29,9 +29,17 @@ fn flag_vals<'a>(args: &'a [String], name: &str) -> Vec<&'a str> {
 /// choices/choice_labels dans `choice_sets.csN` — sans ça l'upsert
 /// renverrait des enums vides (le démon strippe `choice_set`, il ne
 /// connaît pas les sets : purement RPC, #429).
-fn reinject_choice_sets(spec: &mut proto::ComponentSpec, info: &Value) {
+/// Proto ≥ COMPONENTS_LITE : un set `{external, key, total}` est
+/// résolu à la demande via `component_choices` (pages offset/limit,
+/// #465) — sans ça l'upsert effacerait les enums externalisés.
+async fn reinject_choice_sets(
+    c: &mut Conn,
+    name: &str,
+    spec: &mut proto::ComponentSpec,
+    info: &Value,
+) -> Result<()> {
     let Some(sets) = info.get("choice_sets").and_then(Value::as_object) else {
-        return;
+        return Ok(());
     };
     let strs = |v: &Value| -> Vec<String> {
         v.as_array()
@@ -46,11 +54,70 @@ fn reinject_choice_sets(spec: &mut proto::ComponentSpec, info: &Value) {
         let Some(id) = p.choice_set.take() else {
             continue;
         };
-        if let Some(set) = sets.get(&id) {
+        let Some(set) = sets.get(&id) else {
+            continue;
+        };
+        if set
+            .get("external")
+            .and_then(Value::as_bool)
+            .unwrap_or(false)
+        {
+            let key = set.get("key").and_then(Value::as_str).unwrap_or("");
+            let (choices, labels) = fetch_choices(c, name, key).await?;
+            p.choices = choices;
+            p.choice_labels = labels;
+        } else {
             p.choices = strs(&set["choices"]);
             p.choice_labels = strs(&set["choice_labels"]);
         }
     }
+    Ok(())
+}
+
+/// Toutes les pages `component_choices` d'un param enum — accumulate
+/// choices/choice_labels jusqu'à `next_offset: null`. Erreurs bornées
+/// explicites : `truncated` (une entrée indivisible a été coupée —
+/// réinjecter persisterait une valeur amputée) et dépassement du
+/// plafond 100 pages (préfixe silencieux = spec tronquée, #465 revue).
+async fn fetch_choices(c: &mut Conn, name: &str, key: &str) -> Result<(Vec<String>, Vec<String>)> {
+    let mut choices = Vec::new();
+    let mut labels = Vec::new();
+    let mut offset = None;
+    for _ in 0..100 {
+        let v = c
+            .call(proto::ReqKind::ComponentChoices {
+                name: name.into(),
+                key: key.into(),
+                offset,
+                limit: None,
+            })
+            .await?;
+        anyhow::ensure!(
+            v["truncated"].as_bool() != Some(true),
+            "component_choices {name}/{key}: an entry exceeds the page \
+             budget and was truncated — refusing to reinject a partial \
+             choice set"
+        );
+        choices.extend(strs_of(&v["choices"]));
+        labels.extend(strs_of(&v["choice_labels"]));
+        offset = v["next_offset"].as_u64();
+        if offset.is_none() {
+            return Ok((choices, labels));
+        }
+    }
+    anyhow::bail!(
+        "component_choices {name}/{key}: more than 100 pages — refusing partial choice set"
+    )
+}
+
+fn strs_of(v: &Value) -> Vec<String> {
+    v.as_array()
+        .map(|a| {
+            a.iter()
+                .filter_map(|x| x.as_str().map(String::from))
+                .collect()
+        })
+        .unwrap_or_default()
 }
 
 /// Uptime compacte : `-` sans process, sinon `42s`/`3m05s`/`2h10m`/`1d03h`.
@@ -543,9 +610,17 @@ pub(crate) async fn run(args: &[String], c: &mut Conn) -> Result<()> {
             let info = c
                 .call(proto::ReqKind::ComponentInfo { name: name.into() })
                 .await?;
+            // Fiche dégradée par la borne de frame (#465) : la spec
+            // peut être tronquée — un round-trip upsert écrirait des
+            // valeurs amputées dans components.toml. Refus explicite.
+            anyhow::ensure!(
+                info["bounded_degraded"].as_bool() != Some(true),
+                "{name}: component_info was bounded by the frame cap — \
+                 refusing edit on a degraded spec (use `comp set` for params)"
+            );
             let mut spec: proto::ComponentSpec = serde_json::from_value(info["spec"].clone())
                 .context("comp edit: unreadable spec in component_info")?;
-            reinject_choice_sets(&mut spec, &info);
+            reinject_choice_sets(c, name, &mut spec, &info).await?;
             if info["catalog"].as_bool().unwrap_or(false) {
                 // Composant catalogue : la spec interne est scellée —
                 // même borne que le formulaire client (params via

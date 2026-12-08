@@ -1396,8 +1396,17 @@ impl Daemon {
         before_seq: Option<u64>,
         after_seq: Option<u64>,
         limit: u32,
+        proto: Option<u32>,
     ) -> Result<Value> {
         let s = self.get_session(&session).await?;
+        // Borne individuelle réservée aux clients déclarant le
+        // contrat (#465) : en dessous, les formes historiques sont
+        // servies telles quelles — un vieux pair sans proto garde le
+        // plafond legacy #421 et n'est pas surpris par des diffs
+        // externalisés/tronqués qu'il n'a pas demandé.
+        let cap = proto
+            .map(|p| p >= proto::CLIENT_PROTO_COMPONENTS_LITE)
+            .unwrap_or(false);
         // Lecture disque (seek + parse JSONL) hors de l'executor :
         // c'est LA requête de la chaîne connect→open côté client,
         // un journal à index vide la gèlerait sinon (item #227).
@@ -1409,6 +1418,16 @@ impl Daemon {
                 let events = match after_seq {
                     Some(a) => s2.journal.read_page_after(&s2.dir, a, limit as usize)?,
                     None => s2.journal.read_page(&s2.dir, before_seq, limit as usize)?,
+                };
+                // Borne individuelle AVANT la page (proto ≥ LITE
+                // seulement) : un seul event historique (vieux diff
+                // inline >100 Ko, journaux d'avant l'externalisation
+                // #302) suffisait à faire sauter la frame entière
+                // (#465).
+                let events = if cap {
+                    cap_events(&s2.dir, events)
+                } else {
+                    events
                 };
                 // Borne OCTETS en plus du count : des events journalisés
                 // avec de gros diffs/sorties (journaux d'avant
@@ -2374,6 +2393,111 @@ fn session_meta_json(m: &SessionMeta, s: &Arc<Session>) -> Result<Value> {
     // ils sont récupérés à la demande (session_catalogs / fiche).
     elide_catalogs(&mut v);
     Ok(v)
+}
+
+/// Borne individuelle par event (#465) : `bound_events_page` garantit
+/// au moins un event par page — sans borne propre, UN event
+/// historique (diff inline ~107 Ko des journaux d'avant
+/// l'externalisation #302) faisait sauter `MAX_FRAME_BYTES`. Deux
+/// étages :
+/// 1. externalisation lazy des gros `diff` des tool calls vers un
+///    blob — même contrat qu'à l'écriture (`diff` = extrait,
+///    `diff_blob`/`diff_size` renseignés, le client sait déjà les
+///    rendre et `get_blob` les ressert) ;
+/// 2. filet générique `fit_json_budget` : toute chaîne restante est
+///    tronquée avec marqueur '…' ; si même le plancher ne tient pas,
+///    l'event est remplacé par un marqueur `error` borné.
+///
+/// `SINGLE_EVENT_BYTES` < budget page (48 Kio) pour qu'un event seul
+/// tienne toujours dans la frame avec l'enveloppe.
+fn cap_events(dir: &std::path::Path, events: Vec<proto::Event>) -> Vec<proto::Event> {
+    const SINGLE_EVENT_BYTES: usize = 32 * 1024;
+    events
+        .into_iter()
+        .map(|mut ev| {
+            if serde_json::to_string(&ev).map(|s| s.len()).unwrap_or(0) <= SINGLE_EVENT_BYTES {
+                return ev;
+            }
+            externalize_event_diff(dir, &mut ev);
+            if let Ok(v) = serde_json::to_value(&ev) {
+                if let Some(fit) = crate::jsonutil::fit_json_budget(&v, SINGLE_EVENT_BYTES, &[]) {
+                    if let Ok(e2) = serde_json::from_value::<proto::Event>(fit) {
+                        ev = e2;
+                        return ev;
+                    }
+                }
+            }
+            // Dernier recours : event marqueur borné — jamais de frame
+            // > cap à cause d'un seul event.
+            ev.kind = proto::EventKind::Error {
+                message: format!("event seq {} omitted: payload exceeds frame budget", ev.seq),
+            };
+            ev
+        })
+        .collect()
+}
+
+/// Étape 1 de `cap_events` : un `diff` inline > `FIELD_BYTES` des
+/// tool calls part en blob `{seq}-{call_id}.diff` (nom unique par
+/// event — `write_blob` ajoute, un nom partagé corromprait les
+/// lectures décalées). `diff` garde un extrait, `diff_blob`/`diff_size`
+/// permettent la récupération à la demande via `get_blob`.
+fn externalize_event_diff(dir: &std::path::Path, ev: &mut proto::Event) {
+    const FIELD_BYTES: usize = 8 * 1024;
+    const EXCERPT_CHARS: usize = 4 * 1024;
+    let (diff, diff_blob, diff_size, call_id) = match &mut ev.kind {
+        proto::EventKind::ToolCall {
+            diff,
+            diff_blob,
+            diff_size,
+            call_id,
+            ..
+        }
+        | proto::EventKind::ToolCallUpdate {
+            diff,
+            diff_blob,
+            diff_size,
+            call_id,
+            ..
+        } => (diff, diff_blob, diff_size, call_id.clone()),
+        _ => return,
+    };
+    let Some(d) = diff.take() else { return };
+    // Seuil mesuré sur la forme SÉRISÉE : un diff très échappé
+    // (contrôles, guillemets, backslashes ~6×) resté inline serait
+    // tronqué par le filet au lieu d'être récupérable via blob
+    // (#465 revue). `diff_size` reste la taille octet du blob.
+    if crate::jsonutil::json_str_cost(&d) <= FIELD_BYTES {
+        *diff = Some(d);
+        return;
+    }
+    // Blob déjà présent (event à moitié externalisé) : on ne
+    // re-sérialise pas, l'extrait suffit. `diff_size` existant = taille
+    // RÉELLE du diff complet — ne pas l'écraser par la longueur de
+    // l'extrait inline (#465 revue).
+    if diff_blob.is_some() {
+        *diff = Some(d.chars().take(EXCERPT_CHARS).collect());
+        if diff_size.is_none() {
+            *diff_size = Some(d.len() as u64);
+        }
+        return;
+    }
+    let name = format!("ev{}-{}.diff", ev.seq, call_id);
+    let size = d.len() as u64;
+    let excerpt: String = d.chars().take(EXCERPT_CHARS).collect();
+    match journal::write_blob_once(dir, &name, d.as_bytes()) {
+        Ok(rel) => {
+            *diff_blob = Some(rel);
+            *diff = Some(excerpt);
+            *diff_size = Some(size);
+        }
+        Err(_) => {
+            // Blob impossible (disque plein…) : extrait seul — la
+            // borne de frame prime sur la récupération.
+            *diff = Some(excerpt);
+            *diff_size = Some(size);
+        }
+    }
 }
 
 /// Borne OCTETS d'une page `events` en plus du count (~48 ko de JSON,

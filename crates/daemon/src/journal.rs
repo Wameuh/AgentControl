@@ -487,9 +487,56 @@ impl Journal {
 
 /// Écrit (append) un blob de sortie volumineux. Retourne le nom relatif.
 pub fn write_blob(dir: &Path, name: &str, data: &[u8]) -> Result<String> {
+    let (path, rel) = blob_path(dir, name);
+    std::fs::create_dir_all(path.parent().unwrap_or(dir))?;
+    let mut f = OpenOptions::new().create(true).append(true).open(&path)?;
+    f.write_all(data)?;
+    Ok(rel)
+}
+
+/// `write_blob` idempotent ET sûr en concurrence (#465 revue) : les
+/// requêtes sont dispatchées en tâches parallèles — deux lectures
+/// `events` simultanées ne doivent ni dupliquer le blob (append) ni
+/// servir un fichier partiel. Écriture dans un fichier temporaire
+/// voisin puis `rename` atomique : le lecteur voit l'ancien fichier
+/// complet ou le nouveau complet ; si la cible existe déjà (course),
+/// le rename l'écrase avec le MÊME contenu (le nom du blob est dérivé
+/// de l'event, la donnée est déterministe).
+pub fn write_blob_once(dir: &Path, name: &str, data: &[u8]) -> Result<String> {
+    let (path, rel) = blob_path(dir, name);
+    if path.exists() {
+        return Ok(rel);
+    }
+    std::fs::create_dir_all(path.parent().unwrap_or(dir))?;
+    static SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let uniq = format!(
+        "{}.tmp-{}-{}-{}",
+        path.file_name().and_then(|s| s.to_str()).unwrap_or("blob"),
+        std::process::id(),
+        SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0),
+    );
+    let tmp = path.with_file_name(uniq);
+    std::fs::write(&tmp, data)?;
+    if let Err(e) = std::fs::rename(&tmp, &path) {
+        let _ = std::fs::remove_file(&tmp);
+        // Windows refuse rename sur cible existante — si le blob a
+        // été écrit entre-temps le contenu est identique, on s'en
+        // sort quand même ; sinon c'est une vraie erreur.
+        if !(e.kind() == std::io::ErrorKind::AlreadyExists && path.exists()) {
+            return Err(e.into());
+        }
+    }
+    Ok(rel)
+}
+
+/// Chemin absolu + nom relatif sanitizé d'un blob (pas de traversal :
+/// alphanum + `-_.`, le reste → '_').
+fn blob_path(dir: &Path, name: &str) -> (PathBuf, String) {
     let bdir = dir.join("blobs");
-    std::fs::create_dir_all(&bdir)?;
-    // Sanitize : pas de traversal
     let safe: String = name
         .chars()
         .map(|c| {
@@ -500,10 +547,7 @@ pub fn write_blob(dir: &Path, name: &str, data: &[u8]) -> Result<String> {
             }
         })
         .collect();
-    let path = bdir.join(&safe);
-    let mut f = OpenOptions::new().create(true).append(true).open(&path)?;
-    f.write_all(data)?;
-    Ok(format!("blobs/{safe}"))
+    (bdir.join(&safe), format!("blobs/{safe}"))
 }
 
 /// Lit une tranche de blob [offset, offset+limit). Retourne (data, total_size).
@@ -801,6 +845,39 @@ mod tests {
             page.iter().map(|e| e.seq).collect::<Vec<_>>(),
             kept.iter().map(|e| e.seq).collect::<Vec<_>>()
         );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn write_blob_once_concurrent_idempotent() {
+        // Revue #465 : deux lectures `events` simultanées ne doivent ni
+        // dupliquer le blob ni servir un fichier partiel — écriture
+        // tmp+rename atomique, contenu identique déterministe.
+        let dir = tmpdir("blob-once");
+        let data = vec![b'x'; 200_000];
+        let mut hs = Vec::new();
+        for _ in 0..8 {
+            let (d, data) = (dir.clone(), data.clone());
+            hs.push(std::thread::spawn(move || {
+                for _ in 0..10 {
+                    write_blob_once(&d, "ev1-c1.diff", &data).unwrap();
+                }
+            }));
+        }
+        for h in hs {
+            h.join().unwrap();
+        }
+        let (blob, total) = read_blob(&dir, "blobs/ev1-c1.diff", 0, u64::MAX).unwrap();
+        assert_eq!(total, data.len() as u64);
+        assert_eq!(blob.len(), data.len());
+        assert!(blob.iter().all(|&b| b == b'x'));
+        // Pas de fichier temporaire résiduel.
+        let leftovers: Vec<_> = std::fs::read_dir(dir.join("blobs"))
+            .unwrap()
+            .filter_map(|e| e.ok())
+            .filter(|e| e.file_name().to_string_lossy().contains(".tmp-"))
+            .collect();
+        assert!(leftovers.is_empty());
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

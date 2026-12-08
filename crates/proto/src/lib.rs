@@ -894,6 +894,26 @@ pub const CLIENT_PROTO_CATALOGS: u32 = 2;
 /// le plafond legacy s'applique aux clients sans proto).
 pub const CLIENT_PROTO_COMPONENTS: u32 = 3;
 
+/// Niveau 4 : en plus des niveaux 1-3, les RPC « gros catalogues »
+/// sont bornés par construction (#465 — frames > MAX_FRAME_BYTES) :
+/// - `component_info` externalise les jeux de choix trop gros en
+///   `choice_sets[].external` — récupérés à la demande via
+///   `component_choices` (pages `offset`/`limit`), et les champs
+///   longs (descriptions, valeurs de params) sont tronqués avec
+///   marqueur ; la réponse reste sous le cap quel que soit le
+///   catalogue dynamique ;
+/// - `model_catalog` pagine (`offset`/`limit` → `next_offset`,
+///   `total`), comme `model_costs` ;
+/// - `events` borne chaque event individuel (~32 Kio) avant la page —
+///   un diff historique >100 Kio est externalisé en blob ou tronqué,
+///   jamais de frame `events` > cap pour un seul event ;
+/// - `component_catalog` reste borné par construction (catalogue
+///   livré ~30 entrées fixes).
+///
+/// En dessous, le démon garde les formes proto-3 (listes complètes —
+/// le plafond legacy couvre les clients sans proto).
+pub const CLIENT_PROTO_COMPONENTS_LITE: u32 = 4;
+
 /// Identité non sensible du client, transportée dans l'enveloppe
 /// `Request.client` : kind (`desktop`/`android`/`web`/`acctl`/…),
 /// version réellement buildée et plateforme/OS. Additive — les vieux
@@ -1089,8 +1109,20 @@ pub enum ReqKind {
     /// `catalogue_cmd`/`model_override_cmd` de `[agents.*]`) —
     /// {"models": [{value, label}]} ; vide quand le profil n'a pas de
     /// commande catalogue ou si la sonde échoue.
+    /// Proto ≥ CLIENT_PROTO_COMPONENTS_LITE : réponse paginée
+    /// {"models": […page…], "next_offset": n|null, "total": t} — un
+    /// catalogue large (1000+ modèles) dépassait le cap de frame
+    /// (#465). En dessous, forme historique non paginée.
     ModelCatalog {
         agent: String,
+        /// Rang de départ dans le catalogue (pagination proto ≥
+        /// CLIENT_PROTO_COMPONENTS_LITE — ignoré sinon).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        offset: Option<u64>,
+        /// Nombre max d'entrées par page (défaut côté démon — la page
+        /// est aussi bornée en octets sous MAX_FRAME_BYTES).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        limit: Option<u32>,
     },
     Send {
         session: String,
@@ -1696,6 +1728,25 @@ pub enum ReqKind {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         limit: Option<u64>,
     },
+    /// Page d'un jeu de choix `enum` de `params_schema` — sert les
+    /// `choice_sets` marqués `external` par `component_info` proto ≥
+    /// CLIENT_PROTO_COMPONENTS_LITE (#465 : un catalogue dynamique de
+    /// 1000+ modèles dépassait le cap de frame). `key` = clé du param
+    /// déclarant le choix (stable, contrairement à l'id de set
+    /// factorisé). Réponse :
+    /// `{choices, choice_labels, next_offset, total}` — `choices` et
+    /// `choice_labels` sont des pages alignées (même offset/limit).
+    ComponentChoices {
+        name: String,
+        key: String,
+        /// Rang de départ dans les choix (défaut 0).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        offset: Option<u64>,
+        /// Nombre max de choix par page (défaut/plafond côté démon —
+        /// la page est aussi bornée en octets sous MAX_FRAME_BYTES).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        limit: Option<u32>,
+    },
     /// Token de vue plugin éphémère (option B — vue en iframe
     /// sandboxée servie par le démon) : émis pour `name`, TTL ~5 min,
     /// scopé au composant, exigé par la route HTTP `/plugin/<name>/`
@@ -2108,6 +2159,7 @@ impl ReqKind {
             Self::ComponentInstall { .. } => "component_install",
             Self::ComponentSetParams { .. } => "component_set_params",
             Self::ComponentQuery { .. } => "component_query",
+            Self::ComponentChoices { .. } => "component_choices",
             Self::PluginViewToken { .. } => "plugin_view_token",
             Self::OrchestratorSet { .. } => "orchestrator_set",
             Self::OrchestratorConfig { .. } => "orchestrator_config",
@@ -2221,6 +2273,7 @@ pub const RPC_METHODS: &[&str] = &[
     "component_install",
     "component_set_params",
     "component_query",
+    "component_choices",
     "plugin_view_token",
     "orchestrator_set",
     "orchestrator_config",

@@ -142,6 +142,39 @@ const GIANT_LINE_BYTES: usize = proto::MAX_FRAME_BYTES;
 /// list_sessions ~1,5 Mo+) passent, les frames pathologiques restent
 /// bloquées.
 const LEGACY_FRAME_BYTES: usize = WRITE_QUEUE_BYTES;
+// Audit cap-safety RPC (#465) — réponses à payload variable et leur
+// borne pour les clients proto ≥ CLIENT_PROTO_COMPONENTS_LITE :
+// - `events` : page ≤48 Kio (bound_events_page) ET chaque event
+//   borné à 32 Kio (cap_events — diff >8 Kio externalisé en blob à
+//   la lecture, chaînes tronquées '…', dernier recours = event
+//   marqueur `error`) ;
+// - `component_info` : item borné à ~44 Kio — choice_sets
+//   externalisées `{external,key,total}` → `component_choices`
+//   (pages offset/limit), fit_json_budget sur le reste ;
+// - `component_catalog` : catalogue embarqué borné par construction
+//   (dizaines d'entrées métadonnées) ;
+// - `model_catalog` : paginé offset/limit → next_offset/total
+//   (page_catalog, budget 44 Kio) ;
+// - `model_costs` : déjà paginé (#429) ;
+// - `list_components` : forme allégée (#429) — linéaire en nombre de
+//   composants et champs `description`/`status.config_required`
+//   non bornés : un catalogue pathologique peut encore dépasser le
+//   cap (exception documentée, non paginée) ;
+// - `session_catalogs`/`session_info`/`list_sessions*`/`pr_list*` :
+//   catalogues élagués ou pagination curseur (#421/#429) ;
+// - `component_query`/`component_logs`/`daemon_log_tail`/`get_blob` :
+//   tranches octets/curseur (#415/#302) ;
+// - `list_agents`/`usage_stats`/`backlog_metrics`/`review_queue*`/
+//   `orchestrator_config`/`daemon_status`/`forge_list` : structures
+//   bornées par construction (profs/agrégats/fenêtres fixes — pas de
+//   liste utilisateur non bornée) ;
+// - `search_events` : matches bornés en octets + curseur (#429) ;
+// - `read_file`/`list_dir`/`find_files`/`download_path` : chunks
+//   bornés / listing borné (#415).
+// Les méthodes restantes sont des accusés bornés ou des mutations.
+// Proto < LITE : formes historiques (listes complètes) — le
+// plafond LEGACY_FRAME_BYTES couvre les clients sans proto, la garde
+// Outbox refuse borné au-delà pour les proto ≥ FRAME_CAP.
 /// Un flush qui ne s'écoule pas en 30 s = lien noir : la connexion meurt
 /// au lieu de rester zombie avec sa file qui gonfle.
 const WRITE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
@@ -1130,7 +1163,11 @@ impl Daemon {
             } => self.h_model_costs(agent, offset, limit, proto).await,
             ReqKind::RefreshAgentCaps { agent } => self.h_refresh_agent_caps(agent).await,
             ReqKind::InstallAgentAdapter { agent } => self.h_install_agent_adapter(agent).await,
-            ReqKind::ModelCatalog { agent } => self.h_model_catalog(agent).await,
+            ReqKind::ModelCatalog {
+                agent,
+                offset,
+                limit,
+            } => self.h_model_catalog(agent, offset, limit, proto).await,
             ReqKind::ListSessions => self.h_list_sessions(proto).await,
             ReqKind::ListSessionsPage { limit, offset } => {
                 self.h_list_sessions_page(limit, offset).await
@@ -1193,7 +1230,10 @@ impl Daemon {
                 before_seq,
                 after_seq,
                 limit,
-            } => self.h_events(session, before_seq, after_seq, limit).await,
+            } => {
+                self.h_events(session, before_seq, after_seq, limit, proto)
+                    .await
+            }
             ReqKind::SearchEvents {
                 session,
                 query,
@@ -1362,6 +1402,12 @@ impl Daemon {
                 offset,
                 limit,
             } => self.h_component_query(name, query, offset, limit).await,
+            ReqKind::ComponentChoices {
+                name,
+                key,
+                offset,
+                limit,
+            } => self.h_component_choices(name, key, offset, limit).await,
             ReqKind::PluginViewToken { name } => self.h_plugin_view_token(name).await,
             ReqKind::OrchestratorSet { enabled } => self.h_orch_set(enabled).await,
             ReqKind::OrchestratorConfig { patch } => self.h_orch_config(patch).await,

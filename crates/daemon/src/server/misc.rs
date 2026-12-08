@@ -425,7 +425,17 @@ impl Daemon {
 
     /// `ModelCatalog` : {"models": [{value, label}]} — liste vide quand
     /// le profil n'a pas de `catalogue_cmd` ou si la sonde échoue.
-    pub(super) async fn h_model_catalog(self: &Arc<Self>, agent: String) -> Result<Value> {
+    /// Proto ≥ CLIENT_PROTO_COMPONENTS_LITE : réponse paginée
+    /// {models, next_offset, total} — un catalogue large (1000+
+    /// modèles) dépassait le cap de frame (#465) ; les proto plus
+    /// anciens gardent la liste complète (plafond legacy).
+    pub(super) async fn h_model_catalog(
+        self: &Arc<Self>,
+        agent: String,
+        offset: Option<u64>,
+        limit: Option<u32>,
+        proto: Option<u32>,
+    ) -> Result<Value> {
         let profile = self
             .agent_profile(&agent)
             .await
@@ -460,6 +470,9 @@ impl Daemon {
                     });
                 }
             }
+        }
+        if proto.unwrap_or(0) >= proto::CLIENT_PROTO_COMPONENTS_LITE {
+            return Ok(crate::catalogue::page_catalog(&models, offset, limit));
         }
         Ok(json!({ "models": models }))
     }

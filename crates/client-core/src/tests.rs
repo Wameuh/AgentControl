@@ -622,10 +622,11 @@ async fn auth_handshake_sends_client_identity() {
     assert_eq!(v["client"]["version"], "1.2.3-rc.1");
     // Niveau protocole estampillé par le code fil — le niveau max de
     // ce client (cap de frame + catalogues élidés #421, composants
-    // allégés #429) ; le démon dégrade selon le niveau déclaré.
+    // allégés #429, réponses bornées #465) ; le démon dégrade selon
+    // le niveau déclaré.
     assert_eq!(
         v["client"]["proto"].as_u64(),
-        Some(proto::CLIENT_PROTO_COMPONENTS as u64)
+        Some(proto::CLIENT_PROTO_COMPONENTS_LITE as u64)
     );
     assert_eq!(v["client"]["platform"], "linux");
 }

@@ -163,10 +163,18 @@ export interface CompItem {
   /** Jeux de choix factorisés (proto ≥ COMPONENTS) : un param
    *  `choice_set: "csN"` de `spec.params_schema` pioche
    *  `choices`/`choice_labels` dans `choice_sets.csN` — les enums
-   *  dupliqués ne sont plus répétés par param. */
+   *  dupliqués ne sont plus répétés par param. Proto ≥ COMPONENTS_LITE :
+   *  un set volumineux arrive `{external, key, total}` — les choix se
+   *  résolvent à la demande via `component_choices` (#465). */
   choice_sets?: Record<
     string,
-    { choices?: string[]; choice_labels?: string[] }
+    {
+      choices?: string[];
+      choice_labels?: string[];
+      external?: boolean;
+      key?: string;
+      total?: number;
+    }
   >;
   status?: CompStatus;
   /** Instantané de l'orchestrateur natif — présent sur l'item
@@ -428,12 +436,23 @@ export interface ComponentItem {
   has_params?: boolean;
   /** Proto ≥ COMPONENTS : noms des requêtes déclarées. */
   queries?: string[];
-  /** Proto ≥ COMPONENTS : jeux de choix factorisés — voir CompItem. */
+  /** Proto ≥ COMPONENTS : jeux de choix factorisés — voir CompItem.
+   *  Proto ≥ COMPONENTS_LITE : sets volumineux en `{external, key}`. */
   choice_sets?: Record<
     string,
-    { choices?: string[]; choice_labels?: string[] }
+    {
+      choices?: string[];
+      choice_labels?: string[];
+      external?: boolean;
+      key?: string;
+      total?: number;
+    }
   >;
   status: ComponentStatus;
+  /** Proto ≥ COMPONENTS_LITE : la fiche a été dégradée par la borne
+   *  de frame (#465) — spec possiblement tronquée, ne pas la
+   *  ré-upserter (édition refusée côté client/acctl). */
+  bounded_degraded?: boolean;
   /** Vue plugin effective (spec.view_dir ou convention
    *  components/<name>/web/ côté démon) — bouton « ouvrir la vue ». */
   view?: boolean;

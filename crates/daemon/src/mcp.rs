@@ -40,9 +40,11 @@ async fn daemon_call(req: proto::ReqKind) -> Result<Value, String> {
             kind: Some("mcp".into()),
             version: Some(env!("CARGO_PKG_VERSION").into()),
             platform: Some(std::env::consts::OS.into()),
-            // Le serveur MCP pagination ses grosses réponses (#415) —
-            // même niveau protocole que les autres clients à jour.
-            proto: Some(proto::CLIENT_PROTO_FRAME_CAP),
+            // Le serveur MCP pagination ses grosses réponses (#415)
+            // et ne lit que des champs courts des events — proto ≥
+            // COMPONENTS_LITE (#465) pour bénéficier de la borne
+            // individuelle des events sans changer ses autres formes.
+            proto: Some(proto::CLIENT_PROTO_COMPONENTS_LITE),
         }),
     })
     .map_err(|e| e.to_string())?;

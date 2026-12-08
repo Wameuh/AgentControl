@@ -814,6 +814,7 @@ export const en = {
   comp_f_hc: "Healthcheck", comp_f_hc_addr: "TCP address",
   comp_f_hc_url: "HTTP URL", comp_f_hc_argv: "Probe command (one arg per line)",
   comp_save: "Save",
+  comp_degraded_edit: "« {name} » spec was truncated by the frame cap — edit refused to avoid writing back amputated values",
   comp_saved: "« {name} » saved", comp_removed: "« {name} » removed",
   comp_name_invalid: "invalid name ([a-z0-9-]+ expected)",
   comp_cmd_required: "command required for kind={kind}",

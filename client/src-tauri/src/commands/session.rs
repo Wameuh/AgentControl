@@ -547,7 +547,14 @@ fn req_from(method: &str, p: Value) -> Result<ReqKind, String> {
         // Provisioning adaptateur ACP côté démon (agents_auto registry,
         // #277) — bouton « installer » du dialogue nouvelle session.
         "install_agent_adapter" => ReqKind::InstallAgentAdapter { agent: s("agent") },
-        "model_catalog" => ReqKind::ModelCatalog { agent: s("agent") },
+        "model_catalog" => ReqKind::ModelCatalog {
+            agent: s("agent"),
+            offset: p.get("offset").and_then(Value::as_u64),
+            limit: p
+                .get("limit")
+                .and_then(Value::as_u64)
+                .and_then(|l| u32::try_from(l).ok()),
+        },
         // Auth guidée des agents (item #402) : flux de login piloté
         // par le démon — la saisie (code/clé) part en params.input,
         // jamais journalisée côté client non plus (le champ password
@@ -734,6 +741,15 @@ fn req_from(method: &str, p: Value) -> Result<ReqKind, String> {
         // gate capability daemon_status.components côté frontend.
         "list_components" => ReqKind::ListComponents,
         "component_info" => ReqKind::ComponentInfo { name: s("name") },
+        "component_choices" => ReqKind::ComponentChoices {
+            name: s("name"),
+            key: s("key"),
+            offset: p.get("offset").and_then(Value::as_u64),
+            limit: p
+                .get("limit")
+                .and_then(Value::as_u64)
+                .and_then(|l| u32::try_from(l).ok()),
+        },
         "component_query" => ReqKind::ComponentQuery {
             name: s("name"),
             query: s("query"),

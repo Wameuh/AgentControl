@@ -349,11 +349,16 @@ impl Components {
     /// Item `ListComponents` pour une spec (toml) ou un internal.
     /// `shared` = proto ≥ CLIENT_PROTO_COMPONENTS : factorisation des
     /// enums dupliqués en `choice_sets` (voir `item_json_opt`).
-    async fn item_of(&self, name: &str, shared: bool) -> Option<Value> {
+    async fn item_of(&self, name: &str, shared: bool, lite: bool) -> Option<Value> {
         if let Some(spec) = self.specs.read().await.get(name).cloned() {
             let st = self.status_of(&spec).await;
-            let mut item =
-                item_json_opt(&render::masked_spec(&spec), &st, "components.toml", shared);
+            let mut item = item_json_opt(
+                &render::masked_spec(&spec),
+                &st,
+                "components.toml",
+                shared,
+                lite,
+            );
             // Vue plugin effective (spec.view_dir ou convention
             // components/<name>/web/) — le client n'affiche le bouton
             // « ouvrir la vue » que si ce flag est vrai.
@@ -437,8 +442,14 @@ impl Components {
                 state: self.orch.component_state(),
                 ..Default::default()
             };
-            let mut item = item_json_opt(&spec, &st, "internal", shared);
+            let mut item = item_json_opt(&spec, &st, "internal", shared, lite);
             item["orchestrator"] = self.orch.status_json();
+            // L'instantané orch (assignments, stalled_plans…) est
+            // variable et non borné — re-borne l'item FINAL (#465
+            // revue : il échappait à item_json_opt).
+            if lite {
+                bound_item_final(&mut item);
+            }
             return Some(item);
         }
         if name == crate::server::agents_cfg::COMPONENT_NAME {
@@ -473,7 +484,7 @@ impl Components {
                 state: ComponentState::Running,
                 ..Default::default()
             };
-            return Some(item_json_opt(&spec, &st, "internal", shared));
+            return Some(item_json_opt(&spec, &st, "internal", shared, lite));
         }
         if name == rq::COMPONENT_NAME {
             // File de revue locale : params_schema/params de la
@@ -512,8 +523,12 @@ impl Components {
                 state: self.rq.component_state(),
                 ..Default::default()
             };
-            let mut item = item_json_opt(&spec, &st, "internal", shared);
+            let mut item = item_json_opt(&spec, &st, "internal", shared, lite);
             item["review_queue"] = self.rq.status_json();
+            // Même borne finale que `orchestrator` (#465 revue).
+            if lite {
+                bound_item_final(&mut item);
+            }
             return Some(item);
         }
         if name == crate::server::forges_cfg::COMPONENT_NAME {
@@ -555,7 +570,7 @@ impl Components {
                 state: ComponentState::Running,
                 ..Default::default()
             };
-            return Some(item_json_opt(&spec, &st, "internal", shared));
+            return Some(item_json_opt(&spec, &st, "internal", shared, lite));
         }
         if let Some(i) = INTERNALS.iter().find(|i| i.name == name) {
             let running = self.internal_active(name).await;
@@ -587,7 +602,7 @@ impl Components {
                 },
                 ..Default::default()
             };
-            return Some(item_json_opt(&spec, &st, "internal", shared));
+            return Some(item_json_opt(&spec, &st, "internal", shared, lite));
         }
         None
     }
@@ -677,7 +692,7 @@ impl Components {
             "queries": Vec::<String>::new(),
         });
         for (k, v) in extras {
-            item[k] = v;
+            item[k] = bound_list_extra(v);
         }
         Some(item)
     }
@@ -697,7 +712,7 @@ impl Components {
             let v = if lean {
                 self.summary_of(&n).await
             } else {
-                self.item_of(&n, false).await
+                self.item_of(&n, false, false).await
             };
             if let Some(v) = v {
                 out.push(v);
@@ -708,10 +723,58 @@ impl Components {
 
     /// Spec + état détaillé (`ComponentInfo`). `shared` : factorisation
     /// `choice_sets` des enums dupliqués (proto ≥ COMPONENTS).
-    pub async fn info(&self, name: &str, shared: bool) -> Result<Value> {
-        self.item_of(name, shared)
+    /// `lite` = proto ≥ CLIENT_PROTO_COMPONENTS_LITE : item borné sous
+    /// le cap de frame — les `choice_sets` volumineuses sont
+    /// externalisées (`external`/`key`/`total`, servies par
+    /// `component_choices`) et les longues chaînes tronquées (#465).
+    pub async fn info(&self, name: &str, shared: bool, lite: bool) -> Result<Value> {
+        self.item_of(name, shared, lite)
             .await
             .with_context(|| format!("unknown component: {name}"))
+    }
+
+    /// Page des choix d'un param `enum` — résout la spec COMPLÈTE en
+    /// rejouant `item_of` non-lite (factorisation `choice_sets`
+    /// reconstruite, internes inclus) puis pagine `choices`/`choice_labels`
+    /// alignées. Un param dont le jeu est factorisé lit
+    /// `choice_sets[choice_set]` ; sinon ses `choices` inline.
+    /// Sert les `choice_sets` marqués `external` par `component_info`
+    /// proto ≥ CLIENT_PROTO_COMPONENTS_LITE (#465).
+    pub async fn choices_of(
+        &self,
+        name: &str,
+        key: &str,
+        offset: Option<u64>,
+        limit: Option<u32>,
+    ) -> Result<Value> {
+        let item = self
+            .item_of(name, true, false)
+            .await
+            .with_context(|| format!("unknown component: {name}"))?;
+        let schema = item
+            .pointer("/spec/params_schema")
+            .and_then(Value::as_array)
+            .context("component has no params_schema")?;
+        let p = schema
+            .iter()
+            .find(|p| p.get("key").and_then(Value::as_str) == Some(key))
+            .with_context(|| format!("unknown param key: {key}"))?;
+        let (choices, labels) = match p.get("choice_set").and_then(Value::as_str) {
+            Some(id) => {
+                let set = item
+                    .pointer(&format!("/choice_sets/{id}"))
+                    .with_context(|| format!("missing choice_set: {id}"))?;
+                (
+                    set.get("choices").cloned().unwrap_or(Value::Null),
+                    set.get("choice_labels").cloned().unwrap_or(Value::Null),
+                )
+            }
+            None => (
+                p.get("choices").cloned().unwrap_or(Value::Null),
+                p.get("choice_labels").cloned().unwrap_or(Value::Null),
+            ),
+        };
+        Ok(page_str_lists(&choices, &labels, offset, limit))
     }
 
     // -------------------------------------------------------------------
@@ -1380,23 +1443,38 @@ fn item_json(spec: &ComponentSpec, st: &ComponentStatus, source: &str) -> Value 
 /// param — le schéma orchestrateur dupliquait ~12 fois les mêmes
 /// listes de modèles/modes (~50 Ko → ~5 Ko). Le client réinjecte les
 /// listes à la lecture ; les vieux proto gardent la forme à plat.
-fn item_json_opt(spec: &ComponentSpec, st: &ComponentStatus, source: &str, shared: bool) -> Value {
+fn item_json_opt(
+    spec: &ComponentSpec,
+    st: &ComponentStatus,
+    source: &str,
+    shared: bool,
+    lite: bool,
+) -> Value {
     if !shared {
         return item_json(spec, st, source);
     }
     let mut s = spec.clone();
-    let sets = share_spec_choices(&mut s);
+    // `lite` (#465) : TOUT enum est factorisé, pas seulement les
+    // dupliqués — un jeu à usage unique mais volumineux doit pouvoir
+    // être externalisé (`external`/`key` → component_choices), sinon
+    // `params_schema` resterait non borné.
+    let sets = share_spec_choices(&mut s, lite);
     let mut item = item_json(&s, st, source);
     if !sets.as_object().is_some_and(|m| m.is_empty()) {
         item["choice_sets"] = sets;
+    }
+    if lite {
+        bound_component_item(&mut item, &s);
     }
     item
 }
 
 /// Remplace les `choices`/`choice_labels` dupliqués (≥2 params à
 /// contenu identique) par des `choice_set` et retourne l'objet
-/// `choice_sets` (vide = rien à factoriser).
-fn share_spec_choices(spec: &mut ComponentSpec) -> Value {
+/// `choice_sets` (vide = rien à factoriser). `all` = proto LITE :
+/// chaque enum non vide est factorisé, même à usage unique — un jeu
+/// volumineux unique doit rester externalisable (#465).
+fn share_spec_choices(spec: &mut ComponentSpec, all: bool) -> Value {
     let mut counts: HashMap<String, usize> = HashMap::new();
     for p in &spec.params_schema {
         if p.choices.is_empty() {
@@ -1412,7 +1490,7 @@ fn share_spec_choices(spec: &mut ComponentSpec) -> Value {
             continue;
         }
         let key = serde_json::to_string(&(&p.choices, &p.choice_labels)).unwrap_or_default();
-        if counts.get(&key).copied().unwrap_or(0) < 2 {
+        if !all && counts.get(&key).copied().unwrap_or(0) < 2 {
             continue;
         }
         let id = match ids.get(&key) {
@@ -1440,6 +1518,359 @@ fn share_spec_choices(spec: &mut ComponentSpec) -> Value {
         p.choice_labels = Vec::new();
     }
     Value::Object(sets)
+}
+
+// -------------------------------------------------------------------
+// Borne `component_info` proto ≥ CLIENT_PROTO_COMPONENTS_LITE (#465)
+// -------------------------------------------------------------------
+
+/// Budget OCTETS de la réponse `component_info` bornée — même marge
+/// que les pages events/catalogues (~44 Kio, enveloppe incluse sous
+/// `proto::MAX_FRAME_BYTES`).
+const INFO_BUDGET: usize = 44 * 1024;
+/// Un `choice_set` inline au-delà de cette taille est externalisé :
+/// ses choix sont resservis à la demande par `component_choices`.
+const SET_INLINE_BYTES: usize = 4 * 1024;
+
+/// Borne `component_info` par construction (#465) : la factorisation
+/// #429 déduplique mais n'empêche pas la croissance (catalogues
+/// dynamiques de modèles/workspaces, descriptions longues, params
+/// nombreux — 89 Ko observés). Étages :
+/// 1. externalisation des `choice_sets` > `SET_INLINE_BYTES` en
+///    `{external, key, total}` — `key` = clé du param déclarant le
+///    jeu (stable ; `component_choices` le résout) ;
+/// 2. `fit_json_budget` sur le reste (sauf `choice_sets`, dont les
+///    valeurs inline ne doivent jamais être tronquées — une valeur
+///    coupée ne matcherait plus le param) ;
+/// 3. si le budget ne tient toujours pas, TOUS les sets restants
+///    passent en marqueurs externes puis nouvelle tentative ;
+/// 4. dernier recours : `spec` retiré — la fiche garde nom/état et
+///    les marqueurs `external` restent résolubles via
+///    `component_choices` (qui reconstruit la spec complète).
+fn bound_component_item(item: &mut Value, spec: &ComponentSpec) {
+    // set_id → clé du premier param l'utilisant (les sets partagés
+    // ont des listes identiques : n'importe quelle clé résout).
+    let mut set_key: HashMap<String, String> = HashMap::new();
+    for p in &spec.params_schema {
+        if let Some(id) = &p.choice_set {
+            set_key.entry(id.clone()).or_insert_with(|| p.key.clone());
+        }
+    }
+    bound_item_with_set_key(item, &set_key);
+}
+
+/// Instantané interne variable (`orchestrator`, `review_queue`) dans
+/// un item de liste allégé : borné pour que la frame
+/// `list_components` ne saute pas sur un gros ledger — même classe de
+/// trou que `component_info` (#465 revue). La troncature pose
+/// `bounded_degraded` dans l'extra (lecture seule, jamais
+/// round-tripée).
+fn bound_list_extra(v: Value) -> Value {
+    const EXTRA_BUDGET: usize = 24 * 1024;
+    if serde_json::to_string(&v).map(|s| s.len()).unwrap_or(0) <= EXTRA_BUDGET {
+        return v;
+    }
+    match crate::jsonutil::fit_json_budget_ex(&v, EXTRA_BUDGET, &[]) {
+        Some((mut fit, tr)) => {
+            if tr && fit.is_object() {
+                fit["bounded_degraded"] = json!(true);
+            }
+            fit
+        }
+        None => json!({ "bounded_degraded": true }),
+    }
+}
+
+/// Re-borne un item APRÈS insertion d'extras internes (`orchestrator`,
+/// `review_queue` — instantanés variables non couverts par
+/// `item_json_opt`, #465 revue) : même pipeline, `set_key` relu depuis
+/// la spec déjà factorisée dans l'item (`choice_set` + `key` par
+/// param). Idempotent : relancer après le premier passage ne change
+/// rien tant que rien n'a été ajouté.
+fn bound_item_final(item: &mut Value) {
+    let mut set_key: HashMap<String, String> = HashMap::new();
+    if let Some(schema) = item
+        .pointer("/spec/params_schema")
+        .and_then(Value::as_array)
+    {
+        for p in schema {
+            if let (Some(id), Some(k)) = (
+                p.get("choice_set").and_then(Value::as_str),
+                p.get("key").and_then(Value::as_str),
+            ) {
+                set_key
+                    .entry(id.to_string())
+                    .or_insert_with(|| k.to_string());
+            }
+        }
+    }
+    bound_item_with_set_key(item, &set_key);
+}
+
+fn bound_item_with_set_key(item: &mut Value, set_key: &HashMap<String, String>) {
+    // `degraded` = la forme renvoyée n'est plus la spec fidèle —
+    // marquée `bounded_degraded` pour que acctl/l'UI refusent un
+    // round-trip d'édition sur une fiche amputée (#465 revue).
+    let mut degraded = false;
+    externalize_sets(item, set_key, SET_INLINE_BYTES);
+    if let Some((fit, tr)) =
+        crate::jsonutil::fit_json_budget_ex(item, INFO_BUDGET, &["choice_sets"])
+    {
+        degraded |= tr;
+        *item = fit;
+        if degraded {
+            mark_degraded(item);
+        }
+        return;
+    }
+    externalize_sets(item, set_key, 0);
+    if let Some((fit, tr)) =
+        crate::jsonutil::fit_json_budget_ex(item, INFO_BUDGET, &["choice_sets"])
+    {
+        degraded |= tr;
+        *item = fit;
+        if degraded {
+            mark_degraded(item);
+        }
+        return;
+    }
+    // Dernier recours : `spec` retiré — la fiche garde nom/état et
+    // les marqueurs `external` restent résolubles via
+    // `component_choices` (qui reconstruit la spec complète).
+    if let Some(o) = item.as_object_mut() {
+        if o.remove("spec").is_some() {
+            degraded = true;
+        }
+    }
+    match crate::jsonutil::fit_json_budget_ex(item, INFO_BUDGET, &["choice_sets"]) {
+        Some((mut fit, tr)) => {
+            degraded |= tr;
+            if degraded {
+                mark_degraded(&mut fit);
+            }
+            *item = fit;
+        }
+        // Forme terminale volontairement minimale : nom borné,
+        // `status` passé par `bound_status` (config_required est une
+        // liste non bornée — la conserver brute pouvait faire
+        // échouer ce repli, #465 revue), métadonnées courtes +
+        // marqueur.
+        None => {
+            let o = item.as_object().cloned().unwrap_or_default();
+            let mut m = serde_json::Map::new();
+            for k in ["name", "kind", "autostart", "status", "source", "catalog"] {
+                if let Some(v) = o.get(k) {
+                    let v = match (k, v) {
+                        ("name", Value::String(s)) => {
+                            json!(crate::jsonutil::json_budget_truncate(s, 256))
+                        }
+                        ("status", st) => bound_status(st),
+                        (_, v) => v.clone(),
+                    };
+                    m.insert(k.into(), v);
+                }
+            }
+            if let Some(Value::String(d)) = o.get("description") {
+                m.insert(
+                    "description".into(),
+                    json!(crate::jsonutil::json_budget_truncate(d, 512)),
+                );
+            }
+            m.insert("bounded_degraded".into(), json!(true));
+            let mut it = Value::Object(m);
+            // Garantie finale : une structure `status` inattendue ne
+            // doit jamais faire échouer ce dernier recours — on ne
+            // garde alors que nom + état.
+            if serde_json::to_string(&it)
+                .map(|s| s.len())
+                .unwrap_or(usize::MAX)
+                > INFO_BUDGET
+            {
+                let mut m2 = serde_json::Map::new();
+                if let Some(Value::String(n)) = o.get("name") {
+                    m2.insert(
+                        "name".into(),
+                        json!(crate::jsonutil::json_budget_truncate(n, 256)),
+                    );
+                }
+                if let Some(st) = o.get("status") {
+                    m2.insert(
+                        "status".into(),
+                        json!({ "state": st.get("state").cloned().unwrap_or(Value::Null) }),
+                    );
+                }
+                m2.insert("bounded_degraded".into(), json!(true));
+                it = Value::Object(m2);
+            }
+            *item = it;
+        }
+    }
+}
+
+/// Pose `"bounded_degraded": true` sur une fiche dont la forme a été
+/// tronquée/externalisée au-delà du nominal — signal pour les
+/// clients qui réutilisent `spec` (acctl `comp edit`, éditeur UI) :
+/// une spec amputée ne doit jamais être ré-upsertée.
+fn mark_degraded(item: &mut Value) {
+    if let Some(o) = item.as_object_mut() {
+        o.insert("bounded_degraded".into(), json!(true));
+    }
+}
+
+/// `status` borné pour la forme terminale de `component_info` :
+/// `config_required` est la seule liste non bornée (clés de params
+/// required, longueur et nombre libres) — on n'en garde que 32
+/// entrées de ≤128 o + le total, avec marqueur de troncature ; les
+/// autres champs passent par `cap_json_strings` (revue #465).
+fn bound_status(v: &Value) -> Value {
+    let Value::Object(o) = v else {
+        return match v {
+            Value::String(s) => json!(crate::jsonutil::json_budget_truncate(s, 64)),
+            other => other.clone(),
+        };
+    };
+    let mut m = serde_json::Map::new();
+    for (k, x) in o {
+        if k == "config_required" {
+            if let Some(a) = x.as_array() {
+                let kept: Vec<Value> = a
+                    .iter()
+                    .take(32)
+                    .map(|e| match e {
+                        Value::String(s) => {
+                            json!(crate::jsonutil::json_budget_truncate(s, 128))
+                        }
+                        other => other.clone(),
+                    })
+                    .collect();
+                m.insert("config_required".into(), Value::Array(kept));
+                m.insert("config_required_total".into(), json!(a.len()));
+                if a.len() > 32 {
+                    m.insert("config_required_truncated".into(), json!(true));
+                }
+            }
+            continue;
+        }
+        let mut x = x.clone();
+        let mut _tr = false;
+        crate::jsonutil::cap_json_strings(&mut x, 512, &[], &mut _tr);
+        m.insert(k.clone(), x);
+    }
+    Value::Object(m)
+}
+
+/// Remplace les `choice_sets` de plus de `threshold` octets
+/// sérialisés par `{external: true, key, total}` — `threshold` 0
+/// externalise tout (un set non vide dépasse toujours 0 octet). Les
+/// sets déjà externalisés (`{external:true}`) sont sautés : les
+/// retraiter perdrait leur `total` (#465 revue).
+fn externalize_sets(item: &mut Value, set_key: &HashMap<String, String>, threshold: usize) {
+    let Some(sets) = item.get_mut("choice_sets").and_then(Value::as_object_mut) else {
+        return;
+    };
+    for (id, set) in sets.iter_mut() {
+        if set.get("external").and_then(Value::as_bool) == Some(true) {
+            continue;
+        }
+        let size = serde_json::to_string(set).map(|s| s.len()).unwrap_or(0);
+        if size <= threshold {
+            continue;
+        }
+        let total = set
+            .get("choices")
+            .and_then(Value::as_array)
+            .map(|a| a.len() as u64)
+            .unwrap_or(0);
+        let key = set_key.get(id).cloned().unwrap_or_default();
+        *set = json!({ "external": true, "key": key, "total": total });
+    }
+}
+
+/// Pagination d'une paire `choices`/`choice_labels` (tables JSON de
+/// chaînes) — fenêtre `offset`/`limit` ET budget octets, même contrat
+/// que `catalogue::page_catalog` : {choices, choice_labels,
+/// next_offset, total}. Les labels sont paginés alignés (Null quand
+/// le param n'en déclare pas).
+fn page_str_lists(
+    choices: &Value,
+    labels: &Value,
+    offset: Option<u64>,
+    limit: Option<u32>,
+) -> Value {
+    const PAGE_BYTES: usize = 40 * 1024;
+    const DEFAULT_LIMIT: u64 = 500;
+    const MAX_LIMIT: u64 = 5000;
+    let arr = choices.as_array().cloned().unwrap_or_default();
+    let labs = labels.as_array().cloned().unwrap_or_default();
+    let total = arr.len() as u64;
+    let start = offset.unwrap_or(0).min(total) as usize;
+    let maxn = limit
+        .map(|l| l as u64)
+        .unwrap_or(DEFAULT_LIMIT)
+        .clamp(1, MAX_LIMIT);
+    let mut out_c = Vec::new();
+    let mut out_l = Vec::new();
+    let mut bytes = 0usize;
+    let mut end = start;
+    // Une entrée indivisible a été tronquée : le marqueur `truncated`
+    // de la page l'expose — les clients qui réinjectent ces choix
+    // dans une spec (acctl comp edit) refusent le round-trip plutôt
+    // que de persister une valeur amputée (#465 revue).
+    let mut truncated = false;
+    while end < arr.len() && (end - start) < maxn as usize {
+        let sz = str_list_cost(&arr[end]) + labs.get(end).map(str_list_cost).unwrap_or(0) + 8;
+        if end > start && bytes + sz > PAGE_BYTES {
+            break;
+        }
+        if sz > PAGE_BYTES {
+            // Entrée indivisible > budget : forme dégradée bornée —
+            // la/les chaînes sont tronquées plutôt que de laisser la
+            // frame exploser (revue #465).
+            let mut c = arr[end].clone();
+            shrink_str_value(&mut c, PAGE_BYTES.saturating_sub(64));
+            let mut l = labs.get(end).cloned().unwrap_or(Value::Null);
+            shrink_str_value(&mut l, 4 * 1024);
+            bytes += str_list_cost(&c) + str_list_cost(&l) + 8;
+            out_c.push(c);
+            out_l.push(l);
+            end += 1;
+            truncated = true;
+            continue;
+        }
+        bytes += sz;
+        out_c.push(arr[end].clone());
+        out_l.push(labs.get(end).cloned().unwrap_or(Value::Null));
+        end += 1;
+    }
+    let next = (end < arr.len()).then_some(end as u64);
+    let mut page = json!({
+        "choices": out_c,
+        "choice_labels": out_l,
+        "next_offset": next,
+        "total": total,
+    });
+    if truncated {
+        page["truncated"] = json!(true);
+    }
+    page
+}
+
+/// Coût sérialisé d'une entrée de liste de chaînes — mesure exacte
+/// (échappement JSON inclus) via `json_str_cost` ; les valeurs non
+/// chaîne sont mesurées par leur forme JSON complète.
+fn str_list_cost(v: &Value) -> usize {
+    match v.as_str() {
+        Some(s) => crate::jsonutil::json_str_cost(s),
+        None => serde_json::to_string(v).map(|s| s.len()).unwrap_or(0),
+    }
+}
+
+/// Tronque une `Value::String` à `budget` octets sérialisés (marqueur
+/// '…' inclus) ; les autres formes sont laissées telles quelles.
+fn shrink_str_value(v: &mut Value, budget: usize) {
+    if let Value::String(s) = v {
+        *s = crate::jsonutil::json_budget_truncate(s, budget);
+    }
 }
 
 pub(crate) fn kind_name(k: ComponentKind) -> &'static str {
