@@ -346,6 +346,33 @@ pub(super) fn parse_reset_at(
     None
 }
 
+/// Aperçus bornés (budgets en OCTETS SÉRISÉS, jsonutil — #429)
+/// partagés entre la file et les steers en vol : textes tronqués +
+/// drapeaux de troncature alignés.
+fn budgeted_previews<'a>(texts: impl Iterator<Item = &'a String>) -> (Vec<String>, Vec<bool>) {
+    const TOTAL: usize = 40 * 1024;
+    const EACH: usize = 8 * 1024;
+    const MIN_ENTRY: usize = 16; // en dessous, même « … » ne tient pas
+    let mut out = Vec::new();
+    let mut flags = Vec::new();
+    let mut used = 0usize;
+    for t in texts {
+        if used >= TOTAL {
+            break;
+        }
+        let budget = EACH.min(TOTAL - used);
+        if budget < MIN_ENTRY {
+            break;
+        }
+        let s = crate::jsonutil::json_budget_truncate(t, budget);
+        let truncated = s != *t;
+        used += crate::jsonutil::json_str_cost(&s) + 1; // + virgule
+        out.push(s);
+        flags.push(truncated);
+    }
+    (out, flags)
+}
+
 impl Session {
     // -----------------------------------------------------------------------
     // API publique (dispatchée par le serveur)
@@ -357,9 +384,12 @@ impl Session {
     /// concurrent pendant le tour — l'agent l'injecte au prochain point
     /// d'arrêt s'il le supporte ; refus → fallback en file.
     /// Le `user_message` est journalisé à l'envoi effectif : au drain
-    /// pour la file, dès la remise à l'agent pour un steer — un message
-    /// en file peut être édité/retiré, le chat doit montrer la version
-    /// réellement reçue par l'agent.
+    /// pour la file, à la remise établie (Ok du session/prompt
+    /// concurrent) pour un steer — un message en file peut être
+    /// édité/retiré et un steer peut être refusé, le chat doit
+    /// montrer la version réellement reçue par l'agent (#469 :
+    /// pendant l'attente le texte vit dans `steer_pending`, affiché
+    /// « injection en cours » dans la zone de file, jamais en bulle).
     /// Retourne dès l'enfilement : la file est à jour pour le client.
     /// Vrai = prompt enfilé sur session endormie — le caller (serveur)
     /// devrait appeler spawn_wake ; consultatif : `waking` n'est armé
@@ -430,11 +460,13 @@ impl Session {
         // timeout (#461). Il tombe dans le chemin normal : en file,
         // livré par le drain en fin de tour avec sysline explicite.
         if steer && !force && !is_compact_cmd(text) && self.busy.load(Ordering::SeqCst) {
-            // Le user_message est journalisé dès la remise à l'agent —
-            // le RPC session/prompt ne rend la main qu'à la fin du tour,
-            // attendre son retour cacherait le message jusqu'à idle.
-            // Refus → fallback en file en UserJournaled : le drain ne
-            // réémet pas le message déjà visible.
+            // Le user_message n'est journalisé qu'à la remise établie
+            // (Ok du session/prompt concurrent) : le RPC peut ne
+            // rendre la main qu'en fin de tour et un refus remet le
+            // message en file — journaliser avant produirait une bulle
+            // user pour un message qui ressert en file (#469). Pendant
+            // l'attente le texte vit dans steer_pending, affiché
+            // « injection en cours » dans la zone de file.
             let me = self.me.clone();
             let text = text.to_string();
             // Génération capturée AVANT le spawn : une tâche schedulée après
@@ -446,33 +478,51 @@ impl Session {
                 if s.spawn_gen.load(Ordering::SeqCst) != gen {
                     return;
                 }
-                s.emit(EventKind::UserMessage {
-                    text: text.clone(),
-                    steer: true,
-                    origin: None,
-                    spawn_prompt: false,
-                });
+                s.steer_flight_begin(&text);
                 // Reprise en main utilisateur — même levée du garde
                 // anti-boucle compact que le drain.
                 s.note_user_turn();
-                if let Err(e) = s.prompt_rpc(&text).await {
-                    if s.spawn_gen.load(Ordering::SeqCst) != gen {
-                        return;
+                let res = s.prompt_rpc(&text).await;
+                // Clear pendant le RPC : le message appartient à
+                // l'ancien contexte — ni journal ni remise en file.
+                if s.spawn_gen.load(Ordering::SeqCst) != gen {
+                    s.steer_flight_end(&text);
+                    return;
+                }
+                match res {
+                    Ok(_) => {
+                        // La bulle précède le retrait « en cours » :
+                        // le client ne voit jamais le message ni dans
+                        // la file ni dans le fil.
+                        s.emit(EventKind::UserMessage {
+                            text: text.clone(),
+                            steer: true,
+                            origin: None,
+                            spawn_prompt: false,
+                        });
+                        s.steer_flight_end(&text);
                     }
-                    s.emit(EventKind::sys(
-                        "steer_refused",
-                        serde_json::json!({ "err": format!("{e}") }),
-                        format!("steer refused ({e}) — message queued"),
-                    ));
-                    // Remise en file inconditionnelle (la condition
-                    // de drain ne doit pas la sauter). Un runner est
-                    // supposé présent (busy vrai = tour en vol ou
-                    // steer concurrent) ; si le pop du runner est déjà
-                    // passé, son propre relais livrera — drain
-                    // explicite seulement quand la file était vide.
-                    let already = s.enqueue_prompt(&text, false, PromptSrc::UserJournaled);
-                    if !already {
-                        s.drain_queue().await;
+                    Err(e) => {
+                        s.steer_flight_end(&text);
+                        s.emit(EventKind::sys(
+                            "steer_refused",
+                            serde_json::json!({ "err": format!("{e}") }),
+                            format!("steer refused ({e}) — message queued"),
+                        ));
+                        // Rien n'a été journalisé : src User — le
+                        // drain émettra le user_message à la livraison
+                        // effective. Remise en file inconditionnelle
+                        // (la condition de drain ne doit pas la
+                        // sauter). Un runner est supposé présent (busy
+                        // vrai = tour en vol ou steer concurrent) ; si
+                        // le pop du runner est déjà passé, son propre
+                        // relais livrera — drain explicite seulement
+                        // quand la file était vide.
+                        let already =
+                            s.enqueue_prompt(&text, false, PromptSrc::User);
+                        if !already {
+                            s.drain_queue().await;
+                        }
                     }
                 }
             });
@@ -1107,28 +1157,37 @@ impl Session {
     /// message s'il était renvoyé tel quel à queue_edit) ;
     /// `queue_entry_page` relit le texte intégral pour ça.
     pub fn queue_snapshot_flagged(&self) -> (Vec<String>, Vec<bool>) {
-        const TOTAL: usize = 40 * 1024;
-        const EACH: usize = 8 * 1024;
-        const MIN_ENTRY: usize = 16; // en dessous, même « … » ne tient pas
         let q = self.prompt_queue.lock().unwrap();
-        let mut out = Vec::with_capacity(q.len());
-        let mut flags = Vec::with_capacity(q.len());
-        let mut used = 0usize;
-        for (t, _) in q.iter() {
-            if used >= TOTAL {
-                break;
-            }
-            let budget = EACH.min(TOTAL - used);
-            if budget < MIN_ENTRY {
-                break;
-            }
-            let s = crate::jsonutil::json_budget_truncate(t, budget);
-            let truncated = s != *t;
-            used += crate::jsonutil::json_str_cost(&s) + 1; // + virgule
-            out.push(s);
-            flags.push(truncated);
+        budgeted_previews(q.iter().map(|(t, _)| t))
+    }
+
+    /// Steer en vol : le texte entre dans la zone de file
+    /// (« injection en cours ») — jamais de bulle user tant que le
+    /// session/prompt concurrent n'a pas rendu son verdict (#469).
+    fn steer_flight_begin(&self, text: &str) {
+        self.steer_pending.lock().unwrap().push(text.to_string());
+        self.emit_queue_changed();
+    }
+
+    /// Résolution d'un steer en vol — un retrait par occurrence
+    /// (doublons stricts possibles : le compte doit rester juste).
+    fn steer_flight_end(&self, text: &str) {
+        let removed = {
+            let mut p = self.steer_pending.lock().unwrap();
+            p.iter().position(|t| t == text).map(|i| p.remove(i))
+        };
+        if removed.is_some() {
+            self.emit_queue_changed();
         }
-        (out, flags)
+    }
+
+    /// Aperçus des steers en vol — même budget que la file ;
+    /// affichage seul (l'entrée n'existe pas dans prompt_queue : pas
+    /// d'édition, de drop ni de promote tant que le RPC n'est pas
+    /// résolu).
+    pub fn steer_pending_snapshot(&self) -> Vec<String> {
+        let p = self.steer_pending.lock().unwrap();
+        budgeted_previews(p.iter()).0
     }
 
     /// Page d'une entrée de file pour `queue_get` (#429) : `queue_list`
@@ -1355,16 +1414,12 @@ impl Session {
                 serde_json::json!({}),
                 "queued message promoted to steer by the user",
             ));
-            // User → user_message steer journalisé à la remise (comme
-            // send_prompt). Peer/Auto : déjà tracés par leur émetteur.
-            if src == PromptSrc::User {
-                s.emit(EventKind::UserMessage {
-                    text: text.clone(),
-                    steer: true,
-                    origin: None,
-                    spawn_prompt: false,
-                });
-            }
+            // « Injection en cours » dans la zone de file : le
+            // user_message n'est journalisé qu'à la remise établie
+            // (Ok du session/prompt), jamais pour un steer refusé qui
+            // retourne en file (#469). Peer/Auto : déjà tracés par
+            // leur émetteur.
+            s.steer_flight_begin(&text);
             // Même levée du garde compact que le drain : un message
             // utilisateur remis à l'agent est une reprise en main.
             if matches!(src, PromptSrc::User | PromptSrc::UserJournaled) {
@@ -1372,9 +1427,25 @@ impl Session {
             }
             match s.prompt_rpc(&text).await {
                 Ok(_) => {
+                    // Remise établie : User → user_message steer
+                    // journalisé ici, à sa position temporelle réelle.
+                    // Un clear pendant le RPC appartient à l'ancien
+                    // contexte — rien à journaliser dans le nouveau.
+                    if src == PromptSrc::User
+                        && s.spawn_gen.load(Ordering::SeqCst) == gen
+                    {
+                        s.emit(EventKind::UserMessage {
+                            text: text.clone(),
+                            steer: true,
+                            origin: None,
+                            spawn_prompt: false,
+                        });
+                    }
+                    s.steer_flight_end(&text);
                     let _ = ack_tx.send(None);
                 }
                 Err(e) => {
+                    s.steer_flight_end(&text);
                     // Clear pendant le RPC : pas de ré-enfilement d'un
                     // message d'un contexte disparu.
                     if s.spawn_gen.load(Ordering::SeqCst) != gen {
@@ -1386,13 +1457,10 @@ impl Session {
                         serde_json::json!({ "err": format!("{e}") }),
                         format!("steer refused ({e}) — message put back in queue"),
                     ));
-                    // User → UserJournaled : le user_message steer est
-                    // déjà visible, le drain ne doit pas le réémettre.
-                    let src2 = if src == PromptSrc::User {
-                        PromptSrc::UserJournaled
-                    } else {
-                        src
-                    };
+                    // Rien n'a été journalisé pour ce steer : src
+                    // inchangé — un User sera journalisé par le drain
+                    // à la livraison effective, un UserJournaled
+                    // reste tel quel (déjà dans le journal).
                     // Même arm que enqueue_prompt : remise en file
                     // pendant un réveil en vol — l'entrée doit survivre
                     // à un réveil raté.
@@ -1404,7 +1472,7 @@ impl Session {
                     let was_busy = {
                         let mut q = s.prompt_queue.lock().unwrap();
                         let at = idx.min(q.len());
-                        q.insert(at, (text.clone(), src2));
+                        q.insert(at, (text.clone(), src));
                         s.busy.swap(true, Ordering::SeqCst)
                     };
                     s.emit_queue_changed();

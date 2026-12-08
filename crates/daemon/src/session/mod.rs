@@ -202,6 +202,12 @@ pub struct Session {
     /// un prompt peer drainé ne doit PAS devenir un user_message dans le
     /// journal (son PeerMessage est déjà journalisé côté appelant).
     prompt_queue: Mutex<std::collections::VecDeque<(String, PromptSrc)>>,
+    /// Steers en vol : textes des session/prompt concurrents tentés et
+    /// pas encore résolus (accepté → `user_message` journalisé à la
+    /// remise établie, refusé → remis en file). Exposés à côté de la
+    /// file (« injection en cours ») : jamais de bulle user pour un
+    /// message qui peut resservir en file (#469).
+    steer_pending: Mutex<Vec<String>>,
     /// Compact agent-side en cours : les prompts sont retenus en file
     /// jusqu'au signal de fin (contexte réduit, message, cancel,
     /// timeout) — un prompt livré pendant le compact l'annulerait.
@@ -350,8 +356,9 @@ fn seed_text_anchor(journal: &Journal, dir: &std::path::Path) -> Option<(bool, S
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum PromptSrc {
     User,
-    /// Message user déjà journalisé (steer remis à l'agent puis refusé)
-    /// — le drain le livre sans réémettre un second `user_message`.
+    /// Message user déjà journalisé (première livraison tentée puis
+    /// échouée sur kind retentable — rate_limit, agent mort) — le
+    /// drain le livre sans réémettre un second `user_message`.
     /// Repasse à `User` si le texte est édité dans la file : le chat
     /// doit montrer la version réellement reçue par l'agent.
     UserJournaled,
@@ -453,6 +460,7 @@ impl Session {
             watch: Mutex::new(watch::TurnWatch::new()),
             tool_inflight: Mutex::new(HashSet::new()),
             prompt_queue: Mutex::new(std::collections::VecDeque::new()),
+            steer_pending: Mutex::new(Vec::new()),
             compacting: Mutex::new(None),
             compact_guard: Mutex::new(CompactGuard::default()),
             error_hold: Mutex::new(None),

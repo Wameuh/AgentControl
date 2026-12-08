@@ -1338,6 +1338,163 @@ async fn queue_rate_limit_still_requeued() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// Faux agent « tour long + steer » (#469) : le PREMIER session/prompt
+/// ne répond jamais (tour en vol → busy durable, prompts suivants
+/// concurrents) ; les suivants répondent `end_turn` (`refuse=false`)
+/// ou une erreur JSON-RPC (`refuse=true` — steer refusé). Le process
+/// continue de lire stdin : le steer arrive pendant le tour.
+fn fake_agent_steer(dir: &Path, refuse: bool) -> PathBuf {
+    let script = dir.join("fake-agent-steer.py");
+    let verdict = if refuse {
+        r#"err(mid, "cannot inject into running turn")"#
+    } else {
+        r#"ok(mid, {"stopReason": "end_turn"})"#
+    };
+    std::fs::write(
+        &script,
+        format!(
+            r#"import sys, json
+
+prompts = 0
+
+def ok(mid, result):
+    print(json.dumps({{"jsonrpc": "2.0", "id": mid, "result": result}}), flush=True)
+
+def err(mid, message):
+    print(json.dumps({{"jsonrpc": "2.0", "id": mid,
+        "error": {{"code": -32000, "message": message}}}}), flush=True)
+
+for line in sys.stdin:
+    line = line.strip()
+    if not line:
+        continue
+    msg = json.loads(line)
+    mid = msg.get("id")
+    method = msg.get("method")
+    params = msg.get("params") or {{}}
+    if mid is None:
+        continue
+    if method == "initialize":
+        ok(mid, {{"protocolVersion": 1,
+                 "agentCapabilities": {{"loadSession": True}}}})
+    elif method == "session/load":
+        ok(mid, {{"sessionId": params.get("sessionId")}})
+    elif method == "session/new":
+        ok(mid, {{"sessionId": "new-native-1"}})
+    elif method == "session/prompt":
+        prompts += 1
+        if prompts == 1:
+            continue  # tour principal : jamais de réponse
+        {verdict}
+"#
+        ),
+    )
+    .unwrap();
+    script
+}
+
+/// user_messages du journal : (texte, steer) dans l'ordre.
+fn user_messages(dir: &Path) -> Vec<(String, bool)> {
+    let j = Journal::open(dir).unwrap();
+    j.read_page(dir, None, 200)
+        .unwrap()
+        .iter()
+        .filter_map(|e| match &e.kind {
+            EventKind::UserMessage { text, steer, .. } => {
+                Some((text.clone(), *steer))
+            }
+            _ => None,
+        })
+        .collect()
+}
+
+/// #469 : un steer n'est journalisé en `user_message` qu'à la remise
+/// établie — pendant le session/prompt concurrent il vit dans
+/// `steer_pending` (zone de file), jamais en bulle prématurée.
+#[tokio::test]
+async fn steer_journaled_only_on_delivery() {
+    let Some(py) = python() else {
+        eprintln!("python missing — test skipped");
+        return;
+    };
+    let (s, dir) = tmp_session("steer-ok", "native-steer-ok");
+    let agent = fake_agent_steer(&dir, false);
+    let cmd = vec![py, agent.display().to_string()];
+    let ok = s
+        .spawn_agent(
+            &cmd,
+            &Default::default(),
+            Some("native-steer-ok".into()),
+            true,
+            json!([]),
+            None,
+            SpawnHints::default(),
+        )
+        .await
+        .unwrap();
+    assert!(ok && s.is_alive());
+    // Tour principal : enfilé puis livré — le prompt reste en vol
+    // chez l'agent (jamais de réponse) → busy durable.
+    s.send_prompt("main turn", false, false).await.unwrap();
+    tokio::time::sleep(std::time::Duration::from_millis(400)).await;
+    assert!(s.busy.load(std::sync::atomic::Ordering::SeqCst));
+    // Steer : session/prompt concurrent — accepté par l'agent.
+    s.send_prompt("steer this", false, true).await.unwrap();
+    tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+    // Remise établie : user_message steer journalisé, plus rien en vol.
+    assert!(s.steer_pending_snapshot().is_empty());
+    assert!(s.queue_snapshot_flagged().0.is_empty());
+    let ums = user_messages(&dir);
+    assert_eq!(ums.len(), 2, "{ums:?}");
+    assert_eq!(ums[0], ("main turn".to_string(), false));
+    assert_eq!(ums[1], ("steer this".to_string(), true));
+    s.kill().await;
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// #469 : steer refusé → remise en file, AUCUN user_message steer au
+/// journal (la bulle n'apparaît qu'à la livraison effective par le
+/// drain, en `steer: false`).
+#[tokio::test]
+async fn steer_refused_requeues_without_bubble() {
+    let Some(py) = python() else {
+        eprintln!("python missing — test skipped");
+        return;
+    };
+    let (s, dir) = tmp_session("steer-no", "native-steer-no");
+    let agent = fake_agent_steer(&dir, true);
+    let cmd = vec![py, agent.display().to_string()];
+    let ok = s
+        .spawn_agent(
+            &cmd,
+            &Default::default(),
+            Some("native-steer-no".into()),
+            true,
+            json!([]),
+            None,
+            SpawnHints::default(),
+        )
+        .await
+        .unwrap();
+    assert!(ok && s.is_alive());
+    s.send_prompt("main turn", false, false).await.unwrap();
+    tokio::time::sleep(std::time::Duration::from_millis(400)).await;
+    s.send_prompt("steer this", false, true).await.unwrap();
+    // Refus → ré-enfilement puis drain : le drain retente la livraison
+    // (user_message normal à la remise effective) et l'échec classe
+    // « other » → retenue d'erreur. Le point vérifié : aucun
+    // user_message steer:true pour ce texte.
+    tokio::time::sleep(std::time::Duration::from_millis(800)).await;
+    assert!(s.steer_pending_snapshot().is_empty());
+    let ums = user_messages(&dir);
+    assert!(
+        !ums.iter().any(|(t, st)| t == "steer this" && *st),
+        "{ums:?}"
+    );
+    s.kill().await;
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 /// #408 : pendant la fenêtre de spawn (process vivant, handshake en
 /// vol), un set_config_option externe ne doit PLUS échouer en dur sur
 /// « no native session id » — la valeur est parquée dans

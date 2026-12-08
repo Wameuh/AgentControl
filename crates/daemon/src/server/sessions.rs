@@ -722,6 +722,7 @@ impl Daemon {
                 "resuming": true,
                 "queue": queue,
                 "queue_trunc": queue_trunc,
+                "steer_pending": s.steer_pending_snapshot(),
             }));
         }
         // send_prompt ne fait qu'enfiler (livraison en tâche de
@@ -736,6 +737,7 @@ impl Daemon {
             "queued": true,
             "queue": queue,
             "queue_trunc": queue_trunc,
+            "steer_pending": s.steer_pending_snapshot(),
         }))
     }
 
@@ -1573,7 +1575,11 @@ impl Daemon {
     pub(super) async fn h_queue_list(self: &Arc<Self>, session: String) -> Result<Value> {
         let s = self.get_session(&session).await?;
         let (queue, queue_trunc) = s.queue_snapshot_flagged();
-        Ok(json!({"queue": queue, "queue_trunc": queue_trunc}))
+        Ok(json!({
+            "queue": queue,
+            "queue_trunc": queue_trunc,
+            "steer_pending": s.steer_pending_snapshot(),
+        }))
     }
 
     /// Page d'une entrée de file (#429) : `queue_list` tronque les
@@ -1699,6 +1705,7 @@ impl Daemon {
             "reason": reason,
             "queue": queue,
             "queue_trunc": queue_trunc,
+            "steer_pending": s.steer_pending_snapshot(),
         }))
     }
 
@@ -1716,6 +1723,7 @@ impl Daemon {
             "cleared": cleared,
             "queue": queue,
             "queue_trunc": queue_trunc,
+            "steer_pending": s.steer_pending_snapshot(),
         }))
     }
 
@@ -1773,6 +1781,7 @@ impl Daemon {
             "alive": s.is_alive(),
             "queue": queue,
             "queue_trunc": queue_trunc,
+            "steer_pending": s.steer_pending_snapshot(),
             "last_seq": s.journal.last_seq(),
             "steps": s.steps_snapshot(),
         });
