@@ -5,6 +5,7 @@ fn policy(enabled: bool, at_tokens: Option<u64>, at_pct: Option<f64>) -> Compact
         enabled,
         at_tokens,
         at_pct,
+        timeout_secs: None,
     }
 }
 
@@ -48,6 +49,7 @@ fn compact_merge_agent() {
             enabled: None,
             at_tokens: Some(10_000),
             at_pct: None,
+            timeout_secs: None,
         },
     );
     by_agent.insert(
@@ -56,6 +58,7 @@ fn compact_merge_agent() {
             enabled: Some(false),
             at_tokens: None,
             at_pct: None,
+            timeout_secs: None,
         },
     );
     let src = CompactSrc {
@@ -63,6 +66,7 @@ fn compact_merge_agent() {
             enabled: true,
             at_tokens: None,
             at_pct: Some(0.8),
+            timeout_secs: None,
         },
         by_agent,
     };
@@ -90,6 +94,7 @@ fn compact_bounds() {
             enabled: true,
             at_tokens: Some(0),
             at_pct: Some(0.0),
+            timeout_secs: None,
         },
         by_agent: HashMap::new(),
     };
@@ -101,6 +106,7 @@ fn compact_bounds() {
             enabled: true,
             at_tokens: None,
             at_pct: Some(1.5),
+            timeout_secs: None,
         },
         by_agent: HashMap::new(),
     };
@@ -111,6 +117,7 @@ fn compact_bounds() {
         enabled: None,
         at_tokens: Some(0),
         at_pct: Some(1.5),
+        timeout_secs: None,
     }
     .apply_to(&mut p);
     assert!(p.at_tokens.is_none() && p.at_pct.is_none());
@@ -118,6 +125,7 @@ fn compact_bounds() {
         enabled: None,
         at_tokens: Some(50),
         at_pct: Some(0.4),
+        timeout_secs: None,
     }
     .apply_to(&mut p);
     assert_eq!(p.at_tokens, Some(50));

@@ -33,7 +33,7 @@ use tokio::process::Child;
 use tokio::sync::{broadcast, mpsc, oneshot};
 use tracing::error;
 
-use self::compact::{compact_done_text, CompactGuard};
+use self::compact::{compact_done_text, compact_reject_text, CompactGuard};
 use crate::caps::CapsRegistry;
 use crate::journal::{self, Journal};
 use crate::server::{CompactPartial, CompactPolicy, CompactSrc};
@@ -52,6 +52,9 @@ struct CompactHold {
     used_at_start: Option<u64>,
     timer: tokio::task::JoinHandle<()>,
     auto: bool,
+    /// Borne du garde-fou au moment de l'armement — reprise dans le
+    /// message de timeout pour que le client affiche la vraie valeur.
+    timeout_secs: u64,
 }
 
 /// Retenue active après un tour `session/prompt` en échec — miroir de
@@ -668,8 +671,8 @@ impl Session {
         // part : accumulé sans séparateur, il peut fusionner un
         // mot-frontière («…done» + «compact…» → «donecompact») et
         // masquer le signal que le chunk seul portait.
-        let compact_done = kind == "agent"
-            && self.compacting.lock().unwrap().is_some()
+        let hold_armed = kind == "agent" && self.compacting.lock().unwrap().is_some();
+        let compact_done = hold_armed
             && (compact_done_text(text)
                 || self
                     .cur_text
@@ -677,8 +680,23 @@ impl Session {
                     .unwrap()
                     .as_ref()
                     .is_some_and(|(_, buf)| compact_done_text(buf)));
+        // Refus métier de démarrage (« Cannot compact while the agent
+        // is working. ») : l'agent « répond » le refus en texte, le RPC
+        // rend Ok — sans ça la retenue resterait fantôme jusqu'au
+        // timeout (#461). Soldée immédiatement, jamais de relance.
+        let compact_reject = hold_armed
+            && !compact_done
+            && (compact_reject_text(text)
+                || self
+                    .cur_text
+                    .lock()
+                    .unwrap()
+                    .as_ref()
+                    .is_some_and(|(_, buf)| compact_reject_text(buf)));
         if compact_done {
             self.end_compact("signal agent", false);
+        } else if compact_reject {
+            self.end_compact("command rejected", true);
         }
     }
 
@@ -688,7 +706,11 @@ impl Session {
             if buf.is_empty() {
                 return;
             }
-            let compact_done = kind == "agent" && compact_done_text(&buf);
+            let hold_armed = kind == "agent" && self.compacting.lock().unwrap().is_some();
+            let compact_done = hold_armed && compact_done_text(&buf);
+            // Même refus de démarrage que push_chunk (#461) — le message
+            // complet peut n'arriver qu'ici, flushé sans autre chunk.
+            let compact_reject = hold_armed && !compact_done && compact_reject_text(&buf);
             // Anti-doublon : le même texte émis en pensée ET en message
             // (observé en live : pensée reprise intégrale du message qui
             // précède), ou répété dans le même rôle, ne se journalise
@@ -702,6 +724,8 @@ impl Session {
                 // signal de fin de compact — le traiter avant de sortir.
                 if compact_done {
                     self.end_compact("signal agent", false);
+                } else if compact_reject {
+                    self.end_compact("command rejected", true);
                 }
                 return;
             }
@@ -731,9 +755,13 @@ impl Session {
                 Err(e) => error!("journal append failed: {e}"),
             }
             // L'agent annonce la fin de sa compaction par un message —
-            // relâche les prompts retenus.
+            // relâche les prompts retenus. Un refus de démarrage est
+            // soldé pareil mais sans relance « continue your task »
+            // (rien n'a été compacté, le tour n'a jamais été interrompu).
             if compact_done {
                 self.end_compact("signal agent", false);
+            } else if compact_reject {
+                self.end_compact("command rejected", true);
             }
         }
     }

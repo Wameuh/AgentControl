@@ -596,6 +596,180 @@ async fn compact_force_front_with_hold() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// Heuristique de refus métier de compact (#461) : le message exact
+/// observé chez devin + variantes ; un texte sans refus ne matche pas.
+#[test]
+fn compact_reject_text() {
+    use super::compact::compact_reject_text;
+    assert!(compact_reject_text(
+        "Cannot compact while the agent is working."
+    ));
+    assert!(compact_reject_text("I can't compact right now"));
+    assert!(compact_reject_text("unable to compact the context"));
+    assert!(compact_reject_text("Impossible de compacter le contexte"));
+    assert!(compact_reject_text("La compaction n'est pas possible"));
+    // Pas un refus.
+    assert!(!compact_reject_text(
+        "Compaction terminée — contexte compacté"
+    ));
+    assert!(!compact_reject_text("Je continue la tâche"));
+    assert!(!compact_reject_text("compacte le fichier en deux"));
+}
+
+/// Refus textuel de démarrage pendant une retenue armée (#461) : le
+/// message agent « Cannot compact while the agent is working. » solde
+/// la retenue IMMÉDIATEMENT (raison « command rejected »), sans
+/// attendre le timeout — et sans relance « continue your task » (rien
+/// n'a été compacté).
+#[tokio::test]
+async fn compact_reject_ends_hold() {
+    let (s, dir) = tmp_session("compact-reject");
+    let chunk = |text: &str| {
+        serde_json::json!({
+            "update": {"sessionUpdate": "agent_message_chunk",
+                       "content": {"type": "text", "text": text}}
+        })
+    };
+    // Hold AUTO : le rejet ne doit PAS enfiler « continue your task ».
+    s.arm_compact(true);
+    s.handle_session_update(&chunk("Cannot compact while the agent is working."))
+        .await;
+    assert!(s.compacting.lock().unwrap().is_none());
+    assert!(!s
+        .prompt_queue
+        .lock()
+        .unwrap()
+        .iter()
+        .any(|(t, _)| t == "continue your task"));
+    // Le compact_done porte la raison distincte.
+    let sys: Vec<serde_json::Value> = std::fs::read_to_string(dir.join("events.jsonl"))
+        .unwrap()
+        .lines()
+        .filter_map(|l| serde_json::from_str::<serde_json::Value>(l).ok())
+        .filter(|v| v["type"] == "system" && v["code"] == "compact_done")
+        .collect();
+    assert_eq!(sys.len(), 1);
+    assert_eq!(sys[0]["params"]["reason"], "command rejected");
+    // Sans hold : le même texte ne fait rien de spécial.
+    s.handle_session_update(&chunk("Cannot compact while the agent is working."))
+        .await;
+    assert!(s.compacting.lock().unwrap().is_none());
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// /compact envoyé en steer pendant un tour occupé : JAMAIS injecté —
+/// enfilé pour la fin de tour avec sysline dédiée, aucune retenue armée
+/// (#461 : l'armement avant prompt_rpc + refus textuel de l'agent
+/// produisait un timeout fantôme à 180 s).
+#[tokio::test]
+async fn compact_steer_busy_queues() {
+    let (s, dir) = tmp_session("compact-steer");
+    // Agent « vivant » (stdin factice — le RPC steer resterait en vol
+    // sans jamais répondre) + session native connue + tour en vol :
+    // le chemin steer de send_prompt est atteignable.
+    let (tx, _rx) = tokio::sync::mpsc::unbounded_channel::<String>();
+    *s.stdin_tx.lock().unwrap() = Some(tx);
+    s.meta.lock().unwrap().native_session_id = Some("n1".into());
+    s.busy.store(true, std::sync::atomic::Ordering::SeqCst);
+    s.send_prompt("/compact", false, true).await.unwrap();
+    assert!(s.compacting.lock().unwrap().is_none());
+    {
+        let q = s.prompt_queue.lock().unwrap();
+        assert_eq!(q.len(), 1);
+        assert_eq!(q.front().unwrap().0, "/compact");
+    }
+    // Laisse la place à d'éventuelles tâches spawnées — aucune ne doit
+    // armer la retenue (le steer n'a jamais été tenté).
+    tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    assert!(s.compacting.lock().unwrap().is_none());
+    let sys: Vec<String> = std::fs::read_to_string(dir.join("events.jsonl"))
+        .unwrap()
+        .lines()
+        .filter_map(|l| serde_json::from_str::<serde_json::Value>(l).ok())
+        .filter(|v| v["type"] == "system")
+        .filter_map(|v| v["text"].as_str().map(String::from))
+        .collect();
+    assert!(
+        sys.iter()
+            .any(|t| t.contains("compact requested — queued for end of turn")),
+        "{sys:?}"
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Promotion steer d'une entrée /compact en file pendant un tour
+/// occupé : refusée (Held "busy"), remise à sa place — le drain la
+/// livrera en fin de tour (#461).
+#[tokio::test]
+async fn compact_steer_queued_busy_held() {
+    let (s, dir) = tmp_session("compact-qsteer");
+    let (tx, _rx) = tokio::sync::mpsc::unbounded_channel::<String>();
+    *s.stdin_tx.lock().unwrap() = Some(tx);
+    s.meta.lock().unwrap().native_session_id = Some("n1".into());
+    s.busy.store(true, std::sync::atomic::Ordering::SeqCst);
+    s.enqueue_prompt("/compact", false, PromptSrc::User);
+    match s.steer_queued(0).await {
+        SteerOutcome::Held("busy") => {}
+        other => panic!("expected Held(\"busy\"), got {other:?}"),
+    }
+    assert_eq!(s.prompt_queue.lock().unwrap().len(), 1);
+    assert!(s.compacting.lock().unwrap().is_none());
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// `ac.compact_timeout_secs` : borne du garde-fou configurable par
+/// session (persistée dans compact.json) — #461.
+#[tokio::test]
+async fn compact_timeout_override() {
+    let (s, dir) = tmp_session("compact-timeout");
+    assert_eq!(
+        s.compact_policy().effective_timeout_secs(),
+        crate::server::CompactPolicy::DEFAULT_TIMEOUT_SECS
+    );
+    s.set_config_option("ac.compact_timeout_secs", "300")
+        .await
+        .unwrap();
+    assert_eq!(s.compact_policy().effective_timeout_secs(), 300);
+    // « off » = hérité (pas « défaut ») : avec une borne globale posée,
+    // off retombe sur elle ; « 0 » force la borne par défaut. L'off
+    // efface d'abord l'override persisté pour que la session rouverte
+    // parte de la seule source globale.
+    s.set_config_option("ac.compact_timeout_secs", "off")
+        .await
+        .unwrap();
+    assert_eq!(
+        s.compact_policy().effective_timeout_secs(),
+        crate::server::CompactPolicy::DEFAULT_TIMEOUT_SECS
+    );
+    let src900 = CompactSrc {
+        global: crate::server::CompactCfg {
+            timeout_secs: Some(900),
+            ..crate::server::CompactCfg::default()
+        },
+        by_agent: Default::default(),
+    };
+    let s_g = Session::open(dir.clone(), &src900, CapsRegistry::in_memory()).unwrap();
+    assert_eq!(s_g.compact_policy().effective_timeout_secs(), 900);
+    s_g.set_config_option("ac.compact_timeout_secs", "off")
+        .await
+        .unwrap();
+    assert_eq!(s_g.compact_policy().effective_timeout_secs(), 900);
+    s_g.set_config_option("ac.compact_timeout_secs", "0")
+        .await
+        .unwrap();
+    assert_eq!(
+        s_g.compact_policy().effective_timeout_secs(),
+        crate::server::CompactPolicy::DEFAULT_TIMEOUT_SECS
+    );
+    // Persisté : la réouverture relit compact.json.
+    s.set_config_option("ac.compact_timeout_secs", "120")
+        .await
+        .unwrap();
+    let s2 = Session::open(dir.clone(), &test_compact_src(), CapsRegistry::in_memory()).unwrap();
+    assert_eq!(s2.compact_policy().effective_timeout_secs(), 120);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 /// setcfg `ac.compact_*` : override session effectif immédiatement
 /// et persisté en compact.json (réouverture → toujours actif) ;
 /// « off » sur un seuil = retour à la valeur héritée ; clés et
@@ -649,6 +823,7 @@ async fn compact_session_override() {
             enabled: true,
             at_tokens: Some(80_000),
             at_pct: Some(0.9),
+            timeout_secs: None,
         },
         by_agent: Default::default(),
     };
