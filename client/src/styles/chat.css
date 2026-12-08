@@ -100,10 +100,10 @@
 }
 /* Réglages agent : rétrécissables aussi — le texte « agent · modèle »
    ellipsise dans #agent-opts au lieu de déborder sur les actions.
-   Plancher = min-content du bouton (padding + chevron : ~40 px) —
+   Plancher = min-content du bouton (padding + chevron : ~44 px) —
    en dessous le contenu serait rogné sans ellipsis possible (#455). */
 .ch-set { flex: 0 1 auto; min-width: 0; }
-.ch-set:has(> #agent-opts:not([hidden])) { min-width: 42px; }
+.ch-set:has(> #agent-opts:not([hidden])) { min-width: 44px; }
 .ch-act { flex: none; gap: 6px; }
 
 /* Titre = bouton « titre ▾ » : clic → renommage inline. Le texte vit
@@ -124,13 +124,15 @@
 
 /* Bouton résumé des réglages agent : « agent · modèle ▾ » — un seul
    contrôle pour mode/modèle/effort/vitesse/auto-compact (panneau
-   #agent-opts-pop, voir plus bas). */
+   #agent-opts-pop, voir plus bas). Pilule comme les badges voisins de
+   l'en-tête (état, bypass, contexte) : même famille sans-serif, même
+   graisse — métadonnée neutre, pas de teinte d'alerte (#463). */
 #agent-opts {
   display: inline-flex; align-items: center; gap: 6px; max-width: 240px;
-  min-width: 42px; overflow: hidden; text-overflow: ellipsis;
-  padding: 5px 10px; border: 1px solid var(--line); border-radius: 8px;
+  min-width: 44px; overflow: hidden; text-overflow: ellipsis;
+  padding: 4px 12px; border: 1px solid var(--line); border-radius: 999px;
   background: var(--panel-solid); color: var(--ink);
-  font: inherit; font-size: 12.5px; cursor: pointer;
+  font: inherit; font-size: 12px; font-weight: 500; cursor: pointer;
 }
 #agent-opts:hover { border-color: var(--line-strong); }
 #agent-opts[aria-expanded="true"] { border-color: var(--accent); }
@@ -993,7 +995,7 @@ select option { background: var(--panel-solid); color: var(--ink); }
 .badge {
   font-size: 11px; padding: 3px 10px; border-radius: 999px;
   background: rgba(var(--tint-rgb), .07); color: var(--muted);
-  border: 1px solid var(--line); font-family: Mono, ui-monospace, monospace;
+  border: 1px solid var(--line);
 }
 .badge.ok, .badge.st-idle, .badge.st-running { color: var(--sage); border-color: rgba(184, 207, 174, .4); }
 /* Occupé/en attente : sand littéral, pas --accent — certains accents

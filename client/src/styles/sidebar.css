@@ -62,19 +62,23 @@
 #m-home-state .sess.active { background: rgba(var(--accent-rgb), .1); border-color: rgba(var(--accent-rgb), .3); }
 #session-list .sess .t,
 #m-home-state .sess .t { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-weight: 500; }
+/* Métadonnées de session (.sess-l2) : une seule famille typographique
+   — sans-serif Instrument, 11 px, poids 500 pour les mentions réelles
+   (.sess-st état, .a agent) ; la couleur reste le seul code sémantique
+   (état teinté par rôle, agent neutre --dim). Les badges PR/origine
+   restent des pilules mais en sans-serif comme le reste de la ligne. */
 #session-list .sess .a,
-#m-home-state .sess .a { color: var(--dim); font-size: 11px; font-family: Mono, ui-monospace, monospace; }
+#m-home-state .sess .a { color: var(--dim); font-size: 11px; font-weight: 500; }
 /* Âge de l'état « asleep » (meta.state_since, #383) : même registre
    typographique discret que le nom d'agent — l'info vit aussi dans le
    tooltip de la gemme. */
 #session-list .sess .sess-age,
 #m-home-state .sess .sess-age {
-  flex: none; color: var(--dim); font-size: 10px;
-  font-family: Mono, ui-monospace, monospace; opacity: .75;
+  flex: none; color: var(--dim); font-size: 10px; opacity: .75;
 }
 #session-list .sess .sess-pr,
 #m-home-state .sess .sess-pr {
-  flex: none; font-size: 10px; font-family: Mono, ui-monospace, monospace;
+  flex: none; font-size: 10px;
   padding: 0 5px; border: 1px solid var(--gold); border-radius: 8px;
   color: var(--gold); opacity: .8;
 }
@@ -85,7 +89,7 @@
 #session-list .sess .sess-origin,
 #m-home-state .sess .sess-origin {
   flex: none; max-width: 9em; overflow: hidden; text-overflow: ellipsis;
-  white-space: nowrap; font-size: 10px; font-family: Mono, ui-monospace, monospace;
+  white-space: nowrap; font-size: 10px;
   padding: 0 5px; border: 1px solid var(--violet); border-radius: 8px;
   color: var(--violet); opacity: .85;
 }
