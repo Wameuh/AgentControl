@@ -338,6 +338,48 @@ const flushed = await ev(() =>
   document.querySelector('.ev[data-seq="300"]') !== null);
 check("retour présent : tampon seq300 rendu", flushed === true);
 
+// --- Fin de tour : tool sans update terminal → idle = frontière -----
+// Le démon solde les tools « en vol » à la fin du dernier prompt :
+// un running sans tool_call_update terminal suivi de status_changed
+// idle est un RELIQUAT — la clé ne doit plus pulser (live + rejeu).
+// idle n'est pas une mort : un tool du tour SUIVANT (seq postérieur)
+// doit, lui, animer.
+await emit({ seq: 301, ts: "x", type: "tool_call", call_id: "c7",
+  title: "Run interrupted job", status: "running", excerpt: "" });
+await sleep(400);
+const i7a = await toolState("c7");
+check("idle-test : tool running live → tool-active",
+  i7a?.active === true && i7a?.anim === "pulse", JSON.stringify(i7a));
+await emit({ seq: 302, ts: "x", type: "status_changed", state: "idle" });
+await sleep(400);
+const i7b = await toolState("c7");
+check("idle-test : status_changed idle → tool-active retiré",
+  i7b?.active === false && i7b?.anim === "none", JSON.stringify(i7b));
+await emit({ seq: 303, ts: "x", type: "tool_call", call_id: "c8",
+  title: "Run next turn job", status: "running", excerpt: "" });
+await sleep(400);
+const i8a = await toolState("c8");
+check("idle-test : tool post-idle (nouveau tour) → tool-active",
+  i8a?.active === true && i8a?.anim === "pulse", JSON.stringify(i8a));
+
+// Rejeu : journal 303 events, page initiale = seqs 104..303 → c7, la
+// frontière idle seq302 et c8 sont tous dans la fenêtre.
+await p.reload({ waitUntil: "networkidle0" });
+await p.waitForSelector("#btn-connect", { timeout: 15000 });
+await ev(() => document.getElementById("btn-connect").click());
+await sleep(300);
+await p.type("#c-host", "local");
+await ev(() => document.getElementById("c-go").click());
+await sleep(1200);
+await ev(() => document.querySelector(".sess")?.click());
+await sleep(2000);
+const j7 = await toolState("c7");
+const j8 = await toolState("c8");
+check("rejeu idle : c7 running orphelin → statique",
+  j7?.active === false && j7?.anim === "none", JSON.stringify(j7));
+check("rejeu idle : c8 post-frontière → tool-active + pulse",
+  j8?.active === true && j8?.anim === "pulse", JSON.stringify(j8));
+
 await b.close();
 server.kill();
 console.log(failures ? `\n${failures} échec(s)` : "\nOK");
