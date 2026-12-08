@@ -716,13 +716,13 @@ impl Daemon {
                 s.enqueue_for_wake(&text, force);
                 self.spawn_wake(&s, &session);
             }
-            let (queue, queue_trunc) = s.queue_snapshot_flagged();
+            let (queue, queue_trunc, steer_pending) = s.queue_snapshot_full();
             return Ok(json!({
                 "queued": true,
                 "resuming": true,
                 "queue": queue,
                 "queue_trunc": queue_trunc,
-                "steer_pending": s.steer_pending_snapshot(),
+                "steer_pending": steer_pending,
             }));
         }
         // send_prompt ne fait qu'enfiler (livraison en tâche de
@@ -732,12 +732,12 @@ impl Daemon {
         if s.send_prompt(&text, force, steer).await? {
             self.spawn_wake(&s, &session);
         }
-        let (queue, queue_trunc) = s.queue_snapshot_flagged();
+        let (queue, queue_trunc, steer_pending) = s.queue_snapshot_full();
         Ok(json!({
             "queued": true,
             "queue": queue,
             "queue_trunc": queue_trunc,
-            "steer_pending": s.steer_pending_snapshot(),
+            "steer_pending": steer_pending,
         }))
     }
 
@@ -1574,11 +1574,11 @@ impl Daemon {
 
     pub(super) async fn h_queue_list(self: &Arc<Self>, session: String) -> Result<Value> {
         let s = self.get_session(&session).await?;
-        let (queue, queue_trunc) = s.queue_snapshot_flagged();
+        let (queue, queue_trunc, steer_pending) = s.queue_snapshot_full();
         Ok(json!({
             "queue": queue,
             "queue_trunc": queue_trunc,
-            "steer_pending": s.steer_pending_snapshot(),
+            "steer_pending": steer_pending,
         }))
     }
 
@@ -1699,13 +1699,13 @@ impl Daemon {
             SteerOutcome::Gone => ("gone", None),
         };
         info!("session {session}: queue_steer[{index}] → {delivered}");
-        let (queue, queue_trunc) = s.queue_snapshot_flagged();
+        let (queue, queue_trunc, steer_pending) = s.queue_snapshot_full();
         Ok(json!({
             "delivered": delivered,
             "reason": reason,
             "queue": queue,
             "queue_trunc": queue_trunc,
-            "steer_pending": s.steer_pending_snapshot(),
+            "steer_pending": steer_pending,
         }))
     }
 
@@ -1718,12 +1718,12 @@ impl Daemon {
         let s = self.get_session(&session).await?;
         let cleared = s.clear_queue();
         info!("session {session}: queue_clear → {cleared} entrie(s)");
-        let (queue, queue_trunc) = s.queue_snapshot_flagged();
+        let (queue, queue_trunc, steer_pending) = s.queue_snapshot_full();
         Ok(json!({
             "cleared": cleared,
             "queue": queue,
             "queue_trunc": queue_trunc,
-            "steer_pending": s.steer_pending_snapshot(),
+            "steer_pending": steer_pending,
         }))
     }
 
@@ -1774,14 +1774,14 @@ impl Daemon {
         // null tant qu'aucun event agent n'en a rapporté (#460) : le
         // client en fait la jauge du header.
         meta_v["rate_limit"] = serde_json::to_value(s.rate_limit_snapshot())?;
-        let (queue, queue_trunc) = s.queue_snapshot_flagged();
+        let (queue, queue_trunc, steer_pending) = s.queue_snapshot_full();
         let mut out = json!({
             "meta": meta_v,
             "pending": s.pending_requests(),
             "alive": s.is_alive(),
             "queue": queue,
             "queue_trunc": queue_trunc,
-            "steer_pending": s.steer_pending_snapshot(),
+            "steer_pending": steer_pending,
             "last_seq": s.journal.last_seq(),
             "steps": s.steps_snapshot(),
         });

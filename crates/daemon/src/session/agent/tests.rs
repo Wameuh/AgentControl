@@ -1344,6 +1344,13 @@ async fn queue_rate_limit_still_requeued() {
 /// ou une erreur JSON-RPC (`refuse=true` — steer refusé). Le process
 /// continue de lire stdin : le steer arrive pendant le tour.
 fn fake_agent_steer(dir: &Path, refuse: bool) -> PathBuf {
+    fake_agent_steer_hang(dir, refuse, 1)
+}
+
+/// Variante : les `hang` premiers session/prompt ne répondent jamais
+/// (tours bloqués) — permet de garder un steer en vol pendant un
+/// sleep/clear (#469 review).
+fn fake_agent_steer_hang(dir: &Path, refuse: bool, hang: usize) -> PathBuf {
     let script = dir.join("fake-agent-steer.py");
     let verdict = if refuse {
         r#"err(mid, "cannot inject into running turn")"#
@@ -1383,7 +1390,7 @@ for line in sys.stdin:
         ok(mid, {{"sessionId": "new-native-1"}})
     elif method == "session/prompt":
         prompts += 1
-        if prompts == 1:
+        if prompts <= {hang}:
             continue  # tour principal : jamais de réponse
         {verdict}
 "#
@@ -1492,6 +1499,144 @@ async fn steer_refused_requeues_without_bubble() {
         "{ums:?}"
     );
     s.kill().await;
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// #469 review : un steer en vol interrompu par un SLEEP (kill_for_
+/// respawn à contexte préservé) ne doit pas disparaître avec
+/// steer_pending — le RPC soldé « agent replaced » le remet en file,
+/// aucun user_message steer ne manque ni ne double.
+#[tokio::test]
+async fn steer_interrupted_by_sleep_requeues() {
+    let Some(py) = python() else {
+        eprintln!("python missing — test skipped");
+        return;
+    };
+    let (s, dir) = tmp_session("steer-sleep", "native-steer-sleep");
+    // Les 2 premiers prompts pendent : tour principal + steer restent
+    // en vol quand sleep() invalide la génération.
+    let agent = fake_agent_steer_hang(&dir, false, 2);
+    let cmd = vec![py, agent.display().to_string()];
+    let ok = s
+        .spawn_agent(
+            &cmd,
+            &Default::default(),
+            Some("native-steer-sleep".into()),
+            true,
+            json!([]),
+            None,
+            SpawnHints::default(),
+        )
+        .await
+        .unwrap();
+    assert!(ok && s.is_alive());
+    s.send_prompt("main turn", false, false).await.unwrap();
+    tokio::time::sleep(std::time::Duration::from_millis(400)).await;
+    s.send_prompt("steer this", false, true).await.unwrap();
+    tokio::time::sleep(std::time::Duration::from_millis(400)).await;
+    assert!(!s.steer_pending_snapshot().is_empty());
+    // Sleep : kill_for_respawn solde le RPC steer en erreur —
+    // gen mismatch SANS clear → remise en file, pas d'abandon.
+    s.sleep().await;
+    tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+    assert!(s.steer_pending_snapshot().is_empty());
+    let q = s.queue_snapshot_flagged().0;
+    assert!(
+        q.iter().any(|t| t == "steer this"),
+        "steer perdu au sleep — file: {q:?}"
+    );
+    let ums = user_messages(&dir);
+    assert!(
+        !ums.iter().any(|(t, st)| t == "steer this" && *st),
+        "{ums:?}"
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// #469 review : un steer en vol pendant un /clear (contexte effacé)
+/// est abandonné avec le reste — ni bulle ni résurrection en file,
+/// que la tâche se résolve avant ou après clear_queue.
+#[tokio::test]
+async fn steer_interrupted_by_clear_is_dropped() {
+    let Some(py) = python() else {
+        eprintln!("python missing — test skipped");
+        return;
+    };
+    let (s, dir) = tmp_session("steer-clear", "native-steer-clear");
+    let agent = fake_agent_steer_hang(&dir, false, 2);
+    let cmd = vec![py, agent.display().to_string()];
+    let ok = s
+        .spawn_agent(
+            &cmd,
+            &Default::default(),
+            Some("native-steer-clear".into()),
+            true,
+            json!([]),
+            None,
+            SpawnHints::default(),
+        )
+        .await
+        .unwrap();
+    assert!(ok && s.is_alive());
+    s.send_prompt("main turn", false, false).await.unwrap();
+    tokio::time::sleep(std::time::Duration::from_millis(400)).await;
+    s.send_prompt("steer this", false, true).await.unwrap();
+    tokio::time::sleep(std::time::Duration::from_millis(400)).await;
+    assert!(!s.steer_pending_snapshot().is_empty());
+    // Séquence de h_clear_session : kill → clear_context (stamp le
+    // mark) → clear_queue. Le steer ne doit survivre nulle part.
+    s.kill_for_respawn().await;
+    s.clear_context().unwrap();
+    s.clear_queue();
+    tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+    assert!(s.steer_pending_snapshot().is_empty());
+    assert!(s.queue_snapshot_flagged().0.is_empty());
+    // Journal reset par clear_context — aucune bulle residuelle.
+    assert!(user_messages(&dir).is_empty());
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// #469 review : file et steers en vol partagent UN budget ~40 Kio
+/// sérialisés — la réponse queue_list/session_info ne peut plus
+/// dépasser MAX_FRAME_BYTES même garnie (deux budgets séparés
+/// additionnaient ~80 Kio).
+#[test]
+fn queue_snapshot_full_stays_under_frame_cap() {
+    let (s, dir) = tmp_session("snap-full", "native-snap-full");
+    // Textes au-delà du budget par entrée (8 Kio) et du total (40 Kio)
+    // dans les DEUX collections — le pire cas de la review.
+    let big = "x".repeat(16 * 1024);
+    {
+        let mut q = s.prompt_queue.lock().unwrap();
+        for _ in 0..40 {
+            q.push_back((big.clone(), PromptSrc::User));
+        }
+    }
+    {
+        // Steers d'abord dans le budget : peu d'entrées pour laisser
+        // de la place à la file — les deux collections doivent
+        // apparaître dans le snapshot.
+        let mut p = s.steer_pending.lock().unwrap();
+        for _ in 0..3 {
+            p.push(big.clone());
+        }
+    }
+    let (queue, queue_trunc, steer_pending) = s.queue_snapshot_full();
+    let frame = serde_json::to_vec(&json!({
+        "queue": queue,
+        "queue_trunc": queue_trunc,
+        "steer_pending": steer_pending,
+    }))
+    .unwrap();
+    assert!(
+        frame.len() < proto::MAX_FRAME_BYTES,
+        "snapshot frame trop grosse : {}o",
+        frame.len()
+    );
+    // Steers d'abord : « injection en cours » reste visible ; la file
+    // est tronquée en préfixe index-aligné.
+    assert!(!steer_pending.is_empty());
+    assert!(!queue.is_empty());
     let _ = std::fs::remove_dir_all(&dir);
 }
 

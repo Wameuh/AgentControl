@@ -271,6 +271,13 @@ pub struct Session {
     /// : > départ = kill/rebind intervenu pendant SON spawn → la session
     /// appartient au nouveau cycle, l'erreur du spawn doit se taire.
     supplant_mark: AtomicU64,
+    /// Génération courante au moment du dernier clear_context — les
+    /// steers en vol capturés à gen ≤ mark appartiennent au contexte
+    /// effacé : abandon pur (la file est vidée par /clear). Les
+    /// respawns à contexte préservé (sleep, rebind, override) ne
+    /// stampe pas ce mark → leurs steers interrompus sont remis en
+    /// file plutôt que perdus en silence (#469 review).
+    context_clear_mark: AtomicU64,
     /// Génération du process tué par kill_failed_spawn (handshake raté)
     /// — son on_agent_exit doit faire le ménage sans poser « dead » ni
     /// journaliser « agent process exited » : l'état final appartient à
@@ -474,6 +481,7 @@ impl Session {
             config_timeline: Mutex::new(BTreeMap::new()),
             usage_seen: std::sync::atomic::AtomicBool::new(false),
             supplant_mark: AtomicU64::new(0),
+            context_clear_mark: AtomicU64::new(0),
             suppress_exit_gen: AtomicU64::new(0),
             waking: std::sync::atomic::AtomicBool::new(false),
             catalogue_reapply_streak: AtomicU64::new(0),

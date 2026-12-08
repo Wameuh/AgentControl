@@ -1256,6 +1256,12 @@ impl Session {
     /// ultérieur ne rechargerait pas l'ancien contexte par surprise).
     /// L'agent doit déjà être arrêté (kill_for_respawn).
     pub fn clear_context(&self) -> Result<()> {
+        // Stampe la génération courante : les steers en vol capturés
+        // avant ce clear sont abandonnés (contexte disparu) au lieu
+        // d'être remis en file — les respawns à contexte préservé
+        // (sleep, rebind, override) ne passent pas par ici (#469).
+        self.context_clear_mark
+            .store(self.spawn_gen.load(Ordering::SeqCst), Ordering::SeqCst);
         // Fragments d'un tour interrompu et demandes en attente de
         // l'ancien contexte : ils n'ont plus de sens après le reset.
         self.cur_text.lock().unwrap().take();
