@@ -1473,6 +1473,25 @@ fn agent_done_count(dir: &Path) -> usize {
         .count()
 }
 
+/// Séquence ordonnée des UserMessage (tag "um"/"um-steer") et
+/// AgentText du journal — pour asserter que la bulle steer précède
+/// sa réponse même quand le texte était déjà accumulé (#469).
+fn journal_um_at_seq(dir: &Path) -> Vec<(String, String)> {
+    let j = Journal::open(dir).unwrap();
+    j.read_page(dir, None, 200)
+        .unwrap()
+        .iter()
+        .filter_map(|e| match &e.kind {
+            EventKind::UserMessage { text, steer, .. } => Some((
+                if *steer { "um-steer" } else { "um" }.to_string(),
+                text.clone(),
+            )),
+            EventKind::AgentText { text } => Some(("at".to_string(), text.clone())),
+            _ => None,
+        })
+        .collect()
+}
+
 /// user_messages du journal : (texte, steer) dans l'ordre.
 fn user_messages(dir: &Path) -> Vec<(String, bool)> {
     let j = Journal::open(dir).unwrap();
@@ -1708,6 +1727,19 @@ async fn steer_resets_text_dedup_anchor() {
         "{ums:?}"
     );
     assert_eq!(agent_done_count(&dir), 2);
+    // Ordre journal : la bulle steer doit PRÉCÉDER le "Done" de sa
+    // réponse — sinon la dédup client (ancre réinitialisée sur
+    // user_message) mangerait un texte identique au tour précédent.
+    let seq = journal_um_at_seq(&dir);
+    let um_pos = seq
+        .iter()
+        .position(|(k, t)| k == "um-steer" && t == "steer this")
+        .expect("steer user_message missing");
+    let last_done = seq
+        .iter()
+        .rposition(|(k, t)| k == "at" && t == "Done")
+        .expect("agent Done missing");
+    assert!(um_pos < last_done, "{seq:?}");
     s.kill().await;
     let _ = std::fs::remove_dir_all(&dir);
 }

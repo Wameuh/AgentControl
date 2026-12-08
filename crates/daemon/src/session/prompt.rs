@@ -1064,7 +1064,10 @@ impl Session {
         if self.spawn_gen.load(Ordering::SeqCst) == gen {
             if resp.is_ok() {
                 if let Some((ev, emitted)) = &on_ok {
-                    self.emit(ev.clone());
+                    // emit_pre_flush : emit() flusherait cur_text AVANT
+                    // de journaliser — la réponse du steer précéderait
+                    // sa bulle user dans le journal (#469 review).
+                    self.emit_pre_flush(ev.clone());
                     emitted.store(true, Ordering::SeqCst);
                 }
             }

@@ -594,9 +594,23 @@ impl Session {
         self.emit_inner(kind, true);
     }
 
+    /// emit() sans flush préalable de cur_text — réservé au
+    /// user_message d'un steer accepté (#469) : la bulle doit précéder
+    /// la réponse du steer dans le journal même quand son texte est
+    /// déjà accumulé. prompt_rpc appelle flush_text() juste après.
+    /// Tout autre event passerait sinon APRÈS le flush d'emit_inner
+    /// et inverserait l'ordre user_message/agent_text.
+    pub(crate) fn emit_pre_flush(&self, kind: EventKind) {
+        self.emit_inner_no_flush(kind, false);
+    }
+
     fn emit_inner(&self, kind: EventKind, live: bool) {
         // Flush un éventuel texte accumulé avant tout event non-chunk.
         self.flush_text();
+        self.emit_inner_no_flush(kind, live);
+    }
+
+    fn emit_inner_no_flush(&self, kind: EventKind, live: bool) {
         // Même anti-doublon que flush_text pour les textes émis en
         // direct (un update `plan` produit un AgentText).
         let dup = match &kind {
