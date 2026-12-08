@@ -1546,32 +1546,94 @@ fn bound_component_item(item: &mut Value, spec: &ComponentSpec) {
             set_key.entry(id.clone()).or_insert_with(|| p.key.clone());
         }
     }
+    // `degraded` = la forme renvoyée n'est plus la spec fidèle —
+    // marquée `bounded_degraded` pour que acctl/l'UI refusent un
+    // round-trip d'édition sur une fiche amputée (#465 revue).
+    let mut degraded = false;
     externalize_sets(item, &set_key, SET_INLINE_BYTES);
-    if let Some(fit) = crate::jsonutil::fit_json_budget(item, INFO_BUDGET, &["choice_sets"]) {
+    if let Some((fit, tr)) =
+        crate::jsonutil::fit_json_budget_ex(item, INFO_BUDGET, &["choice_sets"])
+    {
+        degraded |= tr;
         *item = fit;
+        if degraded {
+            mark_degraded(item);
+        }
         return;
     }
     externalize_sets(item, &set_key, 0);
-    if let Some(fit) = crate::jsonutil::fit_json_budget(item, INFO_BUDGET, &["choice_sets"]) {
+    if let Some((fit, tr)) =
+        crate::jsonutil::fit_json_budget_ex(item, INFO_BUDGET, &["choice_sets"])
+    {
+        degraded |= tr;
         *item = fit;
+        if degraded {
+            mark_degraded(item);
+        }
         return;
     }
+    // Dernier recours : `spec` retiré — la fiche garde nom/état et
+    // les marqueurs `external` restent résolubles via
+    // `component_choices` (qui reconstruit la spec complète).
     if let Some(o) = item.as_object_mut() {
-        o.remove("spec");
+        if o.remove("spec").is_some() {
+            degraded = true;
+        }
     }
-    if let Some(fit) = crate::jsonutil::fit_json_budget(item, INFO_BUDGET, &[]) {
-        *item = fit;
+    match crate::jsonutil::fit_json_budget_ex(item, INFO_BUDGET, &["choice_sets"]) {
+        Some((mut fit, tr)) => {
+            degraded |= tr;
+            if degraded {
+                mark_degraded(&mut fit);
+            }
+            *item = fit;
+        }
+        // Forme terminale volontairement minimale, garantie sous le
+        // cap même si clés/tableaux non bornés ont survécu : nom,
+        // état et métadonnées courtes + marqueur.
+        None => {
+            let o = item.as_object().cloned().unwrap_or_default();
+            let mut m = serde_json::Map::new();
+            for k in ["name", "kind", "autostart", "status", "source", "catalog"] {
+                if let Some(v) = o.get(k) {
+                    m.insert(k.into(), v.clone());
+                }
+            }
+            if let Some(Value::String(d)) = o.get("description") {
+                m.insert(
+                    "description".into(),
+                    json!(crate::jsonutil::json_budget_truncate(d, 512)),
+                );
+            }
+            m.insert("bounded_degraded".into(), json!(true));
+            *item = Value::Object(m);
+        }
+    }
+}
+
+/// Pose `"bounded_degraded": true` sur une fiche dont la forme a été
+/// tronquée/externalisée au-delà du nominal — signal pour les
+/// clients qui réutilisent `spec` (acctl `comp edit`, éditeur UI) :
+/// une spec amputée ne doit jamais être ré-upsertée.
+fn mark_degraded(item: &mut Value) {
+    if let Some(o) = item.as_object_mut() {
+        o.insert("bounded_degraded".into(), json!(true));
     }
 }
 
 /// Remplace les `choice_sets` de plus de `threshold` octets
 /// sérialisés par `{external: true, key, total}` — `threshold` 0
-/// externalise tout (un set non vide dépasse toujours 0 octet).
+/// externalise tout (un set non vide dépasse toujours 0 octet). Les
+/// sets déjà externalisés (`{external:true}`) sont sautés : les
+/// retraiter perdrait leur `total` (#465 revue).
 fn externalize_sets(item: &mut Value, set_key: &HashMap<String, String>, threshold: usize) {
     let Some(sets) = item.get_mut("choice_sets").and_then(Value::as_object_mut) else {
         return;
     };
     for (id, set) in sets.iter_mut() {
+        if set.get("external").and_then(Value::as_bool) == Some(true) {
+            continue;
+        }
         let size = serde_json::to_string(set).map(|s| s.len()).unwrap_or(0);
         if size <= threshold {
             continue;
@@ -1613,14 +1675,23 @@ fn page_str_lists(
     let mut bytes = 0usize;
     let mut end = start;
     while end < arr.len() && (end - start) < maxn as usize {
-        let sz = crate::jsonutil::json_str_cost(&arr[end].to_string())
-            + labs
-                .get(end)
-                .map(|l| crate::jsonutil::json_str_cost(&l.to_string()))
-                .unwrap_or(0)
-            + 8;
+        let sz = str_list_cost(&arr[end]) + labs.get(end).map(str_list_cost).unwrap_or(0) + 8;
         if end > start && bytes + sz > PAGE_BYTES {
             break;
+        }
+        if sz > PAGE_BYTES {
+            // Entrée indivisible > budget : forme dégradée bornée —
+            // la/les chaînes sont tronquées plutôt que de laisser la
+            // frame exploser (revue #465).
+            let mut c = arr[end].clone();
+            shrink_str_value(&mut c, PAGE_BYTES.saturating_sub(64));
+            let mut l = labs.get(end).cloned().unwrap_or(Value::Null);
+            shrink_str_value(&mut l, 4 * 1024);
+            bytes += str_list_cost(&c) + str_list_cost(&l) + 8;
+            out_c.push(c);
+            out_l.push(l);
+            end += 1;
+            continue;
         }
         bytes += sz;
         out_c.push(arr[end].clone());
@@ -1634,6 +1705,24 @@ fn page_str_lists(
         "next_offset": next,
         "total": total,
     })
+}
+
+/// Coût sérialisé d'une entrée de liste de chaînes — mesure exacte
+/// (échappement JSON inclus) via `json_str_cost` ; les valeurs non
+/// chaîne sont mesurées par leur forme JSON complète.
+fn str_list_cost(v: &Value) -> usize {
+    match v.as_str() {
+        Some(s) => crate::jsonutil::json_str_cost(s),
+        None => serde_json::to_string(v).map(|s| s.len()).unwrap_or(0),
+    }
+}
+
+/// Tronque une `Value::String` à `budget` octets sérialisés (marqueur
+/// '…' inclus) ; les autres formes sont laissées telles quelles.
+fn shrink_str_value(v: &mut Value, budget: usize) {
+    if let Value::String(s) = v {
+        *s = crate::jsonutil::json_budget_truncate(s, budget);
+    }
 }
 
 pub(crate) fn kind_name(k: ComponentKind) -> &'static str {

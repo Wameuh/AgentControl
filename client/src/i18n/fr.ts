@@ -813,6 +813,7 @@ export const fr: Record<Key, string> = {
   comp_f_hc: "Sonde de santé", comp_f_hc_addr: "Adresse TCP",
   comp_f_hc_url: "URL HTTP", comp_f_hc_argv: "Sonde (un argument par ligne)",
   comp_save: "Enregistrer",
+  comp_degraded_edit: "La spec de « {name} » a été tronquée par la borne de frame — édition refusée pour ne pas réécrire des valeurs amputées",
   comp_saved: "« {name} » enregistré", comp_removed: "« {name} » supprimé",
   comp_name_invalid: "nom invalide ([a-z0-9-]+ attendu)",
   comp_cmd_required: "commande requise pour kind={kind}",

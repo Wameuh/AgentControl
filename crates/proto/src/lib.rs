@@ -904,7 +904,11 @@ pub const CLIENT_PROTO_COMPONENTS: u32 = 3;
 ///   catalogue dynamique ;
 /// - `model_catalog` pagine (`offset`/`limit` → `next_offset`,
 ///   `total`), comme `model_costs` ;
-/// - `component_catalog` pagine de même.
+/// - `events` borne chaque event individuel (~32 Kio) avant la page —
+///   un diff historique >100 Kio est externalisé en blob ou tronqué,
+///   jamais de frame `events` > cap pour un seul event ;
+/// - `component_catalog` reste borné par construction (catalogue
+///   livré ~30 entrées fixes).
 ///
 /// En dessous, le démon garde les formes proto-3 (listes complètes —
 /// le plafond legacy couvre les clients sans proto).

@@ -601,6 +601,14 @@ pub(crate) async fn run(args: &[String], c: &mut Conn) -> Result<()> {
             let info = c
                 .call(proto::ReqKind::ComponentInfo { name: name.into() })
                 .await?;
+            // Fiche dégradée par la borne de frame (#465) : la spec
+            // peut être tronquée — un round-trip upsert écrirait des
+            // valeurs amputées dans components.toml. Refus explicite.
+            anyhow::ensure!(
+                info["bounded_degraded"].as_bool() != Some(true),
+                "{name}: component_info was bounded by the frame cap — \
+                 refusing edit on a degraded spec (use `comp set` for params)"
+            );
             let mut spec: proto::ComponentSpec = serde_json::from_value(info["spec"].clone())
                 .context("comp edit: unreadable spec in component_info")?;
             reinject_choice_sets(c, name, &mut spec, &info).await?;

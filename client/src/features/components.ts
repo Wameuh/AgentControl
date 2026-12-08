@@ -1185,6 +1185,13 @@ export class ComponentsPanel {
         return;
       }
     }
+    // Fiche dégradée par la borne de frame (#465) : la spec peut être
+    // tronquée — l'éditeur la ré-upserterait amputée. Refus explicite
+    // (la configuration de params reste possible via `configure`).
+    if (item?.bounded_degraded) {
+      dlgErr("comp-err", t("comp_degraded_edit", { name: item.name }));
+      return;
+    }
     const spec = prefill ?? item?.spec ?? defaultSpec();
     this.editName = item?.name ?? "";
     // Composant adossé au catalogue : flag `item.catalog` (démon ≥0.10,

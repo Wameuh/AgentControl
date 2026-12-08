@@ -449,6 +449,10 @@ export interface ComponentItem {
     }
   >;
   status: ComponentStatus;
+  /** Proto ≥ COMPONENTS_LITE : la fiche a été dégradée par la borne
+   *  de frame (#465) — spec possiblement tronquée, ne pas la
+   *  ré-upserter (édition refusée côté client/acctl). */
+  bounded_degraded?: boolean;
   /** Vue plugin effective (spec.view_dir ou convention
    *  components/<name>/web/ côté démon) — bouton « ouvrir la vue ». */
   view?: boolean;

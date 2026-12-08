@@ -226,3 +226,83 @@ async fn spec_d_un_catalogue_disparu_reste_un_composant() {
     drop(specs);
     let _ = std::fs::remove_dir_all(&root);
 }
+
+/// Revue #465 : le second passage d'externalisation ne doit pas
+/// retraiter les sets déjà `{external:true}` — sinon `total` était
+/// réécrit à 0 et les clients perdaient le compte dans le chemin
+/// dégradé.
+#[test]
+fn externalize_sets_preserve_total_des_sets_deja_externes() {
+    let mut item = json!({
+        "choice_sets": {
+            "cs0": { "external": true, "key": "model", "total": 42 },
+            "cs1": { "choices": ["a".repeat(9000)], "choice_labels": [] },
+        }
+    });
+    externalize_sets(&mut item, &HashMap::new(), 0);
+    let sets = item["choice_sets"].as_object().unwrap();
+    assert_eq!(sets["cs0"]["total"], 42);
+    assert_eq!(sets["cs0"]["key"], "model");
+    // cs1 (non externe) est externalisé avec son vrai total.
+    assert_eq!(sets["cs1"]["external"], true);
+    assert_eq!(sets["cs1"]["total"], 1);
+}
+
+/// Revue #465 : une spec tronquée par `fit_json_budget` doit poser
+/// `bounded_degraded` — acctl/l'UI refusent alors le round-trip.
+#[test]
+fn bound_component_item_marque_la_troncature() {
+    let mut spec = base_spec();
+    spec.description = Some("d".repeat(200_000));
+    let mut item = json!({
+        "name": "widget",
+        "kind": "process",
+        "status": "running",
+        "spec": serde_json::to_value(&spec).unwrap(),
+    });
+    bound_component_item(&mut item, &spec);
+    let s = serde_json::to_string(&item).unwrap();
+    assert!(s.len() < INFO_BUDGET + 4096, "item {} o", s.len());
+    assert_eq!(item["bounded_degraded"], true);
+}
+
+/// Revue #465 : forme terminale — si même après retrait de `spec`
+/// la valeur ne tient pas (clés/objets non bornés), l'item est
+/// remplacé par une forme minimale garantie sous le cap.
+#[test]
+fn bound_component_item_forme_terminale_minimale() {
+    let spec = base_spec();
+    // Objet à milliers de clés courtes : cap_json_strings ne borne ni
+    // les clés ni les objets → fit_json_budget échoue → terminal.
+    let mut blob = serde_json::Map::new();
+    for i in 0..5000 {
+        blob.insert(format!("k{i:05}"), json!("v"));
+    }
+    let mut item = json!({
+        "name": "widget",
+        "kind": "process",
+        "status": "running",
+        "extra": Value::Object(blob),
+        "spec": serde_json::to_value(&spec).unwrap(),
+    });
+    bound_component_item(&mut item, &spec);
+    let s = serde_json::to_string(&item).unwrap();
+    assert!(s.len() < INFO_BUDGET, "item terminal {} o", s.len());
+    assert_eq!(item["name"], "widget");
+    assert_eq!(item["status"], "running");
+    assert_eq!(item["bounded_degraded"], true);
+    assert!(item.get("extra").is_none());
+}
+
+/// `page_str_lists` : une seule choice > budget est tronquée plutôt
+/// que de laisser la frame `component_choices` exploser (#465 revue).
+#[test]
+fn page_str_lists_entree_geante_bornee() {
+    let choices = json!(["x".repeat(200_000), "ok"]);
+    let labels = json!([null, null]);
+    let page = page_str_lists(&choices, &labels, None, None);
+    let s = serde_json::to_string(&page).unwrap();
+    assert!(s.len() < 44 * 1024, "page {} o", s.len());
+    assert_eq!(page["total"], 2);
+    assert!(page["choices"][0].as_str().unwrap().ends_with('…'));
+}

@@ -52,19 +52,36 @@ pub(crate) fn json_budget_truncate(s: &str, budget: usize) -> String {
 /// réponses « bornées par construction » après pagination /
 /// externalisation. `skip` = clés d'objet dont le sous-arbre n'est PAS
 /// tronqué (ex. `choice_sets` déjà externalisées — une valeur de choix
-/// tronquée ne matcherait plus jamais le param déclaré).
-pub(crate) fn cap_json_strings(v: &mut serde_json::Value, budget: usize, skip: &[&str]) {
+/// tronquée ne matcherait plus jamais le param déclaré). `truncated`
+/// est mis à vrai dès qu'une chaîne OU un tableau est réellement coupé
+/// — la forme dégradée doit être marquée pour que les clients refusent
+/// de ré-upsert une spec amputée (#465 revue).
+pub(crate) fn cap_json_strings(
+    v: &mut serde_json::Value,
+    budget: usize,
+    skip: &[&str],
+    truncated: &mut bool,
+) {
     use serde_json::Value;
+    /// Plafond d'entrées par tableau : une structure à dizaines de
+    /// milliers de petites clés resterait non bornée sinon (revue
+    /// #465). 512 couvre toute spec/enum réaliste.
+    const MAX_ARRAY: usize = 512;
     match v {
         Value::String(s) => {
             let t = json_budget_truncate(s, budget);
             if t != *s {
                 *s = t;
+                *truncated = true;
             }
         }
         Value::Array(a) => {
+            if a.len() > MAX_ARRAY {
+                a.truncate(MAX_ARRAY);
+                *truncated = true;
+            }
             for x in a.iter_mut() {
-                cap_json_strings(x, budget, skip);
+                cap_json_strings(x, budget, skip, truncated);
             }
         }
         Value::Object(m) => {
@@ -72,7 +89,7 @@ pub(crate) fn cap_json_strings(v: &mut serde_json::Value, budget: usize, skip: &
                 if skip.contains(&k.as_str()) {
                     continue;
                 }
-                cap_json_strings(x, budget, skip);
+                cap_json_strings(x, budget, skip, truncated);
             }
         }
         _ => {}
@@ -89,15 +106,27 @@ pub(crate) fn fit_json_budget(
     budget: usize,
     skip: &[&str],
 ) -> Option<serde_json::Value> {
+    fit_json_budget_ex(v, budget, skip).map(|(v, _)| v)
+}
+
+/// `fit_json_budget` + drapeau « la valeur a été réellement tronquée »
+/// — les appelants qui réutilisent la forme pour une ré-écriture
+/// (upsert de spec) doivent marquer le résultat dégradé (#465 revue).
+pub(crate) fn fit_json_budget_ex(
+    v: &serde_json::Value,
+    budget: usize,
+    skip: &[&str],
+) -> Option<(serde_json::Value, bool)> {
     for b in [16 * 1024, 8 * 1024, 4 * 1024, 2 * 1024, 1024, 512, 128] {
         let mut c = v.clone();
-        cap_json_strings(&mut c, b, skip);
+        let mut truncated = false;
+        cap_json_strings(&mut c, b, skip, &mut truncated);
         if serde_json::to_string(&c)
             .map(|s| s.len())
             .unwrap_or(usize::MAX)
             <= budget
         {
-            return Some(c);
+            return Some((c, truncated));
         }
     }
     None
