@@ -756,11 +756,17 @@ export class Composer {
    *  serait perdue. Vide sur les démons qui ne l'émettent pas (rien
    *  n'y est tronqué non plus). */
   private qTrunc: boolean[] = [];
+  /** Steers en vol (`steer_pending` de queue_list, #469) : session/
+   *  prompt concurrents tentés non résolus — affichés « injection en
+   *  cours » dans la zone de file, JAMAIS en bulle user (un refus les
+   *  remet en file ; le user_message n'est journalisé qu'à la remise
+   *  établie). Sans actions : l'entrée n'existe pas dans prompt_queue. */
+  private qSteers: string[] = [];
   /** Édition inline en cours : index dans la file + texte affiché au
    *  moment de l'ouverture (un écart = entrée déplacée/supprimée
    *  ailleurs → éditeur refermé) + texte INTÉGRAL relu via queue_get
-   *  quand l'aperçu était tronqué (base du « inchangé » et de
-   *  l'écho à renommer — jamais l'aperçu) + brouillon tapé et curseur,
+   *  quand l'aperçu était tronqué (base du « inchangé » — jamais
+   *  l'aperçu) + brouillon tapé et curseur,
    *  qui survivent aux rebuilds de refreshQueue pendant la frappe. */
   private qEditing: {
     index: number;
@@ -806,16 +812,18 @@ export class Composer {
     }
     const sid = app.current.id;
     try {
-      const r = await callBg<{ queue: string[]; queue_trunc?: boolean[] }>(
-        "queue_list",
-        { session: sid },
-      );
+      const r = await callBg<{
+        queue: string[];
+        queue_trunc?: boolean[];
+        steer_pending?: string[];
+      }>("queue_list", { session: sid });
       // La session affichée a pu changer pendant l'appel → ne pas rendre
       // une file qui n'est plus celle de la vue.
       if (app.current?.id !== sid) return;
       this.qSnapshot = r.queue;
       this.qTrunc = Array.isArray(r.queue_trunc) ? r.queue_trunc : [];
-      if (!r.queue.length) {
+      this.qSteers = Array.isArray(r.steer_pending) ? r.steer_pending : [];
+      if (!r.queue.length && !this.qSteers.length) {
         bar.hidden = true;
         this.closeQueuePanel();
         return;
@@ -852,7 +860,10 @@ export class Composer {
     const open = qIco("clock", t("queue_inspect"));
     open.id = "queue-open";
     open.classList.toggle("on", this.qOpen);
-    open.insertAdjacentHTML("beforeend", `<span class="n">${queue.length}</span>`);
+    // Compteur = file + steers en vol : tout message pas encore remis
+    // à l'agent relève de la même zone d'attente (#469).
+    const pending = queue.length + this.qSteers.length;
+    open.insertAdjacentHTML("beforeend", `<span class="n">${pending}</span>`);
     open.onclick = () => this.toggleQueuePanel();
     bar.appendChild(open);
     if (isAndroid()) {
@@ -860,9 +871,10 @@ export class Composer {
       // 1er message) : les entrées et leurs actions vivent dans la
       // feuille basse #queue-panel, pas dans une rangée de chips.
       open.classList.add("q-chip");
+      const first = queue[0] ?? this.qSteers[0];
       open.innerHTML =
-        `${icon("clock")}<b>${esc(t("queue_chip", { n: queue.length }))}</b>` +
-        `<span class="q-ex">${queue[0] ? `· ${esc(queue[0])}` : ""}</span>`;
+        `${icon("clock")}<b>${esc(t("queue_chip", { n: pending }))}</b>` +
+        `<span class="q-ex">${first ? `· ${esc(first)}` : ""}</span>`;
       return;
     }
     const broken = this.qEditBroken.has(connKey);
@@ -909,6 +921,22 @@ export class Composer {
       d.append(e, p, x);
       bar.appendChild(d);
     });
+    // Steers en vol : chip informatif « injection en cours » — pas
+    // d'actions (l'entrée n'est pas dans prompt_queue, ni éditable ni
+    // retirable ; le verdict du RPC la fait basculer file ↔ fil).
+    this.qSteers.forEach((txt) => {
+      const d = document.createElement("div");
+      d.className = "q-item q-steer";
+      d.title = `${t("queue_steer_pending")}: ${txt}`;
+      const ic = document.createElement("span");
+      ic.className = "q-steer-ic";
+      ic.innerHTML = icon("steer");
+      const sp = document.createElement("span");
+      sp.className = "q-txt";
+      sp.textContent = txt;
+      d.append(ic, sp);
+      bar.appendChild(d);
+    });
   }
 
   /** Panneau d'inspection : chaque message en entier (multi-lignes),
@@ -916,7 +944,7 @@ export class Composer {
    *  le composer. */
   private renderQueuePanel() {
     const panel = $("queue-panel");
-    if (!this.qOpen || !this.qSnapshot.length || !app.current) {
+    if (!this.qOpen || (!this.qSnapshot.length && !this.qSteers.length) || !app.current) {
       panel.hidden = true;
       return;
     }
@@ -925,11 +953,12 @@ export class Composer {
     const connKey = conn ?? "default";
     const queue = this.qSnapshot;
     panel.hidden = false;
-    $("qp-count").textContent = String(queue.length);
-    // « Tout vider » : masqué sur les démons sans queue_clear — le
-    // panneau n'existe que file non vide, la garde suffit.
+    $("qp-count").textContent = String(queue.length + this.qSteers.length);
+    // « Tout vider » : masqué sur les démons sans queue_clear ET
+    // quand la file est vide — les steers en vol ne sont pas dans
+    // prompt_queue, queue_clear ne peut pas les retirer (#469).
     const clr = $("qp-clear") as HTMLButtonElement;
-    clr.hidden = !this.qClearCapable(conn);
+    clr.hidden = !queue.length || !this.qClearCapable(conn);
     if (clr.hidden) this.disarmQueueClear();
     const list = $("qp-list");
     // Rebuild pendant une édition (refreshQueue déclenché par un nouveau
@@ -1014,23 +1043,34 @@ export class Composer {
       row.appendChild(acts);
       list.appendChild(row);
     });
+    // Steers en vol : lignes informatives « injection en cours » —
+    // inspectables (texte complet affiché) mais sans action : le RPC
+    // concurrent les fait basculer dans le fil (accepté) ou en file
+    // (refusé). Pas d'index : ils ne sont pas dans prompt_queue.
+    this.qSteers.forEach((txt) => {
+      const row = document.createElement("div");
+      row.className = "qp-item qp-steer";
+      const idx = document.createElement("span");
+      idx.className = "qp-idx";
+      idx.innerHTML = icon("steer");
+      row.appendChild(idx);
+      const sp = document.createElement("span");
+      sp.className = "qp-txt";
+      sp.textContent = txt;
+      row.appendChild(sp);
+      const tag = document.createElement("span");
+      tag.className = "qp-steer-tag";
+      tag.textContent = t("queue_steer_pending");
+      row.appendChild(tag);
+      list.appendChild(row);
+    });
   }
 
   /** queue_* puis re-render : l'erreur part en toast plutôt que de
    *  finir en unhandled rejection (conn down, index périmé…). */
   private queueCall(method: string, params: Record<string, unknown>) {
-    // queue_drop : le message retiré ne sera jamais journalisé —
-    // retirer l'écho pending correspondant (sinon bulle orpheline).
-    const dropped =
-      method === "queue_drop"
-        ? this.qSnapshot[params.index as number]
-        : undefined;
-    const sid = params.session as string;
     void call(method, params)
-      .then(() => {
-        if (dropped != null) this.chat.dropEchoesByText(sid, dropped);
-        return this.refreshQueue();
-      })
+      .then(() => this.refreshQueue())
       .catch((e) => showErr(String(e)));
   }
 
@@ -1045,10 +1085,14 @@ export class Composer {
         reason?: string | null;
         queue?: string[];
         queue_trunc?: boolean[];
+        steer_pending?: string[];
       }>("queue_steer", { session: sid, index, conn });
       if (Array.isArray(r.queue)) {
         this.qSnapshot = r.queue;
         this.qTrunc = Array.isArray(r.queue_trunc) ? r.queue_trunc : [];
+      }
+      if (Array.isArray(r.steer_pending)) {
+        this.qSteers = r.steer_pending;
       }
       switch (r.delivered) {
         case "steer":
@@ -1214,10 +1258,6 @@ export class Composer {
         .then((r) => {
           // Index périmé (entrée déplacée/supprimée par ailleurs).
           if (!r.ok) notify("warn", t("queue_edit_failed"));
-          // L'écho pending du message édité doit porter le texte qui
-          // sera journalisé à la livraison (réconciliation par texte)
-          // — ed.full, jamais l'aperçu tronqué.
-          else this.chat.retextEcho(sid, ed.full, text);
         })
         .catch((e) => {
           this.markQueueEditBroken(conn ?? "default", e);
@@ -1258,7 +1298,7 @@ export class Composer {
   private toggleQueuePanel() {
     if (this.qOpen) {
       this.closeQueuePanel();
-    } else if (this.qSnapshot.length && app.current) {
+    } else if ((this.qSnapshot.length || this.qSteers.length) && app.current) {
       this.qOpen = true;
       nav.push("queue");
       if (isAndroid()) nav.showScrim("queue");
@@ -1357,11 +1397,28 @@ export class Composer {
       : atLines;
     const sid = app.current.id; // peut changer pendant l'await
     this.setInput("");
-    // Écho optimiste : la bulle user apparaît dès l'Enter — le
-    // user_message du journal n'arrive qu'à la livraison (file,
-    // réveil), le RPC send n'enfile que le prompt. Le pending est
-    // réconcilié à l'arrivée du vrai event ; retiré si le RPC échoue.
-    const echoId = this.chat.addEcho(sid, payload, { steer: mode === "steer" });
+    // Pas d'écho optimiste : le user_message n'apparaît dans le fil
+    // qu'à la remise effective à l'agent (journal du démon, #469). En
+    // attendant, l'envoi vit dans la zone de file — inscrit ici pour
+    // ne pas laisser le champ vidé sans retour visuel ; queue_changed
+    // et queue_list font foi ensuite. Un steer n'atteint « injection
+    // en cours » que si un tour tourne (sinon le démon l'enfile comme
+    // un envoi normal) ; un force passe en tête de file.
+    const st = app.current?.state;
+    const steerFlight =
+      mode === "steer" && (st === "working" || st === "waiting_input");
+    if (steerFlight) {
+      this.qSteers.push(payload);
+    } else if (mode === "force") {
+      this.qSnapshot.unshift(payload);
+      this.qTrunc.unshift(false);
+    } else {
+      this.qSnapshot.push(payload);
+      this.qTrunc.push(false);
+    }
+    $("queue-bar").hidden = false;
+    this.renderQueueBar(sid);
+    this.renderQueuePanel();
     try {
       await call("send", {
         session: sid,
@@ -1373,9 +1430,11 @@ export class Composer {
       tick("send");
       this.attach.sent(sid);
     } catch (e) {
-      this.chat.dropEcho(sid, echoId);
       showErr(String(e));
-      // Envoi refusé : le brouillon n'est vidé que sur succès — rendre
+      // Envoi refusé : rien n'a été enfilé — resynchroniser la zone
+      // (purge l'entrée optimiste).
+      void this.refreshQueue();
+      // Le brouillon n'est vidé que sur succès — rendre
       // le texte à SA session (champ, ou draft garé si l'utilisateur a
       // changé de session entre-temps), fusionné à une frappe plus
       // récente. Pas de regare sous une session qui n'existe plus.
@@ -1741,21 +1800,22 @@ export class Composer {
       this.disarmQueueClear();
       const sid = app.current.id;
       const conn = app.current.conn;
-      void call<{ cleared: number; queue?: string[]; queue_trunc?: boolean[] }>(
-        "queue_clear",
-        {
-          session: sid,
-          conn,
-        },
-      )
+      void call<{
+        cleared: number;
+        queue?: string[];
+        queue_trunc?: boolean[];
+        steer_pending?: string[];
+      }>("queue_clear", { session: sid, conn })
         .then((r) => {
           if (Array.isArray(r.queue)) {
             this.qSnapshot = r.queue;
             this.qTrunc = Array.isArray(r.queue_trunc) ? r.queue_trunc : [];
           }
-          // File purgée : les échos pending de ces messages ne seront
-          // jamais journalisés — les retirer (bulles orphelines).
-          this.chat.clearEchoes(sid);
+          // queue_clear ne touche pas les steers en vol — mais la
+          // réponse les reflète à jour.
+          if (Array.isArray(r.steer_pending)) {
+            this.qSteers = r.steer_pending;
+          }
           this.refreshQueue();
         })
         .catch((e) => showErr(String(e)));

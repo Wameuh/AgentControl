@@ -24,9 +24,13 @@ course de taupe #302/#367/#415/#421/#429.
   catalogues (proto ≥ `CLIENT_PROTO_CATALOGS`), `list_components`
   sans `spec` + `component_info` à `choice_sets` dédupliqués, forme
   legacy complète en dessous (proto ≥ `CLIENT_PROTO_COMPONENTS` = 3).
-- **Troncatures internes** : `queue_snapshot` (40 Kio total / 8 Kio
-  par entrée, budgets en octets SÉRISÉS via `jsonutil` — l'échappement
-  JSON gonfle jusqu'à ~6×), `first_post` et `read_file` (40 Kio
+- **Troncatures internes** : `queue_snapshot_full` (40 Kio total
+  **partagés** entre `queue` et `steer_pending` / 8 Kio par entrée,
+  budgets en octets SÉRISÉS via `jsonutil` — l'échappement JSON gonfle
+  jusqu'à ~6× ; steers en vol d'abord — rares et transitoires — puis
+  la file avec le reste, toujours préfixe index-aligné — deux budgets
+  séparés laissaient les réponses dépasser le cap, #469 review),
+  `first_post` et `read_file` (40 Kio
   sérialisés), `queue_get` (pages ~32 Kio sérialisés pour relire un
   texte de file intégralement), `list_native_sessions` (44 Kio),
   `find_files`/`list_dir` (~44 Kio + `truncated`), `backlog_metrics`
@@ -39,7 +43,7 @@ course de taupe #302/#367/#415/#421/#429.
 | RPC | Borne |
 |---|---|
 | `auth`, `auth_agent_*` | Requêtes/réponses courtes par construction (inputs ≤ 8 Kio) |
-| `new_session`, `attach_session`, `resume_session`, `fork_session`, `clear_session`, `sleep_session`, `rename_session`, `set_session_group`, `delete_session`, `kill_session`, `session_set_steps`, `session_set_cwd`, `set_mode`, `set_model`, `set_advisor`, `set_config_option`, `respond`, `send`, `peer_send`, `peer_spawn`, `cancel`, `subscribe` | Accusés courts `{session}` / échos — bornés par construction |
+| `new_session`, `attach_session`, `resume_session`, `fork_session`, `clear_session`, `sleep_session`, `rename_session`, `set_session_group`, `delete_session`, `kill_session`, `session_set_steps`, `session_set_cwd`, `set_mode`, `set_model`, `set_advisor`, `set_config_option`, `respond`, `peer_send`, `peer_spawn`, `cancel`, `subscribe` | Accusés courts `{session}` / échos — bornés par construction |
 | `list_sessions` | Garde proto-aware : dégradé scalaires puis erreur « use list_sessions_page » (#429) |
 | `list_sessions_page` | Page bornée en octets (#415/#367) + entrées sans catalogues (proto ≥ 2) |
 | `list_native_sessions` | `bound_native_list` : troncature du plus grand tableau sous ~44 Kio (#429) |
@@ -49,7 +53,7 @@ course de taupe #302/#367/#415/#421/#429.
 | `search_events` | `limit` clampé ≤200 + budget ~40 Kio de matches, curseur `next_before` (#429) |
 | `first_post` | Texte cappé 40 Kio sérialisés (#429) |
 | `pin/unpin/list_pinned` | `PINS_MAX` borné |
-| `queue_list/edit/drop/promote/steer/clear` | `queue_snapshot` ≤ 40 Kio total / 8 Kio par entrée (sérialisé) + `queue_trunc` par entrée ; les textes tronqués se relisent intégraux via `queue_get` avant édition/copier |
+| `queue_list/edit/drop/promote/steer/clear`, `send`, `session_info` | `queue_snapshot_full` ≤ 40 Kio total **partagé** `queue`+`steer_pending` / 8 Kio par entrée (sérialisé) + `queue_trunc` par entrée ; les textes tronqués se relisent intégraux via `queue_get` avant édition/copier |
 | `queue_get` | Pages ~32 Kio sérialisés (`next_offset`) — texte de file intégral (#429) |
 | `read_file`, `write_file`, `download_path`, `get_blob` | Tranches offset/limit (`DL_CHUNK`/`BLOB_CHUNK`/`WRITE_CAP` 16 Mio), texte sans limit cappé 24 Kio brut puis 40 Kio sérialisés |
 | `list_dir`, `find_files` | ~44 Kio sérialisés + `truncated` (#415) |

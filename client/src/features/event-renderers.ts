@@ -512,20 +512,6 @@ export class EventRenderer {
     return d;
   }
 
-  /// Écho optimiste d'un envoi (composer.sendInput) : bulle user
-  /// identique au rendu confirmé mais marquée `um-pending` — opacité
-  /// réduite tant que le user_message du journal n'est pas arrivé
-  /// (file d'attente, réveil…). Pas de data-seq : le nœud n'est pas un
-  /// event, il est retiré à la réconciliation.
-  renderUserEcho(text: string, steer: boolean): HTMLElement {
-    const d = document.createElement("div");
-    d.className = "ev msg user um-pending";
-    d.dataset.pending = "1";
-    d.title = t("um_pending");
-    const badges = steer ? `<span class="steer-badge">${t("steer_badge")}</span> ` : "";
-    return this.userBubble(d, text, badges);
-  }
-
   /// Bouton « copier » en surimpression de chaque bloc de code markdown.
   /// La copie lit textContent : le HTML coloré (spans syn-*) n'a pas de
   /// texte propre, textContent restitue le code source exact.

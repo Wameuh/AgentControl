@@ -202,6 +202,12 @@ pub struct Session {
     /// un prompt peer drainé ne doit PAS devenir un user_message dans le
     /// journal (son PeerMessage est déjà journalisé côté appelant).
     prompt_queue: Mutex<std::collections::VecDeque<(String, PromptSrc)>>,
+    /// Steers en vol : textes des session/prompt concurrents tentés et
+    /// pas encore résolus (accepté → `user_message` journalisé à la
+    /// remise établie, refusé → remis en file). Exposés à côté de la
+    /// file (« injection en cours ») : jamais de bulle user pour un
+    /// message qui peut resservir en file (#469).
+    steer_pending: Mutex<Vec<String>>,
     /// Compact agent-side en cours : les prompts sont retenus en file
     /// jusqu'au signal de fin (contexte réduit, message, cancel,
     /// timeout) — un prompt livré pendant le compact l'annulerait.
@@ -265,6 +271,13 @@ pub struct Session {
     /// : > départ = kill/rebind intervenu pendant SON spawn → la session
     /// appartient au nouveau cycle, l'erreur du spawn doit se taire.
     supplant_mark: AtomicU64,
+    /// Génération courante au moment du dernier reset de contexte
+    /// (clear_context ou rebind natif) — les steers en vol capturés à
+    /// gen ≤ mark appartiennent à l'ancien contexte : abandon pur.
+    /// Les respawns à contexte préservé (sleep, override, kill) ne
+    /// stampe pas ce mark → leurs steers interrompus sont remis en
+    /// file plutôt que perdus en silence (#469 review).
+    context_reset_mark: AtomicU64,
     /// Génération du process tué par kill_failed_spawn (handshake raté)
     /// — son on_agent_exit doit faire le ménage sans poser « dead » ni
     /// journaliser « agent process exited » : l'état final appartient à
@@ -350,8 +363,9 @@ fn seed_text_anchor(journal: &Journal, dir: &std::path::Path) -> Option<(bool, S
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum PromptSrc {
     User,
-    /// Message user déjà journalisé (steer remis à l'agent puis refusé)
-    /// — le drain le livre sans réémettre un second `user_message`.
+    /// Message user déjà journalisé (première livraison tentée puis
+    /// échouée sur kind retentable — rate_limit, agent mort) — le
+    /// drain le livre sans réémettre un second `user_message`.
     /// Repasse à `User` si le texte est édité dans la file : le chat
     /// doit montrer la version réellement reçue par l'agent.
     UserJournaled,
@@ -453,6 +467,7 @@ impl Session {
             watch: Mutex::new(watch::TurnWatch::new()),
             tool_inflight: Mutex::new(HashSet::new()),
             prompt_queue: Mutex::new(std::collections::VecDeque::new()),
+            steer_pending: Mutex::new(Vec::new()),
             compacting: Mutex::new(None),
             compact_guard: Mutex::new(CompactGuard::default()),
             error_hold: Mutex::new(None),
@@ -466,6 +481,7 @@ impl Session {
             config_timeline: Mutex::new(BTreeMap::new()),
             usage_seen: std::sync::atomic::AtomicBool::new(false),
             supplant_mark: AtomicU64::new(0),
+            context_reset_mark: AtomicU64::new(0),
             suppress_exit_gen: AtomicU64::new(0),
             waking: std::sync::atomic::AtomicBool::new(false),
             catalogue_reapply_streak: AtomicU64::new(0),
@@ -578,9 +594,23 @@ impl Session {
         self.emit_inner(kind, true);
     }
 
+    /// emit() sans flush préalable de cur_text — réservé au
+    /// user_message d'un steer accepté (#469) : la bulle doit précéder
+    /// la réponse du steer dans le journal même quand son texte est
+    /// déjà accumulé. prompt_rpc appelle flush_text() juste après.
+    /// Tout autre event passerait sinon APRÈS le flush d'emit_inner
+    /// et inverserait l'ordre user_message/agent_text.
+    pub(crate) fn emit_pre_flush(&self, kind: EventKind) {
+        self.emit_inner_no_flush(kind, false);
+    }
+
     fn emit_inner(&self, kind: EventKind, live: bool) {
         // Flush un éventuel texte accumulé avant tout event non-chunk.
         self.flush_text();
+        self.emit_inner_no_flush(kind, live);
+    }
+
+    fn emit_inner_no_flush(&self, kind: EventKind, live: bool) {
         // Même anti-doublon que flush_text pour les textes émis en
         // direct (un update `plan` produit un AgentText).
         let dup = match &kind {

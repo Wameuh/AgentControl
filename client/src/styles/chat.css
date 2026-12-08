@@ -496,10 +496,6 @@ body.android #read-col-grip { display: none !important; }
   background: var(--msg-user-bg); color: var(--msg-user-fg); align-self: flex-end;
   border-radius: 14px 14px 4px 14px; font-weight: 500;
 }
-/* Écho optimiste d'un envoi (user_message pas encore journalisé —
-   file, réveil) : opacité réduite tant que le vrai event n'est pas
-   arrivé et n'a pas remplacé le nœud pending. */
-.msg.user.um-pending { opacity: .55; }
 /* liens/chemins dans une bulle user : le fond est --accent, --violet/--sage y
    sont invisibles → couleur dédiée par thème */
 .msg.user .flink, .msg.user a { color: var(--msg-user-link); }
@@ -1191,6 +1187,12 @@ html.nocv #events > .ev {
 /* « Retirer » = libellé texte (le ✕ icône-only reste réservé à fermer). */
 .q-item .q-drop, .qp-acts .q-drop { color: var(--dim); }
 .q-item .q-drop:hover, .qp-acts .q-drop:hover { color: var(--err); border-color: var(--err); }
+/* Steer en vol (« injection en cours », #469) : chip informatif sans
+   actions — bordure pointillée pour le distinguer d'une vraie entrée
+   de file (éditable/retirable). */
+.q-item.q-steer { border-style: dashed; }
+.q-steer-ic { flex: none; display: inline-flex; color: var(--accent); }
+.q-steer-ic .ic { width: 11px; height: 11px; display: block; }
 /* « Envoyer maintenant » : icône ⚡ + libellé (≠ ⤒ « Premier post »). */
 .qp-sendnow { display: inline-flex; align-items: center; gap: 3px; }
 .qp-sendnow .ic { width: 11px; height: 11px; display: block; }
@@ -1241,6 +1243,16 @@ html.nocv #events > .ev {
 .qp-acts button .ic { width: 11px; height: 11px; display: block; }
 .qp-acts button:hover:not(:disabled) { border-color: var(--accent); color: var(--accent); }
 .qp-acts button:disabled { opacity: .4; cursor: default; }
+/* Steer en vol dans le panneau : même distinction pointillée + tag
+   « injection en cours » (pas d'actions — hors prompt_queue). */
+.qp-item.qp-steer { border-style: dashed; }
+.qp-steer .qp-idx { display: inline-flex; color: var(--accent); }
+.qp-steer .qp-idx .ic { width: 12px; height: 12px; display: block; }
+.qp-steer-tag {
+  flex: none; align-self: center; font-size: 10px; color: var(--accent);
+  border: 1px solid var(--accent); border-radius: 8px; padding: 1px 6px;
+  white-space: nowrap;
+}
 
 
 /* Messages épinglés : indicateur + action au survol, panneau d'accès. */

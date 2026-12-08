@@ -577,16 +577,27 @@ impl Daemon {
             None => false,
         };
         if rebind {
-            // Rebind sur un agent vivant OU un spawn en vol
-            // (spawning sans stdin_tx encore posé : le kill est
-            // sans effet direct, mais le bump de génération fait
-            // bayer l'essai en cours) — sinon la garde
-            // anti-doublon de spawn_agent (is_alive après
-            // spawn_lock) sauterait le respawn et la session
+            // Le journal va repartir à zéro : les steers en vol
+            // capturés avant le rebind appartiennent à l'ancienne
+            // conversation — stamp AVANT le kill pour que leur tâche
+            // soit déjà soldée « reset » quand le RPC meurt (sinon la
+            // remise en file gagnerait la course sur ce stamp et le
+            // message de l'ancien contexte réapparaîtrait dans la
+            // nouvelle file sans journal cohérent, #469 review).
+            s.note_context_reset();
+            // Inconditionnel, y compris agent déjà mort : un steer
+            // peut encore être en vol dans la fenêtre où le process
+            // est mort mais sa tâche n'a pas consommé le verdict —
+            // sans le bump de génération, son issue « normale »
+            // journaliserait le user_message dans le journal frais
+            // ou remettrait l'ancien texte en file (#469 review).
+            // kill_for_respawn solde aussi les acp_pending (« agent
+            // replaced ») et reste sans effet sur un process absent ;
+            // pour un spawn en vol, le bump de génération fait
+            // bayer l'essai — sinon la garde anti-doublon de
+            // spawn_agent sauterait le respawn et la session
             // resterait sur l'ancienne session native.
-            if s.is_alive() || s.is_spawning() {
-                s.kill_for_respawn().await;
-            }
+            s.kill_for_respawn().await;
             // Comme clear_context : l'event de contrôle part
             // dans l'ancienne numérotation, avant le reset.
             s.reset_text_anchor();
@@ -716,12 +727,13 @@ impl Daemon {
                 s.enqueue_for_wake(&text, force);
                 self.spawn_wake(&s, &session);
             }
-            let (queue, queue_trunc) = s.queue_snapshot_flagged();
+            let (queue, queue_trunc, steer_pending) = s.queue_snapshot_full();
             return Ok(json!({
                 "queued": true,
                 "resuming": true,
                 "queue": queue,
                 "queue_trunc": queue_trunc,
+                "steer_pending": steer_pending,
             }));
         }
         // send_prompt ne fait qu'enfiler (livraison en tâche de
@@ -731,11 +743,12 @@ impl Daemon {
         if s.send_prompt(&text, force, steer).await? {
             self.spawn_wake(&s, &session);
         }
-        let (queue, queue_trunc) = s.queue_snapshot_flagged();
+        let (queue, queue_trunc, steer_pending) = s.queue_snapshot_full();
         Ok(json!({
             "queued": true,
             "queue": queue,
             "queue_trunc": queue_trunc,
+            "steer_pending": steer_pending,
         }))
     }
 
@@ -1572,8 +1585,12 @@ impl Daemon {
 
     pub(super) async fn h_queue_list(self: &Arc<Self>, session: String) -> Result<Value> {
         let s = self.get_session(&session).await?;
-        let (queue, queue_trunc) = s.queue_snapshot_flagged();
-        Ok(json!({"queue": queue, "queue_trunc": queue_trunc}))
+        let (queue, queue_trunc, steer_pending) = s.queue_snapshot_full();
+        Ok(json!({
+            "queue": queue,
+            "queue_trunc": queue_trunc,
+            "steer_pending": steer_pending,
+        }))
     }
 
     /// Page d'une entrée de file (#429) : `queue_list` tronque les
@@ -1693,12 +1710,13 @@ impl Daemon {
             SteerOutcome::Gone => ("gone", None),
         };
         info!("session {session}: queue_steer[{index}] → {delivered}");
-        let (queue, queue_trunc) = s.queue_snapshot_flagged();
+        let (queue, queue_trunc, steer_pending) = s.queue_snapshot_full();
         Ok(json!({
             "delivered": delivered,
             "reason": reason,
             "queue": queue,
             "queue_trunc": queue_trunc,
+            "steer_pending": steer_pending,
         }))
     }
 
@@ -1711,11 +1729,12 @@ impl Daemon {
         let s = self.get_session(&session).await?;
         let cleared = s.clear_queue();
         info!("session {session}: queue_clear → {cleared} entrie(s)");
-        let (queue, queue_trunc) = s.queue_snapshot_flagged();
+        let (queue, queue_trunc, steer_pending) = s.queue_snapshot_full();
         Ok(json!({
             "cleared": cleared,
             "queue": queue,
             "queue_trunc": queue_trunc,
+            "steer_pending": steer_pending,
         }))
     }
 
@@ -1766,13 +1785,14 @@ impl Daemon {
         // null tant qu'aucun event agent n'en a rapporté (#460) : le
         // client en fait la jauge du header.
         meta_v["rate_limit"] = serde_json::to_value(s.rate_limit_snapshot())?;
-        let (queue, queue_trunc) = s.queue_snapshot_flagged();
+        let (queue, queue_trunc, steer_pending) = s.queue_snapshot_full();
         let mut out = json!({
             "meta": meta_v,
             "pending": s.pending_requests(),
             "alive": s.is_alive(),
             "queue": queue,
             "queue_trunc": queue_trunc,
+            "steer_pending": steer_pending,
             "last_seq": s.journal.last_seq(),
             "steps": s.steps_snapshot(),
         });
