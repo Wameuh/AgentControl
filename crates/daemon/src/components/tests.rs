@@ -294,6 +294,35 @@ fn bound_component_item_forme_terminale_minimale() {
     assert!(item.get("extra").is_none());
 }
 
+/// Revue #465 : les extras internes (`orchestrator`, `review_queue`)
+/// sont insérés APRÈS `item_json_opt` — `bound_item_final` re-borne
+/// l'item complet : un instantané volumineux ne doit plus faire
+/// sauter la frame `component_info`.
+#[test]
+fn bound_item_final_borne_les_extras_internes() {
+    let mut spec = base_spec();
+    spec.params_schema = vec![enum_param("m", &["a".into(), "b".into()], &[])];
+    // Simule l'item déjà factorisé + borné par item_json_opt, puis
+    // l'extra interne géant inséré ensuite.
+    let mut s = spec.clone();
+    share_spec_choices(&mut s, true);
+    let mut item = json!({
+        "name": "backlog-orchestrator",
+        "kind": "internal",
+        "status": "running",
+        "spec": serde_json::to_value(&s).unwrap(),
+        "orchestrator": {
+            "assignments": (0..400).map(|i| format!("worker-{i}-{}", "x".repeat(200))).collect::<Vec<_>>(),
+            "stalled_plans": (0..50).map(|i| format!("plan-{i}-{}", "y".repeat(500))).collect::<Vec<_>>(),
+        },
+    });
+    bound_item_final(&mut item);
+    let sz = serde_json::to_string(&item).unwrap().len();
+    assert!(sz < INFO_BUDGET + 4096, "item final = {sz} o");
+    // La troncature est marquée au niveau item — pas de frame > cap.
+    assert_eq!(item["bounded_degraded"].as_bool(), Some(true), "{item}");
+}
+
 /// `page_str_lists` : une seule choice > budget est tronquée plutôt
 /// que de laisser la frame `component_choices` exploser (#465 revue).
 #[test]

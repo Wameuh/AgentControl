@@ -2463,7 +2463,11 @@ fn externalize_event_diff(dir: &std::path::Path, ev: &mut proto::Event) {
         _ => return,
     };
     let Some(d) = diff.take() else { return };
-    if d.len() <= FIELD_BYTES {
+    // Seuil mesuré sur la forme SÉRISÉE : un diff très échappé
+    // (contrôles, guillemets, backslashes ~6×) resté inline serait
+    // tronqué par le filet au lieu d'être récupérable via blob
+    // (#465 revue). `diff_size` reste la taille octet du blob.
+    if crate::jsonutil::json_str_cost(&d) <= FIELD_BYTES {
         *diff = Some(d);
         return;
     }

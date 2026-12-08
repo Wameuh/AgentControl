@@ -444,6 +444,12 @@ impl Components {
             };
             let mut item = item_json_opt(&spec, &st, "internal", shared, lite);
             item["orchestrator"] = self.orch.status_json();
+            // L'instantané orch (assignments, stalled_plans…) est
+            // variable et non borné — re-borne l'item FINAL (#465
+            // revue : il échappait à item_json_opt).
+            if lite {
+                bound_item_final(&mut item);
+            }
             return Some(item);
         }
         if name == crate::server::agents_cfg::COMPONENT_NAME {
@@ -519,6 +525,10 @@ impl Components {
             };
             let mut item = item_json_opt(&spec, &st, "internal", shared, lite);
             item["review_queue"] = self.rq.status_json();
+            // Même borne finale que `orchestrator` (#465 revue).
+            if lite {
+                bound_item_final(&mut item);
+            }
             return Some(item);
         }
         if name == crate::server::forges_cfg::COMPONENT_NAME {
@@ -682,7 +692,7 @@ impl Components {
             "queries": Vec::<String>::new(),
         });
         for (k, v) in extras {
-            item[k] = v;
+            item[k] = bound_list_extra(v);
         }
         Some(item)
     }
@@ -1546,11 +1556,63 @@ fn bound_component_item(item: &mut Value, spec: &ComponentSpec) {
             set_key.entry(id.clone()).or_insert_with(|| p.key.clone());
         }
     }
+    bound_item_with_set_key(item, &set_key);
+}
+
+/// Instantané interne variable (`orchestrator`, `review_queue`) dans
+/// un item de liste allégé : borné pour que la frame
+/// `list_components` ne saute pas sur un gros ledger — même classe de
+/// trou que `component_info` (#465 revue). La troncature pose
+/// `bounded_degraded` dans l'extra (lecture seule, jamais
+/// round-tripée).
+fn bound_list_extra(v: Value) -> Value {
+    const EXTRA_BUDGET: usize = 24 * 1024;
+    if serde_json::to_string(&v).map(|s| s.len()).unwrap_or(0) <= EXTRA_BUDGET {
+        return v;
+    }
+    match crate::jsonutil::fit_json_budget_ex(&v, EXTRA_BUDGET, &[]) {
+        Some((mut fit, tr)) => {
+            if tr && fit.is_object() {
+                fit["bounded_degraded"] = json!(true);
+            }
+            fit
+        }
+        None => json!({ "bounded_degraded": true }),
+    }
+}
+
+/// Re-borne un item APRÈS insertion d'extras internes (`orchestrator`,
+/// `review_queue` — instantanés variables non couverts par
+/// `item_json_opt`, #465 revue) : même pipeline, `set_key` relu depuis
+/// la spec déjà factorisée dans l'item (`choice_set` + `key` par
+/// param). Idempotent : relancer après le premier passage ne change
+/// rien tant que rien n'a été ajouté.
+fn bound_item_final(item: &mut Value) {
+    let mut set_key: HashMap<String, String> = HashMap::new();
+    if let Some(schema) = item
+        .pointer("/spec/params_schema")
+        .and_then(Value::as_array)
+    {
+        for p in schema {
+            if let (Some(id), Some(k)) = (
+                p.get("choice_set").and_then(Value::as_str),
+                p.get("key").and_then(Value::as_str),
+            ) {
+                set_key
+                    .entry(id.to_string())
+                    .or_insert_with(|| k.to_string());
+            }
+        }
+    }
+    bound_item_with_set_key(item, &set_key);
+}
+
+fn bound_item_with_set_key(item: &mut Value, set_key: &HashMap<String, String>) {
     // `degraded` = la forme renvoyée n'est plus la spec fidèle —
     // marquée `bounded_degraded` pour que acctl/l'UI refusent un
     // round-trip d'édition sur une fiche amputée (#465 revue).
     let mut degraded = false;
-    externalize_sets(item, &set_key, SET_INLINE_BYTES);
+    externalize_sets(item, set_key, SET_INLINE_BYTES);
     if let Some((fit, tr)) =
         crate::jsonutil::fit_json_budget_ex(item, INFO_BUDGET, &["choice_sets"])
     {
@@ -1561,7 +1623,7 @@ fn bound_component_item(item: &mut Value, spec: &ComponentSpec) {
         }
         return;
     }
-    externalize_sets(item, &set_key, 0);
+    externalize_sets(item, set_key, 0);
     if let Some((fit, tr)) =
         crate::jsonutil::fit_json_budget_ex(item, INFO_BUDGET, &["choice_sets"])
     {

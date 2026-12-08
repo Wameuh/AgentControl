@@ -117,6 +117,16 @@ pub(crate) fn fit_json_budget_ex(
     budget: usize,
     skip: &[&str],
 ) -> Option<(serde_json::Value, bool)> {
+    // Fast-path : la valeur d'origine tient déjà — aucune troncature
+    // même si une chaîne dépassait 16 Kio (perte de fidélité
+    // inutile, #465 revue).
+    if serde_json::to_string(v)
+        .map(|s| s.len())
+        .unwrap_or(usize::MAX)
+        <= budget
+    {
+        return Some((v.clone(), false));
+    }
     for b in [16 * 1024, 8 * 1024, 4 * 1024, 2 * 1024, 1024, 512, 128] {
         let mut c = v.clone();
         let mut truncated = false;
