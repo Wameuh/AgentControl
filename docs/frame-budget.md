@@ -43,7 +43,7 @@ course de taupe #302/#367/#415/#421/#429.
 | RPC | Borne |
 |---|---|
 | `auth`, `auth_agent_*` | Requêtes/réponses courtes par construction (inputs ≤ 8 Kio) |
-| `new_session`, `attach_session`, `resume_session`, `fork_session`, `clear_session`, `sleep_session`, `rename_session`, `set_session_group`, `delete_session`, `kill_session`, `session_set_steps`, `session_set_cwd`, `set_mode`, `set_model`, `set_advisor`, `set_config_option`, `respond`, `send`, `peer_send`, `peer_spawn`, `cancel`, `subscribe` | Accusés courts `{session}` / échos — bornés par construction |
+| `new_session`, `attach_session`, `resume_session`, `fork_session`, `clear_session`, `sleep_session`, `rename_session`, `set_session_group`, `delete_session`, `kill_session`, `session_set_steps`, `session_set_cwd`, `set_mode`, `set_model`, `set_advisor`, `set_config_option`, `respond`, `peer_send`, `peer_spawn`, `cancel`, `subscribe` | Accusés courts `{session}` / échos — bornés par construction |
 | `list_sessions` | Garde proto-aware : dégradé scalaires puis erreur « use list_sessions_page » (#429) |
 | `list_sessions_page` | Page bornée en octets (#415/#367) + entrées sans catalogues (proto ≥ 2) |
 | `list_native_sessions` | `bound_native_list` : troncature du plus grand tableau sous ~44 Kio (#429) |

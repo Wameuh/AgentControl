@@ -577,6 +577,14 @@ impl Daemon {
             None => false,
         };
         if rebind {
+            // Le journal va repartir à zéro : les steers en vol
+            // capturés avant le rebind appartiennent à l'ancienne
+            // conversation — stamp AVANT le kill pour que leur tâche
+            // soit déjà soldée « reset » quand le RPC meurt (sinon la
+            // remise en file gagnerait la course sur ce stamp et le
+            // message de l'ancien contexte réapparaîtrait dans la
+            // nouvelle file sans journal cohérent, #469 review).
+            s.note_context_reset();
             // Rebind sur un agent vivant OU un spawn en vol
             // (spawning sans stdin_tx encore posé : le kill est
             // sans effet direct, mais le bump de génération fait

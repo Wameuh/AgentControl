@@ -1259,9 +1259,8 @@ impl Session {
         // Stampe la génération courante : les steers en vol capturés
         // avant ce clear sont abandonnés (contexte disparu) au lieu
         // d'être remis en file — les respawns à contexte préservé
-        // (sleep, rebind, override) ne passent pas par ici (#469).
-        self.context_clear_mark
-            .store(self.spawn_gen.load(Ordering::SeqCst), Ordering::SeqCst);
+        // (sleep, override) ne passent pas par ici (#469 review).
+        self.note_context_reset();
         // Fragments d'un tour interrompu et demandes en attente de
         // l'ancien contexte : ils n'ont plus de sens après le reset.
         self.cur_text.lock().unwrap().take();

@@ -495,6 +495,12 @@ impl Session {
                 // Reprise en main utilisateur — même levée du garde
                 // anti-boucle compact que le drain.
                 s.note_user_turn();
+                // L'ancre anti-doublon date du tour PRÉCÉDENT : le
+                // user_message steer n'est journalisé qu'à la remise
+                // — sans reset, un texte agent identifiant la fin du
+                // tour d'avant serait mangé comme doublon pendant
+                // toute la durée du RPC (#469 review).
+                s.reset_text_anchor();
                 let res = s.prompt_rpc(&text).await;
                 // Kill pendant le RPC : Ok = remis à l'agent avant la
                 // mort (journalisable hors clear) ; Err = jamais livré.
@@ -1213,22 +1219,35 @@ impl Session {
         }
     }
 
-    /// Un clear de contexte a-t-il été initié couvrant la génération
-    /// `gen` ? `clear_context` stampe `context_clear_mark` — les steers
-    /// capturés à gen ≤ mark appartiennent à l'ancien contexte et sont
-    /// abandonnés (la file est de toute façon vidée par /clear). Les
-    /// respawns à contexte préservé — sleep, rebind, override
+    /// Stampte la génération courante comme « contexte réinitialisé »
+    /// pour les steers en vol — appelé par clear_context (/clear) et
+    /// par le rebind vers une autre session native (journal reset) :
+    /// les steers capturés avant appartiennent à l'ancien contexte et
+    /// sont abandonnés plutôt que journalisés dans le journal frais ou
+    /// remis en file sans sémantique (#469 review).
+    pub fn note_context_reset(&self) {
+        self.context_reset_mark
+            .store(self.spawn_gen.load(Ordering::SeqCst), Ordering::SeqCst);
+    }
+
+    /// Un reset de contexte (clear ou rebind) a-t-il été initié
+    /// couvrant la génération `gen` ? Les steers capturés à
+    /// gen ≤ mark appartiennent à l'ancien contexte et sont abandonnés
+    /// (la file est de toute façon vidée par /clear ; pour un rebind
+    /// le journal repart à zéro — journaliser le steer y serait un
+    /// mensonge). Les respawns à contexte préservé — sleep, override
     /// catalogue, kill — ne stampe pas le mark → remise en file
     /// honnête, jamais de perte silencieuse (#469 review).
-    fn context_cleared_since(&self, gen: u64) -> bool {
-        self.context_clear_mark.load(Ordering::SeqCst) >= gen
+    fn context_reset_since(&self, gen: u64) -> bool {
+        self.context_reset_mark.load(Ordering::SeqCst) >= gen
     }
 
     /// Issue d'un steer de `send_prompt` interrompu par un
     /// kill_for_respawn : `res` = None si la tâche a été supplantée
     /// avant même le session/prompt, Some(verdict) sinon.
-    /// - clear de contexte : abandon — le message appartenait à
-    ///   l'ancien contexte, la file est vidée de toute façon ;
+    /// - reset de contexte (clear ou rebind) : abandon — le message
+    ///   appartenait à l'ancien contexte (file vidée par /clear,
+    ///   journal réinitialisé par rebind) ;
     /// - Ok : remise établie juste avant la mort → user_message
     ///   journalisé (sauf clear : journal déjà réinitialisé, le check
     ///   ci-dessus a filtré) ;
@@ -1241,7 +1260,7 @@ impl Session {
         gen: u64,
     ) {
         self.steer_flight_end(text);
-        if self.context_cleared_since(gen) {
+        if self.context_reset_since(gen) {
             return;
         }
         match res {
@@ -1273,7 +1292,8 @@ impl Session {
 
     /// Même issue pour un steer de `steer_queued` interrompu : remise
     /// à sa position initiale avec sa provenance (src), ack « requeued »
-    /// pour le RPC en vol — ou « context cleared » si /clear a purgé.
+    /// pour le RPC en vol — ou « context reset » si clear/rebind a
+    /// purgé le contexte.
     /// Ok : user_message journalisé pour src User seulement (Peer/Auto
     /// sont déjà tracés par leur émetteur).
     #[allow(clippy::too_many_arguments)]
@@ -1287,8 +1307,8 @@ impl Session {
         ack_tx: oneshot::Sender<Option<String>>,
     ) {
         self.steer_flight_end(text);
-        if self.context_cleared_since(gen) {
-            let _ = ack_tx.send(Some("context cleared".into()));
+        if self.context_reset_since(gen) {
+            let _ = ack_tx.send(Some("context reset".into()));
             return;
         }
         match res {
@@ -1589,6 +1609,11 @@ impl Session {
             // utilisateur remis à l'agent est une reprise en main.
             if matches!(src, PromptSrc::User | PromptSrc::UserJournaled) {
                 s.note_user_turn();
+                // Même raison que le steer de send_prompt : l'ancre
+                // anti-doublon ne doit pas dater du tour précédent
+                // pendant que le user_message attend sa remise
+                // (#469 review).
+                s.reset_text_anchor();
             }
             match s.prompt_rpc(&text).await {
                 Ok(res) => {
@@ -1623,8 +1648,8 @@ impl Session {
                     let _ = ack_tx.send(None);
                 }
                 Err(e) => {
-                    // Kill pendant le RPC : clear → abandon (file
-                    // vidée) ; respawn préservé → remise en file +
+                    // Kill pendant le RPC : reset de contexte →
+                    // abandon ; respawn préservé → remise en file +
                     // ack — jamais de perte silencieuse (#469 review).
                     // resolve_superseded_queued_steer solde aussi
                     // steer_pending.

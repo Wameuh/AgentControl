@@ -765,8 +765,8 @@ export class Composer {
   /** Édition inline en cours : index dans la file + texte affiché au
    *  moment de l'ouverture (un écart = entrée déplacée/supprimée
    *  ailleurs → éditeur refermé) + texte INTÉGRAL relu via queue_get
-   *  quand l'aperçu était tronqué (base du « inchangé » et de
-   *  l'écho à renommer — jamais l'aperçu) + brouillon tapé et curseur,
+   *  quand l'aperçu était tronqué (base du « inchangé » — jamais
+   *  l'aperçu) + brouillon tapé et curseur,
    *  qui survivent aux rebuilds de refreshQueue pendant la frappe. */
   private qEditing: {
     index: number;
@@ -954,10 +954,11 @@ export class Composer {
     const queue = this.qSnapshot;
     panel.hidden = false;
     $("qp-count").textContent = String(queue.length + this.qSteers.length);
-    // « Tout vider » : masqué sur les démons sans queue_clear — le
-    // panneau n'existe que file non vide, la garde suffit.
+    // « Tout vider » : masqué sur les démons sans queue_clear ET
+    // quand la file est vide — les steers en vol ne sont pas dans
+    // prompt_queue, queue_clear ne peut pas les retirer (#469).
     const clr = $("qp-clear") as HTMLButtonElement;
-    clr.hidden = !this.qClearCapable(conn);
+    clr.hidden = !queue.length || !this.qClearCapable(conn);
     if (clr.hidden) this.disarmQueueClear();
     const list = $("qp-list");
     // Rebuild pendant une édition (refreshQueue déclenché par un nouveau

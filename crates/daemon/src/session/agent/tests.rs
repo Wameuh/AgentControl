@@ -1400,6 +1400,79 @@ for line in sys.stdin:
     script
 }
 
+/// Faux agent « steer + texte agent répété » (#469 review) : le
+/// PREMIER prompt émet un chunk « Done » puis un tool_call (flush →
+/// AgentText « Done » journalisé, ancre anti-doublon armée) et reste
+/// en vol ; le steer (2e prompt) émet le MÊME « Done » puis
+/// end_turn — sans reset d'ancre au démarrage du steer, le second
+/// « Done » serait dédupliqué à tort.
+fn fake_agent_steer_dup(dir: &Path) -> PathBuf {
+    let script = dir.join("fake-agent-steer-dup.py");
+    std::fs::write(
+        &script,
+        r#"import sys, json
+
+prompts = 0
+
+def note(mid, text):
+    print(json.dumps({"jsonrpc": "2.0", "method": "session/update",
+        "params": {"sessionId": "native-steer-dup",
+                   "update": {"sessionUpdate": "agent_message_chunk",
+                              "content": {"type": "text", "text": text}}}}),
+          flush=True)
+
+def tool(mid):
+    print(json.dumps({"jsonrpc": "2.0", "method": "session/update",
+        "params": {"sessionId": "native-steer-dup",
+                   "update": {"sessionUpdate": "tool_call",
+                              "toolCallId": "t1", "title": "t",
+                              "kind": "execute", "status": "in_progress"}}}),
+          flush=True)
+
+def ok(mid, result):
+    print(json.dumps({"jsonrpc": "2.0", "id": mid, "result": result}), flush=True)
+
+for line in sys.stdin:
+    line = line.strip()
+    if not line:
+        continue
+    msg = json.loads(line)
+    mid = msg.get("id")
+    method = msg.get("method")
+    params = msg.get("params") or {}
+    if mid is None:
+        continue
+    if method == "initialize":
+        ok(mid, {"protocolVersion": 1,
+                 "agentCapabilities": {"loadSession": True}})
+    elif method == "session/load":
+        ok(mid, {"sessionId": params.get("sessionId")})
+    elif method == "session/new":
+        ok(mid, {"sessionId": "native-steer-dup"})
+    elif method == "session/prompt":
+        prompts += 1
+        if prompts == 1:
+            note(mid, "Done")
+            tool(mid)      # flush → AgentText "Done" journalisé
+            continue       # tour principal : jamais de réponse
+        note(mid, "Done")  # sortie du tour steer : même texte
+        ok(mid, {"stopReason": "end_turn"})
+"#,
+    )
+    .unwrap();
+    script
+}
+
+/// AgentText « Done » du journal — pour le test anti-doublon steer.
+fn agent_done_count(dir: &Path) -> usize {
+    let j = Journal::open(dir).unwrap();
+    j.read_page(dir, None, 200)
+        .unwrap()
+        .iter()
+        .filter(|e| matches!(&e.kind, EventKind::AgentText { text } if text == "Done"))
+        .count()
+}
+
 /// user_messages du journal : (texte, steer) dans l'ordre.
 fn user_messages(dir: &Path) -> Vec<(String, bool)> {
     let j = Journal::open(dir).unwrap();
@@ -1592,6 +1665,93 @@ async fn steer_interrupted_by_clear_is_dropped() {
     assert!(s.steer_pending_snapshot().is_empty());
     assert!(s.queue_snapshot_flagged().0.is_empty());
     // Journal reset par clear_context — aucune bulle residuelle.
+    assert!(user_messages(&dir).is_empty());
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// #469 review : l'ancre anti-doublon est réinitialisée au démarrage
+/// d'un steer user — sinon un texte agent identique à la fin du tour
+/// PRÉCÉDENT serait mangé comme doublon pendant que le user_message
+/// steer n'est pas encore journalisé (remise en fin de RPC).
+#[tokio::test]
+async fn steer_resets_text_dedup_anchor() {
+    let Some(py) = python() else {
+        eprintln!("python missing — test skipped");
+        return;
+    };
+    let (s, dir) = tmp_session("steer-dup", "native-steer-dup");
+    let agent = fake_agent_steer_dup(&dir);
+    let cmd = vec![py, agent.display().to_string()];
+    let ok = s
+        .spawn_agent(
+            &cmd,
+            &Default::default(),
+            Some("native-steer-dup".into()),
+            true,
+            json!([]),
+            None,
+            SpawnHints::default(),
+        )
+        .await
+        .unwrap();
+    assert!(ok && s.is_alive());
+    s.send_prompt("main turn", false, false).await.unwrap();
+    tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+    // Le tour 1 a journalisé AgentText "Done" et reste en vol.
+    assert_eq!(agent_done_count(&dir), 1);
+    s.send_prompt("steer this", false, true).await.unwrap();
+    tokio::time::sleep(std::time::Duration::from_millis(600)).await;
+    // Le steer a été livré (user_message steer journalisé) et sa
+    // sortie "Done" — identique à celle du tour 1 — doit être
+    // journalisée elle aussi, pas dédupliquée.
+    let ums = user_messages(&dir);
+    assert!(ums.iter().any(|(t, st)| t == "steer this" && *st), "{ums:?}");
+    assert_eq!(agent_done_count(&dir), 2);
+    s.kill().await;
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// #469 review : un steer en vol pendant un REBIND vers une autre
+/// session native (journal reset, file conservée) est abandonné
+/// comme pour /clear — ni user_message tardif dans le journal frais,
+/// ni remise en file sans sémantique pour la nouvelle conversation.
+#[tokio::test]
+async fn steer_interrupted_by_rebind_is_dropped() {
+    let Some(py) = python() else {
+        eprintln!("python missing — test skipped");
+        return;
+    };
+    let (s, dir) = tmp_session("steer-rebind", "native-steer-rebind");
+    let agent = fake_agent_steer_hang(&dir, false, 2);
+    let cmd = vec![py, agent.display().to_string()];
+    let ok = s
+        .spawn_agent(
+            &cmd,
+            &Default::default(),
+            Some("native-steer-rebind".into()),
+            true,
+            json!([]),
+            None,
+            SpawnHints::default(),
+        )
+        .await
+        .unwrap();
+    assert!(ok && s.is_alive());
+    s.send_prompt("main turn", false, false).await.unwrap();
+    tokio::time::sleep(std::time::Duration::from_millis(400)).await;
+    s.send_prompt("steer this", false, true).await.unwrap();
+    tokio::time::sleep(std::time::Duration::from_millis(400)).await;
+    assert!(!s.steer_pending_snapshot().is_empty());
+    // Séquence de la branche rebind de h_resume_session : stamp du
+    // mark AVANT le kill (sinon la remise en file gagnerait la course
+    // — pas de clear_queue pour rattraper), puis journal.reset. Le
+    // steer appartient à l'ancienne conversation : abandon.
+    s.note_context_reset();
+    s.kill_for_respawn().await;
+    s.journal.reset(&dir).unwrap();
+    tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+    assert!(s.steer_pending_snapshot().is_empty());
+    assert!(!s.queue_snapshot_flagged().0.iter().any(|t| t == "steer this"));
     assert!(user_messages(&dir).is_empty());
     let _ = std::fs::remove_dir_all(&dir);
 }
