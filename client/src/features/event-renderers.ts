@@ -44,6 +44,28 @@ export interface SysRun {
  *  sens distincts ne doivent pas partager la même pulse. */
 const TOOL_ACTIVE = new Set(["pending", "running"]);
 
+/** États session sans process vivant (mort, endormie, interrompue,
+ *  erreur) — un status_changed vers l'un d'eux est une FRONTIÈRE DE
+ *  CYCLE : tout outil encore pending/running à ce seq appartient au
+ *  process mort, le respawn ne rejoue pas ses tool calls. */
+const TOOL_BOUNDARY_STATES = new Set([
+  "dead", "asleep", "wait-asleep", "interrupted", "error",
+]);
+
+/** Syscodes journalisés marquant la mort/le remplacement du process
+ *  agent — même rôle de frontière que les états ci-dessus (couvre les
+ *  kills silencieux de kill_for_respawn sans status_changed dédié). */
+const TOOL_BOUNDARY_CODES = new Set([
+  "agent_exited",
+  "agent_launch",
+  "session_asleep",
+  "session_asleep_override",
+  "daemon_restarted",
+  "ctx_fresh_restart",
+  "agent_respawned_fresh",
+  "native_lost_fresh",
+]);
+
 /** Badge d'un tool call : le statut ACP (pending/running/done/failed)
  *  est traduit — un statut inconnu retombe sur la valeur brute. */
 function toolStatusLabel(status: string): string {
@@ -98,6 +120,11 @@ export class EventRenderer {
   // Réassignés au swap de session (cache par conversation) — publics pour
   // que ChatView puisse les stash/restaurer.
   toolBlocks = new Map<string, HTMLElement>();
+  /** Seq du dernier événement de frontière de cycle agent rencontre —
+   *  un outil dont le dernier statut actif est ANTERIEUR est orphelin
+   *  (son process est mort) : tool-active ne se re-pose jamais, même
+   *  après un auto-resume. Swapé avec le reste de l'état de rendu. */
+  toolBoundarySeq = 0;
   answered = new Set<string>();
   /** Réponses dont le RPC `respond` est en vol — verrou anti double-envoi
    *  distinct d'`answered` (rempli par les events *_resolved) : sans lui,
@@ -186,6 +213,19 @@ export class EventRenderer {
 
   render(ev: AcEvent, live: boolean): HTMLElement {
     if (ev.seq === 1) this.headSeen = true;
+    // Frontière de cycle agent (mort/respawn/endormissement) : tout
+    // outil actif antérieur devient orphelin — voir toolBoundarySeq.
+    // Vérifié avant le repli sysline : les codes de mort sont souvent
+    // techniques (run replié) et ne passent pas par le switch.
+    if (
+      (ev.type === "system" &&
+        typeof ev.code === "string" &&
+        TOOL_BOUNDARY_CODES.has(ev.code)) ||
+      (ev.type === "status_changed" &&
+        TOOL_BOUNDARY_STATES.has(String(ev.state)))
+    ) {
+      this.noteToolBoundary(ev.seq);
+    }
     // Sysline technique codée → run replié ; tout event visible
     // (hors types « silencieux » qui ne rendent qu'un nœud hidden)
     // referme le run en cours.
@@ -361,10 +401,6 @@ export class EventRenderer {
           if (!Number.isNaN(sts)) app.current.state_since = sts / 1000;
           app.alive = ev.state !== "dead" && ev.state !== "asleep" &&
             ev.state !== "interrupted";
-          // La mort de session coupe l'animation des outils encore
-          // « running » dans le journal (pas de statut terminal
-          // synthétisé côté démon) — resynchroniser tous les blocs.
-          this.syncToolActivity();
           this.deps.metaChanged();
           this.deps.statusChanged();
         }
@@ -519,17 +555,38 @@ export class EventRenderer {
     for (const d of this.toolBlocks.values()) this.syncToolHead(d);
   }
 
+  /// Frontière de cycle agent encountered à `seq` : les outils actifs
+  /// antérieurs sont orphelins (process mort — le respawn ne rejoue
+  /// pas leurs tool calls). Re-synchronise les blocs déjà rendus ; les
+  /// pages plus anciennes encore à charger seront couvertes par la
+  /// comparaison seq dans syncToolHead au moment de leur rendu.
+  private noteToolBoundary(seq: number) {
+    if (seq <= this.toolBoundarySeq) return;
+    this.toolBoundarySeq = seq;
+    this.syncToolActivity();
+  }
+
   /// Pose/retire `tool-active` sur le head d'un bloc outil. Le statut
-  /// est mémorisé dans `dataset.toolStatus` (rejeu, resync alive) ;
-  /// `app.alive` conditionne l'animation : un « running » journalisé
-  /// d'une session morte ne doit pas promettre une activité. Le badge
-  /// texte, lui, reflète toujours le statut ACP brut.
-  private syncToolHead(d: HTMLElement, status?: string) {
-    if (typeof status === "string") d.dataset.toolStatus = status;
+  /// et son seq sont mémorisés dans le dataset (rejeu, resync alive,
+  /// comparaison à la frontière de cycle) ; `app.alive` conditionne
+  /// l'animation : un « running » journalisé d'une session morte ne
+  /// doit pas promettre une activité. Le badge texte, lui, reflète
+  /// toujours le statut ACP brut.
+  private syncToolHead(d: HTMLElement, status?: string, statusSeq?: number) {
+    if (typeof status === "string") {
+      d.dataset.toolStatus = status;
+      if (statusSeq) d.dataset.toolStatusSeq = String(statusSeq);
+    }
     const st = d.dataset.toolStatus;
+    const stSeq = Number(d.dataset.toolStatusSeq ?? 0);
+    // Orphelin = dernier statut actif antérieur à la dernière frontière
+    // de cycle : le process qui portait l'outil est mort, aucun
+    // tool_call_update terminal ne viendra — ne jamais ré-animer.
+    const orphan =
+      this.toolBoundarySeq > 0 && stSeq > 0 && stSeq < this.toolBoundarySeq;
     d.querySelector(".tool-head")?.classList.toggle(
       "tool-active",
-      !!st && TOOL_ACTIVE.has(st) && app.alive,
+      !!st && TOOL_ACTIVE.has(st) && app.alive && !orphan,
     );
   }
 
@@ -580,7 +637,7 @@ export class EventRenderer {
     }
     const diffPre = d.querySelector<HTMLElement>(".tool-diff");
     if (diffPre && ev.diff != null) diffPre.textContent = ev.diff as string;
-    this.syncToolHead(d, status);
+    this.syncToolHead(d, status, ev.seq);
     d.querySelector(".tool-head")!.addEventListener("click", () => {
       body.hidden = !body.hidden;
       d.classList.toggle("open", !body.hidden);
@@ -686,8 +743,9 @@ export class EventRenderer {
           badge.className = `badge st-${st}`;
         }
         // Statut terminal → la clé cesse d'animer immédiatement ;
-        // pending/running → elle pulse (session vivante requise).
-        this.syncToolHead(d, st);
+        // pending/running → elle pulse (session vivante requise,
+        // hors outil orphelin d'un cycle agent précédent).
+        this.syncToolHead(d, st, ev.seq);
       }
       const body = d.querySelector<HTMLElement>(".tool-body")!;
       const pre = d.querySelector<HTMLElement>(".tool-out")!;

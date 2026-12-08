@@ -13,10 +13,6 @@ const CHROMIUM = process.env.CHROMIUM ?? "/usr/bin/chromium";
 // Journal mutable : les events live poussés y sont ajoutés pour que le
 // rechargement (rejeu d'historique) reparte du même état.
 const MOCK = `(function () {
-  const SESS = { id: "s1", conn: "local", agent: "devin", title: "Tools",
-    cwd: "/w", created_at: "2026-10-20T10:00:00Z",
-    available_modes: [], available_models: [], available_commands: [],
-    config_options: [], state: "working" };
   // Journal persistant (localStorage) : les events live poussés survivent
   // au rechargement — le rejeu d'historique repart du même état.
   const saved = (() => { try { return JSON.parse(localStorage.getItem("__tl") || "null"); } catch { return null; } })();
@@ -28,14 +24,20 @@ const MOCK = `(function () {
       title: "Read README.md", status: "done", excerpt: "readme" },
   ];
   window.__STATE = saved?.state ?? "working";
+  const SESS = { id: "s1", conn: "local", agent: "devin", title: "Tools",
+    cwd: "/w", created_at: "2026-10-20T10:00:00Z",
+    available_modes: [], available_models: [], available_commands: [],
+    config_options: [], state: window.__STATE, native_session_id: "nat-1" };
   window.__rpc = [];
   function rpc(method, args) {
     window.__rpc.push({ method, args });
     switch (method) {
-      case "list_sessions": return [SESS];
+      case "list_sessions": return [{ ...SESS, state: window.__STATE }];
       case "list_agents": return [{ id: "devin", name: "Devin" }];
       case "session_info": return { meta: { ...SESS, state: window.__STATE },
         pending: [], alive: window.__STATE !== "dead", last_seq: window.__EVENTS.length };
+      // Auto-resume : le process repart → la session redevient vivante.
+      case "resume_session": window.__STATE = "working"; return { session: "s1" };
       case "events": return { events: window.__EVENTS.slice(), last_seq: window.__EVENTS.length };
       case "queue_list": return { queue: [] };
       case "daemon_status": return { version: "0.9.0", sessions: 1 };
@@ -178,7 +180,12 @@ check("session dead : tool-active retiré malgré status running",
   s3b?.active === false, JSON.stringify(s3b));
 check("session dead : plus d'animation", s3b?.anim === "none", s3b?.anim);
 
-// --- Rejeu complet (rechargement) : journal soldé → rien ne pulse ------
+// --- Rejeu complet (rechargement) : session morte → AUTO-RESUME ------
+// Le scénario du review : session rouverte alors que __STATE=dead →
+// openInner reprend l'agent (resume_session → vivante) AVANT de rendre
+// l'historique. Le tool c3 « running » journalisé seq6 est orphelin
+// (frontière status_changed dead seq7) : il ne doit PAS ré-animer même
+// avec app.alive === true — le process qui le portait est mort.
 await ev(() => {
   window.__STATE = "dead";
   localStorage.setItem("__tl", JSON.stringify({ events: window.__EVENTS, state: "dead" }));
@@ -191,13 +198,26 @@ await p.type("#c-host", "local");
 await ev(() => document.getElementById("c-go").click());
 await sleep(1200);
 await ev(() => document.querySelector(".sess")?.click());
-await sleep(1500);
+await sleep(2000); // session_info + auto-resume + rechargement historique
+const resumed = await ev(() => window.__STATE);
+check("auto-resume : session redevenue vivante", resumed === "working", resumed);
 const r1 = await toolState("c1");
 const r3 = await toolState("c3");
 check("rejeu soldé : c1 done → statique", r1?.active === false && r1?.anim === "none",
   JSON.stringify(r1));
-check("rejeu session morte : c3 running journalisé → pas d'animation",
+check("auto-resume : c3 running orphelin → pas d'animation",
   r3?.active === false && r3?.anim === "none", JSON.stringify(r3));
+
+// Un tool du NOUVEAU cycle (post-frontière) doit, lui, animer : la
+// frontière ne doit pas bloquer l'activité légitime.
+await emit({ seq: 8, ts: "x", type: "tool_call", call_id: "c4",
+  title: "Run npm test", status: "running", excerpt: "" });
+await sleep(400);
+const r4 = await toolState("c4");
+check("post-resume : nouveau tool running → tool-active",
+  r4?.active === true && r4?.anim === "pulse", JSON.stringify(r4));
+check("post-resume : orphelin c3 toujours statique",
+  (await toolState("c3"))?.active === false);
 
 await b.close();
 server.kill();

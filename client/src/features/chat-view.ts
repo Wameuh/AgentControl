@@ -64,6 +64,9 @@ interface ConvCache {
   nativeId?: string;
   frag: DocumentFragment;
   toolBlocks: Map<string, HTMLElement>;
+  /** Frontière de cycle agent de la conversation (orphans outils) —
+   *  vit avec le fragment comme toolBlocks. */
+  toolBoundarySeq: number;
   pendingToolUpdates: Map<string, AcEvent[]>;
   answered: Set<string>;
   pending: Set<string>;
@@ -373,6 +376,7 @@ export class ChatView {
       if (!this.isDecor(n)) n.remove();
     }
     this.renderer.toolBlocks = new Map();
+    this.renderer.toolBoundarySeq = 0;
     this.renderer.pendingToolUpdates = new Map();
     this.renderer.answered = new Set();
     this.renderer.pending = new Set();
@@ -432,6 +436,7 @@ export class ChatView {
       nativeId: app.current?.native_session_id ?? undefined,
       frag,
       toolBlocks: this.renderer.toolBlocks,
+      toolBoundarySeq: this.renderer.toolBoundarySeq,
       pendingToolUpdates: this.renderer.pendingToolUpdates,
       answered: this.renderer.answered,
       pending: this.renderer.pending,
@@ -474,6 +479,7 @@ export class ChatView {
     }
     this.eventsEl.appendChild(c.frag);
     this.renderer.toolBlocks = c.toolBlocks;
+    this.renderer.toolBoundarySeq = c.toolBoundarySeq;
     this.renderer.pendingToolUpdates = c.pendingToolUpdates;
     this.renderer.answered = c.answered;
     this.renderer.pending = c.pending;
