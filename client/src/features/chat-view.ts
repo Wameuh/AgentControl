@@ -64,6 +64,9 @@ interface ConvCache {
   nativeId?: string;
   frag: DocumentFragment;
   toolBlocks: Map<string, HTMLElement>;
+  /** Frontière de cycle agent de la conversation (orphans outils) —
+   *  vit avec le fragment comme toolBlocks. */
+  toolBoundarySeq: number;
   pendingToolUpdates: Map<string, AcEvent[]>;
   answered: Set<string>;
   pending: Set<string>;
@@ -373,6 +376,8 @@ export class ChatView {
       if (!this.isDecor(n)) n.remove();
     }
     this.renderer.toolBlocks = new Map();
+    this.renderer.toolBoundarySeq = 0;
+    this.renderer.setToolSuspended(false);
     this.renderer.pendingToolUpdates = new Map();
     this.renderer.answered = new Set();
     this.renderer.pending = new Set();
@@ -432,6 +437,7 @@ export class ChatView {
       nativeId: app.current?.native_session_id ?? undefined,
       frag,
       toolBlocks: this.renderer.toolBlocks,
+      toolBoundarySeq: this.renderer.toolBoundarySeq,
       pendingToolUpdates: this.renderer.pendingToolUpdates,
       answered: this.renderer.answered,
       pending: this.renderer.pending,
@@ -474,6 +480,15 @@ export class ChatView {
     }
     this.eventsEl.appendChild(c.frag);
     this.renderer.toolBlocks = c.toolBlocks;
+    this.renderer.toolBoundarySeq = c.toolBoundarySeq;
+    // Vue ancrée restaurée : la fenêtre peut ignorer la frontière de
+    // cycle — tool-active reste suspendu jusqu'au retour au présent.
+    this.renderer.setToolSuspended(c.hasMoreNewer);
+    // Le fragment peut porter des tool-active posés quand la session
+    // était vivante : resynchroniser tout de suite sur l'app.alive
+    // déduit de listMeta — session_info (plus tard, ou en échec)
+    // refera la passe sur l'état réel.
+    this.renderer.syncToolActivity();
     this.renderer.pendingToolUpdates = c.pendingToolUpdates;
     this.renderer.answered = c.answered;
     this.renderer.pending = c.pending;
@@ -624,6 +639,9 @@ export class ChatView {
       return;
     }
     app.alive = info.alive;
+    // Le fragment restauré du cache peut porter des tool-active posés
+    // quand la session était vivante — resynchroniser sur l'état réel.
+    this.renderer.syncToolActivity();
     // listMeta absente → current était null pendant le chargement : la
     // session affichée ne devient celle-ci qu'ici — refire le
     // changement (brouillon du composer, recherche, chips garés).
@@ -656,6 +674,9 @@ export class ChatView {
         });
         if (stale()) { sys.remove(); return; }
         app.alive = info2.alive;
+        // Pas de syncToolActivity ici : le respawn a tué les outils
+        // « running » du journal — les animer serait une promesse
+        // trompeuse (leurs events n'avaient pas de statut terminal).
         app.current = info2.meta;
         if (!app.current.conn && connHint) app.current.conn = connHint;
         sys.innerHTML = `${icon("check")} ${esc(t("resume_ok"))}`;
@@ -824,6 +845,11 @@ export class ChatView {
     const goneId = app.current.id;
     this.dropConv(goneId);
     app.current = null;
+    // Process tué côté serveur : plus rien ne tourne — couper
+    // tool-active (session_deleted est éphémère, jamais journalisé :
+    // aucune frontière par seq ne couvre ce cas).
+    app.alive = false;
+    this.renderer.syncToolActivity();
     this.deps.onSessionChanged();
     this.deps.onSessionGone(goneId);
     this.unseenBelow = 0;
@@ -1784,6 +1810,10 @@ export class ChatView {
       this.unseenBelow = this.pendingLive.length;
       this.hasMoreNewer =
         this.maxRendered < after.last_seq || this.pendingLive.length > 0;
+      // Fenêtre de recherche : si elle ne rejoint pas la fin du journal,
+      // la frontière de cycle peut manquer → tool-active suspendu tant
+      // que la vue est ancrée (re-synchronisé à la sortie d'ancre).
+      this.renderer.setToolSuspended(this.hasMoreNewer);
       if (!this.hasMoreNewer) this.flushPendingLive();
       const target = node() ?? this.closestEv(seq);
       if (target) this.scrollToNode(target);
@@ -1841,6 +1871,9 @@ export class ChatView {
       for (const ev of page.events) this.appendEvent(ev, false);
       if (this.maxRendered >= page.last_seq) {
         this.hasMoreNewer = false;
+        // Retour au présent : la fenêtre couvre la fin du journal —
+        // les frontières connues sont exactes, réarmer tool-active.
+        this.renderer.setToolSuspended(false);
         this.flushPendingLive();
       }
     } catch (e) {
@@ -1875,6 +1908,7 @@ export class ChatView {
       // dans pendingLive (clearConv l'a recréée) → concat, pas écrasement.
       this.pendingLive = [...pending, ...this.pendingLive];
       this.hasMoreNewer = false;
+      this.renderer.setToolSuspended(false);
       this.scrollBottom();
       this.flushPendingLive();
     } catch (e) {
