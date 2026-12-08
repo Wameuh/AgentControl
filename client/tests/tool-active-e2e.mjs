@@ -380,13 +380,38 @@ check("rejeu idle : c7 running orphelin → statique",
 check("rejeu idle : c8 post-frontière → tool-active + pulse",
   j8?.active === true && j8?.anim === "pulse", JSON.stringify(j8));
 
+// --- Fin de tour avec compaction : compacting = même frontière -----
+// prompt.rs : fin du dernier prompt → tool_inflight soldé, puis
+// `compacting` si une compaction agent-side continue (jusqu'au timeout
+// de 10 min) — un running sans update terminal ne doit pas pulser
+// pendant ce temps. Un tool postérieur (compaction finie, nouveau
+// tour) doit, lui, animer.
+await emit({ seq: 304, ts: "x", type: "tool_call", call_id: "c9",
+  title: "Run pre-compact job", status: "running", excerpt: "" });
+await sleep(400);
+const c9a = await toolState("c9");
+check("compact-test : tool running live → tool-active",
+  c9a?.active === true && c9a?.anim === "pulse", JSON.stringify(c9a));
+await emit({ seq: 305, ts: "x", type: "status_changed", state: "compacting" });
+await sleep(400);
+const c9b = await toolState("c9");
+check("compact-test : status_changed compacting → tool-active retiré",
+  c9b?.active === false && c9b?.anim === "none", JSON.stringify(c9b));
+await emit({ seq: 306, ts: "x", type: "tool_call", call_id: "c10",
+  title: "Run post-compact job", status: "running", excerpt: "" });
+await sleep(400);
+const c10a = await toolState("c10");
+check("compact-test : tool post-compacting → tool-active",
+  c10a?.active === true && c10a?.anim === "pulse", JSON.stringify(c10a));
+
 // --- Session supprimée : session_deleted → markGone → plus d'anim --
 // Éphémère, jamais journalisé : aucune frontière par seq ne couvre ce
 // cas — markGone doit éteindre tool-active explicitement (process
-// tué côté serveur, vue figée mais lisible).
-await emit({ seq: 304, ts: "x", type: "session_deleted" });
+// tué côté serveur, vue figée mais lisible). EN DERNIER : après cet
+// event app.current est null, plus rien ne rend.
+await emit({ seq: 307, ts: "x", type: "session_deleted" });
 await sleep(500);
-const g8 = await toolState("c8");
+const g8 = await toolState("c10");
 check("session supprimée : tool-active retiré (vue figée)",
   g8 != null && g8.active === false && g8.anim === "none", JSON.stringify(g8));
 
