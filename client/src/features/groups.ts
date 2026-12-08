@@ -230,18 +230,93 @@ export class GroupStore {
     }
   }
 
+  /** Enfants directs par `spawned_by` sur UNE connexion : la cascade de
+   *  déplacement ne traverse jamais les frontières de connexion (meta
+   *  sans rapport possible — spawned_by est un id de session). */
+  private spawnedChildren(conn: string): Map<string, SessionMeta[]> {
+    const ids = new Set(
+      app.lastSessions.filter((x) => (x.conn ?? "default") === conn).map((x) => x.id),
+    );
+    const kids = new Map<string, SessionMeta[]>();
+    for (const s of app.lastSessions) {
+      if ((s.conn ?? "default") !== conn || !s.spawned_by || !ids.has(s.spawned_by)) continue;
+      const a = kids.get(s.spawned_by);
+      if (a) a.push(s); else kids.set(s.spawned_by, [s]);
+    }
+    return kids;
+  }
+
+  /** Étend des assignations explicites (graines) à tout l'arbre
+   *  `spawned_by` : chaque descendant non couvert suit son parent.
+   *  Cible d'un descendant `d` (groupe courant `dOld`) : on cherche le
+   *  plus proche ancêtre spawné dont l'ANCIEN groupe (`aOld`) contient
+   *  `dOld` dans son sous-arbre — `d` garde alors le même suffixe sous
+   *  le nouveau groupe de cet ancêtre ("A/tests" → "B/tests"), ce qui
+   *  préserve l'organisation relative quel que soit le niveau
+   *  d'imbrication spawné. Sans ancêtre contenant (descendant resté
+   *  hors du sous-arbre d'origine — reliquat d'un déplacement
+   *  partiel), `d` rejoint simplement le nouveau groupe de son parent
+   *  spawné : l'arbre reste soudé, choix assumé (l'attente par défaut
+   *  est que le descendant suive aussi). Ancêtre sans groupe → pas de
+   *  base de suffixe : le descendant suit à la racine.
+   *  Garde-fous : `seen` rend la marche anti-cycle (meta corrompu) —
+   *  un nœud n'est assigné qu'une fois, aucune session ne disparaît ;
+   *  une graine sans changement réel (to == groupe courant) n'ouvre
+   *  pas de cascade. Toutes les mutations locales sont posées avant
+   *  le retour ; les RPC restent parallèles via settleAssigns
+   *  (~1 RTT pour N sessions, rollback par membre en échec). */
+  private planAssigns(seeds: { s: SessionMeta; to?: string }[]): AssignOp[] {
+    const conn = seeds[0]?.s.conn ?? "default";
+    const kids = this.spawnedChildren(conn);
+    const ops: AssignOp[] = [];
+    const seen = new Set<string>();
+    interface Move { oldG?: string; newG?: string }
+    interface Node extends Move { s: SessionMeta; anc: Move[] }
+    const queue: Node[] = [];
+    for (const seed of seeds) {
+      if (seen.has(seed.s.id)) continue;
+      seen.add(seed.s.id);
+      const oldG = seed.s.group ? grpNorm(seed.s.group) : undefined;
+      const newG = seed.to ? grpNorm(seed.to) || undefined : undefined;
+      if (newG === oldG) continue; // no-op : ne pas aspirer les descendants
+      queue.push({ s: seed.s, oldG, newG, anc: [] });
+    }
+    while (queue.length) {
+      const n = queue.shift()!;
+      ops.push(this.assignOp(n.s, n.newG));
+      // Chaîne d'ancêtres du point de vue d'un enfant : parent direct
+      // en tête, puis ses propres ancêtres (plus proche d'abord).
+      const childAnc: Move[] = [{ oldG: n.oldG, newG: n.newG }, ...n.anc];
+      for (const c of kids.get(n.s.id) ?? []) {
+        if (seen.has(c.id)) continue;
+        seen.add(c.id);
+        const cOld = c.group ? grpNorm(c.group) : undefined;
+        let cNew: string | undefined;
+        const anchor = childAnc.find(
+          (a) => cOld && a.oldG && inSubtree(cOld, a.oldG),
+        );
+        if (anchor) {
+          const suffix = cOld!.slice(anchor.oldG!.length);
+          cNew = anchor.newG === undefined ? undefined : anchor.newG + suffix;
+        } else {
+          cNew = n.newG;
+        }
+        queue.push({ s: c, oldG: cOld, newG: cNew, anc: childAnc });
+      }
+    }
+    return ops;
+  }
+
   /** Assignation d'une session isolée (drop, dialogue, ctx menu) :
    *  locale d'abord, RPC attendu pour le toast d'erreur — l'UI n'a
-   *  déjà plus besoin d'attendre (refresh() posée dans assignOp). */
+   *  déjà plus besoin d'attendre (refresh() posée dans assignOp).
+   *  La cascade `spawned_by` (planAssigns) déplace aussi tout l'arbre
+   *  des sous-sessions — même chemin pour le drag desktop et les
+   *  dialogues/menus Android. */
   async applyAssign(s: SessionMeta, group?: string) {
-    const op = this.assignOp(s, group);
+    const ops = this.planAssigns([{ s, to: group }]);
     this.refresh();
-    try {
-      await op.promise;
-    } catch (er) {
-      if (this.undoAssign(op)) this.refresh();
-      showErr(String(er));
-    }
+    await this.settleAssigns(ops);
   }
 
   /** Membres du sous-arbre : sessions dont le groupe est `path` ou un de
@@ -261,7 +336,12 @@ export class GroupStore {
    *  leurs états de collapse sont oubliés (menu ctx ET dialogue rename). */
   async dissolve(conn: string, path: string) {
     const p = grpNorm(path);
-    const ops = this.subtreeMembers(conn, p).map((s) => this.assignOp(s, undefined));
+    // planAssigns : les membres perdent leur groupe ET leurs
+    // sous-sessions spawned_by hors du sous-arbre les suivent
+    // (l'arbre reste soudé — même règle que applyAssign).
+    const ops = this.planAssigns(
+      this.subtreeMembers(conn, p).map((s) => ({ s, to: undefined })),
+    );
     // Chemins stockés + collapse oubliés localement dès maintenant :
     // le sous-arbre disparaît de l'affichage sans attendre les RPC.
     this.remapStored(conn, p, undefined);
@@ -334,9 +414,17 @@ export class GroupStore {
     // Toutes les mutations locales (s.group + store + collapse) sont
     // posées d'abord via assignOp/remapStored, les RPC membres partent
     // en parallèle dans settleAssigns — ~1 RTT quel que soit N.
-    const ops = this.subtreeMembers(conn, src).map((s) =>
-      // Suffixe lu sur le chemin NORMALISÉ (le brut peut être mal formé).
-      this.assignOp(s, dst + grpNorm(s.group!).slice(src.length)));
+    // planAssigns : les membres gardent leur cible = remap de préfixe
+    // (la règle de sous-arbre prime) et chaque arbre spawned_by est
+    // ensuite chaîné — un descendant resté hors du sous-arbre de
+    // groupe (déplacement individuel antérieur) suit son parent.
+    const ops = this.planAssigns(
+      this.subtreeMembers(conn, src).map((s) => ({
+        // Suffixe lu sur le chemin NORMALISÉ (le brut peut être mal formé).
+        s,
+        to: dst + grpNorm(s.group!).slice(src.length),
+      })),
+    );
     this.remapStored(conn, src, dst);
     this.add(conn, dst);
     await this.settleAssigns(ops);
