@@ -1383,3 +1383,189 @@ fn config_timeline_diffs() {
     assert_eq!(evs[6]["new"], "catalogue-uid");
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+/// #460 : rate_limit_update — l'instantané est toujours stocké
+/// (session_info frais) mais l'event `rate_limit` n'est journalisé
+/// qu'au changement significatif ; les transitions ok ↔ limited
+/// laissent une sysline i18n, le reste reste silencieux.
+#[test]
+fn rate_limit_dedup_and_transition_syslines() {
+    let (s, dir) = tmp_session("ratelimit");
+    let mk = |status: &str, util: f64| proto::RateLimitInfo {
+        status: status.into(),
+        rate_limit_type: Some("five_hour".into()),
+        resets_at: Some(4_000_000_000),
+        windows: vec![proto::RateLimitWindow {
+            name: "five_hour".into(),
+            status: status.into(),
+            utilization: util,
+            resets_at: Some(4_000_000_000),
+        }],
+        ..Default::default()
+    };
+    // État initial allowed : event rate_limit, pas de sysline.
+    s.note_rate_limit(mk("allowed", 0.05));
+    // Dérive dans le même palier 5 % : rien d'émis, mais l'instantané
+    // stocké suit (session_info).
+    s.note_rate_limit(mk("allowed", 0.07));
+    assert_eq!(
+        s.rate_limit_snapshot().unwrap().windows[0].utilization,
+        0.07
+    );
+    // Palier franchi : nouvel event, toujours pas de sysline.
+    s.note_rate_limit(mk("allowed", 0.12));
+    // Transition limited : event + sysline rate_limited.
+    s.note_rate_limit(mk("rejected", 1.0));
+    // Identique à l'identique : dédupliqué.
+    s.note_rate_limit(mk("rejected", 1.0));
+    // Retour allowed : event + sysline rate_limit_cleared.
+    s.note_rate_limit(mk("allowed", 0.0));
+
+    let j = Journal::open(&dir).unwrap();
+    let page = j.read_page(&dir, None, 100).unwrap();
+    let tags: Vec<&str> = page.iter().map(|e| e.kind.type_tag()).collect();
+    assert_eq!(
+        tags,
+        [
+            "rate_limit",
+            "rate_limit",
+            "rate_limit",
+            "system",
+            "rate_limit",
+            "system"
+        ],
+        "{tags:?}"
+    );
+    let codes: Vec<Option<&str>> = page
+        .iter()
+        .filter_map(|e| match &e.kind {
+            EventKind::System { code, .. } => Some(code.as_deref()),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(codes, [Some("rate_limited"), Some("rate_limit_cleared")]);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// #460 revue : `allowed_warning` n'est PAS une limitation — ni
+/// sysline « atteint », ni masquage de la transition rejected qui
+/// suit. Et le délai de la sysline vient de la fenêtre BLOQUANTE
+/// (seven_day), pas du reset five_hour plus proche.
+#[test]
+fn rate_limit_warning_not_limited_and_blocking_reset() {
+    let (s, dir) = tmp_session("ratelimit-warn");
+    let now = prompt::unix_secs(std::time::SystemTime::now()) as u64;
+    let mk = |status: &str, wins: Vec<proto::RateLimitWindow>| proto::RateLimitInfo {
+        status: status.into(),
+        rate_limit_type: Some("seven_day".into()),
+        resets_at: None,
+        windows: wins,
+        ..Default::default()
+    };
+    let five = |status: &str| proto::RateLimitWindow {
+        name: "five_hour".into(),
+        status: status.into(),
+        utilization: 0.4,
+        resets_at: Some(now + 3600),
+    };
+    let seven = |status: &str| proto::RateLimitWindow {
+        name: "seven_day".into(),
+        status: status.into(),
+        utilization: 0.95,
+        resets_at: Some(now + 3 * 86400),
+    };
+
+    // allowed → allowed_warning : event (jauge warn) mais AUCUNE
+    // sysline — le quota n'est pas atteint.
+    s.note_rate_limit(mk("allowed", vec![five("allowed"), seven("allowed")]));
+    s.note_rate_limit(mk(
+        "allowed_warning",
+        vec![five("allowed_warning"), seven("allowed_warning")],
+    ));
+    // allowed_warning → rejected : la VRAIE transition doit émettre
+    // rate_limited (le warn ne doit pas l'avoir masquée), avec le
+    // reset seven_day (~3 j), pas five_hour (~1 h).
+    s.note_rate_limit(mk("rejected", vec![five("allowed"), seven("rejected")]));
+    // rejected → allowed : sysline cleared.
+    s.note_rate_limit(mk("allowed", vec![five("allowed"), seven("allowed")]));
+
+    let j = Journal::open(&dir).unwrap();
+    let page = j.read_page(&dir, None, 100).unwrap();
+    let sysl: Vec<(&str, &serde_json::Value)> = page
+        .iter()
+        .filter_map(|e| match &e.kind {
+            EventKind::System {
+                code,
+                params: Some(p),
+                ..
+            } => Some((code.as_deref().unwrap_or(""), p)),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(sysl.len(), 2, "warn silencieux, limited+cleared : {sysl:?}");
+    assert_eq!(sysl[0].0, "rate_limited");
+    assert_eq!(sysl[0].1["window"], "seven_day");
+    let secs = sysl[0].1["secs"].as_u64().unwrap();
+    assert!(
+        (3 * 86400 - 60..=3 * 86400).contains(&secs),
+        "reset de la fenêtre bloquante seven_day (~3j), got {secs}s"
+    );
+    assert_eq!(sysl[1].0, "rate_limit_cleared");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// #460 revue round 3 : `status: rejected` + `isUsingOverage: true`
+/// = quota nominal dépassé mais servi par l'extra usage — l'agent
+/// répond encore → Warn, pas de sysline « atteint ». Le Limited ne
+/// revient que quand l'overage est lui-même rejeté.
+#[test]
+fn rate_limit_overage_covered_is_warn() {
+    let (s, dir) = tmp_session("ratelimit-overage");
+    let mk = |using: bool, over: &str| proto::RateLimitInfo {
+        status: "rejected".into(),
+        rate_limit_type: Some("five_hour".into()),
+        resets_at: Some(4_000_000_000),
+        is_using_overage: Some(using),
+        overage_status: Some(over.into()),
+        windows: vec![proto::RateLimitWindow {
+            name: "five_hour".into(),
+            status: "rejected".into(),
+            utilization: 1.0,
+            resets_at: Some(4_000_000_000),
+        }],
+        ..Default::default()
+    };
+    // rejected couvert par l'overage (status allowed) : event mais
+    // aucune sysline — l'agent est toujours servi.
+    s.note_rate_limit(mk(true, "allowed"));
+    // Overage lui-même rejeté : le blocage devient réel → sysline.
+    s.note_rate_limit(mk(true, "rejected"));
+    // Retour allowed : cleared.
+    s.note_rate_limit(proto::RateLimitInfo {
+        status: "allowed".into(),
+        ..Default::default()
+    });
+
+    let j = Journal::open(&dir).unwrap();
+    let page = j.read_page(&dir, None, 100).unwrap();
+    let codes: Vec<Option<&str>> = page
+        .iter()
+        .filter_map(|e| match &e.kind {
+            EventKind::System { code, .. } => Some(code.as_deref()),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        codes,
+        [Some("rate_limited"), Some("rate_limit_cleared")],
+        "warn overage silencieux, limited+cleared : {codes:?}"
+    );
+    // Les trois snapshots ont quand même produit des events
+    // rate_limit (signature change à chaque étape).
+    let rl_events = page
+        .iter()
+        .filter(|e| e.kind.type_tag() == "rate_limit")
+        .count();
+    assert_eq!(rl_events, 3, "{rl_events}");
+    let _ = std::fs::remove_dir_all(&dir);
+}

@@ -15,6 +15,7 @@ mod config;
 mod cwd;
 mod pins;
 mod prompt;
+mod ratelimit;
 mod steps;
 mod watch;
 
@@ -124,6 +125,14 @@ pub struct Session {
     /// Étapes de tâche publiées par l'agent (persistées steps.json —
     /// steps.rs), remplacées en entier à chaque session_set_steps.
     steps: Mutex<Vec<proto::SessionStep>>,
+    /// Dernier instantané rate limit provider (rate_limit_update ACP,
+    /// ratelimit.rs) — mémoire vive : une session morte n'a plus de
+    /// quota à suivre, et le journal rejoué reconstruit l'historique.
+    rate_limit: Mutex<Option<proto::RateLimitInfo>>,
+    /// Signature du dernier état SIGNIFICATIF émis — la dedupe : les
+    /// events agent arrivent à chaque réponse API, on ne journalise
+    /// l'event `rate_limit` que sur changement réel.
+    rate_limit_sig: Mutex<Option<String>>,
     /// Vrai pendant session/load : les updates d'historique rejoué sont
     /// ignorés (le journal local est déjà la source de vérité).
     loading_replay: std::sync::atomic::AtomicBool,
@@ -423,6 +432,8 @@ impl Session {
             tool_calls: Mutex::new(HashMap::new()),
             pinned,
             steps,
+            rate_limit: Mutex::new(None),
+            rate_limit_sig: Mutex::new(None),
             loading_replay: std::sync::atomic::AtomicBool::new(false),
             load_active: std::sync::atomic::AtomicBool::new(false),
             replay_seen: AtomicU64::new(0),

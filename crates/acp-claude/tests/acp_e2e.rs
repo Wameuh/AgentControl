@@ -1270,3 +1270,232 @@ async fn thought_level_absent_without_effort_capability() {
         "configOptions devrait rester mode+model"
     );
 }
+
+#[tokio::test]
+async fn rate_limit_event_becomes_structured_update() {
+    // #460 : le rate_limit_event claude ne doit plus partir en notice
+    // JSON brute — l'adaptateur émet un rate_limit_update structuré.
+    let rl = |status: &str, util: f64| {
+        json!({
+            "type":"rate_limit_event",
+            "rate_limit_info":{
+                "isUsingOverage":false,
+                "overageDisabledReason":"org_level_disabled",
+                "overageStatus":"rejected",
+                "rateLimitType":"five_hour",
+                "resetsAt":1796645400u64,
+                "status":status,
+                "unifiedWindows":{
+                    "five_hour":{"resetsAt":1796645400u64,"status":status,"utilization":util},
+                    "seven_day":{"resetsAt":1797000000u64,"status":"allowed","utilization":0.42}
+                }
+            }
+        })
+    };
+    let turn = json!([
+        rl("allowed", 0.05),
+        rl("rejected", 1.0),
+        {"type":"result","subtype":"success","is_error":false,"stop_reason":"end_turn",
+         "usage":{"input_tokens":1,"output_tokens":1},"total_cost_usd":0.0}
+    ]);
+    let mut scen = init_scenario(json!([turn]));
+    scen["default_turn"] = json!([]);
+    let (mut c, _d) = start(scen).await;
+    let r = handshake(&mut c).await;
+    let sid = r["sessionId"].as_str().unwrap().to_string();
+
+    let id = c.next_id;
+    c.next_id += 1;
+    c.send(
+        json!({"jsonrpc":"2.0","id":id,"method":"session/prompt","params":{
+        "sessionId":sid,"prompt":[{"type":"text","text":"hi"}]}}),
+    )
+    .await;
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(30);
+    let mut updates = Vec::new();
+    let mut resp = None;
+    while resp.is_none() {
+        let v = c.recv(deadline).await;
+        if v.get("id") == Some(&json!(id)) {
+            resp = Some(v);
+            continue;
+        }
+        if let Some(u) = v.pointer("/params/update") {
+            updates.push(u.clone());
+        }
+    }
+    let rl_updates: Vec<&Value> = updates
+        .iter()
+        .filter(|u| u["sessionUpdate"] == "rate_limit_update")
+        .collect();
+    assert_eq!(rl_updates.len(), 2, "updates: {updates:?}");
+    let u = rl_updates[0];
+    assert_eq!(u["status"], "allowed");
+    assert_eq!(u["rateLimitType"], "five_hour");
+    assert_eq!(u["resetsAt"], 1796645400u64);
+    assert_eq!(u["overageStatus"], "rejected");
+    assert_eq!(u["windows"].as_array().unwrap().len(), 2);
+    let five = u["windows"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|w| w["name"] == "five_hour")
+        .unwrap();
+    assert_eq!(five["utilization"].as_f64().unwrap(), 0.05);
+    assert_eq!(five["resetsAt"], 1796645400u64);
+    assert_eq!(rl_updates[1]["status"], "rejected");
+    // Aucune notice avec le JSON brut.
+    assert!(
+        !updates.iter().any(|u| {
+            u["sessionUpdate"] == "notice"
+                && u["message"].as_str().unwrap_or("").contains("rate limit")
+        }),
+        "notice brute interdite: {updates:?}"
+    );
+}
+
+#[tokio::test]
+async fn rate_limit_event_without_unified_windows() {
+    // #460 revue : certaines auth (API key, Bedrock, Vertex) ou
+    // versions n'envoient pas unifiedWindows — le top-level porte
+    // alors status/utilization/resetsAt, qui doivent être propagés
+    // dans la fenêtre synthétique au lieu d'un utilization 0.0.
+    let turn = json!([
+        {"type":"rate_limit_event",
+         "rate_limit_info":{
+            "status":"rejected",
+            "rateLimitType":"five_hour",
+            "resetsAt":1796645400u64,
+            "utilization":0.97,
+            "isUsingOverage":false,
+            "overageStatus":"rejected"
+         }},
+        {"type":"result","subtype":"success","is_error":false,"stop_reason":"end_turn",
+         "usage":{"input_tokens":1,"output_tokens":1},"total_cost_usd":0.0}
+    ]);
+    let mut scen = init_scenario(json!([turn]));
+    scen["default_turn"] = json!([]);
+    let (mut c, _d) = start(scen).await;
+    let r = handshake(&mut c).await;
+    let sid = r["sessionId"].as_str().unwrap().to_string();
+
+    let id = c.next_id;
+    c.next_id += 1;
+    c.send(
+        json!({"jsonrpc":"2.0","id":id,"method":"session/prompt","params":{
+        "sessionId":sid,"prompt":[{"type":"text","text":"hi"}]}}),
+    )
+    .await;
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(30);
+    let mut updates = Vec::new();
+    let mut resp = None;
+    while resp.is_none() {
+        let v = c.recv(deadline).await;
+        if v.get("id") == Some(&json!(id)) {
+            resp = Some(v);
+            continue;
+        }
+        if let Some(u) = v.pointer("/params/update") {
+            updates.push(u.clone());
+        }
+    }
+    let rl = updates
+        .iter()
+        .find(|u| u["sessionUpdate"] == "rate_limit_update")
+        .expect("rate_limit_update attendu");
+    assert_eq!(rl["status"], "rejected");
+    let wins = rl["windows"].as_array().unwrap();
+    assert_eq!(wins.len(), 1, "{wins:?}");
+    assert_eq!(wins[0]["name"], "five_hour");
+    assert_eq!(wins[0]["status"], "rejected");
+    assert_eq!(wins[0]["utilization"].as_f64().unwrap(), 0.97);
+    assert_eq!(wins[0]["resetsAt"], 1796645400u64);
+}
+
+#[tokio::test]
+async fn rate_limit_event_partial_unified_windows() {
+    // #460 revue round 4 : unifiedWindows présent mais entrées sans
+    // status (vieilles versions) et fenêtre rateLimitType absente —
+    // les champs top-level, autoritaires pour la fenêtre nommée,
+    // doivent compléter l'entrée existante ou la synthétiser.
+    let ev = |info: Value| json!({"type":"rate_limit_event","rate_limit_info":info});
+    let turn = json!([
+        // five_hour sans status ; seven_day (rateLimitType) ABSENTE
+        // d'unifiedWindows → synthétisée depuis le top-level.
+        ev(json!({
+            "status":"rejected",
+            "rateLimitType":"seven_day",
+            "resetsAt":1797000000u64,
+            "utilization":0.91,
+            "unifiedWindows":{
+                "five_hour":{"resetsAt":1796645400u64,"utilization":0.99}
+            }
+        })),
+        // seven_day présente mais sans status ni utilization →
+        // complétée par le top-level ; five_hour garde ses valeurs.
+        ev(json!({
+            "status":"allowed_warning",
+            "rateLimitType":"seven_day",
+            "resetsAt":1797000000u64,
+            "utilization":0.55,
+            "unifiedWindows":{
+                "five_hour":{"status":"allowed","utilization":0.30,"resetsAt":1796645400u64},
+                "seven_day":{"resetsAt":1797000000u64}
+            }
+        })),
+        {"type":"result","subtype":"success","is_error":false,"stop_reason":"end_turn",
+         "usage":{"input_tokens":1,"output_tokens":1},"total_cost_usd":0.0}
+    ]);
+    let mut scen = init_scenario(json!([turn]));
+    scen["default_turn"] = json!([]);
+    let (mut c, _d) = start(scen).await;
+    let r = handshake(&mut c).await;
+    let sid = r["sessionId"].as_str().unwrap().to_string();
+
+    let id = c.next_id;
+    c.next_id += 1;
+    c.send(
+        json!({"jsonrpc":"2.0","id":id,"method":"session/prompt","params":{
+        "sessionId":sid,"prompt":[{"type":"text","text":"hi"}]}}),
+    )
+    .await;
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(30);
+    let mut updates = Vec::new();
+    let mut resp = None;
+    while resp.is_none() {
+        let v = c.recv(deadline).await;
+        if v.get("id") == Some(&json!(id)) {
+            resp = Some(v);
+            continue;
+        }
+        if let Some(u) = v.pointer("/params/update") {
+            updates.push(u.clone());
+        }
+    }
+    let rl: Vec<&Value> = updates
+        .iter()
+        .filter(|u| u["sessionUpdate"] == "rate_limit_update")
+        .collect();
+    assert_eq!(rl.len(), 2, "updates: {updates:?}");
+
+    // Event 1 : five_hour brute (status vide) + seven_day synthétisée.
+    let w1 = rl[0]["windows"].as_array().unwrap();
+    assert_eq!(w1.len(), 2, "{w1:?}");
+    let five1 = w1.iter().find(|w| w["name"] == "five_hour").unwrap();
+    assert_eq!(five1["status"], "");
+    assert_eq!(five1["utilization"].as_f64().unwrap(), 0.99);
+    let seven1 = w1.iter().find(|w| w["name"] == "seven_day").unwrap();
+    assert_eq!(seven1["status"], "rejected");
+    assert_eq!(seven1["utilization"].as_f64().unwrap(), 0.91);
+    assert_eq!(seven1["resetsAt"], 1797000000u64);
+
+    // Event 2 : seven_day complétée par le top-level, five_hour intacte.
+    let w2 = rl[1]["windows"].as_array().unwrap();
+    let five2 = w2.iter().find(|w| w["name"] == "five_hour").unwrap();
+    assert_eq!(five2["status"], "allowed");
+    assert_eq!(five2["utilization"].as_f64().unwrap(), 0.30);
+    let seven2 = w2.iter().find(|w| w["name"] == "seven_day").unwrap();
+    assert_eq!(seven2["status"], "allowed_warning");
+    assert_eq!(seven2["utilization"].as_f64().unwrap(), 0.55);
+    assert_eq!(seven2["resetsAt"], 1797000000u64);
+}

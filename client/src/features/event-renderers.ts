@@ -11,7 +11,7 @@ import { call } from "../core/rpc";
 import { blobAll } from "../core/filefetch";
 import { currentAccent, isAndroid } from "../core/chrome";
 import { app } from "../core/state";
-import type { AcEvent, CmdInfo, ConfigOption } from "../core/types";
+import type { AcEvent, CmdInfo, ConfigOption, RateLimitInfo } from "../core/types";
 import { gemAccentSVG, gemSVG, type GemShape } from "../crystal";
 import { t, type Key } from "../i18n";
 import { sysDisplayText, sysFoldable } from "./syslines";
@@ -53,6 +53,7 @@ const SILENT_SYS = new Set([
   "usage_update",
   "queue_changed",
   "steps",
+  "rate_limit",
   "status_changed",
   "commands_available",
 ]);
@@ -303,6 +304,23 @@ export class EventRenderer {
         // est alimenté en amont (main.ts) et la reconstruction passe
         // par session_info.steps. Sysline masquée : conservation du
         // tracking par seq sans bruit dans le chat (comme usage_update).
+        const d = mkEv("sysline", ev.seq);
+        d.hidden = true;
+        return d;
+      }
+      case "rate_limit": {
+        // Instantané quota provider — pas un message : la pastille du
+        // header est rafraîchie. Application réservée au flux LIVE :
+        // au replay (ouverture, scroll-up) les chunks anciens sont
+        // rendus après le plus récent et écraseraient le snapshot
+        // frais déjà fourni par session_info.meta.rate_limit — la
+        // dernière valeur live gagne, comme usage_update. Sysline
+        // masquée pour le tracking par seq ; le fil ne voit que les
+        // transitions significatives (sys rate_limited / cleared).
+        if (live && app.current) {
+          app.current.rate_limit = ev.info as RateLimitInfo;
+          this.deps.ctxChanged();
+        }
         const d = mkEv("sysline", ev.seq);
         d.hidden = true;
         return d;

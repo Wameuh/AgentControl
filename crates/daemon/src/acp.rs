@@ -172,6 +172,9 @@ pub enum Mapped {
     },
     /// Rien à journaliser
     Ignore,
+    /// Instantané rate limit provider (rate_limit_update) — traité par
+    /// la session (état + dedupe), jamais un message du fil.
+    RateLimit(proto::RateLimitInfo),
 }
 
 /// Mappe une notification `session/update` vers notre modèle.
@@ -394,7 +397,57 @@ pub fn map_update(update: &Value) -> Mapped {
             }
         }
         "session_info_update" => Mapped::Ignore,
+        "rate_limit_update" => Mapped::RateLimit(parse_rate_limit(update)),
         _ => Mapped::Ignore,
+    }
+}
+
+/// Parse un `rate_limit_update` émis par l'adaptateur (champs déjà
+/// structurés — l'adaptateur a extrait le JSON brut de l'agent).
+fn parse_rate_limit(update: &Value) -> proto::RateLimitInfo {
+    let windows = update
+        .get("windows")
+        .and_then(Value::as_array)
+        .map(|a| {
+            a.iter()
+                .map(|w| proto::RateLimitWindow {
+                    name: w
+                        .get("name")
+                        .and_then(Value::as_str)
+                        .unwrap_or("")
+                        .to_string(),
+                    status: w
+                        .get("status")
+                        .and_then(Value::as_str)
+                        .unwrap_or("")
+                        .to_string(),
+                    utilization: w.get("utilization").and_then(Value::as_f64).unwrap_or(0.0),
+                    resets_at: w.get("resetsAt").and_then(Value::as_u64),
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+    proto::RateLimitInfo {
+        status: update
+            .get("status")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .to_string(),
+        rate_limit_type: update
+            .get("rateLimitType")
+            .and_then(Value::as_str)
+            .map(String::from),
+        resets_at: update.get("resetsAt").and_then(Value::as_u64),
+        windows,
+        is_using_overage: update.get("isUsingOverage").and_then(Value::as_bool),
+        overage_status: update
+            .get("overageStatus")
+            .and_then(Value::as_str)
+            .map(String::from),
+        overage_disabled_reason: update
+            .get("overageDisabledReason")
+            .and_then(Value::as_str)
+            .map(String::from),
     }
 }
 
@@ -766,5 +819,53 @@ mod tests {
         assert!(s.contains("gpt-5.5"));
         assert!(s.contains("not supported"));
         assert!(s.len() < 400);
+    }
+}
+
+#[cfg(test)]
+mod ratelimit_tests {
+    use super::*;
+
+    #[test]
+    fn rate_limit_update_parsed() {
+        let u = json!({
+            "sessionUpdate": "rate_limit_update",
+            "status": "allowed",
+            "rateLimitType": "five_hour",
+            "resetsAt": 1796645400u64,
+            "isUsingOverage": false,
+            "overageStatus": "rejected",
+            "windows": [
+                {"name":"five_hour","status":"allowed","utilization":0.05,"resetsAt":1796645400u64},
+                {"name":"seven_day","status":"allowed","utilization":0.42}
+            ]
+        });
+        match map_update(&u) {
+            Mapped::RateLimit(info) => {
+                assert_eq!(info.status, "allowed");
+                assert_eq!(info.rate_limit_type.as_deref(), Some("five_hour"));
+                assert_eq!(info.resets_at, Some(1796645400));
+                assert_eq!(info.is_using_overage, Some(false));
+                assert_eq!(info.overage_status.as_deref(), Some("rejected"));
+                assert_eq!(info.windows.len(), 2);
+                assert_eq!(info.windows[0].name, "five_hour");
+                assert_eq!(info.windows[0].utilization, 0.05);
+                assert_eq!(info.windows[1].resets_at, None);
+            }
+            _ => panic!("expected RateLimit"),
+        }
+    }
+
+    #[test]
+    fn rate_limit_update_minimal() {
+        let u = json!({"sessionUpdate":"rate_limit_update","status":"rejected"});
+        match map_update(&u) {
+            Mapped::RateLimit(info) => {
+                assert_eq!(info.status, "rejected");
+                assert!(info.windows.is_empty());
+                assert_eq!(info.resets_at, None);
+            }
+            _ => panic!("expected RateLimit"),
+        }
     }
 }

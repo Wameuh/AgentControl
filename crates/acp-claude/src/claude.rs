@@ -689,15 +689,81 @@ async fn handle_claude_msg(shared: &Arc<Shared>, v: &Value) {
         "user" => handle_user(shared, v).await,
         "result" => handle_result(shared, v).await,
         "rate_limit_event" => {
+            // Quota provider : les champs sont extraits en update
+            // structuré — le démon en fait un indicateur d'état, plus
+            // une notice JSON brute dans le fil (#460).
             if let Some(info) = v.get("rate_limit_info") {
-                shared.update(json!({
-                    "sessionUpdate": "notice",
-                    "message": format!("rate limit: {}", info),
-                }));
+                shared.update(rate_limit_update(info));
             }
         }
         _ => {}
     }
+}
+
+/// `rate_limit_info` brut → sessionUpdate `rate_limit_update` structuré
+/// (statut, fenêtres unifiées, resets) — consommé par le démon comme
+/// état de session, pas comme message.
+fn rate_limit_update(info: &Value) -> Value {
+    // Les champs top-level décrivent LA fenêtre nommée par
+    // rateLimitType — autoritaires pour elle quand unifiedWindows
+    // est absent, partiel (entrées sans status, vieilles versions)
+    // ou muet sur cette fenêtre.
+    let top_status = info.get("status").and_then(Value::as_str).unwrap_or("");
+    let top_util = info.get("utilization").and_then(Value::as_f64);
+    let top_reset = info.get("resetsAt");
+    let named = info
+        .get("rateLimitType")
+        .and_then(Value::as_str)
+        .unwrap_or("");
+    let mut windows = info
+        .get("unifiedWindows")
+        .and_then(Value::as_object)
+        .map(|m| {
+            m.iter()
+                .map(|(name, w)| {
+                    let is_named = name == named;
+                    json!({
+                        "name": name,
+                        "status": w.get("status").and_then(Value::as_str)
+                            .filter(|s| !s.is_empty())
+                            .or(if is_named && !top_status.is_empty() {
+                                Some(top_status)
+                            } else {
+                                None
+                            })
+                            .unwrap_or(""),
+                        "utilization": w.get("utilization").and_then(Value::as_f64)
+                            .or(if is_named { top_util } else { None })
+                            .unwrap_or(0.0),
+                        "resetsAt": w.get("resetsAt")
+                            .filter(|v| !v.is_null())
+                            .or(if is_named { top_reset } else { None }),
+                    })
+                })
+                .collect::<Vec<_>>()
+        })
+        .unwrap_or_default();
+    // La fenêtre nommée manque (unifiedWindows partiel ou absent) :
+    // la synthétiser depuis les champs top-level pour que la jauge
+    // ne reste pas à « —% »/0 % alors que l'info existe.
+    if !named.is_empty() && !windows.iter().any(|w| w["name"] == named) {
+        windows.push(json!({
+            "name": named,
+            "status": top_status,
+            "utilization": top_util.unwrap_or(0.0),
+            "resetsAt": top_reset,
+        }));
+    }
+    json!({
+        "sessionUpdate": "rate_limit_update",
+        "status": info.get("status").and_then(Value::as_str).unwrap_or(""),
+        "rateLimitType": info.get("rateLimitType"),
+        "resetsAt": info.get("resetsAt"),
+        "isUsingOverage": info.get("isUsingOverage"),
+        "overageStatus": info.get("overageStatus"),
+        "overageDisabledReason": info.get("overageDisabledReason"),
+        "windows": windows,
+    })
 }
 
 async fn handle_system(shared: &Arc<Shared>, v: &Value) {

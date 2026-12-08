@@ -1732,6 +1732,12 @@ impl Session {
                     self.end_compact(reason, cancelled);
                 }
             }
+            acp::Mapped::RateLimit(info) => {
+                // État provider, pas un message : stocké pour
+                // session_info + event dédupliqué aux changements
+                // significatifs (ratelimit.rs, #460).
+                self.note_rate_limit(info);
+            }
             acp::Mapped::Ignore => {}
         }
     }

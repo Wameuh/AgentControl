@@ -40,6 +40,10 @@ export interface SessionMeta {
   last_error?: { message: string; kind: string; at: string; count: number; retry_at?: number | null };
   context_used?: number;
   context_size?: number;
+  /** Instantané rate limit provider (rate_limit_update ACP), injecté
+   *  par session_info — null/absent tant qu'aucun event agent n'en a
+   *  rapporté. État de session : jauge du header, pas un message. */
+  rate_limit?: RateLimitInfo | null;
   /** Politique compact effective, injectée par session_info (jamais
    *  persistée dans meta.json — absente sur les vieux démons) :
    *  `enabled` = déclencheur auto ; seuils null = règle absente ;
@@ -190,6 +194,27 @@ export interface AgentCaps {
    *  indice d'affichage, peut être périmée. */
   current_mode?: string;
   current_model?: string;
+}
+
+/** Fenêtre de rate limit unifiée (five_hour, seven_day…) — miroir
+ *  proto::RateLimitWindow. */
+export interface RateLimitWindow {
+  name: string;
+  status?: string;
+  /** Fraction consommée 0..1. */
+  utilization?: number;
+  resets_at?: number;
+}
+
+/** Instantané rate limit provider — miroir proto::RateLimitInfo. */
+export interface RateLimitInfo {
+  status?: string;
+  rate_limit_type?: string;
+  resets_at?: number;
+  windows?: RateLimitWindow[];
+  is_using_overage?: boolean;
+  overage_status?: string;
+  overage_disabled_reason?: string;
 }
 
 export interface AcEvent {

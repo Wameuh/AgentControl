@@ -11,7 +11,7 @@ import { expandImgPh, fmtDur, fmtTok } from "../core/format";
 import { flinkAbsPath, flinkRelPath } from "../core/paths";
 import { bgErr, call, callBg, connOp } from "../core/rpc";
 import { app } from "../core/state";
-import type { AcEvent, SessionMeta } from "../core/types";
+import type { AcEvent, RateLimitWindow, SessionMeta } from "../core/types";
 import { gemSVG } from "../crystal";
 import { t } from "../i18n";
 import { icon, type IconName } from "../ui/icons";
@@ -905,6 +905,89 @@ export class ChatView {
     el.classList.toggle("ctx-hot", pct >= 80 || overOff);
   }
 
+  /** Pastille rate limit provider dans le header (#460) : pire
+   *  utilisation des fenêtres + statut — l'état vit dans
+   *  app.current.rate_limit (session_info à l'ouverture, event
+   *  `rate_limit` dédupliqué en live ; le rejeu d'historique ne
+   *  l'écrase pas — session_info porte déjà le snapshot frais).
+   *  Classes calquées sur le démon : allowed/vide = ok,
+   *  allowed_warning/inconnu = warn, rejected/limited = severe ;
+   *  le statut global prime sur les fenêtres, et l'overage ne
+   *  compte que réellement utilisé (is_using_overage) — un
+   *  overageStatus "rejected" avec isUsingOverage false est
+   *  l'état normal, pas un blocage. Teint warn ≥ warn ou
+   *  utilisation ≥ 80 %, severe = limited ; le détail (par
+   *  fenêtre, reset) est en infobulle. */
+  updateRateLimit() {
+    const el = $("chat-rl");
+    const rl = app.current?.rate_limit;
+    if (!rl) {
+      el.hidden = true;
+      return;
+    }
+    const wins = rl.windows ?? [];
+    const worst = wins.reduce<RateLimitWindow | undefined>(
+      (a, b) => ((b.utilization ?? 0) > (a?.utilization ?? -1) ? b : a),
+      undefined,
+    );
+    const pct = worst ? Math.round((worst.utilization ?? 0) * 100) : null;
+    // 0 ok / 1 warn / 2 limited — même priorité que snapshot_class
+    // côté démon (statut global > fenêtres > overage utilisé).
+    const cls = (s?: string | null) =>
+      !s || s === "allowed" ? 0 : s === "rejected" || s === "limited" ? 2 : 1;
+    let sev = rl.status
+      ? cls(rl.status)
+      : Math.max(
+          0,
+          ...wins.map((w) => cls(w.status)),
+          rl.is_using_overage === true ? cls(rl.overage_status) : 0,
+        );
+    // « rejected » couvert par l'overage (extra usage actif, overage
+    // non rejeté) : l'agent répond encore → warn, pas severe — même
+    // règle que snapshot_class côté démon.
+    if (
+      sev === 2 &&
+      rl.is_using_overage === true &&
+      cls(rl.overage_status) !== 2
+    ) {
+      sev = 1;
+    }
+    el.hidden = false;
+    el.innerHTML =
+      `<span class="rl-pct">${esc(t("rl_badge", { pct: pct ?? "—" }))}</span>` +
+      `<span class="rl-bar"><i style="width:${Math.min(100, pct ?? 0)}%"></i></span>`;
+    el.classList.toggle("rl-hot", sev > 0 || (pct ?? 0) >= 80);
+    el.classList.toggle("severe", sev === 2);
+    // Infobulle : statut + une ligne par fenêtre (utilisation, statut,
+    // heure de reset) + prochaine fenêtre de reset.
+    const now = Date.now() / 1000;
+    const lines = wins.map((w) => {
+      const u = Math.round((w.utilization ?? 0) * 100);
+      const rs =
+        w.resets_at != null && w.resets_at > now
+          ? new Date(w.resets_at * 1000).toLocaleTimeString([], {
+              hour: "2-digit",
+              minute: "2-digit",
+            })
+          : "—";
+      const st = w.status && w.status !== "allowed" ? ` · ${w.status}` : "";
+      return `${w.name}: ${u}%${st} · ${rs}`;
+    });
+    const reset =
+      rl.resets_at != null && rl.resets_at > now
+        ? ` · ${t("rl_reset_in", { d: fmtDur(rl.resets_at - now) })}`
+        : "";
+    el.title =
+      [
+        rl.status ? `status: ${rl.status}` : "",
+        rl.rate_limit_type ? `window: ${rl.rate_limit_type}` : "",
+        rl.is_using_overage ? t("rl_overage") : "",
+        ...lines,
+      ]
+        .filter(Boolean)
+        .join("\n") + reset;
+  }
+
   /** "titre — agent" dans le header. La garde `tl` compte : un renommage
    *  inline en cours remplace #chat-title par un input → l'écriture est
    *  un no-op (done() réécrira via cette même méthode) plutôt qu'un
@@ -975,6 +1058,7 @@ export class ChatView {
       !this.deps.authCapable(app.current?.conn ?? "default");
     if (!app.current) {
       $("chat-ctx").hidden = true;
+      $("chat-rl").hidden = true;
       $("chat-bypass").hidden = true;
       $("btn-fresh").hidden = true;
       this.deps.syncAltBtn(); // sans session → bouton alternatif caché
@@ -983,6 +1067,7 @@ export class ChatView {
     }
     this.deps.refreshQueue();
     this.updateCtx();
+    this.updateRateLimit();
     const st = $("chat-state");
     // « compacting » porte sa durée en direct — la retenue peut
     // durer jusqu'au timeout démon (3 min) sans event, sans ça la
