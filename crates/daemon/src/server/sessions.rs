@@ -585,16 +585,19 @@ impl Daemon {
             // message de l'ancien contexte réapparaîtrait dans la
             // nouvelle file sans journal cohérent, #469 review).
             s.note_context_reset();
-            // Rebind sur un agent vivant OU un spawn en vol
-            // (spawning sans stdin_tx encore posé : le kill est
-            // sans effet direct, mais le bump de génération fait
-            // bayer l'essai en cours) — sinon la garde
-            // anti-doublon de spawn_agent (is_alive après
-            // spawn_lock) sauterait le respawn et la session
+            // Inconditionnel, y compris agent déjà mort : un steer
+            // peut encore être en vol dans la fenêtre où le process
+            // est mort mais sa tâche n'a pas consommé le verdict —
+            // sans le bump de génération, son issue « normale »
+            // journaliserait le user_message dans le journal frais
+            // ou remettrait l'ancien texte en file (#469 review).
+            // kill_for_respawn solde aussi les acp_pending (« agent
+            // replaced ») et reste sans effet sur un process absent ;
+            // pour un spawn en vol, le bump de génération fait
+            // bayer l'essai — sinon la garde anti-doublon de
+            // spawn_agent sauterait le respawn et la session
             // resterait sur l'ancienne session native.
-            if s.is_alive() || s.is_spawning() {
-                s.kill_for_respawn().await;
-            }
+            s.kill_for_respawn().await;
             // Comme clear_context : l'event de contrôle part
             // dans l'ancienne numérotation, avant le reset.
             s.reset_text_anchor();

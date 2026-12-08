@@ -1400,6 +1400,66 @@ for line in sys.stdin:
     script
 }
 
+/// Variante « steer à réponse conditionnée » (#469 review) : le 1er
+/// prompt ne répond jamais (tour en vol) ; le steer (2e prompt)
+/// n'émet son verdict (Ok/Err) qu'une fois le fichier `go` créé —
+/// permet de stamper un reset de contexte pendant que le
+/// session/prompt du steer est réellement en vol.
+fn fake_agent_steer_gated(dir: &Path, refuse: bool) -> PathBuf {
+    let script = dir.join("fake-agent-steer-gated.py");
+    let go = dir.join("go");
+    let verdict = if refuse {
+        r#"err(mid, "cannot inject into running turn")"#
+    } else {
+        r#"ok(mid, {"stopReason": "end_turn"})"#
+    };
+    std::fs::write(
+        &script,
+        format!(
+            r#"import sys, json, os, time
+
+prompts = 0
+GO = r"{go}"
+
+def ok(mid, result):
+    print(json.dumps({{"jsonrpc": "2.0", "id": mid, "result": result}}), flush=True)
+
+def err(mid, message):
+    print(json.dumps({{"jsonrpc": "2.0", "id": mid,
+        "error": {{"code": -32000, "message": message}}}}), flush=True)
+
+for line in sys.stdin:
+    line = line.strip()
+    if not line:
+        continue
+    msg = json.loads(line)
+    mid = msg.get("id")
+    method = msg.get("method")
+    params = msg.get("params") or {{}}
+    if mid is None:
+        continue
+    if method == "initialize":
+        ok(mid, {{"protocolVersion": 1,
+                 "agentCapabilities": {{"loadSession": True}}}})
+    elif method == "session/load":
+        ok(mid, {{"sessionId": params.get("sessionId")}})
+    elif method == "session/new":
+        ok(mid, {{"sessionId": "new-native-1"}})
+    elif method == "session/prompt":
+        prompts += 1
+        if prompts == 1:
+            continue  # tour principal : jamais de réponse
+        while not os.path.exists(GO):
+            time.sleep(0.02)  # steer : verdict sur déblocage
+        {verdict}
+"#,
+            go = go.display()
+        ),
+    )
+    .unwrap();
+    script
+}
+
 /// Faux agent « steer + texte agent répété » (#469 review) : le
 /// PREMIER prompt émet un chunk « Done » puis un tool_call (flush →
 /// AgentText « Done » journalisé, ancre anti-doublon armée) et reste
@@ -1790,6 +1850,108 @@ async fn steer_interrupted_by_rebind_is_dropped() {
         .iter()
         .any(|t| t == "steer this"));
     assert!(user_messages(&dir).is_empty());
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// #469 review : rebind pendant la fenêtre « agent déjà mort » — le
+/// process est mort et la génération PAS encore bumpée quand le
+/// steer est en vol. On reproduit la fenêtre en stampant
+/// note_context_reset + journal.reset SANS kill_for_respawn (gen
+/// inchangée), puis on laisse le session/prompt du steer se résoudre
+/// en Ok : ni bulle user_message dans le journal frais, ni remise en
+/// file — le message appartient à l'ancienne conversation.
+#[tokio::test]
+async fn steer_reset_without_gen_bump_ok_is_dropped() {
+    let Some(py) = python() else {
+        eprintln!("python missing — test skipped");
+        return;
+    };
+    let (s, dir) = tmp_session("steer-reset-ok", "native-steer-reset-ok");
+    let agent = fake_agent_steer_gated(&dir, false);
+    let cmd = vec![py, agent.display().to_string()];
+    let ok = s
+        .spawn_agent(
+            &cmd,
+            &Default::default(),
+            Some("native-steer-reset-ok".into()),
+            true,
+            json!([]),
+            None,
+            SpawnHints::default(),
+        )
+        .await
+        .unwrap();
+    assert!(ok && s.is_alive());
+    s.send_prompt("main turn", false, false).await.unwrap();
+    tokio::time::sleep(std::time::Duration::from_millis(400)).await;
+    s.send_prompt("steer this", false, true).await.unwrap();
+    tokio::time::sleep(std::time::Duration::from_millis(400)).await;
+    assert!(!s.steer_pending_snapshot().is_empty());
+    // Fenêtre fatale : reset stampé + journal vidé, gen INCHANGÉE —
+    // exactement ce que faisait l'ancienne garde `is_alive ||
+    // is_spawning` sur un agent mort (kill_for_respawn sauté).
+    s.note_context_reset();
+    s.journal.reset(&dir).unwrap();
+    // Le RPC steer se résout maintenant (Ok) via le chemin « normal ».
+    std::fs::write(dir.join("go"), "").unwrap();
+    tokio::time::sleep(std::time::Duration::from_millis(600)).await;
+    assert!(s.steer_pending_snapshot().is_empty());
+    assert!(
+        user_messages(&dir).is_empty(),
+        "bulle user_message dans le journal frais"
+    );
+    assert!(!s
+        .queue_snapshot_flagged()
+        .0
+        .iter()
+        .any(|t| t == "steer this"));
+    s.kill().await;
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Même fenêtre, verdict Err : le steer refusé ne doit PAS être remis
+/// en file dans le nouveau contexte.
+#[tokio::test]
+async fn steer_reset_without_gen_bump_err_is_dropped() {
+    let Some(py) = python() else {
+        eprintln!("python missing — test skipped");
+        return;
+    };
+    let (s, dir) = tmp_session("steer-reset-err", "native-steer-reset-err");
+    let agent = fake_agent_steer_gated(&dir, true);
+    let cmd = vec![py, agent.display().to_string()];
+    let ok = s
+        .spawn_agent(
+            &cmd,
+            &Default::default(),
+            Some("native-steer-reset-err".into()),
+            true,
+            json!([]),
+            None,
+            SpawnHints::default(),
+        )
+        .await
+        .unwrap();
+    assert!(ok && s.is_alive());
+    s.send_prompt("main turn", false, false).await.unwrap();
+    tokio::time::sleep(std::time::Duration::from_millis(400)).await;
+    s.send_prompt("steer this", false, true).await.unwrap();
+    tokio::time::sleep(std::time::Duration::from_millis(400)).await;
+    assert!(!s.steer_pending_snapshot().is_empty());
+    s.note_context_reset();
+    s.journal.reset(&dir).unwrap();
+    std::fs::write(dir.join("go"), "").unwrap();
+    tokio::time::sleep(std::time::Duration::from_millis(600)).await;
+    assert!(s.steer_pending_snapshot().is_empty());
+    assert!(user_messages(&dir).is_empty());
+    assert!(
+        !s.queue_snapshot_flagged()
+            .0
+            .iter()
+            .any(|t| t == "steer this"),
+        "steer de l'ancien contexte remis en file"
+    );
+    s.kill().await;
     let _ = std::fs::remove_dir_all(&dir);
 }
 

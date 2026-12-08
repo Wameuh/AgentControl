@@ -543,6 +543,14 @@ impl Session {
                     }
                     Err(e) => {
                         s.steer_flight_end(&text);
+                        // Reset de contexte sans bump de génération
+                        // (rebind sur agent déjà mort) : le message
+                        // appartient à l'ancienne conversation —
+                        // abandon, pas de remise en file dans le
+                        // nouveau contexte (#469 review).
+                        if s.context_reset_since(gen) {
+                            return;
+                        }
                         s.emit(EventKind::sys(
                             "steer_refused",
                             serde_json::json!({ "err": format!("{e}") }),
@@ -1067,8 +1075,14 @@ impl Session {
                     // emit_pre_flush : emit() flusherait cur_text AVANT
                     // de journaliser — la réponse du steer précéderait
                     // sa bulle user dans le journal (#469 review).
-                    self.emit_pre_flush(ev.clone());
-                    emitted.store(true, Ordering::SeqCst);
+                    // Garde reset : un clear/rebind peut avoir stampé
+                    // son mark sans bumper la génération (agent déjà
+                    // mort) — la bulle appartient à l'ancienne
+                    // conversation, pas au journal frais.
+                    if !self.context_reset_since(gen) {
+                        self.emit_pre_flush(ev.clone());
+                        emitted.store(true, Ordering::SeqCst);
+                    }
                 }
             }
             self.flush_text();
@@ -1697,9 +1711,17 @@ impl Session {
                     }
                     // Remise établie : la bulle a été journalisée par
                     // prompt_rpc avant le flush — ici on solde « en
-                    // cours » et on accuse réception.
+                    // cours » et on accuse réception. Garde reset :
+                    // un clear/rebind sans bump de génération (agent
+                    // mort) a supprimé la bulle — le message appartient
+                    // à l'ancienne conversation, accuser « context
+                    // reset » plutôt que « livré » (#469 review).
                     s.steer_flight_end(&text);
-                    let _ = ack_tx.send(None);
+                    if s.context_reset_since(gen) {
+                        let _ = ack_tx.send(Some("context reset".into()));
+                    } else {
+                        let _ = ack_tx.send(None);
+                    }
                 }
                 Err(e) => {
                     // Kill pendant le RPC : reset de contexte →
@@ -1721,6 +1743,13 @@ impl Session {
                         return;
                     }
                     s.steer_flight_end(&text);
+                    // Même garde que le steer de send_prompt : reset
+                    // de contexte sans bump de génération → abandon,
+                    // pas de remise en file dans le nouveau contexte.
+                    if s.context_reset_since(gen) {
+                        let _ = ack_tx.send(Some("context reset".into()));
+                        return;
+                    }
                     s.emit(EventKind::sys(
                         "steer_requeued",
                         serde_json::json!({ "err": format!("{e}") }),
