@@ -651,8 +651,11 @@ export class ComponentsPanel {
   }
 
   /** Toutes les pages `component_choices` d'un param enum —
-   *  accumulate jusqu'à `next_offset: null` (plafond 100 pages :
-   *  un catalogue déraisonnable échoue borné, pas en boucle). */
+   *  accumulate jusqu'à `next_offset: null`. Erreurs bornées
+   *  explicites : `truncated` (entrée indivisible coupée — ne pas
+   *  réinjecter une valeur amputée dans une spec) et dépassement du
+   *  plafond 100 pages (préfixe silencieux = spec tronquée, #465
+   *  revue). */
   private async fetchChoices(
     name: string,
     key: string,
@@ -665,18 +668,26 @@ export class ComponentsPanel {
         choices?: string[];
         choice_labels?: (string | null)[];
         next_offset?: number | null;
+        truncated?: boolean;
       }>("component_choices", {
         name,
         key,
         conn: this.connParam(),
         ...(offset != null ? { offset } : {}),
       });
+      if (r?.truncated) {
+        throw new Error(
+          `component_choices ${name}/${key}: an entry exceeds the page budget and was truncated`,
+        );
+      }
       choices.push(...(r?.choices ?? []));
       labels.push(...(r?.choice_labels ?? []).map((l) => l ?? ""));
       offset = r?.next_offset ?? undefined;
-      if (offset == null) break;
+      if (offset == null) return { choices, labels };
     }
-    return { choices, labels };
+    throw new Error(
+      `component_choices ${name}/${key}: more than 100 pages`,
+    );
   }
 
   /** « Configurer » : vue pleine page des params déclarés (onglets par

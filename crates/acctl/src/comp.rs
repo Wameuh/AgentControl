@@ -75,9 +75,10 @@ async fn reinject_choice_sets(
 }
 
 /// Toutes les pages `component_choices` d'un param enum — accumulate
-/// choices/choice_labels jusqu'à `next_offset: null` (plafond 100
-/// pages : un catalogue déraisonnable est une erreur bornée, pas une
-/// boucle infinie).
+/// choices/choice_labels jusqu'à `next_offset: null`. Erreurs bornées
+/// explicites : `truncated` (une entrée indivisible a été coupée —
+/// réinjecter persisterait une valeur amputée) et dépassement du
+/// plafond 100 pages (préfixe silencieux = spec tronquée, #465 revue).
 async fn fetch_choices(c: &mut Conn, name: &str, key: &str) -> Result<(Vec<String>, Vec<String>)> {
     let mut choices = Vec::new();
     let mut labels = Vec::new();
@@ -91,14 +92,20 @@ async fn fetch_choices(c: &mut Conn, name: &str, key: &str) -> Result<(Vec<Strin
                 limit: None,
             })
             .await?;
+        anyhow::ensure!(
+            v["truncated"].as_bool() != Some(true),
+            "component_choices {name}/{key}: an entry exceeds the page \
+             budget and was truncated — refusing to reinject a partial \
+             choice set"
+        );
         choices.extend(strs_of(&v["choices"]));
         labels.extend(strs_of(&v["choice_labels"]));
         offset = v["next_offset"].as_u64();
         if offset.is_none() {
-            break;
+            return Ok((choices, labels));
         }
     }
-    Ok((choices, labels))
+    anyhow::bail!("component_choices {name}/{key}: more than 100 pages — refusing partial choice set")
 }
 
 fn strs_of(v: &Value) -> Vec<String> {

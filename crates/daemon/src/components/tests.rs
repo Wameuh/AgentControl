@@ -334,4 +334,11 @@ fn page_str_lists_entree_geante_bornee() {
     assert!(s.len() < 44 * 1024, "page {} o", s.len());
     assert_eq!(page["total"], 2);
     assert!(page["choices"][0].as_str().unwrap().ends_with('…'));
+    // Marqueur exploitable : les clients qui réinjectent ces choix
+    // (acctl comp edit, UI) refusent le round-trip plutôt que de
+    // persister une valeur amputée (#465 revue).
+    assert_eq!(page["truncated"], json!(true));
+    // Page saine : pas de marqueur.
+    let clean = page_str_lists(&json!(["a", "b"]), &json!([]), None, None);
+    assert!(clean.get("truncated").is_none());
 }

@@ -82,6 +82,9 @@ export function ensureCatalog(conn: string, agent: string, onReady?: () => void)
       all.push(...(r?.models ?? []));
       offset = r?.next_offset ?? undefined;
       if (offset == null) break;
+      // Fin non atteinte après 100 pages : erreur explicite plutôt
+      // qu'un catalogue silencieusement partiel (#465 revue).
+      if (i === 99) throw new Error("model_catalog: more than 100 pages");
     }
     const map: CatalogMap = {};
     for (const m of all) map[m.value] = m;

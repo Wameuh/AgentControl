@@ -1736,6 +1736,11 @@ fn page_str_lists(
     let mut out_l = Vec::new();
     let mut bytes = 0usize;
     let mut end = start;
+    // Une entrée indivisible a été tronquée : le marqueur `truncated`
+    // de la page l'expose — les clients qui réinjectent ces choix
+    // dans une spec (acctl comp edit) refusent le round-trip plutôt
+    // que de persister une valeur amputée (#465 revue).
+    let mut truncated = false;
     while end < arr.len() && (end - start) < maxn as usize {
         let sz = str_list_cost(&arr[end]) + labs.get(end).map(str_list_cost).unwrap_or(0) + 8;
         if end > start && bytes + sz > PAGE_BYTES {
@@ -1753,6 +1758,7 @@ fn page_str_lists(
             out_c.push(c);
             out_l.push(l);
             end += 1;
+            truncated = true;
             continue;
         }
         bytes += sz;
@@ -1761,12 +1767,16 @@ fn page_str_lists(
         end += 1;
     }
     let next = (end < arr.len()).then_some(end as u64);
-    json!({
+    let mut page = json!({
         "choices": out_c,
         "choice_labels": out_l,
         "next_offset": next,
         "total": total,
-    })
+    });
+    if truncated {
+        page["truncated"] = json!(true);
+    }
+    page
 }
 
 /// Coût sérialisé d'une entrée de liste de chaînes — mesure exacte
