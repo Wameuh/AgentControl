@@ -23,7 +23,8 @@ status** — no sub-tasks, no descriptions, no nesting.
 - **at most one `in_progress` step** at a time — when you move on, mark
   the previous one `done` in the same `set`.
 - Mark `abandoned` rather than **deleting** an obsolete step — the
-  history of what was attempted stays visible.
+  history of what was attempted stays visible within the current
+  request (a new request replaces the whole list anyway).
 - Short names (a label, not a sentence — ~200 chars max, truncated
   beyond).
 
