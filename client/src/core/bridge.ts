@@ -130,9 +130,11 @@ async function webInvoke<T>(cmd: string, a: Record<string, unknown>): Promise<T>
       // Pas de client.log en web — le tampon UI tient lieu de log.
       return clientLog.tail(Number(a.n) || 200) as T;
     case "log_read":
-      // Même contrat que client_core::log_read (offset/data/size).
+      // Même contrat que client_core::log_read (offset/data/size) —
+      // scope ignoré : un seul flux en web. offset peut être une map
+      // {base: pos} côté « all » — jamais produit ici, garde défensive.
       return clientLog.read(
-        a.offset == null ? null : Number(a.offset),
+        typeof a.offset === "number" ? a.offset : null,
         Number(a.limit) || 0,
       ) as T;
     case "log_write":

@@ -87,6 +87,16 @@ impl client_core::SecretBox for KeystoreBox {
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
+    // Un fichier de log par instance (« client-<pid>-<ms>.log ») :
+    // les fenêtres multi-instances ne partagent plus client.log —
+    // rotation isolée, vue « self » propre au panneau Logs. À poser
+    // avant la première ligne écrite (writer paresseux mais unique).
+    // Le ms évite la confusion si l'OS réutilise le pid.
+    client_core::init_log_base(&format!(
+        "client-{}-{}",
+        std::process::id(),
+        client_core::unix_ms()
+    ));
     // Workaround WebKitGTK : webview blanche/noire après unfocus ou au boot
     // (compositing GPU — bug connu Tauri sur Linux/Wayland/Nvidia).
     #[cfg(not(target_os = "android"))]
@@ -197,6 +207,7 @@ pub fn run() {
             commands::system::mem_breakdown,
             commands::system::log_tail,
             commands::system::log_read,
+            commands::system::log_scopes,
             commands::system::log_write,
             commands::system::set_app_icon,
             commands::system::app_signing,
