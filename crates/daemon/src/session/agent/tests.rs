@@ -1480,9 +1480,7 @@ fn user_messages(dir: &Path) -> Vec<(String, bool)> {
         .unwrap()
         .iter()
         .filter_map(|e| match &e.kind {
-            EventKind::UserMessage { text, steer, .. } => {
-                Some((text.clone(), *steer))
-            }
+            EventKind::UserMessage { text, steer, .. } => Some((text.clone(), *steer)),
             _ => None,
         })
         .collect()
@@ -1705,7 +1703,10 @@ async fn steer_resets_text_dedup_anchor() {
     // sortie "Done" — identique à celle du tour 1 — doit être
     // journalisée elle aussi, pas dédupliquée.
     let ums = user_messages(&dir);
-    assert!(ums.iter().any(|(t, st)| t == "steer this" && *st), "{ums:?}");
+    assert!(
+        ums.iter().any(|(t, st)| t == "steer this" && *st),
+        "{ums:?}"
+    );
     assert_eq!(agent_done_count(&dir), 2);
     s.kill().await;
     let _ = std::fs::remove_dir_all(&dir);
@@ -1751,7 +1752,11 @@ async fn steer_interrupted_by_rebind_is_dropped() {
     s.journal.reset(&dir).unwrap();
     tokio::time::sleep(std::time::Duration::from_millis(500)).await;
     assert!(s.steer_pending_snapshot().is_empty());
-    assert!(!s.queue_snapshot_flagged().0.iter().any(|t| t == "steer this"));
+    assert!(!s
+        .queue_snapshot_flagged()
+        .0
+        .iter()
+        .any(|t| t == "steer this"));
     assert!(user_messages(&dir).is_empty());
     let _ = std::fs::remove_dir_all(&dir);
 }

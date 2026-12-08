@@ -537,8 +537,7 @@ impl Session {
                         // le pop du runner est déjà passé, son propre
                         // relais livrera — drain explicite seulement
                         // quand la file était vide.
-                        let already =
-                            s.enqueue_prompt(&text, false, PromptSrc::User);
+                        let already = s.enqueue_prompt(&text, false, PromptSrc::User);
                         if !already {
                             s.drain_queue().await;
                         }
@@ -1253,12 +1252,7 @@ impl Session {
     ///   ci-dessus a filtré) ;
     /// - jamais parti ou Err : remise en file comme un refus —
     ///   sysline honnête, jamais de perte.
-    async fn resolve_superseded_steer(
-        &self,
-        text: &str,
-        res: Option<Result<Value>>,
-        gen: u64,
-    ) {
+    async fn resolve_superseded_steer(&self, text: &str, res: Option<Result<Value>>, gen: u64) {
         self.steer_flight_end(text);
         if self.context_reset_since(gen) {
             return;
