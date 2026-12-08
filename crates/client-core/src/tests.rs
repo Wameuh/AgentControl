@@ -263,7 +263,8 @@ fn scoped_bases_tail_and_merge() {
     assert_eq!(r2["data"].as_str().unwrap().trim(), l4);
     // Les offsets des autres bases n'ont pas bougé.
     assert_eq!(
-        r2["offset"]["client-100-1000"], r["offset"]["client-100-1000"]
+        r2["offset"]["client-100-1000"],
+        r["offset"]["client-100-1000"]
     );
 }
 

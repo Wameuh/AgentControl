@@ -237,9 +237,7 @@ pub fn log_path() -> PathBuf {
 }
 
 fn logfile() -> &'static std::sync::Mutex<LogWriter> {
-    LOGFILE.get_or_init(|| {
-        std::sync::Mutex::new(LogWriter::open_as(log_path(), &log_base()))
-    })
+    LOGFILE.get_or_init(|| std::sync::Mutex::new(LogWriter::open_as(log_path(), &log_base())))
 }
 
 /// Ajoute une ligne de log (horodatée + niveau + file:line de l'appelant)
@@ -490,12 +488,7 @@ pub fn log_tail(n: usize, scope: Option<&str>) -> String {
 /// d'écriture est retenue pour le poll suivant. La rotation peut
 /// théoriquement rendre un offset périmé valide par coïncidence de
 /// taille — fenêtre d'un poll, cosmétique.
-fn read_base(
-    dir: &Path,
-    base: &str,
-    offset: Option<u64>,
-    limit: u64,
-) -> serde_json::Value {
+fn read_base(dir: &Path, base: &str, offset: Option<u64>, limit: u64) -> serde_json::Value {
     use std::io::{Read, Seek, SeekFrom};
     let path = dir.join(format!("{base}.log"));
     let empty = || serde_json::json!({ "offset": 0, "data": "", "size": 0 });
@@ -642,17 +635,15 @@ fn prune_instance_logs_in(dir: &Path, live: &[String], keep: usize) {
     // Regroupe les segments par base : « x.log » et « x.log.N » → base x.
     let mut groups: std::collections::BTreeMap<String, Vec<PathBuf>> =
         std::collections::BTreeMap::new();
-    let Ok(rd) = std::fs::read_dir(dir) else { return };
+    let Ok(rd) = std::fs::read_dir(dir) else {
+        return;
+    };
     for ent in rd.flatten() {
         let name = ent.file_name();
         let Some(name) = name.to_str() else { continue };
         // Retire le suffixe de segment « .<chiffres> » s'il existe.
         let base_with_ext = match name.rsplit_once('.') {
-            Some((stem, suf))
-                if !suf.is_empty() && suf.bytes().all(|b| b.is_ascii_digit()) =>
-            {
-                stem
-            }
+            Some((stem, suf)) if !suf.is_empty() && suf.bytes().all(|b| b.is_ascii_digit()) => stem,
             _ => name,
         };
         let Some(base) = base_with_ext.strip_suffix(".log") else {
