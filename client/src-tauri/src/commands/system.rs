@@ -366,17 +366,32 @@ pub(crate) async fn mem_breakdown(state: State<'_, AppState>) -> Result<Value, S
     Ok(json!({ "procs": procs }))
 }
 
-/// Les N dernières lignes du log client.
+/// Les N dernières lignes du log client — `scope` : absent/"self" =
+/// cette instance, "all" = toutes les bases fusionnées, ou une base
+/// `client-<pid>-<ms>` explicite (sélecteur du panneau Logs).
 #[tauri::command]
-pub(crate) fn log_tail(n: Option<usize>) -> String {
-    client_core::log_tail(n.unwrap_or(200))
+pub(crate) fn log_tail(n: Option<usize>, scope: Option<String>) -> String {
+    client_core::log_tail(n.unwrap_or(200), scope.as_deref())
 }
 
-/// Tranche incrémentale de client.log pour le suiveur live du panneau
-/// logs : {offset, data, size} — offset absent/invalide → dernière page.
+/// Tranche incrémentale des logs pour le suiveur live du panneau Logs :
+/// {offset, data, size} — scope "self"/absent → fichier de cette
+/// instance ; "all" → offset = map {base: pos} fusionnée ; base
+/// explicite → ce flux. offset absent/invalide → dernière page.
 #[tauri::command]
-pub(crate) fn log_read(offset: Option<u64>, limit: Option<u64>) -> Value {
-    client_core::log_read(offset, limit)
+pub(crate) fn log_read(
+    offset: Option<Value>,
+    limit: Option<u64>,
+    scope: Option<String>,
+) -> Value {
+    client_core::log_read(offset, limit, scope.as_deref())
+}
+
+/// Instances à scope de log : cette instance (self) puis les autres
+/// vivantes avec flux dédié — alimente le sélecteur du panneau Logs.
+#[tauri::command]
+pub(crate) fn log_scopes(state: State<'_, AppState>) -> Vec<Value> {
+    crate::instance::log_scopes(state.cli_conn.as_deref())
 }
 
 /// Écrit une ligne dans client.log depuis le frontend (erreurs UI,

@@ -1,14 +1,16 @@
 // ---------------------------------------------------------------------------
 // Panneau « Logs » live : overlay plein #chat (même mécanisme que
 // settings-view/conn-view/components-view — inert + nav + Échap). Deux
-// onglets — Client (client.log local : Tauri `log_read`, tampon UI en
-// web) et Démon (`daemon_log_tail` du démon de la connexion choisie,
-// offset + nom de fichier → suit la rotation quotidienne). Poll ~1,5 s
-// tant que le panneau est ouvert et non en pause ; auto-scroll en bas
-// sauf si l'utilisateur a remonté lire ; filtre niveau + pause.
+// onglets — Client (logs locaux : un fichier par instance desktop,
+// scope « self » par défaut + sélecteur instance/toutes ; Tauri
+// `log_read`, tampon UI en web) et Démon (`daemon_log_tail` du démon
+// de la connexion choisie, offset + nom de fichier → suit la rotation
+// quotidienne). Poll ~1,5 s tant que le panneau est ouvert et non en
+// pause ; auto-scroll en bas sauf si l'utilisateur a remonté lire ;
+// filtre niveau + pause.
 // ---------------------------------------------------------------------------
 
-import { invoke } from "../core/bridge";
+import { invoke, isWeb } from "../core/bridge";
 import { isAndroid } from "../core/chrome";
 import { $, esc, logUi } from "../core/dom";
 import { logLineLevel, logRank } from "../core/logview";
@@ -30,13 +32,29 @@ const apiConn = (c: string) => (c === "default" ? undefined : c);
 
 type Tab = "client" | "daemon";
 
+/** Offset du protocole log_read : position octet pour un scope simple,
+ *  map {base: pos} pour « all » (chaque fichier avance seul). */
+type LogOffset = number | Record<string, number> | null;
+
+/** Entrée du sélecteur de scope (commande Tauri `log_scopes`) :
+ *  `log` = base client-<pid>-<ms> du fichier dédié, `self` marque
+ *  l'instance courante. */
+interface LogScope {
+  pid?: number;
+  conn?: string | null;
+  version?: string;
+  started_ms?: number;
+  log?: string;
+  self?: boolean;
+}
+
 /** État du flux suivi d'un onglet : offset opaque du protocole + lignes
  *  brutes conservées + compte de lignes déjà reflétées dans le DOM. */
 interface Tail {
   /** daemon : nom du fichier courant (rotation → reset côté démon). */
   file: string;
   /** null = prochain appel = dernière page (ouverture/onglet switch). */
-  offset: number | null;
+  offset: LogOffset;
   lines: string[];
   rendered: number;
   /** Vrai après le 1er fetch réussi de CE flux — distingue « (vide) »
@@ -62,6 +80,10 @@ export class LogsPanel {
   private pollTimer: ReturnType<typeof setInterval> | undefined;
   private pollBusy = false;
   private tails: Record<Tab, Tail> = { client: freshTail(), daemon: freshTail() };
+  /** Scope du flux client : "self" (défaut — cette instance), "all"
+   *  (toutes les bases fusionnées) ou une base `client-<pid>-<ms>`. */
+  private clientScope = "self";
+  private scopes: LogScope[] = [];
 
   bind(conns: ConnectionManager) {
     this.conns = conns;
@@ -104,6 +126,7 @@ export class LogsPanel {
     this.paused = false;
     this.syncPauseBtn();
     this.fillConnSelect();
+    void this.refreshScopes();
     this.setTab(tab ?? this.tab);
     this.pollTimer = setInterval(() => void this.tick(), POLL_MS);
   }
@@ -145,16 +168,102 @@ export class LogsPanel {
     this.tab = t;
     $("logs-tab-client").classList.toggle("on", t === "client");
     $("logs-tab-daemon").classList.toggle("on", t === "daemon");
-    // Le sélecteur de connexion ne sert qu'à l'onglet Démon.
+    // Le sélecteur de connexion ne sert qu'à l'onglet Démon ; le
+    // sélecteur de scope, qu'à l'onglet Client — et pas en web où il
+    // n'y a qu'un seul flux (tampon UI).
     const sel = $("logs-conn") as HTMLSelectElement;
     sel.hidden = t !== "daemon";
+    const scopeSel = $("logs-scope") as HTMLSelectElement;
+    scopeSel.hidden = t !== "client" || isWeb;
+    $("logs-scope-note").hidden = t !== "client" || isWeb;
     if (t === "daemon") {
       this.syncDaemonNote();
     } else {
       $("logs-daemon-note").hidden = true;
+      if (t === "client") this.syncScopeNote();
     }
     this.renderAll();
     void this.tick(); // premier fetch immédiat à l'ouverture de l'onglet
+  }
+
+  // -------------------------------------------------------------------
+  // Scope du flux client (par instance / toutes)
+  // -------------------------------------------------------------------
+
+  /** Instances à scope de log — this en tête, puis les autres
+   *  vivantes avec flux dédié. Échec → liste vide, le scope reste
+   *  « self » et tout continue de marcher. */
+  private async refreshScopes() {
+    if (isWeb) return;
+    try {
+      this.scopes = await invoke<LogScope[]>("log_scopes");
+    } catch (e) {
+      logUi("debug", `log_scopes: ${e}`);
+      return;
+    }
+    this.fillScopeSelect();
+    this.syncScopeNote();
+  }
+
+  private scopeInfo(): LogScope | undefined {
+    return this.scopes.find((s) =>
+      this.clientScope === "self" ? s.self : s.log === this.clientScope,
+    );
+  }
+
+  /** Options : « self » (cette instance), chaque autre instance
+   *  vivante, « all ». Un scope disparu de la liste (instance
+   *  fermée) retombe sur self. */
+  private fillScopeSelect() {
+    const sel = $("logs-scope") as HTMLSelectElement;
+    const me = this.scopes.find((s) => s.self);
+    sel.innerHTML = "";
+    const mk = (value: string, text: string, title = text) => {
+      const o = document.createElement("option");
+      o.value = value;
+      o.textContent = text;
+      o.title = title;
+      sel.appendChild(o);
+    };
+    mk(
+      "self",
+      `${t("logs_scope_self")}${me?.pid ? ` · pid ${me.pid}` : ""}`,
+      this.scopeDesc(me),
+    );
+    for (const s of this.scopes) {
+      if (s.self || !s.log) continue;
+      mk(s.log, `pid ${s.pid ?? "?"} · ${s.conn || "—"}`, this.scopeDesc(s));
+    }
+    mk("all", t("logs_scope_all"), t("logs_scope_all_desc"));
+    if (![...sel.options].some((o) => o.value === this.clientScope)) {
+      this.clientScope = "self";
+      this.tails.client = freshTail();
+    }
+    sel.value = this.clientScope;
+  }
+
+  /** Libellé complet d'un scope : pid + connexion + version. */
+  private scopeDesc(s?: LogScope): string {
+    if (!s) return "";
+    return `pid ${s.pid ?? "?"} · ${s.conn || "—"} · v${s.version || "?"}`;
+  }
+
+  /** Note sous la barre : le scope actif en clair (défaut = cette
+   *  instance, jamais le fichier partagé fourre-tout). */
+  private syncScopeNote() {
+    const note = $("logs-scope-note");
+    if (this.clientScope === "all") {
+      note.textContent = t("logs_scope_all_desc");
+      return;
+    }
+    const s = this.scopeInfo();
+    note.textContent = s?.self
+      ? t("logs_scope_self_desc", {
+          pid: s.pid ?? "?",
+          conn: s.conn || "—",
+          v: s.version || "?",
+        })
+      : this.scopeDesc(s);
   }
 
   /** Sélecteur de connexion pour l'onglet Démon — une entrée par conn
@@ -210,15 +319,21 @@ export class LogsPanel {
   }
 
   /** client.log : Tauri `log_read` (offset octet, rotation gérée côté
-   *  client-core) ; web : le même contrat servi par le tampon UI. */
+   *  client-core) ; web : le même contrat servi par le tampon UI.
+   *  `scope` isole le flux : self = cette instance, all = toutes les
+   *  bases, base = une instance précise. */
   private async fetchClient() {
     const st = this.tails.client;
     try {
       const r = await invoke<{
-        offset: number;
+        offset: LogOffset;
         data: string;
         size: number;
-      }>("log_read", { offset: st.offset, limit: PAGE });
+      }>("log_read", {
+        offset: st.offset,
+        limit: PAGE,
+        scope: this.clientScope,
+      });
       st.offset = r.offset;
       this.appendData(st, r.data);
       if (this.tails[this.tab] === st) st.loaded = true;
@@ -391,6 +506,15 @@ export class LogsPanel {
       // fichier) : offset/file repartent à zéro.
       this.tails.daemon = freshTail();
       this.syncDaemonNote();
+      this.renderAll();
+      void this.tick();
+    };
+    ($("logs-scope") as HTMLSelectElement).onchange = (e) => {
+      // Changement de scope → flux frais : les offsets d'un scope ne
+      // veulent rien dire dans un autre (single = octet, all = map).
+      this.clientScope = (e.target as HTMLSelectElement).value;
+      this.tails.client = freshTail();
+      this.syncScopeNote();
       this.renderAll();
       void this.tick();
     };

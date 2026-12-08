@@ -177,7 +177,7 @@ fn rotation_shifts_and_bounds() {
     let log = d.join("client.log");
     for i in 0..5 {
         std::fs::write(&log, format!("gen {i}\n")).unwrap();
-        rotate_logs(&d, 3);
+        rotate_logs(&d, "client", 3);
     }
     // .1/.2/.3 existent, .4 a été supprimé → contenu borné
     assert_eq!(
@@ -194,7 +194,7 @@ fn rotation_shifts_and_bounds() {
 #[test]
 fn writer_rotates_at_max() {
     let d = tmpdir("wmax");
-    let mut w = LogWriter::open(d.clone());
+    let mut w = LogWriter::open_as(d.clone(), "client");
     let line = "x".repeat(1024);
     // ~1.5 MiB → doit déclencher une rotation
     for _ in 0..1500 {
@@ -206,6 +206,111 @@ fn writer_rotates_at_max() {
     w.write_line("apres rotation");
     let tail = std::fs::read_to_string(d.join("client.log")).unwrap();
     assert!(tail.contains("apres rotation"));
+}
+
+// --- logs par scope : bases isolées, fusion « all », rétention ----------
+
+#[test]
+fn scoped_bases_tail_and_merge() {
+    let d = tmpdir("scope");
+    let l1 = "[2026-01-01T00:00:01.000Z] [INFO] [pid 1] un";
+    let l2 = "[2026-01-01T00:00:02.000Z] [WARN] [pid 2] deux";
+    let l3 = "[2026-01-01T00:00:03.000Z] [INFO] [pid 1] trois";
+    std::fs::write(d.join("client-100-1000.log"), format!("{l1}\n{l3}\n")).unwrap();
+    std::fs::write(d.join("client-200-2000.log"), format!("{l2}\n")).unwrap();
+    std::fs::write(
+        d.join("client.log"),
+        "[2026-01-01T00:00:00.500Z] [INFO] [pid 9] legacy\n",
+    )
+    .unwrap();
+    // Segment de rotation : pas une base à part.
+    std::fs::write(d.join("client-100-1000.log.1"), "old\n").unwrap();
+
+    assert_eq!(
+        log_bases(&d),
+        ["client", "client-100-1000", "client-200-2000"]
+    );
+    // tail_backfill : le segment .1 complète le courant (comme avant).
+    assert_eq!(
+        tail_base(&d, "client-100-1000", 10),
+        vec!["old".to_string(), l1.to_string(), l3.to_string()]
+    );
+    assert_eq!(tail_base(&d, "client-200-2000", 10), vec![l2.to_string()]);
+
+    // « all » : lignes fusionnées par timestamp, offset = map par base.
+    let r = read_all(&d, None, 1 << 20);
+    let lines: Vec<&str> = r["data"].as_str().unwrap().lines().collect();
+    assert_eq!(lines.len(), 4);
+    assert!(lines[0].contains("legacy"));
+    assert!(lines[1].contains("un"));
+    assert!(lines[2].contains("deux"));
+    assert!(lines[3].contains("trois"));
+    let offs = r["offset"].as_object().unwrap();
+    for b in ["client", "client-100-1000", "client-200-2000"] {
+        assert!(offs.contains_key(b), "offset manquant pour {b}");
+    }
+
+    // Incrémental : une ligne ajoutée à une base → seul ce flux émet.
+    let l4 = "[2026-01-01T00:00:04.000Z] [INFO] [pid 2] quatre";
+    use std::io::Write;
+    let mut f = std::fs::OpenOptions::new()
+        .append(true)
+        .open(d.join("client-200-2000.log"))
+        .unwrap();
+    writeln!(f, "{l4}").unwrap();
+    drop(f);
+    let r2 = read_all(&d, Some(&r["offset"]), 1 << 20);
+    assert_eq!(r2["data"].as_str().unwrap().trim(), l4);
+    // Les offsets des autres bases n'ont pas bougé.
+    assert_eq!(
+        r2["offset"]["client-100-1000"], r["offset"]["client-100-1000"]
+    );
+}
+
+#[test]
+fn scope_validation_falls_back_to_self() {
+    // Injection de chemin / noms étrangers → jamais de fuite : self.
+    for bad in [
+        "../etc",
+        "client-../../x",
+        "client log",
+        "daemon",
+        "client-x", // pas une base d'instance stricte… reste lisible
+    ] {
+        let _ = log_scope(Some(bad)); // ne doit pas paniquer
+    }
+    assert!(matches!(log_scope(Some("../x")), LogScope::This));
+    assert!(matches!(log_scope(Some("all")), LogScope::All));
+    assert!(matches!(
+        log_scope(Some("client-1-2")),
+        LogScope::Base(b) if b == "client-1-2"
+    ));
+    assert!(matches!(log_scope(None), LogScope::This));
+}
+
+#[test]
+fn prune_keeps_live_and_recent_bases() {
+    let d = tmpdir("prune");
+    let w = |name: &str, content: &str| {
+        std::fs::write(d.join(name), content).unwrap();
+    };
+    w("client-1-100.log", "a\n");
+    w("client-1-100.log.1", "a0\n"); // segment : supprimé avec la base
+    w("client-2-200.log", "b\n"); // vivante
+    w("client-3-300.log", "c\n"); // morte, plus récente des deux mortes
+    w("client-4-400.log", "d\n"); // morte, la plus récente → gardée (keep=1)
+    w("client-x.log", "x\n"); // pas une base d'instance → intacte
+    w("client.log", "shared\n"); // partagé → intact
+
+    prune_instance_logs_in(&d, &["client-2-200".to_string()], 1);
+
+    assert!(!d.join("client-1-100.log").exists());
+    assert!(!d.join("client-1-100.log.1").exists());
+    assert!(!d.join("client-3-300.log").exists());
+    assert!(d.join("client-4-400.log").exists());
+    assert!(d.join("client-2-200.log").exists());
+    assert!(d.join("client-x.log").exists());
+    assert!(d.join("client.log").exists());
 }
 
 // --- dispatch_rx_line : parse paresseux + orphelins (item #367) -----------

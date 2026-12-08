@@ -790,6 +790,7 @@
                 <button type="button" id="logs-tab-daemon" class="comp-tab" role="tab" data-i18n="logs_tab_daemon">Daemon</button>
               </div>
               <span class="comp-sp"></span>
+              <select id="logs-scope" hidden data-i18n-title="logs_scope" title="Log scope"></select>
               <select id="logs-conn" hidden data-i18n-title="logs_conn" title="Daemon connection"></select>
               <select id="logs-level" class="log-level" data-i18n-title="log_level" title="Minimum level">
                 <option value="debug">DEBUG</option>
@@ -801,6 +802,7 @@
               <button type="button" id="logs-close" data-icon="close" data-i18n-title="close" title="Close"></button>
             </header>
             <div id="logs-body">
+              <div id="logs-scope-note" class="logs-note logs-scope-note" hidden></div>
               <div id="logs-daemon-note" class="logs-note" hidden data-i18n="logs_daemon_old">Daemon too old for live logs.</div>
               <pre id="logs-out" class="log-view logs-live"></pre>
             </div>

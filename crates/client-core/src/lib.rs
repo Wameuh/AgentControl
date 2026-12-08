@@ -23,15 +23,24 @@ type BoxedStream = Box<dyn AsyncRead + Unpin + Send>;
 type BoxedWriter = Box<dyn AsyncWrite + Unpin + Send>;
 
 // ---------------------------------------------------------------------------
-// Mini-log rotatif à niveaux : ~/.agentcontrol/logs/client.log (+ stderr).
+// Mini-log rotatif à niveaux : ~/.agentcontrol/logs/<base>.log (+ stderr).
 // Format : [horodatage ISO] [NIVEAU] fichier.rs:ligne message. Rotation à
-// 1 MiB → client.log.1 … client.log.3 (borné à ~4 MiB au total).
+// 1 MiB → <base>.log.1 … <base>.log.3 (borné à ~4 MiB par base).
 // Seuil via env `AGENTCONTROL_LOG=debug|info|warn|error`
 // (défaut : debug en build dev, info en release).
+//
+// Base « client » = fichier partagé historique (outils one-shot,
+// versions antérieures). Le client desktop appelle init_log_base() au
+// démarrage avec « client-<pid>-<ms> » : chaque instance multi-fenêtres
+// écrit son propre flux, rotation isolée — une instance bavarde
+// n'évince plus les lignes des autres. La vue « toutes » fusionne les
+// bases ; prune_instance_logs() borne la rétention des instances mortes.
 // ---------------------------------------------------------------------------
 
 const LOG_MAX_BYTES: u64 = 1 << 20; // 1 MiB
 const LOG_KEEP: usize = 3;
+/// Base du fichier partagé (historique + process sans init_log_base).
+const LOG_BASE_SHARED: &str = "client";
 
 /// Niveau de gravité d'une ligne de log — DEBUG < INFO < WARN < ERROR.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
@@ -81,20 +90,27 @@ fn min_level() -> Level {
 
 struct LogWriter {
     dir: PathBuf,
+    /// Base du fichier (« client » ou « client-<pid>-<ms> ») — sans
+    /// extension, les segments sont `<base>.log[.N]`.
+    base: String,
     /// Option pour fermer le handle pendant la rotation (rename d'un
     /// fichier ouvert échoue sous Windows).
     file: Option<std::fs::File>,
 }
 
 impl LogWriter {
-    fn open(dir: PathBuf) -> Self {
+    fn open_as(dir: PathBuf, base: &str) -> Self {
         let _ = std::fs::create_dir_all(&dir);
         let file = std::fs::OpenOptions::new()
             .create(true)
             .append(true)
-            .open(dir.join("client.log"))
+            .open(dir.join(format!("{base}.log")))
             .ok();
-        Self { dir, file }
+        Self {
+            dir,
+            base: base.to_string(),
+            file,
+        }
     }
 
     fn write_line(&mut self, line: &str) {
@@ -115,28 +131,83 @@ impl LogWriter {
 
     fn rotate(&mut self) {
         self.file = None; // ferme le handle avant les renommages
-        rotate_logs(&self.dir, LOG_KEEP);
+        rotate_logs(&self.dir, &self.base, LOG_KEEP);
         self.file = std::fs::OpenOptions::new()
             .create(true)
             .append(true)
-            .open(self.dir.join("client.log"))
+            .open(self.dir.join(format!("{}.log", self.base)))
             .ok();
     }
 }
 
-/// client.log → .1, .1 → .2, … au-delà de `keep` : supprimé.
-fn rotate_logs(dir: &Path, keep: usize) {
-    let _ = std::fs::remove_file(dir.join(format!("client.log.{keep}")));
+/// <base>.log → .1, .1 → .2, … au-delà de `keep` : supprimé.
+fn rotate_logs(dir: &Path, base: &str, keep: usize) {
+    let _ = std::fs::remove_file(dir.join(format!("{base}.log.{keep}")));
     for i in (1..keep).rev() {
-        let src = dir.join(format!("client.log.{i}"));
+        let src = dir.join(format!("{base}.log.{i}"));
         if src.exists() {
-            let _ = std::fs::rename(&src, dir.join(format!("client.log.{}", i + 1)));
+            let _ = std::fs::rename(&src, dir.join(format!("{base}.log.{}", i + 1)));
         }
     }
-    let cur = dir.join("client.log");
+    let cur = dir.join(format!("{base}.log"));
     if cur.exists() {
-        let _ = std::fs::rename(&cur, dir.join("client.log.1"));
+        let _ = std::fs::rename(&cur, dir.join(format!("{base}.log.1")));
     }
+}
+
+/// Base de log choisie par init_log_base — « client » par défaut.
+static LOG_NAME: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+
+/// Fixe la base du fichier de log de ce process (« client-<pid>-<ms> »
+/// côté client desktop). À appeler avant la première ligne écrite : le
+/// writer est paresseux mais unique (OnceLock). Caractères limités à
+/// [A-Za-z0-9._-] sans « .. » — toute valeur invalide est ignorée et le
+/// process reste sur le fichier partagé « client ».
+pub fn init_log_base(base: &str) {
+    let ok = !base.is_empty()
+        && base.len() <= 96
+        && !base.contains("..")
+        && base
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.'));
+    if ok {
+        let _ = LOG_NAME.set(base.to_string());
+    }
+}
+
+/// Base du fichier de log de ce process (celle du writer courant).
+pub fn log_base() -> String {
+    LOG_NAME
+        .get()
+        .cloned()
+        .unwrap_or_else(|| LOG_BASE_SHARED.to_string())
+}
+
+/// Vrai si `base` est une base d'instance desktop « client-<pid>-<ms> »
+/// (pid et ms numériques) — seule forme produite par le client Tauri.
+/// « client » (partagé) et les noms étrangers ne matchent pas.
+fn is_instance_base(base: &str) -> bool {
+    let Some(rest) = base.strip_prefix("client-") else {
+        return false;
+    };
+    let mut it = rest.split('-');
+    matches!(
+        (it.next(), it.next(), it.next()),
+        (Some(p), Some(m), None) if is_u64_str(p) && is_u64_str(m)
+    )
+}
+
+fn is_u64_str(s: &str) -> bool {
+    !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit())
+}
+
+/// Horodatage ms Unix — composante d'identité des instances
+/// (client-<pid>-<ms>) : le pid seul peut être réutilisé par l'OS.
+pub fn unix_ms() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_millis() as u64
 }
 
 static LOGFILE: std::sync::OnceLock<std::sync::Mutex<LogWriter>> = std::sync::OnceLock::new();
@@ -166,7 +237,9 @@ pub fn log_path() -> PathBuf {
 }
 
 fn logfile() -> &'static std::sync::Mutex<LogWriter> {
-    LOGFILE.get_or_init(|| std::sync::Mutex::new(LogWriter::open(log_path())))
+    LOGFILE.get_or_init(|| {
+        std::sync::Mutex::new(LogWriter::open_as(log_path(), &log_base()))
+    })
 }
 
 /// Ajoute une ligne de log (horodatée + niveau + file:line de l'appelant)
@@ -294,40 +367,137 @@ pub fn remove_connection(cfg: &serde_json::Value) {
     );
 }
 
-/// Les N dernières lignes du log (pour l'UI). Si le fichier courant est
-/// trop court (rotation récente), complète depuis client.log.1.
-pub fn log_tail(n: usize) -> String {
-    let dir = log_path();
-    let tail = |p: &std::path::Path, k: usize| -> Vec<String> {
+// ---------------------------------------------------------------------------
+// Lecture des logs par scope — `log_tail` / `log_read`.
+//
+// scope : absent/""/"self" → le fichier de CE process (base du writer) ;
+// "all" → fusion de tous les fichiers client*.log du dossier (partagé
+// « client » legacy + une base par instance desktop) ; toute autre
+// valeur = base explicite (« client-44123-1765… »), validée contre
+// l'injection de chemin. Scope inconnu → self : jamais de fuite
+// croisée par défaut.
+// ---------------------------------------------------------------------------
+
+/// Portée de lecture d'un log.
+enum LogScope {
+    /// Fichier de ce process (log_base()).
+    This,
+    /// Fusion de toutes les bases présentes.
+    All,
+    /// Une base nommée (validée).
+    Base(String),
+}
+
+fn log_scope(scope: Option<&str>) -> LogScope {
+    match scope.map(str::trim) {
+        None | Some("") | Some("self") => LogScope::This,
+        Some("all") => LogScope::All,
+        // Base explicite : mêmes bornes qu'init_log_base + préfixe
+        // « client » requis — toute valeur douteuse retombe sur self.
+        Some(s)
+            if !s.is_empty()
+                && s.len() <= 96
+                && !s.contains("..")
+                && s.chars()
+                    .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.'))
+                && (s == LOG_BASE_SHARED || s.starts_with("client-")) =>
+        {
+            LogScope::Base(s.to_string())
+        }
+        _ => LogScope::This,
+    }
+}
+
+/// Bases de logs présentes dans `dir` : « client » (partagé) + chaque
+/// « client-*.log » courant — les segments `.N` de rotation ne comptent
+/// pas (leurs lignes vivent dans la base parente).
+fn log_bases(dir: &Path) -> Vec<String> {
+    let mut out = Vec::new();
+    if let Ok(rd) = std::fs::read_dir(dir) {
+        for ent in rd.flatten() {
+            let name = ent.file_name();
+            let Some(name) = name.to_str() else { continue };
+            let Some(base) = name.strip_suffix(".log") else {
+                continue;
+            };
+            if base == LOG_BASE_SHARED || base.starts_with("client-") {
+                out.push(base.to_string());
+            }
+        }
+    }
+    out.sort();
+    out.dedup();
+    out
+}
+
+/// Clé de tri d'une ligne de log : le timestamp ISO entre crochets —
+/// format fixe, tri lexicographique = tri chronologique. Les lignes
+/// sans préfixe (continuité, foreign) se trient en tête.
+fn log_ts_key(line: &str) -> &str {
+    line.strip_prefix('[')
+        .and_then(|s| s.split(']').next())
+        .unwrap_or("")
+}
+
+/// Les N dernières lignes d'une base (fichier courant + `.1` si
+/// rotation récente), ordre chronologique. Le `.1` est PLUS ancien que
+/// le courant : la concaténation se fait côté « plus récent d'abord »
+/// puis l'ensemble est inversé — jamais l'inverse (l'ancien code
+/// affichait le segment rotaté après le courant).
+fn tail_base(dir: &Path, base: &str, n: usize) -> Vec<String> {
+    let tail = |p: &Path, k: usize| -> Vec<String> {
         std::fs::read_to_string(p)
             .map(|s| s.lines().rev().take(k).map(String::from).collect())
             .unwrap_or_default()
     };
-    let mut lines = tail(&dir.join("client.log"), n);
+    // Plus récent d'abord : courant puis .1.
+    let mut lines = tail(&dir.join(format!("{base}.log")), n);
     if lines.len() < n {
-        let mut older = tail(&dir.join("client.log.1"), n - lines.len());
-        older.extend(lines);
-        lines = older;
+        lines.extend(tail(&dir.join(format!("{base}.log.1")), n - lines.len()));
     }
+    lines.reverse();
+    lines
+}
+
+/// Les N dernières lignes du log (pour l'UI) — scope-aware.
+/// « self »/absent : cette instance ; « all » : toutes les bases
+/// fusionnées par timestamp ; base explicite : ce flux seul.
+pub fn log_tail(n: usize, scope: Option<&str>) -> String {
+    let dir = log_path();
+    let lines = match log_scope(scope) {
+        LogScope::This => tail_base(&dir, &log_base(), n),
+        LogScope::Base(b) => tail_base(&dir, &b, n),
+        LogScope::All => {
+            let mut all: Vec<String> = log_bases(&dir)
+                .iter()
+                .flat_map(|b| tail_base(&dir, b, n))
+                .collect();
+            all.sort_by(|a, b| log_ts_key(a).cmp(log_ts_key(b)));
+            all.split_off(all.len().saturating_sub(n))
+        }
+    };
     if lines.is_empty() {
         return "(no log)".into();
     }
-    lines.reverse();
     lines.join("\n")
 }
 
-/// Lecture incrémentale de client.log pour le suiveur live du panneau
-/// logs (commande Tauri `log_read`) : `{offset, data, size}`.
-/// `offset` = position octet dans client.log ; absent ou > taille
-/// (rotation 1 MiB → fichier recréé) → dernière page bornée `limit`
-/// (défaut 64 Kio, cap 256 Kio). Lignes complètes seulement : une
-/// ligne partielle en cours d'écriture est retenue pour le poll
-/// suivant. La rotation peut théoriquement rendre un offset périmé
-/// valide par coïncidence de taille — fenêtre d'un poll, cosmétique.
-pub fn log_read(offset: Option<u64>, limit: Option<u64>) -> serde_json::Value {
+/// Lecture incrémentale d'une base de log pour le suiveur live du
+/// panneau logs : `{offset, data, size}` avec offset = position octet
+/// dans `<base>.log` ; absent ou > taille (rotation → fichier recréé)
+/// → dernière page bornée `limit` (défaut 64 Kio, cap 256 Kio).
+/// Lignes complètes seulement : une ligne partielle en cours
+/// d'écriture est retenue pour le poll suivant. La rotation peut
+/// théoriquement rendre un offset périmé valide par coïncidence de
+/// taille — fenêtre d'un poll, cosmétique.
+fn read_base(
+    dir: &Path,
+    base: &str,
+    offset: Option<u64>,
+    limit: u64,
+) -> serde_json::Value {
     use std::io::{Read, Seek, SeekFrom};
-    let limit = limit.unwrap_or(64 * 1024).clamp(4 * 1024, 256 * 1024);
-    let path = log_path().join("client.log");
+    let path = dir.join(format!("{base}.log"));
     let empty = || serde_json::json!({ "offset": 0, "data": "", "size": 0 });
     let Ok(mut f) = std::fs::File::open(&path) else {
         return empty();
@@ -385,6 +555,134 @@ pub fn log_read(offset: Option<u64>, limit: Option<u64>) -> serde_json::Value {
         ),
     };
     serde_json::json!({ "offset": new_off, "data": data, "size": size })
+}
+
+/// Scope « all » : lecture par fichier puis fusion triée par
+/// timestamp. `offset` est une map {base: position} — chaque base
+/// avance indépendamment (rotations isolées). offset absent →
+/// dernière page par fichier ; map présente mais base nouvelle →
+/// reprise depuis 0 (son historique borné ≤ 1 MiB rattrape en
+/// quelques polls, rien n'est perdu silencieusement).
+fn read_all(dir: &Path, offset: Option<&serde_json::Value>, limit: u64) -> serde_json::Value {
+    let offs = offset.and_then(|v| v.as_object());
+    let mut offsets = serde_json::Map::new();
+    let mut size_total = 0u64;
+    // (clé tri, ordre d'arrivée, ligne) — tri stable : à timestamp
+    // égal, l'ordre des bases est conservé.
+    let mut rows: Vec<(String, usize, String)> = Vec::new();
+    for (seq, base) in log_bases(dir).iter().enumerate() {
+        let per = if offs.is_some() {
+            Some(
+                offs.and_then(|m| m.get(base))
+                    .and_then(|v| v.as_u64())
+                    .unwrap_or(0),
+            )
+        } else {
+            None
+        };
+        let r = read_base(dir, base, per, limit);
+        size_total += r["size"].as_u64().unwrap_or(0);
+        offsets.insert(base.clone(), r["offset"].clone());
+        if let Some(data) = r["data"].as_str() {
+            for line in data.lines() {
+                rows.push((log_ts_key(line).to_string(), seq, line.to_string()));
+            }
+        }
+    }
+    rows.sort_by(|a, b| a.0.cmp(&b.0).then(a.1.cmp(&b.1)));
+    let mut data = String::new();
+    for (_, _, line) in &rows {
+        data.push_str(line);
+        data.push('\n');
+    }
+    serde_json::json!({
+        "offset": serde_json::Value::Object(offsets),
+        "data": data,
+        "size": size_total,
+    })
+}
+
+/// Lecture incrémentale des logs pour le suiveur live du panneau logs
+/// (commande Tauri `log_read`), scope-aware — voir `log_scope`.
+/// `offset` : nombre pour un scope simple, objet {base: pos} pour « all ».
+pub fn log_read(
+    offset: Option<serde_json::Value>,
+    limit: Option<u64>,
+    scope: Option<&str>,
+) -> serde_json::Value {
+    let limit = limit.unwrap_or(64 * 1024).clamp(4 * 1024, 256 * 1024);
+    let dir = log_path();
+    match log_scope(scope) {
+        LogScope::All => read_all(&dir, offset.as_ref(), limit),
+        LogScope::This => {
+            let off = offset.as_ref().and_then(|v| v.as_u64());
+            read_base(&dir, &log_base(), off, limit)
+        }
+        LogScope::Base(b) => {
+            let off = offset.as_ref().and_then(|v| v.as_u64());
+            read_base(&dir, &b, off, limit)
+        }
+    }
+}
+
+/// Rétention des logs d'instances desktop (`client-<pid>-<ms>`).
+/// `live` = bases d'instances encore vivantes — jamais touchées.
+/// Les bases mortes sont triées par leur horodatage d'instance (le ms
+/// du nom — pas de course avec un pid réutilisé) et seules les `keep`
+/// plus récentes survivent, tous segments `.N` compris ; au-delà,
+/// suppression. `client.log*` (partagé) et les noms qui ne sont pas des
+/// bases d'instance strictes ne sont pas concernés. Appelé au boot de
+/// chaque instance — le pire cas disque reste borné :
+/// (live + keep) × ~4 Mio + partagé ~4 Mio.
+pub fn prune_instance_logs(live: &[String], keep: usize) {
+    prune_instance_logs_in(&log_path(), live, keep);
+}
+
+fn prune_instance_logs_in(dir: &Path, live: &[String], keep: usize) {
+    // Regroupe les segments par base : « x.log » et « x.log.N » → base x.
+    let mut groups: std::collections::BTreeMap<String, Vec<PathBuf>> =
+        std::collections::BTreeMap::new();
+    let Ok(rd) = std::fs::read_dir(dir) else { return };
+    for ent in rd.flatten() {
+        let name = ent.file_name();
+        let Some(name) = name.to_str() else { continue };
+        // Retire le suffixe de segment « .<chiffres> » s'il existe.
+        let base_with_ext = match name.rsplit_once('.') {
+            Some((stem, suf))
+                if !suf.is_empty() && suf.bytes().all(|b| b.is_ascii_digit()) =>
+            {
+                stem
+            }
+            _ => name,
+        };
+        let Some(base) = base_with_ext.strip_suffix(".log") else {
+            continue;
+        };
+        if is_instance_base(base) {
+            groups.entry(base.to_string()).or_default().push(ent.path());
+        }
+    }
+    // Bases mortes triées par ms d'instance décroissant.
+    let mut dead: Vec<(u64, String)> = groups
+        .keys()
+        .filter(|b| !live.iter().any(|l| l == *b))
+        .map(|b| {
+            let ms = b
+                .rsplit('-')
+                .next()
+                .and_then(|s| s.parse::<u64>().ok())
+                .unwrap_or(0);
+            (ms, b.clone())
+        })
+        .collect();
+    dead.sort_by(|a, b| b.0.cmp(&a.0));
+    for (_, base) in dead.into_iter().skip(keep) {
+        if let Some(files) = groups.remove(&base) {
+            for f in files {
+                let _ = std::fs::remove_file(f);
+            }
+        }
+    }
 }
 
 // ---------------------------------------------------------------------------
