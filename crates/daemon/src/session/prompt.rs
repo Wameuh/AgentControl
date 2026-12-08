@@ -524,6 +524,17 @@ impl Session {
             }
             return Ok(false); // un runner existe déjà
         }
+        // /compact en file derrière un steer encore en vol : busy a
+        // déjà retombé (file vide côté runner) mais active_prompts > 0
+        // — le drain attend la fin de TOUS les prompts avant de
+        // l'armer (#461). Même information « fin de tour ».
+        if is_compact_cmd(text) && self.active_prompts.load(Ordering::SeqCst) > 0 {
+            self.emit(EventKind::sys(
+                "compact_deferred",
+                serde_json::json!({}),
+                "compact requested — queued for end of turn",
+            ));
+        }
         self.spawn_drain();
         Ok(false)
     }
@@ -735,6 +746,21 @@ impl Session {
         }
     }
 
+    /// /compact en tête de file en attente de la fin de TOUS les
+    /// prompts en vol — `busy` ne couvre que le runner de file : un
+    /// steer concurrent peut survivre à la fin du tour principal
+    /// (`active_prompts` > 0) et l'agent ne compacte pas pendant
+    /// qu'il travaille (#461). Le drain s'arrête dessus en conservant
+    /// busy ; le prompt_rpc du dernier vol le relance.
+    fn compact_delivery_wait(&self) -> bool {
+        self.prompt_queue
+            .lock()
+            .unwrap()
+            .front()
+            .is_some_and(|(t, _)| is_compact_cmd(t))
+            && self.active_prompts.load(Ordering::SeqCst) > 0
+    }
+
     /// Le runner draine la file FIFO jusqu'à vide, puis libère `busy`
     /// (sous le lock de la file → un push concurrent reprendra le relais).
     /// Pendant une retenue compact il s'arrête sans libérer `busy` :
@@ -773,6 +799,13 @@ impl Session {
             }
             let (next, src) = {
                 let mut q = self.prompt_queue.lock().unwrap();
+                // /compact attend la fin de tous les prompts en vol
+                // (steers concurrents inclus — voir compact_delivery_wait).
+                if q.front().is_some_and(|(t, _)| is_compact_cmd(t))
+                    && self.active_prompts.load(Ordering::SeqCst) > 0
+                {
+                    break;
+                }
                 match q.pop_front() {
                     Some(t) => {
                         // Un second /compact AUTO en file relancerait
@@ -890,12 +923,14 @@ impl Session {
         // Fenêtre de sortie : un push arrivé pendant qu'on rendait le flag
         // (son spawn_drain a pu heurter le CAS et repartir sans livrer) —
         // relancer si des items livrables attendent. Les sorties sur
-        // retenue (compact, spawn en vol, agent mort) n'entrent pas ici :
-        // busy resté vrai, le relais appartient à end_compact ou au hook
-        // post-spawn.
+        // retenue (compact, spawn en vol, agent mort, /compact en attente
+        // de fin de tous les prompts en vol) n'entrent pas ici : busy
+        // resté vrai, le relais appartient à end_compact, au hook
+        // post-spawn ou au dernier prompt_rpc.
         if self.accepting_prompts()
             && self.compacting.lock().unwrap().is_none()
             && self.error_hold.lock().unwrap().is_none()
+            && !self.compact_delivery_wait()
             && !self.prompt_queue.lock().unwrap().is_empty()
         {
             self.spawn_drain();
@@ -955,6 +990,11 @@ impl Session {
                 // longtemps : un steer peut être le dernier à rendre
                 // la main, #183).
                 self.flush_pending_rename().await;
+                // Relais file : un /compact en tête attendait
+                // active_prompts == 0 (#461) — si le runner était
+                // sorti entre-temps, c'est maintenant qu'il peut
+                // partir. no-op tant qu'un runner vit (CAS).
+                self.spawn_drain();
             }
         } else {
             self.active_prompts.fetch_sub(1, Ordering::SeqCst);

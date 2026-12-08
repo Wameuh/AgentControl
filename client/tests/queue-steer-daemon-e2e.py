@@ -401,6 +401,53 @@ def main():
         st = c.result("session_info", session=sid).get("meta", {}).get("state")
         check("session idle après le refus de compact", ok, st)
 
+        # --- 2d. /compact attend la fin de TOUS les prompts en vol ---------
+        # `busy` ne couvre que le runner de file : un steer accepté peut
+        # survivre à la fin du tour principal (active_prompts > 0). Le
+        # drain ne doit pas livrer /compact tant que le steer vole —
+        # sinon on rejoue « Cannot compact while the agent is working. »
+        # et la demande est perdue (rejet soldé sans rejeu, #461).
+        set_mode("hold")
+        c.result("send", session=sid, text="main2d")       # tour retenu
+        ok = wait_for(lambda: c.result("session_info", session=sid)
+                      .get("meta", {}).get("state") == "working", 5)
+        check("tour main2d retenu (busy)", ok,
+              c.result("session_info", session=sid).get("meta", {}).get("state"))
+        c.result("send", session=sid, text="steer2d")      # en file
+        q = wait_for(lambda: c.result("queue_list", session=sid)["queue"]
+                     == ["steer2d"], 5)
+        check("steer2d en file", q,
+              str(c.result("queue_list", session=sid)["queue"]))
+        # Steer accepté et RETENU côté agent (mode hold) : il reste en
+        # vol après la fin du tour principal.
+        r = c.result("queue_steer", session=sid, index=0)
+        check("steer2d accepté → delivered=steer", r["delivered"] == "steer", str(r))
+        release()                     # tour principal finit — steer2d reste en vol
+        time.sleep(0.8)
+        # busy a retombé (file vide côté runner) mais active_prompts = 1 :
+        # /compact part en file et DOIT attendre la fin du steer.
+        n_cpt = prompts_count("/compact")
+        c.result("send", session=sid, text="/compact", steer=True)
+        q = wait_for(lambda: c.result("queue_list", session=sid)["queue"]
+                     == ["/compact"], 5)
+        check("/compact en file derrière le steer", q,
+              str(c.result("queue_list", session=sid)["queue"]))
+        time.sleep(0.6)
+        check("/compact PAS livré tant que le steer vole",
+              prompts_count("/compact") == n_cpt,
+              f"prompts={prompts_count('/compact')} attendu={n_cpt}")
+        release()                     # steer2d rend la main → relais drain
+        ok = wait_for(lambda: prompts_count("/compact") == n_cpt + 1, 5)
+        check("/compact livré après la fin du steer", ok,
+              f"prompts={prompts_count('/compact')}")
+        # La retenue est armée : finir proprement (signal agent + release).
+        say("compact done")
+        release()                     # tour /compact → end_turn
+        ok = wait_for(lambda: c.result("session_info", session=sid)
+                      .get("meta", {}).get("state") == "idle", 10)
+        st = c.result("session_info", session=sid).get("meta", {}).get("state")
+        check("session idle après compact 2d", ok, st)
+
         # --- 3. Compact hold --------------------------------------------------
         # La phase 2c a soldé file + retenue compact (rejet texte) —
         # re-stage un tour retenu pour remettre la session busy.
