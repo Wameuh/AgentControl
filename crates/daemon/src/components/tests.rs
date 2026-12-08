@@ -323,6 +323,40 @@ fn bound_item_final_borne_les_extras_internes() {
     assert_eq!(item["bounded_degraded"].as_bool(), Some(true), "{item}");
 }
 
+/// Revue #465 (2e tour) : la forme terminale recopiait `status`
+/// brut — `config_required` non borné (clés de params required)
+/// pouvait la faire échouer. `bound_status` borne la liste et
+/// préserve le total.
+#[test]
+fn bound_item_final_status_config_required_borne() {
+    let huge_status = json!({
+        "state": "stopped",
+        "config_required": (0..5000)
+            .map(|i| format!("param_{i}_{}", "k".repeat(300)))
+            .collect::<Vec<_>>(),
+        "version": "1.2.3",
+    });
+    let mut item = json!({
+        "name": "widget",
+        "kind": "process",
+        "status": huge_status,
+        "spec": {"params_schema": [{"name": "p", "kind": "enum",
+            "choices": ["x".repeat(100_000)]}]},
+    });
+    bound_item_final(&mut item);
+    let s = serde_json::to_string(&item).unwrap();
+    assert!(s.len() < INFO_BUDGET, "item terminal {} o", s.len());
+    assert_eq!(item["status"]["state"], "stopped");
+    assert_eq!(item["status"]["config_required_total"], 5000);
+    assert_eq!(
+        item["status"]["config_required"].as_array().unwrap().len(),
+        32
+    );
+    assert_eq!(item["status"]["config_required_truncated"], true);
+    assert_eq!(item["status"]["version"], "1.2.3");
+    assert_eq!(item["bounded_degraded"], true);
+}
+
 /// `page_str_lists` : une seule choice > budget est tronquée plutôt
 /// que de laisser la frame `component_choices` exploser (#465 revue).
 #[test]

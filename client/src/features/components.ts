@@ -1187,8 +1187,10 @@ export class ComponentsPanel {
    *  l'éditeur de spec complet. */
   private async openEditor(item?: ComponentItem, prefill?: ComponentSpec) {
     // Item allégé (proto ≥ COMPONENTS) : la spec se lit via
-    // component_info avant d'ouvrir le formulaire.
-    if (item && !item.spec) {
+    // component_info avant d'ouvrir le formulaire. Une fiche qui
+    // porte déjà `spec` mais des `choice_sets` non résolus (ex.
+    // post-install) passe aussi par ensureSpec (#465 revue).
+    if (item && (!item.spec || item.choice_sets)) {
       try {
         item = await this.ensureSpec(item);
       } catch (e) {

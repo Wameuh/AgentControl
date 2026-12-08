@@ -1650,15 +1650,24 @@ fn bound_item_with_set_key(item: &mut Value, set_key: &HashMap<String, String>) 
             }
             *item = fit;
         }
-        // Forme terminale volontairement minimale, garantie sous le
-        // cap même si clés/tableaux non bornés ont survécu : nom,
-        // état et métadonnées courtes + marqueur.
+        // Forme terminale volontairement minimale : nom borné,
+        // `status` passé par `bound_status` (config_required est une
+        // liste non bornée — la conserver brute pouvait faire
+        // échouer ce repli, #465 revue), métadonnées courtes +
+        // marqueur.
         None => {
             let o = item.as_object().cloned().unwrap_or_default();
             let mut m = serde_json::Map::new();
             for k in ["name", "kind", "autostart", "status", "source", "catalog"] {
                 if let Some(v) = o.get(k) {
-                    m.insert(k.into(), v.clone());
+                    let v = match (k, v) {
+                        ("name", Value::String(s)) => {
+                            json!(crate::jsonutil::json_budget_truncate(s, 256))
+                        }
+                        ("status", st) => bound_status(st),
+                        (_, v) => v.clone(),
+                    };
+                    m.insert(k.into(), v);
                 }
             }
             if let Some(Value::String(d)) = o.get("description") {
@@ -1668,7 +1677,32 @@ fn bound_item_with_set_key(item: &mut Value, set_key: &HashMap<String, String>) 
                 );
             }
             m.insert("bounded_degraded".into(), json!(true));
-            *item = Value::Object(m);
+            let mut it = Value::Object(m);
+            // Garantie finale : une structure `status` inattendue ne
+            // doit jamais faire échouer ce dernier recours — on ne
+            // garde alors que nom + état.
+            if serde_json::to_string(&it)
+                .map(|s| s.len())
+                .unwrap_or(usize::MAX)
+                > INFO_BUDGET
+            {
+                let mut m2 = serde_json::Map::new();
+                if let Some(Value::String(n)) = o.get("name") {
+                    m2.insert(
+                        "name".into(),
+                        json!(crate::jsonutil::json_budget_truncate(n, 256)),
+                    );
+                }
+                if let Some(st) = o.get("status") {
+                    m2.insert(
+                        "status".into(),
+                        json!({ "state": st.get("state").cloned().unwrap_or(Value::Null) }),
+                    );
+                }
+                m2.insert("bounded_degraded".into(), json!(true));
+                it = Value::Object(m2);
+            }
+            *item = it;
         }
     }
 }
@@ -1681,6 +1715,48 @@ fn mark_degraded(item: &mut Value) {
     if let Some(o) = item.as_object_mut() {
         o.insert("bounded_degraded".into(), json!(true));
     }
+}
+
+/// `status` borné pour la forme terminale de `component_info` :
+/// `config_required` est la seule liste non bornée (clés de params
+/// required, longueur et nombre libres) — on n'en garde que 32
+/// entrées de ≤128 o + le total, avec marqueur de troncature ; les
+/// autres champs passent par `cap_json_strings` (revue #465).
+fn bound_status(v: &Value) -> Value {
+    let Value::Object(o) = v else {
+        return match v {
+            Value::String(s) => json!(crate::jsonutil::json_budget_truncate(s, 64)),
+            other => other.clone(),
+        };
+    };
+    let mut m = serde_json::Map::new();
+    for (k, x) in o {
+        if k == "config_required" {
+            if let Some(a) = x.as_array() {
+                let kept: Vec<Value> = a
+                    .iter()
+                    .take(32)
+                    .map(|e| match e {
+                        Value::String(s) => {
+                            json!(crate::jsonutil::json_budget_truncate(s, 128))
+                        }
+                        other => other.clone(),
+                    })
+                    .collect();
+                m.insert("config_required".into(), Value::Array(kept));
+                m.insert("config_required_total".into(), json!(a.len()));
+                if a.len() > 32 {
+                    m.insert("config_required_truncated".into(), json!(true));
+                }
+            }
+            continue;
+        }
+        let mut x = x.clone();
+        let mut _tr = false;
+        crate::jsonutil::cap_json_strings(&mut x, 512, &[], &mut _tr);
+        m.insert(k.clone(), x);
+    }
+    Value::Object(m)
 }
 
 /// Remplace les `choice_sets` de plus de `threshold` octets

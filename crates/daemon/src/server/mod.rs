@@ -156,7 +156,10 @@ const LEGACY_FRAME_BYTES: usize = WRITE_QUEUE_BYTES;
 // - `model_catalog` : paginé offset/limit → next_offset/total
 //   (page_catalog, budget 44 Kio) ;
 // - `model_costs` : déjà paginé (#429) ;
-// - `list_components` : déjà allégé (#429) ;
+// - `list_components` : forme allégée (#429) — linéaire en nombre de
+//   composants et champs `description`/`status.config_required`
+//   non bornés : un catalogue pathologique peut encore dépasser le
+//   cap (exception documentée, non paginée) ;
 // - `session_catalogs`/`session_info`/`list_sessions*`/`pr_list*` :
 //   catalogues élagués ou pagination curseur (#421/#429) ;
 // - `component_query`/`component_logs`/`daemon_log_tail`/`get_blob` :
@@ -170,7 +173,7 @@ const LEGACY_FRAME_BYTES: usize = WRITE_QUEUE_BYTES;
 //   bornés / listing borné (#415).
 // Les méthodes restantes sont des accusés bornés ou des mutations.
 // Proto < LITE : formes historiques (listes complètes) — le
-// plafond LEGACYFrame couvre les clients sans proto, la garde
+// plafond LEGACY_FRAME_BYTES couvre les clients sans proto, la garde
 // Outbox refuse borné au-delà pour les proto ≥ FRAME_CAP.
 /// Un flush qui ne s'écoule pas en 30 s = lien noir : la connexion meurt
 /// au lieu de rester zombie avec sa file qui gonfle.
