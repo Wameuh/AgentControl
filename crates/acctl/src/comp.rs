@@ -105,7 +105,9 @@ async fn fetch_choices(c: &mut Conn, name: &str, key: &str) -> Result<(Vec<Strin
             return Ok((choices, labels));
         }
     }
-    anyhow::bail!("component_choices {name}/{key}: more than 100 pages — refusing partial choice set")
+    anyhow::bail!(
+        "component_choices {name}/{key}: more than 100 pages — refusing partial choice set"
+    )
 }
 
 fn strs_of(v: &Value) -> Vec<String> {
