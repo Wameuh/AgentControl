@@ -1396,8 +1396,17 @@ impl Daemon {
         before_seq: Option<u64>,
         after_seq: Option<u64>,
         limit: u32,
+        proto: Option<u32>,
     ) -> Result<Value> {
         let s = self.get_session(&session).await?;
+        // Borne individuelle réservée aux clients déclarant le
+        // contrat (#465) : en dessous, les formes historiques sont
+        // servies telles quelles — un vieux pair sans proto garde le
+        // plafond legacy #421 et n'est pas surpris par des diffs
+        // externalisés/tronqués qu'il n'a pas demandé.
+        let cap = proto
+            .map(|p| p >= proto::CLIENT_PROTO_COMPONENTS_LITE)
+            .unwrap_or(false);
         // Lecture disque (seek + parse JSONL) hors de l'executor :
         // c'est LA requête de la chaîne connect→open côté client,
         // un journal à index vide la gèlerait sinon (item #227).
@@ -1410,11 +1419,16 @@ impl Daemon {
                     Some(a) => s2.journal.read_page_after(&s2.dir, a, limit as usize)?,
                     None => s2.journal.read_page(&s2.dir, before_seq, limit as usize)?,
                 };
-                // Borne individuelle AVANT la page : un seul event
-                // historique (vieux diff inline >100 Ko, journaux
-                // d'avant l'externalisation #302) suffisait à faire
-                // sauter la frame entière (#465).
-                let events = cap_events(&s2.dir, events);
+                // Borne individuelle AVANT la page (proto ≥ LITE
+                // seulement) : un seul event historique (vieux diff
+                // inline >100 Ko, journaux d'avant l'externalisation
+                // #302) suffisait à faire sauter la frame entière
+                // (#465).
+                let events = if cap {
+                    cap_events(&s2.dir, events)
+                } else {
+                    events
+                };
                 // Borne OCTETS en plus du count : des events journalisés
                 // avec de gros diffs/sorties (journaux d'avant
                 // l'externalisation, #302) produisaient une réponse hi de
@@ -2453,10 +2467,14 @@ fn externalize_event_diff(dir: &std::path::Path, ev: &mut proto::Event) {
         return;
     }
     // Blob déjà présent (event à moitié externalisé) : on ne
-    // re-sérialise pas, l'extrait suffit.
+    // re-sérialise pas, l'extrait suffit. `diff_size` existant = taille
+    // RÉELLE du diff complet — ne pas l'écraser par la longueur de
+    // l'extrait inline (#465 revue).
     if diff_blob.is_some() {
         *diff = Some(d.chars().take(EXCERPT_CHARS).collect());
-        *diff_size = Some(d.len() as u64);
+        if diff_size.is_none() {
+            *diff_size = Some(d.len() as u64);
+        }
         return;
     }
     let name = format!("ev{}-{}.diff", ev.seq, call_id);

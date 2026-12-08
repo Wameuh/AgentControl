@@ -1275,7 +1275,8 @@ async fn events_giant_inline_diff_bounded() {
         }};
     }
 
-    let (elen, ev) = call!(r#""req":"events","session":"s-ev""#);
+    // proto ≥ COMPONENTS_LITE : la borne individuelle s'applique.
+    let (elen, ev) = call!(r#""req":"events","session":"s-ev","client":{"kind":"t","proto":4}"#);
     assert_eq!(ev["ok"], true, "{ev}");
     assert!(
         elen <= proto::MAX_FRAME_BYTES + 64,
@@ -1322,7 +1323,7 @@ async fn events_giant_inline_diff_bounded() {
 
     // Relecture (2e page events) : write_blob_once n'empile pas de
     // doublon — taille blob stable.
-    let (_, ev2) = call!(r#""req":"events","session":"s-ev""#);
+    let (_, ev2) = call!(r#""req":"events","session":"s-ev","client":{"kind":"t","proto":4}"#);
     assert_eq!(ev2["ok"], true, "{ev2}");
     let (_, b2) = call!(&format!(
         r#""req":"get_blob","session":"s-ev","blob":"{blob}","offset":0,"limit":16"#
@@ -1339,6 +1340,49 @@ async fn events_giant_inline_diff_bounded() {
         .await
         .expect("serve_conn stuck")
         .expect("serve_conn task")
+        .unwrap();
+
+    // Régression compat (#465 revue) : un client SANS proto (vieux
+    // pair, plafond legacy 8 Mio #421) reçoit la forme historique —
+    // diff inline intégral, pas d'externalisation qu'il n'a pas
+    // demandée. La frame dépasse MAX_FRAME_BYTES sans erreur : le
+    // plafond legacy s'applique.
+    let (client2, server2) = tokio::io::duplex(4 * 1024 * 1024);
+    let mut serve2 = {
+        let d = Arc::clone(&d);
+        tokio::spawn(async move {
+            d.serve_conn(server2, "unix#evcap-legacy", None, super::conn_meta())
+                .await
+        })
+    };
+    let (rd2, mut wr2) = tokio::io::split(client2);
+    let mut rd2 = BufReader::new(rd2);
+    // before_seq=2 isole l'event géant (seq 1) — la page par défaut
+    // le couperait via bound_events_page (comportement #415 inchangé).
+    let (elen3, ev3) = rpc_call(
+        &mut rd2,
+        &mut wr2,
+        &mut serve2,
+        1,
+        r#""req":"events","session":"s-ev","before_seq":2"#,
+    )
+    .await;
+    assert_eq!(ev3["ok"], true, "{ev3}");
+    assert!(elen3 > proto::MAX_FRAME_BYTES, "legacy = {elen3} o");
+    let e0l = &ev3["result"]["events"].as_array().unwrap()[0];
+    assert_eq!(e0l["type"], "tool_call_update", "{e0l}");
+    assert!(e0l["diff_blob"].is_null(), "{e0l}");
+    assert_eq!(
+        e0l["diff"].as_str().unwrap(),
+        giant,
+        "diff legacy tronqué ?"
+    );
+    drop(wr2);
+    drop(rd2);
+    tokio::time::timeout(std::time::Duration::from_secs(5), serve2)
+        .await
+        .expect("serve_conn2 stuck")
+        .expect("serve_conn2 task")
         .unwrap();
 }
 

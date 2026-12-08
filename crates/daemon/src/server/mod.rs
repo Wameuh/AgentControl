@@ -1227,7 +1227,10 @@ impl Daemon {
                 before_seq,
                 after_seq,
                 limit,
-            } => self.h_events(session, before_seq, after_seq, limit).await,
+            } => {
+                self.h_events(session, before_seq, after_seq, limit, proto)
+                    .await
+            }
             ReqKind::SearchEvents {
                 session,
                 query,

@@ -53,7 +53,7 @@ course de taupe #302/#367/#415/#421/#429.
 | `list_native_sessions` | `bound_native_list` : troncature du plus grand tableau sous ~44 Kio (#429) |
 | `session_info` | Catalogues élidés proto ≥ 2 + `bound_catalogs` (#421) |
 | `session_catalogs` | `bound_catalogs` (#421) |
-| `events` | Page bornée `bound_events_page` (#415) + borne individuelle ~32 Kio par event (#465) : diff >8 Kio externalisé en blob `ev{seq}-{call}.diff` à la lecture (`write_blob_once` atomique), filet `fit_json_budget`, dernier recours event marqueur `error` — un journal historique à diff inline >100 Kio reste sous le cap |
+| `events` | Page bornée `bound_events_page` (#415) + borne individuelle ~32 Kio par event pour proto ≥ 4 (#465) : diff >8 Kio externalisé en blob `ev{seq}-{call}.diff` à la lecture (`write_blob_once` atomique), filet `fit_json_budget`, dernier recours event marqueur `error` — un journal historique à diff inline >100 Kio reste sous le cap. Proto < 4 : formes historiques (plafond legacy 8 Mio) |
 | `search_events` | `limit` clampé ≤200 + budget ~40 Kio de matches, curseur `next_before` (#429) |
 | `first_post` | Texte cappé 40 Kio sérialisés (#429) |
 | `pin/unpin/list_pinned` | `PINS_MAX` borné |
