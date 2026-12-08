@@ -484,6 +484,11 @@ export class ChatView {
     // Vue ancrée restaurée : la fenêtre peut ignorer la frontière de
     // cycle — tool-active reste suspendu jusqu'au retour au présent.
     this.renderer.setToolSuspended(c.hasMoreNewer);
+    // Le fragment peut porter des tool-active posés quand la session
+    // était vivante : resynchroniser tout de suite sur l'app.alive
+    // déduit de listMeta — session_info (plus tard, ou en échec)
+    // refera la passe sur l'état réel.
+    this.renderer.syncToolActivity();
     this.renderer.pendingToolUpdates = c.pendingToolUpdates;
     this.renderer.answered = c.answered;
     this.renderer.pending = c.pending;
