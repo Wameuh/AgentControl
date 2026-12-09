@@ -147,6 +147,19 @@ export function sysLineText(ev: AcEvent): string {
           })
         : T("sys_config_changed", { id, new: str(p, "new") });
     }
+    case "config_mismatch":
+      // #471 — la valeur demandée n'est pas celle rapportée par
+      // l'agent (clamp/fallback provider) : jamais de substitution
+      // silencieuse.
+      return T("sys_config_mismatch", {
+        id: str(p, "id"), want: str(p, "want"), got: str(p, "got"),
+      });
+    case "config_unverified":
+      // #471 — RPC réussi mais aucun compte-rendu pour prouver la
+      // valeur retenue : affichée, honnêtement non vérifiée.
+      return T("sys_config_unverified", {
+        id: str(p, "id"), want: str(p, "want"),
+      });
     // ---- codes paramétrés simples ----------------------------------------
     case "agent_init_retry":
       return T("sys_agent_init_retry", { err: str(p, "err") });
@@ -289,6 +302,8 @@ const NOTABLE = new Set([
   "catalogue_model",
   "advisor_set",
   "model_applied",
+  "config_mismatch",
+  "config_unverified",
   "session_asleep",
   "session_asleep_override",
   "queued_turn_end",

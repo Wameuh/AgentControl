@@ -294,8 +294,19 @@ impl Session {
         // déjà porter le compte-rendu post-application : config_gen
         // borne la fenêtre, son current_value « model » fait foi sur
         // la demande (même règle que la configOptions de réponse de
-        // session/set_config_option).
+        // session/set_config_option). `prior` = valeur connue avant le
+        // RPC : une annonce à l'identique et différente de la demande
+        // est ambiguë (annonce non liée ou clamp vers l'ancien) — elle
+        // ne fait pas foi, la vérification armée tranchera.
         let gen0 = self.config_gen.load(Ordering::SeqCst);
+        let prior = self
+            .meta
+            .lock()
+            .unwrap()
+            .config_options
+            .iter()
+            .find(|o| o.id == "model" || o.category == "model")
+            .map(|o| o.current_value.clone());
         match self
             .acp_request(
                 "session/set_model",
@@ -312,6 +323,7 @@ impl Session {
                         .iter()
                         .find(|o| o.id == "model" || o.category == "model")
                         .map(|o| o.current_value.clone())
+                        .filter(|g| g.as_str() == model || prior.as_deref() != Some(g.as_str()))
                 } else {
                     None
                 };
@@ -1033,6 +1045,24 @@ impl Session {
             .meta_snapshot()
             .native_session_id
             .context("no native session id")?;
+        // #471 — même borne que send_set_model : une config_option_update
+        // ingérée PENDANT le RPC porte déjà le compte-rendu dans
+        // meta.config_options (le handler remplace la liste). Sans
+        // configOptions dans la réponse, lire cette valeur évite que
+        // l'écriture optimiste ci-dessous n'écrase le rapporté. `prior`
+        // = valeur connue avant le RPC : une annonce à l'identique et
+        // différente de la demande est ambiguë (annonce non liée ou
+        // clamp vers l'ancien) — elle ne fait pas foi, la vérification
+        // armée tranchera.
+        let gen0 = self.config_gen.load(Ordering::SeqCst);
+        let prior = self
+            .meta
+            .lock()
+            .unwrap()
+            .config_options
+            .iter()
+            .find(|o| o.id == config_id || o.category == config_id)
+            .map(|o| o.current_value.clone());
         let resp = match self
             .acp_request(
                 "session/set_config_option",
@@ -1068,6 +1098,10 @@ impl Session {
                     .collect()
             })
             .unwrap_or_default();
+        // Fenêtre borée AVANT le fetch_add des configOptions de la
+        // réponse : `notified` ne voit que les annonces ingérées pendant
+        // le RPC (même règle que la configOptions de réponse).
+        let notified = self.config_gen.load(Ordering::SeqCst) != gen0;
         let has_fresh = !fresh.is_empty();
         if has_fresh {
             self.config_gen.fetch_add(1, Ordering::SeqCst);
@@ -1076,10 +1110,26 @@ impl Session {
         // configOptions, le `current_value` de CETTE clé est la valeur
         // réellement retenue (le RPC peut réussir tout en clamppant ou
         // substituant). Lu avant que `fresh` ne soit déplacé dans meta.
+        // Sinon, une config_option_update ingérée pendant le RPC fait
+        // foi à condition de rapporter une valeur nouvelle (≠ prior) ou
+        // la valeur demandée elle-même.
         let reported = fresh
             .iter()
             .find(|o| o.id == config_id || o.category == config_id)
-            .map(|o| o.current_value.clone());
+            .map(|o| o.current_value.clone())
+            .or_else(|| {
+                if !notified {
+                    return None;
+                }
+                self.meta
+                    .lock()
+                    .unwrap()
+                    .config_options
+                    .iter()
+                    .find(|o| o.id == config_id || o.category == config_id)
+                    .map(|o| o.current_value.clone())
+                    .filter(|g| g.as_str() == value || prior.as_deref() != Some(g.as_str()))
+            });
         // Valeur effective pour les champs canoniques meta : la
         // rapportée quand elle existe, la demandée sinon (optimiste —
         // `arm_config_verify` tranchera à la prochaine annonce ou
@@ -1093,7 +1143,9 @@ impl Session {
             let mut m = self.meta.lock().unwrap();
             if fresh.is_empty() {
                 if let Some(opt) = m.config_options.iter_mut().find(|o| o.id == config_id) {
-                    opt.current_value = value.into();
+                    // Valeur effective (rapportée si connue) — jamais
+                    // la demande quand l'agent a déjà rendu un compte-rendu.
+                    opt.current_value = effective.clone();
                 }
             } else {
                 for o in &fresh {
