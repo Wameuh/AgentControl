@@ -67,10 +67,12 @@ struct ErrorHold {
 }
 
 /// Vérification post-application d'une valeur de config (#471) :
-/// `want` = valeur demandée, `seq` = génération d'armement (un
+/// `want` = valeur demandée, `prior` = current_value connue avant la
+/// demande (None = option absente), `seq` = génération d'armement (un
 /// ré-armement sur la même clé invalide le timer de l'ancienne).
 struct ConfigVerify {
     want: String,
+    prior: Option<String>,
     seq: u64,
 }
 

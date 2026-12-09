@@ -61,8 +61,9 @@ Object.defineProperty(g, "document", {
   configurable: true,
 });
 
-const { sessionConfigParts, modelValueLabel, selOptionLabel, stripCatalogBadge } =
+const { sessionConfigParts, modelValueLabel, selOptionLabel, stripCatalogBadge, noteAppliedModel } =
   await import("../src/features/modelbar.ts");
+const { app } = await import("../src/core/state.ts");
 
 let fails = 0;
 const ok = (c, n) => {
@@ -217,6 +218,31 @@ ok(
 );
 eq(stripCatalogBadge("Fable 5.1 · catalogue"), "Fable 5.1", "badge catalogue retiré");
 eq(stripCatalogBadge("SWE-2.1"), "SWE-2.1", "sans badge : inchangé");
+
+// --- Cas 6 : noteAppliedModel propage la valeur effective (#471) -----
+// Sans read-back agent (ni configOptions ni notification), la réponse
+// RPC `{"model"|"value": applied}` est la SEULE vérité : la méta
+// cliente doit suivre la valeur appliquée — sinon le résumé garde la
+// valeur demandée indéfiniment (bloquant de la review).
+{
+  app.current = {
+    id: "s1", agent: "devin",
+    model: "swe-2-1-medium", // valeur demandée, affichée à tort
+    config_options: [
+      { id: "model", category: "model", currentValue: "swe-2-1-medium", options: [] },
+    ],
+  };
+  noteAppliedModel("default"); // clamp rapporté par le démon
+  eq(app.current.model, "default", "noteAppliedModel : meta.model = rapporté");
+  eq(
+    app.current.config_options[0].currentValue,
+    "default",
+    "noteAppliedModel : currentValue de l'option aligné",
+  );
+  noteAppliedModel(undefined);
+  eq(app.current.model, "default", "noteAppliedModel : undefined ignoré");
+  app.current = null;
+}
 
 if (fails) {
   console.log(`\n${fails} échec(s)`);

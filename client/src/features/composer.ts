@@ -13,7 +13,7 @@ import { isAndroid } from "../core/chrome";
 import { engineCaps, debugNoFs } from "../core/engine";
 import type { CmdInfo, SendMode } from "../core/types";
 import { t } from "../i18n";
-import { cmdDesc, cmdHint, cmdName, modelLabel } from "./modelbar";
+import { cmdDesc, cmdHint, cmdName, modelLabel, noteAppliedModel } from "./modelbar";
 import { sendPref } from "./settings";
 import { Attachments } from "./attachments";
 import { SttMic } from "./stt-mic";
@@ -500,7 +500,14 @@ export class Composer {
         }
         // Le démon résout tolérant (préfixe/nom univoque) et refuse les
         // valeurs hors liste annoncée — erreur avec candidats en retour.
-        await call("set_model", { session: app.current.id, model: arg });
+        // #471 : la réponse porte la valeur effective (meta
+        // post-application) — l'aligner, sinon le résumé garde la
+        // valeur demandée quand l'agent ne fait aucun read-back.
+        const r = await call<{ model?: string }>("set_model", {
+          session: app.current.id,
+          model: arg,
+        });
+        noteAppliedModel(r?.model);
         return true;
       case "resume":
         await this.openNativePicker();

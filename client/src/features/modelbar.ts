@@ -223,13 +223,43 @@ export function fillEfforts(base: string, cur: string) {
   if (effs.includes(cur)) es.value = cur;
 }
 
+/** Re-rendu du header après une meta posée localement — branché par
+ *  initModelBar (metaChanged = chat.updateHeader). */
+let headerSync: () => void = () => {};
+
+/** #471 — aligne la méta cliente sur la valeur effective rapportée
+ *  par le démon (meta post-application, `{"model"|"value": applied}`).
+ *  Seule vérité quand l'agent ne renvoie ni configOptions ni
+ *  notification : sans ça le résumé « agent · modèle · effort »
+ *  garderait la valeur demandée indéfiniment. */
+export function noteAppliedModel(applied: string | undefined) {
+  if (!applied || !app.current) return;
+  app.current.model = applied;
+  const mo = (app.current.config_options ?? []).find(
+    (o) => o.id === "model" || o.category === "model",
+  );
+  if (mo) mo.currentValue = applied;
+  headerSync();
+}
+
+/** Valeur effective (`model` pour set_model, `value` pour
+ *  set_config_option) portée par la réponse RPC. */
+function appliedOf(r: unknown): string | undefined {
+  const o = (r ?? {}) as { model?: unknown; value?: unknown };
+  if (typeof o.model === "string") return o.model;
+  if (typeof o.value === "string") return o.value;
+  return undefined;
+}
+
 export function applyModelValue(v: string) {
   if (!app.current) return;
   const md = $("model-select") as HTMLSelectElement;
   const req = md.dataset.cfgid
     ? call("set_config_option", { session: app.current.id, config_id: md.dataset.cfgid, value: v })
     : call("set_model", { session: app.current.id, model: v });
-  req.catch((er) => showErr(String(er)));
+  req
+    .then((r) => noteAppliedModel(appliedOf(r)))
+    .catch((er) => showErr(String(er)));
 }
 
 /** Combinaisons Fusion réellement annoncées par l'agent (liste fermée :
@@ -324,6 +354,7 @@ export function fillSel(s: HTMLSelectElement, items: [string, string][]) {
 /** Wiring des <select> du header ; `openFusion` injecté (fusion-dialog),
  *  `metaChanged` re-rend le header après une meta rafraîchie. */
 export function initModelBar(openFusion: () => void, metaChanged: () => void = () => {}) {
+  headerSync = metaChanged;
   ($("mode-select") as HTMLSelectElement).onchange = async (e) => {
     if (!app.current) return;
     const sel = e.target as HTMLSelectElement;
@@ -402,7 +433,10 @@ export function initModelBar(openFusion: () => void, metaChanged: () => void = (
   ($("model-free") as HTMLInputElement).addEventListener("keydown", async (e) => {
     if (e.key !== "Enter" || !app.current) return;
     const v = (e.target as HTMLInputElement).value.trim();
-    if (v) await call("set_model", { session: app.current.id, model: v }).catch((er) => showErr(String(er)));
+    if (!v) return;
+    call("set_model", { session: app.current.id, model: v })
+      .then((r) => noteAppliedModel(appliedOf(r)))
+      .catch((er) => showErr(String(er)));
   });
 
   // ⟳ : probe jetable côté démon (spawn session/new dans un cwd scratch)

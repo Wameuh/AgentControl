@@ -343,7 +343,7 @@ impl Session {
                     Some(_) => {}
                     // Pas de compte-rendu : la prochaine annonce
                     // configOptions (ou son absence) tranche.
-                    None => self.arm_config_verify("model", model),
+                    None => self.arm_config_verify("model", model, prior),
                 }
                 self.emit_model_applied(&effective, wanted);
                 // Action explicite de réparation : un changement de
@@ -1230,7 +1230,7 @@ impl Session {
                 self.config_verify.lock().unwrap().remove(config_id);
                 self.note_config_divergence(config_id, value, r);
             }
-            None => self.arm_config_verify(config_id, value),
+            None => self.arm_config_verify(config_id, value, prior),
         }
         if has_fresh {
             self.check_config_verify(&fresh);
@@ -1271,7 +1271,7 @@ impl Session {
     /// modèle — seule dont la vérité conditionne l'affichage et le
     /// spawn — et ignoré en source catalogue (current_value y sont
     /// des clamps assumés).
-    fn arm_config_verify(&self, config_id: &str, want: &str) {
+    fn arm_config_verify(&self, config_id: &str, want: &str, prior: Option<String>) {
         if !self.is_model_config_id(config_id) {
             return;
         }
@@ -1283,16 +1283,16 @@ impl Session {
             config_id.to_string(),
             ConfigVerify {
                 want: want.to_string(),
+                prior,
                 seq,
             },
         );
         const VERIFY_TTL: std::time::Duration = std::time::Duration::from_secs(15);
         if let Some(s) = self.me.upgrade() {
             let cid = config_id.to_string();
-            let w = want.to_string();
             tokio::spawn(async move {
                 tokio::time::sleep(VERIFY_TTL).await;
-                s.expire_config_verify(&cid, seq, &w);
+                s.expire_config_verify(&cid, seq);
             });
         }
     }
@@ -1301,37 +1301,54 @@ impl Session {
     /// valeur demandée n'a jamais été confirmée ni contredite par une
     /// annonce configOptions. Encore due (pending/desired à la même
     /// valeur) → la tentative à venir ré-armera sa propre vérification,
-    /// rien à signaler. Agent sans aucun canal configOptions → rien à
-    /// vérifier non plus (l'absence de reporting est structurelle).
-    /// Sinon : sysline d'incertitude — la valeur demandée reste
-    /// affichée mais son application n'est pas prouvée.
-    fn expire_config_verify(&self, config_id: &str, seq: u64, want: &str) {
-        let armed = {
+    /// rien à signaler. L'échéance tranche sur la valeur COURANTE :
+    /// une annonce arrivée dans la fenêtre entre la lecture du
+    /// rapporté et l'armement a déjà fait foi dans meta sans passer
+    /// par `check_config_verify` — `== want` = confirmée tardivement
+    /// (silencieux), identique à `prior` ou vide = aucun compte-rendu
+    /// nouveau (incertitude honnête), sinon = divergence tardive.
+    /// Option absente de la liste annoncée = canal de rapport
+    /// structurellement inexistant pour cette clé → rien à signaler.
+    fn expire_config_verify(&self, config_id: &str, seq: u64) {
+        let entry = {
             let mut v = self.config_verify.lock().unwrap();
             match v.get(config_id) {
-                Some(e) if e.seq == seq => v.remove(config_id).is_some(),
-                _ => false,
+                Some(e) if e.seq == seq => v.remove(config_id),
+                _ => None,
             }
         };
-        if !armed {
+        let Some(entry) = entry else {
             return;
-        }
-        {
+        };
+        let want = entry.want.as_str();
+        let prior = entry.prior.as_deref();
+        let got = {
             let m = self.meta.lock().unwrap();
             if m.pending_config.contains_key(config_id)
                 || m.desired_config.get(config_id).map(String::as_str) == Some(want)
             {
                 return;
             }
-            if m.config_options.is_empty() {
-                return;
-            }
+            m.config_options
+                .iter()
+                .find(|o| o.id == config_id || o.category == config_id)
+                .map(|o| o.current_value.clone())
+        };
+        let Some(got) = got else {
+            return;
+        };
+        if got == want {
+            return;
         }
-        self.emit(EventKind::sys(
-            "config_unverified",
-            serde_json::json!({ "id": config_id, "want": want }),
-            format!("{config_id} «{want}» applied — agent reports no current value to verify"),
-        ));
+        if got.is_empty() || prior == Some(got.as_str()) {
+            self.emit(EventKind::sys(
+                "config_unverified",
+                serde_json::json!({ "id": config_id, "want": want }),
+                format!("{config_id} «{want}» applied — agent reports no current value to verify"),
+            ));
+            return;
+        }
+        self.note_config_divergence(config_id, want, &got);
     }
 
     /// #471 — une annonce configOptions fraîche (handshake,
