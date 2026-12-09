@@ -34,6 +34,8 @@ impl Daemon {
             to_session: session.clone(),
             to_title: tm.title.clone(),
             text: text.clone(),
+            // Émis à l'envoi : ev.ts date déjà l'envoi.
+            sent_at: None,
         });
 
         // Le prompt livré à l'agent cible porte la provenance +
@@ -276,6 +278,8 @@ impl Daemon {
                 to_session: sid2.clone(),
                 to_title: title.clone(),
                 text: task.clone(),
+                // Émis à l'envoi : ev.ts date déjà l'envoi.
+                sent_at: None,
             });
             deliver = FreshDeliver::Peer {
                 peer: PeerDelivery::new(

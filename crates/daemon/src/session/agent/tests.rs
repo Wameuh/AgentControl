@@ -3058,12 +3058,18 @@ async fn peer_message_journaled_only_on_delivery() {
     // Sans agent : le message s'enfile — AUCUN peer_message au
     // journal (le bug #472 l'émettait dès l'envoi, avant même de
     // savoir si le message serait livré).
-    s.send_peer_message(peer(), false).await.unwrap();
+    let p = peer();
+    let sent_at = p.sent_at();
+    s.send_peer_message(p, false).await.unwrap();
     assert_eq!(
         s.prompt_queue.lock().unwrap().front().unwrap().text,
         "rendez-vous à 15h"
     );
-    assert!(s.has_pending_peer_from("s-exp"));
+    assert!(s.has_pending_peer_from("s-exp", 0.0));
+    // Borne watermark (#472 review) : un message ENVOYÉ avant le
+    // claim ne compte pas comme « en attente » du round courant.
+    assert!(s.has_pending_peer_from("s-exp", sent_at - 1.0));
+    assert!(!s.has_pending_peer_from("s-exp", sent_at + 1.0));
     assert!(!journal_kinds(&dir).contains(&"peer_message"));
     // Édition en file : le journal ne bouge toujours pas.
     assert!(s.queue_edit(0, "rendez-vous à 16h"));
@@ -3071,7 +3077,7 @@ async fn peer_message_journaled_only_on_delivery() {
     // Retrait : jamais journalisé non plus — et plus « en attente ».
     assert!(s.queue_remove(0));
     assert!(!journal_kinds(&dir).contains(&"peer_message"));
-    assert!(!s.has_pending_peer_from("s-exp"));
+    assert!(!s.has_pending_peer_from("s-exp", 0.0));
 
     // Avec agent : la remise effective journalise PeerMessage (texte
     // brut final) et remet le prompt wrappé de provenance.
@@ -3178,7 +3184,7 @@ async fn peer_steer_interrupted_by_sleep_requeues() {
         q.iter().any(|t| t == "rendez-vous à 15h"),
         "steer pair perdu au sleep — file: {q:?}"
     );
-    assert!(s.has_pending_peer_from("s-exp"));
+    assert!(s.has_pending_peer_from("s-exp", 0.0));
     // Aucun PeerMessage pour un message pas encore livré (#472).
     assert!(!journal_kinds(&dir).contains(&"peer_message"));
     let _ = std::fs::remove_dir_all(&dir);
@@ -3223,7 +3229,7 @@ async fn peer_steer_interrupted_by_clear_is_dropped() {
     tokio::time::sleep(std::time::Duration::from_millis(500)).await;
     assert!(s.steer_pending_snapshot().is_empty());
     assert!(s.queue_snapshot_flagged().0.is_empty());
-    assert!(!s.has_pending_peer_from("s-exp"));
+    assert!(!s.has_pending_peer_from("s-exp", 0.0));
     assert!(!journal_kinds(&dir).contains(&"peer_message"));
     let _ = std::fs::remove_dir_all(&dir);
 }

@@ -227,7 +227,9 @@ pub struct Session {
     /// qu'à la remise effective (#472) — sans cette trace, un message
     /// pair injecté en cours de tour serait invisible pour la
     /// détection orchestrateur « le reviewer a-t-il été entendu ».
-    peer_steer_flight: Mutex<Vec<String>>,
+    /// Chaque entrée porte la marque d'envoi du message : un steer
+    /// plus ancien que le watermark du round ne compte pas.
+    peer_steer_flight: Mutex<Vec<(String, f64)>>,
     /// Compact agent-side en cours : les prompts sont retenus en file
     /// jusqu'au signal de fin (contexte réduit, message, cancel,
     /// timeout) — un prompt livré pendant le compact l'annulerait.
@@ -466,6 +468,10 @@ pub(crate) struct PeerDelivery {
     wrap_prefix: String,
     wrap_suffix: String,
     journaled: bool,
+    /// Marque d'envoi (epoch s) figée à la création : recopiée dans
+    /// l'event PeerMessage journalisé à la remise — l'orchestrateur
+    /// compare cette date au watermark du round (#472 review).
+    sent_at: f64,
 }
 
 impl PeerDelivery {
@@ -488,6 +494,7 @@ impl PeerDelivery {
             wrap_prefix,
             wrap_suffix,
             journaled: false,
+            sent_at: crate::server::orch::now_secs(),
         }
     }
 
@@ -512,6 +519,7 @@ impl PeerDelivery {
             to_session: self.to_session.clone(),
             to_title: self.to_title.clone(),
             text: text.to_string(),
+            sent_at: Some(self.sent_at),
         }
     }
 
@@ -531,6 +539,11 @@ impl PeerDelivery {
     /// mais sa livraison est déjà engagée.
     pub(crate) fn sender_session(&self) -> &str {
         &self.from_session
+    }
+
+    /// Marque d'envoi du message (epoch s) — voir le champ.
+    pub(crate) fn sent_at(&self) -> f64 {
+        self.sent_at
     }
 }
 

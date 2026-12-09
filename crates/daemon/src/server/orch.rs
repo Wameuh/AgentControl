@@ -322,6 +322,14 @@ pub(crate) struct OrchPersist {
     /// — un message du round N-1 ne vaut pas livraison du round N.
     #[serde(default)]
     pub planner_seq: HashMap<String, u64>,
+    /// item → epoch s du `--claim-review` courant : borne de la marque
+    /// d'envoi `sent_at` des PeerMessage — le PeerMessage cible étant
+    /// journalisé à la remise effective (#472), sa seq ne date plus
+    /// l'envoi ; un message pair antérieur au claim (en file, steer
+    /// en vol) ne compte ni comme relayé ni comme bloquant pour le
+    /// relais d'appoint.
+    #[serde(default)]
+    pub planner_claim_at: HashMap<String, f64>,
     /// `repo#N` → état de la review de PR servie par le démon
     /// (`orch_review.rs`) : `{last_trigger_id, sid, sha, started,
     /// state}` — idempotent aux redémarrages (un trigger traité n'est

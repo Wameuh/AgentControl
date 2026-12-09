@@ -209,7 +209,9 @@ pub enum EventKind {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         params: Option<serde_json::Value>,
     },
-    /// Message agent→agent. Journalisé dans les DEUX journaux : l'UI déduit
+    /// Message agent→agent. Côté ÉMETTEUR journalisé à l'envoi ; côté
+    /// CIBLE à la remise effective seulement (#472 — une entrée encore
+    /// en file/éditable n'apparaît pas dans la discussion). L'UI déduit
     /// la direction (from_session == session courante → sortant).
     PeerMessage {
         from_session: String,
@@ -217,6 +219,15 @@ pub enum EventKind {
         to_session: String,
         to_title: String,
         text: String,
+        /// Marque d'ENVOI (epoch s, fractions) figée à la prise en
+        /// charge du message : la cible la recopie dans l'event
+        /// journalisé à la remise différée, ce qui permet à
+        /// l'orchestrateur de distinguer un message du round courant
+        /// d'un reliquat du round précédent coincé en file. Absente =
+        /// event historique (époque « journalisé à l'envoi ») ou
+        /// émission côté émetteur.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        sent_at: Option<f64>,
     },
     /// Le journal a été vidé (/clear, /new, rebind vers une autre
     /// session native) : les seqs repartent à 1. Jamais journalisé —
@@ -1153,8 +1164,9 @@ pub enum ReqKind {
     /// créatrice : les champs omis héritent de sa config (agent, cwd,
     /// groupe ; modèle/mode seulement si même agent — le vocabulaire est
     /// propre à chaque CLI). Le `prompt` éventuel est livré wrappé de
-    /// provenance comme premier message et journalisé PeerMessage dans
-    /// les deux journaux.
+    /// provenance comme premier message : PeerMessage journalisé dans
+    /// le journal de la créatrice à l'envoi, chez l'enfant à la remise
+    /// effective (#472).
     PeerSpawn {
         from: String,
         #[serde(default)]
