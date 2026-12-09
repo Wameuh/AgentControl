@@ -140,10 +140,14 @@ export class FileExplorer {
   private treeRootDir = "";
   /** Révélation arbre du fichier ouvert (#474) : `openRel` = chemin
    *  relatif au cwd (null = hors workspace), `openAbs` = chemin absolu
-   *  candidat — recalé sur le chemin RÉSOLU du démon dès qu'il arrive
-   *  (cur.abs, readFileBytes, pdf) pour gérer les symlinks. */
+   *  candidat — recalé sur le chemin renvoyé par le démon dès qu'il
+   *  arrive (cur.abs, readFileBytes, pdf). `openRelTrusted` = openRel
+   *  issu d'un argument RELATIF : faisant foi dans l'espace des rels
+   *  de l'arree, un chemin absolu non canonique ne doit pas
+   *  l'écraser (le `path` du démon est un cwd.join non canonicalisé). */
   private openRel: string | null = null;
   private openAbs: string | null = null;
+  private openRelTrusted = false;
   /** Sérialise les révélations (expandTo concurrents → .fchildren en
    *  double) et invalide une révélation dépassée par une plus récente. */
   private revealSeq = 0;
@@ -209,9 +213,12 @@ export class FileExplorer {
     // toute façon, l'unwatch tombe alors à 0, sans effet).
     this.unwatchAll();
     // L'arbre change de workspace : le fichier affiché (figé sur
-    // l'ancienne session) n'a plus de rel pertinent ici.
+    // l'ancienne session) n'a plus de rel pertinent ici — et une
+    // révélation en vol ne doit pas sélectionner dans le nouvel arbre.
     this.openRel = null;
     this.openAbs = null;
+    this.openRelTrusted = false;
+    this.revealSeq++;
     if (this.treeOpen) {
       this.clearSearch();
       this.treeReady = this.loadTreeRoot();
@@ -913,6 +920,10 @@ export class FileExplorer {
       // l'arbre vit dans le flottant détaché, toujours visible (ses
       // watches FS doivent continuer de le rafraîchir).
       if ($("ft-float").hidden) this.unwatchAll();
+      // Le panneau se cache : si l'arbre n'est plus visible (pas de
+      // flottant), une révélation en vol est annulée — rejouée à la
+      // prochaine ouverture.
+      this.revealOpened();
     })();
   }
 
@@ -1225,6 +1236,9 @@ export class FileExplorer {
     // La colonne arborescence prend/restitue de la largeur → le split
     // md (côte-à-côte ↔ empilé) se ré-évalue.
     this.updateSplitLayout();
+    // Visibilité de l'arbre changée : (re)tente la révélation du
+    // fichier ouvert — différée tant que l'arbre n'était pas visible.
+    this.revealOpened();
   }
 
   /** Visibilité du flottant = arbre affiché ET mode détaché. Le bouton
@@ -1260,6 +1274,9 @@ export class FileExplorer {
     this.syncFloat();
     // La colonne change de place → le split md se ré-évalue.
     this.updateSplitLayout();
+    // Le flottant attache/détache change la visibilité effective de
+    // l'arbre → (re)tente la révélation du fichier ouvert.
+    this.revealOpened();
   }
 
   /** Palette quick-open : révèle un dossier dans l'arbre — panneau et
@@ -1414,45 +1431,67 @@ export class FileExplorer {
   }
 
   /** Mémorise le fichier ouvert et tente la révélation immédiate.
-   *  `path` = argument d'openFilePanel : relatif au cwd → rel direct ;
-   *  absolu → comparé à la racine (treeRootDir canonique, cwd en repli) ;
-   *  '~' (home du démon inconnu côté client) → hors workspace. */
+   *  `path` = argument d'openFilePanel : relatif au cwd → rel direct
+   *  (faisant foi) ; absolu → comparé à treeRootDir (cwd canonique) ;
+   *  '~' → en attente du chemin résolu du démon. */
   private noteOpenedFile(path: string) {
     this.openAbs = null;
     this.openRel = null;
+    this.openRelTrusted = false;
     if (path.startsWith("~")) {
-      // Hors workspace.
+      // Home du démon inconnu côté client → hors workspace jusqu'à ce
+      // que le chemin résolu du démon arrive (noteResolvedPath).
     } else if (/^(\/|\\\\|[a-zA-Z]:[\\/])/.test(path)) {
       this.openAbs = path;
       this.openRel = this.absToTreeRel(path);
     } else {
       this.openRel = this.relToTree(path);
+      this.openRelTrusted = true;
     }
     this.revealOpened();
   }
 
-  /** Le démon a renvoyé le chemin RÉSOLU du fichier ouvert (read_file,
-   *  readFileBytes, pdf) — il fait foi pour la révélation (symlinks). */
+  /** Le démon a renvoyé le chemin absolu du fichier ouvert (read_file,
+   *  readFileBytes, pdf — cwd.join côté serveur, PAS canonicalisé) :
+   *  il fait foi quand il tombe dans le workspace (utile pour '~'
+   *  expandé), mais un résultat « hors workspace » peut être un faux
+   *  négatif (cwd via symlink ≠ treeRootDir canonique) → ne jamais
+   *  écraser un openRel issu d'un argument relatif. */
   private noteResolvedPath(abs: string) {
     if (!abs) return;
     this.openAbs = abs;
+    const rel = this.absToTreeRel(abs);
     const prev = this.openRel;
-    this.openRel = this.absToTreeRel(abs);
+    if (rel !== null || !this.openRelTrusted) this.openRel = rel;
     if (this.openRel !== prev) this.revealOpened();
   }
 
   /** Recalcule openRel depuis openAbs avec la racine courante — appelé
-   *  après chaque loadTreeRoot (treeRootDir canonique fraîche). */
+   *  après chaque loadTreeRoot (treeRootDir canonique fraîche). Un
+   *  openRel issu d'un argument relatif est conservé tel quel. */
   private refreshOpenRel() {
-    if (this.openAbs) this.openRel = this.absToTreeRel(this.openAbs);
+    if (this.openAbs && !this.openRelTrusted) {
+      this.openRel = this.absToTreeRel(this.openAbs);
+    }
+  }
+
+  /** Arbre effectivement visible : colonne affichée ET (panneau
+   *  fichiers ouvert OU flottant détaché affiché) — même critère que
+   *  onDirChanged. Déplier un arbre masqué créerait des watches pour
+   *  rien (le cycle de vie veut zéro watch arbre caché) → la
+   *  révélation est différée, rejouée aux transitions de visibilité
+   *  (setTreeVisible/setTreeFloat/closeFilePanel/loadTreeRoot). */
+  private treeVisible(): boolean {
+    return this.treeOpen && (!$("file-panel").hidden || !$("ft-float").hidden);
   }
 
   /** Révèle le fichier ouvert dans l'arbre — fire-and-forget : attend le
    *  chargement racine en vol (treeReady), déplie les ancêtres,
-   *  sélectionne et scroll. Arbre/colonne fermés : l'état est quand même
-   *  préparé — loadTreeRoot rappelle revealOpened à la prochaine
-   *  ouverture. Hors workspace (openRel null) : retire le .sel
-   *  mensonger. Une recherche active est vidée par revealDir. */
+   *  sélectionne et scroll. Arbre/colonne fermés : aucune navigation
+   *  forcée et aucun watch — l'état (openRel) est conservé et la
+   *  révélation rejouée à la prochaine visibilité. Hors workspace
+   *  (openRel null) : retire le .sel mensonger. Une recherche active
+   *  est vidée par revealDir. */
   private revealOpened() {
     const rel = this.openRel;
     const seq = ++this.revealSeq;
@@ -1465,6 +1504,7 @@ export class FileExplorer {
         if (seq !== this.revealSeq) return;
         await this.treeReady;
         if (seq !== this.revealSeq || this.openRel !== rel) return;
+        if (!this.treeVisible()) return;
         await this.revealDir(rel);
       })
       .catch(() => {});
