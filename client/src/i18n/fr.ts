@@ -66,6 +66,8 @@ export const fr: Record<Key, string> = {
   att_unsupported: "Démon trop ancien pour les pièces jointes (RPC fichiers)",
   att_clip_web: "Coller un fichier depuis l'explorateur nécessite l'app de bureau",
   att_clip_fail: "Lecture du fichier collé impossible",
+  att_take_photo: "Prendre une photo", att_take_video: "Filmer une vidéo",
+  att_pick_file: "Choisir un fichier",
   att_img_name: "image du presse-papier",
   model_free_ph: "modèle…", model_free_title: "Nom du modèle (Entrée pour appliquer)",
   effort_title: "Niveau d'effort", thought_label: "Réflexion", delete: "Supprimer", delete_confirm: "suppr ?",

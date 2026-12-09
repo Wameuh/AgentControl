@@ -67,6 +67,8 @@ export const es: Record<Key, string> = {
   att_unsupported: "Daemon demasiado antiguo para los adjuntos (RPC de archivos)",
   att_clip_web: "Pegar un archivo del gestor de archivos requiere la app de escritorio",
   att_clip_fail: "No se pudo leer el archivo pegado",
+  att_take_photo: "Hacer una foto", att_take_video: "Grabar un video",
+  att_pick_file: "Elegir un archivo",
   att_img_name: "imagen del portapapeles",
   model_free_ph: "modelo…", model_free_title: "Nombre del modelo (Intro para aplicar)",
   effort_title: "Nivel de esfuerzo", thought_label: "Pensamiento", delete: "Eliminar", delete_confirm: "¿elim?",
