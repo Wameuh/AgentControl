@@ -361,6 +361,10 @@ impl Session {
                 self.meta.lock().unwrap().model_source = Some("announced".into());
                 self.save_meta();
                 self.note_config_timeline();
+                // #471 — pas de read-back non plus ici : la valeur
+                // reste à vérifier (annonce configOptions ou
+                // config_unverified à l'échéance).
+                self.arm_config_verify("model", model);
                 self.send_prompt(&format!("/model {model}"), false, false)
                     .await
                     .map(|_| {
@@ -1301,10 +1305,9 @@ impl Session {
     /// rapporté et l'armement a déjà fait foi dans meta sans passer
     /// par `check_config_verify` — `== want` = confirmée tardivement
     /// (silencieux), rapport postérieur à l'armement ≠ `want` =
-    /// divergence tardive, rapport inchangé depuis l'armement ou vide
-    /// = aucune preuve postérieure (incertitude honnête).
-    /// Option absente de la liste annoncée = canal de rapport
-    /// structurellement inexistant pour cette clé → rien à signaler.
+    /// divergence tardive, rapport inchangé depuis l'armement, vide ou
+    /// clé sans canal de rapport = aucune preuve postérieure
+    /// (incertitude honnête, config_unverified dédupliqué).
     fn expire_config_verify(&self, config_id: &str, seq: u64) {
         let entry = {
             let mut v = self.config_verify.lock().unwrap();
@@ -1330,40 +1333,41 @@ impl Session {
         // jamais de meta.config_options : l'écriture optimiste d'un
         // RPC sans read-back y dépose la valeur demandée et ferait
         // croire à une confirmation (`got == want` sans preuve).
-        // Option absente = l'agent ne rapporte pas cette clé (canal
-        // structurellement absent) → rien à signaler.
+        // Option absente = l'agent ne rapporte PAS cette clé (canal
+        // structurellement inexistant) — pas un motif pour se taire :
+        // la demande reste non vérifiable et doit le dire.
         let got = {
             let r = self.config_reported.lock().unwrap();
             r.iter()
                 .find(|o| o.id == config_id || o.category == config_id)
                 .map(|o| o.current_value.clone())
         };
-        let Some(got) = got else {
-            return;
-        };
-        if got == want {
-            return;
-        }
-        // Un rapport inchangé depuis l'armement est PÉRIMÉ : il ne
-        // peut pas juger la demande (ex. deux changements silencieux
-        // consécutifs — le rapport A d'avant B ne doit pas devenir
-        // une divergence pour C). Seul un rapport postérieur à
-        // l'armement fait foi ; sinon incertitude honnête,
-        // dédupliquée comme config_mismatch.
-        if got.is_empty() || self.config_reported_gen.load(Ordering::SeqCst) == reported_gen {
-            let key = format!("unverified|{config_id}|{want}");
-            if self.config_mismatch_seen.lock().unwrap().insert(key) {
-                self.emit(EventKind::sys(
-                    "config_unverified",
-                    serde_json::json!({ "id": config_id, "want": want }),
-                    format!(
-                        "{config_id} «{want}» applied — agent reports no current value to verify"
-                    ),
-                ));
+        // `== want` = confirmé (silencieux). Divergence = UNIQUEMENT
+        // sur un rapport postérieur à l'armement : un rapport périmé
+        // (deux changements silencieux consécutifs) ou une clé sans
+        // canal ne prouvent rien → incertitude honnête, dédupliquée
+        // comme config_mismatch.
+        let fresh_divergence = match &got {
+            Some(g) if g.as_str() != want && !g.is_empty() => {
+                (self.config_reported_gen.load(Ordering::SeqCst) != reported_gen).then(|| g.clone())
             }
+            _ => None,
+        };
+        if let Some(g) = fresh_divergence {
+            self.note_config_divergence(config_id, want, &g);
             return;
         }
-        self.note_config_divergence(config_id, want, &got);
+        if got.as_deref() == Some(want) {
+            return;
+        }
+        let key = format!("unverified|{config_id}|{want}");
+        if self.config_mismatch_seen.lock().unwrap().insert(key) {
+            self.emit(EventKind::sys(
+                "config_unverified",
+                serde_json::json!({ "id": config_id, "want": want }),
+                format!("{config_id} «{want}» applied — agent reports no current value to verify"),
+            ));
+        }
     }
 
     /// #471 — une annonce configOptions fraîche (handshake,

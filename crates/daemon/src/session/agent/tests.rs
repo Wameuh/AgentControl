@@ -2891,3 +2891,93 @@ async fn set_config_option_stale_report_yields_unverified() {
     s.kill().await;
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+/// #471 — agent SANS canal de rapport modèle : configOptions annoncées
+/// sans clé « model », session/set_model répond `{}` sans read-back ni
+/// notification. L'absence de canal ne doit PAS faire taire la
+/// vérification : à l'échéance, config_unverified (incertitude honnête)
+/// — jamais un succès muet.
+fn fake_agent_set_model_no_channel(dir: &Path) -> PathBuf {
+    let script = dir.join("fake-agent-set-model-no-channel.py");
+    std::fs::write(
+        &script,
+        r#"import sys, json
+
+def ok(mid, result):
+    print(json.dumps({"jsonrpc": "2.0", "id": mid, "result": result}), flush=True)
+
+for line in sys.stdin:
+    line = line.strip()
+    if not line:
+        continue
+    msg = json.loads(line)
+    mid = msg.get("id")
+    method = msg.get("method")
+    params = msg.get("params") or {}
+    if mid is None:
+        continue
+    if method == "initialize":
+        ok(mid, {"protocolVersion": 1,
+                 "agentCapabilities": {"loadSession": True}})
+    elif method == "session/load":
+        # configOptions SANS clé modèle : aucun canal de compte-rendu
+        # n'existe pour cette valeur.
+        ok(mid, {"sessionId": params.get("sessionId"),
+                 "configOptions": [
+                     {"id": "other", "name": "Other", "category": "other",
+                      "currentValue": "o1",
+                      "options": [{"value": "o1"}, {"value": "o2"}]}]})
+    elif method == "session/set_model":
+        ok(mid, {})
+    elif method == "session/prompt":
+        ok(mid, {"stopReason": "end_turn"})
+"#,
+    )
+    .unwrap();
+    script
+}
+
+#[tokio::test]
+async fn set_model_unverified_without_model_channel() {
+    let Some(py) = python() else {
+        eprintln!("python missing — test skipped");
+        return;
+    };
+    let (s, dir) = tmp_session("modelnochannel", "native-model-nochannel");
+    let agent = fake_agent_set_model_no_channel(&dir);
+    let cmd = vec![py, agent.display().to_string()];
+    let ok = s
+        .spawn_agent(
+            &cmd,
+            &Default::default(),
+            Some("native-model-nochannel".into()),
+            true,
+            json!([]),
+            None,
+            SpawnHints::default(),
+        )
+        .await
+        .unwrap();
+    assert!(ok && s.is_alive());
+    s.set_model("wanted-x").await.unwrap();
+    // Valeur demandée affichée (optimiste) — mais aucun canal ne peut
+    // la vérifier.
+    assert_eq!(s.meta_snapshot().model.as_deref(), Some("wanted-x"));
+    // VERIFY_TTL = 300 ms sous cfg(test) — laisser l'échéance tirer.
+    tokio::time::sleep(std::time::Duration::from_millis(800)).await;
+    let texts = script_texts(&dir);
+    assert!(
+        texts
+            .iter()
+            .any(|t| t.contains("no current value to verify")),
+        "config_unverified sysline missing: {texts:?}"
+    );
+    assert!(
+        !texts
+            .iter()
+            .any(|t| t.contains("requested — agent reports")),
+        "no channel must not produce config_mismatch: {texts:?}"
+    );
+    s.kill().await;
+    let _ = std::fs::remove_dir_all(&dir);
+}

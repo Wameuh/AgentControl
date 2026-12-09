@@ -503,11 +503,12 @@ export class Composer {
         // #471 : la réponse porte la valeur effective (meta
         // post-application) — l'aligner, sinon le résumé garde la
         // valeur demandée quand l'agent ne fait aucun read-back.
+        const sid = app.current.id; // current peut changer avant la réponse
         const r = await call<{ model?: string }>("set_model", {
-          session: app.current.id,
+          session: sid,
           model: arg,
         });
-        noteAppliedModel(r?.model);
+        noteAppliedModel(r?.model, sid);
         return true;
       case "resume":
         await this.openNativePicker();

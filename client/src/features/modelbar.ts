@@ -232,8 +232,12 @@ let headerSync: () => void = () => {};
  *  Seule vérité quand l'agent ne renvoie ni configOptions ni
  *  notification : sans ça le résumé « agent · modèle · effort »
  *  garderait la valeur demandée indéfiniment. */
-export function noteAppliedModel(applied: string | undefined) {
+export function noteAppliedModel(applied: string | undefined, sid?: string) {
   if (!applied || !app.current) return;
+  // Réponse tardive : n'écrire que si la session affichée est toujours
+  // celle pour laquelle le RPC a été lancé — sinon le modèle de A
+  // s'afficherait dans B.
+  if (sid !== undefined && app.current.id !== sid) return;
   app.current.model = applied;
   const mo = (app.current.config_options ?? []).find(
     (o) => o.id === "model" || o.category === "model",
@@ -253,12 +257,13 @@ function appliedOf(r: unknown): string | undefined {
 
 export function applyModelValue(v: string) {
   if (!app.current) return;
+  const sid = app.current.id;
   const md = $("model-select") as HTMLSelectElement;
   const req = md.dataset.cfgid
-    ? call("set_config_option", { session: app.current.id, config_id: md.dataset.cfgid, value: v })
-    : call("set_model", { session: app.current.id, model: v });
+    ? call("set_config_option", { session: sid, config_id: md.dataset.cfgid, value: v })
+    : call("set_model", { session: sid, model: v });
   req
-    .then((r) => noteAppliedModel(appliedOf(r)))
+    .then((r) => noteAppliedModel(appliedOf(r), sid))
     .catch((er) => showErr(String(er)));
 }
 
@@ -434,8 +439,9 @@ export function initModelBar(openFusion: () => void, metaChanged: () => void = (
     if (e.key !== "Enter" || !app.current) return;
     const v = (e.target as HTMLInputElement).value.trim();
     if (!v) return;
-    call("set_model", { session: app.current.id, model: v })
-      .then((r) => noteAppliedModel(appliedOf(r)))
+    const sid = app.current.id;
+    call("set_model", { session: sid, model: v })
+      .then((r) => noteAppliedModel(appliedOf(r), sid))
       .catch((er) => showErr(String(er)));
   });
 

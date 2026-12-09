@@ -241,6 +241,14 @@ eq(stripCatalogBadge("SWE-2.1"), "SWE-2.1", "sans badge : inchangé");
   );
   noteAppliedModel(undefined);
   eq(app.current.model, "default", "noteAppliedModel : undefined ignoré");
+  // Réponse tardive pour une AUTRE session : la session affichée a
+  // changé entre l'envoi du RPC et sa résolution — n'écrire que si
+  // l'id correspond (sinon le modèle de A s'affiche dans B).
+  app.current = { id: "s2", agent: "devin", model: "gpt-6-2-astra-medium", config_options: [] };
+  noteAppliedModel("default", "s1");
+  eq(app.current.model, "gpt-6-2-astra-medium", "noteAppliedModel : autre session ignorée");
+  noteAppliedModel("default", "s2");
+  eq(app.current.model, "default", "noteAppliedModel : même session appliquée");
   app.current = null;
 }
 
