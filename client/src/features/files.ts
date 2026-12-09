@@ -27,6 +27,7 @@ import { call, callBg } from "../core/rpc";
 import { readFileBytes } from "../core/filefetch";
 import { app } from "../core/state";
 import { pushRecentFile, recentsId } from "../core/recent-files";
+import { pathSegs } from "../core/paths";
 import { isAndroid, isWindows } from "../core/chrome";
 import { setFileTitle, renderRecents } from "../mobile/files-head";
 import type { DirEntry } from "../core/types";
@@ -137,6 +138,16 @@ export class FileExplorer {
   /** cwd absolu de la session (rempli par loadTreeRoot) — sert à
    *  reconstruire le chemin absolu des résultats de recherche. */
   private treeRootDir = "";
+  /** Révélation arbre du fichier ouvert (#474) : `openRel` = chemin
+   *  relatif au cwd (null = hors workspace), `openAbs` = chemin absolu
+   *  candidat — recalé sur le chemin RÉSOLU du démon dès qu'il arrive
+   *  (cur.abs, readFileBytes, pdf) pour gérer les symlinks. */
+  private openRel: string | null = null;
+  private openAbs: string | null = null;
+  /** Sérialise les révélations (expandTo concurrents → .fchildren en
+   *  double) et invalide une révélation dépassée par une plus récente. */
+  private revealSeq = 0;
+  private revealChain: Promise<void> = Promise.resolve();
   private cur: CurFile | null = null;
   /** Chemin complet affiché par #fv-path (et copié au clic) — le chemin
    *  résolu par le démon quand il est connu, sinon le chemin demandé. */
@@ -197,6 +208,10 @@ export class FileExplorer {
     // panneau est masqué (reconnexion : ils sont morts côté démon de
     // toute façon, l'unwatch tombe alors à 0, sans effet).
     this.unwatchAll();
+    // L'arbre change de workspace : le fichier affiché (figé sur
+    // l'ancienne session) n'a plus de rel pertinent ici.
+    this.openRel = null;
+    this.openAbs = null;
     if (this.treeOpen) {
       this.clearSearch();
       this.treeReady = this.loadTreeRoot();
@@ -233,14 +248,16 @@ export class FileExplorer {
     $("file-path").title = path;
     stopVideo();
     $("file-view").textContent = "…";
-    // Marque le noeud de l'arborescence correspondant
-    for (const n of $("file-tree").querySelectorAll<HTMLElement>(".fnode")) {
-      n.classList.toggle("sel", n.dataset.rel === path);
-    }
+    // Révélation arbre du fichier ouvert (#474) — fire-and-forget,
+    // remplace l'ancienne boucle .sel (rel/abs + ancêtres dépliés).
+    this.noteOpenedFile(path);
     const ext = /\.([a-zA-Z0-9]+)$/.exec(path)?.[1]?.toLowerCase() ?? "";
     if (ext === "pdf") {
       // Rendu canvas pdf.js — module dédié (hors pipeline texte/image).
-      await this.pdf.open(path, (p) => this.setViewPath(p));
+      await this.pdf.open(path, (p) => {
+        this.setViewPath(p);
+        this.noteResolvedPath(p);
+      });
       return;
     }
     if (VID_MIME[ext]) {
@@ -270,6 +287,7 @@ export class FileExplorer {
         const r = await readFileBytes(app.current.id, app.current.conn, path, 1536 * 1024);
         $("file-path").title = r.path || path;
         this.setViewPath(r.path || path);
+        if (r.path) this.noteResolvedPath(r.path);
         if (!r.truncated && r.bytes.length) {
           // Propriétés DOM — jamais injecté en markup.
           const img = document.createElement("img");
@@ -394,7 +412,10 @@ export class FileExplorer {
         // Première tranche : chemin résolu + BOM (vide → rien à sniffer).
         cur.abs = r.path;
         $("file-path").title = r.path;
-        if (r.path) this.setViewPath(r.path);
+        if (r.path) {
+          this.setViewPath(r.path);
+          this.noteResolvedPath(r.path);
+        }
         const bomEnc = sniffBom(bytes);
         cur.bom = bomEnc != null;
         if (bomEnc) cur.enc = bomEnc;
@@ -1180,6 +1201,11 @@ export class FileExplorer {
     } catch (e) {
       tree.innerHTML = `<div class="ferr">${esc(String(e))}</div>`;
     }
+    // Racine (re)chargée : treeRootDir canonique frais — recalcul du rel
+    // du fichier ouvert puis révélation dans l'arbre reconstruit (couvre
+    // aussi la première ouverture de la colonne après un openFilePanel).
+    this.refreshOpenRel();
+    this.revealOpened();
   }
 
   private setTreeVisible(v: boolean) {
@@ -1351,6 +1377,97 @@ export class FileExplorer {
       const size = n.querySelector(".fsize")?.textContent ?? "";
       hits.appendChild(this.hitNode(n.dataset.rel ?? name, isDir, size));
     }
+  }
+
+  // -- Révélation du fichier ouvert dans l'arbre (#474) -----------------
+
+  /** `abs` ramené au cwd de l'arbre ('/'-rel, segments normalisés, '\'
+   *  tolérés) — null si hors workspace ou si la racine n'est pas
+   *  encore connue (treeRootDir vide = arbre jamais chargé = aucun
+   *  nœud à sélectionner ; loadTreeRoot recalcule à l'arrivée). Le cwd
+   *  de session n'est PAS un repli : non canonique (symlink), il
+   *  produirait un faux « hors workspace » sur le chemin résolu. */
+  private absToTreeRel(abs: string): string | null {
+    const root = this.treeRootDir;
+    if (!root) return null;
+    const segs = (p: string) => pathSegs(p.replace(/\\/g, "/"));
+    const a = segs(abs);
+    const r = segs(root);
+    if (a.length <= r.length) return null;
+    for (let i = 0; i < r.length; i++) {
+      if (a[i] !== r[i]) return null;
+    }
+    return a.slice(r.length).join("/");
+  }
+
+  /** Segments d'un chemin relatif au cwd — null si '..' sort du cwd
+   *  (pathSegs seul absorbe le '..' initial et perdrait la sortie). */
+  private relToTree(path: string): string | null {
+    const out: string[] = [];
+    for (const s of path.split("/")) {
+      if (s === "..") {
+        if (!out.length) return null;
+        out.pop();
+      } else if (s !== "." && s !== "") out.push(s);
+    }
+    return out.length ? out.join("/") : null;
+  }
+
+  /** Mémorise le fichier ouvert et tente la révélation immédiate.
+   *  `path` = argument d'openFilePanel : relatif au cwd → rel direct ;
+   *  absolu → comparé à la racine (treeRootDir canonique, cwd en repli) ;
+   *  '~' (home du démon inconnu côté client) → hors workspace. */
+  private noteOpenedFile(path: string) {
+    this.openAbs = null;
+    this.openRel = null;
+    if (path.startsWith("~")) {
+      // Hors workspace.
+    } else if (/^(\/|\\\\|[a-zA-Z]:[\\/])/.test(path)) {
+      this.openAbs = path;
+      this.openRel = this.absToTreeRel(path);
+    } else {
+      this.openRel = this.relToTree(path);
+    }
+    this.revealOpened();
+  }
+
+  /** Le démon a renvoyé le chemin RÉSOLU du fichier ouvert (read_file,
+   *  readFileBytes, pdf) — il fait foi pour la révélation (symlinks). */
+  private noteResolvedPath(abs: string) {
+    if (!abs) return;
+    this.openAbs = abs;
+    const prev = this.openRel;
+    this.openRel = this.absToTreeRel(abs);
+    if (this.openRel !== prev) this.revealOpened();
+  }
+
+  /** Recalcule openRel depuis openAbs avec la racine courante — appelé
+   *  après chaque loadTreeRoot (treeRootDir canonique fraîche). */
+  private refreshOpenRel() {
+    if (this.openAbs) this.openRel = this.absToTreeRel(this.openAbs);
+  }
+
+  /** Révèle le fichier ouvert dans l'arbre — fire-and-forget : attend le
+   *  chargement racine en vol (treeReady), déplie les ancêtres,
+   *  sélectionne et scroll. Arbre/colonne fermés : l'état est quand même
+   *  préparé — loadTreeRoot rappelle revealOpened à la prochaine
+   *  ouverture. Hors workspace (openRel null) : retire le .sel
+   *  mensonger. Une recherche active est vidée par revealDir. */
+  private revealOpened() {
+    const rel = this.openRel;
+    const seq = ++this.revealSeq;
+    for (const n of $("file-tree").querySelectorAll<HTMLElement>(".fnode.sel")) {
+      n.classList.remove("sel");
+    }
+    if (rel == null) return;
+    this.revealChain = this.revealChain
+      .then(async () => {
+        if (seq !== this.revealSeq) return;
+        await this.treeReady;
+        if (seq !== this.revealSeq || this.openRel !== rel) return;
+        await this.revealDir(rel);
+      })
+      .catch(() => {});
   }
 
   /** Déplie les ancêtres de `rel` dans l'arbre (chargement lazy niveau
