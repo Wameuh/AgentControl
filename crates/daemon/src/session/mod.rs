@@ -281,6 +281,13 @@ pub struct Session {
     /// les vérifications en vol (elles sont re-armées au prochain
     /// apply).
     config_verify: Mutex<HashMap<String, ConfigVerify>>,
+    /// Dernières configOptions RAPPORTÉES par l'agent (handshake,
+    /// config_option_update, configOptions jointes à une réponse RPC)
+    /// — #471. Distincte de `meta.config_options` : celle-ci reçoit
+    /// aussi des écritures optimistes (valeur demandée en l'absence de
+    /// read-back) qui feraient croire à une confirmation à l'échéance
+    /// de `expire_config_verify`.
+    config_reported: Mutex<Vec<proto::ConfigOption>>,
     /// Séquence d'armement des vérifications — une ré-armement
     /// (nouvelle tentative sur la même clé) invalide le timer de
     /// l'ancienne.
@@ -508,6 +515,7 @@ impl Session {
             config_gen: AtomicU64::new(0),
             config_rejected: Mutex::new(HashMap::new()),
             config_verify: Mutex::new(HashMap::new()),
+            config_reported: Mutex::new(Vec::new()),
             config_verify_seq: AtomicU64::new(0),
             config_mismatch_seen: Mutex::new(HashSet::new()),
             config_timeline: Mutex::new(BTreeMap::new()),

@@ -1204,6 +1204,10 @@ impl Session {
         // que post-handshake.
         if has_fresh {
             self.revive_rejected_config();
+            // #471 — les configOptions de la réponse sont un
+            // compte-rendu agent : source « rapporté » de
+            // expire_config_verify.
+            *self.config_reported.lock().unwrap() = fresh.clone();
             // Le cache profil suit aussi les annonces portées par les
             // réponses (même mise à jour que le handler ConfigOptions).
             let agent = self.meta_snapshot().agent;
@@ -1287,7 +1291,13 @@ impl Session {
                 seq,
             },
         );
-        const VERIFY_TTL: std::time::Duration = std::time::Duration::from_secs(15);
+        // Fenêtre de vérification : 15 s en production, courte sous
+        // test (les tests unitaires exercent l'expiration réelle).
+        const VERIFY_TTL: std::time::Duration = if cfg!(test) {
+            std::time::Duration::from_millis(300)
+        } else {
+            std::time::Duration::from_secs(15)
+        };
         if let Some(s) = self.me.upgrade() {
             let cid = config_id.to_string();
             tokio::spawn(async move {
@@ -1322,15 +1332,23 @@ impl Session {
         };
         let want = entry.want.as_str();
         let prior = entry.prior.as_deref();
-        let got = {
+        {
             let m = self.meta.lock().unwrap();
             if m.pending_config.contains_key(config_id)
                 || m.desired_config.get(config_id).map(String::as_str) == Some(want)
             {
                 return;
             }
-            m.config_options
-                .iter()
+        }
+        // Le « rapporté » vient des annonces AGENT (config_reported) —
+        // jamais de meta.config_options : l'écriture optimiste d'un
+        // RPC sans read-back y dépose la valeur demandée et ferait
+        // croire à une confirmation (`got == want` sans preuve).
+        // Option absente = l'agent ne rapporte pas cette clé (canal
+        // structurellement absent) → rien à signaler.
+        let got = {
+            let r = self.config_reported.lock().unwrap();
+            r.iter()
                 .find(|o| o.id == config_id || o.category == config_id)
                 .map(|o| o.current_value.clone())
         };
@@ -1341,11 +1359,20 @@ impl Session {
             return;
         }
         if got.is_empty() || prior == Some(got.as_str()) {
-            self.emit(EventKind::sys(
-                "config_unverified",
-                serde_json::json!({ "id": config_id, "want": want }),
-                format!("{config_id} «{want}» applied — agent reports no current value to verify"),
-            ));
+            // Aucun compte-rendu nouveau pour la demande : le RPC a
+            // réussi mais rien ne prouve la valeur retenue —
+            // incertitude honnête, dédupliquée comme config_mismatch
+            // (les ré-affirmations de respawn ne la répètent pas).
+            let key = format!("unverified|{config_id}|{want}");
+            if self.config_mismatch_seen.lock().unwrap().insert(key) {
+                self.emit(EventKind::sys(
+                    "config_unverified",
+                    serde_json::json!({ "id": config_id, "want": want }),
+                    format!(
+                        "{config_id} «{want}» applied — agent reports no current value to verify"
+                    ),
+                ));
+            }
             return;
         }
         self.note_config_divergence(config_id, want, &got);

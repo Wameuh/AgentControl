@@ -2658,3 +2658,89 @@ async fn set_config_option_verify_via_config_update() {
     s.kill().await;
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+/// #471 — agent muet : session/set_config_option réussit avec `{}`
+/// (pas de configOptions, aucune config_option_update). La valeur
+/// demandée reste affichée (optimiste) mais l'échéance de la
+/// vérification doit émettre config_unverified — jamais un succès
+/// muet. L'écriture optimiste dans meta.config_options ne doit PAS
+/// compter comme un compte-rendu (source : config_reported).
+fn fake_agent_setcfg_silent(dir: &Path) -> PathBuf {
+    let script = dir.join("fake-agent-setcfg-silent.py");
+    std::fs::write(
+        &script,
+        r#"import sys, json
+
+CONFIG = [{"id": "model", "name": "Model", "category": "model",
+           "currentValue": "default",
+           "options": [{"value": "default", "name": "Default"},
+                       {"value": "wanted-x", "name": "Wanted X"}]}]
+
+def ok(mid, result):
+    print(json.dumps({"jsonrpc": "2.0", "id": mid, "result": result}), flush=True)
+
+for line in sys.stdin:
+    line = line.strip()
+    if not line:
+        continue
+    msg = json.loads(line)
+    mid = msg.get("id")
+    method = msg.get("method")
+    params = msg.get("params") or {}
+    if mid is None:
+        continue
+    if method == "initialize":
+        ok(mid, {"protocolVersion": 1,
+                 "agentCapabilities": {"loadSession": True}})
+    elif method == "session/load":
+        ok(mid, {"sessionId": params.get("sessionId"),
+                 "configOptions": CONFIG})
+    elif method == "session/set_config_option":
+        # Succès sans aucun compte-rendu : ni configOptions jointes,
+        # ni notification.
+        ok(mid, {})
+    elif method == "session/prompt":
+        ok(mid, {"stopReason": "end_turn"})
+"#,
+    )
+    .unwrap();
+    script
+}
+
+#[tokio::test]
+async fn set_config_option_unverified_without_report() {
+    let Some(py) = python() else {
+        eprintln!("python missing — test skipped");
+        return;
+    };
+    let (s, dir) = tmp_session("setcfgunver", "native-setcfg-unver");
+    let agent = fake_agent_setcfg_silent(&dir);
+    let cmd = vec![py, agent.display().to_string()];
+    let ok = s
+        .spawn_agent(
+            &cmd,
+            &Default::default(),
+            Some("native-setcfg-unver".into()),
+            true,
+            json!([]),
+            None,
+            SpawnHints::default(),
+        )
+        .await
+        .unwrap();
+    assert!(ok && s.is_alive());
+    s.set_config_option("model", "wanted-x").await.unwrap();
+    // Valeur demandée affichée (optimiste) — mais pas de preuve.
+    assert_eq!(s.meta_snapshot().model.as_deref(), Some("wanted-x"));
+    // VERIFY_TTL = 300 ms sous cfg(test) — laisser l'échéance tirer.
+    tokio::time::sleep(std::time::Duration::from_millis(800)).await;
+    let texts = script_texts(&dir);
+    assert!(
+        texts
+            .iter()
+            .any(|t| t.contains("no current value to verify")),
+        "config_unverified sysline missing: {texts:?}"
+    );
+    s.kill().await;
+    let _ = std::fs::remove_dir_all(&dir);
+}
