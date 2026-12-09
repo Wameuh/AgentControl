@@ -1181,6 +1181,12 @@ export class FileExplorer {
       box.innerHTML = `<div class="ferr">${esc(String(e))}</div>`;
     }
     if (!el.isConnected || (valid && !valid())) return null;
+    // Un expandDir concurrent (clic manuel, quick-open, recherche,
+    // révélation auto — revealChain ne sérialise que cette dernière)
+    // a pu insérer sa boîte pendant notre list_dir : réutiliser celle-ci
+    // plutôt qu'empiler un doublon (.fchildren jumeaux + double watch).
+    const raced = el.nextElementSibling;
+    if (raced?.classList.contains("fchildren")) return raced as HTMLElement;
     el.after(box);
     arrow.textContent = "\u25be";
     // Dossier désormais affiché → watch FS (silencieux si non suivi).
