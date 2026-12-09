@@ -107,6 +107,13 @@ const SHAPES: Record<string, string> = {
     '<rect x="9" y="2.5" width="6" height="11" rx="3"/>' +
     '<path d="M5.5 11.5a6.5 6.5 0 0 0 13 0"/><path d="M12 18v3.5"/>',
   stop: '<rect x="7" y="7" width="10" height="10" rx="1.5" fill="currentColor" stroke="none"/>',
+  // Capture média (action-sheet « + » du composer Android)
+  camera:
+    '<path d="M4 8.5h3l1.8-2.5h6.4L17 8.5h3a1.5 1.5 0 0 1 1.5 1.5v9A1.5 1.5 0 0 1 17 20.5H7A1.5 1.5 0 0 1 4 19V10A1.5 1.5 0 0 1 4 8.5Z"/>' +
+    '<circle cx="12" cy="14" r="3.5"/>',
+  video:
+    '<rect x="3" y="6" width="13" height="12" rx="2"/>' +
+    '<path d="m16 10.5 5-3v9l-5-3"/>',
   // Envoi immédiat d'une entrée de file (interrompt le tour en cours)
   zap: '<path d="M13 2.5 5 13.5h5.5L10.5 21.5 19 10h-5.5Z"/>',
   trash:

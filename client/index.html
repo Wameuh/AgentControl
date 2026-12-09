@@ -204,6 +204,11 @@
             <div id="drop-hint" data-i18n="att_drop" hidden>Drop files to attach</div>
             <button id="btn-attach" hidden data-icon="plus" data-i18n-title="att_add" title="Attach file"></button>
             <input id="attach-pick" type="file" multiple hidden>
+            <!-- Captures Android (action-sheet du « + ») : `capture`
+                 traduit l'input en intent caméra/caméscope — un fichier
+                 unique, pas de `multiple`. -->
+            <input id="attach-photo" type="file" accept="image/*" capture="environment" hidden>
+            <input id="attach-video" type="file" accept="video/*" capture hidden>
             <div id="mic-hint" hidden></div>
             <div id="input-wrap">
               <div id="input-ghost" aria-hidden="true"></div>

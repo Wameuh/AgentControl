@@ -14,6 +14,7 @@
 
 import { $, esc, notify, showErr } from "../core/dom";
 import { icon, qIco } from "../ui/icons";
+import { nav } from "../ui/nav";
 import { call } from "../core/rpc";
 import { invoke, isWeb } from "../core/bridge";
 import { app } from "../core/state";
@@ -127,11 +128,27 @@ export class Attachments {
   init() {
     this.sid = app.current?.id ?? null;
     const pick = $("attach-pick") as HTMLInputElement;
-    $("btn-attach").onclick = () => pick.click();
+    // Android : le « + » ouvre une action-sheet (photo / vidéo / fichier)
+    // dont les deux captures passent par des inputs `capture` dédiés —
+    // la webview les traduit en intent caméra/caméscope. Ailleurs le
+    // « + » garde le picker direct, inchangé. Le test est fait au clic :
+    // le flag plateforme se résout en async après l'init.
+    $("btn-attach").onclick = () =>
+      isAndroid() ? this.openAttachSheet() : pick.click();
     pick.addEventListener("change", () => {
       if (pick.files?.length) this.addFiles([...pick.files]);
       pick.value = ""; // re-choisir le même fichier doit re-firer
     });
+    // Captures : File unique (pas de `multiple`), nom OEM souvent
+    // générique → addCapture pose un repli lisible. Annulation = pas de
+    // change ou files vide → aucun chip.
+    for (const [id, kind] of [
+      ["attach-photo", "photo"],
+      ["attach-video", "video"],
+    ] as const) {
+      const input = $(id) as HTMLInputElement;
+      input.addEventListener("change", () => this.addCapture(input, kind));
+    }
     // Collage (image copiée, fichier depuis un gestionnaire) → upload.
     $("input").addEventListener("paste", (e) => {
       const cd = e.clipboardData;
@@ -286,6 +303,44 @@ export class Attachments {
       this.parked.delete(id);
       kill(items);
     }
+  }
+
+  /** Action-sheet du « + » sur Android : trois entrées, chacune délègue
+   *  à un input file dédié (captures `capture` ou picker multiple). */
+  private openAttachSheet() {
+    nav.sheet([
+      {
+        icon: "camera",
+        label: t("att_take_photo"),
+        fn: () => ($("attach-photo") as HTMLInputElement).click(),
+      },
+      {
+        icon: "video",
+        label: t("att_take_video"),
+        fn: () => ($("attach-video") as HTMLInputElement).click(),
+      },
+      {
+        icon: "file",
+        label: t("att_pick_file"),
+        fn: () => ($("attach-pick") as HTMLInputElement).click(),
+      },
+    ]);
+  }
+
+  /** Fichier issu d'une capture caméra : entre dans la pipeline
+   *  standard (chips, tranches, chemins dans le message) avec un nom
+   *  de repli quand l'OEM livre un nom générique sans extension. */
+  private addCapture(input: HTMLInputElement, kind: "photo" | "video") {
+    const files = [...(input.files ?? [])];
+    input.value = ""; // re-capture du même média doit re-firer
+    if (!files.length) return; // capture annulée : rien à signaler
+    this.addSources(
+      files.map((f) => ({
+        name: captureName(f, kind),
+        size: f.size,
+        read: (s: number, e: number) => f.slice(s, e).arrayBuffer(),
+      })),
+    );
   }
 
   addFiles(files: File[]) {
@@ -577,6 +632,20 @@ function sanitizeName(name: string): string {
   const base = name.split(/[\\/]/).pop() ?? "";
   const safe = base.replace(/[^\p{L}\p{N} ._+()-]/gu, "_").trim();
   return safe && safe !== "." && safe !== ".." ? safe : "fichier";
+}
+
+/// Nom d'une capture caméra : le File OEM peut être anonyme ou porter un
+/// nom sans extension (« image », « video ») — repli lisible
+/// `photo-<ts>.<ext MIME>` / `video-<ts>.<ext MIME>` pour que le chemin
+/// donné à l'agent reste parlant.
+function captureName(f: File, kind: "photo" | "video"): string {
+  const n = (f.name ?? "").trim();
+  if (n && /\.[A-Za-z0-9]{1,8}$/.test(n)) return n;
+  const sub = (f.type || "").split("/")[1]?.split("+")[0] ?? "";
+  const ext =
+    (sub === "jpeg" ? "jpg" : sub || (kind === "photo" ? "jpg" : "mp4"))
+      .replace(/[^a-z0-9]/gi, "") || (kind === "photo" ? "jpg" : "mp4");
+  return `${kind}-${Date.now().toString(36)}.${ext.toLowerCase()}`;
 }
 
 /// Collision : `rapport.pdf` → `rapport-2.pdf`, `rapport-3.pdf`…
