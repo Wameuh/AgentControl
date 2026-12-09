@@ -597,6 +597,7 @@ impl Session {
                 // utilisée par expire_config_verify (jamais les
                 // écritures optimistes de meta.config_options).
                 *self.config_reported.lock().unwrap() = parsed.clone();
+                self.config_reported_gen.fetch_add(1, Ordering::SeqCst);
             }
             // #471 — cette annonce départage les valeurs modèle
             // demandées dont l'application n'a pas été confirmée
@@ -1613,6 +1614,7 @@ impl Session {
                         // #471 — idem handshake : la liste live est un
                         // compte-rendu agent pour expire_config_verify.
                         *self.config_reported.lock().unwrap() = options.clone();
+                        self.config_reported_gen.fetch_add(1, Ordering::SeqCst);
                         // #471 — annonce live : départage les valeurs
                         // modèle demandées en attente de vérification
                         // (même règle que le handshake ci-dessus).

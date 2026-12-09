@@ -2674,7 +2674,8 @@ fn fake_agent_setcfg_silent(dir: &Path) -> PathBuf {
 CONFIG = [{"id": "model", "name": "Model", "category": "model",
            "currentValue": "default",
            "options": [{"value": "default", "name": "Default"},
-                       {"value": "wanted-x", "name": "Wanted X"}]}]
+                       {"value": "wanted-x", "name": "Wanted X"},
+                       {"value": "wanted-y", "name": "Wanted Y"}]}]
 
 def ok(mid, result):
     print(json.dumps({"jsonrpc": "2.0", "id": mid, "result": result}), flush=True)
@@ -2740,6 +2741,152 @@ async fn set_config_option_unverified_without_report() {
             .iter()
             .any(|t| t.contains("no current value to verify")),
         "config_unverified sysline missing: {texts:?}"
+    );
+    s.kill().await;
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// #471 — clamp vers la valeur d'AVANT : l'agent émet une
+/// config_option_update rapportant `currentValue` identique à la valeur
+/// connue (`default`) pendant le RPC `session/set_config_option`, puis
+/// répond `{}`. Cette annonce est autoritaire — un clamp vers l'ancien
+/// état est un compte-rendu comme un autre : meta alignée sur `default`,
+/// divergence signalée (pas de « non vérifié »).
+fn fake_agent_setcfg_clamp_prior(dir: &Path) -> PathBuf {
+    let script = dir.join("fake-agent-setcfg-clamp-prior.py");
+    std::fs::write(
+        &script,
+        r#"import sys, json
+
+CONFIG = [{"id": "model", "name": "Model", "category": "model",
+           "currentValue": "default",
+           "options": [{"value": "default", "name": "Default"},
+                       {"value": "wanted-x", "name": "Wanted X"}]}]
+
+def ok(mid, result):
+    print(json.dumps({"jsonrpc": "2.0", "id": mid, "result": result}), flush=True)
+
+def notify(update):
+    print(json.dumps({"jsonrpc": "2.0", "method": "session/update",
+                      "params": update}), flush=True)
+
+for line in sys.stdin:
+    line = line.strip()
+    if not line:
+        continue
+    msg = json.loads(line)
+    mid = msg.get("id")
+    method = msg.get("method")
+    params = msg.get("params") or {}
+    if mid is None:
+        continue
+    if method == "initialize":
+        ok(mid, {"protocolVersion": 1,
+                 "agentCapabilities": {"loadSession": True}})
+    elif method == "session/load":
+        ok(mid, {"sessionId": params.get("sessionId"),
+                 "configOptions": CONFIG})
+    elif method == "session/set_config_option":
+        # Clamp vers l'ANCIENNE valeur : l'annonce doit faire foi même
+        # si elle égale la valeur d'avant le RPC.
+        notify({"sessionId": params.get("sessionId"),
+                "update": {"sessionUpdate": "config_option_update",
+                           "configOptions": [
+                               {"id": "model", "name": "Model",
+                                "category": "model",
+                                "currentValue": "default",
+                                "options": [{"value": "default"},
+                                            {"value": "wanted-x"}]}]}})
+        ok(mid, {})
+    elif method == "session/prompt":
+        ok(mid, {"stopReason": "end_turn"})
+"#,
+    )
+    .unwrap();
+    script
+}
+
+#[tokio::test]
+async fn set_config_option_clamp_to_prior_is_authoritative() {
+    let Some(py) = python() else {
+        eprintln!("python missing — test skipped");
+        return;
+    };
+    let (s, dir) = tmp_session("setcfgprior", "native-setcfg-prior");
+    let agent = fake_agent_setcfg_clamp_prior(&dir);
+    let cmd = vec![py, agent.display().to_string()];
+    let ok = s
+        .spawn_agent(
+            &cmd,
+            &Default::default(),
+            Some("native-setcfg-prior".into()),
+            true,
+            json!([]),
+            None,
+            SpawnHints::default(),
+        )
+        .await
+        .unwrap();
+    assert!(ok && s.is_alive());
+    s.set_config_option("model", "wanted-x").await.unwrap();
+    tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+    // Le rapporté (« default » = valeur d'avant) fait foi — jamais la
+    // demande optimiste.
+    assert_eq!(s.meta_snapshot().model.as_deref(), Some("default"));
+    let texts = script_texts(&dir);
+    assert!(
+        texts
+            .iter()
+            .any(|t| t.contains("requested — agent reports")),
+        "config_mismatch sysline missing: {texts:?}"
+    );
+    s.kill().await;
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// #471 — deux changements silencieux consécutifs : l'agent n'émet
+/// aucun compte-rendu après le handshake (config_reported reste figé
+/// sur « default »). La vérification armée pour la SECONDE demande ne
+/// doit pas traiter le rapport périmé comme une divergence — à
+/// l'échéance : config_unverified, pas config_mismatch.
+#[tokio::test]
+async fn set_config_option_stale_report_yields_unverified() {
+    let Some(py) = python() else {
+        eprintln!("python missing — test skipped");
+        return;
+    };
+    let (s, dir) = tmp_session("setcfgstale", "native-setcfg-silent");
+    let agent = fake_agent_setcfg_silent(&dir);
+    let cmd = vec![py, agent.display().to_string()];
+    let ok = s
+        .spawn_agent(
+            &cmd,
+            &Default::default(),
+            Some("native-setcfg-silent".into()),
+            true,
+            json!([]),
+            None,
+            SpawnHints::default(),
+        )
+        .await
+        .unwrap();
+    assert!(ok && s.is_alive());
+    s.set_config_option("model", "wanted-x").await.unwrap();
+    s.set_config_option("model", "wanted-y").await.unwrap();
+    // VERIFY_TTL = 300 ms sous cfg(test) — laisser l'échéance tirer.
+    tokio::time::sleep(std::time::Duration::from_millis(800)).await;
+    let texts = script_texts(&dir);
+    assert!(
+        texts
+            .iter()
+            .any(|t| t.contains("no current value to verify")),
+        "config_unverified sysline missing: {texts:?}"
+    );
+    assert!(
+        !texts
+            .iter()
+            .any(|t| t.contains("requested — agent reports")),
+        "stale report must not produce config_mismatch: {texts:?}"
     );
     s.kill().await;
     let _ = std::fs::remove_dir_all(&dir);

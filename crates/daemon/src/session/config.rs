@@ -294,19 +294,10 @@ impl Session {
         // déjà porter le compte-rendu post-application : config_gen
         // borne la fenêtre, son current_value « model » fait foi sur
         // la demande (même règle que la configOptions de réponse de
-        // session/set_config_option). `prior` = valeur connue avant le
-        // RPC : une annonce à l'identique et différente de la demande
-        // est ambiguë (annonce non liée ou clamp vers l'ancien) — elle
-        // ne fait pas foi, la vérification armée tranchera.
+        // session/set_config_option) — y compris quand il vaut la
+        // valeur d'avant : un clamp vers l'ancien état est un rapport
+        // comme un autre, pas une ambiguïté.
         let gen0 = self.config_gen.load(Ordering::SeqCst);
-        let prior = self
-            .meta
-            .lock()
-            .unwrap()
-            .config_options
-            .iter()
-            .find(|o| o.id == "model" || o.category == "model")
-            .map(|o| o.current_value.clone());
         match self
             .acp_request(
                 "session/set_model",
@@ -323,7 +314,6 @@ impl Session {
                         .iter()
                         .find(|o| o.id == "model" || o.category == "model")
                         .map(|o| o.current_value.clone())
-                        .filter(|g| g.as_str() == model || prior.as_deref() != Some(g.as_str()))
                 } else {
                     None
                 };
@@ -343,7 +333,7 @@ impl Session {
                     Some(_) => {}
                     // Pas de compte-rendu : la prochaine annonce
                     // configOptions (ou son absence) tranche.
-                    None => self.arm_config_verify("model", model, prior),
+                    None => self.arm_config_verify("model", model),
                 }
                 self.emit_model_applied(&effective, wanted);
                 // Action explicite de réparation : un changement de
@@ -1049,20 +1039,10 @@ impl Session {
         // ingérée PENDANT le RPC porte déjà le compte-rendu dans
         // meta.config_options (le handler remplace la liste). Sans
         // configOptions dans la réponse, lire cette valeur évite que
-        // l'écriture optimiste ci-dessous n'écrase le rapporté. `prior`
-        // = valeur connue avant le RPC : une annonce à l'identique et
-        // différente de la demande est ambiguë (annonce non liée ou
-        // clamp vers l'ancien) — elle ne fait pas foi, la vérification
-        // armée tranchera.
+        // l'écriture optimiste ci-dessous n'écrase le rapporté —
+        // y compris quand il vaut la valeur d'avant (clamp vers
+        // l'ancien état = rapport, pas ambiguïté).
         let gen0 = self.config_gen.load(Ordering::SeqCst);
-        let prior = self
-            .meta
-            .lock()
-            .unwrap()
-            .config_options
-            .iter()
-            .find(|o| o.id == config_id || o.category == config_id)
-            .map(|o| o.current_value.clone());
         let resp = match self
             .acp_request(
                 "session/set_config_option",
@@ -1111,8 +1091,8 @@ impl Session {
         // réellement retenue (le RPC peut réussir tout en clamppant ou
         // substituant). Lu avant que `fresh` ne soit déplacé dans meta.
         // Sinon, une config_option_update ingérée pendant le RPC fait
-        // foi à condition de rapporter une valeur nouvelle (≠ prior) ou
-        // la valeur demandée elle-même.
+        // foi — annonce autoritaire, même à valeur inchangée (un clamp
+        // vers l'ancien état est un rapport comme un autre).
         let reported = fresh
             .iter()
             .find(|o| o.id == config_id || o.category == config_id)
@@ -1128,7 +1108,6 @@ impl Session {
                     .iter()
                     .find(|o| o.id == config_id || o.category == config_id)
                     .map(|o| o.current_value.clone())
-                    .filter(|g| g.as_str() == value || prior.as_deref() != Some(g.as_str()))
             });
         // Valeur effective pour les champs canoniques meta : la
         // rapportée quand elle existe, la demandée sinon (optimiste —
@@ -1208,6 +1187,7 @@ impl Session {
             // compte-rendu agent : source « rapporté » de
             // expire_config_verify.
             *self.config_reported.lock().unwrap() = fresh.clone();
+            self.config_reported_gen.fetch_add(1, Ordering::SeqCst);
             // Le cache profil suit aussi les annonces portées par les
             // réponses (même mise à jour que le handler ConfigOptions).
             let agent = self.meta_snapshot().agent;
@@ -1234,7 +1214,7 @@ impl Session {
                 self.config_verify.lock().unwrap().remove(config_id);
                 self.note_config_divergence(config_id, value, r);
             }
-            None => self.arm_config_verify(config_id, value, prior),
+            None => self.arm_config_verify(config_id, value),
         }
         if has_fresh {
             self.check_config_verify(&fresh);
@@ -1275,7 +1255,7 @@ impl Session {
     /// modèle — seule dont la vérité conditionne l'affichage et le
     /// spawn — et ignoré en source catalogue (current_value y sont
     /// des clamps assumés).
-    fn arm_config_verify(&self, config_id: &str, want: &str, prior: Option<String>) {
+    fn arm_config_verify(&self, config_id: &str, want: &str) {
         if !self.is_model_config_id(config_id) {
             return;
         }
@@ -1283,11 +1263,16 @@ impl Session {
             return;
         }
         let seq = self.config_verify_seq.fetch_add(1, Ordering::SeqCst) + 1;
+        // Génération des rapports au moment de l'armement : à
+        // l'échéance, seul un config_reported postérieur peut juger la
+        // demande — un rapport périmé reste une incertitude, pas une
+        // divergence.
+        let reported_gen = self.config_reported_gen.load(Ordering::SeqCst);
         self.config_verify.lock().unwrap().insert(
             config_id.to_string(),
             ConfigVerify {
                 want: want.to_string(),
-                prior,
+                reported_gen,
                 seq,
             },
         );
@@ -1315,8 +1300,9 @@ impl Session {
     /// une annonce arrivée dans la fenêtre entre la lecture du
     /// rapporté et l'armement a déjà fait foi dans meta sans passer
     /// par `check_config_verify` — `== want` = confirmée tardivement
-    /// (silencieux), identique à `prior` ou vide = aucun compte-rendu
-    /// nouveau (incertitude honnête), sinon = divergence tardive.
+    /// (silencieux), rapport postérieur à l'armement ≠ `want` =
+    /// divergence tardive, rapport inchangé depuis l'armement ou vide
+    /// = aucune preuve postérieure (incertitude honnête).
     /// Option absente de la liste annoncée = canal de rapport
     /// structurellement inexistant pour cette clé → rien à signaler.
     fn expire_config_verify(&self, config_id: &str, seq: u64) {
@@ -1331,7 +1317,7 @@ impl Session {
             return;
         };
         let want = entry.want.as_str();
-        let prior = entry.prior.as_deref();
+        let reported_gen = entry.reported_gen;
         {
             let m = self.meta.lock().unwrap();
             if m.pending_config.contains_key(config_id)
@@ -1358,11 +1344,13 @@ impl Session {
         if got == want {
             return;
         }
-        if got.is_empty() || prior == Some(got.as_str()) {
-            // Aucun compte-rendu nouveau pour la demande : le RPC a
-            // réussi mais rien ne prouve la valeur retenue —
-            // incertitude honnête, dédupliquée comme config_mismatch
-            // (les ré-affirmations de respawn ne la répètent pas).
+        // Un rapport inchangé depuis l'armement est PÉRIMÉ : il ne
+        // peut pas juger la demande (ex. deux changements silencieux
+        // consécutifs — le rapport A d'avant B ne doit pas devenir
+        // une divergence pour C). Seul un rapport postérieur à
+        // l'armement fait foi ; sinon incertitude honnête,
+        // dédupliquée comme config_mismatch.
+        if got.is_empty() || self.config_reported_gen.load(Ordering::SeqCst) == reported_gen {
             let key = format!("unverified|{config_id}|{want}");
             if self.config_mismatch_seen.lock().unwrap().insert(key) {
                 self.emit(EventKind::sys(

@@ -67,12 +67,14 @@ struct ErrorHold {
 }
 
 /// Vérification post-application d'une valeur de config (#471) :
-/// `want` = valeur demandée, `prior` = current_value connue avant la
-/// demande (None = option absente), `seq` = génération d'armement (un
-/// ré-armement sur la même clé invalide le timer de l'ancienne).
+/// `want` = valeur demandée, `reported_gen` = génération des
+/// configOptions rapportées au moment de l'armement (un rapport
+/// postérieur seul peut juger la demande à l'échéance), `seq` =
+/// génération d'armement (un ré-armement sur la même clé invalide le
+/// timer de l'ancienne).
 struct ConfigVerify {
     want: String,
-    prior: Option<String>,
+    reported_gen: u64,
     seq: u64,
 }
 
@@ -288,6 +290,11 @@ pub struct Session {
     /// read-back) qui feraient croire à une confirmation à l'échéance
     /// de `expire_config_verify`.
     config_reported: Mutex<Vec<proto::ConfigOption>>,
+    /// Génération des `config_reported` — incrémentée à chaque annonce
+    /// agent ingérée. `ConfigVerify` la capture à l'armement : à
+    /// l'échéance, seul un rapport postérieur peut produire un
+    /// `config_mismatch` (un rapport périmé reste `config_unverified`).
+    config_reported_gen: AtomicU64,
     /// Séquence d'armement des vérifications — une ré-armement
     /// (nouvelle tentative sur la même clé) invalide le timer de
     /// l'ancienne.
@@ -516,6 +523,7 @@ impl Session {
             config_rejected: Mutex::new(HashMap::new()),
             config_verify: Mutex::new(HashMap::new()),
             config_reported: Mutex::new(Vec::new()),
+            config_reported_gen: AtomicU64::new(0),
             config_verify_seq: AtomicU64::new(0),
             config_mismatch_seen: Mutex::new(HashSet::new()),
             config_timeline: Mutex::new(BTreeMap::new()),
