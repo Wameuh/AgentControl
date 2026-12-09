@@ -27,6 +27,7 @@ import { call, callBg } from "../core/rpc";
 import { readFileBytes } from "../core/filefetch";
 import { app } from "../core/state";
 import { pushRecentFile, recentsId } from "../core/recent-files";
+import { cwdRelPath, relUnderRoot } from "../core/paths";
 import { isAndroid, isWindows } from "../core/chrome";
 import { setFileTitle, renderRecents } from "../mobile/files-head";
 import type { DirEntry } from "../core/types";
@@ -110,6 +111,7 @@ interface CurFile {
   crlf: boolean;            // fins de ligne CRLF → ré-écrites à la sauvegarde
   size: number;             // taille disque à la dernière tranche lue
   mtimeMs: number;          // mtime disque à la dernière tranche lue (garde)
+  ogen: number;             // génération d'ouverture (garde noteResolvedPath)
   loaded: number;           // octets du fichier chargés (curseur read)
   decoder: ((b: Uint8Array, last?: boolean) => string) | null;
   chunks: string[];         // texte décodé par tranche (jamais re-joint)
@@ -137,6 +139,25 @@ export class FileExplorer {
   /** cwd absolu de la session (rempli par loadTreeRoot) — sert à
    *  reconstruire le chemin absolu des résultats de recherche. */
   private treeRootDir = "";
+  /** Révélation arbre du fichier ouvert (#474) : `openRel` = chemin
+   *  relatif au cwd (null = hors workspace), `openAbs` = chemin absolu
+   *  candidat — recalé sur le chemin renvoyé par le démon dès qu'il
+   *  arrive (cur.abs, readFileBytes, pdf). `openRelTrusted` = openRel
+   *  issu d'un argument RELATIF : faisant foi dans l'espace des rels
+   *  de l'arree, un chemin absolu non canonique ne doit pas
+   *  l'écraser (le `path` du démon est un cwd.join non canonicalisé). */
+  private openRel: string | null = null;
+  private openAbs: string | null = null;
+  private openRelTrusted = false;
+  /** Génération d'ouverture : les résolutions asynchrones (1re tranche,
+   *  readFileBytes, pdf) ne sont admises que pour l'ouverture qui les
+   *  a demandées — une réponse tardive d'avant un switch de session
+   *  ou un nouvel openFilePanel est ignorée. */
+  private openGen = 0;
+  /** Sérialise les révélations (expandTo concurrents → .fchildren en
+   *  double) et invalide une révélation dépassée par une plus récente. */
+  private revealSeq = 0;
+  private revealChain: Promise<void> = Promise.resolve();
   private cur: CurFile | null = null;
   /** Chemin complet affiché par #fv-path (et copié au clic) — le chemin
    *  résolu par le démon quand il est connu, sinon le chemin demandé. */
@@ -197,6 +218,14 @@ export class FileExplorer {
     // panneau est masqué (reconnexion : ils sont morts côté démon de
     // toute façon, l'unwatch tombe alors à 0, sans effet).
     this.unwatchAll();
+    // L'arbre change de workspace : le fichier affiché (figé sur
+    // l'ancienne session) n'a plus de rel pertinent ici — et une
+    // révélation en vol ne doit pas sélectionner dans le nouvel arbre.
+    this.openRel = null;
+    this.openAbs = null;
+    this.openRelTrusted = false;
+    this.revealSeq++;
+    this.openGen++;
     if (this.treeOpen) {
       this.clearSearch();
       this.treeReady = this.loadTreeRoot();
@@ -233,14 +262,19 @@ export class FileExplorer {
     $("file-path").title = path;
     stopVideo();
     $("file-view").textContent = "…";
-    // Marque le noeud de l'arborescence correspondant
-    for (const n of $("file-tree").querySelectorAll<HTMLElement>(".fnode")) {
-      n.classList.toggle("sel", n.dataset.rel === path);
-    }
+    // Révélation arbre du fichier ouvert (#474) — fire-and-forget,
+    // remplace l'ancienne boucle .sel (rel/abs + ancêtres dépliés).
+    this.noteOpenedFile(path);
+    // Génération courante pour les résolutions asynchrones ci-dessous
+    // (readFileBytes image, pdf, première tranche texte via cur.ogen).
+    const ogen = this.openGen;
     const ext = /\.([a-zA-Z0-9]+)$/.exec(path)?.[1]?.toLowerCase() ?? "";
     if (ext === "pdf") {
       // Rendu canvas pdf.js — module dédié (hors pipeline texte/image).
-      await this.pdf.open(path, (p) => this.setViewPath(p));
+      await this.pdf.open(path, (p) => {
+        this.setViewPath(p);
+        this.noteResolvedPath(p, ogen);
+      });
       return;
     }
     if (VID_MIME[ext]) {
@@ -270,6 +304,7 @@ export class FileExplorer {
         const r = await readFileBytes(app.current.id, app.current.conn, path, 1536 * 1024);
         $("file-path").title = r.path || path;
         this.setViewPath(r.path || path);
+        if (r.path) this.noteResolvedPath(r.path, ogen);
         if (!r.truncated && r.bytes.length) {
           // Propriétés DOM — jamais injecté en markup.
           const img = document.createElement("img");
@@ -292,6 +327,7 @@ export class FileExplorer {
         sid: app.current.id, conn: app.current.conn,
         enc: opts?.enc ?? defaultEncoding(),
         bom: false, crlf: false, size: 0, mtimeMs: 0, loaded: 0,
+        ogen,
         decoder: null, chunks: [], binary: false,
         fetching: false, done: false, failed: false, gen: 0,
       };
@@ -394,7 +430,10 @@ export class FileExplorer {
         // Première tranche : chemin résolu + BOM (vide → rien à sniffer).
         cur.abs = r.path;
         $("file-path").title = r.path;
-        if (r.path) this.setViewPath(r.path);
+        if (r.path) {
+          this.setViewPath(r.path);
+          this.noteResolvedPath(r.path, cur.ogen);
+        }
         const bomEnc = sniffBom(bytes);
         cur.bom = bomEnc != null;
         if (bomEnc) cur.enc = bomEnc;
@@ -892,6 +931,10 @@ export class FileExplorer {
       // l'arbre vit dans le flottant détaché, toujours visible (ses
       // watches FS doivent continuer de le rafraîchir).
       if ($("ft-float").hidden) this.unwatchAll();
+      // Le panneau se cache : si l'arbre n'est plus visible (pas de
+      // flottant), une révélation en vol est annulée — rejouée à la
+      // prochaine ouverture.
+      this.revealOpened();
     })();
   }
 
@@ -1107,8 +1150,10 @@ export class FileExplorer {
   }
 
   /** Charge les enfants d'un dossier (lazy) et renvoie la boîte `.fchildren`
-   *  — ou celle déjà ouverte. null si le nœud a été détaché entre-temps. */
-  private async expandDir(el: HTMLElement): Promise<HTMLElement | null> {
+   *  — ou celle déjà ouverte. null si le nœud a été détaché entre-temps
+   *  ou si `valid` devient faux pendant le list_dir (révélation dépassée
+   *  → ni boîte ni watch insérés dans un arbre qui n'en veut plus). */
+  private async expandDir(el: HTMLElement, valid?: () => boolean): Promise<HTMLElement | null> {
     const next = el.nextElementSibling;
     if (next?.classList.contains("fchildren")) return next as HTMLElement;
     const arrow = el.querySelector<HTMLElement>(".farrow")!;
@@ -1135,7 +1180,13 @@ export class FileExplorer {
     } catch (e) {
       box.innerHTML = `<div class="ferr">${esc(String(e))}</div>`;
     }
-    if (!el.isConnected) return null;
+    if (!el.isConnected || (valid && !valid())) return null;
+    // Un expandDir concurrent (clic manuel, quick-open, recherche,
+    // révélation auto — revealChain ne sérialise que cette dernière)
+    // a pu insérer sa boîte pendant notre list_dir : réutiliser celle-ci
+    // plutôt qu'empiler un doublon (.fchildren jumeaux + double watch).
+    const raced = el.nextElementSibling;
+    if (raced?.classList.contains("fchildren")) return raced as HTMLElement;
     el.after(box);
     arrow.textContent = "\u25be";
     // Dossier désormais affiché → watch FS (silencieux si non suivi).
@@ -1180,6 +1231,11 @@ export class FileExplorer {
     } catch (e) {
       tree.innerHTML = `<div class="ferr">${esc(String(e))}</div>`;
     }
+    // Racine (re)chargée : treeRootDir canonique frais — recalcul du rel
+    // du fichier ouvert puis révélation dans l'arbre reconstruit (couvre
+    // aussi la première ouverture de la colonne après un openFilePanel).
+    this.refreshOpenRel();
+    this.revealOpened();
   }
 
   private setTreeVisible(v: boolean) {
@@ -1199,6 +1255,9 @@ export class FileExplorer {
     // La colonne arborescence prend/restitue de la largeur → le split
     // md (côte-à-côte ↔ empilé) se ré-évalue.
     this.updateSplitLayout();
+    // Visibilité de l'arbre changée : (re)tente la révélation du
+    // fichier ouvert — différée tant que l'arbre n'était pas visible.
+    this.revealOpened();
   }
 
   /** Visibilité du flottant = arbre affiché ET mode détaché. Le bouton
@@ -1234,6 +1293,9 @@ export class FileExplorer {
     this.syncFloat();
     // La colonne change de place → le split md se ré-évalue.
     this.updateSplitLayout();
+    // Le flottant attache/détache change la visibilité effective de
+    // l'arbre → (re)tente la révélation du fichier ouvert.
+    this.revealOpened();
   }
 
   /** Palette quick-open : révèle un dossier dans l'arbre — panneau et
@@ -1353,12 +1415,123 @@ export class FileExplorer {
     }
   }
 
+  // -- Révélation du fichier ouvert dans l'arbre (#474) -----------------
+
+  /** `abs` ramené au cwd de l'arbre ('/'-rel) — null si hors workspace
+   *  ou racine inconnue. Deux bases : treeRootDir (cwd canonique,
+   *  prioritaire) et le cwd BRUT de session — les chemins observés
+   *  (liens .flink, `path` du démon = cwd.join non canonicalisé) sont
+   *  exprimés dans l'espace du cwd saisi, symlink éventuel compris ;
+   *  comparer canonique-à-brut ratait le cas `/lien/ws` → `/real/ws`.
+   *  rootSegs/relUnderRoot gèrent '\', verbatim Windows et la casse. */
+  private absToTreeRel(abs: string): string | null {
+    const ci = isWindows();
+    for (const root of [this.treeRootDir, app.current?.cwd ?? ""]) {
+      const rel = relUnderRoot(abs, root, ci);
+      if (rel !== null) return rel;
+    }
+    return null;
+  }
+
+  /** Mémorise le fichier ouvert et tente la révélation immédiate.
+   *  `path` = argument d'openFilePanel : relatif au cwd → rel direct
+   *  (faisant foi) ; absolu → comparé aux racines (ci-dessus) ;
+   *  '~' → en attente du chemin résolu du démon. */
+  private noteOpenedFile(path: string) {
+    this.openGen++;
+    this.openAbs = null;
+    this.openRel = null;
+    this.openRelTrusted = false;
+    if (path.startsWith("~")) {
+      // Home du démon inconnu côté client → hors workspace jusqu'à ce
+      // que le chemin résolu du démon arrive (noteResolvedPath).
+    } else if (/^(\/|\\\\|[a-zA-Z]:[\\/])/.test(path)) {
+      this.openAbs = path;
+      this.openRel = this.absToTreeRel(path);
+    } else {
+      this.openRel = cwdRelPath(path);
+      this.openRelTrusted = true;
+    }
+    this.revealOpened();
+  }
+
+  /** Le démon a renvoyé le chemin absolu du fichier ouvert (read_file,
+   *  readFileBytes, pdf — cwd.join côté serveur, PAS canonicalisé) :
+   *  il fait foi quand il tombe dans le workspace (utile pour '~'
+   *  expandé), mais un résultat « hors workspace » peut être un faux
+   *  négatif (cwd via symlink ≠ treeRootDir canonique) → ne jamais
+   *  écraser un openRel issu d'un argument relatif. `gen` attache la
+   *  réponse à son ouverture : une résolution partie avant un switch
+   *  de session ou un nouvel openFilePanel est ignorée. */
+  private noteResolvedPath(abs: string, gen: number) {
+    if (!abs || gen !== this.openGen) return;
+    this.openAbs = abs;
+    const rel = this.absToTreeRel(abs);
+    const prev = this.openRel;
+    if (rel !== null || !this.openRelTrusted) this.openRel = rel;
+    if (this.openRel !== prev) this.revealOpened();
+  }
+
+  /** Recalcule openRel depuis openAbs avec la racine courante — appelé
+   *  après chaque loadTreeRoot (treeRootDir canonique fraîche). Un
+   *  openRel issu d'un argument relatif est conservé tel quel. */
+  private refreshOpenRel() {
+    if (this.openAbs && !this.openRelTrusted) {
+      this.openRel = this.absToTreeRel(this.openAbs);
+    }
+  }
+
+  /** Arbre effectivement visible : colonne affichée ET (panneau
+   *  fichiers ouvert OU flottant détaché affiché) — même critère que
+   *  onDirChanged. Déplier un arbre masqué créerait des watches pour
+   *  rien (le cycle de vie veut zéro watch arbre caché) → la
+   *  révélation est différée, rejouée aux transitions de visibilité
+   *  (setTreeVisible/setTreeFloat/closeFilePanel/loadTreeRoot). */
+  private treeVisible(): boolean {
+    return this.treeOpen && (!$("file-panel").hidden || !$("ft-float").hidden);
+  }
+
+  /** Révèle le fichier ouvert dans l'arbre — fire-and-forget : attend le
+   *  chargement racine en vol (treeReady), déplie les ancêtres,
+   *  sélectionne et scroll. Arbre/colonne fermés : aucune navigation
+   *  forcée et aucun watch — l'état (openRel) est conservé et la
+   *  révélation rejouée à la prochaine visibilité. Hors workspace
+   *  (openRel null) : retire le .sel mensonger. Une recherche active
+   *  est vidée par revealDir. */
+  private revealOpened() {
+    const rel = this.openRel;
+    const seq = ++this.revealSeq;
+    for (const n of $("file-tree").querySelectorAll<HTMLElement>(".fnode.sel")) {
+      n.classList.remove("sel");
+    }
+    if (rel == null) return;
+    this.revealChain = this.revealChain
+      .then(async () => {
+        if (seq !== this.revealSeq) return;
+        await this.treeReady;
+        if (seq !== this.revealSeq || this.openRel !== rel) return;
+        if (!this.treeVisible()) return;
+        // `valid` propage l'invalidation DANS expandTo : une révélation
+        // dépassée (autre fichier ouvert, panneau masqué, session
+        // changée) avorte avant chaque niveau et avant le .sel final.
+        await this.revealDir(rel, () =>
+          seq === this.revealSeq &&
+          this.openRel === rel &&
+          this.treeVisible());
+      })
+      .catch(() => {});
+  }
+
   /** Déplie les ancêtres de `rel` dans l'arbre (chargement lazy niveau
-   *  par niveau), sélectionne le nœud et le rend visible. */
-  private async revealDir(rel: string) {
+   *  par niveau), sélectionne le nœud et le rend visible. `valid` est
+   *  revalidé après chaque attente et avant le .sel — une révélation
+   *  dépassée ne laisse ni sélection ni expansion en vol. */
+  private async revealDir(rel: string, valid?: () => boolean) {
+    const node = await this.expandTo(rel, valid);
+    if (!node || (valid && !valid())) return;
+    // La recherche ne couvre que la vue arbre : vidée une fois la
+    // révélation acquise — un expandTo avorté n'y touche pas.
     this.clearSearch();
-    const node = await this.expandTo(rel);
-    if (!node) return;
     for (const n of $("file-tree").querySelectorAll<HTMLElement>(".fnode.sel")) {
       n.classList.remove("sel");
     }
@@ -1367,12 +1540,14 @@ export class FileExplorer {
   }
 
   /** Déplie les ancêtres de `rel` et renvoie son nœud — null si un
-   *  segment a disparu entre-temps ou n'est pas un dossier. */
-  private async expandTo(rel: string): Promise<HTMLElement | null> {
+   *  segment a disparu entre-temps, n'est pas un dossier, ou si `valid`
+   *  devient faux en cours de route (révélation dépassée). */
+  private async expandTo(rel: string, valid?: () => boolean): Promise<HTMLElement | null> {
     const segs = rel.split("/");
     let container: HTMLElement = $("file-tree");
     let node: HTMLElement | null = null;
     for (let i = 0; i < segs.length; i++) {
+      if (valid && !valid()) return null;
       const cur = segs.slice(0, i + 1).join("/");
       node = null;
       for (const ch of Array.from(container.children)) {
@@ -1385,8 +1560,8 @@ export class FileExplorer {
       if (!node) return null;
       if (i < segs.length - 1) {
         if (!node.classList.contains("is-dir")) return null;
-        const box = await this.expandDir(node);
-        if (!box) return null;
+        const box = await this.expandDir(node, valid);
+        if (!box || (valid && !valid())) return null;
         container = box;
       }
     }
