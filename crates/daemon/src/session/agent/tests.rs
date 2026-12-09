@@ -2982,7 +2982,6 @@ async fn set_model_unverified_without_model_channel() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
-
 /// Faux agent ACP qui logue chaque requête dans `req-peer.log` —
 /// pour vérifier le prompt effectivement remis à l'agent (texte
 /// wrappé de provenance, pas le brut de la file).
