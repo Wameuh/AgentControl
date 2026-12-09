@@ -1150,8 +1150,10 @@ export class FileExplorer {
   }
 
   /** Charge les enfants d'un dossier (lazy) et renvoie la boîte `.fchildren`
-   *  — ou celle déjà ouverte. null si le nœud a été détaché entre-temps. */
-  private async expandDir(el: HTMLElement): Promise<HTMLElement | null> {
+   *  — ou celle déjà ouverte. null si le nœud a été détaché entre-temps
+   *  ou si `valid` devient faux pendant le list_dir (révélation dépassée
+   *  → ni boîte ni watch insérés dans un arbre qui n'en veut plus). */
+  private async expandDir(el: HTMLElement, valid?: () => boolean): Promise<HTMLElement | null> {
     const next = el.nextElementSibling;
     if (next?.classList.contains("fchildren")) return next as HTMLElement;
     const arrow = el.querySelector<HTMLElement>(".farrow")!;
@@ -1178,7 +1180,7 @@ export class FileExplorer {
     } catch (e) {
       box.innerHTML = `<div class="ferr">${esc(String(e))}</div>`;
     }
-    if (!el.isConnected) return null;
+    if (!el.isConnected || (valid && !valid())) return null;
     el.after(box);
     arrow.textContent = "\u25be";
     // Dossier désormais affiché → watch FS (silencieux si non suivi).
@@ -1503,17 +1505,27 @@ export class FileExplorer {
         await this.treeReady;
         if (seq !== this.revealSeq || this.openRel !== rel) return;
         if (!this.treeVisible()) return;
-        await this.revealDir(rel);
+        // `valid` propage l'invalidation DANS expandTo : une révélation
+        // dépassée (autre fichier ouvert, panneau masqué, session
+        // changée) avorte avant chaque niveau et avant le .sel final.
+        await this.revealDir(rel, () =>
+          seq === this.revealSeq &&
+          this.openRel === rel &&
+          this.treeVisible());
       })
       .catch(() => {});
   }
 
   /** Déplie les ancêtres de `rel` dans l'arbre (chargement lazy niveau
-   *  par niveau), sélectionne le nœud et le rend visible. */
-  private async revealDir(rel: string) {
+   *  par niveau), sélectionne le nœud et le rend visible. `valid` est
+   *  revalidé après chaque attente et avant le .sel — une révélation
+   *  dépassée ne laisse ni sélection ni expansion en vol. */
+  private async revealDir(rel: string, valid?: () => boolean) {
+    const node = await this.expandTo(rel, valid);
+    if (!node || (valid && !valid())) return;
+    // La recherche ne couvre que la vue arbre : vidée une fois la
+    // révélation acquise — un expandTo avorté n'y touche pas.
     this.clearSearch();
-    const node = await this.expandTo(rel);
-    if (!node) return;
     for (const n of $("file-tree").querySelectorAll<HTMLElement>(".fnode.sel")) {
       n.classList.remove("sel");
     }
@@ -1522,12 +1534,14 @@ export class FileExplorer {
   }
 
   /** Déplie les ancêtres de `rel` et renvoie son nœud — null si un
-   *  segment a disparu entre-temps ou n'est pas un dossier. */
-  private async expandTo(rel: string): Promise<HTMLElement | null> {
+   *  segment a disparu entre-temps, n'est pas un dossier, ou si `valid`
+   *  devient faux en cours de route (révélation dépassée). */
+  private async expandTo(rel: string, valid?: () => boolean): Promise<HTMLElement | null> {
     const segs = rel.split("/");
     let container: HTMLElement = $("file-tree");
     let node: HTMLElement | null = null;
     for (let i = 0; i < segs.length; i++) {
+      if (valid && !valid()) return null;
       const cur = segs.slice(0, i + 1).join("/");
       node = null;
       for (const ch of Array.from(container.children)) {
@@ -1540,8 +1554,8 @@ export class FileExplorer {
       if (!node) return null;
       if (i < segs.length - 1) {
         if (!node.classList.contains("is-dir")) return null;
-        const box = await this.expandDir(node);
-        if (!box) return null;
+        const box = await this.expandDir(node, valid);
+        if (!box || (valid && !valid())) return null;
         container = box;
       }
     }
