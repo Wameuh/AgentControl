@@ -85,6 +85,7 @@ jobs:
           node tests/md-links-test.mjs
           node tests/flink-path-test.mjs
           sh tests/pair-sh-test.sh
+          sh tests/pair-install-test.sh
           python3 tests/ensure-daemon-e2e.py
           sh tests/bump-bound-test.sh
           bash ../tools/pr-ci-status-test.sh

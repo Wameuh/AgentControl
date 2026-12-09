@@ -1,0 +1,4 @@
+# Shell scripts must stay LF — a Windows checkout (autocrlf) would
+# turn shebangs into `#!/bin/sh\r` → « cannot execute: required file
+# not found » when the kernel resolves the interpreter.
+*.sh text eol=lf

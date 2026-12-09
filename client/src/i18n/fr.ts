@@ -162,6 +162,7 @@ export const fr: Record<Key, string> = {
   pairfail_key_too_big: "Clé trop volumineuse pour un QR code",
   pairfail_install: "La clé n'a pas pu être installée sur le serveur",
   pairfail_managed_ak: "authorized_keys est géré par un autre outil — appairage refusé",
+  pairfail_pairsh: "Le script d'appairage du serveur est absent ou corrompu — régénérez un QR pour le réinstaller",
   pairfail_transport: "L'appel SSH vers le serveur a échoué",
   fusion_h: "Fusion — deux modèles en parallèle", main_model: "Modèle principal",
   main_effort: "Effort principal", sidekick: "Sidekick", sidekick_effort: "Effort sidekick",
