@@ -373,11 +373,14 @@ impl Daemon {
         Ok(())
     }
 
-    /// Cible morte ou endormie : respawn de l'agent (même mécanique que
-    /// ResumeSession — respawn sort "asleep" le cas échéant) puis
-    /// livraison du message. Si un réveil déclenché par l'utilisateur est
-    /// déjà en vol, on s'enfile simplement (drain post-spawn) plutôt que
-    /// de lancer un second spawn.
+    /// Cible morte ou endormie : le message est enfilé d'abord (visible
+    /// « en attente » pendant tout le respawn — sinon le relais
+    /// d'appoint orchestrateur pourrait doubler l'envoi, #472), puis
+    /// respawn de l'agent (même mécanique que ResumeSession — respawn
+    /// sort "asleep" le cas échéant) et le drain post-spawn livre la
+    /// file. Si un réveil déclenché par l'utilisateur est déjà en vol,
+    /// on s'enfile simplement (drain post-spawn) plutôt que lancer un
+    /// second spawn.
     pub(super) async fn resume_and_deliver(
         self: &Arc<Self>,
         session: &str,
@@ -408,8 +411,18 @@ impl Daemon {
                 serde_json::json!({}),
                 "agent relaunched (agent→agent message)",
             ));
+            // Enfiler AVANT le respawn : pendant toute la fenêtre de
+            // respawn le message est « en attente » pour
+            // has_pending_peer_from — sinon peer_relayed le rate et
+            // le relais d'appoint de l'orchestrateur doublonne
+            // l'envoi (#472 review). Bonus : un échec de respawn le
+            // laisse en file (livré au prochain réveil) au lieu de
+            // perdre le PeerDelivery.
+            s.send_peer_message(peer, steer).await?;
             self.respawn(&s, true).await?;
-            s.send_peer_message(peer, steer).await
+            // Vrai = cible retombée endormie avec la file non vide :
+            // le drain post-spawn a pu manquer la fenêtre.
+            Ok(s.meta_snapshot().state == "asleep" && s.has_queued())
         }
         .await;
         s.wake_done();

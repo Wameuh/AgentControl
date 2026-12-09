@@ -770,8 +770,8 @@ impl Session {
                 // conversation — abandon, pas de remise en file dans
                 // le nouveau contexte (#472 review).
                 if self.context_reset_since(gen) {
-                    if let Some((f, _)) = &peer_from {
-                        self.peer_steer_end(f);
+                    if let Some((f, t)) = &peer_from {
+                        self.peer_steer_end(f, *t);
                     }
                     return Ok(false);
                 }
@@ -788,11 +788,11 @@ impl Session {
                 // solder la trace steer APRÈS — sinon une fenêtre où le
                 // message n'est ni en vol ni en file échapperait à
                 // has_pending_peer_from (#472 review).
-                if let Some((f, _)) = &peer_from {
-                    self.peer_steer_end(f);
+                if let Some((f, t)) = &peer_from {
+                    self.peer_steer_end(f, *t);
                 }
-            } else if let Some((f, _)) = &peer_from {
-                self.peer_steer_end(f);
+            } else if let Some((f, t)) = &peer_from {
+                self.peer_steer_end(f, *t);
             }
             return Ok(false);
         }
@@ -899,9 +899,16 @@ impl Session {
             .push((from.to_string(), sent_at));
     }
 
-    fn peer_steer_end(&self, from: &str) {
+    /// Solde la trace d'un steer pair — match exact sur (from, sent_at)
+    /// : deux steers concurrents du même expéditeur soldent le bon
+    /// marqueur (repli sur `from` seul si la marque a sauté).
+    fn peer_steer_end(&self, from: &str, sent_at: f64) {
         let mut f = self.peer_steer_flight.lock().unwrap();
-        if let Some(i) = f.iter().position(|(x, _)| x == from) {
+        let i = f
+            .iter()
+            .position(|(x, t)| x == from && *t == sent_at)
+            .or_else(|| f.iter().position(|(x, _)| x == from));
+        if let Some(i) = i {
             f.remove(i);
         }
     }
@@ -1525,10 +1532,12 @@ impl Session {
         delivered: bool,
     ) {
         self.steer_flight_end(text);
-        let peer_from = peer.as_ref().map(|p| p.sender_session().to_string());
+        let peer_from = peer
+            .as_ref()
+            .map(|p| (p.sender_session().to_string(), p.sent_at()));
         if self.context_reset_since(gen) {
-            if let Some(f) = &peer_from {
-                self.peer_steer_end(f);
+            if let Some((f, t)) = &peer_from {
+                self.peer_steer_end(f, *t);
             }
             return;
         }
@@ -1539,8 +1548,8 @@ impl Session {
                         self.emit(p.event(text));
                     }
                 }
-                if let Some(f) = &peer_from {
-                    self.peer_steer_end(f);
+                if let Some((f, t)) = &peer_from {
+                    self.peer_steer_end(f, *t);
                 }
             }
             other => {
@@ -1570,8 +1579,8 @@ impl Session {
                 // Solder la trace steer APRÈS la remise en file : pas
                 // de fenêtre où le message n'est ni en vol ni en file
                 // pour has_pending_peer_from (#472 review).
-                if let Some(f) = &peer_from {
-                    self.peer_steer_end(f);
+                if let Some((f, t)) = &peer_from {
+                    self.peer_steer_end(f, *t);
                 }
             }
         }
@@ -1989,7 +1998,7 @@ impl Session {
                         )
                         .await;
                         if let Some(f) = &peer_from {
-                            s.peer_steer_end(&f.0);
+                            s.peer_steer_end(&f.0, f.1);
                         }
                         return;
                     }
@@ -2002,7 +2011,7 @@ impl Session {
                     // reset » plutôt que « livré » (#469 review).
                     s.steer_flight_end(&text);
                     if let Some(f) = &peer_from {
-                        s.peer_steer_end(&f.0);
+                        s.peer_steer_end(&f.0, f.1);
                     }
                     if s.context_reset_since(gen) {
                         let _ = ack_tx.send(Some("context reset".into()));
@@ -2029,7 +2038,7 @@ impl Session {
                         )
                         .await;
                         if let Some(f) = &peer_from {
-                            s.peer_steer_end(&f.0);
+                            s.peer_steer_end(&f.0, f.1);
                         }
                         return;
                     }
@@ -2039,7 +2048,7 @@ impl Session {
                     // pas de remise en file dans le nouveau contexte.
                     if s.context_reset_since(gen) {
                         if let Some(f) = &peer_from {
-                            s.peer_steer_end(&f.0);
+                            s.peer_steer_end(&f.0, f.1);
                         }
                         let _ = ack_tx.send(Some("context reset".into()));
                         return;
@@ -2081,7 +2090,7 @@ impl Session {
                     // La remise en file couvre déjà la détection
                     // « pair en attente » — solder la trace steer.
                     if let Some(f) = &peer_from {
-                        s.peer_steer_end(&f.0);
+                        s.peer_steer_end(&f.0, f.1);
                     }
                     // ack APRÈS la réinsertion : la file renvoyée avec
                     // « requeued » contient déjà l'entrée restaurée.
