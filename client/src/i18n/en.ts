@@ -161,6 +161,7 @@ export const en = {
   pairfail_key_too_big: "Key too large for a QR code",
   pairfail_install: "The key could not be installed on the server",
   pairfail_managed_ak: "authorized_keys is managed by another tool — pairing refused",
+  pairfail_pairsh: "The pairing script on the server is missing or corrupted — generate a new QR code to reinstall it",
   pairfail_transport: "The SSH call to the server failed",
   fusion_h: "Fusion — two models in parallel", main_model: "Main model",
   main_effort: "Main effort", sidekick: "Sidekick", sidekick_effort: "Sidekick effort",

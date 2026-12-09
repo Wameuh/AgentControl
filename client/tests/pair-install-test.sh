@@ -5,12 +5,15 @@
 #   - pair.sh CRLF pré-existant (repro du bug : shebang `#!/bin/sh\r`
 #     → « cannot execute: required file not found ») → réécrit en LF
 #     exécutable, même si le marqueur de version est déjà à jour ;
-#   - pair.sh « version 4 » mais tronqué / non exécutable → réécrit ;
+#   - pair.sh « version courante » mais tronqué / non exécutable →
+#     réécrit ;
 #   - écriture atomique : tmp + mv, aucun pair.sh.tmp.* résiduel, pas
 #     de fichier final partiel pris pour valide ;
 #   - pair.sh sain à version courante → conservé (pas de réécriture).
-# L'install complet s'arrête ensuite à err:nohk (pas de host keys dans
-# le HOME de test) — seul l'état de $D/pair.sh est vérifié.
+# HERMÉTIQUE : le script généré est tronqué juste après l'auto-test
+# `--selftest` — la suite d'INSTALL_SH (scan /etc/ssh, écriture
+# authorized_keys, crontab) n'est jamais exécutée, la crontab réelle
+# de la machine ne peut pas être touchée.
 # Usage : sh tests/pair-install-test.sh — requiert sh, sed, awk, mktemp.
 set -u
 cd "$(dirname "$0")/.."
@@ -21,6 +24,7 @@ export HOME="$TMP/home"
 mkdir -p "$HOME/.ssh" "$HOME/.agentcontrol"
 D="$HOME/.agentcontrol"
 PAIR_SRC="$PWD/src-tauri/pair.sh"
+PVER=$(sed -n 's/^# ac-pair-version: \([0-9]*\).*/\1/p' "$PAIR_SRC" | head -n1)
 CR=$(printf '\r')
 
 fails=0
@@ -38,13 +42,16 @@ ok $? "INSTALL_SH extrait de pair.rs"
 # Contenu pair.sh normalisé LF (ce que normalize_lf produit côté Rust)
 tr -d '\r' < "$PAIR_SRC" > "$TMP/pair-lf.sh"
 
-# Génère le script d'install final pour un contenu pair.sh donné.
+# Génère le script d'install final pour un contenu pair.sh donné —
+# tronqué après l'auto-test --selftest (exit 0) : hermétique, jamais
+# de scan /etc/ssh ni de crontab.
 gen_install() { # $1 = fichier contenant le contenu pair.sh
-  sed -e 's/@PVER@/4/g' -e 's/@TTL@/300/g' -e 's/@RPORT@/7331/g' \
+  sed -e "s/@PVER@/$PVER/g" -e 's/@TTL@/300/g' -e 's/@RPORT@/7331/g' \
       -e 's/@KB64@/QUJD/g' "$TMP/install.tpl" > "$TMP/install.subst"
   awk -v pf="$1" '
     /^@PAIRSH@$/ { while ((getline l < pf) > 0) print l; next }
     { print }
+    /pair\.sh" --selftest/ { print "exit 0"; exit }
   ' "$TMP/install.subst" > "$TMP/install.final"
 }
 
@@ -77,7 +84,7 @@ ok $? "pair.sh réécrit : --selftest exécutable"
 cmp -s "$D/pair.sh" "$TMP/pair-lf.sh"
 ok $? "pair.sh réécrit : contenu identique à la source LF"
 
-# === 2. Version 4 mais tronqué (sentinelle perdue) ===================
+# === 2. Version courante mais tronqué (sentinelle perdue) ===========
 sed '$d' "$TMP/pair-lf.sh" > "$D/pair.sh"   # tout sauf « # ac-pair-eof »
 chmod 700 "$D/pair.sh"
 run_install
@@ -87,7 +94,7 @@ ok $? "pair.sh tronqué : réécrit intégralement"
 pairsh_exec_ok
 ok $? "pair.sh tronqué : exécutable après réparation"
 
-# === 3. Version 4, non exécutable ====================================
+# === 3. Version courante, non exécutable =============================
 cp "$TMP/pair-lf.sh" "$D/pair.sh"
 chmod 644 "$D/pair.sh"
 run_install

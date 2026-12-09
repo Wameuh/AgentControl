@@ -35,7 +35,7 @@ const URI_MAX: usize = 2800;
 /// marqueur `# ac-pair-version: N`, réinstallé si plus vieux.
 const PAIR_SH: &str = include_str!("../../pair.sh");
 /// Version attendue — l'install réécrit pair.sh si < PAIR_SH_VERSION.
-const PAIR_SH_VERSION: u32 = 4;
+const PAIR_SH_VERSION: u32 = 5;
 /// Fenêtre de vie de K côté serveur (heure serveur) — audit F-K1 : ≤5 min.
 const PAIR_TTL_S: u64 = 300;
 
@@ -527,7 +527,7 @@ echo "ok"
 /// required file not found ». `.gitattributes` fige LF à la source ;
 /// la normalisation runtime couvre les artefacts pré-existants.
 fn normalize_lf(s: &str) -> String {
-    s.replace("\r\n", "\n").replace('\r', "")
+    s.replace("\r\n", "\n").replace('\r', "\n")
 }
 
 fn build_install(k_b64: &str, rport: u16) -> String {
@@ -966,7 +966,7 @@ mod tests {
         for ph in ["@PAIRSH@", "@PVER@", "@TTL@", "@RPORT@", "@KB64@"] {
             assert!(!script.contains(ph), "unsubstituted placeholder {ph}");
         }
-        assert!(script.contains("# ac-pair-version: 4"));
+        assert!(script.contains(&format!("# ac-pair-version: {PAIR_SH_VERSION}")));
         assert!(script.contains("# ac-pair-eof"));
         assert!(script.contains("err:pairsh"));
         assert!(script.contains("--selftest"));
@@ -979,7 +979,7 @@ mod tests {
         let crlf = PAIR_SH.replace('\n', "\r\n");
         assert_eq!(normalize_lf(&crlf), normalize_lf(PAIR_SH));
         assert!(!normalize_lf(&crlf).contains('\r'));
-        // Et un \r isolé (vieux Mac) est aussi éliminé.
-        assert!(!normalize_lf("a\rb\r\nc\n").contains('\r'));
+        // Et un \r isolé (vieux Mac) devient un vrai saut de ligne.
+        assert_eq!(normalize_lf("a\rb\r\nc\n"), "a\nb\nc\n");
     }
 }

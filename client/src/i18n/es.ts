@@ -164,6 +164,7 @@ export const es: Record<Key, string> = {
   pairfail_key_too_big: "Clave demasiado grande para un código QR",
   pairfail_install: "La clave no se pudo instalar en el servidor",
   pairfail_managed_ak: "authorized_keys lo gestiona otra herramienta — emparejamiento rechazado",
+  pairfail_pairsh: "El script de emparejamiento del servidor falta o está dañado — genera un nuevo código QR para reinstalarlo",
   pairfail_transport: "La llamada SSH al servidor falló",
   fusion_h: "Fusión — dos modelos en paralelo", main_model: "Modelo principal",
   main_effort: "Esfuerzo principal", sidekick: "Sidekick", sidekick_effort: "Esfuerzo del sidekick",

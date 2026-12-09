@@ -1,5 +1,5 @@
 #!/bin/sh
-# ac-pair-version: 4
+# ac-pair-version: 5
 # ~/.agentcontrol/pair.sh <nonce> <rport>
 #
 # Forced command posée par authorized_keys via une ligne :
