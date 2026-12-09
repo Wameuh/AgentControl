@@ -111,6 +111,14 @@ remove_k_line() {
     return 0
 }
 
+# --selftest : preuve d'exécution pour l'install (le kernel a résolu
+# le shebang, le script est chargé) — aucune action métier, pas de
+# verrou, pas d'accès à authorized_keys.
+if [ "${1:-}" = "--selftest" ]; then
+    [ -n "${HOME:-}" ] || exit 1
+    exit 0
+fi
+
 # =====================================================================
 # --sweep : ménage périodique (cron user ou hook d'install) — lignes K
 # dont l'état est expiré, orphelines (>24 h sans .exp), .exp orphelins.
@@ -271,3 +279,4 @@ log "pair-ok $FP $LABEL"
 lock_drop
 echo "pair-ok:$FP"
 exit 0
+# ac-pair-eof

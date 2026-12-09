@@ -262,14 +262,44 @@ case "$ver" in
 esac
 [ -n "$ver" ] || echo "warn:sshd-version-unknown"
 
+# pair.sh : version ET santé — un marqueur frais ne suffit pas.
+# Réécriture si : version < attendue, shebang absent/CRLF, CR nulle
+# part dans le fichier, non régulier/lien/non exécutable/vide, tronqué
+# (sentinelle # ac-pair-eof absente) ou syntaxe invalide (`sh -n`).
 cur=$(sed -n 's/^# ac-pair-version: \([0-9]*\).*/\1/p' "$D/pair.sh" 2>/dev/null | head -n 1)
 case "$cur" in ''|*[!0-9]*) cur=0 ;; esac
-if [ "$cur" -lt @PVER@ ]; then
-cat > "$D/pair.sh" <<'ACPAIRSH'
+ps_ok=0
+if [ "$cur" -ge @PVER@ ] && [ -f "$D/pair.sh" ] && [ ! -L "$D/pair.sh" ] \
+   && [ -x "$D/pair.sh" ] && [ -s "$D/pair.sh" ] \
+   && [ "$(head -n 1 "$D/pair.sh" 2>/dev/null)" = '#!/bin/sh' ] \
+   && [ "$(tail -n 1 "$D/pair.sh" 2>/dev/null)" = '# ac-pair-eof' ] \
+   && ! LC_ALL=C grep -q "$(printf '\r')" "$D/pair.sh" 2>/dev/null; then
+  if command -v sh >/dev/null 2>&1; then
+    sh -n "$D/pair.sh" 2>/dev/null && ps_ok=1
+  else
+    ps_ok=1
+  fi
+fi
+rm -f "$D"/pair.sh.tmp.* 2>/dev/null
+if [ "$ps_ok" -eq 0 ]; then
+  # Atomique : tmp dans le même répertoire + mv — une coupure SSH ne
+  # laisse jamais un script partiel sous le nom final.
+  tmp="$D/pair.sh.tmp.$$"
+  cat > "$tmp" <<'ACPAIRSH'
 @PAIRSH@
 ACPAIRSH
-chmod 700 "$D/pair.sh"
+  chmod 700 "$tmp"
+  if [ "$(head -n 1 "$tmp" 2>/dev/null)" != '#!/bin/sh' ] \
+     || [ "$(tail -n 1 "$tmp" 2>/dev/null)" != '# ac-pair-eof' ] \
+     || { command -v sh >/dev/null 2>&1 && ! sh -n "$tmp" 2>/dev/null; }; then
+    rm -f "$tmp"; echo "err:pairsh"; exit 1
+  fi
+  mv -f "$tmp" "$D/pair.sh" || { rm -f "$tmp"; echo "err:pairsh"; exit 1; }
 fi
+# Auto-test d'exécution : le kernel doit résoudre le shebang — un
+# pair.sh « sain » mais non lançable (noexec, shebang exotique) est
+# refusé ici plutôt que de produire un QR voué à l'échec.
+"$D/pair.sh" --selftest >/dev/null 2>&1 || { echo "err:pairsh"; exit 1; }
 
 fps=""
 for f in /etc/ssh/ssh_host_*_key.pub; do
@@ -491,13 +521,22 @@ command -v flock >/dev/null 2>&1 && exec 9>&- || rm -rf "$D/pair.lock.d"
 echo "ok"
 "#;
 
+/// pair.sh normalisé LF — la source embarquée peut être CRLF si le
+/// build s'est fait sur un checkout Windows (autocrlf) : le shebang
+/// deviendrait `#!/bin/sh\r` et le kernel répondrait « cannot execute:
+/// required file not found ». `.gitattributes` fige LF à la source ;
+/// la normalisation runtime couvre les artefacts pré-existants.
+fn normalize_lf(s: &str) -> String {
+    s.replace("\r\n", "\n").replace('\r', "")
+}
+
 fn build_install(k_b64: &str, rport: u16) -> String {
     INSTALL_SH
         .replace("@PVER@", &PAIR_SH_VERSION.to_string())
         .replace("@TTL@", &PAIR_TTL_S.to_string())
         .replace("@RPORT@", &rport.to_string())
         .replace("@KB64@", k_b64)
-        .replace("@PAIRSH@", PAIR_SH)
+        .replace("@PAIRSH@", &normalize_lf(PAIR_SH))
 }
 
 /// Vérifie un nonce rendu par le serveur (hex 32) — il est interpolé
@@ -617,6 +656,7 @@ pub(crate) async fn pair_begin(
             "nohk" => "pair-failed:nohk:no host keys on the server — pairing impossible, use the endpoint-only code".into(),
             "managed-ak" => "pair-failed:managed-ak:authorized_keys is managed (symlink) — use manual mode".into(),
             "lock" => "pair-failed:lock:authorized_keys lock unavailable — retry".into(),
+            "pairsh" => "pair-failed:pairsh:server pair.sh missing or corrupted — reinstall failed, check the server".into(),
             other => format!("pair-failed:install:install refused by the server ({other})"),
         };
         return Err(msg);
@@ -913,4 +953,33 @@ pub(crate) fn pair_import_key(pem: String, name: String) -> Result<String, Strin
     client_core::ssh_native::import_paired_key(&pem, &name)
         .map(|p| p.to_string_lossy().into_owned())
         .map_err(|e| format!("pair-failed:key:{e:#}"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn pair_sh_install_is_lf_and_complete() {
+        let script = build_install("QUJD", 7331);
+        assert!(!script.contains('\r'), "install script must be LF-only");
+        for ph in ["@PAIRSH@", "@PVER@", "@TTL@", "@RPORT@", "@KB64@"] {
+            assert!(!script.contains(ph), "unsubstituted placeholder {ph}");
+        }
+        assert!(script.contains("# ac-pair-version: 4"));
+        assert!(script.contains("# ac-pair-eof"));
+        assert!(script.contains("err:pairsh"));
+        assert!(script.contains("--selftest"));
+    }
+
+    #[test]
+    fn pair_sh_normalization_survives_crlf_source() {
+        // Source embarquée simulée en CRLF (checkout Windows) : le
+        // script installé doit rester identique à la version LF.
+        let crlf = PAIR_SH.replace('\n', "\r\n");
+        assert_eq!(normalize_lf(&crlf), normalize_lf(PAIR_SH));
+        assert!(!normalize_lf(&crlf).contains('\r'));
+        // Et un \r isolé (vieux Mac) est aussi éliminé.
+        assert!(!normalize_lf("a\rb\r\nc\n").contains('\r'));
+    }
 }

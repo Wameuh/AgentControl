@@ -615,14 +615,28 @@ pub async fn pair_attempt(
         .find_map(|l| l.trim().strip_prefix("pair-ok:"))
         .map(str::trim)
         .with_context(|| {
-            format!(
-                "pair.sh refused (code {code}){}",
-                if err.trim().is_empty() {
-                    String::new()
-                } else {
-                    format!(" : {}", err.trim())
-                }
-            )
+            let detail = if err.trim().is_empty() {
+                String::new()
+            } else {
+                format!(" : {}", err.trim())
+            };
+            // 127 / « cannot execute » / « required file not found » =
+            // le shebang de pair.sh ne se résout pas côté serveur
+            // (script CRLF ou corrompu) — pas un refus métier
+            // pair-refused:* ; la prochaine pair_begin répare
+            // l'installation.
+            let exec_broken = code == 127
+                || err.contains("cannot execute")
+                || err.contains("required file not found")
+                || err.contains("No such file or directory");
+            if exec_broken {
+                format!(
+                    "pair.sh missing or corrupted on the server — \
+                     generate a new QR code to reinstall it{detail}"
+                )
+            } else {
+                format!("pair.sh refused (code {code}){detail}")
+            }
         })?;
     if fp != own_fp {
         bail!("inconsistent pair-ok — the installed key is not ours");
