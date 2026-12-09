@@ -6,15 +6,22 @@
 use crate::tools;
 use acp_core::{Conn, RpcError};
 use serde_json::{json, Value};
-use std::collections::{HashMap, VecDeque};
+use std::collections::HashMap;
+
+mod turnwatch;
 use std::path::Path;
 use std::process::Stdio;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
+use std::time::Instant;
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::process::{Child, Command};
 use tokio::sync::{mpsc, oneshot};
 use tokio::time::{timeout, Duration};
+use turnwatch::{
+    disarm_ends_on_continuation, track_stop_hook, track_turn_end, watchdog_loop, PromptQueue,
+    Timings,
+};
 
 /// Modèle annoncé par le contrôle `initialize` (alias + display).
 #[derive(Debug, Clone)]
@@ -63,9 +70,9 @@ pub struct Shared {
     /// control_request en vol → oneshot de la réponse `control_response`.
     pub ctrl_pending: Mutex<HashMap<String, oneshot::Sender<Result<Value, RpcError>>>>,
     pub ctrl_next: AtomicU64,
-    /// Prompts `session/prompt` en attente de leur `result` (FIFO —
-    /// claude traite les user messages dans l'ordre d'arrivée).
-    pub prompts: Mutex<VecDeque<oneshot::Sender<Result<Value, RpcError>>>>,
+    /// Prompts `session/prompt` en attente de leur `result` + état du
+    /// fallback end_turn (cf. PromptQueue).
+    pub prompts: Mutex<PromptQueue>,
     /// Permission requests ACP en vol : cancel → deny interrupt.
     pub perm_cancel: Mutex<Vec<(String, oneshot::Sender<()>)>>,
     pub perm_next: AtomicU64,
@@ -74,6 +81,16 @@ pub struct Shared {
     /// mort détectée ; `wait()` y est fait pour ne pas laisser de
     /// zombie. `kill_on_drop` en garde-fou.
     pub child: tokio::sync::Mutex<Child>,
+    /// Dernière ligne stdout lue — base du diagnostic « claude
+    /// silent » du watchdog (activité du process, PAS des pipes :
+    /// un waiter ac-wait fd-leaké #425/#503 ne peut ni fabriquer ni
+    /// masquer ce signal).
+    pub last_activity: Mutex<Instant>,
+    /// session/cancel en attente de la résolution du tour interrompu
+    /// — (deadline, mark `resolved` au moment du cancel). Le watchdog
+    /// tue le process si la résolution n'arrive pas sous cancel_grace.
+    pub cancel_at: Mutex<Option<(Instant, u64)>>,
+    pub timings: Timings,
 }
 
 impl Shared {
@@ -128,14 +145,24 @@ impl Shared {
     /// Enregistre un prompt en attente de son `result`.
     pub fn push_prompt(&self) -> oneshot::Receiver<Result<Value, RpcError>> {
         let (tx, rx) = oneshot::channel();
-        self.prompts.lock().unwrap().push_back(tx);
+        self.prompts.lock().unwrap().waiters.push_back(tx);
         rx
     }
 
     /// `session/cancel` : interrupt claude + débloque les permissions
     /// en vol (deny interrupt) pour que le tour avorte proprement.
+    /// Le watchdog tue le process si le tour interrompu n'est pas
+    /// résolu sous `cancel_grace` — un interrupt ignoré = process
+    /// wedged. Armé uniquement s'il y a un tour en vol : sans waiter,
+    /// il n'y a rien à interrompre et aucune deadline à courir.
     pub fn cancel(&self) {
         self.ctrl_cast(json!({"subtype": "interrupt"}));
+        let mark = {
+            let q = self.prompts.lock().unwrap();
+            (!q.waiters.is_empty()).then_some(q.resolved)
+        };
+        *self.cancel_at.lock().unwrap() =
+            mark.map(|m| (Instant::now() + self.timings.cancel_grace, m));
         let senders: Vec<oneshot::Sender<()>> = {
             let mut v = self.perm_cancel.lock().unwrap();
             v.drain(..).map(|(_, tx)| tx).collect()
@@ -158,7 +185,12 @@ impl Shared {
             i.dead = true;
         }
         let err = || RpcError::internal("claude process killed");
-        let prompts: Vec<_> = self.prompts.lock().unwrap().drain(..).collect();
+        let prompts: Vec<_> = {
+            let mut q = self.prompts.lock().unwrap();
+            let v: Vec<_> = q.waiters.drain(..).collect();
+            q.resolved += v.len() as u64;
+            v
+        };
         for tx in prompts {
             let _ = tx.send(Err(err()));
         }
@@ -486,6 +518,10 @@ pub async fn spawn(
         "stream-json",
         "--verbose",
         "--include-partial-messages",
+        // Cycle de vie des hooks (hook_started/hook_response) : un
+        // Stop hook s'exécute entre le end_turn et le result et peut
+        // bloquer la fin — le fallback doit le savoir.
+        "--include-hook-events",
         "--permission-prompt-tool",
         "stdio",
     ])
@@ -550,9 +586,12 @@ pub async fn spawn(
         write_tx,
         ctrl_pending: Mutex::new(HashMap::new()),
         ctrl_next: AtomicU64::new(1),
-        prompts: Mutex::new(VecDeque::new()),
+        prompts: Mutex::new(PromptQueue::default()),
         perm_cancel: Mutex::new(Vec::new()),
         perm_next: AtomicU64::new(1),
+        last_activity: Mutex::new(Instant::now()),
+        cancel_at: Mutex::new(None),
+        timings: Timings::from_env(),
         info: Mutex::new(Info {
             native_id: acp_id.to_string(),
             mode: "default".into(),
@@ -567,6 +606,9 @@ pub async fn spawn(
         }),
     });
     let shared = shared_placeholder.clone();
+    // Watchdog : diagnostic silence + récupération cancel→kill —
+    // indépendant de la forme exacte du hang.
+    tokio::spawn(watchdog_loop(shared_placeholder.clone()));
     let lines = BufReader::new(stdout).lines();
     tokio::spawn(run_actor(shared.clone(), lines));
 
@@ -586,6 +628,7 @@ async fn run_actor<R: tokio::io::AsyncRead + Unpin>(
         if line.is_empty() {
             continue;
         }
+        *shared.last_activity.lock().unwrap() = Instant::now();
         let Ok(v) = serde_json::from_str::<Value>(&line) else {
             continue;
         };
@@ -603,7 +646,12 @@ async fn finish_dead(shared: &Shared) {
         i.dead = true;
     }
     let err = || RpcError::internal("claude process exited");
-    let prompts: Vec<_> = shared.prompts.lock().unwrap().drain(..).collect();
+    let prompts: Vec<_> = {
+        let mut q = shared.prompts.lock().unwrap();
+        let v: Vec<_> = q.waiters.drain(..).collect();
+        q.resolved += v.len() as u64;
+        v
+    };
     for tx in prompts {
         let _ = tx.send(Err(err()));
     }
@@ -831,6 +879,9 @@ async fn handle_system(shared: &Arc<Shared>, v: &Value) {
                 }));
             }
         }
+        "hook_started" | "hook_progress" | "hook_response" => {
+            track_stop_hook(shared, subtype, v);
+        }
         "api_retry" => {
             let attempt = v.get("attempt").and_then(Value::as_u64).unwrap_or(0);
             let delay = v.get("retry_delay_ms").and_then(Value::as_u64).unwrap_or(0);
@@ -901,6 +952,12 @@ async fn handle_assistant(shared: &Arc<Shared>, v: &Value) {
         Some(c) => c,
         None => return,
     };
+    // Sidechain (Task / background subagents) : ni jauge contexte ni
+    // suivi de fin de tour — leurs end_turn ne concernent pas le
+    // prompt principal.
+    let sidechain = v
+        .get("parent_tool_use_id")
+        .is_some_and(|p| !p.is_null() && p.as_str() != Some(""));
     for block in content {
         if block.get("type").and_then(Value::as_str) != Some("tool_use") {
             continue;
@@ -935,9 +992,6 @@ async fn handle_assistant(shared: &Arc<Shared>, v: &Value) {
     // signal fiable pour la jauge. Les messages de sidechain (Task et
     // autres sous-agents, parent_tool_use_id renseigné) ne font pas
     // partie du contexte principal : exclus.
-    let sidechain = v
-        .get("parent_tool_use_id")
-        .is_some_and(|p| !p.is_null() && p.as_str() != Some(""));
     if !sidechain {
         if let Some(u) = usage_of(msg.get("usage")) {
             let (used, size) = context_usage(shared, &u);
@@ -945,6 +999,14 @@ async fn handle_assistant(shared: &Arc<Shared>, v: &Value) {
             let cost = shared.info.lock().unwrap().cost_total;
             shared.emit_usage(used, size, cost);
         }
+        // Activité main-chain postérieure à une fin armée : un seul
+        // prompt en vol → c'est la continuation de son tour (Stop
+        // hook block, reprise…) → désarme les fins prématurées avant
+        // d'évaluer ce stop. 2+ waiters → attribution ambiguë, on garde.
+        disarm_ends_on_continuation(&mut shared.prompts.lock().unwrap());
+        // stop_reason terminal → armement du fallback de completion
+        // (le `result` final n'est pas garanti upstream).
+        track_turn_end(shared, msg);
     }
 }
 
@@ -966,6 +1028,15 @@ async fn handle_user(shared: &Arc<Shared>, v: &Value) {
         Value::String(_) => return, // écho de notre propre prompt
         _ => vec![],
     };
+    // tool_result / feedback de hook postérieurs à une fin armée :
+    // un seul prompt en vol → continuation de son tour → désarme
+    // (sidechain exclu ; 2+ waiters = attribution ambiguë, on garde).
+    let sidechain = v
+        .get("parent_tool_use_id")
+        .is_some_and(|p| !p.is_null() && p.as_str() != Some(""));
+    if !sidechain {
+        disarm_ends_on_continuation(&mut shared.prompts.lock().unwrap());
+    }
     for block in blocks {
         if block.get("type").and_then(Value::as_str) != Some("tool_result") {
             continue;
@@ -1060,7 +1131,56 @@ async fn handle_result(shared: &Arc<Shared>, v: &Value) {
     let stop_reason = v.get("stop_reason").and_then(Value::as_str);
     let aborted = terminal.starts_with("aborted")
         || matches!(stop_reason, Some("cancelled") | Some("canceled"));
-    let tx = shared.prompts.lock().unwrap().pop_front();
+
+    // Corrélation FIFO / late-result. Un `result` arrivant APRÈS un
+    // fallback end_turn solde le tour DÉJÀ résolu — il ne doit pas
+    // être attribué au prompt suivant. Règles :
+    // - une fin de tour armée existe → ce result solde le plus vieux
+    //   tour non résolu (le result d'un tour plus récent ne peut pas
+    //   devancer les résultats plus anciens) → pop normal ;
+    // - sinon, result « propre » + crédit de late-result frais →
+    //   absorbé SANS dépiler (le tour qu'il solde est déjà résolu) ;
+    // - results anormaux (abort/error) → toujours le tour courant :
+    //   un cancel ou un échec ne doit jamais être absorbé par un
+    //   crédit stale.
+    enum Pop {
+        Waiter(Option<oneshot::Sender<Result<Value, RpcError>>>),
+        Late,
+    }
+    let pop = {
+        let mut q = shared.prompts.lock().unwrap();
+        let had_pending = q.pending_ends.pop_front().is_some();
+        let ttl = shared.timings.late_result_ttl;
+        while q.late_results.front().is_some_and(|t| t.elapsed() > ttl) {
+            q.late_results.pop_front();
+        }
+        let abnormal = aborted || is_error || subtype.starts_with("error");
+        // Le crédit n'absorbe que les results cohérents avec la fin
+        // armée (end_turn/stop_sequence) : un result max_tokens ou
+        // refusal est forcément celui du tour SUIVANT — le tour soldé
+        // par fallback avait un stop terminal end_turn, le sien ne
+        // peut pas être max_tokens. Sans ce garde-fou, le result
+        // propre de P2 serait absorbé et P2 resterait pendu (ces
+        // stops n'arment pas de pending_end → pas de fallback non
+        // plus).
+        let absorbable = matches!(stop_reason, Some("end_turn") | Some("stop_sequence"));
+        if !had_pending && !abnormal && absorbable && q.late_results.pop_front().is_some() {
+            Pop::Late
+        } else {
+            let tx = q.waiters.pop_front();
+            if tx.is_some() {
+                q.resolved += 1;
+            }
+            Pop::Waiter(tx)
+        }
+    };
+    let tx = match pop {
+        Pop::Late => {
+            tracing::info!("claude result absorbed by post-fallback late-result credit");
+            return;
+        }
+        Pop::Waiter(tx) => tx,
+    };
     let Some(tx) = tx else { return };
 
     if aborted {

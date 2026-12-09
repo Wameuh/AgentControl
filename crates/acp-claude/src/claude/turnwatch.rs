@@ -1,0 +1,424 @@
+//! Fallback de completion `end_turn`, watchdog et corrélation
+//! prompts/result — extrait de `claude.rs` (taille du module).
+//!
+//! Couvre le trou protocolaire où claude termine un tour par un
+//! `stop_reason` terminal puis n'émet JAMAIS le `type=result` final
+//! (anthropics/claude-code#30333, #1920, #39700) : sans ça le RPC
+//! `session/prompt` reste ouvert et le démon affiche « working » à
+//! jamais. Voir les commentaires de chaque fonction pour les règles
+//! de corrélation FIFO / late-result / Stop hooks.
+
+use super::Shared;
+use acp_core::RpcError;
+use serde_json::{json, Value};
+use std::collections::VecDeque;
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+use tokio::sync::oneshot;
+
+/// Réglages temporels du fallback de completion et du watchdog —
+/// surchargeables par env (tests, tuning prod).
+#[derive(Debug, Clone, Copy)]
+pub struct Timings {
+    /// Grâce laissée au `result` normal après un stop_reason terminal
+    /// avant de synthétiser la completion (fallback).
+    pub result_grace: Duration,
+    /// Âge max d'un crédit de late-result : un `result` arrivant après
+    /// le fallback solde le tour DÉJÀ résolu, pas le prompt suivant.
+    /// Un crédit dont le result n'arrive jamais expire pour ne pas
+    /// absorber les results des tours suivants.
+    pub late_result_ttl: Duration,
+    /// Silence stdout de claude avec prompt en vol → notice diagnostic
+    /// (cas sans end_turn NI result — ex. anthropics/claude-code#39700).
+    pub silence_warn: Duration,
+    /// Délai après session/cancel sans `result` → kill du process
+    /// wedged (l'interrupt a été ignoré ; la session reste reprenable
+    /// via --resume).
+    pub cancel_grace: Duration,
+    /// Période du watchdog.
+    pub watchdog_tick: Duration,
+    /// Borne du report du fallback pendant un Stop hook en vol : un
+    /// Stop hook s'exécute APRÈS le end_turn et AVANT le result — le
+    /// tour n'est pas fini tant qu'il n'a pas répondu. Au-delà de
+    /// cette grâce (hook lui-même wedged) on laisse le fallback
+    /// tirer plutôt que de recréer un hang éternel.
+    pub stop_hook_grace: Duration,
+}
+
+impl Timings {
+    pub(crate) fn from_env() -> Self {
+        fn ms(name: &str, default: u64) -> Duration {
+            std::env::var(name)
+                .ok()
+                .and_then(|v| v.parse::<u64>().ok())
+                .map(Duration::from_millis)
+                .unwrap_or_else(|| Duration::from_millis(default))
+        }
+        Self {
+            result_grace: ms("ACPD_RESULT_GRACE_MS", 3_000),
+            late_result_ttl: ms("ACPD_LATE_RESULT_TTL_MS", 60_000),
+            silence_warn: ms("ACPD_SILENCE_WARN_MS", 120_000),
+            cancel_grace: ms("ACPD_CANCEL_GRACE_MS", 30_000),
+            watchdog_tick: ms("ACPD_WATCHDOG_TICK_MS", 10_000),
+            stop_hook_grace: ms("ACPD_STOP_HOOK_GRACE_MS", 120_000),
+        }
+    }
+}
+
+/// Fin de tour détectée côté messages assistant (stop_reason
+/// terminal) en attente du `result` qui devrait suivre.
+pub(crate) struct PendingEnd {
+    /// stopReason ACP synthétisé (end_turn — seul stop armant).
+    stop: &'static str,
+    /// Instant d'armement — l'échéance de fallback est
+    /// armed_at + result_grace.
+    armed_at: Instant,
+    /// Un Stop hook a été armé JUSTE APRÈS ce end_turn
+    /// (hook_started) : une réponse bloquante prouve que CETTE fin
+    /// était prématurée — elle est désarmée quel que soit le nombre
+    /// de waiters (contrairement aux frames de continuation, une
+    /// réponse de hook est sans ambiguïté : elle appartient au tour
+    /// qui vient de finir).
+    hooked: bool,
+}
+
+/// File des prompts `session/prompt` en attente de leur `result`
+/// (FIFO — claude traite les user messages dans l'ordre d'arrivée) +
+/// état de corrélation fin de tour / fallback. Un seul mutex pour
+/// waiters + pending_ends + crédits : le fallback et `handle_result`
+/// ne peuvent pas s'entrelacer.
+///
+/// Limite assumée : dans le scénario dégradé « result manquant puis
+/// tour suivant » (le bug upstream que ce fallback répare), l'ordre
+/// d'arrivée des `result` ne permet pas de distinguer à quel prompt
+/// ils appartiennent — le FIFO peut donc attribuer le result du tour
+/// N au prompt N-1 déjà résolu par fallback (absorbé par le crédit)
+/// et les stopReason peuvent se croiser. Mieux vaut une attribution
+/// approximative qu'un hang ; les notices fallback gardent la trace.
+#[derive(Default)]
+pub struct PromptQueue {
+    pub(crate) waiters: VecDeque<oneshot::Sender<Result<Value, RpcError>>>,
+    /// stop_reasons terminaux vus sur la chaîne principale, en
+    /// attente du `result` qui devrait suivre chacun — FIFO comme les
+    /// tours. Plusieurs entrées sont possibles précisément dans le
+    /// scénario du bug (result manquant puis tour suivant).
+    pub(crate) pending_ends: VecDeque<PendingEnd>,
+    /// Crédits de late-result : un `result` arrivant APRÈS un fallback
+    /// solde le tour déjà résolu — il ne doit pas être attribué au
+    /// prompt suivant. Horodaté (TTL) : si le result n'arrive jamais,
+    /// le crédit expire au lieu d'absorber les résultats suivants.
+    pub(crate) late_results: VecDeque<Instant>,
+    /// Dernière notice « claude silent » émise (anti-spam watchdog).
+    pub(crate) silence_notice_at: Option<Instant>,
+    /// Nombre de prompts résolus (result, fallback, kill) — mark de
+    /// corrélation pour le watchdog de cancel : un cancel n'est soldé
+    /// que quand le tour interrompu a produit sa résolution, pas quand
+    /// la file entière est vide (un prompt suivant ne doit pas payer
+    /// la deadline d'un interrupt déjà abouti).
+    pub(crate) resolved: u64,
+    /// Stop hooks en vol (`--include-hook-events`, hook_event=Stop) :
+    /// ils tournent après le end_turn et avant le result — le tour
+    /// n'est pas fini tant qu'ils n'ont pas répondu. `since` = début
+    /// du plus ancien hook en vol (borne stop_hook_grace).
+    pub(crate) stop_hooks: u32,
+    pub(crate) stop_hook_since: Option<Instant>,
+}
+
+// ---------------------------------------------------------------------------
+// Fonctions fallback / watchdog
+// ---------------------------------------------------------------------------
+
+/// stop_reason terminal d'un message assistant principal → stopReason
+/// ACP. Exclus : tool_use/null (le tour continue), pause_turn (tour
+/// suspendu qui reprendra — pas une fin), et refusal/max_tokens :
+/// claude peut ENCHAÎNER automatiquement après eux (fallback model
+/// sur refusal — system/model_refusal_fallback, reprise
+/// max-output-tokens) avec un silence supérieur à la grâce. Le
+/// end_turn de la continuation arma le fallback à sa place ; si le
+/// tour est vraiment fini sans result, le watchdog cancel/kill et la
+/// notice silence prennent le relais.
+fn terminal_stop_reason(s: &str) -> Option<&'static str> {
+    match s {
+        "end_turn" | "stop_sequence" => Some("end_turn"),
+        _ => None,
+    }
+}
+
+/// Une frame main-chain postérieure à une fin armée : si UN SEUL
+/// prompt est non résolu, cette activité ne peut être que la
+/// continuation de son tour (Stop hook decision=block /
+/// additionalContext, reprise après hook) — aucun prompt plus récent
+/// ne peut l'expliquer → les fins armées étaient prématurées, on les
+/// désarme (le end_turn de la continuation réarmera sa propre grâce).
+///
+/// Avec 2+ waiters l'attribution est structurellement ambiguë (un
+/// prompt steer peut avoir été poussé avant la fin du tour
+/// précédent) : on GARDE les fins armées — le fallback les résoudra
+/// en FIFO, ce qui vaut mieux qu'une désarmement qui recréerait le
+/// hang. Les fins sans waiter sont de toute façon ignorées au drain.
+pub(crate) fn disarm_ends_on_continuation(q: &mut PromptQueue) {
+    if q.waiters.len() <= 1 {
+        q.pending_ends.clear();
+    }
+}
+
+/// Cycle de vie des Stop hooks (`--include-hook-events`) : un Stop
+/// hook s'exécute APRÈS le end_turn et AVANT le result — il peut être
+/// lent, et surtout renvoyer decision=block / additionalContext ou
+/// sortir en code 2 : le tour continue alors (le end_turn était
+/// prématuré). Sans ce suivi le fallback résoudrait le prompt pendant
+/// que claude produit encore la suite.
+pub(crate) fn track_stop_hook(shared: &Shared, subtype: &str, v: &Value) {
+    if v.get("hook_event").and_then(Value::as_str) != Some("Stop") {
+        return;
+    }
+    let mut q = shared.prompts.lock().unwrap();
+    match subtype {
+        "hook_started" => {
+            if q.stop_hooks == 0 {
+                q.stop_hook_since = Some(Instant::now());
+            }
+            q.stop_hooks += 1;
+            // Le hook a été déclenché par le end_turn le plus récent
+            // (dos de la deque) — on le marque pour qu'une réponse
+            // bloquante sache quelle fin est prématurée.
+            if let Some(e) = q.pending_ends.back_mut() {
+                e.hooked = true;
+            }
+        }
+        "hook_progress" => {
+            // Hook long mais vivant : la borne court à partir de la
+            // dernière activité du hook.
+            if q.stop_hooks > 0 {
+                q.stop_hook_since = Some(Instant::now());
+            }
+        }
+        "hook_response" => {
+            q.stop_hooks = q.stop_hooks.saturating_sub(1);
+            if q.stop_hooks == 0 {
+                q.stop_hook_since = None;
+            }
+            // Sortie bloquante → le tour continue : la fin qui a
+            // déclenché ce hook était prématurée — désarmée par
+            // identité (marque `hooked`), indépendamment du nombre
+            // de waiters : un prompt queued ne peut pas avoir
+            // commencé, la réponse prouve à quel tour elle appartient.
+            // Repli sur la règle « un seul prompt en vol » pour les
+            // fins non rattachées à un hook.
+            if stop_hook_blocks(v) {
+                q.pending_ends.retain(|e| !e.hooked);
+                disarm_ends_on_continuation(&mut q);
+            }
+        }
+        _ => {}
+    }
+}
+
+/// Le `hook_response` Stop indique-t-il une poursuite du tour ?
+/// `decision: "block"` ou `additionalContext` dans le JSON de sortie
+/// du hook, ou exit_code 2 — MAIS `continue: false` dans ce JSON
+/// prend le dessus sur tout (y compris exit 2) : ce n'est alors PAS
+/// une continuation.
+fn stop_hook_blocks(v: &Value) -> bool {
+    let out = v
+        .get("stdout")
+        .or_else(|| v.get("output"))
+        .and_then(Value::as_str)
+        .unwrap_or("");
+    if let Ok(j) = serde_json::from_str::<Value>(out.trim()) {
+        let cont = j
+            .get("continue")
+            .or_else(|| j.pointer("/hookSpecificOutput/continue"));
+        if cont.and_then(Value::as_bool) == Some(false) {
+            return false;
+        }
+        if j.get("decision").and_then(Value::as_str) == Some("block")
+            || j.pointer("/hookSpecificOutput/additionalContext")
+                .is_some_and(|c| !c.is_null())
+        {
+            return true;
+        }
+    }
+    v.get("exit_code").and_then(Value::as_i64) == Some(2)
+}
+
+/// Suit le stop_reason des messages assistant de la chaîne PRINCIPALE
+/// (jamais sidechain/`parent_tool_use_id`, jamais isReplay — filtrés
+/// en amont) pour armer le fallback de completion : claude n'émet
+/// pas toujours le `result` final (anthropics/claude-code#30333,
+/// #1920, #39700 — end_turn visible puis silence). Sans ça le RPC
+/// session/prompt reste ouvert et le démon affiche « working » à
+/// jamais alors que le contenu final est déjà streamé.
+pub(crate) fn track_turn_end(shared: &Arc<Shared>, msg: &Value) {
+    let stop = match msg.get("stop_reason").and_then(Value::as_str) {
+        Some(s) => s,
+        // stop_reason absent/null : pas de verdict — ne pas désarmer
+        // les fins de tour éventuellement armées.
+        None => return,
+    };
+    // stop_reason explicite non terminal (tool_use, pause_turn…) :
+    // le tour continue — on n'arme rien. Les fins de tour DÉJÀ
+    // armées ne sont JAMAIS désarmées ici : avec des prompts
+    // queued/steered, l'activité qui suit un end_turn peut
+    // appartenir au tour SUIVANT, pas à celui qui vient de finir —
+    // les vider casserait le fallback du tour précédent.
+    let Some(acp_stop) = terminal_stop_reason(stop) else {
+        return;
+    };
+    let mut q = shared.prompts.lock().unwrap();
+    q.pending_ends.push_back(PendingEnd {
+        stop: acp_stop,
+        armed_at: Instant::now(),
+        hooked: false,
+    });
+    drop(q);
+    // Timer de grâce : à l'échéance on draine les fins de tour
+    // dues (le drain est idempotent — un result déjà arrivé a
+    // dépilé l'entrée).
+    let grace = shared.timings.result_grace;
+    let sh = shared.clone();
+    tokio::spawn(async move {
+        tokio::time::sleep(grace).await;
+        drain_overdue_ends(&sh);
+    });
+}
+
+/// Résout par fallback tout `pending_end` dont la grâce est écoulée
+/// et dont le `result` n'est pas arrivé — dans l'ordre FIFO. Chaque
+/// résolution pose un crédit de late-result : le vrai `result`, s'il
+/// arrive ensuite, solde ce tour-ci SANS dépiler le waiter suivant.
+/// Appelé par les timers de grâce ET en backstop par le watchdog.
+fn drain_overdue_ends(shared: &Shared) {
+    let grace = shared.timings.result_grace;
+    let now = Instant::now();
+    let mut resolved: Vec<(&'static str, oneshot::Sender<Result<Value, RpcError>>)> = Vec::new();
+    {
+        let mut q = shared.prompts.lock().unwrap();
+        // Stop hook en vol et frais : le end_turn qui a armé ces fins
+        // n'était pas la fin du tour — on reporte le fallback. Passé
+        // stop_hook_grace (hook wedged) on laisse tirer quand même.
+        if q.stop_hooks > 0
+            && q.stop_hook_since
+                .is_some_and(|t| now.duration_since(t) < shared.timings.stop_hook_grace)
+        {
+            return;
+        }
+        while let Some(pe) = q.pending_ends.front() {
+            if pe.armed_at + grace > now {
+                break;
+            }
+            let pe = q.pending_ends.pop_front().unwrap();
+            if let Some(tx) = q.waiters.pop_front() {
+                q.late_results.push_back(now);
+                q.resolved += 1;
+                resolved.push((pe.stop, tx));
+            }
+            // Fin de tour sans waiter (result déjà passé ou prompt
+            // jamais enregistré) : rien à résoudre, pas de crédit.
+        }
+    }
+    for (stop, tx) in resolved {
+        // Trace explicite : ce n'est PAS le chemin nominal — le bug
+        // upstream (result absent) reste visible dans les logs et le fil.
+        tracing::warn!("claude result missing — {stop} fallback");
+        shared.update(json!({
+            "sessionUpdate": "notice",
+            "message": format!(
+                "claude result missing — {stop} fallback: prompt resolved without upstream result"
+            ),
+        }));
+        let _ = tx.send(Ok(json!({"stopReason": stop})));
+    }
+}
+
+/// Watchdog périodique — couvre les hangs SANS stop_reason terminal
+/// (milieu de tour figé, anthropics/claude-code#39700) que le fallback
+/// ne peut pas deviner :
+///
+/// - silence stdout prolongé avec prompt en vol → notice visible ;
+/// - cancel sans `result` sous cancel_grace → kill du process wedged
+///   (la session reste reprenable : le transcript vit côté claude).
+///
+/// La mesure porte sur l'activité stdout de claude — jamais sur les
+/// pipes : un waiter ac-wait fd-leaké (#425/#503) ne peut ni fabriquer
+/// ni masquer ce diagnostic, et ne bloque pas la résolution d'un
+/// prompt dont le `result` arrive normalement.
+pub(crate) async fn watchdog_loop(shared: Arc<Shared>) {
+    loop {
+        tokio::time::sleep(shared.timings.watchdog_tick).await;
+        if shared.is_dead() {
+            return;
+        }
+        watchdog_tick(&shared).await;
+    }
+}
+
+async fn watchdog_tick(shared: &Shared) {
+    // Backstop du fallback : un timer de grâce perdu (ordonnancement)
+    // ne doit pas laisser une fin de tour échu sans résolution.
+    drain_overdue_ends(shared);
+    let now = Instant::now();
+    // Cancel en attente de la résolution du tour interrompu ? Le mark
+    // `resolved` avance dès que N'IMPORTE quel prompt est résolu — le
+    // premier résultat post-cancel est forcément celui du tour
+    // interrompu (FIFO), donc un prompt suivant ne paie jamais la
+    // deadline d'un interrupt déjà abouti.
+    let cancel_pending = *shared.cancel_at.lock().unwrap();
+    if let Some((dl, mark)) = cancel_pending {
+        let (waiting, resolved) = {
+            let q = shared.prompts.lock().unwrap();
+            (!q.waiters.is_empty(), q.resolved)
+        };
+        if !waiting || resolved > mark {
+            *shared.cancel_at.lock().unwrap() = None;
+        } else if now >= dl {
+            let grace = shared.timings.cancel_grace;
+            tracing::warn!("claude ignored interrupt for {grace:?} — killing wedged process");
+            shared.update(json!({
+                "sessionUpdate": "notice",
+                "message": format!(
+                    "claude did not answer interrupt within {}s — process killed; the session can be resumed (session/load)",
+                    grace.as_secs()
+                ),
+            }));
+            shared.kill().await;
+        }
+        return;
+    }
+    // Silence stdout avec prompt en vol ? (permission ou control en
+    // attente = attente LÉGITIME côté claude — pas de diagnostic.)
+    let (waiting, silent_for, last_notice) = {
+        let q = shared.prompts.lock().unwrap();
+        let waiting = !q.waiters.is_empty() || !q.pending_ends.is_empty();
+        let blocked = !shared.perm_cancel.lock().unwrap().is_empty()
+            || !shared.ctrl_pending.lock().unwrap().is_empty();
+        let last = *shared.last_activity.lock().unwrap();
+        (
+            waiting && !blocked,
+            now.duration_since(last),
+            q.silence_notice_at,
+        )
+    };
+    if !waiting {
+        shared.prompts.lock().unwrap().silence_notice_at = None;
+        return;
+    }
+    let warn = shared.timings.silence_warn;
+    if silent_for < warn {
+        return;
+    }
+    let rewarn = last_notice
+        .map(|t| now.duration_since(t) >= warn)
+        .unwrap_or(true);
+    if rewarn {
+        shared.prompts.lock().unwrap().silence_notice_at = Some(now);
+        tracing::warn!("claude stdout silent for {silent_for:?} with prompt pending");
+        shared.update(json!({
+            "sessionUpdate": "notice",
+            "message": format!(
+                "claude silent for {}s with a prompt in flight — possible hang; send session/cancel to interrupt",
+                silent_for.as_secs()
+            ),
+        }));
+    }
+}

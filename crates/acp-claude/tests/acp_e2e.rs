@@ -27,13 +27,22 @@ async fn start(scenario: Value) -> (Client, tempfile::TempDir) {
     let scen = dir.path().join("scenario.json");
     std::fs::write(&scen, scenario.to_string()).unwrap();
     let bin = env!("CARGO_BIN_EXE_acp-claude");
-    let mut child = Command::new(bin)
-        .env("ACPD_CLAUDE_BIN", FAKE)
+    let mut cmd = Command::new(bin);
+    cmd.env("ACPD_CLAUDE_BIN", FAKE)
         .env("FAKE_SCENARIO", &scen)
         .env("FAKE_PIDFILE", dir.path().join("fake.pid"))
         .env("FAKE_DUMP", dir.path().join("dump.jsonl"))
         .env("HOME", dir.path())
-        .env("PATH", std::env::var("PATH").unwrap_or_default())
+        .env("PATH", std::env::var("PATH").unwrap_or_default());
+    // "_env": {"ACPD_*": "…"} — timings du fallback/watchdog par test.
+    if let Some(env) = scenario.get("_env").and_then(Value::as_object) {
+        for (k, v) in env {
+            if let Some(vs) = v.as_str() {
+                cmd.env(k, vs);
+            }
+        }
+    }
+    let mut child = cmd
         .stdin(std::process::Stdio::piped())
         .stdout(std::process::Stdio::piped())
         .stderr(std::process::Stdio::null())
@@ -1498,4 +1507,756 @@ async fn rate_limit_event_partial_unified_windows() {
     assert_eq!(seven2["status"], "allowed_warning");
     assert_eq!(seven2["utilization"].as_f64().unwrap(), 0.55);
     assert_eq!(seven2["resetsAt"], 1797000000u64);
+}
+
+// ---------------------------------------------------------------------------
+// #470 — fallback de completion : end_turn visible mais `result` jamais
+// émis en amont (anthropics/claude-code#30333, #1920, #39700).
+// ---------------------------------------------------------------------------
+
+/// Message assistant de fin de tour (stop_reason terminal).
+fn asst_end(text: &str) -> Value {
+    json!({"type":"assistant","message":{"role":"assistant","content":[
+        {"type":"text","text":text}
+    ],"stop_reason":"end_turn"}})
+}
+
+fn ok_result() -> Value {
+    json!({"type":"result","subtype":"success","is_error":false,
+           "stop_reason":"end_turn",
+           "usage":{"input_tokens":1,"output_tokens":1},"total_cost_usd":0.0})
+}
+
+/// `result` success avec un stop_reason choisi — permet de distinguer
+/// quelle résolution (result vs fallback) a soldé quel prompt.
+fn ok_result_sr(stop: &str) -> Value {
+    json!({"type":"result","subtype":"success","is_error":false,
+           "stop_reason":stop,
+           "usage":{"input_tokens":1,"output_tokens":1},"total_cost_usd":0.0})
+}
+
+/// `result` cancelled — réponse typique d'un interrupt abouti.
+fn cancelled_result() -> Value {
+    json!({"type":"result","subtype":"success","is_error":false,
+           "stop_reason":"cancelled",
+           "usage":{"input_tokens":1,"output_tokens":1},"total_cost_usd":0.0})
+}
+
+/// Timings courts pour les tests de fallback/watchdog.
+fn fast_env() -> Value {
+    json!({
+        "ACPD_RESULT_GRACE_MS": "200",
+        "ACPD_LATE_RESULT_TTL_MS": "5000",
+        "ACPD_SILENCE_WARN_MS": "400",
+        "ACPD_WATCHDOG_TICK_MS": "50",
+        "ACPD_CANCEL_GRACE_MS": "400",
+    })
+}
+
+/// Notices « result missing » collectées (fallback end_turn).
+fn fallback_notices(c: &Client) -> Vec<String> {
+    c.notes
+        .lock()
+        .unwrap()
+        .iter()
+        .filter_map(|n| update_of(n, "notice"))
+        .filter_map(|u| u["message"].as_str().map(String::from))
+        .filter(|m| m.contains("result missing"))
+        .collect()
+}
+
+#[tokio::test]
+async fn end_turn_without_result_resolves_via_fallback() {
+    // Tour 1 : end_turn puis JAMAIS de result (le bug upstream).
+    // Tour 2 : result normal — la session doit rester pleinement
+    // fonctionnelle après un fallback.
+    let mut scen = init_scenario(json!([
+        [asst_end("done")],
+        [asst_end("second"), ok_result()],
+    ]));
+    scen["default_turn"] = json!([]);
+    scen["_env"] = fast_env();
+    let (mut c, _d) = start(scen).await;
+    let r = handshake(&mut c).await;
+    let sid = r["sessionId"].as_str().unwrap().to_string();
+
+    let v = send_prompt(&mut c, &sid, "one").await;
+    assert_eq!(v["result"]["stopReason"], "end_turn");
+
+    let v = send_prompt(&mut c, &sid, "two").await;
+    assert_eq!(v["result"]["stopReason"], "end_turn");
+
+    // Exactement UN fallback tracé — le 2e tour est passé par le
+    // result normal (pending_end armé → pop nominal, pas de crédit
+    // absorbé à tort).
+    let notices = fallback_notices(&c);
+    assert_eq!(notices.len(), 1, "notices: {notices:?}");
+    assert!(notices[0].contains("end_turn fallback"), "{notices:?}");
+}
+
+#[tokio::test]
+async fn sidechain_and_replay_end_turn_do_not_fallback() {
+    // end_turn sur une frame isReplay et sur une sidechain (Task /
+    // background subagent, parent_tool_use_id) ne doit JAMAIS armer
+    // le fallback du prompt principal — sinon on résoudrait le tour
+    // principal sur la foi d'un sous-agent.
+    let turn = json!([
+        {"type":"assistant","isReplay":true,"parent_tool_use_id":null,
+         "message":{"role":"assistant","content":[{"type":"text","text":"old"}],
+                    "stop_reason":"end_turn"}},
+        {"type":"assistant","parent_tool_use_id":"toolu_task",
+         "message":{"role":"assistant","content":[{"type":"text","text":"sub"}],
+                    "stop_reason":"end_turn"}},
+        // Le silence dépasse la grâce : si l'un des deux end_turn
+        // ci-dessus avait armé le fallback, le prompt serait déjà
+        // résolu + notice émise.
+        {"_sleep":0.5},
+        asst_end("main"),
+        ok_result(),
+    ]);
+    let mut scen = init_scenario(json!([turn]));
+    scen["default_turn"] = json!([]);
+    scen["_env"] = fast_env();
+    let (mut c, _d) = start(scen).await;
+    let r = handshake(&mut c).await;
+    let sid = r["sessionId"].as_str().unwrap().to_string();
+
+    let v = send_prompt(&mut c, &sid, "hi").await;
+    assert_eq!(v["result"]["stopReason"], "end_turn");
+    assert!(
+        fallback_notices(&c).is_empty(),
+        "fallback indu par sidechain/replay: {:?}",
+        fallback_notices(&c)
+    );
+}
+
+#[tokio::test]
+async fn late_result_after_fallback_does_not_settle_next_prompt() {
+    // Tour 1 : end_turn, puis result EN RETARD (après la grâce de
+    // 200 ms — le fake dort 600 ms). Le fallback résout P1 et pose un
+    // crédit de late-result.
+    // P2 est envoyé pendant que le fake dort encore dans le script du
+    // tour 1 : son waiter est déjà en file quand le result tardif
+    // arrive — il NE DOIT PAS être soldé par ce result (FIFO).
+    // Le tour 2 n'émet son chunk distinctif qu'après : si P2 était
+    // résolu à tort par le result tardif, sa réponse précéderait le
+    // chunk — le test le détecte.
+    let turn1 = json!([
+        asst_end("one"),
+        {"_sleep":0.6},
+        ok_result(),
+    ]);
+    let turn2 = json!([
+        {"_sleep":0.4},
+        {"type":"stream_event","event":{"type":"content_block_delta",
+            "delta":{"type":"text_delta","text":"P2MARK"}}},
+        asst_end("two"),
+        ok_result(),
+    ]);
+    let mut scen = init_scenario(json!([turn1, turn2]));
+    scen["default_turn"] = json!([]);
+    scen["_env"] = fast_env();
+    let (mut c, _d) = start(scen).await;
+    let r = handshake(&mut c).await;
+    let sid = r["sessionId"].as_str().unwrap().to_string();
+
+    let v1 = send_prompt(&mut c, &sid, "one").await;
+    assert_eq!(v1["result"]["stopReason"], "end_turn");
+
+    // P2 part pendant le sleep du tour 1 (result tardif à ~600 ms).
+    let id2 = c.next_id;
+    c.next_id += 1;
+    c.send(
+        json!({"jsonrpc":"2.0","id":id2,"method":"session/prompt","params":{
+        "sessionId":sid,"prompt":[{"type":"text","text":"two"}]}}),
+    )
+    .await;
+
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(30);
+    let mut saw_mark = false;
+    let mut resp2 = None;
+    while resp2.is_none() {
+        let v = c.recv(deadline).await;
+        if let Some(u) = v.pointer("/params/update") {
+            if u["sessionUpdate"] == "agent_message_chunk"
+                && u.pointer("/content/text").and_then(Value::as_str) == Some("P2MARK")
+            {
+                saw_mark = true;
+            }
+        }
+        if v.get("id") == Some(&json!(id2)) {
+            resp2 = Some(v);
+        }
+    }
+    assert!(
+        saw_mark,
+        "P2 résolu avant son contenu — le result tardif de P1 a été attribué à P2"
+    );
+    assert_eq!(resp2.unwrap()["result"]["stopReason"], "end_turn");
+    assert_eq!(fallback_notices(&c).len(), 1);
+}
+
+#[tokio::test]
+async fn concurrent_prompts_keep_fifo_with_fallback() {
+    // Steer : P2 part pendant que P1 est encore dans sa grâce. Le
+    // tour 2 émet end_turn + result(max_tokens) — le result solde P1
+    // (FIFO, le plus vieux waiter) et P2 est soldé par SON fallback
+    // en end_turn. Les stopReason distincts prouvent l'attribution
+    // sans tri tautologique des ids.
+    let turn1 = json!([asst_end("one")]); // end_turn, pas de result
+    let turn2 = json!([asst_end("two"), ok_result_sr("max_tokens")]);
+    let mut scen = init_scenario(json!([turn1, turn2]));
+    scen["default_turn"] = json!([]);
+    let mut env = fast_env();
+    // Grâce large : le result du tour 2 doit arriver bien avant
+    // l'échéance du fallback de P1 pour garantir l'ordre voulu.
+    env["ACPD_RESULT_GRACE_MS"] = json!("400");
+    scen["_env"] = env;
+    let (mut c, _d) = start(scen).await;
+    let r = handshake(&mut c).await;
+    let sid = r["sessionId"].as_str().unwrap().to_string();
+
+    let id1 = c.next_id;
+    c.next_id += 1;
+    c.send(
+        json!({"jsonrpc":"2.0","id":id1,"method":"session/prompt","params":{
+        "sessionId":sid,"prompt":[{"type":"text","text":"one"}]}}),
+    )
+    .await;
+    // P2 pendant la grâce de P1 (end_turn émis, result jamais venu).
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    let id2 = c.next_id;
+    c.next_id += 1;
+    c.send(
+        json!({"jsonrpc":"2.0","id":id2,"method":"session/prompt","params":{
+        "sessionId":sid,"prompt":[{"type":"text","text":"two"}]}}),
+    )
+    .await;
+
+    let mut stops = std::collections::HashMap::new();
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(30);
+    while stops.len() < 2 {
+        let v = c.recv(deadline).await;
+        if v.get("id") == Some(&json!(id1)) || v.get("id") == Some(&json!(id2)) {
+            let stop = v["result"]["stopReason"]
+                .as_str()
+                .unwrap_or("?")
+                .to_string();
+            stops.insert(v["id"].as_u64().unwrap(), stop);
+        }
+    }
+    // P1 soldé par le result du tour 2 (FIFO) → stop_reason max_tokens ;
+    // P2 soldé par son propre fallback end_turn.
+    assert_eq!(stops[&id1], "max_tokens", "FIFO: {stops:?}");
+    assert_eq!(stops[&id2], "end_turn", "FIFO: {stops:?}");
+    assert_eq!(fallback_notices(&c).len(), 1, "{:?}", fallback_notices(&c));
+}
+
+#[tokio::test]
+async fn next_turn_tool_use_does_not_disarm_pending_fallback() {
+    // Régression review : P1 finit par end_turn sans result — son
+    // fallback est armé. P2 démarre PENDANT la grâce avec un
+    // stop_reason non terminal (tool_use). Cette activité appartient
+    // au tour SUIVANT : elle ne doit pas désarmer la fin de tour de
+    // P1, sinon le result de P2 solderait P1 (FIFO) et P2 resterait
+    // pendu indéfiniment.
+    let turn1 = json!([asst_end("one")]); // end_turn, pas de result
+    let turn2 = json!([
+        {"type":"assistant","message":{"role":"assistant","content":[
+            {"type":"tool_use","id":"toolu_x","name":"Bash",
+             "input":{"command":"ls"}}],
+            "stop_reason":"tool_use"}},
+        {"_sleep":0.35},
+        asst_end("two"),
+        ok_result_sr("max_tokens"),
+    ]);
+    let mut scen = init_scenario(json!([turn1, turn2]));
+    scen["default_turn"] = json!([]);
+    scen["_env"] = fast_env();
+    let (mut c, _d) = start(scen).await;
+    let r = handshake(&mut c).await;
+    let sid = r["sessionId"].as_str().unwrap().to_string();
+
+    let id1 = c.next_id;
+    c.next_id += 1;
+    c.send(
+        json!({"jsonrpc":"2.0","id":id1,"method":"session/prompt","params":{
+        "sessionId":sid,"prompt":[{"type":"text","text":"one"}]}}),
+    )
+    .await;
+    // P2 part pendant la grâce de P1 ; son tour commence par
+    // tool_use (stop_reason non terminal) avant son end_turn.
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    let id2 = c.next_id;
+    c.next_id += 1;
+    c.send(
+        json!({"jsonrpc":"2.0","id":id2,"method":"session/prompt","params":{
+        "sessionId":sid,"prompt":[{"type":"text","text":"two"}]}}),
+    )
+    .await;
+
+    let mut stops = std::collections::HashMap::new();
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(30);
+    while stops.len() < 2 {
+        let v = c.recv(deadline).await;
+        if v.get("id") == Some(&json!(id1)) || v.get("id") == Some(&json!(id2)) {
+            let stop = v["result"]["stopReason"]
+                .as_str()
+                .unwrap_or("?")
+                .to_string();
+            stops.insert(v["id"].as_u64().unwrap(), stop);
+        }
+    }
+    // P1 : fallback end_turn (son propre stop observé). P2 : result
+    // max_tokens de son tour. Un clear() global sur tool_use
+    // inverserait ces attributions et pendrait P2.
+    assert_eq!(stops[&id1], "end_turn", "P1: {stops:?}");
+    assert_eq!(stops[&id2], "max_tokens", "P2: {stops:?}");
+    assert_eq!(fallback_notices(&c).len(), 1, "{:?}", fallback_notices(&c));
+}
+
+#[tokio::test]
+async fn answered_interrupt_does_not_kill_next_prompt() {
+    // Régression review : un cancel dont le tour interrompu produit
+    // bien son result ne doit PAS laisser la deadline armée — un
+    // prompt suivant ne doit pas être tué à cancel_grace alors que
+    // l'interrupt a fonctionné. Le mark `resolved` solde le cancel
+    // dès la première résolution post-interrupt (FIFO).
+    // Tour 1 : 400 ms de silence — le fake ne lit l'interrupt
+    // qu'ensuite et émet le result cancelled (~405 ms).
+    // Tour 2 : ~700 ms de tour, au-delà de cancel_grace (800 ms
+    // depuis le cancel à ~50 ms → deadline ~850 ms) : sans le fix,
+    // le watchdog tuerait le process en plein tour 2.
+    let turn1 = json!([{"_sleep":0.4}]);
+    let turn2 = json!([
+        {"_sleep":0.7},
+        asst_end("two"),
+        ok_result(),
+    ]);
+    let mut scen = init_scenario(json!([turn1, turn2]));
+    scen["on_interrupt"] = json!([cancelled_result()]);
+    scen["default_turn"] = json!([]);
+    let mut env = fast_env();
+    env["ACPD_CANCEL_GRACE_MS"] = json!("800");
+    scen["_env"] = env;
+    let (mut c, _d) = start(scen).await;
+    let r = handshake(&mut c).await;
+    let sid = r["sessionId"].as_str().unwrap().to_string();
+
+    let id1 = c.next_id;
+    c.next_id += 1;
+    c.send(
+        json!({"jsonrpc":"2.0","id":id1,"method":"session/prompt","params":{
+        "sessionId":sid,"prompt":[{"type":"text","text":"one"}]}}),
+    )
+    .await;
+    // Cancel pendant le silence du tour 1 — l'interrupt sera lu par
+    // le fake à la fin de son script et produira le result cancelled.
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    c.notify("session/cancel", json!({"sessionId":sid})).await;
+
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(30);
+    let mut v1 = None;
+    while v1.is_none() {
+        let v = c.recv(deadline).await;
+        if v.get("id") == Some(&json!(id1)) {
+            v1 = Some(v);
+        }
+    }
+    assert_eq!(v1.unwrap()["result"]["stopReason"], "cancelled");
+
+    // Prompt suivant envoyé juste après : son tour dépasse la
+    // deadline du cancel — il doit survivre et répondre normally.
+    let v2 = send_prompt(&mut c, &sid, "two").await;
+    assert_eq!(v2["result"]["stopReason"], "end_turn");
+}
+
+#[tokio::test]
+async fn steer_sent_before_end_turn_keeps_pending_fallback() {
+    // Régression review : P2 (steer) envoyé PENDANT le tour de P1,
+    // AVANT son end_turn. La fin de P1 est armée alors que 2 waiters
+    // sont déjà en file — les frames du tour de P2 ne doivent PAS la
+    // désarmer (attribution ambiguë → on garde, le fallback FIFO
+    // tranche). Sinon P1 perd son fallback et P2 reste pendu.
+    // Tour 1 : 300 ms de tour puis end_turn, JAMAIS de result.
+    // Tour 2 : end_turn + result(max_tokens) — le result solde P1
+    // (FIFO), le fallback solde P2.
+    let turn1 = json!([
+        {"_sleep":0.3},
+        asst_end("one"),
+    ]);
+    let turn2 = json!([asst_end("two"), ok_result_sr("max_tokens")]);
+    let mut scen = init_scenario(json!([turn1, turn2]));
+    scen["default_turn"] = json!([]);
+    scen["_env"] = fast_env();
+    let (mut c, _d) = start(scen).await;
+    let r = handshake(&mut c).await;
+    let sid = r["sessionId"].as_str().unwrap().to_string();
+
+    let id1 = c.next_id;
+    c.next_id += 1;
+    c.send(
+        json!({"jsonrpc":"2.0","id":id1,"method":"session/prompt","params":{
+        "sessionId":sid,"prompt":[{"type":"text","text":"one"}]}}),
+    )
+    .await;
+    // P2 part PENDANT le sleep du tour 1 — avant tout end_turn.
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    let id2 = c.next_id;
+    c.next_id += 1;
+    c.send(
+        json!({"jsonrpc":"2.0","id":id2,"method":"session/prompt","params":{
+        "sessionId":sid,"prompt":[{"type":"text","text":"two"}]}}),
+    )
+    .await;
+
+    let mut stops = std::collections::HashMap::new();
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(30);
+    while stops.len() < 2 {
+        let v = c.recv(deadline).await;
+        if v.get("id") == Some(&json!(id1)) || v.get("id") == Some(&json!(id2)) {
+            let stop = v["result"]["stopReason"]
+                .as_str()
+                .unwrap_or("?")
+                .to_string();
+            stops.insert(v["id"].as_u64().unwrap(), stop);
+        }
+    }
+    // Les deux prompts se résolvent — pas de hang. P1 soldé par le
+    // result du tour 2 (FIFO dégradé), P2 par son fallback.
+    assert_eq!(stops[&id1], "max_tokens", "P1: {stops:?}");
+    assert_eq!(stops[&id2], "end_turn", "P2: {stops:?}");
+    assert_eq!(fallback_notices(&c).len(), 1, "{:?}", fallback_notices(&c));
+}
+
+#[tokio::test]
+async fn refusal_retry_does_not_fallback_prematurely() {
+    // stop_reason=refusal n'est PAS une borne de tour fiable : claude
+    // peut enchainer sur un fallback model (model_refusal_fallback)
+    // avec un silence > grâce. Le fallback ne doit pas tirer sur
+    // refusal — le end_turn de la continuation arme la grâce, et le
+    // result final solde nominalement.
+    let turn = json!([
+        {"type":"system","subtype":"model_refusal_fallback",
+         "fallback_model":"claude-haiku-9"},
+        {"type":"assistant","message":{"role":"assistant","content":[
+            {"type":"text","text":"no"}],
+            "stop_reason":"refusal"}},
+        // Latence de retry > grâce (200 ms) : aucune frame pendant.
+        {"_sleep":0.4},
+        asst_end("two"),
+        ok_result(),
+    ]);
+    let mut scen = init_scenario(json!([turn]));
+    scen["default_turn"] = json!([]);
+    scen["_env"] = fast_env();
+    let (mut c, _d) = start(scen).await;
+    let r = handshake(&mut c).await;
+    let sid = r["sessionId"].as_str().unwrap().to_string();
+
+    let v = send_prompt(&mut c, &sid, "one").await;
+    assert_eq!(v["result"]["stopReason"], "end_turn");
+    assert!(
+        fallback_notices(&c).is_empty(),
+        "fallback prématuré sur refusal/retry: {:?}",
+        fallback_notices(&c)
+    );
+}
+
+#[tokio::test]
+async fn late_result_credit_skips_next_turn_result() {
+    // Régression review : P1 end_turn sans result → fallback + crédit
+    // de late-result. P1 n'émet JAMAIS son result ; P2 part dans la
+    // fenêtre du crédit et finit par max_tokens (stop n'armant PAS
+    // de pending_end). Son result ne doit PAS être absorbé par le
+    // crédit — sinon P2 n'a ni result ni fallback → hang.
+    let turn1 = json!([
+        asst_end("one"),
+        {"_sleep":0.6}, // P2 envoyé pendant ce sleep
+        // pas de result — le bug upstream.
+    ]);
+    // max_tokens n'arme pas de pending_end : seule la corrélation
+    // result↔waiter peut résoudre P2.
+    let turn2 = json!([
+        {"type":"assistant","message":{"role":"assistant","content":[
+            {"type":"text","text":"maxed"}],
+            "stop_reason":"max_tokens"}},
+        ok_result_sr("max_tokens"),
+    ]);
+    let mut scen = init_scenario(json!([turn1, turn2]));
+    scen["default_turn"] = json!([]);
+    scen["_env"] = fast_env();
+    let (mut c, _d) = start(scen).await;
+    let r = handshake(&mut c).await;
+    let sid = r["sessionId"].as_str().unwrap().to_string();
+
+    let v1 = send_prompt(&mut c, &sid, "one").await;
+    assert_eq!(v1["result"]["stopReason"], "end_turn");
+
+    // P2 part pendant le sleep du tour 1 — son result (~610 ms) est
+    // dans la fenêtre du crédit (TTL 5 s) mais stop=max_tokens → ne
+    // doit pas être absorbé.
+    let id2 = c.next_id;
+    c.next_id += 1;
+    c.send(
+        json!({"jsonrpc":"2.0","id":id2,"method":"session/prompt","params":{
+        "sessionId":sid,"prompt":[{"type":"text","text":"two"}]}}),
+    )
+    .await;
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(30);
+    let mut resp2 = None;
+    while resp2.is_none() {
+        let v = c.recv(deadline).await;
+        if v.get("id") == Some(&json!(id2)) {
+            resp2 = Some(v);
+        }
+    }
+    assert_eq!(resp2.unwrap()["result"]["stopReason"], "max_tokens");
+    // Un seul fallback (P1) — P2 résolu par son propre result.
+    assert_eq!(fallback_notices(&c).len(), 1, "{:?}", fallback_notices(&c));
+}
+
+#[tokio::test]
+async fn stop_hook_block_with_steered_prompt_disarms() {
+    // Régression review : Stop hook decision=block alors que P2 est
+    // déjà steeré (2 waiters). La réponse bloquante n'est PAS
+    // ambiguë — elle prouve que le end_turn appartient au tour qui
+    // vient de finir : la fin prématurée est désarmée par identité
+    // (marque `hooked`), pas par le nombre de waiters. Sinon le
+    // fallback résoudrait P1 pendant la continuation et P2 serait
+    // soldé par le fallback de la fin suivante.
+    let turn1 = json!([
+        asst_end("one"),
+        hook_started(),
+        {"_sleep":0.3}, // hook long — P2 envoyé pendant ce sleep
+        hook_response("{\"decision\":\"block\",\"reason\":\"keep going\"}"),
+        asst_end("two"),
+        ok_result(),
+    ]);
+    // Tour de P2 : long + result max_tokens — large pour qu'un
+    // fallback parasite de la fin de P1 ait le temps de tirer.
+    let turn2 = json!([
+        {"_sleep":0.5},
+        asst_end("three"),
+        ok_result_sr("max_tokens"),
+    ]);
+    let mut scen = init_scenario(json!([turn1, turn2]));
+    scen["default_turn"] = json!([]);
+    scen["_env"] = fast_env();
+    let (mut c, _d) = start(scen).await;
+    let r = handshake(&mut c).await;
+    let sid = r["sessionId"].as_str().unwrap().to_string();
+
+    let id1 = c.next_id;
+    c.next_id += 1;
+    c.send(
+        json!({"jsonrpc":"2.0","id":id1,"method":"session/prompt","params":{
+        "sessionId":sid,"prompt":[{"type":"text","text":"one"}]}}),
+    )
+    .await;
+    // P2 steeré pendant le hook — 2 waiters quand la réponse block
+    // arrive.
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    let id2 = c.next_id;
+    c.next_id += 1;
+    c.send(
+        json!({"jsonrpc":"2.0","id":id2,"method":"session/prompt","params":{
+        "sessionId":sid,"prompt":[{"type":"text","text":"two"}]}}),
+    )
+    .await;
+
+    let mut stops = std::collections::HashMap::new();
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(30);
+    while stops.len() < 2 {
+        let v = c.recv(deadline).await;
+        if v.get("id") == Some(&json!(id1)) || v.get("id") == Some(&json!(id2)) {
+            let stop = v["result"]["stopReason"]
+                .as_str()
+                .unwrap_or("?")
+                .to_string();
+            stops.insert(v["id"].as_u64().unwrap(), stop);
+        }
+    }
+    // P1 résolu par le result de son tour (end_turn), P2 par le
+    // sien (max_tokens) — aucun fallback parasite.
+    assert_eq!(stops[&id1], "end_turn", "P1: {stops:?}");
+    assert_eq!(stops[&id2], "max_tokens", "P2: {stops:?}");
+    assert!(
+        fallback_notices(&c).is_empty(),
+        "fallback parasite: {:?}",
+        fallback_notices(&c)
+    );
+}
+
+/// Helpers frames `system` hook (--include-hook-events).
+fn hook_started() -> Value {
+    json!({"type":"system","subtype":"hook_started",
+           "hook_event":"Stop","hook_name":"Stop","hook_id":"h1"})
+}
+
+fn hook_response(stdout: &str) -> Value {
+    json!({"type":"system","subtype":"hook_response",
+           "hook_event":"Stop","hook_name":"Stop","hook_id":"h1",
+           "outcome":"success","exit_code":0,"stdout":stdout})
+}
+
+#[tokio::test]
+async fn stop_hook_block_continuation_waits_for_result() {
+    // Un Stop hook s'exécute APRÈS end_turn et AVANT result. S'il
+    // bloque (decision=block), le tour continue : le fallback ne doit
+    // ni résoudre pendant le hook ni sur le end_turn prématuré — le
+    // result final reste la résolution nominale, sans notice.
+    let turn = json!([
+        asst_end("one"),
+        hook_started(),
+        {"_sleep":0.4}, // hook long : end_turn déjà échu à 200 ms
+        hook_response("{\"decision\":\"block\",\"reason\":\"keep going\"}"),
+        // Continuation : les frames main-chain désarment la fin
+        // prématurée et le nouvel end_turn réarme la grâce.
+        {"type":"assistant","message":{"role":"assistant","content":[
+            {"type":"text","text":"suite"}],
+            "stop_reason":"tool_use"}},
+        asst_end("two"),
+        ok_result(),
+    ]);
+    let mut scen = init_scenario(json!([turn]));
+    scen["default_turn"] = json!([]);
+    scen["_env"] = fast_env();
+    let (mut c, _d) = start(scen).await;
+    let r = handshake(&mut c).await;
+    let sid = r["sessionId"].as_str().unwrap().to_string();
+
+    let v = send_prompt(&mut c, &sid, "one").await;
+    assert_eq!(v["result"]["stopReason"], "end_turn");
+    assert!(
+        fallback_notices(&c).is_empty(),
+        "fallback prématuré pendant/après Stop hook: {:?}",
+        fallback_notices(&c)
+    );
+}
+
+#[tokio::test]
+async fn stop_hook_allow_then_missing_result_still_falls_back() {
+    // Stop hook qui laisse finir (pas de decision=block) suivi d'un
+    // result manquant : le fallback doit tirer APRÈS la réponse du
+    // hook — les hooks ne doivent pas désarmer le fix #470.
+    let turn = json!([
+        asst_end("one"),
+        hook_started(),
+        {"_sleep":0.3},
+        hook_response("{}"),
+        // rien d'autre — pas de result (le bug upstream).
+    ]);
+    let mut scen = init_scenario(json!([turn]));
+    scen["default_turn"] = json!([]);
+    scen["_env"] = fast_env();
+    let (mut c, _d) = start(scen).await;
+    let r = handshake(&mut c).await;
+    let sid = r["sessionId"].as_str().unwrap().to_string();
+
+    let v = send_prompt(&mut c, &sid, "one").await;
+    assert_eq!(v["result"]["stopReason"], "end_turn");
+    let notices = fallback_notices(&c);
+    assert_eq!(notices.len(), 1, "notices: {notices:?}");
+    assert!(notices[0].contains("end_turn fallback"), "{notices:?}");
+}
+
+#[tokio::test]
+async fn silent_mid_turn_warns_then_cancel_kill_recovers() {
+    // Hang SANS end_turn ni result : tool_use puis silence total
+    // (#39700). Le fallback ne peut rien deviner — le watchdog doit
+    // (a) émettre un diagnostic visible, (b) transformer un cancel
+    // sans réponse en kill du process wedged (session reprenable).
+    let turn = json!([
+        {"type":"assistant","message":{"role":"assistant","content":[
+            {"type":"tool_use","id":"toolu_h","name":"Bash","input":{"command":"sleep 999"}}],
+            "stop_reason":"tool_use"}},
+        // rien d'autre — pas de result, pas d'end_turn.
+    ]);
+    let mut scen = init_scenario(json!([turn]));
+    scen["default_turn"] = json!([]);
+    // Pas d'on_interrupt : l'interrupt est ACKé mais le tour ne
+    // produit jamais de result → process wedged.
+    scen["_env"] = fast_env();
+    let (mut c, dir) = start(scen).await;
+    let r = handshake(&mut c).await;
+    let sid = r["sessionId"].as_str().unwrap().to_string();
+
+    let id = c.next_id;
+    c.next_id += 1;
+    c.send(
+        json!({"jsonrpc":"2.0","id":id,"method":"session/prompt","params":{
+        "sessionId":sid,"prompt":[{"type":"text","text":"hang"}]}}),
+    )
+    .await;
+
+    // (a) Notice de silence pendant que le prompt est en vol.
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(30);
+    loop {
+        let v = c.recv(deadline).await;
+        if let Some(u) = v.pointer("/params/update") {
+            if u["sessionUpdate"] == "notice"
+                && u["message"]
+                    .as_str()
+                    .unwrap_or("")
+                    .contains("claude silent")
+            {
+                break;
+            }
+        }
+    }
+
+    // (b) Cancel → interrupt ignoré → cancel_grace → kill → le prompt
+    // se solde en ERREUR (plus de working éternel).
+    c.notify("session/cancel", json!({"sessionId":sid})).await;
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(30);
+    let mut resp = None;
+    let mut saw_kill_notice = false;
+    while resp.is_none() {
+        let v = c.recv(deadline).await;
+        if v.get("id") == Some(&json!(id)) {
+            resp = Some(v);
+            continue;
+        }
+        if let Some(u) = v.pointer("/params/update") {
+            if u["sessionUpdate"] == "notice"
+                && u["message"]
+                    .as_str()
+                    .unwrap_or("")
+                    .contains("did not answer interrupt")
+            {
+                saw_kill_notice = true;
+            }
+        }
+    }
+    assert!(saw_kill_notice, "notice de kill absente");
+    let resp = resp.unwrap();
+    assert!(
+        resp.get("error").is_some(),
+        "prompt aurait dû échouer: {resp}"
+    );
+
+    // Le process claude est réellement mort.
+    let pidfile = dir.path().join("fake.pid");
+    let mut pid: Option<i32> = None;
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+    while pid.is_none() && tokio::time::Instant::now() < deadline {
+        if let Ok(s) = std::fs::read_to_string(&pidfile) {
+            pid = s.trim().parse().ok();
+        } else {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    }
+    let pid = pid.expect("fake.pid jamais écrit");
+    // Le prompt est soldé en erreur AVANT que kill() appelle
+    // start_kill — poller la mort réelle du process.
+    let mut alive = true;
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+    while alive && tokio::time::Instant::now() < deadline {
+        alive = unsafe { libc::kill(pid, 0) } == 0;
+        if alive {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    }
+    assert!(!alive, "process wedged toujours vivant: pid {pid}");
 }
