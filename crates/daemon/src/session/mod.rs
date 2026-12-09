@@ -210,16 +210,24 @@ pub struct Session {
     /// pendant leur attente un silence d'events est normal : le
     /// watchdog journalise mais ne nudge pas (watch.rs).
     tool_inflight: Mutex<HashSet<String>>,
-    /// Messages en attente d'un tour libre (FIFO) — (texte, provenance) :
-    /// un prompt peer drainé ne doit PAS devenir un user_message dans le
-    /// journal (son PeerMessage est déjà journalisé côté appelant).
-    prompt_queue: Mutex<std::collections::VecDeque<(String, PromptSrc)>>,
+    /// Messages en attente d'un tour libre (FIFO) : la provenance
+    /// décide si le drain journalise un `user_message` (user) ou un
+    /// `peer_message` à la remise effective (pair). Un prompt pair
+    /// en file ne doit PAS apparaître dans la discussion du destinataire
+    /// avant livraison — il peut encore être édité, retiré ou requeué.
+    prompt_queue: Mutex<std::collections::VecDeque<QueuedPrompt>>,
     /// Steers en vol : textes des session/prompt concurrents tentés et
     /// pas encore résolus (accepté → `user_message` journalisé à la
     /// remise établie, refusé → remis en file). Exposés à côté de la
     /// file (« injection en cours ») : jamais de bulle user pour un
     /// message qui peut resservir en file (#469).
     steer_pending: Mutex<Vec<String>>,
+    /// Sessions sources des steers pair en vol (session/prompt
+    /// concurrent pas encore résolu) : le PeerMessage n'est journalisé
+    /// qu'à la remise effective (#472) — sans cette trace, un message
+    /// pair injecté en cours de tour serait invisible pour la
+    /// détection orchestrateur « le reviewer a-t-il été entendu ».
+    peer_steer_flight: Mutex<Vec<String>>,
     /// Compact agent-side en cours : les prompts sont retenus en file
     /// jusqu'au signal de fin (contexte réduit, message, cancel,
     /// timeout) — un prompt livré pendant le compact l'annulerait.
@@ -402,7 +410,8 @@ fn seed_text_anchor(journal: &Journal, dir: &std::path::Path) -> Option<(bool, S
 }
 
 /// Provenance d'un prompt en file — détermine si le drain journalise un
-/// `user_message` (user) ou passe en silence (peer, déjà journalisé).
+/// `user_message` (user), un `peer_message` (pair avec métadonnées) ou
+/// passe en silence (pair sans event / auto).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum PromptSrc {
     User,
@@ -418,6 +427,111 @@ enum PromptSrc {
     /// déclenchement garde la traçabilité, et `Auto` arme la retenue
     /// compact en mode auto (relance à la fin).
     Auto,
+}
+
+/// Entrée de file : texte à livrer + provenance. Pour un message pair
+/// (`peer = Some`), `text` est le message BRUT (éditable tel quel dans
+/// la file) — le prompt wrappé de provenance n'est construit qu'à la
+/// remise effective, et l'event `PeerMessage` n'est émis qu'à ce
+/// moment-là (drain ou steer accepté).
+#[derive(Debug, Clone)]
+struct QueuedPrompt {
+    text: String,
+    src: PromptSrc,
+    peer: Option<PeerDelivery>,
+}
+
+impl QueuedPrompt {
+    fn new(text: &str, src: PromptSrc) -> Self {
+        Self {
+            text: text.to_string(),
+            src,
+            peer: None,
+        }
+    }
+}
+
+/// Métadonnées d'un message agent→agent en attente ou en cours de
+/// livraison : le texte brut (pour l'event et l'édition en file), le
+/// gabarit du prompt wrappé (préfixe/suffixe autour du texte) et la
+/// trace « peer_message déjà émis » pour ne pas le dupliquer quand une
+/// première livraison a échoué sur un kind retentable.
+#[derive(Debug, Clone)]
+pub(crate) struct PeerDelivery {
+    text: String,
+    from_session: String,
+    from_title: String,
+    to_session: String,
+    to_title: String,
+    wrap_prefix: String,
+    wrap_suffix: String,
+    journaled: bool,
+}
+
+impl PeerDelivery {
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn new(
+        text: String,
+        from_session: String,
+        from_title: String,
+        to_session: String,
+        to_title: String,
+        wrap_prefix: String,
+        wrap_suffix: String,
+    ) -> Self {
+        Self {
+            text,
+            from_session,
+            from_title,
+            to_session,
+            to_title,
+            wrap_prefix,
+            wrap_suffix,
+            journaled: false,
+        }
+    }
+
+    /// Texte brut du message pair (celui journalisé dans PeerMessage).
+    pub(crate) fn raw_text(&self) -> &str {
+        &self.text
+    }
+
+    /// Prompt effectivement remis à l'agent : le texte brut encapsulé
+    /// dans la provenance (`---` + consigne de réponse du caller).
+    pub(crate) fn wrap(&self, text: &str) -> String {
+        format!("{}{}{}", self.wrap_prefix, text, self.wrap_suffix)
+    }
+
+    /// Event `PeerMessage` à journaliser dans le journal de la CIBLE à
+    /// la remise effective — `text` = version livrée (post-édition en
+    /// file), jamais le prompt wrappé.
+    pub(crate) fn event(&self, text: &str) -> EventKind {
+        EventKind::PeerMessage {
+            from_session: self.from_session.clone(),
+            from_title: self.from_title.clone(),
+            to_session: self.to_session.clone(),
+            to_title: self.to_title.clone(),
+            text: text.to_string(),
+        }
+    }
+
+    /// Vrai si le `peer_message` correspondant a déjà été émis (première
+    /// livraison tentée puis requeuée sur kind retentable).
+    pub(crate) fn journaled(&self) -> bool {
+        self.journaled
+    }
+
+    pub(crate) fn mark_journaled(&mut self) {
+        self.journaled = true;
+    }
+
+    /// Une entrée de file pair « en attente » compte pour la détection
+    /// orchestrateur « le reviewer a-t-il été entendu » : tant qu'elle
+    /// n'est pas journalisée, elle n'apparaît pas encore dans le journal
+    /// mais sa livraison est déjà engagée.
+    pub(crate) fn sender_session(&self) -> &str {
+        &self.from_session
+    }
 }
 
 impl Session {
@@ -511,6 +625,7 @@ impl Session {
             tool_inflight: Mutex::new(HashSet::new()),
             prompt_queue: Mutex::new(std::collections::VecDeque::new()),
             steer_pending: Mutex::new(Vec::new()),
+            peer_steer_flight: Mutex::new(Vec::new()),
             compacting: Mutex::new(None),
             compact_guard: Mutex::new(CompactGuard::default()),
             error_hold: Mutex::new(None),

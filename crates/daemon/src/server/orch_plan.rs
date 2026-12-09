@@ -56,6 +56,7 @@
 
 use super::orch::*;
 use super::*;
+use crate::session::PeerDelivery;
 use proto::{Event, EventKind, SessionMeta};
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::{Path, PathBuf};
@@ -2680,7 +2681,11 @@ impl Daemon {
         let Ok(events) = s.journal.read_page(&s.dir, None, RELAY_SCAN) else {
             return false;
         };
-        peer_message_after(&events, rsid, watermark)
+        // Le PeerMessage cible n'est journalisé qu'à la remise
+        // effective (#472) : un message pair encore en file ou en
+        // steer en vol compte déjà comme relayé — sinon le relais
+        // d'appoint le doublerait pendant qu'il attend sa livraison.
+        peer_message_after(&events, rsid, watermark) || s.has_pending_peer_from(rsid)
     }
 
     /// PeerSend d'appoint orchestrateur — même livraison que
@@ -2696,29 +2701,38 @@ impl Daemon {
         };
         let fm = sender.meta_snapshot();
         let tm = target.meta_snapshot();
-        let kind = EventKind::PeerMessage {
+        // Event dans le journal de l'émetteur seulement : le
+        // PeerMessage cible est journalisé à la remise effective
+        // par send_peer_message (#472).
+        sender.emit(EventKind::PeerMessage {
             from_session: from_sid.to_string(),
             from_title: fm.title.clone(),
             to_session: to_sid.to_string(),
             to_title: tm.title.clone(),
             text: text.to_string(),
-        };
-        target.emit(kind.clone());
-        sender.emit(kind);
-        let wrapped = format!(
-            "[AgentControl] message from session \"{}\" ({}, agent={})\n\
-            ---\n{}\n---\n\
-            Reply via the MCP tool `agentcontrol_send_message` \
-            (session=\"{}\") — or ignore this message if it does not \
-            call for a reply.",
-            fm.title, from_sid, fm.agent, text, from_sid
+        });
+        let peer = PeerDelivery::new(
+            text.to_string(),
+            from_sid.to_string(),
+            fm.title.clone(),
+            to_sid.to_string(),
+            tm.title.clone(),
+            format!(
+                "[AgentControl] message from session \"{}\" ({}, agent={})\n---\n",
+                fm.title, from_sid, fm.agent
+            ),
+            format!(
+                "\n---\nReply via the MCP tool `agentcontrol_send_message` \
+                (session=\"{from_sid}\") — or ignore this message if it does not \
+                call for a reply."
+            ),
         );
         if target.is_alive() || target.is_waking() || target.is_spawning() {
             let t = Arc::clone(&target);
             let sid = to_sid.to_string();
             let d = Arc::clone(self);
             tokio::spawn(async move {
-                match t.send_peer_prompt(&wrapped, true).await {
+                match t.send_peer_message(peer, true).await {
                     Ok(true) => d.spawn_wake(&t, &sid),
                     Ok(false) => {}
                     Err(e) => t.emit(EventKind::Error {
@@ -2731,7 +2745,7 @@ impl Daemon {
             let t = Arc::clone(&target);
             let sid = to_sid.to_string();
             tokio::spawn(async move {
-                if let Err(e) = d.resume_and_deliver(&sid, wrapped, true).await {
+                if let Err(e) = d.resume_and_deliver(&sid, peer, true).await {
                     t.emit(EventKind::Error {
                         message: format!("peer relay: resume failed — {e:#}"),
                     });

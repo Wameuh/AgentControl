@@ -1968,7 +1968,7 @@ fn queue_snapshot_full_stays_under_frame_cap() {
     {
         let mut q = s.prompt_queue.lock().unwrap();
         for _ in 0..40 {
-            q.push_back((big.clone(), PromptSrc::User));
+            q.push_back(QueuedPrompt::new(&big, PromptSrc::User));
         }
     }
     {
@@ -2978,6 +2978,142 @@ async fn set_model_unverified_without_model_channel() {
             .any(|t| t.contains("requested — agent reports")),
         "no channel must not produce config_mismatch: {texts:?}"
     );
+    s.kill().await;
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+
+/// Faux agent ACP qui logue chaque requête dans `req-peer.log` —
+/// pour vérifier le prompt effectivement remis à l'agent (texte
+/// wrappé de provenance, pas le brut de la file).
+fn fake_agent_peer(dir: &Path) -> PathBuf {
+    let script = dir.join("fake-agent-peer.py");
+    let log = dir.join("req-peer.log");
+    std::fs::write(
+        &script,
+        format!(
+            r#"import sys, json
+
+LOG = {log:?}
+
+def ok(mid, result):
+    print(json.dumps({{"jsonrpc": "2.0", "id": mid, "result": result}}), flush=True)
+
+def err(mid, message):
+    print(json.dumps({{"jsonrpc": "2.0", "id": mid,
+        "error": {{"code": -32000, "message": message}}}}), flush=True)
+
+for line in sys.stdin:
+    line = line.strip()
+    if not line:
+        continue
+    msg = json.loads(line)
+    mid = msg.get("id")
+    method = msg.get("method")
+    params = msg.get("params") or {{}}
+    if mid is None:
+        continue
+    with open(LOG, "a") as f:
+        f.write(json.dumps({{"method": method, "params": params}}) + "\n")
+    if method == "initialize":
+        ok(mid, {{"protocolVersion": 1,
+                 "agentCapabilities": {{"loadSession": True}}}})
+    elif method == "session/load":
+        ok(mid, {{"sessionId": params.get("sessionId")}})
+    elif method == "session/new":
+        ok(mid, {{"sessionId": "new-native-1"}})
+    elif method == "session/prompt":
+        ok(mid, {{"stopReason": "end_turn"}})
+"#,
+            log = log.display().to_string()
+        ),
+    )
+    .unwrap();
+    script
+}
+
+/// #472 : le PeerMessage cible n'est journalisé qu'à la remise
+/// effective — un message pair encore en file (éditable, retirable)
+/// n'apparaît PAS dans la discussion du destinataire ; la livraison
+/// (drain) émet l'event avec le texte final et remet le prompt wrappé
+/// de provenance.
+#[tokio::test]
+async fn peer_message_journaled_only_on_delivery() {
+    let Some(py) = python() else {
+        eprintln!("python missing — test skipped");
+        return;
+    };
+    let (s, dir) = tmp_session("peer-msg", "native-peer-msg");
+    let peer = || {
+        crate::session::PeerDelivery::new(
+            "rendez-vous à 15h".to_string(),
+            "s-exp".to_string(),
+            "Expéditrice".to_string(),
+            "s-test".to_string(),
+            "Cible".to_string(),
+            "[AC] msg de «Expéditrice»\n---\n".to_string(),
+            "\n---\nréponds via MCP".to_string(),
+        )
+    };
+    // Sans agent : le message s'enfile — AUCUN peer_message au
+    // journal (le bug #472 l'émettait dès l'envoi, avant même de
+    // savoir si le message serait livré).
+    s.send_peer_message(peer(), false).await.unwrap();
+    assert_eq!(
+        s.prompt_queue.lock().unwrap().front().unwrap().text,
+        "rendez-vous à 15h"
+    );
+    assert!(s.has_pending_peer_from("s-exp"));
+    assert!(!journal_kinds(&dir).contains(&"peer_message"));
+    // Édition en file : le journal ne bouge toujours pas.
+    assert!(s.queue_edit(0, "rendez-vous à 16h"));
+    assert!(!journal_kinds(&dir).contains(&"peer_message"));
+    // Retrait : jamais journalisé non plus — et plus « en attente ».
+    assert!(s.queue_remove(0));
+    assert!(!journal_kinds(&dir).contains(&"peer_message"));
+    assert!(!s.has_pending_peer_from("s-exp"));
+
+    // Avec agent : la remise effective journalise PeerMessage (texte
+    // brut final) et remet le prompt wrappé de provenance.
+    let agent = fake_agent_peer(&dir);
+    let cmd = vec![py, agent.display().to_string()];
+    let ok = s
+        .spawn_agent(
+            &cmd,
+            &Default::default(),
+            Some("native-peer-msg".into()),
+            true,
+            json!([]),
+            None,
+            SpawnHints::default(),
+        )
+        .await
+        .unwrap();
+    assert!(ok && s.is_alive());
+    s.send_peer_message(peer(), false).await.unwrap();
+    for _ in 0..200 {
+        if journal_kinds(&dir).contains(&"peer_message") {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+    }
+    assert!(
+        journal_kinds(&dir).contains(&"peer_message"),
+        "peer_message jamais journalisé à la livraison"
+    );
+    // Le prompt remis à l'agent = texte brut encapsulé dans la
+    // provenance — jamais le texte brut seul ni le peer brut de file.
+    let log = std::fs::read_to_string(dir.join("req-peer.log")).unwrap_or_default();
+    let prompt = log
+        .lines()
+        .filter_map(|l| serde_json::from_str::<serde_json::Value>(l).ok())
+        .find(|v| v["method"] == "session/prompt")
+        .and_then(|v| v["params"]["prompt"][0]["text"].as_str().map(String::from))
+        .expect("session/prompt jamais reçu par le fake agent");
+    assert!(prompt.contains("rendez-vous à 15h"), "prompt: {prompt}");
+    assert!(prompt.contains("msg de «Expéditrice»"), "prompt: {prompt}");
+    assert!(prompt.contains("réponds via MCP"), "prompt: {prompt}");
+    assert!(s.prompt_queue.lock().unwrap().is_empty());
     s.kill().await;
     let _ = std::fs::remove_dir_all(&dir);
 }

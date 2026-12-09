@@ -210,7 +210,7 @@ impl Session {
             .lock()
             .unwrap()
             .iter()
-            .any(|(t, _)| is_compact_cmd(t))
+            .any(super::prompt::item_is_compact)
         {
             return;
         }

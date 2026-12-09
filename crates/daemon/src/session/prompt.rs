@@ -378,6 +378,13 @@ fn budgeted_previews<'a>(
     (out, flags)
 }
 
+/// Une entrée de file n'est une commande /compact que si son texte
+/// final peut l'être : un message pair brut (« /compact ») serait
+/// wrappé de provenance à la livraison — jamais une vraie commande.
+pub(super) fn item_is_compact(item: &QueuedPrompt) -> bool {
+    item.peer.is_none() && is_compact_cmd(&item.text)
+}
+
 impl Session {
     // -----------------------------------------------------------------------
     // API publique (dispatchée par le serveur)
@@ -635,17 +642,44 @@ impl Session {
         Ok(false)
     }
 
-    /// Livre un message agent→agent (texte déjà préfixé de provenance par
-    /// l'appelant). Même mécanique que send_prompt : `steer` tente un
-    /// session/prompt concurrent pendant le tour (fallback en file si
-    /// l'agent refuse), sinon enfile FIFO. L'event `PeerMessage` a déjà été
-    /// journalisé par l'appelant — ici on ne fait QUE livrer le prompt.
+    /// Livre un prompt agent→agent DÉJÀ wrappé et sans event
+    /// `PeerMessage` à réémettre (prompt de service : son user_message
+    /// badgé a été journalisé à la création). Même mécanique que
+    /// send_prompt : `steer` tente un session/prompt concurrent pendant
+    /// le tour (fallback en file si l'agent refuse), sinon enfile FIFO.
     /// Même convention que send_prompt : vrai = réveil à déclencher.
     pub async fn send_peer_prompt(&self, wrapped: &str, steer: bool) -> Result<bool> {
+        self.send_peer_inner(wrapped, steer, None).await
+    }
+
+    /// Message agent→agent réel : `peer` porte le texte brut et le
+    /// gabarit du prompt wrappé. Le `PeerMessage` cible n'est journalisé
+    /// qu'à la remise effective — au drain pour la file, à l'Ok du
+    /// session/prompt concurrent pour un steer — jamais pour une entrée
+    /// encore éditable/retirable en file.
+    pub async fn send_peer_message(&self, peer: PeerDelivery, steer: bool) -> Result<bool> {
+        let text = peer.raw_text().to_string();
+        self.send_peer_inner(&text, steer, Some(peer)).await
+    }
+
+    /// Chemin commun pair/service. `queue_text` = texte BRUT pour un
+    /// vrai message pair (wrappé à la livraison), prompt final pour un
+    /// service (`peer = None`, src Peer → pas de user_message au drain).
+    async fn send_peer_inner(
+        &self,
+        queue_text: &str,
+        steer: bool,
+        peer: Option<PeerDelivery>,
+    ) -> Result<bool> {
+        let queued = || QueuedPrompt {
+            text: queue_text.to_string(),
+            src: PromptSrc::Peer,
+            peer: peer.clone(),
+        };
         {
             let c = self.compacting.lock().unwrap();
             if c.is_some() {
-                self.enqueue_prompt(wrapped, false, PromptSrc::Peer);
+                self.enqueue_queued_prompt(queued(), false);
                 drop(c);
                 self.emit(EventKind::sys(
                     "queued_compact",
@@ -659,7 +693,7 @@ impl Session {
         // message attend la sortie du hold (retry rate_limit ou action
         // utilisateur), sans lever la retenue.
         if self.error_held() {
-            self.enqueue_prompt(wrapped, false, PromptSrc::Peer);
+            self.enqueue_queued_prompt(queued(), false);
             return Ok(false);
         }
         // Même garde que send_prompt : mort ou spawn en vol → enfiler,
@@ -667,10 +701,10 @@ impl Session {
         // handler et ici → enfiler ET signaler le réveil au caller.
         if !self.accepting_prompts() {
             if self.meta_snapshot().state == "asleep" {
-                self.enqueue_for_wake_peer(wrapped);
+                self.enqueue_queued_prompt(queued(), false);
                 return Ok(true);
             }
-            self.enqueue_prompt(wrapped, false, PromptSrc::Peer);
+            self.enqueue_queued_prompt(queued(), false);
             return Ok(false);
         }
         if steer && self.busy.load(Ordering::SeqCst) {
@@ -680,11 +714,37 @@ impl Session {
                 serde_json::json!({}),
                 "steer → sent to the current turn",
             ));
+            // « Injection en cours » dans la zone de file : le
+            // PeerMessage n'existe pas encore — sans cette entrée le
+            // message serait invisible jusqu'au verdict du RPC.
+            self.steer_flight_begin(queue_text);
             let gen = self.spawn_gen.load(Ordering::SeqCst);
-            if let Err(e) = self.prompt_rpc(wrapped, None).await {
+            let prompt_text = peer
+                .as_ref()
+                .map(|p| p.wrap(queue_text))
+                .unwrap_or_else(|| queue_text.to_string());
+            // Pair non encore journalisé : l'event est émis par
+            // prompt_rpc sur Ok, avant le flush du texte accumulé.
+            // La trace « steer pair en vol » couvre la fenêtre où le
+            // message n'est ni en file ni dans le journal (#472).
+            let delivered = std::sync::atomic::AtomicBool::new(false);
+            let on_ok = peer
+                .as_ref()
+                .filter(|p| !p.journaled())
+                .map(|p| (p.event(queue_text), &delivered));
+            let peer_from = peer.as_ref().map(|p| p.sender_session().to_string());
+            if let Some(f) = &peer_from {
+                self.peer_steer_begin(f);
+            }
+            let res = self.prompt_rpc(&prompt_text, on_ok).await;
+            self.steer_flight_end(queue_text);
+            if let Err(e) = res {
                 // Clear pendant le RPC : pas de ré-enfilement d'un message
                 // d'un contexte disparu.
                 if self.spawn_gen.load(Ordering::SeqCst) != gen {
+                    if let Some(f) = &peer_from {
+                        self.peer_steer_end(f);
+                    }
                     return Ok(false);
                 }
                 self.emit(EventKind::sys(
@@ -692,13 +752,19 @@ impl Session {
                     serde_json::json!({ "err": format!("{e}") }),
                     format!("steer refused ({e}) — message queued"),
                 ));
-                if !self.enqueue_prompt(wrapped, false, PromptSrc::Peer) {
+                let already = self.enqueue_queued_prompt(queued(), false);
+                if let Some(f) = &peer_from {
+                    self.peer_steer_end(f);
+                }
+                if !already {
                     self.drain_queue().await;
                 }
+            } else if let Some(f) = &peer_from {
+                self.peer_steer_end(f);
             }
             return Ok(false);
         }
-        let already = self.enqueue_prompt(wrapped, false, PromptSrc::Peer);
+        let already = self.enqueue_queued_prompt(queued(), false);
         if already {
             self.emit(EventKind::sys(
                 "queued_turn_end",
@@ -720,12 +786,6 @@ impl Session {
     /// `front` honore la sémantique "force" (tête de file).
     pub fn enqueue_for_wake(&self, text: &str, front: bool) {
         self.enqueue_prompt(text, front, PromptSrc::User);
-    }
-
-    /// Variante pair : la provenance Peer empêche le drain de journaliser
-    /// un `user_message` (le PeerMessage est déjà dans le journal).
-    pub fn enqueue_for_wake_peer(&self, text: &str) {
-        self.enqueue_prompt(text, false, PromptSrc::Peer);
     }
 
     /// Débute un réveil (dédoublonné entre envoi user et message pair) —
@@ -773,6 +833,42 @@ impl Session {
         !self.prompt_queue.lock().unwrap().is_empty()
     }
 
+    /// Un message pair de `from` est en file ou en steer en vol sans
+    /// que son PeerMessage soit encore journalisé (émission à la
+    /// remise effective, #472). L'orchestrateur compte ces messages
+    /// comme « relayés » : sans ça, un verdict pair en attente de
+    /// livraison (file, compact, erreur, injection en cours) serait
+    /// invisible pour `peer_relayed` et le relais d'appoint
+    /// doublerait l'envoi.
+    pub(crate) fn has_pending_peer_from(&self, from: &str) -> bool {
+        self.prompt_queue
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|i| i.peer.as_ref().is_some_and(|p| p.sender_session() == from))
+            || self
+                .peer_steer_flight
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|f| f == from)
+    }
+
+    /// Pose/solde la trace « steer pair en vol » — voir le champ.
+    fn peer_steer_begin(&self, from: &str) {
+        self.peer_steer_flight
+            .lock()
+            .unwrap()
+            .push(from.to_string());
+    }
+
+    fn peer_steer_end(&self, from: &str) {
+        let mut f = self.peer_steer_flight.lock().unwrap();
+        if let Some(i) = f.iter().position(|x| x == from) {
+            f.remove(i);
+        }
+    }
+
     /// Spawn en vol (process + handshake session/load).
     pub fn is_spawning(&self) -> bool {
         self.spawning.load(Ordering::SeqCst)
@@ -818,15 +914,21 @@ impl Session {
     /// orphelin. L'arm précède aussi le wake_begin raté de spawn_wake →
     /// le take du propriétaire voit forcément le flag.
     pub(super) fn enqueue_prompt(&self, text: &str, front: bool, src: PromptSrc) -> bool {
+        self.enqueue_queued_prompt(QueuedPrompt::new(text, src), front)
+    }
+
+    /// Même entonnoir pour une entrée déjà enrichie (pair avec ses
+    /// métadonnées de journalisation).
+    fn enqueue_queued_prompt(&self, item: QueuedPrompt, front: bool) -> bool {
         if self.is_waking() {
             self.arm_wake_pending();
         }
         let already = {
             let mut q = self.prompt_queue.lock().unwrap();
             if front {
-                q.push_front((text.to_string(), src));
+                q.push_front(item);
             } else {
-                q.push_back((text.to_string(), src));
+                q.push_back(item);
             }
             self.busy.swap(true, Ordering::SeqCst)
         };
@@ -853,7 +955,7 @@ impl Session {
             .lock()
             .unwrap()
             .front()
-            .is_some_and(|(t, _)| is_compact_cmd(t))
+            .is_some_and(item_is_compact)
             && self.active_prompts.load(Ordering::SeqCst) > 0
     }
 
@@ -893,11 +995,11 @@ impl Session {
             if self.error_hold.lock().unwrap().is_some() {
                 break;
             }
-            let (next, src) = {
+            let (next, src, mut peer) = {
                 let mut q = self.prompt_queue.lock().unwrap();
                 // /compact attend la fin de tous les prompts en vol
                 // (steers concurrents inclus — voir compact_delivery_wait).
-                if q.front().is_some_and(|(t, _)| is_compact_cmd(t))
+                if q.front().is_some_and(item_is_compact)
                     && self.active_prompts.load(Ordering::SeqCst) > 0
                 {
                     break;
@@ -909,10 +1011,11 @@ impl Session {
                         // compact manuels (/compact <args>) gardent
                         // leur intention : l'utilisateur sait ce qu'il
                         // demande, un drop silencieux l'effacerait.
-                        if is_compact_cmd(&t.0) {
-                            q.retain(|(t2, s2)| !(is_compact_cmd(t2) && *s2 == PromptSrc::Auto));
+                        if item_is_compact(&t) {
+                            q.retain(|t2| !(item_is_compact(t2) && t2.src == PromptSrc::Auto));
                         }
-                        t
+                        let QueuedPrompt { text, src, peer } = t;
+                        (text, src, peer)
                     }
                     None => {
                         self.busy.store(false, Ordering::SeqCst);
@@ -932,17 +1035,34 @@ impl Session {
                     spawn_prompt: false,
                 });
             }
+            // Message pair réellement livré : le PeerMessage est émis
+            // ICI (comme le user_message), avec le texte brut final —
+            // pas au enqueue, où l'entrée pouvait encore être éditée,
+            // retirée ou requeuée. `journaled` évite le doublon si le
+            // tour est requeué sur kind retentable.
+            if let Some(p) = peer.as_mut() {
+                if !p.journaled() {
+                    self.emit(p.event(&next));
+                    p.mark_journaled();
+                }
+            }
+            // Le prompt remis à l'agent : brut pour user/auto, wrappé de
+            // provenance pour un vrai message pair, final pour un service.
+            let prompt_text = peer
+                .as_ref()
+                .map(|p| p.wrap(&next))
+                .unwrap_or_else(|| next.clone());
             // Message utilisateur réellement livré : l'humain reprend
             // la main — le budget d'échecs de l'auto-compact repart
             // (UserJournaled = même message, déjà journalé au steer).
             if matches!(src, PromptSrc::User | PromptSrc::UserJournaled) {
                 self.note_user_turn();
             }
-            let armed = is_compact_cmd(&next);
+            let armed = is_compact_cmd(&prompt_text);
             if armed {
                 self.arm_compact(src == PromptSrc::Auto);
             }
-            match self.run_turn(&next).await {
+            match self.run_turn(&prompt_text).await {
                 TurnOutcome::Ok | TurnOutcome::Cancelled => {}
                 TurnOutcome::Failed { kind, msg } => {
                     if armed && self.take_compact_hold() {
@@ -978,10 +1098,14 @@ impl Session {
                         } else {
                             src
                         };
-                        self.prompt_queue
-                            .lock()
-                            .unwrap()
-                            .push_front((next.clone(), src2));
+                        self.prompt_queue.lock().unwrap().push_front(QueuedPrompt {
+                            text: next.clone(),
+                            src: src2,
+                            // peer.journaled a déjà été posé à l'émission
+                            // ci-dessus : le retry ne doit pas dupliquer
+                            // le PeerMessage.
+                            peer: peer.clone(),
+                        });
                         self.emit_queue_changed();
                     }
                     // Retenue d'erreur : suspendre la livraison (busy
@@ -1230,7 +1354,7 @@ impl Session {
     #[cfg(test)]
     pub fn queue_snapshot_flagged(&self) -> (Vec<String>, Vec<bool>) {
         let q = self.prompt_queue.lock().unwrap();
-        budgeted_previews(q.iter().map(|(t, _)| t), &mut 0)
+        budgeted_previews(q.iter().map(|i| &i.text), &mut 0)
     }
 
     /// Snapshot combiné file + steers en vol pour les réponses RPC :
@@ -1247,7 +1371,7 @@ impl Session {
         let p = self.steer_pending.lock().unwrap();
         let mut used = 0usize;
         let (steer_pending, _) = budgeted_previews(p.iter(), &mut used);
-        let (queue, queue_trunc) = budgeted_previews(q.iter().map(|(t, _)| t), &mut used);
+        let (queue, queue_trunc) = budgeted_previews(q.iter().map(|i| &i.text), &mut used);
         (queue, queue_trunc, steer_pending)
     }
 
@@ -1348,17 +1472,19 @@ impl Session {
     }
 
     /// Même issue pour un steer de `steer_queued` interrompu : remise
-    /// à sa position initiale avec sa provenance (src), ack « requeued »
-    /// pour le RPC en vol — ou « context reset » si clear/rebind a
-    /// purgé le contexte. `journaled` = prompt_rpc a déjà émis le
-    /// user_message sur Ok (avant le flush) — ne pas le reproduire.
-    /// Ok : user_message journalisé pour src User seulement (Peer/Auto
-    /// sont déjà tracés par leur émetteur).
+    /// à sa position initiale avec sa provenance (src + métadonnées
+    /// pair), ack « requeued » pour le RPC en vol — ou « context
+    /// reset » si clear/rebind a purgé le contexte. `journaled` =
+    /// prompt_rpc a déjà émis l'event d'envoi sur Ok (user_message ou
+    /// peer_message, avant le flush) — ne pas le reproduire.
+    /// Ok : user_message pour src User, PeerMessage pour une entrée
+    /// pair non journalisée ; Auto/service : rien (déjà tracés).
     #[allow(clippy::too_many_arguments)]
     async fn resolve_superseded_queued_steer(
         &self,
         text: &str,
         src: PromptSrc,
+        peer: Option<PeerDelivery>,
         idx: usize,
         res: Option<Result<Value>>,
         gen: u64,
@@ -1372,13 +1498,17 @@ impl Session {
         }
         match res {
             Some(Ok(_)) => {
-                if src == PromptSrc::User && !journaled {
-                    self.emit(EventKind::UserMessage {
-                        text: text.to_string(),
-                        steer: true,
-                        origin: None,
-                        spawn_prompt: false,
-                    });
+                if !journaled {
+                    if let Some(p) = &peer {
+                        self.emit(p.event(text));
+                    } else if src == PromptSrc::User {
+                        self.emit(EventKind::UserMessage {
+                            text: text.to_string(),
+                            steer: true,
+                            origin: None,
+                            spawn_prompt: false,
+                        });
+                    }
                 }
                 let _ = ack_tx.send(None);
             }
@@ -1401,7 +1531,14 @@ impl Session {
                 let was_busy = {
                     let mut q = self.prompt_queue.lock().unwrap();
                     let at = idx.min(q.len());
-                    q.insert(at, (text.to_string(), src));
+                    q.insert(
+                        at,
+                        QueuedPrompt {
+                            text: text.to_string(),
+                            src,
+                            peer,
+                        },
+                    );
                     self.busy.swap(true, Ordering::SeqCst)
                 };
                 self.emit_queue_changed();
@@ -1438,7 +1575,8 @@ impl Session {
     ) -> Option<(String, Option<usize>, usize)> {
         const PAGE: usize = 32 * 1024; // octets sérialisés JSON
         let q = self.prompt_queue.lock().unwrap();
-        let (text, _) = q.get(index)?;
+        let item = q.get(index)?;
+        let text = &item.text;
         let total = text.len();
         let mut start = offset.min(total);
         while start < total && !text.is_char_boundary(start) {
@@ -1471,11 +1609,16 @@ impl Session {
         let ok = {
             let mut q = self.prompt_queue.lock().unwrap();
             if let Some(slot) = q.get_mut(idx) {
-                slot.0 = text.to_string();
+                slot.text = text.to_string();
                 // Le texte livré différera du user_message déjà journalisé
                 // (steer refusé) : le drain réémettra la version finale.
-                if slot.1 == PromptSrc::UserJournaled {
-                    slot.1 = PromptSrc::User;
+                if slot.src == PromptSrc::UserJournaled {
+                    slot.src = PromptSrc::User;
+                }
+                // Idem pour un pair requeué après une première
+                // livraison : l'event portera le texte édité.
+                if let Some(p) = slot.peer.as_mut() {
+                    p.journaled = false;
                 }
                 true
             } else {
@@ -1556,11 +1699,9 @@ impl Session {
         // le retrait — jamais steer-injecté (#461), file strictement
         // inchangée (pas de trou FIFO ni d'orphelin si le runner sort
         // entre la lecture et la réinsertion).
-        let (text, src) = {
+        let item = {
             let mut q = self.prompt_queue.lock().unwrap();
-            if self.busy.load(Ordering::SeqCst)
-                && q.get(idx).is_some_and(|(t, _)| is_compact_cmd(t))
-            {
+            if self.busy.load(Ordering::SeqCst) && q.get(idx).is_some_and(item_is_compact) {
                 return SteerOutcome::Held("busy");
             }
             match q.remove(idx) {
@@ -1569,6 +1710,7 @@ impl Session {
             }
         };
         self.emit_queue_changed();
+        let QueuedPrompt { text, src, peer } = item;
         // Session libre (busy faux ⇒ file vide et aucun tour) : le steer
         // n'a pas d'objet — remise en file et drain relancé = livraison
         // immédiate par le chemin normal.
@@ -1581,7 +1723,7 @@ impl Session {
             {
                 let mut q = self.prompt_queue.lock().unwrap();
                 let at = idx.min(q.len());
-                q.insert(at, (text, src));
+                q.insert(at, QueuedPrompt { text, src, peer });
                 // Même invariant que enqueue_prompt : file non vide ⇒
                 // busy posé sous le lock de la file.
                 self.busy.store(true, Ordering::SeqCst);
@@ -1601,7 +1743,7 @@ impl Session {
             }
             let mut q = self.prompt_queue.lock().unwrap();
             let at = idx.min(q.len());
-            q.insert(at, (text, src));
+            q.insert(at, QueuedPrompt { text, src, peer });
             drop(q);
             self.emit_queue_changed();
             return SteerOutcome::Held("compact");
@@ -1614,14 +1756,14 @@ impl Session {
         // deux lectures : remise à sa place avec l'invariant des
         // branches voisines (busy.swap sous le lock + drain si le
         // runner était déjà parti), puis Held.
-        if is_compact_cmd(&text) {
+        if peer.is_none() && is_compact_cmd(&text) {
             if self.is_waking() {
                 self.arm_wake_pending();
             }
             let was_busy = {
                 let mut q = self.prompt_queue.lock().unwrap();
                 let at = idx.min(q.len());
-                q.insert(at, (text, src));
+                q.insert(at, QueuedPrompt { text, src, peer });
                 self.busy.swap(true, Ordering::SeqCst)
             };
             self.emit_queue_changed();
@@ -1646,7 +1788,8 @@ impl Session {
         // si le gen est déjà périmé. User → user_message steer
         // journalisé à la remise établie (Ok du session/prompt),
         // jamais pour un steer refusé qui retourne en file (#469) ;
-        // Peer/Auto : déjà tracés par leur émetteur.
+        // pair → PeerMessage à la remise effective (#472) ;
+        // Auto/service : déjà tracés par leur émetteur.
         self.steer_flight_begin(&text);
         tokio::spawn(async move {
             let Some(s) = me.upgrade() else { return };
@@ -1655,7 +1798,7 @@ impl Session {
                 // à l'agent — resolve_superseded_queued tranche clear
                 // (abandon) vs respawn préservé (remise en file) et
                 // répond à l'ack (sinon le RPC attendrait le timeout).
-                s.resolve_superseded_queued_steer(&text, src, idx, None, gen, false, ack_tx)
+                s.resolve_superseded_queued_steer(&text, src, peer, idx, None, gen, false, ack_tx)
                     .await;
                 return;
             }
@@ -1677,10 +1820,17 @@ impl Session {
             // src User → user_message steer journalisé par prompt_rpc
             // sur Ok AVANT le flush du texte accumulé (bulle avant la
             // réponse du steer — dédup client alignée, #469 review) ;
-            // UserJournaled/Peer/Auto : déjà tracés, rien à émettre.
+            // pair non journalisé → PeerMessage à la remise effective
+            // (#472) ; UserJournaled/Auto/service : déjà tracés.
+            // Le prompt wrappé n'est construit qu'ici — la file
+            // gardait le texte brut éditable.
+            let prompt_text = peer
+                .as_ref()
+                .map(|p| p.wrap(&text))
+                .unwrap_or_else(|| text.clone());
             let delivered = std::sync::atomic::AtomicBool::new(false);
-            let on_ok = (src == PromptSrc::User).then(|| {
-                (
+            let on_ok = if src == PromptSrc::User {
+                Some((
                     EventKind::UserMessage {
                         text: text.clone(),
                         steer: true,
@@ -1688,9 +1838,19 @@ impl Session {
                         spawn_prompt: false,
                     },
                     &delivered,
-                )
-            });
-            match s.prompt_rpc(&text, on_ok).await {
+                ))
+            } else {
+                peer.as_ref()
+                    .filter(|p| !p.journaled())
+                    .map(|p| (p.event(&text), &delivered))
+            };
+            // Même trace « steer pair en vol » que send_peer_inner :
+            // le PeerMessage n'existe pas encore dans le journal (#472).
+            let peer_from = peer.as_ref().map(|p| p.sender_session().to_string());
+            if let Some(f) = &peer_from {
+                s.peer_steer_begin(f);
+            }
+            match s.prompt_rpc(&prompt_text, on_ok).await {
                 Ok(res) => {
                     // Kill pendant le RPC : Ok = remis à l'agent avant
                     // la mort — resolve_superseded_queued journalise
@@ -1700,6 +1860,7 @@ impl Session {
                         s.resolve_superseded_queued_steer(
                             &text,
                             src,
+                            peer,
                             idx,
                             Some(Ok(res)),
                             gen,
@@ -1707,6 +1868,9 @@ impl Session {
                             ack_tx,
                         )
                         .await;
+                        if let Some(f) = &peer_from {
+                            s.peer_steer_end(f);
+                        }
                         return;
                     }
                     // Remise établie : la bulle a été journalisée par
@@ -1717,6 +1881,9 @@ impl Session {
                     // à l'ancienne conversation, accuser « context
                     // reset » plutôt que « livré » (#469 review).
                     s.steer_flight_end(&text);
+                    if let Some(f) = &peer_from {
+                        s.peer_steer_end(f);
+                    }
                     if s.context_reset_since(gen) {
                         let _ = ack_tx.send(Some("context reset".into()));
                     } else {
@@ -1733,6 +1900,7 @@ impl Session {
                         s.resolve_superseded_queued_steer(
                             &text,
                             src,
+                            peer,
                             idx,
                             Some(Err(e)),
                             gen,
@@ -1740,6 +1908,9 @@ impl Session {
                             ack_tx,
                         )
                         .await;
+                        if let Some(f) = &peer_from {
+                            s.peer_steer_end(f);
+                        }
                         return;
                     }
                     s.steer_flight_end(&text);
@@ -1747,6 +1918,9 @@ impl Session {
                     // de contexte sans bump de génération → abandon,
                     // pas de remise en file dans le nouveau contexte.
                     if s.context_reset_since(gen) {
+                        if let Some(f) = &peer_from {
+                            s.peer_steer_end(f);
+                        }
                         let _ = ack_tx.send(Some("context reset".into()));
                         return;
                     }
@@ -1767,13 +1941,28 @@ impl Session {
                     }
                     // Remise à la position initiale — busy.swap sous le
                     // lock de la file, sérialisé avec le pop du runner.
+                    // Rien n'a été journalisé pour ce steer (le
+                    // PeerMessage pair n'existe qu'à la remise
+                    // effective) : peer.journaled reste faux.
                     let was_busy = {
                         let mut q = s.prompt_queue.lock().unwrap();
                         let at = idx.min(q.len());
-                        q.insert(at, (text.clone(), src));
+                        q.insert(
+                            at,
+                            QueuedPrompt {
+                                text: text.clone(),
+                                src,
+                                peer: peer.clone(),
+                            },
+                        );
                         s.busy.swap(true, Ordering::SeqCst)
                     };
                     s.emit_queue_changed();
+                    // La remise en file couvre déjà la détection
+                    // « pair en attente » — solder la trace steer.
+                    if let Some(f) = &peer_from {
+                        s.peer_steer_end(f);
+                    }
                     // ack APRÈS la réinsertion : la file renvoyée avec
                     // « requeued » contient déjà l'entrée restaurée.
                     let _ = ack_tx.send(Some(format!("{e}")));
