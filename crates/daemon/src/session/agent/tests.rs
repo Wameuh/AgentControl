@@ -3117,3 +3117,113 @@ async fn peer_message_journaled_only_on_delivery() {
     s.kill().await;
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+/// Pair de test : PeerDelivery minimal pour les tests de steer.
+fn test_peer() -> crate::session::PeerDelivery {
+    crate::session::PeerDelivery::new(
+        "rendez-vous à 15h".to_string(),
+        "s-exp".to_string(),
+        "Expéditrice".to_string(),
+        "s-test".to_string(),
+        "Cible".to_string(),
+        "[AC] msg\n---\n".to_string(),
+        "\n---\nréponds".to_string(),
+    )
+}
+
+/// #472 review : un steer PAIR en vol interrompu par un SLEEP
+/// (kill_for_respawn à contexte préservé) est remis en file avec ses
+/// métadonnées — jamais perdu, et aucun PeerMessage n'est journalisé
+/// pour un message pas encore livré.
+#[tokio::test]
+async fn peer_steer_interrupted_by_sleep_requeues() {
+    let Some(py) = python() else {
+        eprintln!("python missing — test skipped");
+        return;
+    };
+    let (s, dir) = tmp_session("peer-steer-sleep", "native-peer-steer-sleep");
+    // Les 2 premiers prompts pendent : tour principal + steer pair
+    // restent en vol quand sleep() invalide la génération.
+    let agent = fake_agent_steer_hang(&dir, false, 2);
+    let cmd = vec![py, agent.display().to_string()];
+    let ok = s
+        .spawn_agent(
+            &cmd,
+            &Default::default(),
+            Some("native-peer-steer-sleep".into()),
+            true,
+            json!([]),
+            None,
+            SpawnHints::default(),
+        )
+        .await
+        .unwrap();
+    assert!(ok && s.is_alive());
+    s.send_prompt("main turn", false, false).await.unwrap();
+    tokio::time::sleep(std::time::Duration::from_millis(400)).await;
+    // send_peer_message attend le verdict du steer en ligne (les
+    // callers daemon spawnent toujours) — spawn comme eux.
+    let s2 = s.clone();
+    tokio::spawn(async move { s2.send_peer_message(test_peer(), true).await });
+    tokio::time::sleep(std::time::Duration::from_millis(400)).await;
+    assert!(!s.steer_pending_snapshot().is_empty());
+    // Sleep : kill_for_respawn solde le RPC steer en erreur — gen
+    // mismatch SANS clear → remise en file (métadonnées pair), pas
+    // d'abandon silencieux.
+    s.sleep().await;
+    tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+    assert!(s.steer_pending_snapshot().is_empty());
+    let q = s.queue_snapshot_flagged().0;
+    assert!(
+        q.iter().any(|t| t == "rendez-vous à 15h"),
+        "steer pair perdu au sleep — file: {q:?}"
+    );
+    assert!(s.has_pending_peer_from("s-exp"));
+    // Aucun PeerMessage pour un message pas encore livré (#472).
+    assert!(!journal_kinds(&dir).contains(&"peer_message"));
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// #472 review : un steer PAIR en vol pendant un /clear (contexte
+/// effacé) est abandonné avec le reste — ni PeerMessage tardif dans
+/// le journal frais, ni remise en file sans sémantique.
+#[tokio::test]
+async fn peer_steer_interrupted_by_clear_is_dropped() {
+    let Some(py) = python() else {
+        eprintln!("python missing — test skipped");
+        return;
+    };
+    let (s, dir) = tmp_session("peer-steer-clear", "native-peer-steer-clear");
+    let agent = fake_agent_steer_hang(&dir, false, 2);
+    let cmd = vec![py, agent.display().to_string()];
+    let ok = s
+        .spawn_agent(
+            &cmd,
+            &Default::default(),
+            Some("native-peer-steer-clear".into()),
+            true,
+            json!([]),
+            None,
+            SpawnHints::default(),
+        )
+        .await
+        .unwrap();
+    assert!(ok && s.is_alive());
+    s.send_prompt("main turn", false, false).await.unwrap();
+    tokio::time::sleep(std::time::Duration::from_millis(400)).await;
+    let s2 = s.clone();
+    tokio::spawn(async move { s2.send_peer_message(test_peer(), true).await });
+    tokio::time::sleep(std::time::Duration::from_millis(400)).await;
+    assert!(!s.steer_pending_snapshot().is_empty());
+    // Séquence de h_clear_session : kill → clear_context (stamp le
+    // mark) → clear_queue. Le steer pair ne doit survivre nulle part.
+    s.kill_for_respawn().await;
+    s.clear_context().unwrap();
+    s.clear_queue();
+    tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+    assert!(s.steer_pending_snapshot().is_empty());
+    assert!(s.queue_snapshot_flagged().0.is_empty());
+    assert!(!s.has_pending_peer_from("s-exp"));
+    assert!(!journal_kinds(&dir).contains(&"peer_message"));
+    let _ = std::fs::remove_dir_all(&dir);
+}

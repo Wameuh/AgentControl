@@ -757,12 +757,13 @@ impl Session {
         self.emit_inner(kind, true);
     }
 
-    /// emit() sans flush préalable de cur_text — réservé au
-    /// user_message d'un steer accepté (#469) : la bulle doit précéder
-    /// la réponse du steer dans le journal même quand son texte est
-    /// déjà accumulé. prompt_rpc appelle flush_text() juste après.
-    /// Tout autre event passerait sinon APRÈS le flush d'emit_inner
-    /// et inverserait l'ordre user_message/agent_text.
+    /// emit() sans flush préalable de cur_text — réservé aux events
+    /// « bulle » d'un steer accepté (user_message #469, peer_message
+    /// #472) : la bulle doit précéder la réponse du steer dans le
+    /// journal même quand son texte est déjà accumulé. prompt_rpc
+    /// appelle flush_text() juste après. Tout autre event passerait
+    /// sinon APRÈS le flush d'emit_inner et inverserait l'ordre
+    /// bulle/agent_text.
     pub(crate) fn emit_pre_flush(&self, kind: EventKind) {
         self.emit_inner_no_flush(kind, false);
     }

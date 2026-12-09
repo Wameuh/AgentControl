@@ -736,15 +736,41 @@ impl Session {
             if let Some(f) = &peer_from {
                 self.peer_steer_begin(f);
             }
+            // Un PeerMessage ouvre un nouveau cycle comme un
+            // UserMessage : l'ancre anti-doublon date du tour
+            // PRÉCÉDENT — sans reset, un texte agent identique à la
+            // fin du tour d'avant serait mangé comme doublon pendant
+            // le RPC (#472 review).
+            if peer.is_some() {
+                self.reset_text_anchor();
+            }
             let res = self.prompt_rpc(&prompt_text, on_ok).await;
+            // Kill pendant le RPC : même arbitrage que le steer user —
+            // resolve_superseded_peer_steer tranche clear (abandon) vs
+            // respawn préservé (remise en file, métadonnées pair
+            // conservées) et journalise le PeerMessage si prompt_rpc
+            // ne l'a pas déjà fait (#472 review).
+            if self.spawn_gen.load(Ordering::SeqCst) != gen {
+                self.resolve_superseded_peer_steer(
+                    queue_text,
+                    peer.clone(),
+                    Some(res),
+                    gen,
+                    delivered.load(Ordering::SeqCst),
+                )
+                .await;
+                return Ok(false);
+            }
             self.steer_flight_end(queue_text);
+            if let Some(f) = &peer_from {
+                self.peer_steer_end(f);
+            }
             if let Err(e) = res {
-                // Clear pendant le RPC : pas de ré-enfilement d'un message
-                // d'un contexte disparu.
-                if self.spawn_gen.load(Ordering::SeqCst) != gen {
-                    if let Some(f) = &peer_from {
-                        self.peer_steer_end(f);
-                    }
+                // Reset de contexte sans bump de génération (rebind sur
+                // agent déjà mort) : le message appartient à l'ancienne
+                // conversation — abandon, pas de remise en file dans
+                // le nouveau contexte (#472 review).
+                if self.context_reset_since(gen) {
                     return Ok(false);
                 }
                 self.emit(EventKind::sys(
@@ -753,14 +779,9 @@ impl Session {
                     format!("steer refused ({e}) — message queued"),
                 ));
                 let already = self.enqueue_queued_prompt(queued(), false);
-                if let Some(f) = &peer_from {
-                    self.peer_steer_end(f);
-                }
                 if !already {
                     self.drain_queue().await;
                 }
-            } else if let Some(f) = &peer_from {
-                self.peer_steer_end(f);
             }
             return Ok(false);
         }
@@ -1471,6 +1492,64 @@ impl Session {
         }
     }
 
+    /// Même arbitrage que `resolve_superseded_steer` pour un steer de
+    /// `send_peer_message` interrompu par kill/respawn : reset de
+    /// contexte → abandon ; Ok → PeerMessage si prompt_rpc ne l'a pas
+    /// déjà émis (`delivered`) et que la métadonnées n'est pas déjà
+    /// journalisée ; jamais parti ou Err → remise en file avec ses
+    /// métadonnées pair (le drain journalisera à la remise effective,
+    /// #472 review).
+    async fn resolve_superseded_peer_steer(
+        &self,
+        text: &str,
+        peer: Option<PeerDelivery>,
+        res: Option<Result<Value>>,
+        gen: u64,
+        delivered: bool,
+    ) {
+        self.steer_flight_end(text);
+        if let Some(p) = &peer {
+            self.peer_steer_end(p.sender_session());
+        }
+        if self.context_reset_since(gen) {
+            return;
+        }
+        match res {
+            Some(Ok(_)) => {
+                if let Some(p) = &peer {
+                    if !delivered && !p.journaled() {
+                        self.emit(p.event(text));
+                    }
+                }
+            }
+            other => {
+                let why = match other {
+                    Some(Err(e)) => format!("{e}"),
+                    _ => "agent replaced".to_string(),
+                };
+                self.emit(EventKind::sys(
+                    "steer_refused",
+                    serde_json::json!({ "err": why }),
+                    format!("steer interrupted ({why}) — message queued"),
+                ));
+                if self.is_waking() {
+                    self.arm_wake_pending();
+                }
+                let already = self.enqueue_queued_prompt(
+                    QueuedPrompt {
+                        text: text.to_string(),
+                        src: PromptSrc::Peer,
+                        peer,
+                    },
+                    false,
+                );
+                if !already {
+                    self.drain_queue().await;
+                }
+            }
+        }
+    }
+
     /// Même issue pour un steer de `steer_queued` interrompu : remise
     /// à sa position initiale avec sa provenance (src + métadonnées
     /// pair), ack « requeued » pour le RPC en vol — ou « context
@@ -1500,7 +1579,13 @@ impl Session {
             Some(Ok(_)) => {
                 if !journaled {
                     if let Some(p) = &peer {
-                        self.emit(p.event(text));
+                        // `p.journaled()` : une première livraison a
+                        // déjà émis ce PeerMessage (requeue
+                        // rate_limit/agent mort) — ne pas le
+                        // reproduire (#472 review).
+                        if !p.journaled() {
+                            self.emit(p.event(text));
+                        }
                     } else if src == PromptSrc::User {
                         self.emit(EventKind::UserMessage {
                             text: text.to_string(),
@@ -1815,6 +1900,12 @@ impl Session {
                 // anti-doublon ne doit pas dater du tour précédent
                 // pendant que le user_message attend sa remise
                 // (#469 review).
+                s.reset_text_anchor();
+            }
+            // Idem pour un PeerMessage promu en steer : il ouvre un
+            // nouveau cycle comme un user_message — le PeerMessage
+            // n'est pas encore journalisé quand le RPC part (#472).
+            if peer.is_some() {
                 s.reset_text_anchor();
             }
             // src User → user_message steer journalisé par prompt_rpc
