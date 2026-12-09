@@ -322,9 +322,9 @@ async fn compact_auto_crossing() {
     s.handle_session_update(&usage(91_000)).await;
     {
         let q = s.prompt_queue.lock().unwrap();
-        let (txt, src) = q.front().unwrap();
-        assert_eq!(txt, "/compact");
-        assert_eq!(*src, PromptSrc::Auto);
+        let item = q.front().unwrap();
+        assert_eq!(item.text, "/compact");
+        assert_eq!(item.src, PromptSrc::Auto);
         assert_eq!(q.len(), 1);
     }
     // Toujours au-dessus (croissance 91k→95k) → pas de second /compact.
@@ -346,7 +346,7 @@ async fn compact_auto_resumed_hot() {
     }))
     .await;
     assert_eq!(
-        s.prompt_queue.lock().unwrap().front().unwrap().0,
+        s.prompt_queue.lock().unwrap().front().unwrap().text,
         "/compact"
     );
     // Le suivant au-dessus ne redéclenche pas (baseline posée).
@@ -389,7 +389,7 @@ async fn compact_auto_unsupported() {
     }))
     .await;
     assert_eq!(
-        s.prompt_queue.lock().unwrap().front().unwrap().0,
+        s.prompt_queue.lock().unwrap().front().unwrap().text,
         "/compact"
     );
     let _ = std::fs::remove_dir_all(&dir);
@@ -405,8 +405,8 @@ async fn compact_auto_continue() {
     s.end_compact("context compacted", false);
     {
         let q = s.prompt_queue.lock().unwrap();
-        assert_eq!(q.front().unwrap().0, "continue your task");
-        assert_eq!(q.front().unwrap().1, PromptSrc::Auto);
+        assert_eq!(q.front().unwrap().text, "continue your task");
+        assert_eq!(q.front().unwrap().src, PromptSrc::Auto);
     }
     s.prompt_queue.lock().unwrap().clear();
     // Hold manuel → pas de relance.
@@ -434,7 +434,7 @@ async fn compact_update_ends_hold() {
     s.handle_session_update(&cu("completed")).await;
     {
         let q = s.prompt_queue.lock().unwrap();
-        assert_eq!(q.front().unwrap().0, "continue your task");
+        assert_eq!(q.front().unwrap().text, "continue your task");
     }
     s.prompt_queue.lock().unwrap().clear();
     assert!(s.compacting.lock().unwrap().is_none());
@@ -451,7 +451,7 @@ async fn compact_update_ends_hold() {
     s.arm_compact(true);
     s.handle_session_update(&cu("failed")).await;
     assert_eq!(
-        s.prompt_queue.lock().unwrap().front().unwrap().0,
+        s.prompt_queue.lock().unwrap().front().unwrap().text,
         "continue your task"
     );
     let _ = std::fs::remove_dir_all(&dir);
@@ -470,7 +470,7 @@ async fn compact_auto_guard_mutes() {
     // on arme à la main (pas d'agent dans le test).
     s.handle_session_update(&usage(190_000)).await;
     assert_eq!(
-        s.prompt_queue.lock().unwrap().front().unwrap().0,
+        s.prompt_queue.lock().unwrap().front().unwrap().text,
         "/compact"
     );
     s.prompt_queue.lock().unwrap().clear();
@@ -482,7 +482,7 @@ async fn compact_auto_guard_mutes() {
     s.handle_session_update(&usage(170_000)).await; // sous le seuil, pas sous 95k
     s.handle_session_update(&usage(190_000)).await; // re-franchit → fails=1
     assert_eq!(
-        s.prompt_queue.lock().unwrap().front().unwrap().0,
+        s.prompt_queue.lock().unwrap().front().unwrap().text,
         "/compact"
     );
     s.prompt_queue.lock().unwrap().clear();
@@ -495,7 +495,7 @@ async fn compact_auto_guard_mutes() {
     s.handle_session_update(&usage(190_000)).await;
     {
         let q = s.prompt_queue.lock().unwrap();
-        assert!(!q.iter().any(|(t, _)| t == "/compact"));
+        assert!(!q.iter().any(|i| i.text == "/compact"));
     }
     let sys: Vec<String> = std::fs::read_to_string(dir.join("events.jsonl"))
         .unwrap()
@@ -518,13 +518,13 @@ async fn compact_auto_guard_mutes() {
         .lock()
         .unwrap()
         .iter()
-        .any(|(t, _)| t == "/compact"));
+        .any(|i| i.text == "/compact"));
     // Message utilisateur → reprise en main : le budget repart.
     s.note_user_turn();
     s.handle_session_update(&usage(170_000)).await;
     s.handle_session_update(&usage(190_000)).await;
     assert_eq!(
-        s.prompt_queue.lock().unwrap().front().unwrap().0,
+        s.prompt_queue.lock().unwrap().front().unwrap().text,
         "/compact"
     );
     let _ = std::fs::remove_dir_all(&dir);
@@ -547,7 +547,7 @@ async fn compact_auto_guard_effective() {
     s.handle_session_update(&usage(30_000)).await;
     s.handle_session_update(&usage(190_000)).await;
     assert_eq!(
-        s.prompt_queue.lock().unwrap().front().unwrap().0,
+        s.prompt_queue.lock().unwrap().front().unwrap().text,
         "/compact"
     );
     let _ = std::fs::remove_dir_all(&dir);
@@ -567,12 +567,12 @@ async fn compact_force_front() {
     s.send_prompt("brief", false, false).await.unwrap();
     {
         let q = s.prompt_queue.lock().unwrap();
-        let texts: Vec<&str> = q.iter().map(|(t, _)| t.as_str()).collect();
+        let texts: Vec<&str> = q.iter().map(|i| i.text.as_str()).collect();
         assert_eq!(texts, ["/compact", "m1", "m2", "brief"]);
         // Le /compact forcé garde PromptSrc::User → arm_compact
         // (auto=false) au drain → pas de « continue your task » en
         // double du brief.
-        assert_eq!(q.front().unwrap().1, PromptSrc::User);
+        assert_eq!(q.front().unwrap().src, PromptSrc::User);
     }
     let _ = std::fs::remove_dir_all(&dir);
 }
@@ -590,7 +590,7 @@ async fn compact_force_front_with_hold() {
     s.send_prompt("/compact", true, false).await.unwrap();
     {
         let q = s.prompt_queue.lock().unwrap();
-        let texts: Vec<&str> = q.iter().map(|(t, _)| t.as_str()).collect();
+        let texts: Vec<&str> = q.iter().map(|i| i.text.as_str()).collect();
         assert_eq!(texts, ["/compact", "retenu"]);
     }
     let _ = std::fs::remove_dir_all(&dir);
@@ -640,7 +640,7 @@ async fn compact_reject_ends_hold() {
         .lock()
         .unwrap()
         .iter()
-        .any(|(t, _)| t == "continue your task"));
+        .any(|i| i.text == "continue your task"));
     // Le compact_done porte la raison distincte.
     let sys: Vec<serde_json::Value> = std::fs::read_to_string(dir.join("events.jsonl"))
         .unwrap()
@@ -676,7 +676,7 @@ async fn compact_steer_busy_queues() {
     {
         let q = s.prompt_queue.lock().unwrap();
         assert_eq!(q.len(), 1);
-        assert_eq!(q.front().unwrap().0, "/compact");
+        assert_eq!(q.front().unwrap().text, "/compact");
     }
     // Laisse la place à d'éventuelles tâches spawnées — aucune ne doit
     // armer la retenue (le steer n'a jamais été tenté).
@@ -861,7 +861,7 @@ async fn compact_setcfg_hot() {
         .unwrap();
     s.handle_session_update(&usage(95_500)).await;
     assert_eq!(
-        s.prompt_queue.lock().unwrap().front().unwrap().0,
+        s.prompt_queue.lock().unwrap().front().unwrap().text,
         "/compact"
     );
     let _ = std::fs::remove_dir_all(&dir);
@@ -927,7 +927,7 @@ async fn compact_disabled_warns_on_crossing() {
         .unwrap();
     s.handle_session_update(&usage(97_000)).await;
     assert_eq!(
-        s.prompt_queue.lock().unwrap().front().unwrap().0,
+        s.prompt_queue.lock().unwrap().front().unwrap().text,
         "/compact"
     );
     let _ = std::fs::remove_dir_all(&dir);

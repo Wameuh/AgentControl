@@ -617,6 +617,7 @@ impl Daemon {
             st.plan_marker_seq.remove(&key);
             st.reviewer_seq.remove(&key);
             st.planner_seq.remove(&key);
+            st.planner_claim_at.remove(&key);
             info!("orchestrator: planner failover {sid} → {nsid} for #{key}");
         }
         if all_replaced {
@@ -665,6 +666,7 @@ impl Daemon {
             st.reviewers.remove(key);
             st.reviewer_seq.remove(key);
             st.planner_seq.remove(key);
+            st.planner_claim_at.remove(key);
             st.review_started.remove(key);
             st.review_retry.remove(key);
         }

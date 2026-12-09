@@ -56,6 +56,7 @@
 
 use super::orch::*;
 use super::*;
+use crate::session::PeerDelivery;
 use proto::{Event, EventKind, SessionMeta};
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::{Path, PathBuf};
@@ -426,13 +427,19 @@ fn verdict_markers_after(events: &[Event], watermark: u64) -> Option<(String, St
 /// Le planner a-t-il reçu un PeerMessage du reviewer APRÈS le
 /// watermark (seq posée au claim-review du round courant) ? Borne le
 /// relais d'appoint : un message du round N-1 ne vaut pas livraison
-/// du verdict du round N.
-fn peer_message_after(events: &[Event], rsid: &str, watermark: u64) -> bool {
+/// du round N. `claim_at` = epoch s du claim : le PeerMessage cible
+/// étant journalisé à la remise effective (#472), un message ENVOYÉ
+/// avant le claim mais livré après aurait seq > watermark à tort —
+/// `sent_at` (marque d'envoi figée à la prise en charge) tranche.
+/// Absente (event historique, journalisé à l'envoi) → seq seule.
+fn peer_message_after(events: &[Event], rsid: &str, watermark: u64, claim_at: f64) -> bool {
     events.iter().any(|ev| {
         ev.seq > watermark
             && matches!(
                 &ev.kind,
-                EventKind::PeerMessage { from_session, .. } if from_session == rsid
+                EventKind::PeerMessage { from_session, sent_at, .. }
+                    if from_session == rsid
+                        && sent_at.is_none_or(|t| t > claim_at)
             )
     })
 }
@@ -827,6 +834,7 @@ impl Daemon {
                 st.reviewers.remove(&key);
                 st.reviewer_seq.remove(&key);
                 st.planner_seq.remove(&key);
+                st.planner_claim_at.remove(&key);
                 // Cooldown comme pour le timeout : un item qui tue ses
                 // reviewers en boucle ne doit pas brûler un spawn/tick.
                 st.review_retry.insert(key.clone(), now);
@@ -887,6 +895,7 @@ impl Daemon {
                         st.reviewers.remove(&key);
                         st.reviewer_seq.remove(&key);
                         st.planner_seq.remove(&key);
+                        st.planner_claim_at.remove(&key);
                     } else {
                         // denied/conditional : gardé pour le round
                         // suivant (sweep l'endort dès qu'il est idle).
@@ -998,6 +1007,7 @@ impl Daemon {
                 st.reviewers.remove(&key);
                 st.reviewer_seq.remove(&key);
                 st.planner_seq.remove(&key);
+                st.planner_claim_at.remove(&key);
             } else if !rsid.is_empty() && session_ids.contains(&rsid) {
                 // denied/conditional : le reviewer reste mappé pour le
                 // round suivant (endormi par la sweep dès qu'il est
@@ -1200,6 +1210,7 @@ impl Daemon {
                         st.reviewers.remove(&key);
                         st.reviewer_seq.remove(&key);
                         st.planner_seq.remove(&key);
+                        st.planner_claim_at.remove(&key);
                     }
                 } else {
                     // Claim KO sur une session existante : elle reste
@@ -1593,6 +1604,8 @@ impl Daemon {
             .retain(|id, _| id.parse::<u64>().ok().is_some_and(|i| live_item(&i)));
         st.planner_seq
             .retain(|id, _| id.parse::<u64>().ok().is_some_and(|i| live_item(&i)));
+        st.planner_claim_at
+            .retain(|id, _| id.parse::<u64>().ok().is_some_and(|i| live_item(&i)));
 
         // ---- F. Sweep : reviewers mémorisés → sleep/rm selon l'item,
         // puis planners gelés (stalled) → sleep dès qu'ils sont idle.
@@ -1646,6 +1659,7 @@ impl Daemon {
                     st.reviewers.remove(&key);
                     st.reviewer_seq.remove(&key);
                     st.planner_seq.remove(&key);
+                    st.planner_claim_at.remove(&key);
                 }
                 SweepAction::Sleep => {
                     self.plan_sleep_session(&rsid, rstate.unwrap_or(""), st)
@@ -1714,8 +1728,15 @@ impl Daemon {
         let planner_alive = !planner_sid.is_empty() && session_ids.contains(&planner_sid);
         // Watermark posé au claim-review du round courant : un
         // PeerMessage du round N-1 ne vaut pas livraison du verdict N.
+        // `planner_claim_at` borne la détection sur la MARQUE D'ENVOI
+        // (le PeerMessage cible est journalisé à la remise effective,
+        // sa seq ne date plus l'envoi — #472 review).
         let pwm = st.planner_seq.get(&key).copied().unwrap_or(0);
-        if planner_alive && !rsid.is_empty() && !self.peer_relayed(&planner_sid, rsid, pwm).await {
+        let pca = st.planner_claim_at.get(&key).copied().unwrap_or(0.0);
+        if planner_alive
+            && !rsid.is_empty()
+            && !self.peer_relayed(&planner_sid, rsid, pwm, pca).await
+        {
             self.orch_peer_relay(
                 rsid,
                 &planner_sid,
@@ -2528,6 +2549,10 @@ impl Daemon {
                 self.journal_seq(planner_sid).await
             },
         );
+        // Borne temporelle du watermark : les PeerMessage journalisés
+        // à la remise effective (#472) comparent leur marque d'envoi
+        // à cette date, pas leur seq.
+        st.planner_claim_at.insert(key.to_string(), now_secs());
         st.nudges.remove(rsid);
         st.plan_nudges.remove(rsid);
         st.review_started.remove(key);
@@ -2673,14 +2698,31 @@ impl Daemon {
 
     /// Le planner a-t-il déjà le PeerMessage du reviewer ? (relais à ne
     /// pas doubler — le reviewer fait `acctl msg` de son côté).
-    async fn peer_relayed(&self, planner_sid: &str, rsid: &str, watermark: u64) -> bool {
+    /// `claim_at` borne la détection « en attente » sur la marque
+    /// d'envoi : un message pair antérieur au claim n'est pas un
+    /// relais du round courant et ne doit pas supprimer le fallback.
+    async fn peer_relayed(
+        &self,
+        planner_sid: &str,
+        rsid: &str,
+        watermark: u64,
+        claim_at: f64,
+    ) -> bool {
         let Ok(s) = self.get_session(planner_sid).await else {
             return false;
         };
         let Ok(events) = s.journal.read_page(&s.dir, None, RELAY_SCAN) else {
             return false;
         };
-        peer_message_after(&events, rsid, watermark)
+        // Le PeerMessage cible n'est journalisé qu'à la remise
+        // effective (#472) : un message pair encore en file ou en
+        // steer en vol compte déjà comme relayé — sinon le relais
+        // d'appoint le doublerait pendant qu'il attend sa livraison.
+        // La borne `claim_at` limite ce crédit aux envois postérieurs
+        // au claim du round (les reliquats du round N-1 restent
+        // invisibles pour `peer_message_after` aussi).
+        peer_message_after(&events, rsid, watermark, claim_at)
+            || s.has_pending_peer_from(rsid, claim_at)
     }
 
     /// PeerSend d'appoint orchestrateur — même livraison que
@@ -2696,29 +2738,41 @@ impl Daemon {
         };
         let fm = sender.meta_snapshot();
         let tm = target.meta_snapshot();
-        let kind = EventKind::PeerMessage {
+        // Event dans le journal de l'émetteur seulement : le
+        // PeerMessage cible est journalisé à la remise effective
+        // par send_peer_message (#472).
+        sender.emit(EventKind::PeerMessage {
             from_session: from_sid.to_string(),
             from_title: fm.title.clone(),
             to_session: to_sid.to_string(),
             to_title: tm.title.clone(),
             text: text.to_string(),
-        };
-        target.emit(kind.clone());
-        sender.emit(kind);
-        let wrapped = format!(
-            "[AgentControl] message from session \"{}\" ({}, agent={})\n\
-            ---\n{}\n---\n\
-            Reply via the MCP tool `agentcontrol_send_message` \
-            (session=\"{}\") — or ignore this message if it does not \
-            call for a reply.",
-            fm.title, from_sid, fm.agent, text, from_sid
+            // Émis à l'envoi : ev.ts date déjà l'envoi, pas de
+            // marque dédiée (réservée au journal cible, #472).
+            sent_at: None,
+        });
+        let peer = PeerDelivery::new(
+            text.to_string(),
+            from_sid.to_string(),
+            fm.title.clone(),
+            to_sid.to_string(),
+            tm.title.clone(),
+            format!(
+                "[AgentControl] message from session \"{}\" ({}, agent={})\n---\n",
+                fm.title, from_sid, fm.agent
+            ),
+            format!(
+                "\n---\nReply via the MCP tool `agentcontrol_send_message` \
+                (session=\"{from_sid}\") — or ignore this message if it does not \
+                call for a reply."
+            ),
         );
         if target.is_alive() || target.is_waking() || target.is_spawning() {
             let t = Arc::clone(&target);
             let sid = to_sid.to_string();
             let d = Arc::clone(self);
             tokio::spawn(async move {
-                match t.send_peer_prompt(&wrapped, true).await {
+                match t.send_peer_message(peer, true).await {
                     Ok(true) => d.spawn_wake(&t, &sid),
                     Ok(false) => {}
                     Err(e) => t.emit(EventKind::Error {
@@ -2731,7 +2785,7 @@ impl Daemon {
             let t = Arc::clone(&target);
             let sid = to_sid.to_string();
             tokio::spawn(async move {
-                if let Err(e) = d.resume_and_deliver(&sid, wrapped, true).await {
+                if let Err(e) = d.resume_and_deliver(&sid, peer, true).await {
                     t.emit(EventKind::Error {
                         message: format!("peer relay: resume failed — {e:#}"),
                     });
@@ -3021,6 +3075,7 @@ impl Daemon {
             st.reviewers.remove(&key);
             st.reviewer_seq.remove(&key);
             st.planner_seq.remove(&key);
+            st.planner_claim_at.remove(&key);
             st.review_started.remove(&key);
             st.stalled_plans.remove(&key);
             st.item_phase.remove(&key);
@@ -3036,6 +3091,7 @@ impl Daemon {
         st.reviewers.clear();
         st.reviewer_seq.clear();
         st.planner_seq.clear();
+        st.planner_claim_at.clear();
         st.review_started.clear();
         st.stalled_plans.clear();
     }

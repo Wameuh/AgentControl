@@ -1346,7 +1346,17 @@ impl Daemon {
                                 d.spawn_wake(&s, &sid);
                             }
                         }
-                        FreshDeliver::Peer { wrapped, .. } | FreshDeliver::Service { wrapped } => {
+                        FreshDeliver::Peer { peer, .. } => {
+                            match s.send_peer_message(peer, false).await {
+                                // Endormie entre-temps → en file + réveil.
+                                Ok(true) => d.spawn_wake(&s, &sid),
+                                Ok(false) => {}
+                                Err(e) => s.emit(EventKind::Error {
+                                    message: format!("delegated task: {e:#}"),
+                                }),
+                            }
+                        }
+                        FreshDeliver::Service { wrapped } => {
                             match s.send_peer_prompt(&wrapped, false).await {
                                 // Endormie entre-temps → en file + réveil.
                                 Ok(true) => d.spawn_wake(&s, &sid),
@@ -2111,10 +2121,12 @@ pub(super) enum FreshDeliver {
     None,
     /// Prompt initial de new_session — envoi utilisateur standard.
     UserPrompt(String),
-    /// Délégation peer_spawn : message pair déjà wrappé (provenance
-    /// incluse) ; la créatrice est notifiée en cas d'échec du spawn.
+    /// Délégation peer_spawn : message pair à métadonnées complètes —
+    /// le PeerMessage cible n'est journalisé qu'à la remise effective
+    /// du prompt initial (#472) ; la créatrice est notifiée en cas
+    /// d'échec du spawn.
     Peer {
-        wrapped: String,
+        peer: crate::session::PeerDelivery,
         creator: Arc<Session>,
     },
     /// Prompt initial d'une session « service » (origin) : wrappé de la

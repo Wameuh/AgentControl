@@ -299,7 +299,7 @@ fn verdict_markers_watermark() {
 
 #[test]
 fn peer_message_watermark() {
-    let pm = |seq: u64, from: &str| {
+    let pm = |seq: u64, from: &str, sent_at: Option<f64>| {
         ev(
             seq,
             EventKind::PeerMessage {
@@ -308,15 +308,45 @@ fn peer_message_watermark() {
                 to_session: "s-p".into(),
                 to_title: String::new(),
                 text: "verdict".into(),
+                sent_at,
             },
         )
     };
+    const CLAIM: f64 = 1000.0;
     // Message du round N-1 (seq ≤ watermark) → pas de relais sauté.
-    assert!(!peer_message_after(&[pm(10, "s-r")], "s-r", 15));
-    // Message du round N → relais déjà fait.
-    assert!(peer_message_after(&[pm(20, "s-r")], "s-r", 15));
+    assert!(!peer_message_after(
+        &[pm(10, "s-r", None)],
+        "s-r",
+        15,
+        CLAIM
+    ));
+    // Message du round N sans marque d'envoi (historique, émis à
+    // l'envoi) → relais déjà fait.
+    assert!(peer_message_after(&[pm(20, "s-r", None)], "s-r", 15, CLAIM));
     // Message d'un AUTRE reviewer → ignoré.
-    assert!(!peer_message_after(&[pm(20, "s-autre")], "s-r", 15));
+    assert!(!peer_message_after(
+        &[pm(20, "s-autre", None)],
+        "s-r",
+        15,
+        CLAIM
+    ));
+    // #472 : journalisé à la remise APRÈS le watermark mais ENVOYÉ
+    // avant le claim (reliquat du round N-1 coincé en file) → ne
+    // compte PAS : sinon il supprimerait le relais d'appoint du
+    // verdict courant.
+    assert!(!peer_message_after(
+        &[pm(20, "s-r", Some(999.0))],
+        "s-r",
+        15,
+        CLAIM
+    ));
+    // Envoyé après le claim → compte (round courant).
+    assert!(peer_message_after(
+        &[pm(20, "s-r", Some(1000.5))],
+        "s-r",
+        15,
+        CLAIM
+    ));
 }
 
 #[test]

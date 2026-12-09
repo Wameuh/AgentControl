@@ -1686,3 +1686,45 @@ async fn model_catalog_paginated() {
         .expect("serve_conn task")
         .unwrap();
 }
+
+/// #472 review : `resume_and_deliver` enqueue le message pair AVANT le
+/// respawn — il reste visible « en attente » pour
+/// `has_pending_peer_from` pendant toute la fenêtre (sinon
+/// `peer_relayed` rate le message et le relais d'appoint de
+/// l'orchestrateur doublonne l'envoi), et un échec de respawn ne le
+/// perd plus (avant : PeerDelivery droppé avec le Err).
+#[tokio::test]
+async fn peer_resume_enqueues_before_respawn() {
+    let d = daemon_test("peerresume").await;
+    // Cible endormie, agent « test » sans binaire : le respawn
+    // échoue — le message doit quand même être en file.
+    let mut tm = test_meta("s-target");
+    tm.state = "asleep".into();
+    let dir = crate::session::Session::create_dir(&d.root, &tm).unwrap();
+    let s = crate::session::Session::open(dir, &d.compact, Arc::clone(&d.caps)).unwrap();
+    d.sessions
+        .write()
+        .await
+        .insert("s-target".into(), s.clone());
+    let peer = crate::session::PeerDelivery::new(
+        "statut ?".into(),
+        "s-src".into(),
+        "Src".into(),
+        "s-target".into(),
+        "Target".into(),
+        "[AC] msg\n---\n".into(),
+        "\n---\n".into(),
+    );
+    // Err attendu (agent inconnu) — importe peu : l'enqueue a eu lieu.
+    let _ = d.resume_and_deliver("s-target", peer, false).await;
+    assert!(s.has_queued(), "message pair perdu au respawn raté");
+    assert!(
+        s.has_pending_peer_from("s-src", 0.0),
+        "message pair invisible pendant/après le respawn"
+    );
+    // Pas de PeerMessage : rien n'a été livré (#472).
+    let evs = s.journal.read_page(&s.dir, None, 100).unwrap();
+    assert!(!evs
+        .iter()
+        .any(|e| matches!(e.kind, proto::EventKind::PeerMessage { .. })));
+}

@@ -180,8 +180,8 @@ mod tests {
         {
             let q = s.prompt_queue.lock().unwrap();
             assert_eq!(q.len(), 1);
-            assert_eq!(q.front().unwrap().0, NUDGE_TEXT);
-            assert_eq!(q.front().unwrap().1, PromptSrc::Auto);
+            assert_eq!(q.front().unwrap().text, NUDGE_TEXT);
+            assert_eq!(q.front().unwrap().src, PromptSrc::Auto);
         }
         // Second passage : ni second log ni second nudge.
         s.watchdog_tick(&c);

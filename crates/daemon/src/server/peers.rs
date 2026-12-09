@@ -3,6 +3,7 @@
 
 use super::sessions::FreshDeliver;
 use super::*;
+use crate::session::PeerDelivery;
 use proto::{EventKind, SessionMeta};
 
 impl Daemon {
@@ -22,27 +23,40 @@ impl Daemon {
         let tm = target.meta_snapshot();
         self.peer_rate_check(&from, &session)?;
 
-        // Journalisé dans les DEUX journaux : l'émetteur voit son
-        // envoi, la cible voit le message entrant.
-        let kind = EventKind::PeerMessage {
+        // Journalisé dans le journal de l'ÉMETTEUR à l'envoi (il a
+        // bien émis) ; chez la CIBLE, le PeerMessage n'est émis qu'à
+        // la remise effective — un message encore en file (compact,
+        // erreur, endormie, édition/withdraw) ne doit pas apparaître
+        // dans la discussion avant livraison (#472).
+        sender.emit(EventKind::PeerMessage {
             from_session: from.clone(),
             from_title: fm.title.clone(),
             to_session: session.clone(),
             to_title: tm.title.clone(),
             text: text.clone(),
-        };
-        target.emit(kind.clone());
-        sender.emit(kind);
+            // Émis à l'envoi : ev.ts date déjà l'envoi.
+            sent_at: None,
+        });
 
         // Le prompt livré à l'agent cible porte la provenance +
-        // l'instruction de réponse (l'event journalisé reste brut).
-        let wrapped = format!(
-            "[AgentControl] message de la session « {} » ({}, agent={})\n\
-                    ---\n{}\n---\n\
-                    Réponds via l'outil MCP `agentcontrol_send_message` \
-                    (session=\"{}\") — ou ignore ce message s'il n'appelle \
-                    pas de réponse.",
-            fm.title, from, fm.agent, text, from
+        // l'instruction de réponse (le texte brut est celui journalisé
+        // et éditable en file — le wrappé n'est construit qu'à la
+        // livraison, voir PeerDelivery).
+        let peer = PeerDelivery::new(
+            text,
+            from.clone(),
+            fm.title.clone(),
+            session.clone(),
+            tm.title.clone(),
+            format!(
+                "[AgentControl] message de la session « {} » ({}, agent={})\n---\n",
+                fm.title, from, fm.agent
+            ),
+            format!(
+                "\n---\nRéponds via l'outil MCP `agentcontrol_send_message` \
+                (session=\"{from}\") — ou ignore ce message s'il n'appelle \
+                pas de réponse."
+            ),
         );
         // Défaut steer : les messages agent→agent sont des
         // comptes-rendus/réponses utiles pendant le tour — la
@@ -53,16 +67,16 @@ impl Daemon {
             warn!("peer_send {from}→{session}: unknown delivery «{delivery}» → steer");
         }
         let dlv = if steer { "steer" } else { "queue" };
-        // Livraison en tâche de fond : si send_peer_prompt
+        // Livraison en tâche de fond : si send_peer_message
         // signale que la cible a basculé "asleep" entre le check
         // ci-dessous et l'enfilement, le réveil est déclenché
         // ici (dedoublonné par `waking`).
-        let deliver = |wrapped: String, steer: bool| {
+        let deliver = |peer: PeerDelivery, steer: bool| {
             let d = Arc::clone(self);
             let t = Arc::clone(&target);
             let sid = session.clone();
             tokio::spawn(async move {
-                match t.send_peer_prompt(&wrapped, steer).await {
+                match t.send_peer_message(peer, steer).await {
                     Ok(true) => d.spawn_wake(&t, &sid),
                     Ok(false) => {}
                     Err(e) => t.emit(EventKind::Error {
@@ -72,20 +86,20 @@ impl Daemon {
             });
         };
         if target.is_alive() {
-            deliver(wrapped, steer);
+            deliver(peer, steer);
             Ok(json!({"queued": true, "delivery": dlv}))
         } else if target.is_waking() || target.is_spawning() {
             // Réveil déjà lancé par un envoi user, ou spawn déjà
             // en vol (init, resume, /clear) : enfiler — le drain
             // post-spawn livrera (pas de second spawn).
-            deliver(wrapped, steer);
+            deliver(peer, steer);
             Ok(json!({"queued": true, "resuming": true, "delivery": dlv}))
         } else {
             // Cible morte ou endormie → auto-resume puis livraison.
             let d = Arc::clone(self);
             let t = Arc::clone(&target);
             tokio::spawn(async move {
-                if let Err(e) = d.resume_and_deliver(&session, wrapped, steer).await {
+                if let Err(e) = d.resume_and_deliver(&session, peer, steer).await {
                     t.emit(EventKind::Error {
                         message: format!("peer send: resume failed — {e:#}"),
                     });
@@ -253,31 +267,40 @@ impl Daemon {
         let mut deliver = FreshDeliver::None;
         if let Some(task) = prompt {
             // Délégation de tâche = message pair→pair : PeerMessage
-            // journalisé dans les deux journaux (lien cliquable
-            // côté client), prompt livré wrappé de la provenance
-            // (PromptSrc::Peer → pas de user_message au drain).
-            let kind = EventKind::PeerMessage {
+            // journalisé dans le journal du parent à la création
+            // (traçabilité de la délégation) et chez l'enfant à la
+            // remise effective du prompt initial (#472) ; le prompt
+            // wrappé de provenance est construit par PeerDelivery à
+            // la livraison.
+            creator.emit(EventKind::PeerMessage {
                 from_session: from.clone(),
                 from_title: cm.title.clone(),
                 to_session: sid2.clone(),
                 to_title: title.clone(),
                 text: task.clone(),
-            };
-            session2.emit(kind.clone());
-            creator.emit(kind);
-            let wrapped = format!(
-                "[AgentControl] tu es la session {sid2}, créée par \
+                // Émis à l'envoi : ev.ts date déjà l'envoi.
+                sent_at: None,
+            });
+            deliver = FreshDeliver::Peer {
+                peer: PeerDelivery::new(
+                    task,
+                    from.clone(),
+                    cm.title.clone(),
+                    sid2.clone(),
+                    title.clone(),
+                    format!(
+                        "[AgentControl] tu es la session {sid2}, créée par \
                         « {} » ({from}, agent={}) — la tâche ci-dessous \
-                        t'est déléguée.\n\
-                        ---\n{task}\n---\n\
-                        Quand c'est terminé, rends compte via l'outil MCP \
+                        t'est déléguée.\n---\n",
+                        cm.title, cm.agent
+                    ),
+                    format!(
+                        "\n---\nQuand c'est terminé, rends compte via l'outil MCP \
                         `agentcontrol_send_message` (session=\"{from}\") — \
                         ou ignore cette instruction si la tâche n'appelle \
-                        pas de compte-rendu.",
-                cm.title, cm.agent
-            );
-            deliver = FreshDeliver::Peer {
-                wrapped,
+                        pas de compte-rendu."
+                    ),
+                ),
                 creator: creator.clone(),
             };
         }
@@ -350,22 +373,25 @@ impl Daemon {
         Ok(())
     }
 
-    /// Cible morte ou endormie : respawn de l'agent (même mécanique que
-    /// ResumeSession — respawn sort "asleep" le cas échéant) puis
-    /// livraison du message. Si un réveil déclenché par l'utilisateur est
-    /// déjà en vol, on s'enfile simplement (drain post-spawn) plutôt que
-    /// de lancer un second spawn.
+    /// Cible morte ou endormie : le message est enfilé d'abord (visible
+    /// « en attente » pendant tout le respawn — sinon le relais
+    /// d'appoint orchestrateur pourrait doubler l'envoi, #472), puis
+    /// respawn de l'agent (même mécanique que ResumeSession — respawn
+    /// sort "asleep" le cas échéant) et le drain post-spawn livre la
+    /// file. Si un réveil déclenché par l'utilisateur est déjà en vol,
+    /// on s'enfile simplement (drain post-spawn) plutôt que lancer un
+    /// second spawn.
     pub(super) async fn resume_and_deliver(
         self: &Arc<Self>,
         session: &str,
-        wrapped: String,
+        peer: PeerDelivery,
         steer: bool,
     ) -> Result<()> {
         let s = self.get_session(session).await?;
         if s.catalogue_override_active() {
             // Override catalogue en vol : enfiler — le respawn final
             // de l'override draine la file (spawn_agent post-spawn).
-            if s.send_peer_prompt(&wrapped, steer).await? {
+            if s.send_peer_message(peer, steer).await? {
                 self.spawn_wake(&s, session);
             }
             return Ok(());
@@ -374,7 +400,7 @@ impl Daemon {
             // Un autre réveil est en vol : enfiler seulement. Ok(true) =
             // il a relâché `waking` entre-temps et la cible est endormie
             // → relancer (dedoublonné si un réveil a repris le flag).
-            if s.send_peer_prompt(&wrapped, steer).await? {
+            if s.send_peer_message(peer, steer).await? {
                 self.spawn_wake(&s, session);
             }
             return Ok(());
@@ -385,8 +411,18 @@ impl Daemon {
                 serde_json::json!({}),
                 "agent relaunched (agent→agent message)",
             ));
+            // Enfiler AVANT le respawn : pendant toute la fenêtre de
+            // respawn le message est « en attente » pour
+            // has_pending_peer_from — sinon peer_relayed le rate et
+            // le relais d'appoint de l'orchestrateur doublonne
+            // l'envoi (#472 review). Bonus : un échec de respawn le
+            // laisse en file (livré au prochain réveil) au lieu de
+            // perdre le PeerDelivery.
+            s.send_peer_message(peer, steer).await?;
             self.respawn(&s, true).await?;
-            s.send_peer_prompt(&wrapped, steer).await
+            // Vrai = cible retombée endormie avec la file non vide :
+            // le drain post-spawn a pu manquer la fenêtre.
+            Ok(s.meta_snapshot().state == "asleep" && s.has_queued())
         }
         .await;
         s.wake_done();
