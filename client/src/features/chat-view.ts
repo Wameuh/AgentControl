@@ -28,6 +28,7 @@ import {
   modelTransition,
   rememberedEffort,
   splitModel,
+  stripCatalogBadge,
   thoughtLevelOpt,
 } from "./modelbar";
 import { sessionBypass } from "./bypass";
@@ -1192,6 +1193,9 @@ export class ChatView {
         if (g.base.startsWith("fusion-")) continue;
         const o = document.createElement("option");
         o.value = g.base;
+        // Libellé pur pour les résumés « agent · modèle · effort »
+        // (sessionConfigParts) — sans suffixe coût ni badge catalogue.
+        o.dataset.lbl = stripCatalogBadge(g.label);
         const cost = costFor(g.effort ? joinModel(g.base, g.effort) : g.base);
         o.textContent = g.label + (cost ? ` · ${cost.label}` : "");
         if (cost?.detail) o.title = cost.detail;

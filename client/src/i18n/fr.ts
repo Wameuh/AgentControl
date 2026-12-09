@@ -594,6 +594,8 @@ export const fr: Record<Key, string> = {
   sys_model_applied_resolved: "modèle → {applied} (résolu depuis «{wanted}»)",
   sys_config_changed: "{id} → {new}",
   sys_config_changed_old: "{id} : {old} → {new}",
+  sys_config_mismatch: "{id} : «{want}» demandé — l'agent rapporte «{got}»",
+  sys_config_unverified: "{id} : «{want}» appliqué — l'agent ne rapporte aucune valeur permettant de le vérifier",
   sys_session_asleep: "Session endormie — l'agent sera relancé au prochain message",
   sys_session_asleep_override: "Session suspendue — application du modèle catalogue…",
   sys_queued_turn_end: "Message en file — envoyé en fin de tour",

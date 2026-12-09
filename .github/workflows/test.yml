@@ -79,6 +79,7 @@ jobs:
         working-directory: client
         run: |
           node tests/cmpver-test.mjs
+          node tests/model-summary-test.mjs
           node tests/pair-parse-test.mjs
           node tests/errcode-test.mjs
           node tests/md-links-test.mjs

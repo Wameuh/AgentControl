@@ -576,7 +576,7 @@ impl Session {
                         _ => {}
                     }
                 }
-                m.config_options = parsed;
+                m.config_options = parsed.clone();
                 // Source catalogue : current_value rapporte la valeur
                 // clampée — aligner sur l'uid catalogue pour que le
                 // client voie la valeur réellement demandée.
@@ -593,7 +593,18 @@ impl Session {
                 // réellement réécrite : une annonce vide ne doit pas
                 // valider la liste persistée).
                 self.config_gen.fetch_add(1, Ordering::SeqCst);
+                // #471 — annonce agent : alimente la source « rapporté »
+                // utilisée par expire_config_verify (jamais les
+                // écritures optimistes de meta.config_options).
+                *self.config_reported.lock().unwrap() = parsed.clone();
+                self.config_reported_gen.fetch_add(1, Ordering::SeqCst);
             }
+            // #471 — cette annonce départage les valeurs modèle
+            // demandées dont l'application n'a pas été confirmée
+            // (set_model sans read-back, set_config_option sans
+            // configOptions en réponse) : rapporté ≠ demandé →
+            // sysline config_mismatch, rapporté = demandé → soldé.
+            self.check_config_verify(&parsed);
         }
         // Une annonce fraîche peut rendre résoluble une valeur soldée
         // comme refus définitif → la marque tombe, la clé repassera
@@ -1600,6 +1611,14 @@ impl Session {
                             m.agent.clone()
                         };
                         self.config_gen.fetch_add(1, Ordering::SeqCst);
+                        // #471 — idem handshake : la liste live est un
+                        // compte-rendu agent pour expire_config_verify.
+                        *self.config_reported.lock().unwrap() = options.clone();
+                        self.config_reported_gen.fetch_add(1, Ordering::SeqCst);
+                        // #471 — annonce live : départage les valeurs
+                        // modèle demandées en attente de vérification
+                        // (même règle que le handshake ci-dessus).
+                        self.check_config_verify(options);
                         self.revive_rejected_config();
                         self.save_meta();
                         // Le cache profil suit le flux live — addition,

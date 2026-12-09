@@ -1953,7 +1953,22 @@ impl Daemon {
             return Ok(json!({"config": config_id, "value": applied}));
         }
         s.set_config_option(&config_id, &value).await?;
-        Ok(json!({"config": config_id, "value": value}))
+        // #471 — valeur effective : meta fait foi (rapporté quand
+        // l'agent l'a communiqué, demandé sinon) — le client aligne
+        // son affichage dessus au lieu de deviner la demande.
+        let applied = {
+            let m = s.meta_snapshot();
+            if is_model_cfg {
+                m.model.unwrap_or(value)
+            } else {
+                m.config_options
+                    .iter()
+                    .find(|o| o.id == config_id || o.category == config_id)
+                    .map(|o| o.current_value.clone())
+                    .unwrap_or(value)
+            }
+        };
+        Ok(json!({"config": config_id, "value": applied}))
     }
 
     pub(super) async fn h_respond(
