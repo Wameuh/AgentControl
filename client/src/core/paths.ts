@@ -38,3 +38,54 @@ export function flinkRelPath(abs: string, cwd: string): string | null {
   const rel = [...Array<string>(c.length - i).fill(".."), ...a.slice(i)].join("/");
   return rel || ".";
 }
+
+// ---- Révélation arbre du fichier ouvert (#474) -------------------------
+// L'arbre est enraciné sur le cwd canonique (list_dir → resolve_in_cwd)
+// mais les chemins manipulés (liens .flink, cwd de session, path renvoyé
+// par read_file = cwd.join non canonicalisé) ne le sont pas toujours :
+// les helpers ci-dessous comparent en segments normalisés, avec les
+// préfixes verbatim Windows et la casse plateforme en moins.
+
+/// Segments d'un chemin pour comparaison à une racine : '\'→'/',
+/// préfixe verbatim Windows ('\\\\?\\', '\\\\.\\') retiré, '.'/'..'/''
+/// absorbés (pathSegs — '..' au-delà de la racine ignoré, comme partout).
+export function rootSegs(p: string): string[] {
+  return pathSegs(
+    p
+      .replace(/\\/g, "/")
+      // '\\?\UNC\srv\part' ≡ '\\srv\part' ; '\\?\C:\…' ≡ 'C:\…'.
+      .replace(/^\/\/[?.]\/unc\//i, "/")
+      .replace(/^\/\/[?.]\//, ""),
+  );
+}
+
+/// `abs` ramené sous `root` → chemin relatif '/' — null si `abs` est
+/// `root` lui-même, sort de `root`, ou si `root` est vide. `ci` =
+/// comparaison insensible à la casse (Windows : NTFS + canonicalize
+/// verbatim \\?\C:\… vs formes agent C:\…).
+export function relUnderRoot(abs: string, root: string, ci = false): string | null {
+  if (!root) return null;
+  const a = rootSegs(abs);
+  const r = rootSegs(root);
+  if (a.length <= r.length) return null;
+  const eq = ci
+    ? (x: string, y: string) => x.toLowerCase() === y.toLowerCase()
+    : (x: string, y: string) => x === y;
+  for (let i = 0; i < r.length; i++) {
+    if (!eq(a[i], r[i])) return null;
+  }
+  return a.slice(r.length).join("/");
+}
+
+/// Segments d'un chemin RELATIF au cwd de l'arbre — null si '..' sort
+/// du cwd (pathSegs absorberait le '..' initial et perdrait la sortie).
+export function cwdRelPath(path: string): string | null {
+  const out: string[] = [];
+  for (const s of path.split("/")) {
+    if (s === "..") {
+      if (!out.length) return null;
+      out.pop();
+    } else if (s !== "." && s !== "") out.push(s);
+  }
+  return out.length ? out.join("/") : null;
+}
