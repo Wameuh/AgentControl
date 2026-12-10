@@ -141,8 +141,12 @@ export class AgentCapsDialog {
       if (a.via) badges.push(`<span class="badge">${esc(a.via)}</span>`);
       // Santé auth sondée par le démon (item #402) : badge « auth
       // expirée » avant que le prochain prompt ne meure en error:auth.
+      // « wiped » (#480) = credentials vidés par une race de refresh
+      // entre sessions concurrentes — re-login requis.
       if (a.auth?.state === "expired")
         badges.push(`<span class="badge warn">${esc(t("auth_badge_expired"))}</span>`);
+      else if (a.auth?.state === "wiped")
+        badges.push(`<span class="badge warn">${esc(t("auth_badge_wiped"))}</span>`);
       else if (a.auth?.state === "unknown")
         badges.push(`<span class="badge">${esc(t("auth_state_unknown"))}</span>`);
       const models = mergedModels(a);

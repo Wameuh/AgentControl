@@ -92,7 +92,7 @@ import { initTelemetry } from "./features/telemetry";
 import { applyReadWidth, initReadColGrip } from "./core/readwidth";
 import { initLang, t, applyStatic } from "./i18n";
 import { engineReport, debugNoCv } from "./core/engine";
-import type { AcEvent, SavedConn } from "./core/types";
+import type { AcEvent, SavedConn, SessionMeta } from "./core/types";
 
 // Thème + langue persistés (localStorage), appliqués au boot
 initLang();
@@ -443,6 +443,26 @@ authDialog.knownConns = () => conns.knownConns();
 authDialog.resumeSession = async (id) => {
   await call("resume_session", { session: id });
   await chat.open(id);
+};
+// Reprise groupée post-réparation (#480) : un wipe OAuth tue souvent
+// plusieurs sessions error:auth d'un coup — resume séquentiel de
+// toutes celles de l'agent sur cette connexion, puis réouverture de
+// la première. Renvoie le nombre de sessions reprises.
+authDialog.resumeAuthErrorSessions = async (agent, conn) => {
+  const all = await call<SessionMeta[]>("list_sessions", { conn });
+  const ids = (all ?? [])
+    .filter(
+      (s) =>
+        s.agent === agent &&
+        s.last_error?.kind === "auth" &&
+        s.state === "error",
+    )
+    .map((s) => s.id);
+  for (const id of ids) {
+    await call("resume_session", { session: id, conn }).catch(() => {});
+  }
+  if (ids[0]) await chat.open(ids[0]).catch(() => {});
+  return ids.length;
 };
 groups.refresh = () => void sidebar.refresh();
 groups.deleteSession = (s) => sidebar.deleteSessionNow(s);

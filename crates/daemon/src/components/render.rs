@@ -61,15 +61,36 @@ pub(super) fn effective_params(spec: &ComponentSpec) -> HashMap<String, String> 
 
 /// Copie de la spec pour les réponses RPC : `params` remplacé par les
 /// valeurs **effectives** (défauts ∪ valeurs posées) avec les `secret`
-/// masqués — components.toml garde le clair (le fichier rendu
-/// l'exige) mais aucun client ne doit pouvoir le relire par RPC.
+/// masqués, et `env` dont les clés ressemblant à des secrets
+/// (`*_TOKEN`, `*_KEY`… — proto::env_key_is_secret) sont masquées —
+/// components.toml garde le clair (le fichier rendu l'exige) mais
+/// aucun client ne doit pouvoir le relire par RPC (#480 : un
+/// CLAUDE_CODE_OAUTH_TOKEN dans l'env d'un composant ne doit pas
+/// fuiter en clair dans component_info).
 pub(super) fn masked_spec(spec: &ComponentSpec) -> ComponentSpec {
     let mut s = spec.clone();
     s.params = effective_params(spec);
     for p in &s.params_schema {
         if p.secret && s.params.contains_key(&p.key) {
-            s.params.insert(p.key.clone(), "••••••".into());
+            s.params
+                .insert(p.key.clone(), proto::PARAM_SECRET_MASK.into());
         }
+    }
+    if !s.env.is_empty() {
+        s.env = s
+            .env
+            .iter()
+            .map(|(k, v)| {
+                (
+                    k.clone(),
+                    if proto::env_key_is_secret(k) {
+                        proto::PARAM_SECRET_MASK.to_string()
+                    } else {
+                        v.clone()
+                    },
+                )
+            })
+            .collect();
     }
     s
 }

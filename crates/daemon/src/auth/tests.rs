@@ -109,6 +109,7 @@ async fn flow_claude_fake_process() {
         mode: LoginMode::PasteCode,
         manual: "manual",
         status_parse: StatusParse::ClaudeJson,
+        setup_argv: None,
     };
     let events = Arc::new(Mutex::new(Vec::<(String, Value)>::new()));
     let ev = Arc::clone(&events);
@@ -124,6 +125,7 @@ async fn flow_claude_fake_process() {
         HashMap::new(),
         sink,
         Arc::new(|| AuthStatus::LoggedIn),
+        None,
     )
     .unwrap();
     // Attend l'URL puis le prompt.
@@ -189,6 +191,7 @@ fn fake_driver(body: String, mode: LoginMode) -> (AuthDriver, std::path::PathBuf
             mode,
             manual: "manual",
             status_parse: StatusParse::ClaudeJson,
+            setup_argv: None,
         },
         dir,
     )
@@ -246,6 +249,7 @@ async fn flow_codex_api_key_eof() {
         HashMap::new(),
         sink,
         Arc::new(|| AuthStatus::LoggedIn),
+        None,
     )
     .unwrap();
     // Le prompt api_key est émis dès le démarrage du flux.
@@ -283,6 +287,7 @@ async fn flow_long_url_not_truncated() {
         HashMap::new(),
         sink,
         Arc::new(|| AuthStatus::LoggedIn),
+        None,
     )
     .unwrap();
     wait_state(&flow, "awaiting_input").await;
@@ -369,6 +374,7 @@ async fn flow_login_receives_profile_env() {
         env,
         sink,
         Arc::new(|| AuthStatus::LoggedIn),
+        None,
     )
     .unwrap();
     wait_state(&flow, "done").await;
@@ -379,5 +385,180 @@ async fn flow_login_receives_profile_env() {
         }),
         "le login n'a pas reçu l'env du profil : {evs:?}"
     );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+// ---------------------------------------------------------------------------
+// Wipe de credentials + flux setup-token (#480)
+// ---------------------------------------------------------------------------
+
+/// Écrit `.credentials.json` sous un `CLAUDE_CONFIG_DIR` temporaire et
+/// retourne (env, dir) — env prête pour les sondes/fonctions testées.
+fn creds_env(body: &str) -> (HashMap<String, String>, std::path::PathBuf) {
+    let dir = std::env::temp_dir().join(format!(
+        "ac-creds-{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(dir.join(".credentials.json"), body).unwrap();
+    let mut env = HashMap::new();
+    env.insert("CLAUDE_CONFIG_DIR".to_string(), dir.display().to_string());
+    (env, dir)
+}
+
+/// Le wipe exact de l'incident : accessToken/refreshToken vides,
+/// expiresAt 0, métadonnées (subscriptionType, scopes) intactes —
+/// distingué du « jamais connecté » (fichier absent ou sans oauth).
+#[test]
+fn credentials_wiped_detects_blanked_tokens() {
+    let (env, dir) = creds_env(
+        r#"{"claudeAiOauth":{"accessToken":"","refreshToken":"",
+            "expiresAt":0,"subscriptionType":"max","scopes":["user:inference"]}}"#,
+    );
+    assert!(claude_credentials_wiped(&env));
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn credentials_wiped_rejects_other_states() {
+    // Fichier absent → pas de wipe.
+    let dir = std::env::temp_dir().join(format!(
+        "ac-creds-none-{}",
+        std::process::id()
+    ));
+    let mut env = HashMap::new();
+    env.insert("CLAUDE_CONFIG_DIR".to_string(), dir.display().to_string());
+    assert!(!claude_credentials_wiped(&env));
+    // Jetons remplis → login normal, pas un wipe.
+    let (env, d1) = creds_env(
+        r#"{"claudeAiOauth":{"accessToken":"sk-ant-oat-aaa","refreshToken":"rt",
+            "expiresAt":1893456000,"subscriptionType":"max"}}"#,
+    );
+    assert!(!claude_credentials_wiped(&env));
+    let _ = std::fs::remove_dir_all(&d1);
+    // Tokens vides mais AUCUNE métadonnée → fichier vide = jamais loggé.
+    let (env, d2) = creds_env(
+        r#"{"claudeAiOauth":{"accessToken":"","refreshToken":"","expiresAt":0}}"#,
+    );
+    assert!(!claude_credentials_wiped(&env));
+    // Structure sans claudeAiOauth → pas un fichier de credentials.
+    let (env, d3) = creds_env(r#"{"other":true}"#);
+    assert!(!claude_credentials_wiped(&env));
+    let _ = std::fs::remove_dir_all(&d2);
+    let _ = std::fs::remove_dir_all(&d3);
+}
+
+/// La sonde complète distingue Wiped de LoggedOut : `auth status`
+/// dit loggedIn:false dans les deux cas — c'est la structure du
+/// fichier credentials qui tranche (driver.tool == "claude" requis).
+#[test]
+fn probe_status_reports_wiped() {
+    let (mut driver, dir) = status_driver("#!/bin/sh\necho '{\"loggedIn\":false}'\n".into());
+    driver.tool = "claude";
+    let (env, cdir) = creds_env(
+        r#"{"claudeAiOauth":{"accessToken":"","refreshToken":"",
+            "expiresAt":0,"subscriptionType":"max"}}"#,
+    );
+    let probe = probe_status_full(&driver, &env);
+    assert_eq!(probe.status, AuthStatus::Wiped);
+    assert_eq!(probe.status.badge_state(), "wiped");
+    // Même sonde sans fichier credentials → simple LoggedOut.
+    let mut env2 = HashMap::new();
+    env2.insert(
+        "CLAUDE_CONFIG_DIR".to_string(),
+        dir.join("no-creds").display().to_string(),
+    );
+    assert_eq!(probe_status_full(&driver, &env2).status, AuthStatus::LoggedOut);
+    let _ = std::fs::remove_dir_all(&dir);
+    let _ = std::fs::remove_dir_all(&cdir);
+}
+
+/// `claude setup-token` de bout en bout : URL OAuth → code collé →
+/// le CLI émet `sk-ant-oat…` sur stdout → flux done, token capturé
+/// par le sink et JAMAIS dans les events ni le snapshot.
+#[tokio::test]
+async fn flow_setup_token_captures_secret() {
+    let token = "sk-ant-oat01TESTTOKENabcdefghijklmnopqrstuvwxyz";
+    let (mut driver, dir) = fake_driver(
+        format!(
+            "#!/bin/sh\n\
+             echo 'visit: https://claude.ai/oauth/authorize?state=tok1'\n\
+             printf 'Paste code here if prompted > '\n\
+             read code\n\
+             echo 'Authorization code received, generating token…'\n\
+             echo '{token}'\n\
+             echo 'Setup token generated successfully'\n"
+        ),
+        LoginMode::SetupToken,
+    );
+    driver.setup_argv = Some(&["setup-token"]);
+    let (sink, events) = test_sink();
+    let got: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+    let g = Arc::clone(&got);
+    let token_sink: AuthTokenSink = Arc::new(move |tok: String| {
+        g.lock().unwrap().push(tok);
+        Box::pin(async { Ok(()) })
+            as std::pin::Pin<Box<dyn std::future::Future<Output = Result<()>> + Send>>
+    });
+    let flow = AuthFlow::start(
+        "a-test".into(),
+        "claude".into(),
+        driver,
+        HashMap::new(),
+        sink,
+        Arc::new(|| AuthStatus::LoggedOut), // la sonde ne doit PAS valider
+        Some(token_sink),
+    )
+    .unwrap();
+    wait_state(&flow, "awaiting_input").await;
+    flow.feed("auth-code-xyz").await.unwrap();
+    wait_state(&flow, "done").await;
+    // Le token est remonté au sink, une seule fois.
+    assert_eq!(got.lock().unwrap().as_slice(), &[token.to_string()]);
+    // Jamais dans les events ni le snapshot : ni output, ni url,
+    // ni last_line, ni detail.
+    let evs = events.lock().unwrap();
+    for (k, v) in evs.iter() {
+        let blob = v.to_string();
+        assert!(!blob.contains(token), "token fuité dans l'event {k}: {blob}");
+    }
+    let snap = flow.snapshot();
+    assert!(!snap.to_string().contains(token), "token dans le snapshot");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Sortie du CLI setup-token SANS token → échec explicite (jamais
+/// de done sans secret persisté).
+#[tokio::test]
+async fn flow_setup_token_without_token_fails() {
+    let (mut driver, dir) = fake_driver(
+        "#!/bin/sh\n\
+         echo 'visit: https://claude.ai/oauth/authorize?state=tok2'\n\
+         printf 'Paste code here if prompted > '\n\
+         read code\n\
+         echo 'something went wrong'\n\
+         exit 1\n"
+            .into(),
+        LoginMode::SetupToken,
+    );
+    driver.setup_argv = Some(&["setup-token"]);
+    let (sink, _events) = test_sink();
+    let flow = AuthFlow::start(
+        "a-test".into(),
+        "claude".into(),
+        driver,
+        HashMap::new(),
+        sink,
+        Arc::new(|| AuthStatus::LoggedOut),
+        None,
+    )
+    .unwrap();
+    wait_state(&flow, "awaiting_input").await;
+    flow.feed("code").await.unwrap();
+    wait_state(&flow, "failed").await;
     let _ = std::fs::remove_dir_all(&dir);
 }

@@ -14,15 +14,28 @@
 //! en pushes vers la connexion demandeuse uniquement.
 
 use super::*;
-use crate::auth::{AuthEvent, AuthFlow, AuthSink, AuthStatus, LoginMode};
+use crate::auth::{
+    AuthEvent, AuthFlow, AuthSink, AuthStatus, AuthTokenSink, LoginMode,
+};
 
 /// Instantané persisté en mémoire du dernier statut sondé par agent —
 /// badge « auth expirée » de list_agents (rafraîchi en tâche de fond,
 /// throttle AUTH_CACHE_TTL ; jamais de sonde synchrone dans le chemin
-/// de list_agents).
+/// de list_agents). `state` = code badge ("ok"|"expired"|"wiped"|
+/// "unknown") — "wiped" distingue le credentials.json effacé par une
+/// race de refresh du simple « jamais connecté » (#480) ;
+/// `refresh_expires_at` = échéance du refresh token quand le CLI la
+/// rapporte (badges « expire bientôt », best effort).
 pub(crate) const AUTH_CACHE_TTL_SECS: i64 = 600;
 
-pub(crate) type AuthCache = HashMap<String, (Option<bool>, i64)>;
+#[derive(Clone)]
+pub(crate) struct AuthBadge {
+    pub state: &'static str,
+    pub checked_at: i64,
+    pub refresh_expires_at: Option<i64>,
+}
+
+pub(crate) type AuthCache = HashMap<String, AuthBadge>;
 
 /// (nom du profil, commandes candidates, env brute) collectée pour
 /// le refresh des badges — alias pour lisibilité/clippy.
@@ -50,21 +63,41 @@ impl Daemon {
         // compte de CE profil, pas celui par défaut du démon — même
         // substitution de templates que le spawn de session.
         let env = profile_env(&profile);
-        let status = if usable {
+        let probe = if usable {
             // Sonde synchrone bornée (≤20 s) — spawn_blocking pour ne
             // pas geler l'executor async.
             let d = driver.clone();
-            tokio::task::spawn_blocking(move || crate::auth::probe_status(&d, &env))
+            let e = env.clone();
+            tokio::task::spawn_blocking(move || crate::auth::probe_status_full(&d, &e))
                 .await
-                .unwrap_or(AuthStatus::Unknown("probe join".into()))
+                .unwrap_or(crate::auth::StatusProbe {
+                    status: AuthStatus::Unknown("probe join".into()),
+                    refresh_expires_at: None,
+                })
         } else {
-            AuthStatus::Unknown(format!("{} not found", driver.tool))
+            crate::auth::StatusProbe {
+                status: AuthStatus::Unknown(format!("{} not found", driver.tool)),
+                refresh_expires_at: None,
+            }
         };
+        let status = probe.status;
         let now = proto::now_unix();
         {
             let mut cache = self.auth_status_cache.lock().unwrap();
-            cache.insert(agent.clone(), (status.logged_in(), now));
+            cache.insert(
+                agent.clone(),
+                AuthBadge {
+                    state: status.badge_state(),
+                    checked_at: now,
+                    refresh_expires_at: probe.refresh_expires_at,
+                },
+            );
         }
+        // Avertissement préventif (#480 §4) : login OAuth par fichier
+        // (pas de CLAUDE_CODE_OAUTH_TOKEN dans l'env du profil) ET
+        // plusieurs sessions vivantes partageant le même fichier de
+        // credentials → race de refresh possible à tout moment.
+        let risk = self.auth_race_risk(&driver, &env, &status).await;
         let mut v = json!({
             "agent": agent,
             "supported": true,
@@ -78,15 +111,73 @@ impl Daemon {
             },
             "manual": driver.manual,
             "checked_at": now,
+            // Capacité setup-token (#480) : le client propose la voie
+            // durable headless — token ~1 an sans rotation, immunisé
+            // contre la race du fichier credentials.
+            "setup_token": driver.setup_argv.is_some(),
+            // Échéance du refresh token si le CLI la rapporte —
+            // le client peut badge « expire bientôt ».
+            "refresh_expires_at": probe.refresh_expires_at,
+            "risk": risk,
         });
-        // Code d'erreur structuré pour le client : logged_in=false →
-        // badge ; null → inconnu.
-        v["state"] = match status.logged_in() {
-            Some(true) => json!("ok"),
-            Some(false) => json!("expired"),
-            None => json!("unknown"),
-        };
+        // Code d'état structuré pour le client : "ok"|"expired"|
+        // "wiped"|"unknown" — "wiped" = credentials effacés par une
+        // race de refresh (distinct du simple non-connecté).
+        v["state"] = json!(status.badge_state());
         Ok(v)
+    }
+
+    /// `risk` de auth_agent_status (#480 §4) : "refresh_race" quand le
+    /// profil s'appuie sur le fichier credentials OAuth (pas de
+    /// CLAUDE_CODE_OAUTH_TOKEN dans son env) et que ≥2 sessions
+    /// vivantes partagent le même répertoire de credentials claude —
+    /// chaque refresh concurrent peut vider le fichier des autres.
+    /// None sinon (token env posé, une seule session, autre driver).
+    async fn auth_race_risk(
+        &self,
+        driver: &crate::auth::AuthDriver,
+        env: &HashMap<String, String>,
+        status: &AuthStatus,
+    ) -> Option<&'static str> {
+        if driver.tool != "claude" || *status != AuthStatus::LoggedIn {
+            return None;
+        }
+        // CLAUDE_CODE_OAUTH_TOKEN posé → plus de refresh fichier,
+        // plus de race possible.
+        if env
+            .get("CLAUDE_CODE_OAUTH_TOKEN")
+            .map(|v| !v.trim().is_empty())
+            .unwrap_or(false)
+        {
+            return None;
+        }
+        let dir = crate::auth::claude_config_dir(env)?;
+        let agents = self.agents.read().await;
+        let sessions = self.sessions.read().await;
+        let mut n = 0usize;
+        for s in sessions.values() {
+            let meta = s.meta.lock().unwrap();
+            // Process agent vivant : running/waiting_input/idle —
+            // asleep = libéré (plus de jeton en mémoire), dead/error/
+            // interrupted = plus de process à rafraîchir.
+            if !matches!(meta.state.as_str(), "running" | "waiting_input" | "idle") {
+                continue;
+            }
+            let Some(p) = agents.get(&meta.agent) else {
+                continue;
+            };
+            let Some(d) = crate::auth::driver_for(&meta.agent, &p.commands) else {
+                continue;
+            };
+            if d.tool != "claude" {
+                continue;
+            }
+            let penv = profile_env_map(p.env.clone());
+            if crate::auth::claude_config_dir(&penv).as_ref() == Some(&dir) {
+                n += 1;
+            }
+        }
+        (n >= 2).then_some("refresh_race")
     }
 
     /// `AuthAgentLogin` : démarre le flux de login de l'agent.
@@ -113,12 +204,16 @@ impl Daemon {
             }));
         };
         // Voie demandée non pilotable → repli manuel propre. « oauth »
-        // = paste-code (claude) ; « api_key » = stdin (codex). Une
-        // méthode inconnue ou sans driver correspondant est refusée.
+        // = paste-code (claude) ; « api_key » = stdin (codex) ;
+        // « setup_token » = `claude setup-token` (token longue durée
+        // persisté en CLAUDE_CODE_OAUTH_TOKEN du profil — #480).
+        // Une méthode inconnue ou sans driver correspondant est refusée.
+        let mut driver = driver;
         if let Some(m) = method.as_deref() {
             let ok = match m {
                 "oauth" => driver.mode == LoginMode::PasteCode,
                 "api_key" => driver.mode == LoginMode::ApiKeyStdin,
+                "setup_token" => driver.setup_argv.is_some(),
                 _ => false,
             };
             if !ok {
@@ -128,6 +223,15 @@ impl Daemon {
                     "reason": "method_unsupported",
                     "manual": driver.manual,
                 }));
+            }
+            if m == "setup_token" {
+                // Même échange OAuth paste-code que `auth login`, mais
+                // argv et mode détournés : le CLI émet le token final
+                // sur stdout (capturé par le flux, jamais journalisé)
+                // au lieu de réécrire le fichier credentials sujet à
+                // la race de refresh.
+                driver.login_argv = driver.setup_argv.unwrap();
+                driver.mode = LoginMode::SetupToken;
             }
         }
         if !crate::auth::driver_usable(&driver) {
@@ -172,6 +276,21 @@ impl Daemon {
         let e = env.clone();
         let status_probe: Arc<dyn Fn() -> AuthStatus + Send + Sync> =
             Arc::new(move || crate::auth::probe_status(&d, &e));
+        // Réceptacle du token setup-token : persisté en
+        // `[agents.<id>.env] CLAUDE_CODE_OAUTH_TOKEN` de config.toml
+        // (0600) — JAMAIS dans les events, le tail ou les logs : le
+        // flux ne le voit que via cette closure, appelée une fois à
+        // la fin d'un flux réussi.
+        let token_sink: Option<AuthTokenSink> = (driver.mode == LoginMode::SetupToken).then(|| {
+            let d = Arc::clone(self);
+            let a = agent.clone();
+            Arc::new(move |tok: String| {
+                let d = Arc::clone(&d);
+                let a = a.clone();
+                Box::pin(async move { d.persist_agent_oauth_token(&a, tok).await })
+                    as std::pin::Pin<Box<dyn std::future::Future<Output = Result<()>> + Send>>
+            }) as AuthTokenSink
+        });
         // Single-flight + création + insertion sous UN verrou :
         // AuthFlow::start est synchrone (fork/exec, pas d'AIO) — deux
         // auth_agent_login concurrents pour le même agent ne peuvent
@@ -195,6 +314,7 @@ impl Daemon {
             env,
             sink,
             status_probe,
+            token_sink,
         )
         .map_err(|e| anyhow::anyhow!("auth login start: {e:#}"))?;
         flows.insert(flow_id.clone(), Arc::clone(&flow));
@@ -290,14 +410,16 @@ impl Daemon {
     pub(crate) fn auth_status_json(&self, agent: &str) -> Value {
         let cache = self.auth_status_cache.lock().unwrap();
         match cache.get(agent) {
-            Some((logged_in, checked_at)) => json!({
-                "state": match logged_in {
-                    Some(true) => "ok",
-                    Some(false) => "expired",
-                    None => "unknown",
-                },
-                "checked_at": checked_at,
-            }),
+            Some(b) => {
+                let mut v = json!({
+                    "state": b.state,
+                    "checked_at": b.checked_at,
+                });
+                if let Some(t) = b.refresh_expires_at {
+                    v["refresh_expires_at"] = json!(t);
+                }
+                v
+            }
             None => Value::Null,
         }
     }
@@ -333,7 +455,7 @@ impl Daemon {
                         }
                         let fresh = cache
                             .get(&name)
-                            .map(|(_, t)| now - *t < AUTH_CACHE_TTL_SECS)
+                            .map(|b| now - b.checked_at < AUTH_CACHE_TTL_SECS)
                             .unwrap_or(false);
                         (!fresh).then_some((name, drv, profile_env_map(raw_env)))
                     })
@@ -344,14 +466,21 @@ impl Daemon {
             // L'env du profil accompagne la sonde — le badge reflète
             // le compte que les sessions utilisent réellement.
             for (name, drv, env) in stale {
-                let status =
-                    tokio::task::spawn_blocking(move || crate::auth::probe_status(&drv, &env))
+                let probe =
+                    tokio::task::spawn_blocking(move || crate::auth::probe_status_full(&drv, &env))
                         .await
-                        .unwrap_or(AuthStatus::Unknown("probe join".into()));
-                d.auth_status_cache
-                    .lock()
-                    .unwrap()
-                    .insert(name, (status.logged_in(), proto::now_unix()));
+                        .unwrap_or(crate::auth::StatusProbe {
+                            status: AuthStatus::Unknown("probe join".into()),
+                            refresh_expires_at: None,
+                        });
+                d.auth_status_cache.lock().unwrap().insert(
+                    name,
+                    AuthBadge {
+                        state: probe.status.badge_state(),
+                        checked_at: proto::now_unix(),
+                        refresh_expires_at: probe.refresh_expires_at,
+                    },
+                );
             }
             d.auth_refresh_running
                 .store(false, std::sync::atomic::Ordering::SeqCst);

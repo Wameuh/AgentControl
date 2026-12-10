@@ -990,14 +990,17 @@
           <button type="button" id="auth-submit" data-i18n="auth_submit">Submit</button>
         </div>
         <div id="auth-manual" class="auth-manual" hidden></div>
+        <div id="auth-risk" class="auth-risk" hidden data-i18n="auth_risk_race">File-based sign-in shared by concurrent sessions can lose its refresh token — consider a long-lived setup token instead.</div>
         <div id="auth-done" class="auth-done" hidden data-i18n="auth_done">Signed in successfully.</div>
         <div id="auth-failed" class="auth-failed" hidden>
           <span data-i18n="auth_failed">Sign-in failed</span>
         </div>
         <div id="auth-err" class="dlg-err" role="alert" hidden></div>
         <menu>
+          <button type="button" id="auth-setup-token" hidden data-i18n="auth_setup_token">Use long-lived setup token</button>
           <button type="button" id="auth-retry" hidden data-i18n="auth_retry">Retry</button>
           <button type="button" id="auth-resume" hidden data-i18n="auth_resume">Resume session</button>
+          <button type="button" id="auth-resume-all" hidden></button>
           <button type="button" id="auth-cancel-flow" data-i18n="auth_cancel_flow">Cancel sign-in</button>
           <button id="auth-close" value="cancel" data-i18n="close">Close</button>
         </menu>

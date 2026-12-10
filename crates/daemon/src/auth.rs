@@ -54,6 +54,11 @@ pub enum LoginMode {
     PasteCode,
     /// Clé API lue sur stdin (`codex login --with-api-key`).
     ApiKeyStdin,
+    /// `claude setup-token` : même échange OAuth paste-code, mais le
+    /// CLI émet un token longue durée à la fin au lieu d'écrire les
+    /// credentials fichier — le token est capturé (jamais journalisé)
+    /// puis persisté en `CLAUDE_CODE_OAUTH_TOKEN` du profil.
+    SetupToken,
 }
 
 impl LoginMode {
@@ -61,12 +66,13 @@ impl LoginMode {
         match self {
             Self::PasteCode => "paste_code",
             Self::ApiKeyStdin => "api_key",
+            Self::SetupToken => "setup_token",
         }
     }
     /// Libellé de la saisie attendue dans les events `prompt`.
     pub fn prompt_kind(self) -> &'static str {
         match self {
-            Self::PasteCode => "code",
+            Self::PasteCode | Self::SetupToken => "code",
             Self::ApiKeyStdin => "api_key",
         }
     }
@@ -88,6 +94,10 @@ pub struct AuthDriver {
     pub manual: &'static str,
     /// Vrai si le driver sait parser la sortie de `status_argv`.
     pub status_parse: StatusParse,
+    /// argv de `setup-token` quand le CLI sait émettre un token
+    /// longue durée headless (`claude setup-token`) — `None` =
+    /// fonctionnalité absente (codex).
+    pub setup_argv: Option<&'static [&'static str]>,
 }
 
 /// Comment `status_argv` est interprété.
@@ -106,6 +116,9 @@ const CLAUDE_DRIVER: AuthDriver = AuthDriver {
     mode: LoginMode::PasteCode,
     manual: "dans le terminal intégré : `claude auth login`",
     status_parse: StatusParse::ClaudeJson,
+    // Voie durable headless (#480) : token ~1 an sans rotation —
+    // immunisé contre la race de refresh du fichier credentials.
+    setup_argv: Some(&["claude", "setup-token"]),
 };
 
 const CODEX_DRIVER: AuthDriver = AuthDriver {
@@ -115,6 +128,7 @@ const CODEX_DRIVER: AuthDriver = AuthDriver {
     mode: LoginMode::ApiKeyStdin,
     manual: "dans le terminal intégré : `codex login` (ou `codex login --with-api-key`)",
     status_parse: StatusParse::LoggedInText,
+    setup_argv: None,
 };
 
 /// Résultat d'une sonde de statut.
@@ -124,6 +138,15 @@ pub enum AuthStatus {
     LoggedIn,
     /// Le CLI rapporte explicitement l'absence de session.
     LoggedOut,
+    /// Credentials EFFACÉS par une race de refresh entre processus
+    /// concurrents partageant le même fichier (claude : accessToken/
+    /// refreshToken vides + expiresAt 0, métadonnées intactes —
+    /// anthropics/claude-code#88583). `auth status` dit juste
+    /// loggedIn:false — c'est la structure du fichier
+    /// `.credentials.json` qui distingue le wipe d'un simple
+    /// « jamais connecté ». Re-login requis, et ça recommencera tant
+    /// que les sessions partagent le fichier → setup-token recommandé.
+    Wiped,
     /// Sonde muette : CLI absent, timeout ou sortie imprévisible.
     Unknown(String),
 }
@@ -132,10 +155,29 @@ impl AuthStatus {
     pub fn logged_in(&self) -> Option<bool> {
         match self {
             Self::LoggedIn => Some(true),
-            Self::LoggedOut => Some(false),
+            Self::LoggedOut | Self::Wiped => Some(false),
             Self::Unknown(_) => None,
         }
     }
+    /// Code d'état exposé aux clients (badge list_agents,
+    /// auth_agent_status) — "ok"|"expired"|"wiped"|"unknown".
+    pub fn badge_state(&self) -> &'static str {
+        match self {
+            Self::LoggedIn => "ok",
+            Self::LoggedOut => "expired",
+            Self::Wiped => "wiped",
+            Self::Unknown(_) => "unknown",
+        }
+    }
+}
+
+/// Sonde complète : statut + extras que le CLI a pu rapporter
+/// (échéance du refresh token OAuth — best effort, absent = None).
+pub struct StatusProbe {
+    pub status: AuthStatus,
+    /// Échéance du refresh token en unix secs, si `auth status`
+    /// l'expose (clé *refresh*expir* dans le JSON) — sinon None.
+    pub refresh_expires_at: Option<i64>,
 }
 
 /// Mappe un id de profil agent (+ ses argv de spawn) vers un driver.
@@ -197,6 +239,13 @@ pub fn driver_usable(driver: &AuthDriver) -> bool {
 /// compte est sondé — sans elle la sonde lirait le compte par défaut
 /// du démon et validerait le mauvais auth.
 pub fn probe_status(driver: &AuthDriver, env: &HashMap<String, String>) -> AuthStatus {
+    probe_status_full(driver, env).status
+}
+
+/// `probe_status` + extras JSON (échéance refresh token) et détection
+/// du wipe de credentials (claude) — la variante complète pour les
+/// badges et auth_agent_status.
+pub fn probe_status_full(driver: &AuthDriver, env: &HashMap<String, String>) -> StatusProbe {
     let mut cmd = std::process::Command::new(driver.status_argv[0]);
     cmd.args(&driver.status_argv[1..])
         .envs(env)
@@ -205,7 +254,12 @@ pub fn probe_status(driver: &AuthDriver, env: &HashMap<String, String>) -> AuthS
         .stderr(std::process::Stdio::piped());
     let mut child = match cmd.spawn() {
         Ok(c) => c,
-        Err(e) => return AuthStatus::Unknown(format!("spawn: {e}")),
+        Err(e) => {
+            return StatusProbe {
+                status: AuthStatus::Unknown(format!("spawn: {e}")),
+                refresh_expires_at: None,
+            }
+        }
     };
     // Les pipes sont drainées PENDANT l'attente : un CLI qui émet
     // plus que le buffer pipe (~64 Kio) bloquerait en écriture et la
@@ -232,11 +286,19 @@ pub fn probe_status(driver: &AuthDriver, env: &HashMap<String, String>) -> AuthS
                 if Instant::now() >= deadline {
                     let _ = child.kill();
                     let _ = child.wait();
-                    return AuthStatus::Unknown("status probe timeout".into());
+                    return StatusProbe {
+                        status: AuthStatus::Unknown("status probe timeout".into()),
+                        refresh_expires_at: None,
+                    };
                 }
                 std::thread::sleep(Duration::from_millis(50));
             }
-            Err(e) => return AuthStatus::Unknown(format!("wait: {e}")),
+            Err(e) => {
+                return StatusProbe {
+                    status: AuthStatus::Unknown(format!("wait: {e}")),
+                    refresh_expires_at: None,
+                }
+            }
         }
     };
     let mut out = String::new();
@@ -252,9 +314,33 @@ pub fn probe_status(driver: &AuthDriver, env: &HashMap<String, String>) -> AuthS
         }
     }
     if !status.success() && out.trim().is_empty() {
-        return AuthStatus::Unknown(format!("exit {}", status.code().unwrap_or(-1)));
+        return StatusProbe {
+            status: AuthStatus::Unknown(format!("exit {}", status.code().unwrap_or(-1))),
+            refresh_expires_at: None,
+        };
     }
-    parse_status(driver.status_parse, &out)
+    let mut probe = StatusProbe {
+        status: parse_status(driver.status_parse, &out),
+        // Échéance du refresh token : best effort sur le JSON claude
+        // (les autres drivers n'en exposent pas).
+        refresh_expires_at: if driver.status_parse == StatusParse::ClaudeJson {
+            first_json_object(&out).and_then(|v| refresh_token_expiry(&v))
+        } else {
+            None
+        },
+    };
+    // Wipe de credentials (claude, #480) : `auth status` dit
+    // loggedIn:false dans les deux cas — le fichier
+    // `.credentials.json` distingue « tokens effacés par une race de
+    // refresh » d'un simple « jamais connecté ». Structure seule,
+    // jamais de valeur lue ni journalisée.
+    if probe.status == AuthStatus::LoggedOut
+        && driver.tool == "claude"
+        && claude_credentials_wiped(env)
+    {
+        probe.status = AuthStatus::Wiped;
+    }
+    probe
 }
 
 /// Interprète la sortie de la commande de statut.
@@ -286,6 +372,147 @@ pub fn parse_status(kind: StatusParse, out: &str) -> AuthStatus {
             }
         }
     }
+}
+
+/// Répertoire de credentials claude : `CLAUDE_CONFIG_DIR` du profil
+/// (env déjà substituée) prime, sinon `~/.claude` — HOME du profil
+/// puis HOME du démon. `None` = HOME introuvable → pas de wipe
+/// détectable (on ne devine pas un autre HOME que celui sondé).
+pub fn claude_config_dir(env: &HashMap<String, String>) -> Option<std::path::PathBuf> {
+    if let Some(d) = env.get("CLAUDE_CONFIG_DIR").filter(|s| !s.is_empty()) {
+        return Some(std::path::PathBuf::from(d));
+    }
+    let home = env
+        .get("HOME")
+        .map(std::path::PathBuf::from)
+        .or_else(|| std::env::var_os("HOME").map(std::path::PathBuf::from))?;
+    Some(home.join(".claude"))
+}
+
+/// Vrai si `~/.claude/.credentials.json` (ou l'équivalent
+/// `CLAUDE_CONFIG_DIR`) montre un WIPE : `claudeAiOauth` présent avec
+/// accessToken ET refreshToken vides et expiresAt nul, MAIS des
+/// métadonnées non vides (subscriptionType, scopes…) — la signature
+/// exacte du bug upstream où l'échec de refresh vide le fichier au
+/// lieu de le laisser intact (anthropics/claude-code#88583). Un
+/// fichier absent, non-JSON, sans `claudeAiOauth`, ou avec des
+/// jetons non vides → false. Ne lit que la STRUCTURE : les valeurs
+/// de jetons ne sont jamais inspectées au-delà de « vide ou non ».
+pub fn claude_credentials_wiped(env: &HashMap<String, String>) -> bool {
+    let Some(dir) = claude_config_dir(env) else {
+        return false;
+    };
+    let path = dir.join(".credentials.json");
+    // Lecture bornée : un fichier corrompu énorme ne doit pas être
+    // aspiré en mémoire pour une sonde de statut.
+    let text = std::fs::File::open(&path)
+        .ok()
+        .and_then(|f| {
+            use std::io::Read;
+            let mut buf = String::new();
+            f.take(256 * 1024).read_to_string(&mut buf).ok()?;
+            Some(buf)
+        });
+    let Some(text) = text else { return false };
+    let Ok(v) = serde_json::from_str::<Value>(&text) else {
+        return false;
+    };
+    // Les credentials OAuth vivent sous `claudeAiOauth` ; à défaut on
+    // regarde la racine (certaines versions aplatissent).
+    let o = v.get("claudeAiOauth").unwrap_or(&v);
+    let Some(obj) = o.as_object() else { return false };
+    // Un objet sans AUCUNE des trois clés n'est pas un fichier de
+    // credentials → pas un wipe.
+    if !obj.contains_key("accessToken") && !obj.contains_key("refreshToken") {
+        return false;
+    }
+    let empty_str = |k: &str| {
+        obj.get(k)
+            .and_then(Value::as_str)
+            .map(|s| s.trim().is_empty())
+            .unwrap_or(true)
+    };
+    let expires_zero = match obj.get("expiresAt") {
+        None | Some(Value::Null) => true,
+        Some(Value::Number(n)) => n.as_i64().unwrap_or(1) == 0,
+        Some(Value::String(s)) => {
+            let s = s.trim();
+            s.is_empty() || s == "0"
+        }
+        _ => false,
+    };
+    if !(empty_str("accessToken") && empty_str("refreshToken") && expires_zero) {
+        return false;
+    }
+    // Les trois champs sont vides — wipe seulement si des métadonnées
+    // survivent (sinon c'est un fichier vide = jamais loggé).
+    const TOKEN_KEYS: [&str; 3] = ["accessToken", "refreshToken", "expiresAt"];
+    obj.iter().any(|(k, val)| {
+        !TOKEN_KEYS.contains(&k.as_str())
+            && match val {
+                Value::Null => false,
+                Value::String(s) => !s.is_empty(),
+                Value::Array(a) => !a.is_empty(),
+                Value::Object(m) => !m.is_empty(),
+                _ => true,
+            }
+    })
+}
+
+/// Échéance du refresh token OAuth dans le JSON `auth status` :
+/// recherche récursive (profondeur ≤3) d'une clé contenant « refresh »
+/// ET « expir » (refreshTokenExpiresAt, refreshExpiresAt…). Valeur
+/// acceptée : RFC3339, entier unix (s ou ms) ou chaîne numérique.
+/// La plus proche échéance gagne ; illisible → ignorée.
+fn refresh_token_expiry(v: &Value) -> Option<i64> {
+    fn walk(v: &Value, depth: u8, best: &mut Option<i64>) {
+        if depth > 3 {
+            return;
+        }
+        match v {
+            Value::Object(m) => {
+                for (k, val) in m {
+                    let kl = k.to_ascii_lowercase();
+                    if kl.contains("refresh") && kl.contains("expir") {
+                        if let Some(t) = parse_expiry_value(val) {
+                            *best = Some(best.map_or(t, |b: i64| b.min(t)));
+                        }
+                    }
+                    walk(val, depth + 1, best);
+                }
+            }
+            Value::Array(a) => {
+                for val in a {
+                    walk(val, depth + 1, best);
+                }
+            }
+            _ => {}
+        }
+    }
+    fn parse_expiry_value(val: &Value) -> Option<i64> {
+        match val {
+            Value::Number(n) => n.as_i64().map(normalize_unix),
+            Value::String(s) => {
+                let s = s.trim();
+                if let Ok(t) = chrono::DateTime::parse_from_rfc3339(s) {
+                    return Some(t.timestamp());
+                }
+                s.parse::<i64>().ok().map(normalize_unix)
+            }
+            _ => None,
+        }
+    }
+    /// Unix ms vs s : > ~33 000 ans en secondes = des millisecondes.
+    fn normalize_unix(t: i64) -> i64 {
+        if t > 1_000_000_000_000 {
+            t / 1000
+        } else {
+            t
+        }
+    }
+    let mut best = None;
+    walk(v, 0, &mut best);
+    best
 }
 
 /// Extrait le premier objet JSON `{…}` d'une sortie possiblement bruitée.
@@ -369,6 +596,17 @@ pub struct AuthEvent {
 /// demandeuse côté serveur — jamais journalisée).
 pub type AuthSink = Arc<dyn Fn(AuthEvent) + Send + Sync>;
 
+/// Réceptacle du token émis par `claude setup-token` : appelé UNE
+/// fois quand le flux a capturé un token et que le process a réussi.
+/// Le token n'est JAMAIS passé par les events ni les logs — cette
+/// closure est le seul chemin (persist config.toml côté serveur).
+/// Async : la persistance touche la map des profils (RwLock async).
+pub type AuthTokenSink = Arc<
+    dyn Fn(String) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<()>> + Send>>
+        + Send
+        + Sync,
+>;
+
 struct FlowInner {
     state: FlowState,
     /// Horodatage de la transition terminale (GC des flows done).
@@ -377,6 +615,9 @@ struct FlowInner {
     url: Option<String>,
     /// Queue bornée des dernières lignes de sortie (diagnostic).
     tail: std::collections::VecDeque<String>,
+    /// Token capé en mode SetupToken — secret : jamais sérialisé dans
+    /// snapshot/events ; consommé par token_sink à la fin du flux.
+    setup_token: Option<String>,
 }
 
 /// Flux de login piloté — vit dans la map du démon, cycle de vie
@@ -390,6 +631,8 @@ pub struct AuthFlow {
     stdin: AsyncMutex<Option<ChildStdin>>,
     child: AsyncMutex<Child>,
     sink: AuthSink,
+    /// Réceptacle du token setup-token (None hors mode SetupToken).
+    token_sink: Option<AuthTokenSink>,
     started: Instant,
     last_output: Mutex<Instant>,
     seq: std::sync::atomic::AtomicU64,
@@ -407,6 +650,9 @@ impl AuthFlow {
     /// doit écrire les credentials dans le MÊME contexte que les
     /// sessions du profil (ex. `CLAUDE_CONFIG_DIR`, `CODEX_HOME`).
     /// Sans elle le CLI écrirait sur le compte par défaut du démon.
+    /// `token_sink` = réceptacle du token `claude setup-token`
+    /// (persist `[agents.*.env]` côté serveur) — `None` pour les
+    /// autres modes.
     pub fn start(
         id: String,
         agent: String,
@@ -414,6 +660,7 @@ impl AuthFlow {
         env: HashMap<String, String>,
         sink: AuthSink,
         status_probe: Arc<dyn Fn() -> AuthStatus + Send + Sync>,
+        token_sink: Option<AuthTokenSink>,
     ) -> Result<Arc<Self>> {
         let argv = driver.login_argv;
         let mut cmd = Command::new(argv[0]);
@@ -445,10 +692,12 @@ impl AuthFlow {
                 ended_at: None,
                 url: None,
                 tail: std::collections::VecDeque::new(),
+                setup_token: None,
             }),
             stdin: AsyncMutex::new(Some(stdin)),
             child: AsyncMutex::new(child),
             sink: sink.clone(),
+            token_sink,
             started: now,
             last_output: Mutex::new(now),
             seq: std::sync::atomic::AtomicU64::new(0),
@@ -627,7 +876,16 @@ impl AuthFlow {
             if raw.is_empty() {
                 continue;
             }
-            let clean = bound(raw, OUT_LINE_MAX).to_string();
+            // Mode SetupToken : le CLI imprime le token en clair sur
+            // stdout — on le capture pour le token_sink et on le
+            // masque partout où la ligne peut être affichée (events,
+            // tail, last_line). Jamais journalisé.
+            if self.driver.mode == LoginMode::SetupToken {
+                if let Some(tok) = find_oauth_token(raw) {
+                    self.inner.lock().unwrap().setup_token = Some(tok);
+                }
+            }
+            let clean = bound(redact_secrets(raw).trim(), OUT_LINE_MAX).to_string();
             {
                 let mut inner = self.inner.lock().unwrap();
                 inner.tail.push_back(clean.clone());
@@ -659,9 +917,13 @@ impl AuthFlow {
                     continue;
                 }
                 // Succès rapporté par le CLI → validation par la sonde.
-                if low.contains("login successful")
-                    || low.contains("successfully logged in")
-                    || low.contains("authentication successful")
+                // Inutilisable en SetupToken : le token est persisté
+                // via CLAUDE_CODE_OAUTH_TOKEN, le fichier credentials
+                // n'est pas réécrit — la sonde dirait loggedIn:false.
+                if self.driver.mode != LoginMode::SetupToken
+                    && (low.contains("login successful")
+                        || low.contains("successfully logged in")
+                        || low.contains("authentication successful"))
                 {
                     self.verify_done(&status_probe).await;
                     return;
@@ -680,10 +942,46 @@ impl AuthFlow {
                 }
             }
         };
-        let _ = status;
         if self.inner.lock().unwrap().state.is_terminal() {
             return;
         }
+        // SetupToken : succès = exit 0 + token capturé, persisté via
+        // token_sink (config.toml du profil). Pas de sonde de statut :
+        // le fichier credentials n'est pas concerné par ce flux.
+        if self.driver.mode == LoginMode::SetupToken {
+            let token = self.inner.lock().unwrap().setup_token.clone();
+            match (status.success(), token) {
+                (true, Some(tok)) => {
+                    if let Some(hook) = &self.token_sink {
+                        if let Err(e) = hook(tok).await {
+                            self.finish_failed(format!("token save failed: {e:#}")).await;
+                            return;
+                        }
+                    }
+                    self.set_state(FlowState::Done {
+                        detail: "setup token saved".into(),
+                    });
+                    self.emit("state", json!({"state": "done"}));
+                }
+                (true, None) => {
+                    self.finish_failed("setup-token ended without emitting a token".into())
+                        .await;
+                }
+                (false, _) => {
+                    let detail = self
+                        .inner
+                        .lock()
+                        .unwrap()
+                        .tail
+                        .back()
+                        .cloned()
+                        .unwrap_or_else(|| "setup-token failed".into());
+                    self.finish_failed(bound(&detail, 300)).await;
+                }
+            }
+            return;
+        }
+        let _ = status;
         // Process terminé : la session a-t-elle été créée ? La sonde
         // de statut est la seule source de vérité (le code collé a pu
         // être refusé sans message clair).
@@ -796,6 +1094,51 @@ fn strip_ansi(s: &str) -> String {
 #[cfg(test)]
 fn sanitize_line(s: &str) -> String {
     bound(strip_ansi(s).trim(), OUT_LINE_MAX).to_string()
+}
+
+/// Préfixe des jetons OAuth Claude (`sk-ant-oat…` setup-token,
+/// `sk-ant-…` clés) — le seul motif de secret que le flux auth peut
+/// voir passer en clair (sortie de `claude setup-token`).
+const OAUTH_TOKEN_PREFIX: &str = "sk-ant-";
+
+/// Extrait un jeton OAuth de la forme `sk-ant-<chars>` dans une ligne
+/// — borne 200 chars, alphabet `[A-Za-z0-9_-]`. `None` si absent ou
+/// trop court pour être un vrai jeton.
+fn find_oauth_token(line: &str) -> Option<String> {
+    let start = line.find(OAUTH_TOKEN_PREFIX)?;
+    let rest = &line[start..];
+    let end = rest
+        .find(|c: char| !(c.is_ascii_alphanumeric() || c == '-' || c == '_'))
+        .unwrap_or(rest.len());
+    let tok = &rest[..end];
+    (tok.len() >= OAUTH_TOKEN_PREFIX.len() + 10).then(|| tok.to_string())
+}
+
+/// Masque tout jeton `sk-ant-…` d'une ligne destinée à l'affichage
+/// (events `output`, tail, `last_line` du snapshot) — défense en
+/// profondeur : le flux SetupToken capture le token mais ne doit
+/// JAMAIS le laisser fuir dans une sortie client.
+fn redact_secrets(s: &str) -> String {
+    if !s.contains(OAUTH_TOKEN_PREFIX) {
+        return s.to_string();
+    }
+    let mut out = String::with_capacity(s.len());
+    let mut rest = s;
+    while let Some(i) = rest.find(OAUTH_TOKEN_PREFIX) {
+        out.push_str(&rest[..i]);
+        let after = &rest[i..];
+        let end = after
+            .find(|c: char| !(c.is_ascii_alphanumeric() || c == '-' || c == '_'))
+            .unwrap_or(after.len());
+        if end >= OAUTH_TOKEN_PREFIX.len() + 10 {
+            out.push_str("•••");
+        } else {
+            out.push_str(&after[..end]);
+        }
+        rest = &after[end..];
+    }
+    out.push_str(rest);
+    out
 }
 
 /// Extrait la première URL http(s) d'une ligne de sortie.
