@@ -450,9 +450,14 @@ authDialog.resumeSession = async (id) => {
 // la première. Renvoie le nombre de sessions reprises.
 authDialog.resumeAuthErrorSessions = async (agent, conn) => {
   const all = await call<SessionMeta[]>("list_sessions", { conn });
+  // list_sessions agrège toutes les connexions (params.conn ignoré
+  // côté bridge) → filtre sur s.conn : sans lui on reprendrait des
+  // sessions d'un AUTRE démon avec la mauvaise connexion, en échec
+  // silencieux (review #550).
   const ids = (all ?? [])
     .filter(
       (s) =>
+        (s.conn ?? "web") === conn &&
         s.agent === agent &&
         s.last_error?.kind === "auth" &&
         s.state === "error",
@@ -461,7 +466,9 @@ authDialog.resumeAuthErrorSessions = async (agent, conn) => {
   for (const id of ids) {
     await call("resume_session", { session: id, conn }).catch(() => {});
   }
-  if (ids[0]) await chat.open(ids[0]).catch(() => {});
+  // Rouvrir la première session DE CETTE connexion — sinon chat.open
+  // pourrait tomber sur une session homonyme d'un autre démon.
+  if (ids[0]) await chat.open(ids[0], false, conn).catch(() => {});
   return ids.length;
 };
 groups.refresh = () => void sidebar.refresh();

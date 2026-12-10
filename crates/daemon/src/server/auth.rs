@@ -157,9 +157,11 @@ impl Daemon {
             let meta = s.meta.lock().unwrap();
             // Process agent vivant = credentials chargés en mémoire
             // et refreshs possibles : tous les états sauf ceux sans
-            // process (asleep = endormi/tué, dead/error/interrupted).
-            // « working » est l'état nominal d'un tour en cours —
-            // l'omettre manquerait le cas principal de la race.
+            // process (asleep = endormi, dead/interrupted = agent
+            // mort). « error » compte : la retenue n'existe que sur
+            // un process vivant. « working » est l'état nominal d'un
+            // tour en cours — l'omettre manquerait le cas principal
+            // de la race.
             if !session_agent_alive(&meta.state) {
                 continue;
             }
@@ -173,6 +175,16 @@ impl Daemon {
                 continue;
             }
             let penv = profile_env_map(p.env.clone());
+            // Profil déjà sur CLAUDE_CODE_OAUTH_TOKEN : ses sessions
+            // n'utilisent plus le fichier credentials — elles ne
+            // participent pas à la race (faux positifs sinon).
+            if penv
+                .get("CLAUDE_CODE_OAUTH_TOKEN")
+                .map(|v| !v.trim().is_empty())
+                .unwrap_or(false)
+            {
+                continue;
+            }
             if crate::auth::claude_config_dir(&penv).as_ref() == Some(&dir) {
                 n += 1;
             }
@@ -295,6 +307,24 @@ impl Daemon {
                 })
             }
             None => Arc::new(|_| {}),
+        };
+        // Badge auth : un login réussi change l'état — invalider le
+        // cache pour que list_agents re-sonde au prochain refresh
+        // au lieu d'afficher wiped/expired jusqu'au TTL (10 min,
+        // review #550). failed/cancelled ne changent rien → on ne
+        // touche qu'au « done ».
+        let sink: AuthSink = {
+            let inner = sink;
+            let d = Arc::clone(self);
+            let a = agent.clone();
+            Arc::new(move |ev: AuthEvent| {
+                if ev.kind == "state"
+                    && ev.fields.get("state").and_then(Value::as_str) == Some("done")
+                {
+                    d.auth_status_cache.lock().unwrap().remove(&a);
+                }
+                inner(ev);
+            })
         };
         // Sonde de statut injectée dans le flux : closure synchrone
         // bornée (probe_status ≤ STATUS_TIMEOUT) — le flux l'exécute

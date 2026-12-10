@@ -489,8 +489,13 @@ export class AuthDialog {
       const r = await call<SessionMeta[]>("list_sessions", {
         conn: this.conn,
       });
+      // list_sessions fusionne TOUTES les connexions côté bridge
+      // (params.conn ignoré) et injecte s.conn par entrée — sans ce
+      // filtre le compteur mélangerait les sessions error:auth des
+      // autres démons (review #550).
       n = (r ?? []).filter(
         (s) =>
+          (s.conn ?? "web") === this.conn &&
           s.agent === this.agent &&
           s.last_error?.kind === "auth" &&
           s.state === "error",

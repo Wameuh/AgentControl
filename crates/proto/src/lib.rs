@@ -2022,10 +2022,14 @@ pub enum ReqKind {
     /// demandeuse : `output` (ligne stdout/stderr assainie), `url`
     /// (URL OAuth à ouvrir côté client), `prompt` (saisie attendue :
     /// `code`|`api_key`), `state` (`done`|`failed`|`cancelled`,
-    /// `detail?`). `method` optionnel : "oauth" | "api_key" (pilote
-    /// le choix quand le driver expose plusieurs voies — codex).
-    /// Un seul flux vivant par agent : un second start répond
-    /// `already_running` avec l'id du flux existant.
+    /// `detail?`). `method` optionnel : "oauth" | "api_key" |
+    /// "setup_token" (claude : token longue durée persisté en
+    /// `CLAUDE_CODE_OAUTH_TOKEN`, #480 — pilote le choix quand le
+    /// driver expose plusieurs voies). Un seul flux vivant par
+    /// agent : un second start sur le MÊME mode répond
+    /// `already_running` avec l'id du flux existant ; sur un AUTRE
+    /// mode il est refusé (`reason:"flow_running"` +
+    /// `running_mode`) — jamais de rattachement silencieux.
     /// Extension additive : démons anciens → erreur « req inconnue ».
     AuthAgentLogin {
         agent: String,

@@ -1895,3 +1895,40 @@ for line in sys.stdin:
     assert!(m.last_error.is_none(), "{:?}", m.last_error);
     assert_eq!(m.native_session_id.as_deref(), Some("native-err-1"));
 }
+
+/// #480 review : `persist_agent_oauth_token` écrit le token en
+/// `[agents.<id>.env]` de config.toml — section TOML correcte,
+/// fichier passé 0600 AVANT l'écriture, profil hot-appliqué.
+#[tokio::test]
+async fn persist_agent_oauth_token_env_0600() {
+    let d = daemon_test("oauthtok").await;
+    let mut profile = advisor_profile(&[]);
+    profile.name = "claudetok".into();
+    profile.commands = vec![vec!["claude".into()]];
+    d.agents.write().await.insert("claudetok".into(), profile);
+    d.persist_agent_oauth_token("claudetok", "sk-ant-oat01-TOK".into())
+        .await
+        .unwrap();
+    // Section [agents.claudetok.env] persistée, token présent.
+    let toml = std::fs::read_to_string(d.root.join("config.toml")).unwrap();
+    assert!(toml.contains("[agents.claudetok.env]"), "{toml}");
+    assert!(toml.contains("CLAUDE_CODE_OAUTH_TOKEN"), "{toml}");
+    assert!(toml.contains("sk-ant-oat01-TOK"), "{toml}");
+    // 0600 : le secret n'est pas lisible par les autres users.
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mode = std::fs::metadata(d.root.join("config.toml"))
+            .unwrap()
+            .permissions()
+            .mode()
+            & 0o777;
+        assert_eq!(mode, 0o600, "config.toml mode {mode:o}");
+    }
+    // Hot-apply : la map vivante porte le token sans reload.
+    let p = d.agents.read().await.get("claudetok").unwrap().clone();
+    assert_eq!(
+        p.env.get("CLAUDE_CODE_OAUTH_TOKEN").map(String::as_str),
+        Some("sk-ant-oat01-TOK")
+    );
+}
