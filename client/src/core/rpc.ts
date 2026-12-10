@@ -39,6 +39,11 @@ export function initRpc(d: {
  *  (bridge Tauri, WS, acctl) peut produire le libellé. */
 export function isUnknownMethod(e: unknown): boolean {
   const m = String(e);
+  // « client dispatch: unknown method » est produit par le bridge
+  // Tauri LOCAL (req_from sans bras pour la méthode) — jamais émis
+  // par le démon : ce n'est pas une incapacité serveur, ne pas
+  // basculer en « trop ancien » (#478).
+  if (m.includes("client dispatch:")) return false;
   return (
     m.includes("unknown variant") ||
     m.includes("unknown method") ||

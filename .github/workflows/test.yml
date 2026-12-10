@@ -86,6 +86,7 @@ jobs:
           node tests/md-lists-test.mjs
           node tests/flink-path-test.mjs
           node tests/tree-path-test.mjs
+          node tests/req-from-coverage-test.mjs
           sh tests/pair-sh-test.sh
           sh tests/pair-install-test.sh
           python3 tests/ensure-daemon-e2e.py
