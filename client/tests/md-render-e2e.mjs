@@ -31,6 +31,8 @@ const MOCK = `(function () {
   const FILES = {
     "README.md":
       "# AgentControl\\n\\nDoc du **projet** — voir docs/deep.md et client.ts.\\n\\n" +
+      "3. troc\\n4. quatre\\n\\n" +
+      "1. parent\\n  1. sous\\n  - bulle\\n2. suite\\n\\n" +
       "- alpha\\n- beta\\n\\n" +
       "\`\`\`ts\\nconst n: number = 41 + 1; // compte\\n\`\`\`\\n\\n" +
       "| col | val |\\n|-----|-----|\\n| a   | 1   |\\n\\n> note importante\\n",
@@ -211,6 +213,12 @@ check("rendu contient un titre mdh", mdHtml.includes('class="mdh mdh1"'));
 check("rendu contient la table", mdHtml.includes('class="mdt"'));
 check("rendu contient le code block", mdHtml.includes('class="md-code"'));
 check("rendu contient blockquote", mdHtml.includes("<blockquote>"));
+// Listes (#477) : start honoré, sous-listes réelles dans le <li>
+check("ol start=3 pour la liste « 3./4. »", mdHtml.includes('<ol class="mdl" start="3">'));
+check("sous-liste <ol> dans le <li> parent", mdHtml.includes("<li>parent<ol"));
+check("sous-liste <ul> voisine", mdHtml.includes('<ul class="mdl"><li>bulle</li></ul>'));
+check("item parent « suite » au bon niveau", mdHtml.includes("<li>suite</li>"));
+check("pas de reliquat md-sub", !mdHtml.includes("md-sub"));
 check("code block coloré (syn-kw)", mdHtml.includes('syn-kw'));
 const kwColor = await p.evaluate(() => {
   const el = document.querySelector("#file-md .syn-kw");

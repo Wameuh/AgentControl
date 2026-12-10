@@ -409,6 +409,121 @@ function mdLinks(work: string, stash: (html: string) => string): string {
   return out;
 }
 
+// ── Listes markdown : parsing en blocs (#477) ──
+// L'ancienne boucle ligne-à-ligne jetait le numéro source, coupait la
+// liste sur chaque ligne vide et aplatait l'imbrication en
+// `li.md-sub` : un <ol> repartait à 1, `start` ≠ 1 était perdu et les
+// sous-listes consommaient la numérotation du parent. Ici on suit
+// l'indentation, le type (ordonné/non ordonné) et le délimiteur :
+//  - <ol start="N"> honore le numéro du premier item (les numéros
+//    suivants sont séquentiels — un « 1. a / 5. b » affiche 1,2,
+//    choix « HTML usuel » documenté dans md-lists-test.mjs) ;
+//  - une ligne vide simple = loose list (la liste continue), deux
+//    lignes vides d'affilée la terminent ;
+//  - un marqueur plus indenté que le niveau courant devient une vraie
+//    sous-liste <ol>/<ul> dans le <li> — jamais de `md-sub` aplati ;
+//  - un marqueur d'un autre type au même niveau ferme la liste :
+//    bullet et numéroté ne se mélangent jamais dans le même <ol>/<ul> ;
+//  - les lignes indentées jusqu'à la colonne de contenu prolongent
+//    l'item courant sans couper la liste.
+// Contenu optionnel : « 1. » seul en fin de ligne = item vide valide.
+const MD_ITEM_RE = /^([ \t]*)([-*+]|\d{1,9}[.)])(?:([ \t]+)(.*))?$/;
+// Largeur d'indentation en colonnes : tab = avance au multiple de 4.
+const mdIndent = (s: string): number => {
+  let w = 0;
+  for (const c of s) w = c === "\t" ? w + (4 - (w % 4)) : w + 1;
+  return w;
+};
+interface MdListItem {
+  parts: string[]; // lignes de contenu de l'item (jointes par <br>)
+  subs: string[]; // html des sous-listes (<ol>/<ul>)
+  contentIndent: number; // colonne où commence le contenu de l'item
+}
+const mdListHtml = (
+  items: MdListItem[],
+  ordered: boolean,
+  start: number,
+): string => {
+  const tag = ordered ? "ol" : "ul";
+  const attrs = ` class="mdl"${ordered && start !== 1 ? ` start="${start}"` : ""}`;
+  const lis = items
+    .map((it) => `<li>${it.parts.join("<br>")}${it.subs.join("")}</li>`)
+    .join("");
+  return `<${tag}${attrs}>${lis}</${tag}>`;
+};
+// Profondeur max d'imbrication : au-delà, les marqueurs indentés
+// restent du texte dans l'item — borne la pile sur les entrées
+// pathologiques (récursion = un niveau de liste).
+const MD_LIST_MAX_DEPTH = 32;
+/// Parse une liste à partir de lines[i] (forcément un item). Consomme
+/// items, continuations indentées, sous-listes et lignes vides simples ;
+/// s'arrête au premier bloc qui n'appartient pas à la liste.
+function mdList(
+  lines: string[],
+  i: number,
+  depth = 0,
+): { html: string; next: number } {
+  const first = MD_ITEM_RE.exec(lines[i])!;
+  const ind = mdIndent(first[1]);
+  const ordered = /^\d/.test(first[2]);
+  const delim = first[2].slice(-1); // '-', '*', '+', '.' ou ')'
+  const start = ordered ? parseInt(first[2], 10) : 1;
+  const items: MdListItem[] = [];
+  const html = () => mdListHtml(items, ordered, start);
+  let j = i;
+  while (j < lines.length) {
+    const line = lines[j];
+    if (!line.trim()) {
+      // Lignes vides : une seule = loose list, deux+ = fin de liste
+      // (les sauts restent à la boucle principale qui les saute).
+      let k = j;
+      while (k < lines.length && !lines[k].trim()) k++;
+      if (k - j >= 2 || k >= lines.length) return { html: html(), next: j };
+      j = k;
+      continue;
+    }
+    const m = MD_ITEM_RE.exec(line);
+    if (m) {
+      const ind2 = mdIndent(m[1]);
+      if (ind2 > ind) {
+        if (depth >= MD_LIST_MAX_DEPTH) {
+          // Trop profond : le marqueur reste du texte dans l'item.
+          items[items.length - 1].parts.push(line);
+          j++;
+          continue;
+        }
+        // Marqueur plus indenté : sous-liste du dernier item.
+        const sub = mdList(lines, j, depth + 1);
+        items[items.length - 1].subs.push(sub.html);
+        j = sub.next;
+        continue;
+      }
+      const sameLevel =
+        ind2 === ind &&
+        /^\d/.test(m[2]) === ordered &&
+        m[2].slice(-1) === delim;
+      if (!sameLevel) return { html: html(), next: j };
+      items.push({
+        parts: m[4] ? [m[4]] : [],
+        subs: [],
+        contentIndent: mdIndent(m[1] + m[2] + (m[3] ?? " ")),
+      });
+      j++;
+      continue;
+    }
+    // Ligne de continuation : appartient à l'item si indentée jusqu'à
+    // sa colonne de contenu ; sinon elle termine la liste.
+    const cur = items[items.length - 1];
+    if (cur && mdIndent(/^[ \t]*/.exec(line)![0]) >= cur.contentIndent) {
+      cur.parts.push(line);
+      j++;
+      continue;
+    }
+    return { html: html(), next: j };
+  }
+  return { html: html(), next: j };
+}
+
 /** Rendu markdown minimal et sûr : échappement HTML d'abord, blocs de code
  *  et liens extraits en placeholders (ni linkify ni inline-md ne les corrompt). */
 export function mdRender(src: string): string {
@@ -451,7 +566,7 @@ export function mdRender(src: string): string {
     /^#{1,6}\s/.test(l) ||
     /^\s*(?:\*{3,}|-{3,}|_{3,})$/.test(l) ||
     /^&gt;/.test(l) ||
-    /^\s*(?:[-*+]|\d+[.)])\s+/.test(l);
+    MD_ITEM_RE.test(l);
   const cellSplit = (l: string) =>
     l.replace(/^\s*\||\|\s*$/g, "").split("|").map((c) => c.trim());
   const out: string[] = [];
@@ -487,17 +602,10 @@ export function mdRender(src: string): string {
       );
       continue;
     }
-    const lm = /^(\s*)([-*+]|\d+[.)])\s+(.*)/.exec(l);
-    if (lm) {
-      const ordered = /^\d/.test(lm[2]);
-      const items: string[] = [];
-      while (i < lines.length) {
-        const m2 = /^(\s*)([-*+]|\d+[.)])\s+(.*)/.exec(lines[i]);
-        if (!m2) break;
-        items.push(`<li${m2[1].length >= 2 ? ' class="md-sub"' : ""}>${m2[3]}</li>`);
-        i++;
-      }
-      out.push(`<${ordered ? "ol" : "ul"} class="mdl">${items.join("")}</${ordered ? "ol" : "ul"}>`);
+    if (MD_ITEM_RE.test(l)) {
+      const r = mdList(lines, i);
+      out.push(r.html);
+      i = r.next;
       continue;
     }
     const para: string[] = [];
