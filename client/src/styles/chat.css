@@ -585,9 +585,15 @@ body.android #read-col-grip { display: none !important; }
 .md .mdh3 { font-size: 14px; } .md .mdh4, .md .mdh5, .md .mdh6 { font-size: 13px; }
 .md .mdl { margin: 6px 0; padding-left: 22px; }
 .md ul.mdl { list-style: disc; }
-.md ol.mdl { list-style: decimal; }
+/* ol plus large : les marqueurs « 10. »/« 99. » (outside) déborderaient
+   de 22px — 30px couvre ~3 chiffres sans casser la densité. */
+.md ol.mdl { list-style: decimal; padding-left: 30px; }
+/* Sous-listes réelles (<ol>/<ul> dans le <li>, #477) : gouttière plus
+   courte aux niveaux profonds ; ol emboîté garde de la place pour les
+   marqueurs multi-chiffres. */
+.md .mdl .mdl { margin: 2px 0; padding-left: 18px; }
+.md .mdl ol.mdl { padding-left: 24px; }
 .md .mdl li { margin: 2px 0; }
-.md .mdl li.md-sub { margin-left: 18px; list-style: circle; }
 .md blockquote {
   margin: 6px 0; padding: 4px 12px; border-left: 3px solid var(--accent);
   background: rgba(var(--tint-rgb), .05); border-radius: 0 8px 8px 0; color: var(--muted);
