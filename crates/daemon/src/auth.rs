@@ -8,12 +8,12 @@
 //! manuel (`manual`) affichées quand le pilotage est impossible.
 //!
 //! Flux (`AuthFlow`) : process login spawné avec stdin/stdout/stderr
-//! pipés (jamais de PTY — `claude auth login` et `codex login
-//! --with-api-key` fonctionnent hors-TTY). Les lignes de sortie sont
-//! assainies (ANSI retiré, bornées) puis poussées au client en events
-//! `auth_event` ; l'URL OAuth est extraite par regex pour être
-//! cliquable côté client — le navigateur se fait sur la machine de
-//! l'utilisateur, seul le code transite vers le démon.
+//! pipés pour `claude auth login` / `codex login --with-api-key`
+//! (fonctionnent hors-TTY). Exception : `claude setup-token` est un
+//! TUI Ink qui hard-wrappe à la largeur du terminal — sur pipes il
+//! peut émettre un token coupé que le flux persisterait tronqué
+//! (#480) ; il tourne donc dans un PTY large (500 cols) dont le flux
+//! de sortie est scanné en continu pour le token.
 //!
 //! Sécurité : la saisie utilisateur (code, clé API) n'est JAMAIS
 //! journalisée — ni tracing, ni journal session, ni état persisté ;
@@ -23,8 +23,10 @@
 //! elle n'existe que dans les pushes de la connexion demandeuse.
 
 use anyhow::{Context, Result};
+use portable_pty::{native_pty_system, CommandBuilder, PtySize};
 use serde_json::{json, Value};
 use std::collections::HashMap;
+use std::io::{Read, Write};
 use std::process::Stdio;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -620,6 +622,29 @@ struct FlowInner {
     setup_token: Option<String>,
 }
 
+/// Handle du process de login : pipes tokio pour les modes
+/// paste-code/api-key ; PTY large pour SetupToken — `claude
+/// setup-token` est un TUI Ink qui hard-wrappe à la largeur du
+/// terminal : sur pipes le token peut être coupé et un fragment
+/// persisté en « succès » (review #550). Le PTY tourne à 500 cols —
+/// au-delà de toute longueur réelle de token — et sa sortie est
+/// scannée en continu (buffer dé-wrappé) plutôt que ligne par ligne.
+enum Proc {
+    Pipe {
+        stdin: AsyncMutex<Option<ChildStdin>>,
+        child: AsyncMutex<Child>,
+    },
+    Pty {
+        /// Écriture côté master (code OAuth collé) — std Write
+        /// bloquant, toujours via spawn_blocking dans `feed`.
+        writer: Arc<std::sync::Mutex<Box<dyn Write + Send>>>,
+        child: Arc<std::sync::Mutex<Box<dyn portable_pty::Child + Send + Sync>>>,
+        /// Gardé vivant tant que le flux vit : le drop ferme le
+        /// master → EOF/SIGHUP côté process.
+        master: std::sync::Mutex<Option<Box<dyn portable_pty::MasterPty + Send>>>,
+    },
+}
+
 /// Flux de login piloté — vit dans la map du démon, cycle de vie
 /// borné par TTL/idle ; `Drop` tue le process.
 pub struct AuthFlow {
@@ -628,8 +653,7 @@ pub struct AuthFlow {
     driver: AuthDriver,
     inner: Mutex<FlowInner>,
     /// tokio::Mutex : feed/cancel sont async (write stdin, kill).
-    stdin: AsyncMutex<Option<ChildStdin>>,
-    child: AsyncMutex<Child>,
+    proc: Proc,
     sink: AuthSink,
     /// Réceptacle du token setup-token (None hors mode SetupToken).
     token_sink: Option<AuthTokenSink>,
@@ -663,25 +687,17 @@ impl AuthFlow {
         token_sink: Option<AuthTokenSink>,
     ) -> Result<Arc<Self>> {
         let argv = driver.login_argv;
-        let mut cmd = Command::new(argv[0]);
-        cmd.args(&argv[1..])
-            .envs(&env)
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            // Le login ne doit JAMAIS attendre une saisie terminal
-            // (pas de TTY → les CLI basculent sur stdin/stdout).
-            .env("TERM", "dumb")
-            .env("NO_COLOR", "1")
-            .kill_on_drop(true);
-        // tokio Command::spawn est synchrone (fork/exec) — pas de
-        // timeout possible ; un exec qui pend reste un child tué par
-        // kill_on_drop au drop du flux.
-        let mut spawned = cmd.spawn().context("login spawn")?;
-        let stdin = spawned.stdin.take().context("login stdin")?;
-        let stdout = spawned.stdout.take().context("login stdout")?;
-        let stderr = spawned.stderr.take().context("login stderr")?;
-        let child = spawned;
+        // Channel de lignes partagé par les deux voies de spawn :
+        // pipes tokio (read_lines) ou thread PTY (lignes décodées du
+        // flux octet). Une seule file → une seule supervise.
+        let (tx, rx) = mpsc::channel::<String>(256);
+        let proc = if driver.mode == LoginMode::SetupToken {
+            Self::spawn_pty(&argv, &env, tx.clone())
+        } else {
+            Self::spawn_pipe(&argv, &env, tx.clone())
+        }
+        .context("login spawn")?;
+        drop(tx);
         let now = Instant::now();
         let flow = Arc::new(Self {
             id,
@@ -694,8 +710,7 @@ impl AuthFlow {
                 tail: std::collections::VecDeque::new(),
                 setup_token: None,
             }),
-            stdin: AsyncMutex::new(Some(stdin)),
-            child: AsyncMutex::new(child),
+            proc,
             sink: sink.clone(),
             token_sink,
             started: now,
@@ -708,13 +723,6 @@ impl AuthFlow {
             flow.set_state(FlowState::AwaitingInput { kind: "api_key" });
             flow.emit("prompt", json!({"prompt": "api_key"}));
         }
-        // Lecteurs stdout+stderr → une file de lignes partagée.
-        // ChildStdout/ChildStderr sont des types distincts — le pump
-        // est générique sur AsyncRead.
-        let (tx, rx) = mpsc::channel::<String>(256);
-        tokio::spawn(read_lines(stdout, tx.clone()));
-        tokio::spawn(read_lines(stderr, tx.clone()));
-        drop(tx);
         // Supervision : parse des lignes, état, fin de process,
         // timeouts — UNE tâche, ordre préservé.
         let f = Arc::clone(&flow);
@@ -740,6 +748,116 @@ impl AuthFlow {
             }
         });
         Ok(flow)
+    }
+
+    /// Spawn « pipes » : stdin/stdout/stderr pipés, TERM=dumb — les
+    /// modes paste-code/api-key n'ont pas besoin d'un TTY.
+    /// tokio Command::spawn est synchrone (fork/exec) — pas de
+    /// timeout possible ; un exec qui pend reste un child tué par
+    /// kill_on_drop au drop du flux.
+    fn spawn_pipe(
+        argv: &[&'static str],
+        env: &HashMap<String, String>,
+        tx: mpsc::Sender<String>,
+    ) -> Result<Proc> {
+        let mut cmd = Command::new(argv[0]);
+        cmd.args(&argv[1..])
+            .envs(env)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            // Le login ne doit JAMAIS attendre une saisie terminal
+            // (pas de TTY → les CLI basculent sur stdin/stdout).
+            .env("TERM", "dumb")
+            .env("NO_COLOR", "1")
+            .kill_on_drop(true);
+        let mut spawned = cmd.spawn().context("login spawn")?;
+        let stdin = spawned.stdin.take().context("login stdin")?;
+        let stdout = spawned.stdout.take().context("login stdout")?;
+        let stderr = spawned.stderr.take().context("login stderr")?;
+        // Lecteurs stdout+stderr → une file de lignes partagée.
+        // ChildStdout/ChildStderr sont des types distincts — le pump
+        // est générique sur AsyncRead.
+        tokio::spawn(read_lines(stdout, tx.clone()));
+        tokio::spawn(read_lines(stderr, tx.clone()));
+        Ok(Proc::Pipe {
+            stdin: AsyncMutex::new(Some(stdin)),
+            child: AsyncMutex::new(spawned),
+        })
+    }
+
+    /// Spawn « PTY » pour `claude setup-token` : TUI Ink exigeant un
+    /// vrai terminal — 500 cols pour que le token (~100 car.) ne soit
+    /// jamais hard-wrappé ; la sortie est lue en flux d'octets par un
+    /// thread et re-découpée en lignes pour la supervise. L'env du
+    /// profil est passé comme pour les pipes.
+    fn spawn_pty(
+        argv: &[&'static str],
+        env: &HashMap<String, String>,
+        tx: mpsc::Sender<String>,
+    ) -> Result<Proc> {
+        let pair = native_pty_system()
+            .openpty(PtySize {
+                rows: 50,
+                cols: 500,
+                pixel_width: 0,
+                pixel_height: 0,
+            })
+            .context("pty open")?;
+        let mut pcmd = CommandBuilder::new(argv[0]);
+        pcmd.args(argv[1..].iter());
+        for (k, v) in env {
+            pcmd.env(k, v);
+        }
+        pcmd.env("TERM", "xterm-256color");
+        pcmd.env("COLORTERM", "truecolor");
+        let child = pair.slave.spawn_command(pcmd).context("login spawn")?;
+        // Le slave doit être fermé côté parent : sans ça le master ne
+        // voit jamais EOF à la mort du process (cf. term.rs).
+        drop(pair.slave);
+        let mut reader = pair.master.try_clone_reader().context("pty reader")?;
+        let writer = pair.master.take_writer().context("pty writer")?;
+        // Reader : octets → lignes complètes ('\n') dans le channel
+        // partagé. Le TUI repeint l'écran (CR/curseur) : les lignes
+        // sont sales mais strip_ansi + bornes de la supervise
+        // s'en chargent ; le token est capté sur le buffer continu.
+        std::thread::spawn(move || {
+            let mut buf: Vec<u8> = Vec::new();
+            let mut tmp = [0u8; 8192];
+            loop {
+                match reader.read(&mut tmp) {
+                    Ok(0) => break,
+                    Ok(n) => {
+                        buf.extend_from_slice(&tmp[..n]);
+                        while let Some(i) = buf.iter().position(|&b| b == b'\n') {
+                            let mut line: Vec<u8> = buf.drain(..=i).collect();
+                            line.pop(); // '\n' — le '\r' éventuel part au trim
+                            if tx
+                                .blocking_send(String::from_utf8_lossy(&line).into_owned())
+                                .is_err()
+                            {
+                                return;
+                            }
+                        }
+                        // Flux sans '\n' (dernier morceau) : borne
+                        // large — un TUI peut émettre des frames sans
+                        // retour ligne ; on vide pour ne pas gonfler.
+                        if buf.len() > 1024 * 1024 {
+                            buf.clear();
+                        }
+                    }
+                    Err(_) => break, // EIO = slave fermé (mort du process)
+                }
+            }
+            if !buf.is_empty() {
+                let _ = tx.blocking_send(String::from_utf8_lossy(&buf).into_owned());
+            }
+        });
+        Ok(Proc::Pty {
+            writer: Arc::new(std::sync::Mutex::new(Box::new(writer))),
+            child: Arc::new(std::sync::Mutex::new(child)),
+            master: std::sync::Mutex::new(Some(pair.master)),
+        })
     }
 
     /// Émet un event `auth_event` vers la connexion demandeuse.
@@ -787,36 +905,67 @@ impl AuthFlow {
     }
 
     /// Soumet une saisie au process (code OAuth / clé API). La valeur
-    /// n'est jamais loguée ni conservée — écriture directe stdin.
+    /// n'est jamais loguée ni conservée — écriture directe stdin/PTY.
     pub async fn feed(&self, input: &str) -> Result<()> {
-        let mut g = self.stdin.lock().await;
-        let Some(stdin) = g.as_mut() else {
-            anyhow::bail!("login process stdin closed");
-        };
-        stdin
-            .write_all(input.as_bytes())
-            .await
-            .context("write login stdin")?;
-        stdin.write_all(b"\n").await?;
-        stdin.flush().await?;
-        // `codex login --with-api-key` lit stdin jusqu'à EOF
-        // (read_to_string) : un saut de ligne ne suffit pas, il
-        // attendrait indéfiniment. On ferme stdin pour livrer EOF —
-        // le ChildStdin droppé émet la fermeture côté process.
-        // PasteCode garde stdin ouvert (le CLI peut re-demander).
-        if self.driver.mode == LoginMode::ApiKeyStdin {
-            g.take();
+        match &self.proc {
+            Proc::Pipe { stdin, .. } => {
+                let mut g = stdin.lock().await;
+                let Some(stdin) = g.as_mut() else {
+                    anyhow::bail!("login process stdin closed");
+                };
+                stdin
+                    .write_all(input.as_bytes())
+                    .await
+                    .context("write login stdin")?;
+                stdin.write_all(b"\n").await?;
+                stdin.flush().await?;
+                // `codex login --with-api-key` lit stdin jusqu'à EOF
+                // (read_to_string) : un saut de ligne ne suffit pas, il
+                // attendrait indéfiniment. On ferme stdin pour livrer EOF —
+                // le ChildStdin droppé émet la fermeture côté process.
+                // PasteCode garde stdin ouvert (le CLI peut re-demander).
+                if self.driver.mode == LoginMode::ApiKeyStdin {
+                    g.take();
+                }
+            }
+            Proc::Pty { writer, .. } => {
+                // Write std bloquant → spawn_blocking (un buffer PTY
+                // plein ne doit pas geler l'executor async).
+                let w = Arc::clone(writer);
+                let data = format!("{input}\n");
+                tokio::task::spawn_blocking(move || -> Result<()> {
+                    let mut g = w.lock().unwrap();
+                    g.write_all(data.as_bytes())
+                        .and_then(|_| g.flush())
+                        .context("write pty")
+                })
+                .await
+                .context("pty write join")??;
+            }
         }
         Ok(())
     }
 
+    /// Tue le process de login (pipes ou PTY) — les deux voies.
+    async fn kill_proc(&self) {
+        match &self.proc {
+            Proc::Pipe { child, .. } => {
+                let _ = child.lock().await.start_kill();
+            }
+            Proc::Pty { child, master, .. } => {
+                {
+                    let mut c = child.lock().unwrap();
+                    let _ = c.kill();
+                }
+                // Drop du master : EOF/SIGHUP côté process.
+                *master.lock().unwrap() = None;
+            }
+        }
+    }
+
     /// Annule le flux : tue le process, état `cancelled`.
     pub async fn cancel(&self) {
-        {
-            let mut c = self.child.lock().await;
-            let _ = c.start_kill();
-        }
-        self.stdin.lock().await.take();
+        self.kill_proc().await;
         self.set_state(FlowState::Cancelled);
         self.emit("state", json!({"state": "cancelled"}));
     }
@@ -860,7 +1009,7 @@ impl AuthFlow {
             "state",
             json!({"state": "failed", "detail": bound(&detail, 300)}),
         );
-        let _ = self.child.lock().await.start_kill();
+        self.kill_proc().await;
     }
 
     /// Boucle de supervision : consomme les lignes de sortie, pilote
@@ -886,9 +1035,15 @@ impl AuthFlow {
             // Mode SetupToken : le CLI imprime le token en clair sur
             // stdout — on le capture pour le token_sink et on le
             // masque partout où la ligne peut être affichée (events,
-            // tail, last_line). Jamais journalisé.
+            // tail, last_line). Jamais journalisé. La correspondance
+            // est CONTIGUË par ligne : le PTY large (500 cols) rend le
+            // wrap impossible pour un token ~100 car. ; un token
+            // réellement coupé N'EST PAS recousu — ce serait
+            // ambigu (le texte suivant peut STARTER par des caractères
+            // du charset) → pas de token → échec explicite, jamais un
+            // fragment persisté.
             if self.driver.mode == LoginMode::SetupToken {
-                if let Some(tok) = find_oauth_token(raw) {
+                if let Some(tok) = find_setup_token(raw) {
                     self.inner.lock().unwrap().setup_token = Some(tok);
                 }
             }
@@ -937,16 +1092,31 @@ impl AuthFlow {
                 }
             }
         }
-        // Sortie fermée : stdout+stderr épuisés — le process est mort
-        // ou sur le point de l'être. Attendre son statut puis valider.
-        let status = {
-            let mut c = self.child.lock().await;
-            match c.wait().await {
-                Ok(s) => s,
-                Err(e) => {
-                    self.finish_failed(format!("login wait: {e}")).await;
-                    return;
+        // Sortie fermée : stdout+stderr/PTY épuisés — le process est
+        // mort ou sur le point de l'être. Attendre son statut puis
+        // valider. PTY : wait() est bloquant → spawn_blocking.
+        let exit_ok = match &self.proc {
+            Proc::Pipe { child, .. } => {
+                let mut c = child.lock().await;
+                match c.wait().await {
+                    Ok(s) => s.success(),
+                    Err(e) => {
+                        self.finish_failed(format!("login wait: {e}")).await;
+                        return;
+                    }
                 }
+            }
+            Proc::Pty { child, .. } => {
+                let c = Arc::clone(child);
+                tokio::task::spawn_blocking(move || {
+                    c.lock()
+                        .unwrap()
+                        .wait()
+                        .map(|s| s.exit_code() == 0)
+                        .unwrap_or(false)
+                })
+                .await
+                .unwrap_or(false)
             }
         };
         if self.inner.lock().unwrap().state.is_terminal() {
@@ -957,7 +1127,7 @@ impl AuthFlow {
         // le fichier credentials n'est pas concerné par ce flux.
         if self.driver.mode == LoginMode::SetupToken {
             let token = self.inner.lock().unwrap().setup_token.clone();
-            match (status.success(), token) {
+            match (exit_ok, token) {
                 (true, Some(tok)) => {
                     if let Some(hook) = &self.token_sink {
                         if let Err(e) = hook(tok).await {
@@ -988,7 +1158,7 @@ impl AuthFlow {
             }
             return;
         }
-        let _ = status;
+        let _ = exit_ok;
         // Process terminé : la session a-t-elle été créée ? La sonde
         // de statut est la seule source de vérité (le code collé a pu
         // être refusé sans message clair).
@@ -1108,17 +1278,41 @@ fn sanitize_line(s: &str) -> String {
 /// voir passer en clair (sortie de `claude setup-token`).
 const OAUTH_TOKEN_PREFIX: &str = "sk-ant-";
 
-/// Extrait un jeton OAuth de la forme `sk-ant-<chars>` dans une ligne
-/// — borne 200 chars, alphabet `[A-Za-z0-9_-]`. `None` si absent ou
-/// trop court pour être un vrai jeton.
-fn find_oauth_token(line: &str) -> Option<String> {
-    let start = line.find(OAUTH_TOKEN_PREFIX)?;
-    let rest = &line[start..];
-    let end = rest
-        .find(|c: char| !(c.is_ascii_alphanumeric() || c == '-' || c == '_'))
-        .unwrap_or(rest.len());
-    let tok = &rest[..end];
-    (tok.len() >= OAUTH_TOKEN_PREFIX.len() + 10).then(|| tok.to_string())
+/// Longueur MINIMALE d'un setup-token capturé (~100 car. en réel) :
+/// en dessous, c'est un fragment (wrap, frame TUI tronquée, collage
+/// partiel) — on préfère un échec explicite à persister un secret
+/// invalide en annonçant « réparé ».
+const SETUP_TOKEN_MIN_LEN: usize = 64;
+
+/// Extrait le PLUS LONG jeton `sk-ant-…` d'une ligne : correspondance
+/// CONTIGUË de charset `[A-Za-z0-9_-]` — aucune traversée de frontière
+/// de ligne (un wrap TUI produirait un faux token recousu avec le
+/// texte suivant ; le PTY 500 cols rend ce cas impossible, et un
+/// token réellement fragmenté doit échouer, pas être persisté).
+fn find_setup_token(text: &str) -> Option<String> {
+    let bytes = text.as_bytes();
+    let mut best: Option<String> = None;
+    let mut off = 0usize;
+    while let Some(rel) = text[off..].find(OAUTH_TOKEN_PREFIX) {
+        let start = off + rel;
+        let mut j = start + OAUTH_TOKEN_PREFIX.len();
+        while j < bytes.len() {
+            let b = bytes[j];
+            if b.is_ascii_alphanumeric() || b == b'-' || b == b'_' {
+                j += 1;
+            } else {
+                break;
+            }
+        }
+        let cand = &text[start..j];
+        if cand.len() >= SETUP_TOKEN_MIN_LEN
+            && best.as_ref().map_or(true, |b| cand.len() > b.len())
+        {
+            best = Some(cand.to_string());
+        }
+        off = start + OAUTH_TOKEN_PREFIX.len();
+    }
+    best
 }
 
 /// Masque tout jeton `sk-ant-…` d'une ligne destinée à l'affichage

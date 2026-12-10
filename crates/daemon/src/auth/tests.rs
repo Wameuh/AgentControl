@@ -482,7 +482,10 @@ fn probe_status_reports_wiped() {
 /// par le sink et JAMAIS dans les events ni le snapshot.
 #[tokio::test]
 async fn flow_setup_token_captures_secret() {
-    let token = "sk-ant-oat01TESTTOKENabcdefghijklmnopqrstuvwxyz";
+    // Token réaliste (~100 car.) — le plancher de capture est 64 :
+    // un fragment hard-wrapé/tronqué ne doit JAMAIS être persisté.
+    let token = format!("sk-ant-oat01-{}", "Ab3_-xY9".repeat(12));
+    assert!(token.len() >= 64);
     let (mut driver, dir) = fake_driver(
         format!(
             "#!/bin/sh\n\
@@ -524,10 +527,91 @@ async fn flow_setup_token_captures_secret() {
     let evs = events.lock().unwrap();
     for (k, v) in evs.iter() {
         let blob = v.to_string();
-        assert!(!blob.contains(token), "token fuité dans l'event {k}: {blob}");
+        assert!(!blob.contains(&token), "token fuité dans l'event {k}: {blob}");
     }
     let snap = flow.snapshot();
-    assert!(!snap.to_string().contains(token), "token dans le snapshot");
+    assert!(!snap.to_string().contains(&token), "token dans le snapshot");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Token setup-token fragmenté sur DEUX lignes (wrap/troncature,
+/// #480 review) : AUCUNE correspondance contiguë ≥64 → pas de token
+/// capté → échec explicite. Recoudre les fragments serait ambigu
+/// (le texte suivant peut commencer par des caractères du charset)
+/// — jamais de fragment persisté.
+#[tokio::test]
+async fn flow_setup_token_split_lines_not_persisted() {
+    let half1 = "sk-ant-oat01-AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA";
+    let half2 = "BBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBB";
+    let (mut driver, dir) = fake_driver(
+        format!(
+            "#!/bin/sh\n\
+             echo 'visit: https://claude.ai/oauth/authorize?state=tok3'\n\
+             printf 'Paste code here if prompted > '\n\
+             read code\n\
+             echo 'generating…'\n\
+             echo '{half1}'\n\
+             echo '{half2}'\n\
+             echo 'done'\n"
+        ),
+        LoginMode::SetupToken,
+    );
+    driver.setup_argv = Some(&["setup-token"]);
+    let (sink, _events) = test_sink();
+    let got: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+    let g = Arc::clone(&got);
+    let token_sink: AuthTokenSink = Arc::new(move |tok: String| {
+        g.lock().unwrap().push(tok);
+        Box::pin(async { Ok(()) })
+            as std::pin::Pin<Box<dyn std::future::Future<Output = Result<()>> + Send>>
+    });
+    let flow = AuthFlow::start(
+        "a-test".into(),
+        "claude".into(),
+        driver,
+        HashMap::new(),
+        sink,
+        Arc::new(|| AuthStatus::LoggedOut),
+        Some(token_sink),
+    )
+    .unwrap();
+    wait_state(&flow, "awaiting_input").await;
+    flow.feed("auth-code-xyz").await.unwrap();
+    wait_state(&flow, "failed").await;
+    // Rien de persisté — ni fragment ni faux token recousu.
+    assert!(got.lock().unwrap().is_empty());
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Un fragment trop court (wrap + troncature) ne doit JAMAIS être
+/// persisté : le flux échoue explicitement.
+#[tokio::test]
+async fn flow_setup_token_fragment_rejected() {
+    let (mut driver, dir) = fake_driver(
+        "#!/bin/sh\n\
+         echo 'visit: https://claude.ai/oauth/authorize?state=tok4'\n\
+         printf 'Paste code here if prompted > '\n\
+         read code\n\
+         echo 'sk-ant-oat01-SHORT'\n\
+         echo 'done'\n"
+            .into(),
+        LoginMode::SetupToken,
+    );
+    driver.setup_argv = Some(&["setup-token"]);
+    let (sink, _events) = test_sink();
+    let flow = AuthFlow::start(
+        "a-test".into(),
+        "claude".into(),
+        driver,
+        HashMap::new(),
+        sink,
+        Arc::new(|| AuthStatus::LoggedOut),
+        None,
+    )
+    .unwrap();
+    wait_state(&flow, "awaiting_input").await;
+    flow.feed("auth-code-xyz").await.unwrap();
+    wait_state(&flow, "failed").await;
     let _ = std::fs::remove_dir_all(&dir);
 }
 

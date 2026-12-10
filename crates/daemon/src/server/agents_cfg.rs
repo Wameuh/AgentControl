@@ -469,6 +469,28 @@ fn serialize_commands<S: serde::Serializer>(
     }
 }
 
+/// Force config.toml en 0600 — appelé AVANT un persist() dont le
+/// contenu peut porter un secret (`*_TOKEN`/`*_KEY` env, #480) :
+/// persist() recopie les perms existantes dans config.toml.part, le
+/// fichier renommé hérite donc du mode restrictif sans fenêtre.
+/// No-op hors unix / fichier absent.
+fn config_0600(root: &Path) -> Result<()> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let path = root.join("config.toml");
+        if let Ok(meta) = std::fs::metadata(&path) {
+            let mut perms = meta.permissions();
+            if perms.mode() & 0o777 != 0o600 {
+                perms.set_mode(0o600);
+                std::fs::set_permissions(&path, perms).context("config.toml permissions")?;
+            }
+        }
+    }
+    let _ = root;
+    Ok(())
+}
+
 /// Réécrit `[agents.<id>]` pour chaque édit en UNE passe toml_edit +
 /// un seul write atomique — un patch multi-profils n'est jamais
 /// persisté à moitié. `agents_tbl` absent → créé ; présent non-table
@@ -753,6 +775,17 @@ impl Daemon {
             }));
         }
         let edits = apply_edits(&agents, &params)?;
+        // Une section réécrite peut contenir un secret env
+        // (`*_TOKEN`/`*_KEY`…, #480) — config.toml passe 0600 AVANT
+        // persist() pour que config.toml.part hérite du mode
+        // restrictif (pas de fenêtre 0644 avec le secret en clair).
+        if edits.iter().any(|(_, p)| {
+            p.env
+                .iter()
+                .any(|(k, v)| !v.is_empty() && proto::env_key_is_secret(k))
+        }) {
+            config_0600(&self.root)?;
+        }
         persist(&self.root, &edits)?;
         for (id, p) in edits {
             agents.insert(id, p);
@@ -796,19 +829,7 @@ impl Daemon {
         // persist() recopie les perms existantes dans config.toml.part,
         // donc le fichier renommé hérite déjà du mode restrictif —
         // pas de fenêtre où le token serait lisible en 0644.
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            let path = self.root.join("config.toml");
-            if let Ok(meta) = std::fs::metadata(&path) {
-                let mut perms = meta.permissions();
-                if perms.mode() & 0o777 != 0o600 {
-                    perms.set_mode(0o600);
-                    std::fs::set_permissions(&path, perms)
-                        .context("config.toml permissions")?;
-                }
-            }
-        }
+        config_0600(&self.root)?;
         persist(&self.root, &[(agent.to_string(), p.clone())])?;
         // Hot-apply : la map vivante reflète la config persistée —
         // sinon un spawn entre le persist et le prochain reload
