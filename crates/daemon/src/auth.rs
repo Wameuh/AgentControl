@@ -792,9 +792,12 @@ fn sanitize_line(s: &str) -> String {
 const OAUTH_TOKEN_PREFIX: &str = "sk-ant-";
 
 /// Préfixe des SETUP-TOKENS (`sk-ant-oat01-…`) — la capture exige
-/// cette forme : un autre `sk-ant-…` imprimé par mégarde ne doit
-/// pas être persisté comme CLAUDE_CODE_OAUTH_TOKEN.
-const SETUP_TOKEN_PREFIX: &str = "sk-ant-oat";
+/// cette forme exacte : un autre `sk-ant-…` imprimé par mégarde
+/// (clé API, autre version de jeton) ne doit pas être persisté
+/// comme CLAUDE_CODE_OAUTH_TOKEN. Forme fail-closed : si Anthropic
+/// change le suffixe de version, la capture échoue explicitement
+/// plutôt que de persister un fragment/mauvaise clé.
+const SETUP_TOKEN_PREFIX: &str = "sk-ant-oat01-";
 
 /// Longueur MINIMALE d'un setup-token capturé (~108 car. en réel,
 /// plancher à 100) : en dessous, c'est un fragment — wrap TUI,

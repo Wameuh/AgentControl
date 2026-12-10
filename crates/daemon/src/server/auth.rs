@@ -125,28 +125,27 @@ impl Daemon {
         Ok(v)
     }
 
-    /// `risk` de auth_agent_status (#480 §4) : "refresh_race" quand le
-    /// profil s'appuie sur le fichier credentials OAuth (pas de
-    /// CLAUDE_CODE_OAUTH_TOKEN dans son env) et que ≥2 sessions
-    /// vivantes partagent le même répertoire de credentials claude —
-    /// chaque refresh concurrent peut vider le fichier des autres.
-    /// None sinon (token env posé, une seule session, autre driver).
+    /// `risk` de auth_agent_status (#480 §4) : "refresh_race" quand
+    /// ≥2 sessions VIVANTES et VULNÉRABLES partagent le même
+    /// répertoire de credentials claude — chaque refresh concurrent
+    /// peut vider le fichier des autres. « Vulnérable » = le process
+    /// a été spawné SANS CLAUDE_CODE_OAUTH_TOKEN (flag
+    /// `Session::oauth_token_env` — l'env du spawn, pas le profil
+    /// courant) : une session lancée avant la pose du token reste
+    /// comptée jusqu'à son respawn, même si le profil l'a déjà
+    /// reçue (sinon le risque disparaîtrait alors que les process
+    /// file-based existent toujours — review #550). Calculé aussi
+    /// sur `wiped` : c'est précisément le moment où l'explication de
+    /// la race et l'aiguillage setup-token servent. None sinon
+    /// (sessions toutes tokenisées, une seule vulnérable, autre
+    /// driver).
     async fn auth_race_risk(
         &self,
         driver: &crate::auth::AuthDriver,
         env: &HashMap<String, String>,
         status: &AuthStatus,
     ) -> Option<&'static str> {
-        if driver.tool != "claude" || *status != AuthStatus::LoggedIn {
-            return None;
-        }
-        // CLAUDE_CODE_OAUTH_TOKEN posé → plus de refresh fichier,
-        // plus de race possible.
-        if env
-            .get("CLAUDE_CODE_OAUTH_TOKEN")
-            .map(|v| !v.trim().is_empty())
-            .unwrap_or(false)
-        {
+        if driver.tool != "claude" || !matches!(status, AuthStatus::LoggedIn | AuthStatus::Wiped) {
             return None;
         }
         let dir = crate::auth::claude_config_dir(env)?;

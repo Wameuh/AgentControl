@@ -1898,14 +1898,28 @@ for line in sys.stdin:
 
 /// #480 review : `persist_agent_oauth_token` écrit le token en
 /// `[agents.<id>.env]` de config.toml — section TOML correcte,
-/// fichier passé 0600 AVANT l'écriture, profil hot-appliqué.
+/// fichier sorti en 0600 même si l'original était 0644, profil
+/// hot-appliqué.
 #[tokio::test]
 async fn persist_agent_oauth_token_env_0600() {
     let d = daemon_test("oauthtok").await;
-    let mut profile = advisor_profile(&[]);
-    profile.name = "claudetok".into();
-    profile.commands = vec![vec!["claude".into()]];
-    d.agents.write().await.insert("claudetok".into(), profile);
+    // Le profil doit vivre dans config.toml : persist_agent_oauth_
+    // token recharge les profils avant de poser le token — un profil
+    // inséré à la main dans la map serait écrasé par le reload.
+    // Pire cas review #550 : le fichier est en 0644 (writer
+    // concurrent) — le 0600 doit être forcé DANS la section
+    // critique d'écriture (sur le contenu), pas sur l'ancien inode.
+    let cfg = d.root.join("config.toml");
+    std::fs::write(
+        &cfg,
+        "[agents.claudetok]\nname = \"claudetok\"\ncommand = [\"claude\"]\n",
+    )
+    .unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&cfg, std::fs::Permissions::from_mode(0o644)).unwrap();
+    }
     d.persist_agent_oauth_token("claudetok", "sk-ant-oat01-TOK".into())
         .await
         .unwrap();
@@ -1942,10 +1956,18 @@ async fn persist_agent_oauth_token_env_0600() {
 #[tokio::test]
 async fn persist_token_vs_params_set_no_lost_update() {
     let d = daemon_test("tokrace").await;
-    let mut profile = advisor_profile(&[]);
-    profile.name = "claude".into();
-    profile.commands = vec![vec!["claude".into()]];
-    d.agents.write().await.insert("claude".into(), profile);
+    // Profil déclaré dans config.toml : persist_agent_oauth_token
+    // recharge les profils avant de poser le token — un profil
+    // inséré à la main dans la map serait écrasé par le reload.
+    std::fs::write(
+        d.root.join("config.toml"),
+        "[agents.claude]\nname = \"claude\"\ncommand = [\"claude\"]\n",
+    )
+    .unwrap();
+    // h_agents_params_set travaille sur la map vivante sans reload :
+    // peupler une première fois (persist_agent_oauth_token recharge
+    // lui-même à chaque appel).
+    d.reload_agent_profiles().await;
     for i in 0..10 {
         let token = format!("sk-ant-oat01-T{i:02}-PAD");
         let mut params = HashMap::new();

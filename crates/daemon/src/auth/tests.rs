@@ -726,6 +726,14 @@ fn setup_token_fragment_and_wrong_prefix_rejected() {
     // Une clé sk-ant-… qui n'est pas un setup-token n'est jamais captée.
     let other = format!("sk-ant-api03-{}", "z".repeat(120));
     assert!(find_setup_token(&other).is_none());
+    // Le préfixe exige la forme `sk-ant-oat01-` : une autre version
+    // de jeton (`oat99`, `oat-`) n'est pas persistée (review #550).
+    for bad in [
+        format!("sk-ant-oat99-{}", "y".repeat(120)),
+        format!("sk-ant-oat-{}", "y".repeat(120)),
+    ] {
+        assert!(find_setup_token(&bad).is_none(), "{bad}");
+    }
 }
 
 /// `refresh_expires_at` : les CLI actuels émettent `loginExpiresAt`

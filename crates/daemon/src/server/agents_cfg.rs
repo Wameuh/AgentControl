@@ -388,8 +388,12 @@ pub(crate) fn apply_edits(
         if let Some((id, name)) = split_env_param(key) {
             let v = raw.trim();
             let p = profile_edit(agents, &mut edits, id)?;
-            if v == proto::PARAM_SECRET_MASK {
-                continue; // masque renvoyé tel quel = conserver
+            // Masque renvoyé tel quel = conserver ; secret + vide =
+            // conserver aussi (le formulaire ne sait pas exprimer la
+            // suppression d'un secret — « empty keeps it », review
+            // #550). Un non-secret vide supprime, lui.
+            if v == proto::PARAM_SECRET_MASK || (v.is_empty() && proto::env_key_is_secret(name)) {
+                continue;
             }
             if v.is_empty() {
                 p.env.remove(name);
@@ -472,32 +476,14 @@ fn serialize_commands<S: serde::Serializer>(
     }
 }
 
-/// Force config.toml en 0600 — appelé AVANT un persist() dont le
-/// contenu peut porter un secret (`*_TOKEN`/`*_KEY` env, #480) :
-/// persist() recopie les perms existantes dans config.toml.part, le
-/// fichier renommé hérite donc du mode restrictif sans fenêtre.
-/// No-op hors unix / fichier absent.
-fn config_0600(root: &Path) -> Result<()> {
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        let path = root.join("config.toml");
-        if let Ok(meta) = std::fs::metadata(&path) {
-            let mut perms = meta.permissions();
-            if perms.mode() & 0o777 != 0o600 {
-                perms.set_mode(0o600);
-                std::fs::set_permissions(&path, perms).context("config.toml permissions")?;
-            }
-        }
-    }
-    let _ = root;
-    Ok(())
-}
-
 /// Réécrit `[agents.<id>]` pour chaque édit en UNE passe toml_edit +
 /// un seul write atomique — un patch multi-profils n'est jamais
 /// persisté à moitié. `agents_tbl` absent → créé ; présent non-table
-/// → erreur (jamais d'écrasement aveugle).
+/// → erreur (jamais d'écrasement aveugle). Une section réécrite
+/// contenant un env secret (`*_TOKEN`/`*_KEY`…) force les perms du
+/// .part à 0600 SOUS config_lock, sur le contenu — un chmod
+/// d'avant-verrou porterait sur un inode qu'un writer concurrent
+/// peut remplacer entre-temps (review #550).
 pub(crate) fn persist(root: &Path, edits: &[(String, AgentProfile)]) -> Result<()> {
     // Read-modify-write entier sous le verrou commun config.toml —
     // les writers `[backlog_orchestrator]` et `[agents.*]` partagent
@@ -519,6 +505,24 @@ pub(crate) fn persist(root: &Path, edits: &[(String, AgentProfile)]) -> Result<(
     let agents_tbl = doc["agents"]
         .as_table_mut()
         .context("config.toml « agents » key is not a table")?;
+    // Une section réécrite peut porter un secret env
+    // (`*_TOKEN`/`*_KEY`…, #480) : les perms du .part sont décidées
+    // ICI, sous config_lock et sur le contenu — pas sur un chmod
+    // d'avant-verrou qui porterait sur un inode déjà remplacé par
+    // un writer concurrent (review #550). Sans secret : on recopie
+    // les perms de l'original comme avant.
+    let has_secret = edits.iter().any(|(_, p)| {
+        p.env
+            .iter()
+            .any(|(k, v)| !v.is_empty() && proto::env_key_is_secret(k))
+    });
+    #[cfg(unix)]
+    let perms = if has_secret {
+        use std::os::unix::fs::PermissionsExt;
+        Some(std::fs::Permissions::from_mode(0o600))
+    } else {
+        perms
+    };
     for (id, p) in edits {
         let view = AgentToml {
             name: &p.name,
@@ -778,17 +782,10 @@ impl Daemon {
             }));
         }
         let edits = apply_edits(&agents, &params)?;
-        // Une section réécrite peut contenir un secret env
-        // (`*_TOKEN`/`*_KEY`…, #480) — config.toml passe 0600 AVANT
-        // persist() pour que config.toml.part hérite du mode
-        // restrictif (pas de fenêtre 0644 avec le secret en clair).
-        if edits.iter().any(|(_, p)| {
-            p.env
-                .iter()
-                .any(|(k, v)| !v.is_empty() && proto::env_key_is_secret(k))
-        }) {
-            config_0600(&self.root)?;
-        }
+        // persist() force 0600 sous config_lock quand une section
+        // réécrite porte un env secret (`*_TOKEN`/`*_KEY`…, #480) —
+        // la décision se prend sur le contenu dans la section
+        // critique, pas sur un chmod d'avant-verrou (review #550).
         persist(&self.root, &edits)?;
         for (id, p) in edits {
             agents.insert(id, p);
@@ -832,11 +829,9 @@ impl Daemon {
         // Persisté en [agents.<id>] → provenance config (comme une
         // édition du composant agents).
         p.via = super::AgentVia::Config;
-        // config.toml contiendra un secret → 0600 AVANT l'écriture :
-        // persist() recopie les perms existantes dans config.toml.part,
-        // donc le fichier renommé hérite déjà du mode restrictif —
-        // pas de fenêtre où le token serait lisible en 0644.
-        config_0600(&self.root)?;
+        // persist() force 0600 sous config_lock : le token est un
+        // secret env → config.toml ressortira en 0600 sans fenêtre
+        // 0644 (review #550).
         persist(&self.root, &[(agent.to_string(), p.clone())])?;
         // Hot-apply dans la même section critique : la map vivante
         // reflète la config persistée — sinon un spawn entre le
