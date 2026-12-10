@@ -646,3 +646,82 @@ async fn flow_setup_token_without_token_fails() {
     wait_state(&flow, "failed").await;
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+/// `claude setup-token` est un TUI Ink en raw mode : Entrée = '\r',
+/// un '\n' collé au burst du collage est absorbé comme de la suite
+/// du paste (#480 review round 3). Ce fake python passe le tty en
+/// raw et n'accepte la soumission QUE sur '\r' — un feed qui
+/// écrirait "code\n" en une seule écriture resterait bloqué (le
+/// '\n' entre dans le champ au lieu de soumettre) et le test
+/// échouerait au deadline.
+#[tokio::test]
+async fn flow_setup_token_pty_requires_cr_submit() {
+    let token = format!("sk-ant-oat01-{}", "Qz8_-wX2".repeat(12));
+    let (mut driver, dir) = fake_driver(
+        format!(
+            "#!/usr/bin/env python3
+import os, sys, tty
+tty.setraw(0)
+sys.stdout.write('visit: https://claude.ai/oauth/authorize?state=raw1\\n')
+sys.stdout.write('Paste code here if prompted > ')
+sys.stdout.flush()
+code = b''
+while True:
+    ch = os.read(0, 1)
+    if not ch or ch == b'\\r':
+        break
+    code += ch
+sys.stdout.write('\\ncode=%r\\n' % code)
+sys.stdout.write('generating token…\\n')
+sys.stdout.write('{token}\\n')
+sys.stdout.write('Setup token generated successfully\\n')
+sys.stdout.flush()
+"
+        ),
+        LoginMode::SetupToken,
+    );
+    driver.setup_argv = Some(&["setup-token"]);
+    let (sink, _events) = test_sink();
+    let got: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+    let g = Arc::clone(&got);
+    let token_sink: AuthTokenSink = Arc::new(move |tok: String| {
+        g.lock().unwrap().push(tok);
+        Box::pin(async { Ok(()) })
+            as std::pin::Pin<Box<dyn std::future::Future<Output = Result<()>> + Send>>
+    });
+    let flow = AuthFlow::start(
+        "a-test".into(),
+        "claude".into(),
+        driver,
+        HashMap::new(),
+        sink,
+        Arc::new(|| AuthStatus::LoggedOut),
+        Some(token_sink),
+    )
+    .unwrap();
+    wait_state(&flow, "awaiting_input").await;
+    flow.feed("auth-code-xyz").await.unwrap();
+    wait_state(&flow, "done").await;
+    assert_eq!(got.lock().unwrap().as_slice(), &[token.to_string()]);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// `refresh_expires_at` : les CLI actuels émettent `loginExpiresAt`
+/// (clé documentée) en plus des variantes `*refresh*expir*` — les
+/// deux doivent être reconnues (#480 review round 3).
+#[test]
+fn refresh_expires_at_loginexpiresat() {
+    let v = serde_json::json!({
+        "loggedIn": true,
+        "loginExpiresAt": "2030-06-01T00:00:00Z"
+    });
+    let t = refresh_token_expiry(&v).expect("loginExpiresAt non lu");
+    assert_eq!(t, chrono::DateTime::parse_from_rfc3339("2030-06-01T00:00:00Z").unwrap().timestamp());
+    // Imbriqué + variante refresh historique : la plus proche gagne.
+    let v2 = serde_json::json!({
+        "oauth": { "refreshTokenExpiresAt": 4_102_444_800i64 }
+    });
+    assert_eq!(refresh_token_expiry(&v2), Some(4_102_444_800));
+    let v3 = serde_json::json!({ "oauth": { "expiresAt": 123 } });
+    assert_eq!(refresh_token_expiry(&v3), None);
+}

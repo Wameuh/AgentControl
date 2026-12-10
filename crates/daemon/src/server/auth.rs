@@ -157,10 +157,12 @@ impl Daemon {
         let mut n = 0usize;
         for s in sessions.values() {
             let meta = s.meta.lock().unwrap();
-            // Process agent vivant : running/waiting_input/idle —
-            // asleep = libéré (plus de jeton en mémoire), dead/error/
-            // interrupted = plus de process à rafraîchir.
-            if !matches!(meta.state.as_str(), "running" | "waiting_input" | "idle") {
+            // Process agent vivant = credentials chargés en mémoire
+            // et refreshs possibles : tous les états sauf ceux sans
+            // process (asleep = endormi/tué, dead/error/interrupted).
+            // « working » est l'état nominal d'un tour en cours —
+            // l'omettre manquerait le cas principal de la race.
+            if !session_agent_alive(&meta.state) {
                 continue;
             }
             let Some(p) = agents.get(&meta.agent) else {
@@ -539,9 +541,46 @@ fn profile_env_map(raw: HashMap<String, String>) -> HashMap<String, String> {
         .collect()
 }
 
+/// Vrai si l'état de session correspond à un process agent vivant
+/// (credentials chargés en mémoire, refreshs possibles) — utilisé par
+/// la détection du risque de race de refresh sur `.credentials.json`.
+/// Les états sans process (asleep = endormi, dead/error/interrupted)
+/// sont exclus ; « working »/« running »/« idle »/« starting »/
+/// « spawning »/« compacting »/« waiting_input » comptent tous : un
+/// process idle détient encore ses jetons et peut rafraîchir.
+fn session_agent_alive(state: &str) -> bool {
+    !matches!(state, "asleep" | "dead" | "error" | "interrupted" | "done" | "finished")
+}
+
 /// Instruction de repli générique quand aucun driver ne correspond.
 fn manual_hint(agent: &str) -> String {
     format!(
         "aucun pilotage d'auth connu pour « {agent} » — ouvrez le terminal intégré de la session et lancez la commande de login du CLI"
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::session_agent_alive;
+
+    /// États avec process agent vivant (credentials en mémoire,
+    /// refreshs possibles) vs états sans process — la détection du
+    /// risque de race de refresh ne doit compter que les vivants.
+    #[test]
+    fn agent_alive_states() {
+        for s in [
+            "starting",
+            "spawning",
+            "running",
+            "working",
+            "waiting_input",
+            "idle",
+            "compacting",
+        ] {
+            assert!(session_agent_alive(s), "{s} devrait être vivant");
+        }
+        for s in ["asleep", "dead", "error", "interrupted"] {
+            assert!(!session_agent_alive(s), "{s} ne devrait pas être vivant");
+        }
+    }
 }

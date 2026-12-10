@@ -463,9 +463,10 @@ pub fn claude_credentials_wiped(env: &HashMap<String, String>) -> bool {
 
 /// Échéance du refresh token OAuth dans le JSON `auth status` :
 /// recherche récursive (profondeur ≤3) d'une clé contenant « refresh »
-/// ET « expir » (refreshTokenExpiresAt, refreshExpiresAt…). Valeur
-/// acceptée : RFC3339, entier unix (s ou ms) ou chaîne numérique.
-/// La plus proche échéance gagne ; illisible → ignorée.
+/// ET « expir » (refreshTokenExpiresAt, refreshExpiresAt…) ou de la
+/// clé documentée `loginExpiresAt` émise par les CLI actuels.
+/// Valeur acceptée : RFC3339, entier unix (s ou ms) ou chaîne
+/// numérique. La plus proche échéance gagne ; illisible → ignorée.
 fn refresh_token_expiry(v: &Value) -> Option<i64> {
     fn walk(v: &Value, depth: u8, best: &mut Option<i64>) {
         if depth > 3 {
@@ -475,7 +476,9 @@ fn refresh_token_expiry(v: &Value) -> Option<i64> {
             Value::Object(m) => {
                 for (k, val) in m {
                     let kl = k.to_ascii_lowercase();
-                    if kl.contains("refresh") && kl.contains("expir") {
+                    let expiry_key = (kl.contains("refresh") && kl.contains("expir"))
+                        || kl == "loginexpiresat";
+                    if expiry_key {
                         if let Some(t) = parse_expiry_value(val) {
                             *best = Some(best.map_or(t, |b: i64| b.min(t)));
                         }
@@ -932,12 +935,22 @@ impl AuthFlow {
                 // Write std bloquant → spawn_blocking (un buffer PTY
                 // plein ne doit pas geler l'executor async).
                 let w = Arc::clone(writer);
-                let data = format!("{input}\n");
+                let data = input.as_bytes().to_vec();
                 tokio::task::spawn_blocking(move || -> Result<()> {
                     let mut g = w.lock().unwrap();
-                    g.write_all(data.as_bytes())
+                    // Ink en raw mode : Entrée = '\r' — un '\n' collé
+                    // au burst du collage est absorbé comme de la
+                    // suite du paste, le code reste dans le champ.
+                    // On écrit le texte, on laisse le TUI encaisser le
+                    // paste (~200 ms, convention tui.rs), puis '\r'
+                    // SEUL dans un write séparé.
+                    g.write_all(&data)
                         .and_then(|_| g.flush())
-                        .context("write pty")
+                        .context("write pty")?;
+                    std::thread::sleep(Duration::from_millis(200));
+                    g.write_all(b"\r")
+                        .and_then(|_| g.flush())
+                        .context("write pty enter")
                 })
                 .await
                 .context("pty write join")??;
