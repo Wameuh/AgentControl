@@ -100,7 +100,12 @@ ok(noReason.length === 0, "chaque exception a une raison documentée");
 
 // Les méthodes que le frontend appelle réellement via `call`/`callBg`
 // doivent être couvertes — attrape un trou même si la méthode n'est
-// pas (encore) dans RPC_METHODS côté parsé.
+// pas (encore) dans RPC_METHODS côté parsé. Les wrappers RPC
+// (call/callBg/connOp/callInner) ne portent QUE des méthodes du
+// protocole : un littéral hors RPC_METHODS est une typo qui
+// échouerait au runtime — détectée ici.
+// call<T>("…") / callBg<T>("…") : les génériques sont fréquents
+// (call sites de usage_stats, backlog_metrics, queue_get…).
 const srcFiles = [];
 const walk = (dir) => {
   for (const e of readdirSync(dir, { withFileTypes: true })) {
@@ -113,12 +118,19 @@ walk(`${root}client/src`);
 const frontendCalls = new Set();
 for (const f of srcFiles) {
   const t = readFileSync(f, "utf8");
-  for (const m of t.matchAll(/(?:call|callBg|connOp)\w*\(\s*"([a-z_0-9]+)"/g))
+  for (const m of t.matchAll(
+    /(?:call|callBg|connOp|callInner)\w*(?:<[^()]*>)?\(\s*"([a-z_0-9]+)"/g,
+  ))
     frontendCalls.add(m[1]);
   // call(`component_${action}`) — actions start/stop/restart.
   if (/`component_\$\{/.test(t))
     for (const a of ["start", "stop", "restart"]) frontendCalls.add(`component_${a}`);
 }
+const notRpc = [...frontendCalls].filter((m) => !methodSet.has(m));
+ok(
+  notRpc.length === 0,
+  `tout appel frontend vise une RPC connue${notRpc.length ? ` — inconnues: ${notRpc.join(", ")}` : ""}`,
+);
 const uncovered = [...frontendCalls].filter(
   (m) => methodSet.has(m) && !arms.has(m) && !(m in EXCEPTIONS),
 );

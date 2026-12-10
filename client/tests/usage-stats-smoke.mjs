@@ -5,7 +5,9 @@
 //      est authoritative sur les builds ≥ #459) ;
 //   3) capability annoncée (flag legacy) mais RPC « unknown variant »
 //      → bascule en incapacité, jamais l'erreur brute ;
-//   4) `methods` incluant usage_stats + réponse → jours rendus.
+//   4) `methods` incluant usage_stats + réponse → jours rendus ;
+//   5) erreur locale « client dispatch » → PAS de note « trop ancien »
+//      (trou du bridge Tauri, pas un refus du démon — #478).
 // Usage : node tests/usage-stats-smoke.mjs   (après npm run build)
 import puppeteer from "puppeteer-core";
 import { existsSync, readFileSync, readdirSync } from "node:fs";
