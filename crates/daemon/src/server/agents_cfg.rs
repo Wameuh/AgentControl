@@ -334,7 +334,10 @@ pub(crate) fn params_values(agents: &HashMap<String, AgentProfile>) -> HashMap<S
         // La commande affichée/éditée = celle qui tournerait
         // (premier candidat résolu, sinon le premier) — les
         // fallbacks restent un réglage config.toml-only.
-        out.insert(id.clone(), super::misc::effective_command(&p.commands).join(","));
+        out.insert(
+            id.clone(),
+            super::misc::effective_command(&p.commands).join(","),
+        );
         for (k, v) in &p.env {
             out.insert(
                 env_param_key(id, k),
@@ -810,18 +813,13 @@ impl Daemon {
     /// 0600 : le fichier porte désormais un secret en clair).
     /// Hot-apply immédiat : les prochains spawns voient le token sans
     /// attendre le re-scan périodique.
-    pub(crate) async fn persist_agent_oauth_token(
-        &self,
-        agent: &str,
-        token: String,
-    ) -> Result<()> {
+    pub(crate) async fn persist_agent_oauth_token(&self, agent: &str, token: String) -> Result<()> {
         let profile = self
             .agent_profile(agent)
             .await
             .ok_or_else(|| anyhow::anyhow!("unknown agent: {agent}"))?;
         let mut p = profile.clone();
-        p.env
-            .insert("CLAUDE_CODE_OAUTH_TOKEN".to_string(), token);
+        p.env.insert("CLAUDE_CODE_OAUTH_TOKEN".to_string(), token);
         // Persisté en [agents.<id>] → provenance config (comme une
         // édition du composant agents).
         p.via = super::AgentVia::Config;
@@ -1057,9 +1055,12 @@ mod tests {
     fn env_params_masquent_les_secrets() {
         let mut agents = HashMap::new();
         let mut p = profile(&["acp-claude"]);
-        p.env.insert("CLAUDE_CODE_OAUTH_TOKEN".into(), "sk-ant-oat-secret".into());
-        p.env.insert("ANTHROPIC_API_KEY".into(), "sk-ant-api".into());
-        p.env.insert("CLAUDE_CONFIG_DIR".into(), "/tmp/claude".into());
+        p.env
+            .insert("CLAUDE_CODE_OAUTH_TOKEN".into(), "sk-ant-oat-secret".into());
+        p.env
+            .insert("ANTHROPIC_API_KEY".into(), "sk-ant-api".into());
+        p.env
+            .insert("CLAUDE_CONFIG_DIR".into(), "/tmp/claude".into());
         agents.insert("claude".to_string(), p);
         let schema = params_schema(&agents);
         let by_key: HashMap<_, _> = schema.iter().map(|s| (s.key.as_str(), s)).collect();
@@ -1106,7 +1107,10 @@ mod tests {
         let (id, p) = &edits[0];
         assert_eq!(id, "claude");
         // Commande ET env dans le même edit.
-        assert_eq!(p.commands, vec![vec!["agent".to_string(), "acp".to_string()]]);
+        assert_eq!(
+            p.commands,
+            vec![vec!["agent".to_string(), "acp".to_string()]]
+        );
         assert_eq!(p.env.get("NEW_VAR").map(String::as_str), Some("new"));
         assert_eq!(p.env.get("KEEP_ME").map(String::as_str), Some("v1b"));
         assert!(!p.env.contains_key("DROP_ME"));

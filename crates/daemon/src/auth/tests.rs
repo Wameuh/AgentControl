@@ -426,10 +426,7 @@ fn credentials_wiped_detects_blanked_tokens() {
 #[test]
 fn credentials_wiped_rejects_other_states() {
     // Fichier absent → pas de wipe.
-    let dir = std::env::temp_dir().join(format!(
-        "ac-creds-none-{}",
-        std::process::id()
-    ));
+    let dir = std::env::temp_dir().join(format!("ac-creds-none-{}", std::process::id()));
     let mut env = HashMap::new();
     env.insert("CLAUDE_CONFIG_DIR".to_string(), dir.display().to_string());
     assert!(!claude_credentials_wiped(&env));
@@ -441,9 +438,8 @@ fn credentials_wiped_rejects_other_states() {
     assert!(!claude_credentials_wiped(&env));
     let _ = std::fs::remove_dir_all(&d1);
     // Tokens vides mais AUCUNE métadonnée → fichier vide = jamais loggé.
-    let (env, d2) = creds_env(
-        r#"{"claudeAiOauth":{"accessToken":"","refreshToken":"","expiresAt":0}}"#,
-    );
+    let (env, d2) =
+        creds_env(r#"{"claudeAiOauth":{"accessToken":"","refreshToken":"","expiresAt":0}}"#);
     assert!(!claude_credentials_wiped(&env));
     // Structure sans claudeAiOauth → pas un fichier de credentials.
     let (env, d3) = creds_env(r#"{"other":true}"#);
@@ -472,7 +468,10 @@ fn probe_status_reports_wiped() {
         "CLAUDE_CONFIG_DIR".to_string(),
         dir.join("no-creds").display().to_string(),
     );
-    assert_eq!(probe_status_full(&driver, &env2).status, AuthStatus::LoggedOut);
+    assert_eq!(
+        probe_status_full(&driver, &env2).status,
+        AuthStatus::LoggedOut
+    );
     let _ = std::fs::remove_dir_all(&dir);
     let _ = std::fs::remove_dir_all(&cdir);
 }
@@ -527,7 +526,10 @@ async fn flow_setup_token_captures_secret() {
     let evs = events.lock().unwrap();
     for (k, v) in evs.iter() {
         let blob = v.to_string();
-        assert!(!blob.contains(&token), "token fuité dans l'event {k}: {blob}");
+        assert!(
+            !blob.contains(&token),
+            "token fuité dans l'event {k}: {blob}"
+        );
     }
     let snap = flow.snapshot();
     assert!(!snap.to_string().contains(&token), "token dans le snapshot");
@@ -716,7 +718,12 @@ fn refresh_expires_at_loginexpiresat() {
         "loginExpiresAt": "2030-06-01T00:00:00Z"
     });
     let t = refresh_token_expiry(&v).expect("loginExpiresAt non lu");
-    assert_eq!(t, chrono::DateTime::parse_from_rfc3339("2030-06-01T00:00:00Z").unwrap().timestamp());
+    assert_eq!(
+        t,
+        chrono::DateTime::parse_from_rfc3339("2030-06-01T00:00:00Z")
+            .unwrap()
+            .timestamp()
+    );
     // Imbriqué + variante refresh historique : la plus proche gagne.
     let v2 = serde_json::json!({
         "oauth": { "refreshTokenExpiresAt": 4_102_444_800i64 }

@@ -407,14 +407,12 @@ pub fn claude_credentials_wiped(env: &HashMap<String, String>) -> bool {
     let path = dir.join(".credentials.json");
     // Lecture bornée : un fichier corrompu énorme ne doit pas être
     // aspiré en mémoire pour une sonde de statut.
-    let text = std::fs::File::open(&path)
-        .ok()
-        .and_then(|f| {
-            use std::io::Read;
-            let mut buf = String::new();
-            f.take(256 * 1024).read_to_string(&mut buf).ok()?;
-            Some(buf)
-        });
+    let text = std::fs::File::open(&path).ok().and_then(|f| {
+        use std::io::Read;
+        let mut buf = String::new();
+        f.take(256 * 1024).read_to_string(&mut buf).ok()?;
+        Some(buf)
+    });
     let Some(text) = text else { return false };
     let Ok(v) = serde_json::from_str::<Value>(&text) else {
         return false;
@@ -422,7 +420,9 @@ pub fn claude_credentials_wiped(env: &HashMap<String, String>) -> bool {
     // Les credentials OAuth vivent sous `claudeAiOauth` ; à défaut on
     // regarde la racine (certaines versions aplatissent).
     let o = v.get("claudeAiOauth").unwrap_or(&v);
-    let Some(obj) = o.as_object() else { return false };
+    let Some(obj) = o.as_object() else {
+        return false;
+    };
     // Un objet sans AUCUNE des trois clés n'est pas un fichier de
     // credentials → pas un wipe.
     if !obj.contains_key("accessToken") && !obj.contains_key("refreshToken") {
@@ -476,8 +476,8 @@ fn refresh_token_expiry(v: &Value) -> Option<i64> {
             Value::Object(m) => {
                 for (k, val) in m {
                     let kl = k.to_ascii_lowercase();
-                    let expiry_key = (kl.contains("refresh") && kl.contains("expir"))
-                        || kl == "loginexpiresat";
+                    let expiry_key =
+                        (kl.contains("refresh") && kl.contains("expir")) || kl == "loginexpiresat";
                     if expiry_key {
                         if let Some(t) = parse_expiry_value(val) {
                             *best = Some(best.map_or(t, |b: i64| b.min(t)));
@@ -1144,7 +1144,8 @@ impl AuthFlow {
                 (true, Some(tok)) => {
                     if let Some(hook) = &self.token_sink {
                         if let Err(e) = hook(tok).await {
-                            self.finish_failed(format!("token save failed: {e:#}")).await;
+                            self.finish_failed(format!("token save failed: {e:#}"))
+                                .await;
                             return;
                         }
                     }
@@ -1318,8 +1319,7 @@ fn find_setup_token(text: &str) -> Option<String> {
             }
         }
         let cand = &text[start..j];
-        if cand.len() >= SETUP_TOKEN_MIN_LEN
-            && best.as_ref().map_or(true, |b| cand.len() > b.len())
+        if cand.len() >= SETUP_TOKEN_MIN_LEN && best.as_ref().map_or(true, |b| cand.len() > b.len())
         {
             best = Some(cand.to_string());
         }

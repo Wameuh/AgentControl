@@ -14,9 +14,7 @@
 //! en pushes vers la connexion demandeuse uniquement.
 
 use super::*;
-use crate::auth::{
-    AuthEvent, AuthFlow, AuthSink, AuthStatus, AuthTokenSink, LoginMode,
-};
+use crate::auth::{AuthEvent, AuthFlow, AuthSink, AuthStatus, AuthTokenSink, LoginMode};
 
 /// Instantané persisté en mémoire du dernier statut sondé par agent —
 /// badge « auth expirée » de list_agents (rafraîchi en tâche de fond,
@@ -549,7 +547,10 @@ fn profile_env_map(raw: HashMap<String, String>) -> HashMap<String, String> {
 /// « spawning »/« compacting »/« waiting_input » comptent tous : un
 /// process idle détient encore ses jetons et peut rafraîchir.
 fn session_agent_alive(state: &str) -> bool {
-    !matches!(state, "asleep" | "dead" | "error" | "interrupted" | "done" | "finished")
+    !matches!(
+        state,
+        "asleep" | "dead" | "error" | "interrupted" | "done" | "finished"
+    )
 }
 
 /// Instruction de repli générique quand aucun driver ne correspond.

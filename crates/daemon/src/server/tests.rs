@@ -1778,10 +1778,7 @@ async fn auth_login_refuse_rattachement_cross_mode() {
         None,
     )
     .unwrap();
-    d.auth_flows
-        .lock()
-        .unwrap()
-        .insert("a-live".into(), flow);
+    d.auth_flows.lock().unwrap().insert("a-live".into(), flow);
     // setup_token demandé alors qu'un flux oauth vit → refus
     // explicite, surtout PAS already_running.
     let r = d
