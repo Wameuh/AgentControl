@@ -101,9 +101,11 @@ ok(noReason.length === 0, "chaque exception a une raison documentée");
 // Les méthodes que le frontend appelle réellement via `call`/`callBg`
 // doivent être couvertes — attrape un trou même si la méthode n'est
 // pas (encore) dans RPC_METHODS côté parsé. Les wrappers RPC
-// (call/callBg/connOp/callInner) ne portent QUE des méthodes du
-// protocole : un littéral hors RPC_METHODS est une typo qui
-// échouerait au runtime — détectée ici.
+// (call/callBg/callInner) ne portent QUE des méthodes du protocole :
+// un littéral hors RPC_METHODS est une typo qui échouerait au
+// runtime — détectée ici. connOp en est EXCLU : sa signature est
+// connOp(connKey, op) — le 1er littéral serait une clé de conn, pas
+// une méthode (et l'op interne repasse par call() de toute façon).
 // call<T>("…") / callBg<T>("…") : les génériques sont fréquents
 // (call sites de usage_stats, backlog_metrics, queue_get…).
 const srcFiles = [];
@@ -119,7 +121,7 @@ const frontendCalls = new Set();
 for (const f of srcFiles) {
   const t = readFileSync(f, "utf8");
   for (const m of t.matchAll(
-    /(?:call|callBg|connOp|callInner)\w*(?:<[^()]*>)?\(\s*"([a-z_0-9]+)"/g,
+    /(?:call|callBg|callInner)\w*(?:<[^()]*>)?\(\s*"([a-z_0-9]+)"/g,
   ))
     frontendCalls.add(m[1]);
   // call(`component_${action}`) — actions start/stop/restart.
