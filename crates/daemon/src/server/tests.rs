@@ -1798,3 +1798,100 @@ async fn auth_login_refuse_rattachement_cross_mode() {
     let _ = d.h_auth_agent_cancel("a-live".into()).await;
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+/// #480 review : `resume_session` sur une session « error » (process
+/// encore vivant — hold_error n'est posé que si is_alive) ne doit
+/// PAS répondre `already:true` sans rien faire : c'est un
+/// REdémarrage réel (kill_for_respawn + respawn) sur le MÊME
+/// native_session_id, pour que le jeton/env réparé (setup-token,
+/// CLAUDE_CODE_OAUTH_TOKEN — injecté uniquement au spawn) atteigne
+/// enfin le process. Le succès du spawn solde l'erreur.
+#[tokio::test]
+async fn resume_session_error_restart() {
+    let d = daemon_test("errresume").await;
+    // Faux agent ACP (même fixture que session/agent/tests.rs) :
+    // initialize → loadSession annoncé ; session/load écho de l'id
+    // (contexte natif conservé) ; session/prompt → end_turn.
+    let dir = d.root.join("fakebin");
+    std::fs::create_dir_all(&dir).unwrap();
+    let script = dir.join("fake-agent.py");
+    std::fs::write(
+        &script,
+        r#"import sys, json
+
+def ok(mid, result):
+    print(json.dumps({"jsonrpc": "2.0", "id": mid, "result": result}), flush=True)
+
+def err(mid, message):
+    print(json.dumps({"jsonrpc": "2.0", "id": mid,
+        "error": {"code": -32000, "message": message}}), flush=True)
+
+for line in sys.stdin:
+    line = line.strip()
+    if not line:
+        continue
+    msg = json.loads(line)
+    mid = msg.get("id")
+    method = msg.get("method")
+    params = msg.get("params") or {}
+    if mid is None:
+        continue
+    if method == "initialize":
+        ok(mid, {"protocolVersion": 1,
+                 "agentCapabilities": {"loadSession": True}})
+    elif method == "session/load":
+        ok(mid, {"sessionId": params.get("sessionId")})
+    elif method == "session/new":
+        ok(mid, {"sessionId": "new-native-1"})
+    elif method == "session/prompt":
+        ok(mid, {"stopReason": "end_turn"})
+"#,
+    )
+    .unwrap();
+    let mut profile = advisor_profile(&[]);
+    profile.name = "fakeerr".into();
+    profile.commands = vec![vec!["python3".into(), script.display().to_string()]];
+    d.agents.write().await.insert("fakeerr".into(), profile);
+    // Session en erreur auth : la retenue n'existe en prod que sur
+    // un process vivant, mais kill_for_respawn est sans effet sur
+    // un process absent — le test couvre la voie respawn, pas le
+    // hold lui-même.
+    let mut tm = test_meta("s-err");
+    tm.agent = "fakeerr".into();
+    tm.state = "error".into();
+    tm.native_session_id = Some("native-err-1".into());
+    tm.last_error = Some(proto::LastError {
+        message: "OAuth session expired and could not be refreshed".into(),
+        kind: "auth".into(),
+        at: proto::now_iso(),
+        count: 1,
+        retry_at: None,
+    });
+    let sdir = crate::session::Session::create_dir(&d.root, &tm).unwrap();
+    let s = crate::session::Session::open(sdir, &d.compact, Arc::clone(&d.caps)).unwrap();
+    d.sessions.write().await.insert("s-err".into(), s.clone());
+    // Avant le fix : {"already": true} — aucune reprise réelle.
+    let r = d
+        .h_resume_session("s-err".into(), None, false)
+        .await
+        .unwrap();
+    assert_eq!(r["restarted"], true, "{r}");
+    assert!(r.get("already").is_none(), "{r}");
+    // Spawn réussi (fake ACP) : erreur soldée, état idle, et le
+    // contexte natif est CONSERVÉ (pas de session/new).
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    loop {
+        if s.meta_snapshot().state == "idle" {
+            break;
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "state={}",
+            s.meta_snapshot().state
+        );
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    }
+    let m = s.meta_snapshot();
+    assert!(m.last_error.is_none(), "{:?}", m.last_error);
+    assert_eq!(m.native_session_id.as_deref(), Some("native-err-1"));
+}

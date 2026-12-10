@@ -542,15 +542,15 @@ fn profile_env_map(raw: HashMap<String, String>) -> HashMap<String, String> {
 /// Vrai si l'état de session correspond à un process agent vivant
 /// (credentials chargés en mémoire, refreshs possibles) — utilisé par
 /// la détection du risque de race de refresh sur `.credentials.json`.
-/// Les états sans process (asleep = endormi, dead/error/interrupted)
-/// sont exclus ; « working »/« running »/« idle »/« starting »/
-/// « spawning »/« compacting »/« waiting_input » comptent tous : un
-/// process idle détient encore ses jetons et peut rafraîchir.
+/// Les états sans process (asleep = endormi, dead/interrupted =
+/// agent mort) sont exclus ; « error » COMPTE : hold_error n'est
+/// posé que sur un process vivant et la session ne passe « dead »
+/// que si le process meurt ensuite — un « error » détient encore
+/// ses jetons et peut rafraîchir (#480 review). « working »/
+/// « running »/« idle »/« starting »/« spawning »/« compacting »/
+/// « waiting_input » comptent tous pour la même raison.
 fn session_agent_alive(state: &str) -> bool {
-    !matches!(
-        state,
-        "asleep" | "dead" | "error" | "interrupted" | "done" | "finished"
-    )
+    !matches!(state, "asleep" | "dead" | "interrupted")
 }
 
 /// Instruction de repli générique quand aucun driver ne correspond.
@@ -567,6 +567,8 @@ mod tests {
     /// États avec process agent vivant (credentials en mémoire,
     /// refreshs possibles) vs états sans process — la détection du
     /// risque de race de refresh ne doit compter que les vivants.
+    /// « error » compte : la retenue n'existe que sur un process
+    /// vivant (hold_error exige is_alive).
     #[test]
     fn agent_alive_states() {
         for s in [
@@ -577,10 +579,11 @@ mod tests {
             "waiting_input",
             "idle",
             "compacting",
+            "error",
         ] {
             assert!(session_agent_alive(s), "{s} devrait être vivant");
         }
-        for s in ["asleep", "dead", "error", "interrupted"] {
+        for s in ["asleep", "dead", "interrupted"] {
             assert!(!session_agent_alive(s), "{s} ne devrait pas être vivant");
         }
     }

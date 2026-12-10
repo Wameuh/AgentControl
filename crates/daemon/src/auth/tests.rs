@@ -537,14 +537,18 @@ async fn flow_setup_token_captures_secret() {
 }
 
 /// Token setup-token fragmenté sur DEUX lignes (wrap/troncature,
-/// #480 review) : AUCUNE correspondance contiguë ≥64 → pas de token
-/// capté → échec explicite. Recoudre les fragments serait ambigu
-/// (le texte suivant peut commencer par des caractères du charset)
-/// — jamais de fragment persisté.
+/// #480 review) : AUCUNE correspondance contiguë valide → pas de
+/// token capté → échec explicite. Le fragment fait ~85 car. —
+/// au-dessus de l'ancien plancher 64, sous le plancher 100 : le
+/// cas réel observé (~79 car. sur ligne de 80 colonnes) est couvert.
+/// Recoudre les fragments serait ambigu (le texte suivant peut
+/// commencer par des caractères du charset) — jamais de fragment
+/// persisté.
 #[tokio::test]
 async fn flow_setup_token_split_lines_not_persisted() {
-    let half1 = "sk-ant-oat01-AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA";
-    let half2 = "BBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBB";
+    let token = format!("sk-ant-oat01-{}", "Ab3_-xY9".repeat(12));
+    assert!(token.len() >= 100);
+    let (frag1, frag2) = token.split_at(85);
     let (mut driver, dir) = fake_driver(
         format!(
             "#!/bin/sh\n\
@@ -552,8 +556,8 @@ async fn flow_setup_token_split_lines_not_persisted() {
              printf 'Paste code here if prompted > '\n\
              read code\n\
              echo 'generating…'\n\
-             echo '{half1}'\n\
-             echo '{half2}'\n\
+             echo '{frag1}'\n\
+             echo '{frag2}'\n\
              echo 'done'\n"
         ),
         LoginMode::SetupToken,
@@ -708,6 +712,22 @@ sys.stdout.flush()
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// `find_setup_token` : seul un `sk-ant-oat…` COMPLET (≥100 car.,
+/// forme réelle ~108) est capté — un fragment de ~85 car. (wrap
+/// observé ~79) et un `sk-ant-…` d'un autre type sont rejetés.
+#[test]
+fn setup_token_fragment_and_wrong_prefix_rejected() {
+    let full = format!("sk-ant-oat01-{}", "xY9_-Ab3".repeat(12));
+    assert!(full.len() >= 100);
+    assert_eq!(find_setup_token(&full).as_deref(), Some(full.as_str()));
+    let frag = &full[..85];
+    assert!(frag.len() >= 64 && frag.len() < 100);
+    assert!(find_setup_token(frag).is_none());
+    // Une clé sk-ant-… qui n'est pas un setup-token n'est jamais captée.
+    let other = format!("sk-ant-api03-{}", "z".repeat(120));
+    assert!(find_setup_token(&other).is_none());
+}
+
 /// `refresh_expires_at` : les CLI actuels émettent `loginExpiresAt`
 /// (clé documentée) en plus des variantes `*refresh*expir*` — les
 /// deux doivent être reconnues (#480 review round 3).
@@ -717,7 +737,7 @@ fn refresh_expires_at_loginexpiresat() {
         "loggedIn": true,
         "loginExpiresAt": "2030-06-01T00:00:00Z"
     });
-    let t = refresh_token_expiry(&v).expect("loginExpiresAt non lu");
+    let t = probe::refresh_token_expiry(&v).expect("loginExpiresAt non lu");
     assert_eq!(
         t,
         chrono::DateTime::parse_from_rfc3339("2030-06-01T00:00:00Z")
@@ -728,7 +748,7 @@ fn refresh_expires_at_loginexpiresat() {
     let v2 = serde_json::json!({
         "oauth": { "refreshTokenExpiresAt": 4_102_444_800i64 }
     });
-    assert_eq!(refresh_token_expiry(&v2), Some(4_102_444_800));
+    assert_eq!(probe::refresh_token_expiry(&v2), Some(4_102_444_800));
     let v3 = serde_json::json!({ "oauth": { "expiresAt": 123 } });
-    assert_eq!(refresh_token_expiry(&v3), None);
+    assert_eq!(probe::refresh_token_expiry(&v3), None);
 }
