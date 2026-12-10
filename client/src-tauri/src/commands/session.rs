@@ -708,6 +708,13 @@ fn req_from(method: &str, p: Value) -> Result<ReqKind, String> {
             index: p.get("index").and_then(Value::as_u64).unwrap_or(0),
         },
         "queue_clear" => ReqKind::QueueClear { session: s("session") },
+        // Page d'une entrée de file (#429) — queue_list ne sert que
+        // des aperçus bornés ; l'édition exige le texte intégral.
+        "queue_get" => ReqKind::QueueGet {
+            session: s("session"),
+            index: p.get("index").and_then(Value::as_u64).unwrap_or(0),
+            offset: p.get("offset").and_then(Value::as_u64).unwrap_or(0),
+        },
         "pr_list" => ReqKind::PrList { session: so("session") },
         "pr_track" => ReqKind::PrTrack {
             session: so("session"),
@@ -762,6 +769,22 @@ fn req_from(method: &str, p: Value) -> Result<ReqKind, String> {
         // postMessage) — gate capability daemon_status.plugin_views.
         "plugin_view_token" => ReqKind::PluginViewToken { name: s("name") },
         "manager_spawn" => ReqKind::ManagerSpawn { repo: s("repo") },
+        // Métriques backlog (vue « Activité ») — fenêtre "24h"|"7d"|
+        // "30d"|"all", absent = défaut démon.
+        "backlog_metrics" => ReqKind::BacklogMetrics { window: so("window") },
+        // Stats d'usage par jour (#448) — pagination `before`
+        // (« AAAA-MM-JJ » exclusif) + `limit` de jours par page.
+        "usage_stats" => ReqKind::UsageStats {
+            days: p
+                .get("days")
+                .and_then(Value::as_u64)
+                .and_then(|v| u32::try_from(v).ok()),
+            before: so("before"),
+            limit: p
+                .get("limit")
+                .and_then(Value::as_u64)
+                .and_then(|v| u32::try_from(v).ok()),
+        },
         "component_start" => ReqKind::ComponentStart { name: s("name") },
         "component_stop" => ReqKind::ComponentStop { name: s("name") },
         "component_restart" => ReqKind::ComponentRestart { name: s("name") },
@@ -836,7 +859,78 @@ fn req_from(method: &str, p: Value) -> Result<ReqKind, String> {
             prompt: so("prompt"),
             group: so("group"),
         },
-        m => return Err(format!("unknown method: {m}")),
+        // Erreur de dispatch LOCALE — jamais émise sur le fil : le
+        // préfixe « client dispatch: » distingue un trou du bridge
+        // (bug client, req_from sans bras) d'un « parse: unknown
+        // variant » du démon (#478) — isUnknownMethod côté frontend
+        // l'exclut pour ne pas déclarer le serveur trop vieux.
+        m => return Err(format!("client dispatch: unknown method: {m}")),
     })
 }
 
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// `req_from` doit produire le ReqKind attendu ET sa forme fil —
+    /// c'est elle que client_core envoie au démon (#478 : un bras
+    /// manquant renvoyait « unknown method » en local, pris pour un
+    /// refus du démon par la vue Stats).
+    #[test]
+    fn req_from_usage_stats() {
+        let req = req_from(
+            "usage_stats",
+            json!({"days": 90, "before": "2026-01-01", "limit": 31}),
+        )
+        .unwrap();
+        let ReqKind::UsageStats { days, before, limit } = &req else {
+            panic!("usage_stats doit produire ReqKind::UsageStats");
+        };
+        assert_eq!(*days, Some(90));
+        assert_eq!(before.as_deref(), Some("2026-01-01"));
+        assert_eq!(*limit, Some(31));
+
+        // Défauts : params absents → champs None (sérialisés null —
+        // même convention que NewSession ; le démon lit Option).
+        let req = req_from("usage_stats", json!({})).unwrap();
+        let wire = serde_json::to_value(&req).unwrap();
+        assert_eq!(wire["req"], "usage_stats");
+        assert!(wire["days"].is_null() && wire["before"].is_null() && wire["limit"].is_null());
+    }
+
+    #[test]
+    fn req_from_queue_get() {
+        let req = req_from(
+            "queue_get",
+            json!({"session": "s1", "index": 2, "offset": 4096}),
+        )
+        .unwrap();
+        assert!(matches!(
+            req,
+            ReqKind::QueueGet { ref session, index: 2, offset: 4096 }
+                if session.as_str() == "s1"
+        ));
+        let wire = serde_json::to_value(&req).unwrap();
+        assert_eq!(wire["req"], "queue_get");
+    }
+
+    #[test]
+    fn req_from_backlog_metrics() {
+        let req = req_from("backlog_metrics", json!({"window": "7d"})).unwrap();
+        assert!(matches!(req, ReqKind::BacklogMetrics { ref window }
+            if window.as_deref() == Some("7d")));
+        let req = req_from("backlog_metrics", json!({})).unwrap();
+        assert!(matches!(req, ReqKind::BacklogMetrics { window: None }));
+    }
+
+    /// Le bras final doit rester identifiable comme erreur LOCALE :
+    /// le préfixe « client dispatch: » est ce qui permet au frontend
+    /// de ne pas la confondre avec un « parse: unknown variant » du
+    /// démon (#478).
+    #[test]
+    fn req_from_unknown_method_is_local_dispatch() {
+        let e = req_from("no_such_method", json!({})).unwrap_err();
+        assert!(e.starts_with("client dispatch:"), "{e}");
+        assert!(e.contains("no_such_method"), "{e}");
+    }
+}

@@ -80,6 +80,12 @@ const PATCH = `(() => {
             "parse: unknown variant \`usage_stats\`, expected one of \`daemon_status\`"));
         if (window.__USAGE_MODE === "ok")
           return Promise.resolve(window.__USAGE_RESP);
+        // Erreur de dispatch LOCALE du bridge Tauri (req_from sans
+        // bras — #478) : ne doit JAMAIS passer pour un refus du
+        // démon (« trop ancien »).
+        if (window.__USAGE_MODE === "dispatch")
+          return Promise.reject(new Error(
+            "client dispatch: unknown method: usage_stats"));
       }
     }
     return inv0(cmd, args);
@@ -194,6 +200,25 @@ try {
   ok(false, `scénario methods+ok: ${e.message}`);
 }
 await p4.close();
+
+// --- 5) Erreur locale « client dispatch » → PAS de note « trop
+// ancien » : c'est un trou du bridge, pas un démon incapable (#478).
+const p5 = await open(
+  `window.__CAPS_METHODS = ["daemon_status", "usage_stats"];` +
+  `window.__USAGE_MODE = "dispatch";`);
+try {
+  await p5.waitForSelector("#stats-view:not([hidden])", { timeout: 9000 });
+  await p5.waitForFunction(() => window.__usageCalls > 0, { timeout: 9000 });
+  await sleep(400);
+  const s = await state(p5);
+  ok(s.calls > 0, `RPC tentée (${s.calls})`);
+  ok(s.noteHidden === true, "erreur locale → note « trop ancien » absente");
+  ok(/client dispatch/.test(s.err ?? ""),
+    `l'erreur locale est montrée telle quelle (${s.err})`);
+} catch (e) {
+  ok(false, `scénario client dispatch: ${e.message}`);
+}
+await p5.close();
 
 await b.close();
 try { process.kill(-server.pid); } catch { server.kill(); }
