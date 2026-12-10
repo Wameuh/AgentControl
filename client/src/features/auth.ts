@@ -115,9 +115,26 @@ export class AuthDialog {
       if (id) void this.resumeSession(id).catch((e) => console.error(e));
     };
     $("auth-setup-token").onclick = () => {
+      // Le dialogue auto-démarre un flux « oauth » à l'ouverture :
+      // sans annulation explicite, la demande setup_token se
+      // rattacherait au flux vivant (mauvais mode, aucun token
+      // persisté — review #550). On tue le flux courant puis on
+      // relance en mode setup_token ; le démon refuse de toute façon
+      // un rattachement cross-mode (reason:"flow_running").
+      const id = this.authId;
       this.method = "setup_token";
       this.gen++;
-      void this.startFlow();
+      this.authId = "";
+      this.stopPoll();
+      void (async () => {
+        if (id) {
+          await call("auth_agent_cancel", {
+            auth: id,
+            conn: this.conn,
+          }).catch(() => {});
+        }
+        void this.startFlow();
+      })();
     };
     $("auth-resume-all").onclick = () => {
       const agent = this.agent;

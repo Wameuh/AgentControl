@@ -234,6 +234,37 @@ impl Daemon {
                 driver.mode = LoginMode::SetupToken;
             }
         }
+        // Single-flight + création + insertion sous UN verrou :
+        // AuthFlow::start est synchrone (fork/exec, pas d'AIO) — deux
+        // auth_agent_login concurrents pour le même agent ne peuvent
+        // pas créer deux flux. Placé AVANT driver_usable : un flux
+        // vivant suffit à répondre (already_running ou refus de mode)
+        // sans re-sonder le binaire. Le mode compte (#480) : un flux
+        // `oauth` vivant ne doit JAMAIS être rattaché à une demande
+        // `setup_token` (et inversement) — ce serait un attachement
+        // silencieux à la mauvaise voie, sans token persisté.
+        let mut flows = self.auth_flows.lock().unwrap();
+        for f in flows.values() {
+            if f.agent == agent {
+                let snap = f.snapshot();
+                let st = snap["state"].as_str().unwrap_or("");
+                if matches!(st, "done" | "failed" | "cancelled") {
+                    continue;
+                }
+                if f.mode() != driver.mode {
+                    return Ok(json!({
+                        "agent": agent,
+                        "supported": true,
+                        "reason": "flow_running",
+                        "running_mode": f.mode().as_str(),
+                        "manual": driver.manual,
+                    }));
+                }
+                let mut v = snap;
+                v["already_running"] = json!(true);
+                return Ok(v);
+            }
+        }
         if !crate::auth::driver_usable(&driver) {
             return Ok(json!({
                 "agent": agent,
@@ -291,22 +322,6 @@ impl Daemon {
                     as std::pin::Pin<Box<dyn std::future::Future<Output = Result<()>> + Send>>
             }) as AuthTokenSink
         });
-        // Single-flight + création + insertion sous UN verrou :
-        // AuthFlow::start est synchrone (fork/exec, pas d'AIO) — deux
-        // auth_agent_login concurrents pour le même agent ne peuvent
-        // pas créer deux flux (le second reçoit already_running).
-        let mut flows = self.auth_flows.lock().unwrap();
-        for f in flows.values() {
-            if f.agent == agent {
-                let snap = f.snapshot();
-                let st = snap["state"].as_str().unwrap_or("");
-                if !matches!(st, "done" | "failed" | "cancelled") {
-                    let mut v = snap;
-                    v["already_running"] = json!(true);
-                    return Ok(v);
-                }
-            }
-        }
         let flow = AuthFlow::start(
             flow_id.clone(),
             agent.clone(),
@@ -411,10 +426,19 @@ impl Daemon {
         let cache = self.auth_status_cache.lock().unwrap();
         match cache.get(agent) {
             Some(b) => {
+                // Compat vieux clients (#480) : « wiped » n'existe pas
+                // dans leur vocabulaire — list_agents rapporte
+                // state:"expired" + wiped:true (additif) pour qu'ils
+                // gardent le badge auth ; les nouveaux clients lisent
+                // le flag pour distinguer le wipe du simple expiré.
+                let wiped = b.state == "wiped";
                 let mut v = json!({
-                    "state": b.state,
+                    "state": if wiped { "expired" } else { b.state },
                     "checked_at": b.checked_at,
                 });
+                if wiped {
+                    v["wiped"] = json!(true);
+                }
                 if let Some(t) = b.refresh_expires_at {
                     v["refresh_expires_at"] = json!(t);
                 }

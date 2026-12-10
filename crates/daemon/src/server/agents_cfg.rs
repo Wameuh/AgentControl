@@ -792,14 +792,15 @@ impl Daemon {
         // Persisté en [agents.<id>] → provenance config (comme une
         // édition du composant agents).
         p.via = super::AgentVia::Config;
-        persist(&self.root, &[(agent.to_string(), p.clone())])?;
-        // config.toml contient un secret → 0600 si ce n'est pas déjà
-        // le cas (commit_config préserve les perms existantes).
-        let path = self.root.join("config.toml");
-        if let Ok(meta) = std::fs::metadata(&path) {
-            #[cfg(unix)]
-            {
-                use std::os::unix::fs::PermissionsExt;
+        // config.toml contiendra un secret → 0600 AVANT l'écriture :
+        // persist() recopie les perms existantes dans config.toml.part,
+        // donc le fichier renommé hérite déjà du mode restrictif —
+        // pas de fenêtre où le token serait lisible en 0644.
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let path = self.root.join("config.toml");
+            if let Ok(meta) = std::fs::metadata(&path) {
                 let mut perms = meta.permissions();
                 if perms.mode() & 0o777 != 0o600 {
                     perms.set_mode(0o600);
@@ -808,6 +809,7 @@ impl Daemon {
                 }
             }
         }
+        persist(&self.root, &[(agent.to_string(), p.clone())])?;
         // Hot-apply : la map vivante reflète la config persistée —
         // sinon un spawn entre le persist et le prochain reload
         // raterait le token (et la sonde auth le verrait absent).

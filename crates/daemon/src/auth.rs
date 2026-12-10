@@ -748,6 +748,13 @@ impl AuthFlow {
         (self.sink)(AuthEvent { kind, fields });
     }
 
+    /// Mode de login du flux ("paste_code"|"api_key"|"setup_token")
+    /// — le single-flight RPC compare au mode demandé : un flux
+    /// vivant d'un AUTRE mode ne doit jamais être « rattaché ».
+    pub fn mode(&self) -> LoginMode {
+        self.driver.mode
+    }
+
     /// État courant pour `auth_get` / les réponses RPC.
     pub fn snapshot(&self) -> Value {
         let inner = self.inner.lock().unwrap();

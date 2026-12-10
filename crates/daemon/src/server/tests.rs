@@ -1728,3 +1728,76 @@ async fn peer_resume_enqueues_before_respawn() {
         .iter()
         .any(|e| matches!(e.kind, proto::EventKind::PeerMessage { .. })));
 }
+
+/// #480 — un flux `oauth` vivant ne doit JAMAIS être rattaché à une
+/// demande `setup_token` : le single-flight refuse cross-mode
+/// (`reason:"flow_running"`) au lieu de retourner `already_running`
+/// sur le mauvais mode — sinon aucun token n'est persisté alors que
+/// l'utilisateur a explicitement choisi la voie durable.
+#[tokio::test]
+async fn auth_login_refuse_rattachement_cross_mode() {
+    let d = daemon_test("auth-xmode").await;
+    // Profil claude minimal — relu par agent_profile (reload à
+    // chaque appel) : pas besoin d'un vrai `claude` sur le PATH,
+    // le single-flight est vérifié AVANT driver_usable.
+    std::fs::write(
+        d.root.join("config.toml"),
+        "[agents.claude]\ncommand = [\"claude\"]\n",
+    )
+    .unwrap();
+    // Flux OAuth vivant factice : process endormi, état non terminal.
+    let dir = std::env::temp_dir().join(format!("ac-auth-xmode-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let script = dir.join("fake-login.sh");
+    std::fs::write(&script, "#!/bin/sh\nsleep 60\n").unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+    }
+    let argv: &'static [&'static str] = Box::leak(
+        vec![Box::leak(script.to_string_lossy().into_owned().into_boxed_str()) as &'static str]
+            .into_boxed_slice(),
+    );
+    let driver = crate::auth::AuthDriver {
+        tool: "claude",
+        status_argv: &["true"],
+        login_argv: argv,
+        mode: crate::auth::LoginMode::PasteCode,
+        manual: "manual",
+        status_parse: crate::auth::StatusParse::ClaudeJson,
+        setup_argv: Some(&["claude", "setup-token"]),
+    };
+    let flow = crate::auth::AuthFlow::start(
+        "a-live".into(),
+        "claude".into(),
+        driver,
+        HashMap::new(),
+        Arc::new(|_| {}),
+        Arc::new(|| crate::auth::AuthStatus::LoggedOut),
+        None,
+    )
+    .unwrap();
+    d.auth_flows
+        .lock()
+        .unwrap()
+        .insert("a-live".into(), flow);
+    // setup_token demandé alors qu'un flux oauth vit → refus
+    // explicite, surtout PAS already_running.
+    let r = d
+        .h_auth_agent_login("claude".into(), Some("setup_token".into()), None)
+        .await
+        .unwrap();
+    assert_eq!(r["reason"], "flow_running");
+    assert_eq!(r["running_mode"], "paste_code");
+    assert!(r.get("already_running").is_none());
+    // Même mode (défaut oauth) → already_running conservé.
+    let r2 = d
+        .h_auth_agent_login("claude".into(), None, None)
+        .await
+        .unwrap();
+    assert_eq!(r2["already_running"], true);
+    // Ménage : tue le faux processus.
+    let _ = d.h_auth_agent_cancel("a-live".into()).await;
+    let _ = std::fs::remove_dir_all(&dir);
+}
