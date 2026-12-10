@@ -435,8 +435,10 @@ const mdIndent = (s: string): number => {
   return w;
 };
 interface MdListItem {
-  parts: string[]; // lignes de contenu de l'item (jointes par <br>)
-  subs: string[]; // html des sous-listes (<ol>/<ul>)
+  // Fragments dans l'ordre source : runs de texte (jointes par <br>)
+  // et sous-listes <ol>/<ul> — une continuation peut suivre une
+  // sous-liste dans le même item, l'ordre doit être conservé.
+  chunks: ({ kind: "text"; text: string } | { kind: "sub"; html: string })[];
   contentIndent: number; // colonne où commence le contenu de l'item
 }
 const mdListHtml = (
@@ -447,7 +449,23 @@ const mdListHtml = (
   const tag = ordered ? "ol" : "ul";
   const attrs = ` class="mdl"${ordered && start !== 1 ? ` start="${start}"` : ""}`;
   const lis = items
-    .map((it) => `<li>${it.parts.join("<br>")}${it.subs.join("")}</li>`)
+    .map((it) => {
+      let body = "";
+      let run: string[] = [];
+      const flush = () => {
+        if (run.length) body += run.join("<br>");
+        run = [];
+      };
+      for (const c of it.chunks) {
+        if (c.kind === "text") run.push(c.text);
+        else {
+          flush();
+          body += c.html;
+        }
+      }
+      flush();
+      return `<li>${body}</li>`;
+    })
     .join("");
   return `<${tag}${attrs}>${lis}</${tag}>`;
 };
@@ -488,13 +506,13 @@ function mdList(
       if (ind2 > ind) {
         if (depth >= MD_LIST_MAX_DEPTH) {
           // Trop profond : le marqueur reste du texte dans l'item.
-          items[items.length - 1].parts.push(line);
+          items[items.length - 1].chunks.push({ kind: "text", text: line });
           j++;
           continue;
         }
         // Marqueur plus indenté : sous-liste du dernier item.
         const sub = mdList(lines, j, depth + 1);
-        items[items.length - 1].subs.push(sub.html);
+        items[items.length - 1].chunks.push({ kind: "sub", html: sub.html });
         j = sub.next;
         continue;
       }
@@ -504,8 +522,7 @@ function mdList(
         m[2].slice(-1) === delim;
       if (!sameLevel) return { html: html(), next: j };
       items.push({
-        parts: m[4] ? [m[4]] : [],
-        subs: [],
+        chunks: m[4] ? [{ kind: "text", text: m[4] }] : [],
         contentIndent: mdIndent(m[1] + m[2] + (m[3] ?? " ")),
       });
       j++;
@@ -515,7 +532,7 @@ function mdList(
     // sa colonne de contenu ; sinon elle termine la liste.
     const cur = items[items.length - 1];
     if (cur && mdIndent(/^[ \t]*/.exec(line)![0]) >= cur.contentIndent) {
-      cur.parts.push(line);
+      cur.chunks.push({ kind: "text", text: line });
       j++;
       continue;
     }

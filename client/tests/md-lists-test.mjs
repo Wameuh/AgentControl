@@ -74,6 +74,13 @@ has(h, '<ol class="mdl" start="3"><li>sous</li></ol>', "sous-<ol> honore son pro
 h = mdRender("- a\n  - b\n    - c\n- d");
 ok(count(h, "<ul") === 3, "3 niveaux de <ul> imbriquées");
 
+// ordre source dans un item : une continuation placée APRÈS une
+// sous-liste doit rester après elle (review #548)
+h = mdRender("- parent\n  - enfant\n  conclusion\n- suivant");
+has(h, "<li>parent<ul class=" + '"mdl"><li>enfant</li></ul>' + "  conclusion</li>",
+  "continuation après sous-liste : ordre source conservé");
+has(h, "<li>suivant</li>", "item suivant du parent préservé");
+
 // --- mélange ordonné / non ordonné au même niveau : jamais mélangés ---
 h = mdRender("1. alpha\n- bullet\n2. beta");
 ok(count(h, "<ol") === 2, "mélange → deux <ol> séparées par le <ul>");

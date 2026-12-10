@@ -83,6 +83,7 @@ jobs:
           node tests/pair-parse-test.mjs
           node tests/errcode-test.mjs
           node tests/md-links-test.mjs
+          node tests/md-lists-test.mjs
           node tests/flink-path-test.mjs
           node tests/tree-path-test.mjs
           sh tests/pair-sh-test.sh
