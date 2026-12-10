@@ -132,7 +132,9 @@ struct FlowInner {
 enum Proc {
     Pipe {
         stdin: AsyncMutex<Option<ChildStdin>>,
-        child: AsyncMutex<Child>,
+        // Boxé : `Child` est gros — sinon la variante Pipe domine
+        // la taille de l'enum (clippy::large_enum_variant).
+        child: Box<AsyncMutex<Child>>,
     },
     Pty {
         /// Écriture côté master (code OAuth collé) — std Write
@@ -192,9 +194,9 @@ impl AuthFlow {
         // flux octet). Une seule file → une seule supervise.
         let (tx, rx) = mpsc::channel::<String>(256);
         let proc = if driver.mode == LoginMode::SetupToken {
-            Self::spawn_pty(&argv, &env, tx.clone())
+            Self::spawn_pty(argv, &env, tx.clone())
         } else {
-            Self::spawn_pipe(&argv, &env, tx.clone())
+            Self::spawn_pipe(argv, &env, tx.clone())
         }
         .context("login spawn")?;
         drop(tx);
@@ -282,7 +284,7 @@ impl AuthFlow {
         tokio::spawn(read_lines(stderr, tx.clone()));
         Ok(Proc::Pipe {
             stdin: AsyncMutex::new(Some(stdin)),
-            child: AsyncMutex::new(spawned),
+            child: Box::new(AsyncMutex::new(spawned)),
         })
     }
 
@@ -825,8 +827,7 @@ fn find_setup_token(text: &str) -> Option<String> {
             }
         }
         let cand = &text[start..j];
-        if cand.len() >= SETUP_TOKEN_MIN_LEN && best.as_ref().map_or(true, |b| cand.len() > b.len())
-        {
+        if cand.len() >= SETUP_TOKEN_MIN_LEN && best.as_ref().is_none_or(|b| cand.len() > b.len()) {
             best = Some(cand.to_string());
         }
         off = start + SETUP_TOKEN_PREFIX.len();

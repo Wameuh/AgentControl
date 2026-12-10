@@ -520,7 +520,7 @@ async fn flow_setup_token_captures_secret() {
     flow.feed("auth-code-xyz").await.unwrap();
     wait_state(&flow, "done").await;
     // Le token est remonté au sink, une seule fois.
-    assert_eq!(got.lock().unwrap().as_slice(), &[token.to_string()]);
+    assert_eq!(got.lock().unwrap().as_slice(), std::slice::from_ref(&token));
     // Jamais dans les events ni le snapshot : ni output, ni url,
     // ni last_line, ni detail.
     let evs = events.lock().unwrap();
@@ -708,7 +708,7 @@ sys.stdout.flush()
     wait_state(&flow, "awaiting_input").await;
     flow.feed("auth-code-xyz").await.unwrap();
     wait_state(&flow, "done").await;
-    assert_eq!(got.lock().unwrap().as_slice(), &[token.to_string()]);
+    assert_eq!(got.lock().unwrap().as_slice(), std::slice::from_ref(&token));
     let _ = std::fs::remove_dir_all(&dir);
 }
 
