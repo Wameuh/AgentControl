@@ -118,6 +118,17 @@ ok(count(h, "<li>") === 3, "items 9/10/11 dans la même <ol>");
 h = mdRender("1234567890. pas une liste");
 notHas(h, "<ol", ">9 chiffres → pas de liste ordonnée");
 
+// --- CRLF : les fins de ligne Windows ne doivent pas casser les listes ---
+h = mdRender("3. alpha\r\n4. beta\r\n");
+has(h, '<ol class="mdl" start="3">', "CRLF : start=3 honoré");
+has(h, "<li>alpha</li><li>beta</li>", "CRLF : items reconnus");
+h = mdRender("1. alpha\r\n\r\n2. beta\r\n");
+ok(count(h, "<ol") === 1, "CRLF : ligne vide = loose list");
+h = mdRender("1. parent\r\n  - enfant\r\n2. suite\r\n");
+has(h, "<li>parent<ul", "CRLF : sous-liste imbriquée");
+h = mdRender("- a\r\n- b\r\n");
+has(h, '<ul class="mdl"><li>a</li><li>b</li></ul>', "CRLF : liste à billes");
+
 // --- régressions : autres blocs et inline préservés ---
 h = mdRender("Voici **une** liste :\n\n- un\n- deux\n\nEt `code` après.");
 has(h, "<strong>une</strong>", "gras inline préservé");

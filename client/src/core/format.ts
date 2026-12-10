@@ -577,7 +577,9 @@ export function mdRender(src: string): string {
   work = linkify(work);
 
   // 6) structure de blocs : headers, hr, citations, tables, listes, paragraphes
-  const lines = work.split("\n");
+  //    CRLF/CR normalisés : les regex de blocs sont ancrées `$` et un
+  //    `\r` terminal casserait la reconnaissance (listes #477).
+  const lines = work.split(/\r\n|\r|\n/);
   const isBlockStart = (l: string) =>
     /^\x00B\d+\x00\s*$/.test(l.trim()) ||
     /^#{1,6}\s/.test(l) ||
