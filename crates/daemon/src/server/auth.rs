@@ -165,6 +165,15 @@ impl Daemon {
             if !session_agent_alive(&meta.state) {
                 continue;
             }
+            // Process spawné avec CLAUDE_CODE_OAUTH_TOKEN dans son env
+            // : il n'utilise plus le fichier credentials — ni race ni
+            // wipe. Le flag porte l'env du SPAWN (pas le profil
+            // courant) : une session lancée avant la pose du token
+            // reste comptée jusqu'à son prochain respawn — le calcul
+            // reste conservateur (review #550).
+            if s.oauth_token_env.load(std::sync::atomic::Ordering::Relaxed) {
+                continue;
+            }
             let Some(p) = agents.get(&meta.agent) else {
                 continue;
             };
@@ -175,16 +184,6 @@ impl Daemon {
                 continue;
             }
             let penv = profile_env_map(p.env.clone());
-            // Profil déjà sur CLAUDE_CODE_OAUTH_TOKEN : ses sessions
-            // n'utilisent plus le fichier credentials — elles ne
-            // participent pas à la race (faux positifs sinon).
-            if penv
-                .get("CLAUDE_CODE_OAUTH_TOKEN")
-                .map(|v| !v.trim().is_empty())
-                .unwrap_or(false)
-            {
-                continue;
-            }
             if crate::auth::claude_config_dir(&penv).as_ref() == Some(&dir) {
                 n += 1;
             }

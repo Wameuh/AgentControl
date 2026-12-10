@@ -440,9 +440,12 @@ agentCaps.authCapable = (c) =>
 authDialog.knownConns = () => conns.knownConns();
 // Après un login validé, « Reprendre la session » refait le chemin
 // du bouton Reprendre : resume_session puis réouverture du journal.
-authDialog.resumeSession = async (id) => {
-  await call("resume_session", { session: id });
-  await chat.open(id);
+authDialog.resumeSession = async (id, conn) => {
+  // conn explicite : en multi-démon, resume_session sans conn
+  // viserait la connexion par défaut, pas forcément celle du
+  // dialogue (review #550).
+  await call("resume_session", { session: id, conn });
+  await chat.open(id, false, conn);
 };
 // Reprise groupée post-réparation (#480) : un wipe OAuth tue souvent
 // plusieurs sessions error:auth d'un coup — resume séquentiel de

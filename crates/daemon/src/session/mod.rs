@@ -198,6 +198,14 @@ pub struct Session {
     /// supprimés par la génération (sleep/respawn) laissent le flag
     /// jusqu'au prochain spawn, sans effet (pas de process entre-temps).
     expected_exit: std::sync::atomic::AtomicBool,
+    /// Vrai si le process agent actuel a été spawné avec
+    /// `CLAUDE_CODE_OAUTH_TOKEN` dans son env (pose setup-token #480
+    /// ou env du démon) — le process n'utilise alors plus le fichier
+    /// `~/.claude/.credentials.json` : ni race de refresh, ni wipe.
+    /// Reflète l'env RÉEL du spawn, pas le profil courant : une
+    /// session lancée AVANT la pose du token garde `false` tant
+    /// qu'elle n'a pas respawné (auth_race_risk reste conservateur).
+    pub oauth_token_env: std::sync::atomic::AtomicBool,
     /// Sorties visibles du tour en vol (texte/pensée/tool call) —
     /// snapshot au départ du `session/prompt` puis comparé à la fin :
     /// inchangé = tour terminé sans rien produire → tracer (#183),
@@ -633,6 +641,7 @@ impl Session {
             rename_supported: std::sync::atomic::AtomicBool::new(true),
             config_option_supported: std::sync::atomic::AtomicBool::new(true),
             expected_exit: std::sync::atomic::AtomicBool::new(false),
+            oauth_token_env: std::sync::atomic::AtomicBool::new(false),
             turn_outputs: AtomicU64::new(0),
             watch: Mutex::new(watch::TurnWatch::new()),
             tool_inflight: Mutex::new(HashSet::new()),

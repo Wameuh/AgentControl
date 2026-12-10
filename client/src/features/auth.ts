@@ -55,7 +55,7 @@ export class AuthDialog {
   knownConns: () => string[] = () => [];
   /** Reprendre la session après un login validé (injecté — resume +
    *  rouvrir la conversation, même chemin que le bouton Reprendre). */
-  resumeSession: (id: string) => Promise<void> = async () => {};
+  resumeSession: (id: string, conn: string) => Promise<void> = async () => {};
   /** Reprendre TOUTES les sessions de l'agent mortes en error:auth
    *  (#480 — un wipe OAuth en tue souvent plusieurs d'un coup) :
    *  injecté, resume séquentiel puis réouverture de la première. */
@@ -112,7 +112,7 @@ export class AuthDialog {
     $("auth-resume").onclick = () => {
       const id = this.sessionId;
       this.close();
-      if (id) void this.resumeSession(id).catch((e) => console.error(e));
+      if (id) void this.resumeSession(id, this.conn).catch((e) => console.error(e));
     };
     $("auth-setup-token").onclick = () => {
       // Le dialogue auto-démarre un flux « oauth » à l'ouverture :

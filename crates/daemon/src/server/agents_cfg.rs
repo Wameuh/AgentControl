@@ -814,11 +814,20 @@ impl Daemon {
     /// Hot-apply immédiat : les prochains spawns voient le token sans
     /// attendre le re-scan périodique.
     pub(crate) async fn persist_agent_oauth_token(&self, agent: &str, token: String) -> Result<()> {
-        let profile = self
-            .agent_profile(agent)
-            .await
+        // Hot-reload AVANT le verrou : agent_profile() le prendrait en
+        // interne (agents.write()) → deadlock sous le write-lock qu'on
+        // s'apprête à tenir.
+        self.reload_agent_profiles().await;
+        // Même transaction que h_agents_params_set : write-lock tenu
+        // de la lecture du profil courant au persist + hot-apply —
+        // un component_set_params concurrent ne peut plus réécrire la
+        // section depuis un clone périmé (perte du token ou de
+        // l'édition, review #550).
+        let mut agents = self.agents.write().await;
+        let mut p = agents
+            .get(agent)
+            .cloned()
             .ok_or_else(|| anyhow::anyhow!("unknown agent: {agent}"))?;
-        let mut p = profile.clone();
         p.env.insert("CLAUDE_CODE_OAUTH_TOKEN".to_string(), token);
         // Persisté en [agents.<id>] → provenance config (comme une
         // édition du composant agents).
@@ -829,10 +838,11 @@ impl Daemon {
         // pas de fenêtre où le token serait lisible en 0644.
         config_0600(&self.root)?;
         persist(&self.root, &[(agent.to_string(), p.clone())])?;
-        // Hot-apply : la map vivante reflète la config persistée —
-        // sinon un spawn entre le persist et le prochain reload
-        // raterait le token (et la sonde auth le verrait absent).
-        self.agents.write().await.insert(agent.to_string(), p);
+        // Hot-apply dans la même section critique : la map vivante
+        // reflète la config persistée — sinon un spawn entre le
+        // persist et le prochain reload raterait le token (et la
+        // sonde auth le verrait absent).
+        agents.insert(agent.to_string(), p);
         Ok(())
     }
 }

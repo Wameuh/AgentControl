@@ -284,7 +284,25 @@ pub fn env_key_is_secret(key: &str) -> bool {
     // `_KEY`/`_AUTH`/`_PAT` en marqueurs « contents » plutôt
     // qu'exacts : SSH_AUTH_SOCK n'est pas un secret mais le masquer
     // ne casse rien (valeur jamais requise par le client).
-    MARKERS.iter().any(|m| k.contains(m))
+    // Noms EXACTS sans souligné (TOKEN, API_KEY, SECRET…) : les
+    // marqueurs ci-dessus exigent un `_` et ne les couvriraient pas
+    // (review #550).
+    const EXACT: &[&str] = &[
+        "TOKEN",
+        "SECRET",
+        "PASSWORD",
+        "PASSWD",
+        "API_KEY",
+        "APIKEY",
+        "PRIVATE_KEY",
+        "ACCESS_KEY",
+        "CREDENTIAL",
+        "CREDENTIALS",
+        "AUTH",
+        "KEY",
+        "PAT",
+    ];
+    EXACT.contains(&k.as_str()) || MARKERS.iter().any(|m| k.contains(m))
 }
 
 /// Cible de rendu de la config utilisateur — template TOML dans lequel

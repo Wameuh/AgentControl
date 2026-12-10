@@ -1932,3 +1932,42 @@ async fn persist_agent_oauth_token_env_0600() {
         Some("sk-ant-oat01-TOK")
     );
 }
+
+/// #550 review : `persist_agent_oauth_token` et `h_agents_params_set`
+/// tiennent `agents.write()` sur toute leur transaction (lecture →
+/// persist → hot-apply) — deux écritures concurrentes sur le même
+/// profil ne peuvent plus se croiser : dans les DEUX ordres le
+/// résultat final contient le token ET l'édition (le second chemin
+/// clone le profil déjà à jour).
+#[tokio::test]
+async fn persist_token_vs_params_set_no_lost_update() {
+    let d = daemon_test("tokrace").await;
+    let mut profile = advisor_profile(&[]);
+    profile.name = "claude".into();
+    profile.commands = vec![vec!["claude".into()]];
+    d.agents.write().await.insert("claude".into(), profile);
+    for i in 0..10 {
+        let token = format!("sk-ant-oat01-T{i:02}-PAD");
+        let mut params = HashMap::new();
+        params.insert("claude".to_string(), format!("claude,--flag{i}"));
+        let (r1, r2) = tokio::join!(
+            d.persist_agent_oauth_token("claude", token),
+            d.h_agents_params_set(params),
+        );
+        r1.unwrap();
+        r2.unwrap();
+    }
+    // config.toml : token présent (section env) — le secret n'a pas
+    // été perdu par une réécriture concurrente.
+    let toml = std::fs::read_to_string(d.root.join("config.toml")).unwrap();
+    assert!(toml.contains("CLAUDE_CODE_OAUTH_TOKEN"), "{toml}");
+    assert!(toml.contains("sk-ant-oat01-T09"), "{toml}");
+    // Map vivante : token + dernière commande éditée (le second
+    // writer a relu le profil à jour, pas un clone périmé).
+    let p = d.agents.read().await.get("claude").unwrap().clone();
+    assert!(p.env.contains_key("CLAUDE_CODE_OAUTH_TOKEN"));
+    assert_eq!(
+        p.commands,
+        vec![vec!["claude".to_string(), "--flag9".to_string()]]
+    );
+}
