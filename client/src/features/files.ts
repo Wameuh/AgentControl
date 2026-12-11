@@ -67,6 +67,15 @@ const PAGE = 256 * 1024;
 const HL_MAX = 1500 * 1024;
 /** Gouttière de numéros : recomptée à la frappe — capée pour la perf. */
 const NUMS_MAX = 300_000;
+/** Plancher de largeur du fil quand le panneau fichiers est docké
+ *  (#485) : en dessous, le composer redevient inutilisable (champ
+ *  ~80 px, « Envoyer » déformé) — la discussion passe avant
+ *  l'explorateur. */
+const CHAT_MIN_W = 400;
+/** Sous CHAT_MIN_W + FP_MIN_W de place disponible, docker le panneau
+ *  ne laisserait ni fil ni explorateur lisibles → il passe en overlay
+ *  flottant (classe .fp-overlay, styles/files.css). */
+const FP_MIN_W = 300;
 
 // ---- Undo/redo de l'éditeur : pile custom d'états (même mécanisme que
 // le composer, #223/#304). Chaque état = valeur + sélection complètes :
@@ -242,6 +251,7 @@ export class FileExplorer {
     if ($("file-panel").hidden) {
       $("file-panel").hidden = false;
       nav.push("files");
+      this.syncFilePanelLayout();
       // Ré-ouverture : les watches ont été lâchés à la fermeture et
       // l'arbre affiché peut être périmé — reload si la colonne est on.
       // Exception : arbre dans le flottant détaché — ses watches sont
@@ -544,6 +554,7 @@ export class FileExplorer {
     ($("fv-save") as HTMLButtonElement).disabled = !this.dirty;
     $("fv-edit").hidden = !(this.editOn || this.editable());
     $("fv-loadall").hidden = cur.done || cur.binary;
+    this.syncFvBarFade();
   }
 
   private syncEncSelect() {
@@ -767,6 +778,78 @@ export class FileExplorer {
     const both = this.editOn && this.mdView.rendered;
     main.classList.toggle("fv-split", both);
     main.classList.toggle("fv-row", both && $("file-viewer").clientWidth >= SPLIT_ROW_MIN);
+    this.syncFvBarFade();
+  }
+
+  // ---- Layout dock ↔ overlay du panneau (#485) ----
+  // Le panneau est un item flex à largeur fixe : sans borne, il peut
+  // comprimer le fil jusqu'à rendre le composer inutilisable (narrow
+  // 1100 px → ~245 px de chat). Deux garde-fous : en mode docké sa
+  // largeur est plafonnée pour laisser CHAT_MIN_W au fil ; sous le
+  // seuil FP_MIN_W de place, il passe en overlay flottant au-dessus du
+  // chat (la sidebar reste visible, le panneau garde sa poignée).
+
+  /** Largeur disponible pour fil + panneau = fenêtre − sidebar. */
+  private filePanelAvail(): number {
+    return window.innerWidth - ($("sidebar").offsetWidth || 0);
+  }
+
+  private filePanelOverlay(): boolean {
+    return !isAndroid() && this.filePanelAvail() < CHAT_MIN_W + FP_MIN_W;
+  }
+
+  /** Borne haute de largeur du panneau dans le mode courant. Docké :
+   *  tout ce qui dépasse du plancher du fil. Overlay : toute la place
+   *  moins un filet pour la sidebar — le panneau est modal, le fil
+   *  réapparaît intact dès sa fermeture. */
+  private filePanelMaxW(): number {
+    if (isAndroid()) return Number.POSITIVE_INFINITY;
+    return this.filePanelOverlay()
+      ? Math.max(260, this.filePanelAvail() - 8)
+      : Math.max(240, this.filePanelAvail() - CHAT_MIN_W);
+  }
+
+  /** Largeur « voulue » du panneau : préférence persistée par le drag,
+   *  défaut 620 px (largeur d'ouverture historique — l'arbre + le
+   *  viewer ont besoin de place). Source unique du dimensionnement :
+   *  le plafond du mode courant borne l'AFFICHAGE, jamais la
+   *  préférence — ré-agrandissement = restauration (#485 review). */
+  private fpWantedW(): number {
+    const saved = Number(localStorage.getItem("ac-filepanel-w"));
+    return saved > 0 ? saved : 620;
+  }
+
+  /** Applique le mode (dock ↔ overlay) et la largeur = préférence
+   *  « voulue » bornée par le mode courant. Ne touche JAMAIS
+   *  localStorage : le re-plafonnement passif ne doit pas écraser la
+   *  largeur choisie — seul le drag la persiste. */
+  private syncFilePanelLayout() {
+    if (isAndroid()) return;
+    const p = $("file-panel");
+    if (p.hidden) return;
+    const overlay = this.filePanelOverlay();
+    const w = Math.round(Math.min(this.fpWantedW(), this.filePanelMaxW()));
+    const changed = p.classList.contains("fp-overlay") !== overlay
+      || Math.abs((parseFloat(p.style.width) || 0) - w) > 0.5;
+    p.classList.toggle("fp-overlay", overlay);
+    p.style.width = `${w}px`;
+    // Largeur/mode réellement changés → les mesures qui en dépendent
+    // (orientation du split md, fondu fv-bar) se rejouent sur la
+    // nouvelle géométrie (#485 review).
+    if (changed) this.updateSplitLayout();
+  }
+
+  /** Indice de débordement de #fv-bar (m-45) : la barre défile en
+   *  horizontal quand le panneau est étroit et sa scrollbar est masquée
+   *  — sans indice, les actions de droite (éditer/enregistrer)
+   *  semblent coupées sans recours. Le fondu .fv-more marque qu'il reste
+   *  du contenu à révéler. */
+  private syncFvBarFade() {
+    const bar = $("fv-bar");
+    bar.classList.toggle(
+      "fv-more",
+      bar.scrollLeft + bar.clientWidth < bar.scrollWidth - 1,
+    );
   }
 
   /** Re-coloration debouncée : highlight() est un regex global O(n) —
@@ -1941,6 +2024,10 @@ export class FileExplorer {
         }
       } else if (e.key === "Escape") {
         e.preventDefault();
+        // Scoper la touche : un Échap remontant à window fermerait
+        // aussi l'overlay du panneau (#485) — même garde que l'éditeur
+        // de file du composer.
+        e.stopPropagation();
         this.exitEdit();
       }
     });
@@ -2013,12 +2100,15 @@ export class FileExplorer {
           up();
           return;
         }
-        const w = Math.min(
+        // « Voulu » = distance au bord droit, NON plafonné : le
+        // plafond du mode courant borne l'affichage, la préférence
+        // survit au ré-agrandissement (#485 review).
+        const wanted = Math.min(
           Math.max(window.innerWidth - ev.clientX, 240),
-          window.innerWidth - 120,
+          window.innerWidth - 8,
         );
-        panel.style.width = `${w}px`;
-        localStorage.setItem("ac-filepanel-w", String(w));
+        panel.style.width = `${Math.min(wanted, this.filePanelMaxW())}px`;
+        localStorage.setItem("ac-filepanel-w", String(wanted));
         // Le split md (côte-à-côte ↔ empilé) dépend de la largeur.
         this.updateSplitLayout();
       };
@@ -2086,8 +2176,43 @@ export class FileExplorer {
     const savedFt = Number(localStorage.getItem(FT_W_KEY));
     if (savedFt > 0) side.style.width = `${savedFt}px`;
     // Redimensionnement fenêtre (rotation mobile, split desktop) :
-    // l'orientation du split md suit la place disponible.
-    window.addEventListener("resize", () => this.updateSplitLayout());
+    // le panneau re-bascule dock ↔ overlay et re-plafonne sa largeur
+    // D'ABORD (#485 — syncFilePanelLayout rejoue les mesures dépendantes
+    // quand il change quelque chose), puis le split md se ré-évalue.
+    const onViewportChange = () => {
+      this.syncFilePanelLayout();
+      this.updateSplitLayout();
+    };
+    window.addEventListener("resize", onViewportChange);
+    // La sidebar est redimensionnable sans event resize fenêtre : sa
+    // largeur entre dans le calcul dock/overlay → on l'observe.
+    new ResizeObserver(onViewportChange).observe($("sidebar"));
+    // Débordement de la barre du viewer → fondu indicateur (m-45).
+    $("fv-bar").addEventListener("scroll", () => this.syncFvBarFade(), { passive: true });
+    // Le contenu de la barre change sans scroll ni resize (boutons zoom
+    // PDF affichés/masqués, bascule encodage…) → le fondu se recalcule
+    // aussi sur mutation, sinon .fv-more peut manquer à l'ouverture.
+    new MutationObserver(() => this.syncFvBarFade()).observe($("fv-bar"), {
+      childList: true, subtree: true, attributes: true,
+      attributeFilter: ["hidden", "class", "style"],
+    });
+    // Panneau en overlay (#485) : mode modal — Échap le referme pour
+    // rendre le fil d'une frappe (le ✕ passe par closeFilePanel, garde
+    // dirty comprise). Docké : Échap ne fait rien, panneau persistant.
+    // Hiérarchie : defaultPrevented = touche déjà consommée (éditeur,
+    // recherche…) ; hors panneau, seuls les vrais champs éditables
+    // (composer, inputs…) gardent leur Échap — boutons, liens et focus
+    // body restent neutres et referment l'overlay.
+    window.addEventListener("keydown", (e) => {
+      const p = $("file-panel");
+      if (e.key !== "Escape" || e.defaultPrevented || p.hidden
+          || !p.classList.contains("fp-overlay")
+          || document.querySelector("dialog[open]")) return;
+      const t = e.target as HTMLElement | null;
+      if (t instanceof HTMLElement && !t.closest("#file-panel")
+          && t.closest("input, textarea, select, [contenteditable]")) return;
+      this.closeFilePanel();
+    });
 
     // Chemins de fichiers cliquables dans les messages → panneau latéral.
     $("events").addEventListener("click", (e) => {
@@ -2106,12 +2231,10 @@ export class FileExplorer {
       if (opening) {
         p.hidden = false;
         nav.push("files");
-        // L'arbre + le viewer ont besoin de largeur (desktop seulement :
-        // sur Android le panneau est fixe plein écran, pas de width inline).
-        if (!isAndroid()) {
-          const w = Math.max(Number(p.style.width.replace("px", "")) || 0, 620);
-          p.style.width = `${Math.min(w, window.innerWidth - 120)}px`;
-        }
+        // Largeur = préférence « voulue » bornée par le mode courant +
+        // bascule dock ↔ overlay selon la place réelle (sync gère les
+        // deux — desktop seulement, no-op Android).
+        this.syncFilePanelLayout();
         // Arbre déjà affiché dans le flottant détaché : setTreeVisible
         // rechargerait l'arbre (watches actives → pas périmé) et
         // viderait la recherche — on saute.

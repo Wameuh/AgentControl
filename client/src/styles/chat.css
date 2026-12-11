@@ -1290,7 +1290,9 @@ html.nocv #events > .ev {
 #queue-open.on { border-color: var(--accent); color: var(--accent-ink); }
 .q-item {
   display: flex; align-items: center; gap: 5px; max-width: 340px;
-  min-width: 0;
+  /* min-width:auto (min-content) : la chip ne se comprime pas sous ses
+     actions — la barre wrappe sur la ligne suivante au lieu de couper
+     les boutons à droite quand la colonne rétrécit (m-46). */
   background: var(--glass); border: 1px solid var(--line);
   border-radius: 8px; padding: 3px 8px; font-size: 11.5px;
 }
@@ -1321,6 +1323,14 @@ html.nocv #events > .ev {
   flex-shrink: 0; display: flex; flex-direction: column; max-height: 42%;
   border-top: 1px solid var(--line);
   background: rgba(var(--tint-rgb), .02);
+  /* Query container pour les dégradations ci-dessous : sa largeur =
+     colonne de lecture (≤ 900 px, margin auto) — un panneau fichiers
+     docké l'amenuise sans rétrécir la fenêtre, là où une media query
+     viewport serait aveugle (#453). Sur #queue-panel et pas #chat :
+     ses descendants n'ont pas de position:fixed à piéger sur les
+     WebKit/Safari intermédiaires (container-type = containing block
+     des fixed dans l'ancienne spec). */
+  container-type: inline-size;
 }
 #qp-head {
   display: flex; align-items: center; gap: 8px; flex: none;
@@ -1365,6 +1375,14 @@ html.nocv #events > .ev {
 .qp-item.qp-steer { border-style: dashed; }
 .qp-steer .qp-idx { display: inline-flex; color: var(--accent-ink); }
 .qp-steer .qp-idx .ic { width: 12px; height: 12px; display: block; }
+/* Colonne chat réduite (panneau fichiers docké — plancher ~400 px) :
+   le libellé « Envoyer maintenant » de la file cède la place à son
+   icône ⚡ (l'infobulle garde le sens) pour que les actions restent
+   dans le panneau sans déborder (m-46). Le @container mesure
+   #queue-panel (largeur = colonne chat tant qu'elle est < 900 px). */
+@container (max-width: 470px) {
+  .qp-sendnow span { display: none; }
+}
 .qp-steer-tag {
   flex: none; align-self: center; font-size: 10px; color: var(--accent-ink);
   border: 1px solid var(--accent); border-radius: 8px; padding: 1px 6px;
