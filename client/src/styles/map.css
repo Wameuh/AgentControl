@@ -80,7 +80,7 @@ body.android #map-svg { touch-action: none; }
 }
 #map-svg .grp:hover .grp-label { fill: var(--ink); }
 #map-svg .n-grp .nc { stroke: var(--accent); }
-#map-svg .n-grp { color: var(--accent); }
+#map-svg .n-grp { color: var(--accent-ink); }
 
 /* --- Nœuds --- */
 #map-svg .n[data-session], #map-svg .n[data-comp], #map-svg .n[data-group] {

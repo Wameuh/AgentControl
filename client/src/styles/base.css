@@ -64,6 +64,19 @@
   /* Texte posé sur un bloc --accent plein (perm-primary, CTA) —
      distinct de --msg-user-fg, qui ne vise plus que la bulle. */
   --on-accent: #1a1d16;
+  /* Accent « encre » : la couleur d'accent assombrie vers --ink, réservée
+     aux usages texte/icône. En sombre l'accent est déjà clair sur fond
+     sombre → alias direct ; en clair le mix garantit ≥4,5:1 sur les
+     surfaces teintées (les pastels d'accent restent pour les fills,
+     bordures et le mesh — contraste non-texte 3:1 suffisant). */
+  --accent-ink: var(--accent);
+  /* Alias historiques utilisés çà et là (web, mobile, dialogs) —
+     résolus ici pour ne plus dépendre du fallback implicite. */
+  --fg: var(--ink);
+  --fg-dim: var(--muted);
+  --mono: Mono, ui-monospace, monospace;
+  --danger: var(--err);
+  --panel2: var(--panel-solid);
   --radius: 14px;
 }
 
@@ -80,6 +93,9 @@ body {
   font: 14px/1.55 Instrument, system-ui, sans-serif;
   overflow: hidden;
 }
+/* Placeholder = --dim (le plus clair des textes AA) : la couleur
+   native du user-agent tombait à ~3:1 dans les deux thèmes (m-2). */
+::placeholder { color: var(--dim); }
 #mesh-bg { position: fixed; inset: 0; z-index: 0; }
 
 /* Thème clair : même univers minéral, fond papier */
@@ -87,15 +103,25 @@ body {
   color-scheme: light;
   --bg: #e9e5d8;
   --ink: #2b2a24;
-  --muted: #5c5a4e;
-  --dim: #7a7768;
-  --sand: #8a6f3e;
-  --sage: #4f6b42;
-  --gold: #93712f;
-  --violet: #6b4d8c;
-  --red: #b04a3e;
-  --opal: #3f6f6a;
-  --forge-gitlab: #cf6f1e;
+  /* Neutres « encre » remontés sous le seuil AA (le --dim #7a7768
+     n'atteignait que 3,6:1) : --muted et --dim restent sous --ink en
+     luminance, mais tout texte secondaire tient ≥4,5:1 même sur les
+     fonds teintés accent les plus sombres (violet fort ≈ 4,6:1). */
+  --muted: #53513f;
+  --dim: #57553e;
+  /* Teintes d'état : chaque valeur est choisie pour ≥4,5:1 sur papier
+     ET sur le fond teinté le plus défavorable (accent fort). */
+  --sand: #65512a;
+  --sage: #3f5a35;
+  --gold: #6a4e10;
+  --violet: #634684;
+  --red: #8f342a;
+  --opal: #335955;
+  --forge-gitlab: #77460d;
+  /* L'accent « sauge » par défaut n'est plus var(--sand) : --sand est
+     remonté pour le texte, l'accent de surface garde sa teinte
+     d'origine (fills, bordures, mesh, surfaces teintées inchangés). */
+  --accent: #8a6f3e;
   --tint-rgb: 43, 42, 36;
   --line: rgba(var(--tint-rgb), .16);
   --line-strong: rgba(var(--tint-rgb), .32);
@@ -108,9 +134,14 @@ body {
   /* Puits de code gris très clair — neutre, ni kaki ni lavande. */
   --code-bg: #e7e5db;
   --accent-rgb: 138, 111, 62;
-  /* Bulle = teinte claire de l'accent (suit les themes via color-mix)
-     avec texte foncé — fini le brun-olive plein avec texte crème. */
-  --msg-user-bg: color-mix(in srgb, var(--accent) 18%, #f6f3ea);
+  /* Accent « encre » : 50 % d'accent + 50 % d'encre — même famille de
+     teinte, ≥5,5:1 sur toutes les surfaces teintées (les accents
+     clairs à 100 % tombaient à 3,2–4,2:1 en texte). */
+  --accent-ink: color-mix(in srgb, var(--accent) 50%, var(--ink));
+  /* Bulle = teinte accent plus marquée (30 % au lieu de 18 %) : le
+     beige pâle était indiscernable du fond papier (m-4). Le texte --ink
+     et les liens --msg-user-link restent ≥4,5:1 dans tous les accents. */
+  --msg-user-bg: color-mix(in srgb, var(--accent) 30%, #f6f3ea);
   --msg-user-fg: var(--ink);
   /* --link porte le mix une fois : --msg-user-link s'y réfère sans
      circularité, et les overrides des blocs theme-X / accent-strong

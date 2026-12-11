@@ -410,8 +410,8 @@ body.android #btn-mic { align-self: flex-end; }
 body.android .ss-bypass {
   display: flex; align-items: center; gap: 9px;
   margin: 4px 2px 8px; padding: 10px 12px; border-radius: 10px;
-  border: 1px solid rgba(224, 201, 150, .45);
-  background: rgba(224, 201, 150, .1);
+  border: 1px solid color-mix(in srgb, var(--gold) 45%, transparent);
+  background: color-mix(in srgb, var(--gold) 10%, transparent);
   color: var(--gold); font-size: 13.5px;
 }
 body.android .ss-bypass .ic { width: 17px; height: 17px; flex: none; }

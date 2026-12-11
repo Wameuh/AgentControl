@@ -32,7 +32,7 @@
 .pv-filter input { border: 0; outline: none; background: transparent; color: var(--ink); font: inherit; font-size: 13px; width: 190px; padding: 0; }
 .pv-advtgl { display: inline-flex; align-items: center; gap: 8px; color: var(--muted); font-size: 13px; cursor: pointer; }
 .pv-advn:not(:empty) {
-  font-size: 11px; color: var(--accent); border: 1px solid rgba(var(--accent-rgb), .5);
+  font-size: 11px; color: var(--accent-ink); border: 1px solid rgba(var(--accent-rgb), .5);
   border-radius: 999px; padding: 0 6px; font-variant-numeric: tabular-nums;
 }
 
@@ -97,7 +97,7 @@
 /* Récapitulatif */
 .pv-diff { display: flex; flex-direction: column; gap: 12px; padding: 18px; overflow-y: auto; background: rgba(var(--tint-rgb), .025); }
 .pv-diff h5 { margin: 0; font-size: 13.5px; font-weight: 600; display: flex; justify-content: space-between; }
-.pv-count { color: var(--accent); font-variant-numeric: tabular-nums; }
+.pv-count { color: var(--accent-ink); font-variant-numeric: tabular-nums; }
 .pv-list, .pv-warns { list-style: none; margin: 0; padding: 0; display: flex; flex-direction: column; gap: 8px; }
 .pv-list li {
   display: grid; grid-template-columns: minmax(0, 1fr) auto; gap: 2px 8px; align-items: center;
@@ -106,7 +106,7 @@
 .pv-list li.pv-empty { display: block; border-style: dashed; background: transparent; color: var(--dim); font-size: 12px; }
 .pv-dn { font-size: 12.5px; color: var(--ink); min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .pv-dv { grid-column: 1; font-family: Mono, ui-monospace, monospace; font-size: 11px; color: var(--dim); overflow-wrap: anywhere; }
-.pv-dv b { color: var(--accent); font-weight: 500; }
+.pv-dv b { color: var(--accent-ink); font-weight: 500; }
 .pv-list li button { grid-row: 1 / span 2; grid-column: 2; border: 0; background: transparent; padding: 4px; color: var(--dim); border-radius: 6px; }
 .pv-list li button .ic { width: 13px; height: 13px; display: block; }
 .pv-warns li { display: flex; gap: 8px; align-items: flex-start; font-size: 12px; color: var(--warn); }

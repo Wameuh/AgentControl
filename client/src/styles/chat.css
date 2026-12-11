@@ -17,7 +17,7 @@
   position: absolute; right: max(34px, calc(50% - var(--read-col-h, 450px) + 34px)); bottom: calc(100px + var(--dock-h, 0px)); z-index: 15;
   border-radius: 999px; padding: 7px 14px; font-size: 14px;
   background: var(--panel-solid); border: 1px solid var(--line-strong);
-  color: var(--accent); cursor: pointer; box-shadow: 0 4px 18px rgba(0, 0, 0, .4);
+  color: var(--accent-ink); cursor: pointer; box-shadow: 0 4px 18px rgba(0, 0, 0, .4);
 }
 #btn-bottom:hover { color: var(--ink); border-color: var(--accent); }
 #btn-bottom .ic { width: 14px; height: 14px; }
@@ -49,7 +49,7 @@
 .toast.t-error { border-left-color: var(--err); }
 .toast-msg { flex: 1; min-width: 0; white-space: pre-wrap; word-break: break-word; user-select: text; }
 .toast-x { flex: none; padding: 0 5px; font-size: 11px; opacity: .55; }
-.toast-x:hover { opacity: 1; color: var(--accent); }
+.toast-x:hover { opacity: 1; color: var(--accent-ink); }
 
 /* Progression du téléchargement APK (update Android) : toast dédié non
    auto-dismiss, remplacé par le résultat d'install. */
@@ -116,7 +116,7 @@
   background: transparent; color: var(--ink); font: inherit;
   font-weight: 500; cursor: pointer;
 }
-#chat-title:hover { color: var(--accent); background: rgba(var(--tint-rgb), .07); }
+#chat-title:hover { color: var(--accent-ink); background: rgba(var(--tint-rgb), .07); }
 #chat-title .ct-txt { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 #chat-title .ct-chev { display: inline-flex; flex: none; color: var(--dim); }
 #chat-title .ct-chev .ic { width: 12px; height: 12px; }
@@ -269,8 +269,8 @@ body:not(.android) #chat-more { display: inline-flex; }
 .aop-bypass {
   display: flex; align-items: center; gap: 9px;
   margin: 2px 0 8px; padding: 8px 10px; border-radius: 9px;
-  border: 1px solid rgba(224, 201, 150, .45);
-  background: rgba(224, 201, 150, .1);
+  border: 1px solid color-mix(in srgb, var(--gold) 45%, transparent);
+  background: color-mix(in srgb, var(--gold) 10%, transparent);
   color: var(--gold); font-size: 12.5px;
 }
 .aop-bypass .ic { width: 15px; height: 15px; flex: none; }
@@ -478,12 +478,12 @@ body.android #read-col-grip { display: none !important; }
 #search-more {
   width: 100%; padding: 8px; background: none; border: 0;
   border-top: 1px solid var(--line); border-radius: 0;
-  color: var(--accent); font-size: 12px; cursor: pointer;
+  color: var(--accent-ink); font-size: 12px; cursor: pointer;
 }
 #search-more:hover { background: rgba(var(--tint-rgb), .05); }
 /* Flash sur le bloc ciblé par un saut de recherche */
 @keyframes hit-flash {
-  0% { background: rgba(224, 201, 150, .35); }
+  0% { background: color-mix(in srgb, var(--gold) 35%, transparent); }
   100% { background: transparent; }
 }
 .ev.hit-flash { animation: hit-flash 1.6s ease-out; border-radius: 8px; }
@@ -687,8 +687,8 @@ img.md-img {
    à chaque tool_call_update et à la mort de session). Distincte de
    has-new : sortie arrivée bloc replié = pastille statique, jamais
    animée — « non lu » ne doit pas se déguiser en « ça tourne ». */
-.tool-head.tool-active .tool-ico { animation: pulse 1.2s infinite; color: var(--accent); }
-.tool-head.has-new .tool-ico { color: var(--accent); }
+.tool-head.tool-active .tool-ico { animation: pulse 1.2s infinite; color: var(--accent-ink); }
+.tool-head.has-new .tool-ico { color: var(--accent-ink); }
 .tool-head.has-new .tool-ico::after {
   content: ""; position: absolute; top: -2px; right: -4px;
   width: 6px; height: 6px; border-radius: 50%;
@@ -699,7 +699,7 @@ img.md-img {
      mouvement. */
   .tool-head.tool-active .tool-ico { animation: none; }
 }
-.tool-title { flex: 1; font-family: Mono, ui-monospace, monospace; font-size: 12.5px; color: var(--accent); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.tool-title { flex: 1; font-family: Mono, ui-monospace, monospace; font-size: 12.5px; color: var(--accent-ink); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .tool-body { border-top: 1px solid var(--line); padding: 9px 12px; }
 .tool-cmd { margin: 0 0 8px; padding: 6px 9px; font: 12px/1.5 Mono, ui-monospace, monospace; white-space: pre-wrap; word-break: break-all; color: var(--fg); background: rgba(var(--tint-rgb), .05); border-left: 2px solid var(--accent); border-radius: 6px; }
 .tool-out { margin: 0; font: 12px/1.5 Mono, ui-monospace, monospace; white-space: pre-wrap; word-break: break-all; color: var(--muted); max-height: 400px; overflow-y: auto; }
@@ -823,7 +823,7 @@ img.md-img {
 #perm-dock .pd-card.pending { opacity: .7; }
 #perm-dock .pd-head { display: flex; align-items: center; gap: 8px; min-height: 40px; }
 #perm-dock .pd-head > .ic { width: 16px; height: 16px; color: var(--red); }
-#perm-dock .pd-question .pd-head > .ic { color: var(--accent); }
+#perm-dock .pd-question .pd-head > .ic { color: var(--accent-ink); }
 #perm-dock .pd-title {
   flex: 1; min-width: 0; font-size: 14.5px; font-weight: 500; color: var(--ink);
   cursor: pointer;
@@ -928,7 +928,7 @@ img.md-img {
 .att-chip .x { flex: none; padding: 1px; color: var(--dim); }
 .att-chip .x:hover { color: var(--ink); }
 .att-chip .x .ic { width: 10px; height: 10px; }
-.att-chip.att-err { border-color: rgba(232, 148, 134, .5); }
+.att-chip.att-err { border-color: color-mix(in srgb, var(--err) 50%, transparent); }
 .att-chip.att-err .s { color: var(--err); }
 /* Progression : filet accent en pied de chip. */
 .att-chip .pg {
@@ -959,7 +959,7 @@ img.md-img {
 #btn-mic .ic { width: 17px; height: 17px; }
 #btn-mic[hidden] { display: none; }
 #btn-mic.stt-denied { opacity: .45; }
-#btn-mic.stt-on { color: var(--accent); border-color: var(--accent); }
+#btn-mic.stt-on { color: var(--accent-ink); border-color: var(--accent); }
 #btn-mic.stt-on::before {
   content: ""; position: absolute; inset: -5px; border-radius: 13px;
   border: 2px solid var(--accent); pointer-events: none;
@@ -984,7 +984,7 @@ img.md-img {
 #mic-hint[hidden] { display: none; }
 #mic-hint .mh-link {
   background: none; border: none; padding: 0; font: inherit;
-  color: var(--accent); text-decoration: underline; cursor: pointer;
+  color: var(--accent-ink); text-decoration: underline; cursor: pointer;
 }
 #mic-hint .mh-x {
   margin-left: auto; flex: none; background: none; border: none;
@@ -1010,7 +1010,7 @@ img.md-img {
 }
 .ac-item { display: flex; gap: 10px; align-items: baseline; padding: 8px 13px; cursor: pointer; }
 .ac-item:hover, .ac-item.sel { background: rgba(var(--accent-rgb), .08); }
-.ac-item .n { font-family: Mono, ui-monospace, monospace; color: var(--accent); flex: none; }
+.ac-item .n { font-family: Mono, ui-monospace, monospace; color: var(--accent-ink); flex: none; }
 .ac-item .h { color: var(--dim); font-size: 12px; flex: none; }
 .ac-item .d { color: var(--ink); font-size: 12.5px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 
@@ -1099,7 +1099,7 @@ img.md-img {
 /* Mode « bypass » sélectionné : le sélecteur lui-même passe en alerte
    (en plus de la pastille #chat-bypass) — le choix le plus risqué ne
    doit pas ressembler aux autres. */
-#mode-select.bp { color: var(--gold); border-color: rgba(224, 201, 150, .55); }
+#mode-select.bp { color: var(--gold); border-color: color-mix(in srgb, var(--gold) 55%, transparent); }
 /* Libellé discret devant le sélecteur auto-compact (#428) — le contrôle
    reste dans le header (réglage par session comme mode/modèle) mais
    annonce sa fonction au lieu d'un « inherit/on/off » cryptique. */
@@ -1123,18 +1123,18 @@ select option { background: var(--panel-solid); color: var(--ink); }
   background: rgba(var(--tint-rgb), .07); color: var(--muted);
   border: 1px solid var(--line);
 }
-.badge.ok, .badge.st-idle, .badge.st-running { color: var(--sage); border-color: rgba(184, 207, 174, .4); }
+.badge.ok, .badge.st-idle, .badge.st-running { color: var(--sage); border-color: color-mix(in srgb, var(--sage) 40%, transparent); }
 /* Occupé/en attente : sand littéral, pas --accent — certains accents
    (violet, doré) aliaseraient compacting/asleep/warn. « sauge » = sand :
    le défaut garde le rendu actuel, l'état reste unique sous tout accent. */
-.badge.st-working, .badge.st-waiting_input { color: var(--sand); border-color: rgba(205, 182, 140, .45); }
-.badge.st-compacting { color: var(--violet); border-color: rgba(196, 169, 220, .45); }
-.badge.warn, .badge.st-interrupted { color: var(--gold); border-color: rgba(224, 201, 150, .4); }
-.badge.st-asleep { color: var(--violet); border-color: rgba(196, 169, 220, .45); }
-.badge.st-failed, .badge.st-dead, .badge.st-error { color: var(--err); border-color: rgba(232, 148, 134, .45); cursor: pointer; }
+.badge.st-working, .badge.st-waiting_input { color: var(--sand); border-color: color-mix(in srgb, var(--sand) 45%, transparent); }
+.badge.st-compacting { color: var(--violet); border-color: color-mix(in srgb, var(--violet) 45%, transparent); }
+.badge.warn, .badge.st-interrupted { color: var(--gold); border-color: color-mix(in srgb, var(--gold) 40%, transparent); }
+.badge.st-asleep { color: var(--violet); border-color: color-mix(in srgb, var(--violet) 45%, transparent); }
+.badge.st-failed, .badge.st-dead, .badge.st-error { color: var(--err); border-color: color-mix(in srgb, var(--err) 45%, transparent); cursor: pointer; }
 /* Outil bloqué sur une permission en attente (m-1) : teinte or —
    « en cours » ne dit pas que l'agent attend une décision. */
-.badge.st-waitperm { color: var(--gold); border-color: rgba(224, 201, 150, .45); }
+.badge.st-waitperm { color: var(--gold); border-color: color-mix(in srgb, var(--gold) 45%, transparent); }
 /* Pastille « Sans confirmation » (Bypass Permissions) : icône + texte ;
    le texte ellipsise avant que la pastille ne doive disparaître, et le
    media 1100 px la réduit à l'icône seule (info-bulle conservée). */
@@ -1147,7 +1147,7 @@ select option { background: var(--panel-solid); color: var(--ink); }
   min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
 }
 #chat-ctx { cursor: default; display: inline-flex; align-items: center; gap: 7px; min-width: 0; }
-#chat-ctx.ctx-hot { color: var(--err); border-color: rgba(232, 148, 134, .45); }
+#chat-ctx.ctx-hot { color: var(--err); border-color: color-mix(in srgb, var(--err) 45%, transparent); }
 /* Jauge contexte : « Contexte N % » + mini-barre — les tokens exacts
    restent dans .ctx-tok (lu par la barre/sous-titre mobile, jamais
    affiché ici : le % + la barre suffisent, le détail est en infobulle).
@@ -1167,8 +1167,8 @@ select option { background: var(--panel-solid); color: var(--ink); }
 /* Pastille rate limit provider (#460) — même langage que la jauge
    contexte : libellé i18n + mini-barre, warn quand ça coince. */
 #chat-rl { cursor: default; flex: none; display: inline-flex; align-items: center; gap: 7px; }
-#chat-rl.rl-hot { color: var(--gold); border-color: rgba(224, 201, 150, .4); }
-#chat-rl.rl-hot.severe { color: var(--err); border-color: rgba(232, 148, 134, .45); }
+#chat-rl.rl-hot { color: var(--gold); border-color: color-mix(in srgb, var(--gold) 40%, transparent); }
+#chat-rl.rl-hot.severe { color: var(--err); border-color: color-mix(in srgb, var(--err) 45%, transparent); }
 #chat-rl .rl-pct { font-family: inherit; }
 #chat-rl .rl-bar {
   display: inline-block; width: 40px; height: 5px; flex: none;
@@ -1220,7 +1220,7 @@ details.th .ic-thought { width: 12px; height: 12px; }
 
 /* Caret d'expand sur les tool calls */
 .tool-head .ic-caret { width: 11px; height: 11px; color: var(--dim); }
-.tool.open .tool-head .ic-caret { transform: rotate(90deg); color: var(--accent); }
+.tool.open .tool-head .ic-caret { transform: rotate(90deg); color: var(--accent-ink); }
 
 /* Tool head : tronquer le titre quand la fenêtre est étroite */
 .tool-head { display: flex; align-items: center; gap: 8px; min-width: 0; overflow: hidden; }
@@ -1287,7 +1287,7 @@ html.nocv #events > .ev {
 }
 #queue-open .ic { width: 12px; height: 12px; }
 #queue-open .n { font-variant-numeric: tabular-nums; }
-#queue-open.on { border-color: var(--accent); color: var(--accent); }
+#queue-open.on { border-color: var(--accent); color: var(--accent-ink); }
 .q-item {
   display: flex; align-items: center; gap: 5px; max-width: 340px;
   min-width: 0;
@@ -1299,7 +1299,7 @@ html.nocv #events > .ev {
   white-space: nowrap; color: var(--muted);
 }
 .q-item button { padding: 1px 5px; font-size: 10px; flex: none; }
-.q-item button:hover:not(:disabled) { border-color: var(--accent); color: var(--accent); }
+.q-item button:hover:not(:disabled) { border-color: var(--accent); color: var(--accent-ink); }
 .q-item button:disabled { opacity: .4; cursor: default; }
 /* « Retirer » = libellé texte (le ✕ icône-only reste réservé à fermer). */
 .q-item .q-drop, .qp-acts .q-drop { color: var(--dim); }
@@ -1308,7 +1308,7 @@ html.nocv #events > .ev {
    actions — bordure pointillée pour le distinguer d'une vraie entrée
    de file (éditable/retirable). */
 .q-item.q-steer { border-style: dashed; }
-.q-steer-ic { flex: none; display: inline-flex; color: var(--accent); }
+.q-steer-ic { flex: none; display: inline-flex; color: var(--accent-ink); }
 .q-steer-ic .ic { width: 11px; height: 11px; display: block; }
 /* « Envoyer maintenant » : icône ⚡ + libellé (≠ ⤒ « Premier post »). */
 .qp-sendnow { display: inline-flex; align-items: center; gap: 3px; }
@@ -1358,15 +1358,15 @@ html.nocv #events > .ev {
 .qp-acts { display: flex; gap: 4px; flex: none; margin-left: auto; }
 .qp-acts button { padding: 2px 6px; font-size: 10px; }
 .qp-acts button .ic { width: 11px; height: 11px; display: block; }
-.qp-acts button:hover:not(:disabled) { border-color: var(--accent); color: var(--accent); }
+.qp-acts button:hover:not(:disabled) { border-color: var(--accent); color: var(--accent-ink); }
 .qp-acts button:disabled { opacity: .4; cursor: default; }
 /* Steer en vol dans le panneau : même distinction pointillée + tag
    « injection en cours » (pas d'actions — hors prompt_queue). */
 .qp-item.qp-steer { border-style: dashed; }
-.qp-steer .qp-idx { display: inline-flex; color: var(--accent); }
+.qp-steer .qp-idx { display: inline-flex; color: var(--accent-ink); }
 .qp-steer .qp-idx .ic { width: 12px; height: 12px; display: block; }
 .qp-steer-tag {
-  flex: none; align-self: center; font-size: 10px; color: var(--accent);
+  flex: none; align-self: center; font-size: 10px; color: var(--accent-ink);
   border: 1px solid var(--accent); border-radius: 8px; padding: 1px 6px;
   white-space: nowrap;
 }
@@ -1391,7 +1391,7 @@ html.nocv #events > .ev {
    l'indicateur discret demandé ; clic = désépingler. */
 .ev.pinned .pin-tag {
   opacity: 1; pointer-events: auto;
-  color: var(--accent); border-color: var(--accent);
+  color: var(--accent-ink); border-color: var(--accent);
 }
 .ev.pinned { outline: 1px solid rgba(var(--accent-rgb), .35); outline-offset: -1px; }
 /* Pas de survol au tactile : l'épingle est toujours à demi visible. */
@@ -1408,7 +1408,7 @@ body.android .ev.pinned .pin-tag { opacity: 1; }
 }
 .msg-tts .ic { width: 15px; height: 15px; display: block; }
 .msg-tts:hover { color: var(--ink); opacity: 1; }
-.msg-tts.tts-on { color: var(--accent); opacity: 1; }
+.msg-tts.tts-on { color: var(--accent-ink); opacity: 1; }
 .msg-tts.tts-on .ic { animation: tts-wave 1.6s ease-in-out infinite; }
 @keyframes tts-wave {
   0%, 100% { opacity: 1; }
@@ -1443,7 +1443,7 @@ body.android .ev.pinned .pin-tag { opacity: 1; }
 .pin-row:not(.dead):hover { border-color: var(--accent); }
 /* Épinglé mort : journal vidé/compacté — extrait lisible, saut impossible. */
 .pin-row.dead { opacity: .65; }
-.pin-ico { flex: none; color: var(--accent); display: inline-flex; }
+.pin-ico { flex: none; color: var(--accent-ink); display: inline-flex; }
 .pin-ico .ic { width: 12px; height: 12px; }
 .pin-type {
   flex: none; font-size: 10.5px; color: var(--muted);
@@ -1458,7 +1458,7 @@ body.android .ev.pinned .pin-tag { opacity: 1; }
 .pin-dead .ic { width: 12px; height: 12px; }
 .pin-unpin { flex: none; padding: 2px 6px; }
 .pin-unpin .ic { width: 11px; height: 11px; display: block; }
-.pin-unpin:hover { border-color: var(--accent); color: var(--accent); }
+.pin-unpin:hover { border-color: var(--accent); color: var(--accent-ink); }
 
 /* Panneau des étapes de tâche (skill ac-steps) : dans le flux comme
    #pins-panel — nom + badge coloré par statut. */
@@ -1493,9 +1493,9 @@ body.android .ev.pinned .pin-tag { opacity: 1; }
   flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis;
   white-space: nowrap; color: var(--muted);
 }
-.sp-in_progress .sp-badge { color: var(--sand); border-color: rgba(205, 182, 140, .45); }
+.sp-in_progress .sp-badge { color: var(--sand); border-color: color-mix(in srgb, var(--sand) 45%, transparent); }
 .sp-in_progress .sp-name { color: var(--ink); }
-.sp-done .sp-badge { color: var(--sage); border-color: rgba(184, 207, 174, .4); }
+.sp-done .sp-badge { color: var(--sage); border-color: color-mix(in srgb, var(--sage) 40%, transparent); }
 .sp-done .sp-name { color: var(--dim); text-decoration: line-through; }
 .sp-abandoned .sp-name { color: var(--dim); text-decoration: line-through; }
 

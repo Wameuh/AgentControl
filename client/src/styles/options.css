@@ -82,7 +82,7 @@ body.android #tb-options { display: none; }
 .upd-status.err { color: var(--err); }
 .upd-foot { display: flex; justify-content: space-between; gap: 10px; }
 .upd-foot .link {
-  border: 0; background: transparent; padding: 0; color: var(--accent);
+  border: 0; background: transparent; padding: 0; color: var(--accent-ink);
   font-size: 12.5px; text-decoration: underline; text-underline-offset: 3px;
 }
 .upd-foot .link:hover:not(:disabled) { background: transparent; color: var(--ink); }
