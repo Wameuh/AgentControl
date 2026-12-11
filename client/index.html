@@ -136,7 +136,7 @@
             <button id="btn-fresh" hidden data-i18n="fresh_ctx" data-i18n-title="fresh_ctx_title" title="New context">New context</button>
             <button id="btn-sleep" hidden data-i18n="ctx_sleep">Sleep</button>
           </div>
-          <div id="search-wrap" hidden>
+          <div id="search-wrap" class="chat-overlay" hidden>
             <div id="search-bar">
               <input id="search-input" data-i18n-ph="search_ph" placeholder="Search history…" />
               <span id="search-count"></span>
@@ -219,7 +219,7 @@
             <button id="btn-mic" type="button" hidden data-icon="mic" data-i18n-title="stt_mic" title="Dictation"></button>
             <button id="btn-send" data-i18n="send">Send</button>
           </footer>
-          <div id="settings-view" tabindex="-1" hidden>
+          <div id="settings-view" class="chat-overlay" tabindex="-1" hidden>
             <header id="settings-head">
               <span id="settings-title" data-i18n="settings_h">Settings</span>
               <span id="s-version"></span>
@@ -587,7 +587,7 @@
               <button id="s-save" type="button" class="s-act primary" data-i18n="save" disabled>Save</button>
             </footer>
           </div>
-          <div id="conn-view" tabindex="-1" hidden>
+          <div id="conn-view" class="chat-overlay" tabindex="-1" hidden>
             <header id="connview-head">
               <span id="connview-title" data-i18n="conn_h">Connect to daemon</span>
               <button id="connview-close" data-icon="close" data-i18n-title="close" title="Close"></button>
@@ -678,7 +678,7 @@
               </details>
             </div>
           </div>
-          <div id="map-view" tabindex="-1" hidden>
+          <div id="map-view" class="chat-overlay" tabindex="-1" hidden>
             <header id="map-head">
               <span id="map-h" data-i18n="map_title">Map</span>
               <span id="map-stats"></span>
@@ -706,7 +706,7 @@
               <div id="map-info" hidden></div>
             </div>
           </div>
-          <div id="components-view" tabindex="-1" hidden>
+          <div id="components-view" class="chat-overlay" tabindex="-1" hidden>
             <header id="comp-head">
               <span id="comp-title" data-i18n="comp_h">Components</span>
               <div id="comp-tabs" role="tablist">
@@ -789,7 +789,7 @@
               </div>
             </div>
           </div>
-          <div id="logs-view" tabindex="-1" hidden>
+          <div id="logs-view" class="chat-overlay" tabindex="-1" hidden>
             <header id="logs-head">
               <span id="logs-title" data-i18n="logs">Logs</span>
               <div id="logs-tabs" role="tablist">
@@ -814,7 +814,7 @@
               <pre id="logs-out" class="log-view logs-live"></pre>
             </div>
           </div>
-          <div id="stats-view" tabindex="-1" hidden>
+          <div id="stats-view" class="chat-overlay" tabindex="-1" hidden>
             <header id="stats-head">
               <span id="stats-title" data-i18n="stats_title">Usage stats</span>
               <span class="comp-sp"></span>
@@ -827,13 +827,32 @@
             <div id="stats-body"></div>
             <div id="stats-cov" class="stats-note" hidden></div>
           </div>
-          <div id="plugin-view" tabindex="-1" hidden>
+          <div id="plugin-view" class="chat-overlay" tabindex="-1" hidden>
             <header id="pv-head">
               <span id="pv-title"></span>
               <span class="comp-sp"></span>
               <button type="button" id="pv-close" data-icon="close" data-i18n-title="close" title="Close"></button>
             </header>
             <iframe id="pv-frame" sandbox="allow-scripts" title="Plugin view"></iframe>
+          </div>
+          <!-- Vues « Dépôts » / « Backlog » desktop : panneaux pleins
+               dans #chat (même mécanique que settings-view) — les
+               listes #pr-list / #backlog-list y sont déplacées au boot
+               (sidebar.init). Sur Android elles restent dans la
+               sidebar, qui EST l'écran d'accueil. -->
+          <div id="repos-view" tabindex="-1" hidden>
+            <header id="rv-head">
+              <span id="rv-title" data-i18n="view_repos">Repos</span>
+              <span class="comp-sp"></span>
+              <button type="button" id="rv-close" data-icon="close" data-i18n-title="close" title="Close"></button>
+            </header>
+          </div>
+          <div id="backlog-view" tabindex="-1" hidden>
+            <header id="blv-head">
+              <span id="blv-title" data-i18n="view_backlog">Backlog</span>
+              <span class="comp-sp"></span>
+              <button type="button" id="blv-close" data-icon="close" data-i18n-title="close" title="Close"></button>
+            </header>
           </div>
         </main>
         <aside id="file-panel" hidden>

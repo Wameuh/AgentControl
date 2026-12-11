@@ -496,9 +496,15 @@ export class BacklogView {
       badge.hidden = true;
     }
 
-    const mgr = this.mgrHtml() + this.metricsHtml();
+    // Sections fixes en tête (Managers + non routés), file ensuite,
+    // section « Activité » EN DERNIER : les métriques prenaient toute
+    // la hauteur de la sidebar et la file (badge « 3 ») restait hors
+    // de vue — l'activité est consultable mais ne doit plus primer sur
+    // les items eux-mêmes.
+    const mgr = this.mgrHtml();
+    const actHtml = this.metricsHtml();
     if (st.kind !== "ok") {
-      this.renderState(el, st, mgr);
+      this.renderState(el, st, mgr + actHtml);
       return;
     }
     const items = st.items;
@@ -570,12 +576,14 @@ export class BacklogView {
     }
     if (!wv.length && !pv.length && !dv.length) {
       el.innerHTML =
-        html + `<div class="sess-none">${esc(t("bl_none_filt"))}</div>`;
+        html +
+        `<div class="sess-none">${esc(t("bl_none_filt"))}</div>` +
+        actHtml;
     } else {
       if (wv.length) html += this.section("bl_wip", wv, "wip");
       if (pv.length) html += this.section("bl_pending", pv, "pend");
       if (dv.length) html += this.section("bl_done", dv, "done");
-      el.innerHTML = html;
+      el.innerHTML = html + actHtml;
     }
     el.querySelector<HTMLSelectElement>("#bl-repo-sel")?.addEventListener(
       "change",
@@ -728,12 +736,13 @@ export class BacklogView {
     let body = "";
     if (open) {
       const sel =
+        `<div class="bl-m-win"><span class="bl-m-win-l">${esc(t("bl_m_window"))}</span>` +
         `<select id="bl-mw" title="${q(esc(t("bl_m_window")))}">` +
         M_WINDOWS.map(
           ([v, l]) =>
             `<option value="${v}"${v === this.metricsWin ? " selected" : ""}>${l}</option>`,
         ).join("") +
-        `</select>`;
+        `</select></div>`;
       const m = this.metrics;
       if (!m) {
         body = `<div class="sess-none">${icon("loader")} ${esc(t("bl_m_loading"))}</div>`;
@@ -881,8 +890,9 @@ export class BacklogView {
     });
   }
 
-  /** Redessine quand la sidebar change de largeur — le canvas suit
-   *  `width:100%` en CSS, seul le backing store DPR est à recaler. */
+  /** Redessine quand le canvas change de taille (panneau plein #chat,
+   *  sidebar Android, resize fenêtre) — `width:100%` en CSS, seul le
+   *  backing store DPR est à recaler. */
   private watchMetrics() {
     this.metricsRo?.disconnect();
     this.metricsRo = null;

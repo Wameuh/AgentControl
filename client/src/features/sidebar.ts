@@ -126,6 +126,10 @@ function nestSessions(rows: SessionMeta[]): { s: SessionMeta; depth: number }[] 
 }
 
 export class Sidebar {
+  /** Appelé quand un panneau plein #chat (Dépôts/Backlog) s'ouvre —
+   *  hook externe pour fermer les éléments de #chat sans close()
+   *  propre (barre de recherche, injectée depuis main.ts). */
+  onOpenView: (() => void) | null = null;
   private conns!: ConnectionManager;
   private groups!: GroupStore;
   private newSess!: NewSessionDialog;
@@ -220,7 +224,7 @@ export class Sidebar {
       componentsCapable: (c) => this.conns.rpcCapable(c, "list_components", "components"),
       openSession: (id, conn) => {
         this.closeChatOverlays();
-        void this.chat.open(id, false, conn);
+        void this.chat.open(id, false, conn, true);
       },
       hl: (txt) => this.hl(txt),
     });
@@ -247,7 +251,8 @@ export class Sidebar {
     this.closeChatOverlays();
     // chat.open retire les notifs done/error de la session ouverte
     // (#184 — point d'entrée unique de tous les chemins d'ouverture).
-    return this.chat.open(id);
+    // nav=true : sortie immédiate d'une éventuelle vue plein #chat.
+    return this.chat.open(id, false, "", true);
   }
 
   /** Ligne de session marquée active immédiatement au clic — avant tout
@@ -492,17 +497,95 @@ export class Sidebar {
     } else {
       this.renderList();
     }
+    // Desktop : la sidebar reste le navigateur de sessions même quand
+    // le panneau plein #chat montre Dépôts/Backlog — la liste doit
+    // suivre les données (sinon figée, voire vide au boot avec une vue
+    // persistée : le premier refresh ne rendait que la vue active).
+    // Le filtre partagé s'applique aux deux : taper filtre les PR du
+    // panneau ET les sessions du navigateur.
+    if (!isAndroid() && v !== "agents") this.renderList();
   }
 
   /** Bascule agents ↔ repos ↔ backlog (persistée). Passer en repos
    *  resynchronise le registre ; passer en backlog démarre son fetch
-   *  rapide (le quitter retombe sur la cadence badge ~60 s). */
+   *  rapide (le quitter retombe sur la cadence badge ~60 s). Desktop :
+   *  repos/backlog sont des panneaux plein #chat — tout overlay de
+   *  discussion ouvert doit d'abord sortir (deux panneaux pleins ne
+   *  peuvent coexister). */
   private setView(v: "agents" | "repos" | "backlog") {
     if (this.view === v) return;
     this.view = v;
     localStorage.setItem("ac-sideview", v);
+    if (!isAndroid() && v !== "agents") {
+      this.closeChatOverlays();
+      // search-wrap n'est pas un overlay géré par close() — sans ça une
+      // recherche ouverte (Ctrl+F) resterait sous le panneau et
+      // réapparaîtrait à la sortie de la vue.
+      this.onOpenView?.();
+    }
     this.applyView();
     if (v === "repos") void this.refresh();
+  }
+
+  /** Navigation UTILISATEUR vers une session (chat.open(nav=true) →
+   *  deps.onSessionNav — liste, notif, carte du diagramme, puce PR,
+   *  « À traiter »…) : une vue plein #chat masquerait la discussion →
+   *  retour à agents. Appelé au DÉBUT de open() : la vue sort même si
+   *  le chargement échoue ensuite. Les réouvertes techniques
+   *  (reopenIfConn, history_replayed) ne passent pas par ici. */
+  noteSessionOpened() {
+    if (!isAndroid() && this.view !== "agents") this.setView("agents");
+  }
+
+  /** Panneaux plein #chat gérés par leur propre setChatInert (settings,
+   *  logs, stats, composants, connexion, plugin, diagramme). La vue
+   *  Dépôts/Backlog ne doit PAS les pré-inerter : inerte posé sur un
+   *  overlay caché survivrait à son ouverture — son setChatInert(true)
+   *  saute toujours son propre panneau, qui resterait inerte à
+   * l'écran. */
+  private static readonly CHAT_OVERLAY_IDS = [
+    "conn-view", "settings-view", "map-view", "components-view",
+    "logs-view", "stats-view", "plugin-view",
+  ];
+
+  /** Éléments de #chat exemptés de l'inert du panneau de vue : les
+   *  overlays gèrent leur propre cycle inert (voir CHAT_OVERLAY_IDS)
+   *  et search-wrap doit pouvoir recevoir le focus dès open() — la
+   *  vue se referme une microtâche plus tard via le MutationObserver,
+   *  AVANT le paint : exempté, son input.focus() réussit tout de
+   *  suite et la recherche est utilisable dès son apparition. */
+  private static readonly SIDE_INERT_EXEMPT = new Set([
+    ...Sidebar.CHAT_OVERLAY_IDS, "search-wrap",
+  ]);
+
+  /** Un overlay plein #chat (Réglages, Journaux, Composants…) est
+   *  visible → les panneaux de vue doivent céder la place : deux
+   *  panneaux absolus inset:0 ne peuvent coexister (le dernier dans
+   *  le DOM gagnerait, l'autre resterait « ouvert » en dessous). */
+  private chatOverlayUp(): boolean {
+    return Sidebar.CHAT_OVERLAY_IDS.some((id) => {
+      const el = document.getElementById(id) as HTMLElement | null;
+      return !!el && !el.hidden;
+    });
+  }
+
+  /** Inert des éléments de #chat recouverts par un panneau de vue —
+   *  même mécanisme que setChatInert des overlays (clics + tabulation
+   *  hors du panneau). Le relèvement n'a lieu que si aucun autre
+   *  overlay n'est ouvert (sinon on ré-exposerait #input derrière lui). */
+  private setSideInert(on: boolean) {
+    const keep = on
+      ? this.view === "repos" ? "repos-view" : "backlog-view"
+      : "";
+    for (const el of [...($("chat").children)] as HTMLElement[]) {
+      if (el.id === keep) {
+        el.inert = false;
+      } else if (on) {
+        el.inert = !Sidebar.SIDE_INERT_EXEMPT.has(el.id);
+      } else if (!this.chatOverlayUp()) {
+        el.inert = false;
+      }
+    }
   }
 
   /** Ouverture/fermeture du diagramme — notifiée par MapView via deps.
@@ -583,10 +666,42 @@ export class Sidebar {
     $("sv-repos").setAttribute("aria-selected", String(!m && v === "repos"));
     $("sv-backlog").setAttribute("aria-selected", String(!m && v === "backlog"));
     $("sv-map").setAttribute("aria-selected", String(m));
-    $("session-list").hidden = v !== "agents";
+    $("session-list").hidden = isAndroid() ? v !== "agents" : false;
     $("pr-list").hidden = v !== "repos";
     $("backlog-list").hidden = v !== "backlog";
-    $("btn-new-session").hidden = v !== "agents";
+    $("btn-new-session").hidden = isAndroid() ? v !== "agents" : false;
+    // Desktop : les vues repos/backlog vivent dans des panneaux plein
+    // #chat — la sidebar garde onglets + filtre + sessions (navigateur
+    // permanent). Le diagramme (mapOpen) garde la priorité : les
+    // panneaux se masquent sans perdre la vue sous-jacente.
+    const desk = !isAndroid();
+    const reposOpen = desk && v === "repos" && !m;
+    const backlogOpen = desk && v === "backlog" && !m;
+    // Un overlay déjà ouvert prime sur le panneau — même arbitrage que
+    // le MutationObserver, mais aussi au boot : conn-view peut être
+    // ouverte par chat.init() AVANT ce premier applyView (observer pas
+    // encore installé, aucune mutation à observer). La vue cède vers
+    // agents ; on ne ferme PAS l'overlay (connView.close() marquerait
+    // l'accueil comme repoussé alors que rien n'est up).
+    if ((reposOpen || backlogOpen) && this.chatOverlayUp()) {
+      this.setView("agents");
+      return;
+    }
+    $("repos-view").hidden = !reposOpen;
+    $("backlog-view").hidden = !backlogOpen;
+    // Un panneau latéral (ré)affiché alors qu'un overlay/search-wrap est
+    // resté ouvert pendant mapOpen (l'observer ignore alors les
+    // ouvertures) → onOpenView les ferme : deux surfaces visibles sous
+    // #chat ne peuvent coexister. Idempotent — setView appelle déjà le
+    // même hook avant applyView.
+    if (reposOpen || backlogOpen) this.onOpenView?.();
+    $("chat").classList.toggle("sideview-open", reposOpen || backlogOpen);
+    this.setSideInert(reposOpen || backlogOpen);
+    // Le focus va au panneau (tabindex=-1, sans scroll) — comme les
+    // autres vues plein #chat : Échap et la tabulation restent dans
+    // la vue au lieu de tomber sur le composer masqué.
+    if (reposOpen) $("repos-view").focus({ preventScroll: true });
+    else if (backlogOpen) $("backlog-view").focus({ preventScroll: true });
     // Titre de la barre d'accueil mobile : libellé de la vue courante.
     if (isAndroid()) {
       $("m-home-title").textContent = t(
@@ -1441,12 +1556,52 @@ export class Sidebar {
       this.sessionAction(s, "delete", row ?? undefined);
     });
     $("sd-cancel").onclick = () => sd.close("cancel");
+    // Desktop : les listes des vues Repos/Backlog vivent dans les
+    // panneaux plein #chat (#repos-view / #backlog-view) — la sidebar
+    // reste le navigateur de sessions. Android : elles restent en
+    // place, la sidebar EST l'écran d'accueil.
+    if (!isAndroid()) {
+      $("repos-view").appendChild($("pr-list"));
+      $("backlog-view").appendChild($("backlog-list"));
+    }
     // Sélecteur de vue agents ↔ repos ↔ backlog : état persisté,
     // restauration avant le premier refresh (repos se synchronise
     // dessus, backlog démarre son fetch borné via applyView).
     const sv = localStorage.getItem("ac-sideview");
     this.view = sv === "repos" || sv === "backlog" ? sv : "agents";
     this.applyView();
+    // ✕ des panneaux plein #chat → retour à la vue agents (le choix
+    // reste persisté : recliquer l'onglet rouvre la vue).
+    for (const [viewId, closeId] of [
+      ["repos-view", "rv-close"],
+      ["backlog-view", "blv-close"],
+    ] as const) {
+      $(closeId).onclick = () => this.setView("agents");
+      $(viewId).addEventListener("keydown", (e) => {
+        if (e.key === "Escape") this.setView("agents");
+      });
+    }
+    // Un overlay de discussion ouvert pendant une vue plein #chat
+    // (Réglages, Journaux, Composants…) → retour à agents : deux
+    // panneaux absolus inset:0 ne peuvent coexister. Le callback est
+    // idempotent — il ne fait que refléter la priorité des overlays.
+    if (!isAndroid()) {
+      const watched = [...Sidebar.CHAT_OVERLAY_IDS, "search-wrap"];
+      const mo = new MutationObserver(() => {
+        if (this.view === "agents" || this.mapOpen) return;
+        for (const id of watched) {
+          const el = document.getElementById(id) as HTMLElement | null;
+          if (el && !el.hidden) {
+            this.setView("agents");
+            return;
+          }
+        }
+      });
+      for (const id of watched) {
+        const el = document.getElementById(id);
+        if (el) mo.observe(el, { attributes: true, attributeFilter: ["hidden"] });
+      }
+    }
     // Sélection d'un autre onglet que « Diagramme » = navigation : la
     // vue diagramme se ferme, comme le font les clics session (elle ne
     // persiste pas par-dessus le contenu demandé — no-op si déjà fermée).

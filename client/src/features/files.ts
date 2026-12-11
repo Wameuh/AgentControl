@@ -208,6 +208,10 @@ export class FileExplorer {
   private deps = {
     /** Ligne de progression de téléchargement dans le fil. */
     sysline: (_text: string, _ic?: IconName): HTMLElement => document.createElement("div"),
+    /** Ouverture d'un fichier = navigation : les vues plein #chat
+     *  (Dépôts/Backlog desktop) doivent céder — sinon le panneau
+     *  fichiers (overlay ou docké) s'ouvrirait sous elles. */
+    onFileNav: () => {},
   };
 
   bind(d: Partial<typeof this.deps>) {
@@ -244,6 +248,7 @@ export class FileExplorer {
   async openFilePanel(path: string, opts?: { edit?: boolean; enc?: Encoding }) {
     if (!app.current) return;
     if (!(await this.ensureClean())) return;
+    this.deps.onFileNav();
     this.resetView();
     // Ouverture réelle (la garde dirty est passée) → tête des récents
     // de la palette quick-open. Chemins relatifs et absolus enregistrés.
@@ -995,6 +1000,18 @@ export class FileExplorer {
     const dlg = $("dlg-filedirty") as HTMLDialogElement;
     if (dlg.open) dlg.close();
     r?.(ok);
+  }
+
+  /** Panneau flottant (.fp-overlay — fenêtre trop étroite pour docker)
+   *  ouvert : à fermer quand un panneau plein #chat (Dépôts/Backlog)
+   *  prend la zone — son z-index 30 le garde au premier plan, il
+   *  recouvrirait la vue demandée. Le mode docké n'est pas concerné :
+   *  il occupe sa colonne à droite, hors #chat. */
+  closeOverlay() {
+    const p = $("file-panel");
+    if (!p.hidden && p.classList.contains("fp-overlay")) {
+      void this.closeFilePanel();
+    }
   }
 
   private closeFilePanel() {

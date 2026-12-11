@@ -57,12 +57,13 @@ const PATCH = `(() => {
     });
   };
 })();`;
-const initPage = async (saved, cliConn, delays = {}) => {
+const initPage = async (saved, cliConn, delays = {}, vp = null, extraLS = "") => {
   const p = await b.newPage();
-  await p.setViewport({ width: 1280, height: 860 });
+  await p.setViewport(vp ?? { width: 1280, height: 860 });
   await p.evaluateOnNewDocument(mock);
   await p.evaluateOnNewDocument(PATCH);
   await p.evaluateOnNewDocument(`window.__saved = ${JSON.stringify(saved)}; window.__cliConn = ${JSON.stringify(cliConn)}; window.__delays = ${JSON.stringify(delays)};`);
+  if (extraLS) await p.evaluateOnNewDocument(extraLS);
   await p.goto(BASE + "/#desktop", { waitUntil: "domcontentloaded" });
   await p.waitForSelector("#btn-connect", { timeout: 15000 });
   await sleep(1200);
@@ -293,10 +294,10 @@ ok((await pD.evaluate(() => document.querySelector("#components-view")?.hidden))
 await pD.evaluate(() => document.querySelector("#sv-backlog")?.click());
 await sleep(900); // fetch initial + rendu
 ok((await pD.evaluate(() =>
+  document.querySelector("#backlog-view")?.hidden === false &&
   !document.querySelector("#backlog-list")?.hidden &&
-  document.querySelector("#session-list")?.hidden === true &&
   document.querySelector("#sv-backlog")?.classList.contains("on"))) === true,
-  "H1 onglet Backlog → #backlog-list visible, sessions masquées");
+  "H1 onglet Backlog → panneau plein #chat (desktop), liste visible, sidebar = navigateur");
 ok((await pD.evaluate(() => document.querySelectorAll("#backlog-list .bl-item").length)) === 4,
   "H2 4 items rendus (wip+pending+done)");
 ok((await pD.evaluate(() => document.querySelector("#backlog-list .bl-sec.wip .bl-agent span")?.textContent)) === "Fix login crash",
@@ -336,6 +337,131 @@ await pD.evaluate(() => document.querySelector("#bl-install")?.click());
 await sleep(900);
 ok((await pD.evaluate(() => document.querySelectorAll("#backlog-list .bl-item").length)) >= 5,
   "H11 Intégrer → component_install → file visible");
+
+// ---------- I : overlay ouvert DEPUIS une vue plein #chat (desktop) ----------
+// La vue backlog est encore ouverte : un overlay de discussion doit
+// prendre le pas ET rester interactif — régression « inert collé »
+// (la vue pré-inertait les panneaux overlay ; leur setChatInert saute
+// leur propre id → ils restaient inertes à l'écran).
+await pD.evaluate(() => document.querySelector("#tb-settings")?.click());
+await sleep(700);
+ok((await pD.evaluate(() =>
+  document.querySelector("#settings-view")?.hidden === false &&
+  document.querySelector("#backlog-view")?.hidden === true &&
+  document.querySelector("#chat")?.classList.contains("sideview-open") === false)) === true,
+  "I1 Réglages depuis Backlog → overlay ouvert, panneau refermé");
+ok((await pD.evaluate(() =>
+  document.querySelector("#settings-view")?.inert === false &&
+  document.querySelector("#chat-header")?.inert === true)) === true,
+  "I2 settings-view interactif, contenu #chat toujours inert sous l'overlay");
+// Le focus doit être pris IMMÉDIATEMENT à l'ouverture (avant que
+// l'observer referme la vue) : les overlays/search sont exemptés de
+// l'inert et du visibility:hidden du panneau.
+ok((await pD.evaluate(() => document.activeElement?.id)) === "settings-view",
+  "I2b focus sur settings-view dès l'ouverture depuis Backlog");
+await pD.keyboard.press("Escape");
+await sleep(400);
+ok((await pD.evaluate(() =>
+  document.querySelector("#settings-view")?.hidden === true &&
+  [...document.querySelectorAll("#chat > [inert]")].length === 0)) === true,
+  "I3 Échap referme Réglages, inert entièrement levé");
+// Ctrl+F depuis la vue Backlog : la recherche s'ouvre ET prend le
+// focus (exemptée d'inert/visibility comme les overlays).
+await pD.evaluate(() => document.getElementById("sv-backlog")?.click());
+await sleep(700);
+await pD.keyboard.down("Control");
+await pD.keyboard.press("f");
+await pD.keyboard.up("Control");
+await sleep(500);
+ok((await pD.evaluate(() =>
+  document.activeElement?.id === "search-input" &&
+  document.getElementById("backlog-view")?.hidden === true &&
+  document.getElementById("search-wrap")?.hidden === false)) === true,
+  "I4 Ctrl+F depuis Backlog → recherche ouverte et focalisée, vue refermée");
+await pD.evaluate(() => document.getElementById("search-close")?.click());
+await sleep(300);
+// I5 : recherche ouverte PENDANT le diagramme — l'observer ignore les
+// ouvertures sous mapOpen ; à la fermeture du diagramme, applyView
+// réaffiche le panneau Backlog et doit fermer la recherche restée
+// ouverte (sinon search-wrap invisible mais focusable dessous).
+await pD.evaluate(() => document.getElementById("sv-backlog")?.click());
+await sleep(700);
+await pD.evaluate(() => document.getElementById("sv-map")?.click());
+await sleep(700);
+await pD.keyboard.down("Control");
+await pD.keyboard.press("f");
+await pD.keyboard.up("Control");
+await sleep(400);
+await pD.evaluate(() => document.getElementById("map-close")?.click());
+await sleep(500);
+ok((await pD.evaluate(() =>
+  document.getElementById("backlog-view")?.hidden === false &&
+  document.getElementById("search-wrap")?.hidden === true)) === true,
+  "I5 Ctrl+F sous le diagramme puis fermeture → Backlog réaffiché, recherche refermée");
+await pD.evaluate(() => document.getElementById("sv-agents")?.click());
+await sleep(300);
+
+// ---------- J : panneau fichiers overlay vs vues plein #chat (narrow) ----------
+// Fenêtre ~860 px : sidebar 250 + dispo ~610 < CHAT_MIN_W+FP_MIN_W →
+// #file-panel passe en .fp-overlay (z 30, au-dessus des overlays #chat
+// z 25). Sans coordination, une vue Dépôts/Backlog la laissait ouverte
+// mais invisible dessous — et ouvrir un fichier pendant la vue ne
+// montrait rien.
+const pN = await initPage(SAVED_A, null, {}, { width: 860, height: 800 });
+await pN.evaluate(() => document.querySelector("#session-list .sess")?.click());
+await sleep(1200);
+await pN.evaluate(() => document.getElementById("btn-files")?.click());
+await pN.waitForSelector(".fnode", { visible: true, timeout: 9000 }).catch(() => {});
+await sleep(500);
+ok((await pN.evaluate(() => {
+  const p = document.getElementById("file-panel");
+  return !p.hidden && p.classList.contains("fp-overlay");
+})) === true, "J1 fenêtre étroite → panneau fichiers en mode overlay");
+await pN.evaluate(() => document.querySelector(".fnode:not(.is-dir)")?.click());
+await sleep(800);
+await pN.evaluate(() => document.getElementById("sv-backlog")?.click());
+await sleep(900);
+ok((await pN.evaluate(() =>
+  document.getElementById("file-panel")?.hidden === true &&
+  document.getElementById("backlog-view")?.hidden === false)) === true,
+  "J2 vue Backlog → panneau fichiers overlay fermé, vue visible");
+// Rouvrir le panneau puis un fichier PENDANT la vue : openFilePanel =
+// navigation → la vue cède, le panneau overlay (z 30) reste au premier
+// plan. btn-files/.fnode sont inertes pour l'utilisateur mais .click()
+// programmatique tire quand même le handler — même chemin que Ctrl+P.
+await pN.evaluate(() => document.getElementById("btn-files")?.click());
+await sleep(700);
+await pN.waitForSelector(".fnode", { visible: true, timeout: 9000 }).catch(() => {});
+await pN.evaluate(() => document.querySelector(".fnode:not(.is-dir)")?.click());
+await sleep(900);
+ok((await pN.evaluate(() =>
+  document.getElementById("backlog-view")?.hidden === true &&
+  document.getElementById("file-panel")?.hidden === false)) === true,
+  "J3 ouverture fichier depuis Backlog → vue refermée, fichier visible");
+await pN.close();
+
+// ---------- K : boot avec vue persistée + aucune connexion up ----------
+// ac-sideview=backlog restauré alors que chat.init a déjà ouvert
+// #conn-view (updateEmptyState, rien de joignable) : le panneau ne doit
+// PAS recouvrir l'overlay — la vue cède vers agents, l'accueil reste
+// visible et la bascule toggle fonctionne du premier clic.
+const pK = await initPage([], null, {}, null,
+  'localStorage.setItem("ac-sideview", "backlog")');
+await sleep(800);
+ok((await pK.evaluate(() =>
+  document.getElementById("conn-view")?.hidden === false &&
+  document.getElementById("backlog-view")?.hidden === true &&
+  document.getElementById("chat")?.classList.contains("sideview-open") === false)) === true,
+  "K1 boot sans connexion + ac-sideview=backlog → conn-view visible, panneau cédé");
+await pK.evaluate(() => document.getElementById("btn-connect")?.click());
+await sleep(300);
+ok((await pK.evaluate(() => document.getElementById("conn-view")?.hidden)) === true,
+  "K2 toggle « connexion » cohérent (1er clic ferme la vue ouverte)");
+await pK.evaluate(() => document.getElementById("btn-connect")?.click());
+await sleep(300);
+ok((await pK.evaluate(() => document.getElementById("conn-view")?.hidden)) === false,
+  "K3 2e clic rouvre conn-view");
+await pK.close();
 
 console.log(`\n${fails === 0 ? "SMOKE OK" : "SMOKE FAIL"} — ${fails} échec(s)`);
 await b.close();

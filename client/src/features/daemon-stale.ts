@@ -70,6 +70,9 @@ export function syncStaleDaemon(conns: ConnectionManager) {
     dv,
     n: others > 0 ? ` (+${others})` : "",
   });
+  // La bannière est bornée à 2 lignes (sidebar ~230 px) — le texte
+  // complet reste accessible au survol.
+  msg.title = msg.textContent ?? "";
   const go = document.createElement("button");
   go.className = "ds-go";
   go.textContent = t("daemon_update_now");

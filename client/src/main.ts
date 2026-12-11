@@ -220,6 +220,10 @@ chat.bind(renderer, {
     pins.sessionOpened();
     steps.sessionOpened();
   },
+  // Navigation utilisateur (open(nav=true), tiré au début de open) :
+  // une vue plein #chat (Dépôts/Backlog) masquerait la session →
+  // retour immédiat à agents, même si le chargement échoue ensuite.
+  onSessionNav: () => sidebar.noteSessionOpened(),
   onSessionChanged: () => {
     search.onSessionChanged();
     composer.sessionChanged();
@@ -256,7 +260,7 @@ renderer.bind({
     chat.updateRateLimit();
   },
   statusChanged: () => void sidebar.refresh(),
-  openSession: (id) => void chat.open(id),
+  openSession: (id) => void chat.open(id, false, "", true),
   agentText: (el, ev) => tts.attachMsg(el, ev),
 });
 // Canaux d'alerte branchés sur le diff partagé (state-diff) — sons et
@@ -290,10 +294,19 @@ notifications.bind({
     logsPanel.close();
     statsPanel.close();
     pluginViews.close();
-    void chat.open(id, false, conn);
+    void chat.open(id, false, conn, true);
   },
 });
 sidebar.bind(conns, groups, newSess, chat, settings, connView, comps, map, logsPanel, pluginViews, statsPanel);
+// Ouverture d'un panneau plein #chat (Dépôts/Backlog) : la barre de
+// recherche n'a pas de close() dans closeChatOverlays — on la ferme
+// explicitement pour qu'elle ne réapparaisse pas sous le panneau ;
+// le panneau fichiers en mode overlay (.fp-overlay, z 30 > 25) est
+// fermé aussi — sinon il recouvrirait la vue au premier plan.
+sidebar.onOpenView = () => {
+  search.close();
+  files.closeOverlay();
+};
 composer.bind(chat);
 composer.refresh = () => sidebar.refresh();
 // Hint « modèle absent » du bouton mic → ouvre les settings directement
@@ -406,7 +419,7 @@ pluginViews.openSession = (id, conn) => {
   comps.close();
   logsPanel.close();
   statsPanel.close();
-  void chat.open(id, false, conn);
+  void chat.open(id, false, conn, true);
 };
 pluginViews.openComponents = () => comps.open();
 comps.openView = (name, conn) => void pluginViews.open(name, conn);
@@ -424,7 +437,7 @@ newSess.openSession = (id, conn) => {
   logsPanel.close();
   statsPanel.close();
   pluginViews.close();
-  void chat.open(id, false, conn);
+  void chat.open(id, false, conn, true);
 };
 newSess.knownConns = () => conns.knownConns();
 agentCaps.knownConns = () => conns.knownConns();
@@ -445,7 +458,7 @@ authDialog.resumeSession = async (id, conn) => {
   // viserait la connexion par défaut, pas forcément celle du
   // dialogue (review #550).
   await call("resume_session", { session: id, conn });
-  await chat.open(id, false, conn);
+  await chat.open(id, false, conn, true);
 };
 // Reprise groupée post-réparation (#480) : un wipe OAuth tue souvent
 // plusieurs sessions error:auth d'un coup — resume séquentiel de
@@ -471,12 +484,17 @@ authDialog.resumeAuthErrorSessions = async (agent, conn) => {
   }
   // Rouvrir la première session DE CETTE connexion — sinon chat.open
   // pourrait tomber sur une session homonyme d'un autre démon.
-  if (ids[0]) await chat.open(ids[0], false, conn).catch(() => {});
+  if (ids[0]) await chat.open(ids[0], false, conn, true).catch(() => {});
   return ids.length;
 };
 groups.refresh = () => void sidebar.refresh();
 groups.deleteSession = (s) => sidebar.deleteSessionNow(s);
-files.bind({ sysline: (txt, ic) => chat.sysline(txt, ic) });
+files.bind({
+  sysline: (txt, ic) => chat.sysline(txt, ic),
+  // Ouvrir un fichier = navigation : une vue plein #chat (Dépôts/
+  // Backlog desktop) ne doit pas rester par-dessus le panneau fichiers.
+  onFileNav: () => sidebar.noteSessionOpened(),
+});
 quick.bind({
   openFile: (p) => files.openFilePanel(p),
   openDir: (rel) => files.revealInTree(rel),
@@ -511,7 +529,7 @@ map.bind({
   // 1 instance = 1 connexion liée — le diagramme montre son écosystème.
   conn: () => conns.knownConns()[0] ?? "",
   componentsCapable: (c) => conns.rpcCapable(c, "list_components", "components"),
-  openSession: (id, conn) => void chat.open(id, false, conn),
+  openSession: (id, conn) => void chat.open(id, false, conn, true),
   onOpening: () => { settings.close(); connView.close(); comps.close(); logsPanel.close(); statsPanel.close(); pluginViews.close(); },
   onToggle: (open) => sidebar.setMapOpen(open),
 });
