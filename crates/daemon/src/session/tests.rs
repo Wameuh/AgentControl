@@ -1312,17 +1312,57 @@ async fn rate_limit_structured_reset_priority() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// `classify_turn_error` : un `quota` texte alors qu'un snapshot
+/// limited avec `resetsAt` exact est DÉJÀ connu (rate_limit_event
+/// arrivé avant le result — ordre normal claude) est reclassé
+/// `rate_limit` : throttle à échéance, pas forfait bloqué.
+#[test]
+fn rate_limit_structured_classifies_quota_as_throttle() {
+    let (s, dir) = tmp_session("rl-classify");
+    // Sans snapshot : le texte seul décide — quota bloqué.
+    assert_eq!(
+        s.classify_turn_error("You've hit your usage limit"),
+        "quota"
+    );
+    let now = prompt::unix_secs(std::time::SystemTime::now()) as u64;
+    let reset = now + 3600;
+    s.note_rate_limit(proto::RateLimitInfo {
+        status: "rejected".into(),
+        rate_limit_type: Some("five_hour".into()),
+        resets_at: Some(reset),
+        windows: vec![proto::RateLimitWindow {
+            name: "five_hour".into(),
+            status: "rejected".into(),
+            utilization: 1.0,
+            resets_at: Some(reset),
+        }],
+        ..Default::default()
+    });
+    assert_eq!(
+        s.classify_turn_error("You've hit your usage limit"),
+        "rate_limit"
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 /// Fenêtre 7 j : le resetsAt structuré (~3 j, au-delà de l'horizon
 /// texte de 24 h) programme quand même UNE reprise à l'échéance —
 /// et un quota mal classé (texte sans échéance) est converti en
-/// rate_limit dès que l'event limited arrive.
+/// rate_limit dès que l'event limited arrive, AVEC la livraison
+/// fautive re-enfilée pour que la reprise rejoue réellement un tour.
 #[tokio::test]
 async fn rate_limit_structured_seven_day_and_quota_conversion() {
     let (s, dir) = tmp_session("rl-7d");
     let now = prompt::unix_secs(std::time::SystemTime::now()) as u64;
     let reset = now + 3 * 86400;
-    // D'abord l'erreur classée quota (aucun timer, retry_at absent).
+    // D'abord l'erreur classée quota (aucun timer, retry_at absent) et
+    // la livraison fautive conservée par le drain.
     s.hold_error("quota", "You've hit your usage limit");
+    *s.last_failed_prompt.lock().unwrap() = Some(QueuedPrompt {
+        text: "reprends là où on en était".into(),
+        src: PromptSrc::UserJournaled,
+        peer: None,
+    });
     assert!(s
         .error_hold
         .lock()
@@ -1332,7 +1372,7 @@ async fn rate_limit_structured_seven_day_and_quota_conversion() {
         .timer
         .is_none());
     // Puis l'event structuré limited arrive : conversion + reprise
-    // programmée à l'échéance seven_day.
+    // programmée à l'échéance seven_day + prompt fautif re-enfilé.
     s.note_rate_limit(proto::RateLimitInfo {
         status: "rejected".into(),
         rate_limit_type: Some("seven_day".into()),
@@ -1365,6 +1405,61 @@ async fn rate_limit_structured_seven_day_and_quota_conversion() {
         .unwrap()
         .timer
         .is_some());
+    // Le prompt fautif est de retour en tête de file : la reprise
+    // programmée rejouera un vrai tour au lieu de tirer à vide.
+    let q = s.prompt_queue.lock().unwrap();
+    assert_eq!(q.front().unwrap().text, "reprends là où on en était");
+    drop(q);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Un premier snapshot Limited SANS reset peut être enrichi du
+/// resetsAt par l'event suivant : même classe (pas de transition,
+/// pas de sysline) mais l'échéance armée est recalée sur la valeur
+/// structurée exacte.
+#[tokio::test]
+async fn rate_limit_structured_enriches_held_window() {
+    let (s, dir) = tmp_session("rl-enrich");
+    let now = prompt::unix_secs(std::time::SystemTime::now()) as u64;
+    // Snapshot limited sans aucune échéance : hold_error retombe sur
+    // le parsing texte (« reset in 15 minutes » → ~900 s).
+    s.note_rate_limit(proto::RateLimitInfo {
+        status: "rejected".into(),
+        rate_limit_type: Some("five_hour".into()),
+        resets_at: None,
+        windows: vec![proto::RateLimitWindow {
+            name: "five_hour".into(),
+            status: "rejected".into(),
+            utilization: 1.0,
+            resets_at: None,
+        }],
+        ..Default::default()
+    });
+    s.hold_error("rate_limit", "rate limit — reset in 15 minutes");
+    let retry1 = s.meta_snapshot().last_error.unwrap().retry_at.unwrap();
+    let d1 = retry1 - prompt::unix_secs(std::time::SystemTime::now());
+    assert!((800..=1000).contains(&d1), "retry texte ~15min, got {d1}");
+    // L'event suivant enrichit le même état limited du resetsAt
+    // structuré (~2 h) : recalage sans transition de classe.
+    let reset = now + 7200;
+    s.note_rate_limit(proto::RateLimitInfo {
+        status: "rejected".into(),
+        rate_limit_type: Some("five_hour".into()),
+        resets_at: Some(reset),
+        windows: vec![proto::RateLimitWindow {
+            name: "five_hour".into(),
+            status: "rejected".into(),
+            utilization: 1.0,
+            resets_at: Some(reset),
+        }],
+        ..Default::default()
+    });
+    let retry2 = s.meta_snapshot().last_error.unwrap().retry_at.unwrap();
+    let d2 = retry2 - prompt::unix_secs(std::time::SystemTime::now());
+    assert!(
+        (7000..=7300).contains(&d2),
+        "retry recalé sur resetsAt structuré ~2h, got {d2}"
+    );
     let _ = std::fs::remove_dir_all(&dir);
 }
 

@@ -189,58 +189,88 @@ impl Session {
         // prétend pas que le quota est atteint.
         let was_limited = prev_class == Class::Limited;
         let is_limited = now_class == Class::Limited;
-        if was_limited == is_limited {
+        if was_limited != is_limited {
+            // Transition significative → sysline i18n (pattern #435) :
+            // le reset de la fenêtre bloquante explique « pourquoi
+            // l'agent ne répond plus » et « quand ça revient ».
+            let now = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_secs())
+                .unwrap_or(0);
+            let reset = next_reset(&info, now).map(|t| t.saturating_sub(now));
+            let window = blocking_window(&info)
+                .map(|w| w.name.clone())
+                .filter(|n| !n.is_empty())
+                .or_else(|| info.rate_limit_type.clone());
+            if is_limited {
+                self.emit(EventKind::sys(
+                    "rate_limited",
+                    serde_json::json!({
+                        "window": window,
+                        "secs": reset,
+                    }),
+                    format!(
+                        "rate limit reached{}",
+                        reset
+                            .map(|s| format!(" — resets in {}s", s))
+                            .unwrap_or_default()
+                    ),
+                ));
+            } else {
+                self.emit(EventKind::sys(
+                    "rate_limit_cleared",
+                    serde_json::json!({}),
+                    "rate limit cleared",
+                ));
+            }
+        }
+        // Un snapshot limited exploitable réarme l'erreur retenue même
+        // SANS transition de classe : un premier Limited sans reset
+        // peut être enrichi du resetsAt par l'event suivant, et un
+        // quota mal classé (event arrivé avant le result) se convertit.
+        if is_limited {
+            self.rearm_held_error_for_limit();
+        }
+    }
+
+    /// Erreur retenue pendant qu'un snapshot limited arrive : le
+    /// `resetsAt` structuré est la source de vérité machine-exacte.
+    /// - `quota` → `rate_limit` : le provider dit « limité » — le texte
+    ///   d'erreur n'avait pas d'échéance lisible mais la fenêtre a un
+    ///   reset connu (ou au moins un backoff rate_limit borné). La
+    ///   livraison fautive conservée est re-enfilée pour que la
+    ///   reprise programmée rejoue réellement un tour.
+    /// - `rate_limit` → recalage seulement si l'échéance bouge :
+    ///   retry_at ≈ reset + jitter (5-15 s), une tolérance de 2 min
+    ///   évite de réarmer (et de réémettre une sysline) à l'identique
+    ///   à chaque mise à jour d'utilisation.
+    fn rearm_held_error_for_limit(&self) {
+        if !self.error_held() {
             return;
         }
-        // Transition significative → sysline i18n (pattern #435) : le
-        // reset de la fenêtre bloquante explique « pourquoi l'agent
-        // ne répond plus » et « quand ça revient ».
-        let now = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map(|d| d.as_secs())
-            .unwrap_or(0);
-        let reset = next_reset(&info, now).map(|t| t.saturating_sub(now));
-        let window = blocking_window(&info)
-            .map(|w| w.name.clone())
-            .filter(|n| !n.is_empty())
-            .or_else(|| info.rate_limit_type.clone());
-        if is_limited {
-            self.emit(EventKind::sys(
-                "rate_limited",
-                serde_json::json!({
-                    "window": window,
-                    "secs": reset,
-                }),
-                format!(
-                    "rate limit reached{}",
-                    reset
-                        .map(|s| format!(" — resets in {}s", s))
-                        .unwrap_or_default()
-                ),
-            ));
-        } else {
-            self.emit(EventKind::sys(
-                "rate_limit_cleared",
-                serde_json::json!({}),
-                "rate limit cleared",
-            ));
-        }
-        // Entrée en Limited alors qu'une erreur est déjà retenue :
-        // l'instantané structuré vient d'arriver — recalage de la
-        // reprise (et conversion quota → rate_limit quand le texte
-        // d'erreur n'avait pas d'échéance lisible). hold_error
-        // conserve count/retry_at en fenêtre et re-schedule sur le
-        // resetsAt exact.
-        if is_limited && self.error_held() {
-            let held = self.meta_snapshot().last_error;
-            if held
-                .as_ref()
-                .is_some_and(|e| matches!(e.kind.as_str(), "rate_limit" | "quota"))
-            {
-                if let Some(e) = held {
+        let Some(e) = self.meta_snapshot().last_error else {
+            return;
+        };
+        match e.kind.as_str() {
+            "quota" => {
+                self.requeue_failed_prompt();
+                self.hold_error("rate_limit", &e.message);
+            }
+            "rate_limit" => {
+                let now_unix = std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .map(|d| d.as_secs() as i64)
+                    .unwrap_or(0);
+                let changed = match (self.rate_limit_reset_at(now_unix), e.retry_at) {
+                    (Some(t), Some(rt)) => (t - rt).abs() > 120,
+                    (Some(_), None) => true,
+                    (None, _) => false,
+                };
+                if changed {
                     self.hold_error("rate_limit", &e.message);
                 }
             }
+            _ => {}
         }
     }
 }

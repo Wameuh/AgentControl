@@ -1134,6 +1134,39 @@ impl Session {
         }
     }
 
+    /// Re-enfile la livraison fautive conservée — appelée quand une
+    /// conversion quota → rate_limit survient APRÈS l'échec (snapshot
+    /// limited arrivé trop tard pour classifier le tour) : sans ça le
+    /// timer de reprise tirerait sur une file vide et la session
+    /// resterait en « error » sans rien rejouer. Retourne vrai si une
+    /// entrée a été remise en file.
+    pub(super) fn requeue_failed_prompt(&self) -> bool {
+        let Some(p) = self.last_failed_prompt.lock().unwrap().take() else {
+            return false;
+        };
+        self.prompt_queue.lock().unwrap().push_front(p);
+        self.emit_queue_changed();
+        true
+    }
+
+    /// Classification d'un échec de tour : le texte d'abord, puis
+    /// l'instantané rate_limit structuré — un `quota` texte alors
+    /// qu'une fenêtre limited avec `resetsAt` exact est déjà connue
+    /// (rate_limit_event arrivé AVANT le result, ordre normal claude)
+    /// est un throttle à échéance, pas un forfait bloqué.
+    pub(super) fn classify_turn_error(&self, msg: &str) -> &'static str {
+        let kind = classify_error(msg);
+        if kind == "quota"
+            && self
+                .rate_limit_reset_at(unix_secs(std::time::SystemTime::now()))
+                .is_some()
+        {
+            "rate_limit"
+        } else {
+            kind
+        }
+    }
+
     /// /compact en tête de file en attente de la fin de TOUS les
     /// prompts en vol — `busy` ne couvre que le runner de file : un
     /// steer concurrent peut survivre à la fin du tour principal
@@ -1283,12 +1316,22 @@ impl Session {
                     // il est remis en file, son src User devient
                     // UserJournaled : le user_message est déjà dans le
                     // journal, un second emit au drain le dupliquerait.
+                    let src2 = if src == PromptSrc::User {
+                        PromptSrc::UserJournaled
+                    } else {
+                        src
+                    };
+                    // Livraison fautive conservée : une conversion
+                    // quota → rate_limit tardive (snapshot limited
+                    // arrivé après le result) la re-enfilera via
+                    // requeue_failed_prompt — sans elle la reprise
+                    // programmée tirerait sur une file vide.
+                    *self.last_failed_prompt.lock().unwrap() = Some(QueuedPrompt {
+                        text: next.clone(),
+                        src: src2,
+                        peer: peer.clone(),
+                    });
                     if kind == "rate_limit" || !self.is_alive() {
-                        let src2 = if src == PromptSrc::User {
-                            PromptSrc::UserJournaled
-                        } else {
-                            src
-                        };
                         self.prompt_queue.lock().unwrap().push_front(QueuedPrompt {
                             text: next.clone(),
                             src: src2,
@@ -1505,7 +1548,7 @@ impl Session {
                     message: format!("prompt failed: {msg}"),
                 });
                 TurnOutcome::Failed {
-                    kind: classify_error(&msg),
+                    kind: self.classify_turn_error(&msg),
                     msg,
                 }
             }

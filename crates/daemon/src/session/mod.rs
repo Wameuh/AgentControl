@@ -224,6 +224,9 @@ pub struct Session {
     /// en file ne doit PAS apparaître dans la discussion du destinataire
     /// avant livraison — il peut encore être édité, retiré ou requeué.
     prompt_queue: Mutex<std::collections::VecDeque<QueuedPrompt>>,
+    /// Dernière livraison ayant échoué un tour (`next`/`src`/`peer`
+    /// au moment de l'échec) — voir l'init pour l'usage.
+    last_failed_prompt: Mutex<Option<QueuedPrompt>>,
     /// Steers en vol : textes des session/prompt concurrents tentés et
     /// pas encore résolus (accepté → `user_message` journalisé à la
     /// remise établie, refusé → remis en file). Exposés à côté de la
@@ -646,6 +649,11 @@ impl Session {
             watch: Mutex::new(watch::TurnWatch::new()),
             tool_inflight: Mutex::new(HashSet::new()),
             prompt_queue: Mutex::new(std::collections::VecDeque::new()),
+            // Dernière livraison ayant échoué un tour : conservée pour
+            // qu'une conversion quota → rate_limit tardive (snapshot
+            // limited arrivé après le result) puisse la re-enfiler —
+            // sinon la reprise programmée tirerait sur une file vide.
+            last_failed_prompt: Mutex::new(None),
             steer_pending: Mutex::new(Vec::new()),
             peer_steer_flight: Mutex::new(Vec::new()),
             compacting: Mutex::new(None),
@@ -1197,6 +1205,10 @@ impl Session {
             }
             m.last_error = None;
         }
+        // Succès/clear explicite : la livraison fautive conservée pour
+        // une conversion rate_limit n'a plus lieu d'être — la garder
+        // re-enfilerait un prompt que l'utilisateur a déjà dépassé.
+        *self.last_failed_prompt.lock().unwrap() = None;
         self.save_meta();
     }
 
