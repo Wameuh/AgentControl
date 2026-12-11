@@ -57,9 +57,9 @@ const PATCH = `(() => {
     });
   };
 })();`;
-const initPage = async (saved, cliConn, delays = {}) => {
+const initPage = async (saved, cliConn, delays = {}, vp = null) => {
   const p = await b.newPage();
-  await p.setViewport({ width: 1280, height: 860 });
+  await p.setViewport(vp ?? { width: 1280, height: 860 });
   await p.evaluateOnNewDocument(mock);
   await p.evaluateOnNewDocument(PATCH);
   await p.evaluateOnNewDocument(`window.__saved = ${JSON.stringify(saved)}; window.__cliConn = ${JSON.stringify(cliConn)}; window.__delays = ${JSON.stringify(delays)};`);
@@ -359,6 +359,45 @@ ok((await pD.evaluate(() =>
   document.querySelector("#settings-view")?.hidden === true &&
   [...document.querySelectorAll("#chat > [inert]")].length === 0)) === true,
   "I3 Échap referme Réglages, inert entièrement levé");
+
+// ---------- J : panneau fichiers overlay vs vues plein #chat (narrow) ----------
+// Fenêtre ~860 px : sidebar 250 + dispo ~610 < CHAT_MIN_W+FP_MIN_W →
+// #file-panel passe en .fp-overlay (z 30, au-dessus des overlays #chat
+// z 25). Sans coordination, une vue Dépôts/Backlog la laissait ouverte
+// mais invisible dessous — et ouvrir un fichier pendant la vue ne
+// montrait rien.
+const pN = await initPage(SAVED_A, null, {}, { width: 860, height: 800 });
+await pN.evaluate(() => document.querySelector("#session-list .sess")?.click());
+await sleep(1200);
+await pN.evaluate(() => document.getElementById("btn-files")?.click());
+await pN.waitForSelector(".fnode", { visible: true, timeout: 9000 }).catch(() => {});
+await sleep(500);
+ok((await pN.evaluate(() => {
+  const p = document.getElementById("file-panel");
+  return !p.hidden && p.classList.contains("fp-overlay");
+})) === true, "J1 fenêtre étroite → panneau fichiers en mode overlay");
+await pN.evaluate(() => document.querySelector(".fnode:not(.is-dir)")?.click());
+await sleep(800);
+await pN.evaluate(() => document.getElementById("sv-backlog")?.click());
+await sleep(900);
+ok((await pN.evaluate(() =>
+  document.getElementById("file-panel")?.hidden === true &&
+  document.getElementById("backlog-view")?.hidden === false)) === true,
+  "J2 vue Backlog → panneau fichiers overlay fermé, vue visible");
+// Rouvrir le panneau puis un fichier PENDANT la vue : openFilePanel =
+// navigation → la vue cède, le panneau overlay (z 30) reste au premier
+// plan. btn-files/.fnode sont inertes pour l'utilisateur mais .click()
+// programmatique tire quand même le handler — même chemin que Ctrl+P.
+await pN.evaluate(() => document.getElementById("btn-files")?.click());
+await sleep(700);
+await pN.waitForSelector(".fnode", { visible: true, timeout: 9000 }).catch(() => {});
+await pN.evaluate(() => document.querySelector(".fnode:not(.is-dir)")?.click());
+await sleep(900);
+ok((await pN.evaluate(() =>
+  document.getElementById("backlog-view")?.hidden === true &&
+  document.getElementById("file-panel")?.hidden === false)) === true,
+  "J3 ouverture fichier depuis Backlog → vue refermée, fichier visible");
+await pN.close();
 
 console.log(`\n${fails === 0 ? "SMOKE OK" : "SMOKE FAIL"} — ${fails} échec(s)`);
 await b.close();

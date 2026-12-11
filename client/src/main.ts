@@ -300,8 +300,13 @@ notifications.bind({
 sidebar.bind(conns, groups, newSess, chat, settings, connView, comps, map, logsPanel, pluginViews, statsPanel);
 // Ouverture d'un panneau plein #chat (Dépôts/Backlog) : la barre de
 // recherche n'a pas de close() dans closeChatOverlays — on la ferme
-// explicitement pour qu'elle ne réapparaisse pas sous le panneau.
-sidebar.onOpenView = () => search.close();
+// explicitement pour qu'elle ne réapparaisse pas sous le panneau ;
+// le panneau fichiers en mode overlay (.fp-overlay, z 30 > 25) est
+// fermé aussi — sinon il reste ouvert mais invisible dessous.
+sidebar.onOpenView = () => {
+  search.close();
+  files.closeOverlay();
+};
 composer.bind(chat);
 composer.refresh = () => sidebar.refresh();
 // Hint « modèle absent » du bouton mic → ouvre les settings directement
@@ -484,7 +489,12 @@ authDialog.resumeAuthErrorSessions = async (agent, conn) => {
 };
 groups.refresh = () => void sidebar.refresh();
 groups.deleteSession = (s) => sidebar.deleteSessionNow(s);
-files.bind({ sysline: (txt, ic) => chat.sysline(txt, ic) });
+files.bind({
+  sysline: (txt, ic) => chat.sysline(txt, ic),
+  // Ouvrir un fichier = navigation : une vue plein #chat (Dépôts/
+  // Backlog desktop) ne doit pas rester par-dessus le panneau fichiers.
+  onFileNav: () => sidebar.noteSessionOpened(),
+});
 quick.bind({
   openFile: (p) => files.openFilePanel(p),
   openDir: (rel) => files.revealInTree(rel),
