@@ -9,13 +9,15 @@ import { $ } from "../core/dom";
 import { t, type Key } from "../i18n";
 import type { SessionMeta } from "../core/types";
 
-/** Gemme d'état : dorée working, violette compacting, rouge question/failed,
- *  verte idle, grise dead, **opale wait** — attente transitoire (backoff
- *  rate_limit à reprise auto, session endormie réveillable) distincte des
- *  échecs terminaux et de la demande d'input utilisateur. */
+/** Gemme d'état : or working, violet compacting, bleu attention
+ *  (waiting_input — une réponse est due), rouge failed/error, verte
+ *  idle, grise dead/interrupted, **sarcelle wait** — attente transitoire
+ *  (backoff rate_limit à reprise auto, session endormie réveillable)
+ *  distincte des échecs terminaux et de la demande d'input utilisateur.
+ *  Les teintes CSS correspondantes vivent dans --st-* (base.css). */
 const DOT_ROLE: Record<string, string> = {
   working: "human", running: "human", starting: "human",
-  waiting_input: "inference", failed: "inference", error: "inference",
+  waiting_input: "attention", failed: "inference", error: "inference",
   compacting: "agent",
   idle: "neutral",
   interrupted: "slate", dead: "slate", asleep: "slate",

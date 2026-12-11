@@ -10,6 +10,9 @@ const PALETTES: Record<string, string[]> = {
   slate: ["#74777b", "#96999d", "#babdc1", "#474b50", "#85898f", "#696e75", "#d1d3d5", "#5b6066"],
   inference: ["#a8504a", "#ce7770", "#e89486", "#6b302e", "#b9635c", "#9e4b49", "#f4b0a0", "#813937"],
   wait: ["#3f6f6a", "#5a8f85", "#7fb0a2", "#2e5350", "#4d7f78", "#689a90", "#a8cfc4", "#426a63"],
+  // « attention » = waiting_input (une réponse est due) — bleu, distinct
+  // de l'inference rouge (échec) et du wait sarcelle (attente passived).
+  attention: ["#4a73a8", "#7098ce", "#86a9e8", "#2e4b6b", "#5c84b9", "#49729e", "#a0baf4", "#375a81"],
 };
 
 const BASES: Record<string, string> = {
@@ -19,6 +22,7 @@ const BASES: Record<string, string> = {
   slate: "#45494e",
   inference: "#5c2929",
   wait: "#28423f",
+  attention: "#29435c",
 };
 
 type Pt = [number, number];
@@ -147,7 +151,7 @@ function geometry(key: string, shape: GemShape = "gem"): Geometry {
 
 let uid = 0;
 
-/** SVG complet d'une gemme. `role` ∈ agent|human|neutral|slate|inference|wait. */
+/** SVG complet d'une gemme. `role` ∈ agent|human|neutral|slate|inference|wait|attention. */
 export function gemSVG(role: string, shape: GemShape = "gem"): string {
   const g = geometry("agentcontrol", shape);
   const pal = PALETTES[role] ?? PALETTES.neutral;

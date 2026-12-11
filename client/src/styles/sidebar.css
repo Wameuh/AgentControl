@@ -104,11 +104,11 @@
 .sess .dot svg.gem { width: 100%; height: 100%; display: block; }
 .sess .dot.st-working svg, .sess .dot.st-running svg {
   animation: gemspin 1.6s ease-in-out infinite;
-  filter: drop-shadow(0 0 3px rgba(196, 169, 220, .7));
+  filter: drop-shadow(0 0 3px rgba(224, 201, 150, .7));
 }
 .sess .dot.st-waiting_input svg {
   animation: pulse 1.1s infinite;
-  filter: drop-shadow(0 0 4px rgba(224, 201, 150, .65));
+  filter: drop-shadow(0 0 4px rgba(130, 176, 217, .65));
 }
 .sess .dot.st-compacting svg {
   animation: pulse 1.4s infinite;
@@ -139,21 +139,25 @@
   font-size: 11px; color: var(--dim); line-height: 1.35;
 }
 #session-list .sess .sess-l2 .sess-st,
-#m-home-state .sess .sess-l2 .sess-st { font-weight: 500; }
-#session-list .sess .sess-l2 .sess-st.st-working,
-#session-list .sess .sess-l2 .sess-st.st-running,
-#session-list .sess .sess-l2 .sess-st.st-starting,
-#m-home-state .sess .sess-l2 .sess-st.st-working,
-#m-home-state .sess .sess-l2 .sess-st.st-running,
-#m-home-state .sess .sess-l2 .sess-st.st-starting { color: var(--gold); }
-#session-list .sess .sess-l2 .sess-st.st-waiting_input,
-#session-list .sess .sess-l2 .sess-st.st-failed,
-#session-list .sess .sess-l2 .sess-st.st-error,
-#m-home-state .sess .sess-l2 .sess-st.st-waiting_input,
-#m-home-state .sess .sess-l2 .sess-st.st-failed,
-#m-home-state .sess .sess-l2 .sess-st.st-error { color: var(--err); }
-#session-list .sess .sess-l2 .sess-st.st-compacting,
-#m-home-state .sess .sess-l2 .sess-st.st-compacting { color: var(--violet); }
+#m-home-state .sess .sess-l2 .sess-st {
+  font-weight: 500; font-family: var(--sans);
+}
+/* Teinte de l'état écrite en toutes lettres — même palette --st-* que
+   les gemmes, les pastilles d'en-tête et le diagramme (base.css). */
+.sess .sess-l2 .sess-st.st-working,
+.sess .sess-l2 .sess-st.st-running,
+.sess .sess-l2 .sess-st.st-starting { color: var(--st-busy); }
+.sess .sess-l2 .sess-st.st-waiting_input { color: var(--st-att); }
+.sess .sess-l2 .sess-st.st-failed,
+.sess .sess-l2 .sess-st.st-error { color: var(--st-err); }
+.sess .sess-l2 .sess-st.st-compacting { color: var(--st-compact); }
+.sess .sess-l2 .sess-st.st-idle { color: var(--st-idle); }
+.sess .sess-l2 .sess-st.st-wait,
+.sess .sess-l2 .sess-st.st-wait-asleep,
+.sess .sess-l2 .sess-st.st-asleep { color: var(--st-wait); }
+.sess .sess-l2 .sess-st.st-dead,
+.sess .sess-l2 .sess-st.st-interrupted,
+.sess .sess-l2 .sess-st.st-gone { color: var(--st-dead); }
 #session-list .sess .sess-l2 .sess-sep,
 #m-home-state .sess .sess-l2 .sess-sep { opacity: .55; padding: 0 1px; }
 /* Session qui attend une action (waiting_input / failed / error) :

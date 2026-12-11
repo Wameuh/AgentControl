@@ -726,7 +726,11 @@ export class ConnView {
       const li = document.createElement("li");
       li.className = "cv-conn";
       const acc = accentOf(c.color);
-      const dot = `<span class="cv-dot${acc ? ` c-${acc}` : ""}"></span>`;
+      // Pastille = couleur d'accent de la connexion (identité visuelle),
+      // pas un indicateur d'état — le statut est porté par .cv-st et la
+      // forme « swatch » + info-bulle le distingue d'une pastille
+      // d'état (revue galerie m-24).
+      const dot = `<span class="cv-dot${acc ? ` c-${acc}` : ""}" title="${q(esc(t("cv_accent_tip")))}"></span>`;
       const status = bound
         ? `<span class="cv-st cv-st-${st ?? "down"}">${esc(
             this.conns.tip(st ?? "down", key).split(" — ")[0])}</span>`

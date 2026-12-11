@@ -16,7 +16,7 @@ import { connLabel } from "../core/conn";
 import type { SessionMeta } from "../core/types";
 import { sessionBypass } from "../features/bypass";
 import { renderOptsMirror } from "../features/opts-mirror";
-import { dotIcon, sessionDisplayTitle } from "../features/status";
+import { dotIcon, sessionDisplayTitle, sessionStateLabel } from "../features/status";
 import { icon } from "../ui/icons";
 import type { SheetItem } from "../ui/nav";
 
@@ -109,7 +109,7 @@ function renderHead(s: SessionMeta) {
   const head = $("ss-head");
   const spin = s.state === "working" || s.state === "compacting";
   head.innerHTML =
-    `<span class="ss-gem${spin ? " spin" : ""}" data-lint-ok>${dotIcon(s.state, s.last_error)}</span>` +
+    `<span class="ss-gem${spin ? " spin" : ""}" data-lint-ok title="${esc(sessionStateLabel(s.state))}">${dotIcon(s.state, s.last_error)}</span>` +
     `<div id="ss-titles"><div id="ss-title-row">` +
     `<span id="ss-title">${esc(sessionDisplayTitle(s))}</span>` +
     `<button id="ss-rename" type="button" title="${esc(t("ctx_rename"))}" aria-label="${esc(t("ctx_rename"))}">${icon("edit")}</button>` +

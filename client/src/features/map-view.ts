@@ -24,7 +24,7 @@ import { isAndroid } from "../core/chrome";
 import { $, esc, q } from "../core/dom";
 import { call } from "../core/rpc";
 import type { CompItem, CompStatus, PrEntry, SessionMeta } from "../core/types";
-import { t } from "../i18n";
+import { t, type Key } from "../i18n";
 import { hydrateIcons, icon, type IconName } from "../ui/icons";
 import { nav } from "../ui/nav";
 import { dotCls, dotIcon, sessionStateLabel } from "./status";
@@ -676,7 +676,9 @@ export class MapView {
       const label = trunc(c.name, 17);
       const tip = [
         c.name,
-        `${c.kind} · ${c.status?.state ?? "?"}`,
+        // État localisé (comp_st_*) plutôt que la valeur brute du
+        // proto — info-bulle identique au panneau Composants.
+        `${c.kind} · ${t(`comp_st_${st}` as Key)}`,
         c.status?.version ?? "",
         c.status?.version_outdated
           ? `⚠ ${t("comp_outdated", { v: c.status.version_min ?? "?" })}`
