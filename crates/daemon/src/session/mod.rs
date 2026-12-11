@@ -1051,9 +1051,8 @@ impl Session {
         let now_unix = prompt::unix_secs(now);
         let announced = (kind == "rate_limit")
             .then(|| {
-                self.rate_limit_reset_at(now_unix).or_else(|| {
-                    prompt::parse_reset_at(msg, now).map(prompt::unix_secs)
-                })
+                self.rate_limit_reset_at(now_unix)
+                    .or_else(|| prompt::parse_reset_at(msg, now).map(prompt::unix_secs))
             })
             .flatten();
         let prev = self.meta.lock().unwrap().last_error.clone();

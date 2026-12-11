@@ -1209,8 +1209,8 @@ fn reset_at_claude_clock() {
         format!("reset at {t12} UTC"),
         format!("usage_limit_reached — resets {t12} (utc)."),
     ] {
-        let t = prompt::parse_reset_at(&msg, now)
-            .unwrap_or_else(|| panic!("parse_reset_at({msg:?})"));
+        let t =
+            prompt::parse_reset_at(&msg, now).unwrap_or_else(|| panic!("parse_reset_at({msg:?})"));
         let d = prompt::unix_secs(t) - at;
         assert!((530..=610).contains(&d), "{msg:?} → ~600s, got {d}");
     }
@@ -1346,7 +1346,10 @@ async fn rate_limit_structured_seven_day_and_quota_conversion() {
         ..Default::default()
     });
     let le = s.meta_snapshot().last_error.unwrap();
-    assert_eq!(le.kind, "rate_limit", "quota converti par l'event structuré");
+    assert_eq!(
+        le.kind, "rate_limit",
+        "quota converti par l'event structuré"
+    );
     let retry = le.retry_at.expect("retry_at set");
     let d = retry - prompt::unix_secs(std::time::SystemTime::now());
     assert!(

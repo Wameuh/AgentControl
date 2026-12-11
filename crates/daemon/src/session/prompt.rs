@@ -347,7 +347,11 @@ fn parse_meridiem_clock(s: &str) -> Option<(u32, u32, usize)> {
         return None;
     };
     // `am`/`pm` doit être un mot : « 3pmx » n'est pas une heure.
-    if suffix.chars().next().is_some_and(|c| c.is_ascii_alphabetic()) {
+    if suffix
+        .chars()
+        .next()
+        .is_some_and(|c| c.is_ascii_alphabetic())
+    {
         return None;
     }
     let hour = if h12 == 12 { add } else { h12 + add };
