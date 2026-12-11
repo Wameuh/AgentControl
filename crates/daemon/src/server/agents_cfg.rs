@@ -254,7 +254,15 @@ fn env_param_key(profile: &str, name: &str) -> String {
 /// Inverse de `env_param_key` — `None` pour une clé commande.
 fn split_env_param(key: &str) -> Option<(&str, &str)> {
     let (id, name) = key.split_once(".env.")?;
-    (!id.is_empty() && !name.is_empty() && !name.contains('.')).then_some((id, name))
+    // '=' ou NUL dans le nom → Command::env paniquerait au spawn
+    // (review #550) : rejeté ici, la clé retombe sur la branche
+    // « commande » et est refusée comme profil inconnu.
+    (!id.is_empty()
+        && !name.is_empty()
+        && !name.contains('.')
+        && !name.contains('=')
+        && !name.contains('\0'))
+    .then_some((id, name))
 }
 
 /// Schéma déclaratif : un param `list` par profil (argv de la
@@ -398,6 +406,9 @@ pub(crate) fn apply_edits(
             if v.is_empty() {
                 p.env.remove(name);
             } else {
+                // NUL dans la valeur → Command::env paniquerait au
+                // spawn (review #550).
+                anyhow::ensure!(!v.contains('\0'), "env « {name} »: NUL not allowed");
                 p.env.insert(name.to_string(), v.to_string());
             }
             // Persisté en [agents.<id>] → provenance config.

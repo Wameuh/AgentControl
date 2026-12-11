@@ -121,6 +121,12 @@ export class AuthDialog {
       // persisté — review #550). On tue le flux courant puis on
       // relance en mode setup_token ; le démon refuse de toute façon
       // un rattachement cross-mode (reason:"flow_running").
+      // Bouton désactivé dès le clic : l'annulation est async et un
+      // double-clic lancerait deux transitions concurrentes dont la
+      // réponse stale pourrait annuler le flux already_running
+      // valide — probeStatus le réactive à la prochaine sonde.
+      const btn = $("auth-setup-token") as HTMLButtonElement;
+      btn.disabled = true;
       const id = this.authId;
       this.method = "setup_token";
       this.gen++;
@@ -269,7 +275,9 @@ export class AuthDialog {
       // Capacité setup-token : proposée comme voie durable headless
       // (#480) quand l'agent est claude (file credentials partagée).
       this.setupTokenCapable = r.setup_token === true;
-      $("auth-setup-token").hidden = !this.setupTokenCapable;
+      const stb = $("auth-setup-token") as HTMLButtonElement;
+      stb.hidden = !this.setupTokenCapable;
+      stb.disabled = false; // réactivé par la sonde (anti double-clic)
       // Avertissement préventif : login par fichier + sessions
       // concurrentes = race de refresh possible.
       $("auth-risk").hidden = r.risk !== "refresh_race";

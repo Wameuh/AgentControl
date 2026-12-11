@@ -1708,16 +1708,49 @@ pub(crate) fn commit_config(
     perms: Option<std::fs::Permissions>,
 ) -> Result<()> {
     let tmp = root.join("config.toml.part");
-    std::fs::write(&tmp, text).context("writing config.toml.part")?;
-    // Le tmp naît en 0666&~umask : recopier les permissions de
-    // l'original (un config 0600 ne doit pas ressortir lisible par
-    // tous) ; fichier neuf → 0600, la même retenue que web.token.
+    // Permissions AVANT le moindre octet de contenu : le .part naît
+    // en 0666&~umask (souvent 0644) et un .part préexistant garde ses
+    // perms (truncate ne les change pas) — écrire puis chmodmer
+    // laisserait une fenêtre où le secret est dans un inode lisible,
+    // et un watcher local qui ouvre le fichier entre les deux
+    // conserve un fd lisible même après le chmod (review #550). Le
+    // mode est donc posé à la CRÉATION (OpenOptions.mode) puis
+    // re-imposé sur le fichier ouvert avant write_all — aucun octet
+    // n'existe jamais dans un inode plus permissif que le résultat.
+    // Permissions de l'original recopiées (0600 pour un fichier
+    // neuf, comme `web.token`).
+    #[cfg(unix)]
+    let mode = {
+        use std::os::unix::fs::PermissionsExt;
+        perms.map(|p| p.mode()).unwrap_or(0o600)
+    };
+    let mut out = {
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            std::fs::OpenOptions::new()
+                .write(true)
+                .create(true)
+                .truncate(true)
+                .mode(mode)
+                .open(&tmp)
+        }
+        #[cfg(not(unix))]
+        {
+            std::fs::File::create(&tmp)
+        }
+    }
+    .context("writing config.toml.part")?;
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
-        let p = perms.unwrap_or_else(|| std::fs::Permissions::from_mode(0o600));
-        std::fs::set_permissions(&tmp, p).context("config.toml.part permissions")?;
+        out.set_permissions(std::fs::Permissions::from_mode(mode))
+            .context("config.toml.part permissions")?;
     }
+    use std::io::Write;
+    out.write_all(text.as_bytes())
+        .context("writing config.toml.part")?;
+    drop(out);
     std::fs::rename(&tmp, path).context("renaming config.toml")?;
     Ok(())
 }
