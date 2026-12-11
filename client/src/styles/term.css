@@ -104,5 +104,5 @@ body.android .tkey-ctrl[data-state="once"] {
   border-color: var(--accent); color: var(--accent-ink);
 }
 body.android .tkey-ctrl[data-state="held"] {
-  background: var(--accent); border-color: var(--accent); color: #1a1d16;
+  background: var(--accent); border-color: var(--accent); color: var(--on-accent);
 }
