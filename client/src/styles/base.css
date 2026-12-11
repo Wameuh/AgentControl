@@ -48,6 +48,10 @@
   --code-bg: #0d1310;
   --accent: var(--sand);
   --accent-rgb: 205, 182, 140;
+  /* Teinte « sauge » en valeur de surface, indépendante du thème actif
+     — la pastille .cv-dot.c-sage doit suivre l'accent de connexion,
+     pas la var d'état --sand (remontée pour le texte en clair). */
+  --accent-sage: #cdb68c;
   /* Liens = accent éclairci vers l'encre (teintes pastel des accents
      flashys sous le seuil AA sur le fond teinté) ; dans les bulles
      user, variante foncée par thème (--msg-user-link). */
@@ -76,7 +80,9 @@
   --fg-dim: var(--muted);
   --mono: Mono, ui-monospace, monospace;
   --danger: var(--err);
-  --panel2: var(--panel-solid);
+  /* Panneau secondaire = puits de code (inset contrasté) — pas
+     --panel-solid qui aplatirait l'inset sur le fond du dialog. */
+  --panel2: var(--code-bg);
   --radius: 14px;
 }
 
@@ -122,6 +128,9 @@ body {
      remonté pour le texte, l'accent de surface garde sa teinte
      d'origine (fills, bordures, mesh, surfaces teintées inchangés). */
   --accent: #8a6f3e;
+  /* Même teinte que l'accent « sauge » clair — littérale, car
+     var(--accent) suivrait les classes theme-* et accent-strong. */
+  --accent-sage: #8a6f3e;
   --tint-rgb: 43, 42, 36;
   --line: rgba(var(--tint-rgb), .16);
   --line-strong: rgba(var(--tint-rgb), .32);
@@ -147,7 +156,7 @@ body {
      circularité, et les overrides des blocs theme-X / accent-strong
      du sombre (qui matchent aussi les elements .light) sont re-battus
      par la règle groupée plus bas. */
-  --link: color-mix(in srgb, var(--accent) 60%, var(--ink));
+  --link: color-mix(in srgb, var(--accent) 55%, var(--ink));
   --msg-user-link: var(--link);
   /* Texte sur bloc --accent plein : les accents clairs sont tous sombres
      (≥ ~0,15 de luminance) — il faut un quasi-blanc pour rester ≥4,5:1

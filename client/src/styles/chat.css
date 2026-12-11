@@ -521,7 +521,7 @@ body.android #read-col-grip { display: none !important; }
 .um-toggle {
   display: inline-block; margin-top: 3px; padding: 0;
   background: none; border: 0; cursor: pointer; font: inherit;
-  color: var(--msg-user-link); font-size: 12px; font-weight: 700; opacity: .9;
+  color: var(--msg-user-link); font-size: 12px; font-weight: 700;
 }
 .um-toggle:hover { text-decoration: underline; }
 .um-toggle .ic-caret { width: 10px; height: 10px; }
@@ -531,7 +531,7 @@ body.android #read-col-grip { display: none !important; }
   display: inline-block; font-size: 10px; font-weight: 700; letter-spacing: .4px;
   text-transform: uppercase; padding: 1px 6px; margin-right: 2px;
   border-radius: 999px; border: 1px solid var(--msg-user-link);
-  color: var(--msg-user-link); vertical-align: 1px; opacity: .85;
+  color: var(--msg-user-link); vertical-align: 1px;
 }
 /* pastille « via <service> » sur un user_message émis par un service
    (session créée avec origin) — teinte lien de la bulle : provenance
@@ -540,7 +540,7 @@ body.android #read-col-grip { display: none !important; }
   display: inline-block; font-size: 10px; font-weight: 700; letter-spacing: .4px;
   padding: 1px 6px; margin-right: 2px;
   border-radius: 999px; border: 1px solid var(--msg-user-link);
-  color: var(--msg-user-link); vertical-align: 1px; opacity: .9;
+  color: var(--msg-user-link); vertical-align: 1px;
 }
 .msg.agent {
   /* Message agent = texte plein sur le voile, sans carte : le modèle
@@ -1541,7 +1541,7 @@ body.android .ev.pinned .pin-tag { opacity: 1; }
 .cv-dot { width: 10px; height: 10px; border-radius: 50%; flex: none; background: var(--accent); }
 /* Pastille d'identification : mêmes teintes que les accents de thème
    (:root.theme-<c>) — les vars d'état --gold/--red ne coincident pas. */
-.cv-dot.c-sage { background: var(--sand); }
+.cv-dot.c-sage { background: var(--accent-sage); }
 .cv-dot.c-gold { background: #e0c996; }
 .cv-dot.c-grey { background: #c6cdd5; }
 .cv-dot.c-violet { background: #c4a9dc; }
