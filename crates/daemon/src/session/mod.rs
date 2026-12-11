@@ -1042,20 +1042,20 @@ impl Session {
     /// ré-armera si l'échec persiste. None = jamais de retry
     /// automatique (model/auth/other).
     pub(super) fn hold_error(&self, kind: &str, msg: &str) {
-        // Échéance annoncée par le provider (« reset in 15 minutes »,
-        // « at 13:56 UTC »…) : le retry se cale dessus (+ jitter) au
-        // lieu de l'exponentiel — et un échec tombé DANS la fenêtre
-        // annoncée (retry_at persisté > now) est attendu par
-        // construction : ni count incrémenté ni échéance repoussée
-        // (sinon chaque tentative pré-reset achetait un backoff
-        // doublé — cas réel : 7 échecs → 1 h de mort pour un reset à
-        // 15 min). Sans annonce : backoff inchangé.
+        // Échéance annoncée par le provider : le `resetsAt` epoch de
+        // l'instantané rate_limit (machine-exact, fenêtre 5 h/7 j)
+        // prime sur le parsing du texte d'erreur (« resets 11:50am
+        // (UTC) », « reset in 15 minutes »…). Le texte reste le repli
+        // quand aucun event structuré n'est arrivé.
         let now = std::time::SystemTime::now();
         let now_unix = prompt::unix_secs(now);
         let announced = (kind == "rate_limit")
-            .then(|| prompt::parse_reset_at(msg, now))
-            .flatten()
-            .map(prompt::unix_secs);
+            .then(|| {
+                self.rate_limit_reset_at(now_unix).or_else(|| {
+                    prompt::parse_reset_at(msg, now).map(prompt::unix_secs)
+                })
+            })
+            .flatten();
         let prev = self.meta.lock().unwrap().last_error.clone();
         let prev_rl = prev.as_ref().filter(|le| le.kind == "rate_limit");
         let in_window = kind == "rate_limit"
@@ -1083,14 +1083,15 @@ impl Session {
                 .map(|_| prompt::reset_jitter(msg, count) as i64)
                 .unwrap_or(0);
             let target = t + jittered;
-            // Annonce fraîche : borne [60 s, horizon de parse] (le
-            // parse a déjà rejeté l'absurde, le clamp couvre le reset
-            // tout juste passé et une annonce à > 1 h — fenêtre de
-            // quota quotidienne : ne PAS réessayer avant le reset
-            // annoncé, même lointain). Fenêtre reprise : échéance
-            // déjà calibrée, on ne fait que ne pas la dépasser.
+            // Annonce fraîche : borne [60 s, horizon structuré] (le
+            // parse texte a déjà rejeté l'absurde à 24 h, le resetsAt
+            // structuré est borné à ~7 j — fenêtre de quota
+            // quotidienne/hebdomadaire : ne PAS réessayer avant le
+            // reset annoncé, même lointain). Fenêtre reprise :
+            // échéance déjà calibrée, on ne fait que ne pas la
+            // dépasser.
             let d = if fresh.is_some() {
-                (target - now_unix).clamp(60, prompt::RESET_MAX_AHEAD + 300)
+                (target - now_unix).clamp(60, prompt::RESET_STRUCTURED_MAX_AHEAD + 300)
             } else {
                 (target - now_unix).max(0)
             };

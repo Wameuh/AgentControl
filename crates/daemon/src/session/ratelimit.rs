@@ -148,6 +148,21 @@ impl Session {
         self.rate_limit.lock().unwrap().clone()
     }
 
+    /// Prochain reset exploitable d'un instantané réellement bloquant :
+    /// `resetsAt` epoch est la source de vérité machine-exacte —
+    /// prioritaire sur le parsing du texte d'erreur, qui reste le
+    /// repli quand aucun event `rate_limit` n'est arrivé. Borné à
+    /// RESET_STRUCTURED_MAX_AHEAD (fenêtres glissantes ~7 j admises).
+    pub(super) fn rate_limit_reset_at(&self, now_unix: i64) -> Option<i64> {
+        let info = self.rate_limit_snapshot()?;
+        if snapshot_class(&info) != Class::Limited {
+            return None;
+        }
+        let t = next_reset(&info, now_unix.max(0) as u64)? as i64;
+        let ahead = t - now_unix;
+        (ahead > 0 && ahead <= super::prompt::RESET_STRUCTURED_MAX_AHEAD).then_some(t)
+    }
+
     /// Nouveau snapshot rate limit : stocke l'état complet (session_info
     /// reste frais même entre deux events émis) et ne journalise
     /// l'event `rate_limit` que si la signature significative a changé.
@@ -209,6 +224,23 @@ impl Session {
                 serde_json::json!({}),
                 "rate limit cleared",
             ));
+        }
+        // Entrée en Limited alors qu'une erreur est déjà retenue :
+        // l'instantané structuré vient d'arriver — recalage de la
+        // reprise (et conversion quota → rate_limit quand le texte
+        // d'erreur n'avait pas d'échéance lisible). hold_error
+        // conserve count/retry_at en fenêtre et re-schedule sur le
+        // resetsAt exact.
+        if is_limited && self.error_held() {
+            let held = self.meta_snapshot().last_error;
+            if held
+                .as_ref()
+                .is_some_and(|e| matches!(e.kind.as_str(), "rate_limit" | "quota"))
+            {
+                if let Some(e) = held {
+                    self.hold_error("rate_limit", &e.message);
+                }
+            }
         }
     }
 }
