@@ -890,8 +890,9 @@ export class BacklogView {
     });
   }
 
-  /** Redessine quand la sidebar change de largeur — le canvas suit
-   *  `width:100%` en CSS, seul le backing store DPR est à recaler. */
+  /** Redessine quand le canvas change de taille (panneau plein #chat,
+   *  sidebar Android, resize fenêtre) — `width:100%` en CSS, seul le
+   *  backing store DPR est à recaler. */
   private watchMetrics() {
     this.metricsRo?.disconnect();
     this.metricsRo = null;

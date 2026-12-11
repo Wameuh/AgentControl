@@ -523,7 +523,7 @@ export class Composer {
         // rechargée — le journal ne contient plus que le nouveau cycle.
         const id = app.current.id; // current peut changer pendant l'await
         await call("clear_session", { session: id });
-        await this.chat.open(id);
+        await this.chat.open(id, false, "", true);
         return true;
       }
       case "sleep":
@@ -540,7 +540,7 @@ export class Composer {
           session: app.current.id,
         });
         await this.refresh();
-        if (r.session) await this.chat.open(r.session);
+        if (r.session) await this.chat.open(r.session, false, "", true);
         return true;
       }
     }
@@ -582,7 +582,7 @@ export class Composer {
       notify("info", t("resume_wait"));
       void call("resume_session", { session: app.current!.id, native_id: s.sessionId })
         .catch((e) => showErr(String(e)))
-        .then(() => this.chat.open(app.current!.id));
+        .then(() => this.chat.open(app.current!.id, false, "", true));
     };
 
     const syncThumb = () => {
@@ -734,7 +734,7 @@ export class Composer {
         dlg.close();
         notify("info", t("resume_wait"));
         await call("resume_session", { session: app.current!.id }).catch((er) => showErr(String(er)));
-        await this.chat.open(app.current!.id);
+        await this.chat.open(app.current!.id, false, "", true);
       };
       row.onclick = () => void act();
       row.onmouseenter = () => { sel = 0; syncSel(); };
@@ -1890,7 +1890,7 @@ export class Composer {
       resumeBtn.classList.add("spin");
       try {
         await call("resume_session", { session: app.current.id });
-        await this.chat.open(app.current.id);
+        await this.chat.open(app.current.id, false, "", true);
       } catch (e) {
         showErr(String(e));
       } finally {
@@ -1909,7 +1909,7 @@ export class Composer {
       freshBtn.classList.add("spin");
       try {
         await call("resume_session", { session: app.current.id, fresh: true });
-        await this.chat.open(app.current.id);
+        await this.chat.open(app.current.id, false, "", true);
       } catch (e) {
         showErr(String(e));
       } finally {
@@ -1938,7 +1938,7 @@ export class Composer {
         .catch((e) => showErr(String(e)));
 
     // ⟳ = vrai rechargement : le cache de conversation est ignoré.
-    $("btn-refresh").onclick = () => app.current && this.chat.open(app.current.id, true);
+    $("btn-refresh").onclick = () => app.current && this.chat.open(app.current.id, true, "", true);
 
     // Clic sur le titre → renommage inline (le ▾ du bouton annonce
     // l'action ; le double-clic historique est couvert par le clic).

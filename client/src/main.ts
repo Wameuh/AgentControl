@@ -215,14 +215,15 @@ chat.bind(renderer, {
     // point unique qui couvre tous les chemins d'ouverture (liste,
     // notif, carte du diagramme, puce de session des PRs, « À traiter »).
     nav.enterSession();
-    // Desktop : une vue plein #chat (Dépôts/Backlog) masquerait la
-    // session ouverte → retour à la vue agents.
-    sidebar.noteSessionOpened();
     files.onSessionOpened();
     term.onSessionSwitched();
     pins.sessionOpened();
     steps.sessionOpened();
   },
+  // Navigation utilisateur (open(nav=true), tiré au début de open) :
+  // une vue plein #chat (Dépôts/Backlog) masquerait la session →
+  // retour immédiat à agents, même si le chargement échoue ensuite.
+  onSessionNav: () => sidebar.noteSessionOpened(),
   onSessionChanged: () => {
     search.onSessionChanged();
     composer.sessionChanged();
@@ -259,7 +260,7 @@ renderer.bind({
     chat.updateRateLimit();
   },
   statusChanged: () => void sidebar.refresh(),
-  openSession: (id) => void chat.open(id),
+  openSession: (id) => void chat.open(id, false, "", true),
   agentText: (el, ev) => tts.attachMsg(el, ev),
 });
 // Canaux d'alerte branchés sur le diff partagé (state-diff) — sons et
@@ -293,10 +294,14 @@ notifications.bind({
     logsPanel.close();
     statsPanel.close();
     pluginViews.close();
-    void chat.open(id, false, conn);
+    void chat.open(id, false, conn, true);
   },
 });
 sidebar.bind(conns, groups, newSess, chat, settings, connView, comps, map, logsPanel, pluginViews, statsPanel);
+// Ouverture d'un panneau plein #chat (Dépôts/Backlog) : la barre de
+// recherche n'a pas de close() dans closeChatOverlays — on la ferme
+// explicitement pour qu'elle ne réapparaisse pas sous le panneau.
+sidebar.onOpenView = () => search.close();
 composer.bind(chat);
 composer.refresh = () => sidebar.refresh();
 // Hint « modèle absent » du bouton mic → ouvre les settings directement
@@ -409,7 +414,7 @@ pluginViews.openSession = (id, conn) => {
   comps.close();
   logsPanel.close();
   statsPanel.close();
-  void chat.open(id, false, conn);
+  void chat.open(id, false, conn, true);
 };
 pluginViews.openComponents = () => comps.open();
 comps.openView = (name, conn) => void pluginViews.open(name, conn);
@@ -427,7 +432,7 @@ newSess.openSession = (id, conn) => {
   logsPanel.close();
   statsPanel.close();
   pluginViews.close();
-  void chat.open(id, false, conn);
+  void chat.open(id, false, conn, true);
 };
 newSess.knownConns = () => conns.knownConns();
 agentCaps.knownConns = () => conns.knownConns();
@@ -448,7 +453,7 @@ authDialog.resumeSession = async (id, conn) => {
   // viserait la connexion par défaut, pas forcément celle du
   // dialogue (review #550).
   await call("resume_session", { session: id, conn });
-  await chat.open(id, false, conn);
+  await chat.open(id, false, conn, true);
 };
 // Reprise groupée post-réparation (#480) : un wipe OAuth tue souvent
 // plusieurs sessions error:auth d'un coup — resume séquentiel de
@@ -474,7 +479,7 @@ authDialog.resumeAuthErrorSessions = async (agent, conn) => {
   }
   // Rouvrir la première session DE CETTE connexion — sinon chat.open
   // pourrait tomber sur une session homonyme d'un autre démon.
-  if (ids[0]) await chat.open(ids[0], false, conn).catch(() => {});
+  if (ids[0]) await chat.open(ids[0], false, conn, true).catch(() => {});
   return ids.length;
 };
 groups.refresh = () => void sidebar.refresh();
@@ -514,7 +519,7 @@ map.bind({
   // 1 instance = 1 connexion liée — le diagramme montre son écosystème.
   conn: () => conns.knownConns()[0] ?? "",
   componentsCapable: (c) => conns.rpcCapable(c, "list_components", "components"),
-  openSession: (id, conn) => void chat.open(id, false, conn),
+  openSession: (id, conn) => void chat.open(id, false, conn, true),
   onOpening: () => { settings.close(); connView.close(); comps.close(); logsPanel.close(); statsPanel.close(); pluginViews.close(); },
   onToggle: (open) => sidebar.setMapOpen(open),
 });

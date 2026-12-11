@@ -126,6 +126,10 @@ function nestSessions(rows: SessionMeta[]): { s: SessionMeta; depth: number }[] 
 }
 
 export class Sidebar {
+  /** Appelé quand un panneau plein #chat (Dépôts/Backlog) s'ouvre —
+   *  hook externe pour fermer les éléments de #chat sans close()
+   *  propre (barre de recherche, injectée depuis main.ts). */
+  onOpenView: (() => void) | null = null;
   private conns!: ConnectionManager;
   private groups!: GroupStore;
   private newSess!: NewSessionDialog;
@@ -220,7 +224,7 @@ export class Sidebar {
       componentsCapable: (c) => this.conns.rpcCapable(c, "list_components", "components"),
       openSession: (id, conn) => {
         this.closeChatOverlays();
-        void this.chat.open(id, false, conn);
+        void this.chat.open(id, false, conn, true);
       },
       hl: (txt) => this.hl(txt),
     });
@@ -247,7 +251,8 @@ export class Sidebar {
     this.closeChatOverlays();
     // chat.open retire les notifs done/error de la session ouverte
     // (#184 — point d'entrée unique de tous les chemins d'ouverture).
-    return this.chat.open(id);
+    // nav=true : sortie immédiate d'une éventuelle vue plein #chat.
+    return this.chat.open(id, false, "", true);
   }
 
   /** Ligne de session marquée active immédiatement au clic — avant tout
@@ -504,14 +509,23 @@ export class Sidebar {
     if (this.view === v) return;
     this.view = v;
     localStorage.setItem("ac-sideview", v);
-    if (!isAndroid() && v !== "agents") this.closeChatOverlays();
+    if (!isAndroid() && v !== "agents") {
+      this.closeChatOverlays();
+      // search-wrap n'est pas un overlay géré par close() — sans ça une
+      // recherche ouverte (Ctrl+F) resterait sous le panneau et
+      // réapparaîtrait à la sortie de la vue.
+      this.onOpenView?.();
+    }
     this.applyView();
     if (v === "repos") void this.refresh();
   }
 
-  /** Session ouverte par n'importe quel chemin (chat.onSessionOpened —
-   *  liste, notif, carte du diagramme, puce PR, « À traiter ») : une
-   *  vue plein #chat masquerait la discussion → retour à agents. */
+  /** Navigation UTILISATEUR vers une session (chat.open(nav=true) →
+   *  deps.onSessionNav — liste, notif, carte du diagramme, puce PR,
+   *  « À traiter »…) : une vue plein #chat masquerait la discussion →
+   *  retour à agents. Appelé au DÉBUT de open() : la vue sort même si
+   *  le chargement échoue ensuite. Les réouvertes techniques
+   *  (reopenIfConn, history_replayed) ne passent pas par ici. */
   noteSessionOpened() {
     if (!isAndroid() && this.view !== "agents") this.setView("agents");
   }

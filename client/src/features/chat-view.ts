@@ -198,6 +198,14 @@ export class ChatView {
     stepsCapable: (_conn: string) => false,
     /** L'arbre fichiers suit le workspace de la session ouverte. */
     onSessionOpened: () => {},
+    /** Navigation UTILISATEUR vers une session (open(nav=true)) —
+     *  tiré au DÉBUT de open(), avant tout chargement : les vues plein
+     *  #chat (Dépôts/Backlog) doivent céder immédiatement, pas après un
+     *  session_info qui peut échouer. Les réouvertes techniques
+     *  (reopenIfConn, rechargements) passent nav=false et n'y passent
+     *  pas — consulter Dépôts pendant une reconnexion ne doit pas
+     *  éjecter l'utilisateur. */
+    onSessionNav: () => {},
     /** Session affichée changée ou disparue (suppression, conn coupée,
      *  journal vidé) — la recherche ferme, ses résultats sont d'un
      *  autre journal. */
@@ -282,7 +290,7 @@ export class ChatView {
     retry.removeAttribute("hidden");
     retry.onclick = () => {
       const id = app.current?.id;
-      if (id) void this.open(id, true);
+      if (id) void this.open(id, true, "", true);
     };
   }
 
@@ -533,7 +541,11 @@ export class ChatView {
     }
   }
 
-  async open(id: string, force = false, conn = "") {
+  async open(id: string, force = false, conn = "", nav = false) {
+    // Sortie de vue immédiate pour les ouvertures demandées par
+    // l'utilisateur — avant le chargement : si session_info échoue,
+    // l'écran d'erreur n'est pas masqué derrière un panneau plein #chat.
+    if (nav) this.deps.onSessionNav();
     // Ouverture dans l'app = notifs done/error vues : les retirer du
     // shade OS (équivalent du clic autoCancel, sans le clic — #184).
     // Point d'entrée unique : sidebar, backlog, map, lien peer et clic
