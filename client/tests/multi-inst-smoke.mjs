@@ -337,6 +337,29 @@ await sleep(900);
 ok((await pD.evaluate(() => document.querySelectorAll("#backlog-list .bl-item").length)) >= 5,
   "H11 Intégrer → component_install → file visible");
 
+// ---------- I : overlay ouvert DEPUIS une vue plein #chat (desktop) ----------
+// La vue backlog est encore ouverte : un overlay de discussion doit
+// prendre le pas ET rester interactif — régression « inert collé »
+// (la vue pré-inertait les panneaux overlay ; leur setChatInert saute
+// leur propre id → ils restaient inertes à l'écran).
+await pD.evaluate(() => document.querySelector("#tb-settings")?.click());
+await sleep(700);
+ok((await pD.evaluate(() =>
+  document.querySelector("#settings-view")?.hidden === false &&
+  document.querySelector("#backlog-view")?.hidden === true &&
+  document.querySelector("#chat")?.classList.contains("sideview-open") === false)) === true,
+  "I1 Réglages depuis Backlog → overlay ouvert, panneau refermé");
+ok((await pD.evaluate(() =>
+  document.querySelector("#settings-view")?.inert === false &&
+  document.querySelector("#chat-header")?.inert === true)) === true,
+  "I2 settings-view interactif, contenu #chat toujours inert sous l'overlay");
+await pD.keyboard.press("Escape");
+await sleep(400);
+ok((await pD.evaluate(() =>
+  document.querySelector("#settings-view")?.hidden === true &&
+  [...document.querySelectorAll("#chat > [inert]")].length === 0)) === true,
+  "I3 Échap referme Réglages, inert entièrement levé");
+
 console.log(`\n${fails === 0 ? "SMOKE OK" : "SMOKE FAIL"} — ${fails} échec(s)`);
 await b.close();
 // SIGKILL sur le groupe : vite preview ignore SIGTERM dans certains runs

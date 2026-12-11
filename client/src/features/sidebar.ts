@@ -537,15 +537,23 @@ export class Sidebar {
     if (!isAndroid() && this.view !== "agents") this.setView("agents");
   }
 
+  /** Panneaux plein #chat gérés par leur propre setChatInert (settings,
+   *  logs, stats, composants, connexion, plugin, diagramme). La vue
+   *  Dépôts/Backlog ne doit PAS les pré-inerter : inerte posé sur un
+   *  overlay caché survivrait à son ouverture — son setChatInert(true)
+   *  saute toujours son propre panneau, qui resterait inerte à
+   * l'écran. */
+  private static readonly CHAT_OVERLAY_IDS = [
+    "conn-view", "settings-view", "map-view", "components-view",
+    "logs-view", "stats-view", "plugin-view",
+  ];
+
   /** Un overlay plein #chat (Réglages, Journaux, Composants…) est
    *  visible → les panneaux de vue doivent céder la place : deux
    *  panneaux absolus inset:0 ne peuvent coexister (le dernier dans
    *  le DOM gagnerait, l'autre resterait « ouvert » en dessous). */
   private chatOverlayUp(): boolean {
-    return [
-      "conn-view", "settings-view", "map-view", "components-view",
-      "logs-view", "stats-view", "plugin-view",
-    ].some((id) => {
+    return Sidebar.CHAT_OVERLAY_IDS.some((id) => {
       const el = document.getElementById(id) as HTMLElement | null;
       return !!el && !el.hidden;
     });
@@ -563,7 +571,7 @@ export class Sidebar {
       if (el.id === keep) {
         el.inert = false;
       } else if (on) {
-        el.inert = true;
+        el.inert = !Sidebar.CHAT_OVERLAY_IDS.includes(el.id);
       } else if (!this.chatOverlayUp()) {
         el.inert = false;
       }
@@ -1552,12 +1560,10 @@ export class Sidebar {
     // panneaux absolus inset:0 ne peuvent coexister. Le callback est
     // idempotent — il ne fait que refléter la priorité des overlays.
     if (!isAndroid()) {
+      const watched = [...Sidebar.CHAT_OVERLAY_IDS, "search-wrap"];
       const mo = new MutationObserver(() => {
         if (this.view === "agents" || this.mapOpen) return;
-        for (const id of [
-          "conn-view", "settings-view", "components-view", "logs-view",
-          "stats-view", "plugin-view", "search-wrap",
-        ]) {
+        for (const id of watched) {
           const el = document.getElementById(id) as HTMLElement | null;
           if (el && !el.hidden) {
             this.setView("agents");
@@ -1565,10 +1571,7 @@ export class Sidebar {
           }
         }
       });
-      for (const id of [
-        "conn-view", "settings-view", "components-view", "logs-view",
-        "stats-view", "plugin-view", "search-wrap",
-      ]) {
+      for (const id of watched) {
         const el = document.getElementById(id);
         if (el) mo.observe(el, { attributes: true, attributeFilter: ["hidden"] });
       }
