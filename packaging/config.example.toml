@@ -226,6 +226,13 @@ command = ["codex-acp"]
 #   - ANTHROPIC_API_KEY (API billing)
 #   - CLAUDE_CODE_OAUTH_TOKEN: `npm i -g @anthropic-ai/claude-code`
 #     then `claude setup-token` (works headless: URL → code).
+# For a daemon, CLAUDE_CODE_OAUTH_TOKEN is the RECOMMENDED path
+# (#480): it yields a ~1-year token with no refresh rotation, while
+# file-based OAuth shares ~/.claude/.credentials.json between every
+# claude process — concurrent refreshes can race and blank the file,
+# killing every new headless spawn at once (upstream
+# anthropics/claude-code#88583). The client offers the same flow
+# from the sign-in dialog ("Use long-lived setup token").
 # [agents.claude]
 # name = "Claude"
 # command = ["acp-claude"]

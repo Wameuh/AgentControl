@@ -92,7 +92,7 @@ import { initTelemetry } from "./features/telemetry";
 import { applyReadWidth, initReadColGrip } from "./core/readwidth";
 import { initLang, t, applyStatic } from "./i18n";
 import { engineReport, debugNoCv } from "./core/engine";
-import type { AcEvent, SavedConn } from "./core/types";
+import type { AcEvent, SavedConn, SessionMeta } from "./core/types";
 
 // Thème + langue persistés (localStorage), appliqués au boot
 initLang();
@@ -440,9 +440,39 @@ agentCaps.authCapable = (c) =>
 authDialog.knownConns = () => conns.knownConns();
 // Après un login validé, « Reprendre la session » refait le chemin
 // du bouton Reprendre : resume_session puis réouverture du journal.
-authDialog.resumeSession = async (id) => {
-  await call("resume_session", { session: id });
-  await chat.open(id);
+authDialog.resumeSession = async (id, conn) => {
+  // conn explicite : en multi-démon, resume_session sans conn
+  // viserait la connexion par défaut, pas forcément celle du
+  // dialogue (review #550).
+  await call("resume_session", { session: id, conn });
+  await chat.open(id, false, conn);
+};
+// Reprise groupée post-réparation (#480) : un wipe OAuth tue souvent
+// plusieurs sessions error:auth d'un coup — resume séquentiel de
+// toutes celles de l'agent sur cette connexion, puis réouverture de
+// la première. Renvoie le nombre de sessions reprises.
+authDialog.resumeAuthErrorSessions = async (agent, conn) => {
+  const all = await call<SessionMeta[]>("list_sessions", { conn });
+  // list_sessions agrège toutes les connexions (params.conn ignoré
+  // côté bridge) → filtre sur s.conn : sans lui on reprendrait des
+  // sessions d'un AUTRE démon avec la mauvaise connexion, en échec
+  // silencieux (review #550).
+  const ids = (all ?? [])
+    .filter(
+      (s) =>
+        (s.conn ?? "web") === conn &&
+        s.agent === agent &&
+        s.last_error?.kind === "auth" &&
+        s.state === "error",
+    )
+    .map((s) => s.id);
+  for (const id of ids) {
+    await call("resume_session", { session: id, conn }).catch(() => {});
+  }
+  // Rouvrir la première session DE CETTE connexion — sinon chat.open
+  // pourrait tomber sur une session homonyme d'un autre démon.
+  if (ids[0]) await chat.open(ids[0], false, conn).catch(() => {});
+  return ids.length;
 };
 groups.refresh = () => void sidebar.refresh();
 groups.deleteSession = (s) => sidebar.deleteSessionNow(s);

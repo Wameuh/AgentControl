@@ -253,6 +253,58 @@ pub struct ParamSpec {
     pub choice_set: Option<String>,
 }
 
+/// Masque renvoyé par RPC à la place d'une valeur `secret` — la
+/// valeur réelle ne quitte jamais le démon (components.toml la garde
+/// en clair, comme un fichier de config classique).
+pub const PARAM_SECRET_MASK: &str = "••••••";
+
+/// Vrai si une clé d'environnement ressemble à un secret — motif
+/// `*_TOKEN`, `*_KEY`, `*_SECRET`, `*_PASSWORD`, `*_PASSWD`,
+/// `*_CREDENTIAL*`, `*_API_KEY`, `*_PRIVATE_KEY`, `*_ACCESS_KEY`,
+/// `*_AUTH*` (couvre CLAUDE_CODE_OAUTH_TOKEN, ANTHROPIC_API_KEY,
+/// OPENAI_API_KEY, GH_TOKEN…). Sert à masquer les valeurs `env`
+/// exposées par RPC (spec.env des composants, `[agents.*.env]` des
+/// profils) — la clé reste lisible, la valeur non.
+pub fn env_key_is_secret(key: &str) -> bool {
+    let k = key.to_ascii_uppercase();
+    const MARKERS: &[&str] = &[
+        "_TOKEN",
+        "_SECRET",
+        "_PASSWORD",
+        "_PASSWD",
+        "_CREDENTIAL",
+        "_API_KEY",
+        "_APIKEY",
+        "_PRIVATE_KEY",
+        "_ACCESS_KEY",
+        "_AUTH",
+        "_PAT",
+        "_KEY",
+    ];
+    // `_KEY`/`_AUTH`/`_PAT` en marqueurs « contents » plutôt
+    // qu'exacts : SSH_AUTH_SOCK n'est pas un secret mais le masquer
+    // ne casse rien (valeur jamais requise par le client).
+    // Noms EXACTS sans souligné (TOKEN, API_KEY, SECRET…) : les
+    // marqueurs ci-dessus exigent un `_` et ne les couvriraient pas
+    // (review #550).
+    const EXACT: &[&str] = &[
+        "TOKEN",
+        "SECRET",
+        "PASSWORD",
+        "PASSWD",
+        "API_KEY",
+        "APIKEY",
+        "PRIVATE_KEY",
+        "ACCESS_KEY",
+        "CREDENTIAL",
+        "CREDENTIALS",
+        "AUTH",
+        "KEY",
+        "PAT",
+    ];
+    EXACT.contains(&k.as_str()) || MARKERS.iter().any(|m| k.contains(m))
+}
+
 /// Cible de rendu de la config utilisateur — template TOML dans lequel
 /// `{{key}}` est substitué par le littéral TOML typé du paramètre
 /// (string/enum/path/duration → `"…"` échappé, int → nu, bool →

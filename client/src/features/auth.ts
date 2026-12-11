@@ -20,6 +20,7 @@ import { $, dlgErr, esc } from "../core/dom";
 import { connLabel } from "../core/conn";
 import { call, callBg } from "../core/rpc";
 import { listen } from "../core/bridge";
+import { SessionMeta } from "../core/types";
 import { t } from "../i18n";
 
 interface AuthOpenOpts {
@@ -54,13 +55,24 @@ export class AuthDialog {
   knownConns: () => string[] = () => [];
   /** Reprendre la session après un login validé (injecté — resume +
    *  rouvrir la conversation, même chemin que le bouton Reprendre). */
-  resumeSession: (id: string) => Promise<void> = async () => {};
+  resumeSession: (id: string, conn: string) => Promise<void> = async () => {};
+  /** Reprendre TOUTES les sessions de l'agent mortes en error:auth
+   *  (#480 — un wipe OAuth en tue souvent plusieurs d'un coup) :
+   *  injecté, resume séquentiel puis réouverture de la première. */
+  resumeAuthErrorSessions: (agent: string, conn: string) => Promise<number> =
+    async () => 0;
 
   private authId = "";
   private agent = "";
   private conn = "";
   private sessionId = "";
   private manual = "";
+  /** Méthode du prochain flux : "oauth" (login fichier credentials)
+   *  ou "setup_token" (`claude setup-token` → CLAUDE_CODE_OAUTH_TOKEN
+   *  du profil — voie durable headless, #480). */
+  private method = "oauth";
+  /** Vrai quand le driver a annoncé la capacité setup-token. */
+  private setupTokenCapable = false;
   /** Génération d'ouverture/tentative : incrémentée à chaque open,
    *  fermeture et nouvelle tentative — les réponses async (login,
    *  sonde, polling) d'une tentative périmée sont ignorées, et un
@@ -100,7 +112,43 @@ export class AuthDialog {
     $("auth-resume").onclick = () => {
       const id = this.sessionId;
       this.close();
-      if (id) void this.resumeSession(id).catch((e) => console.error(e));
+      if (id) void this.resumeSession(id, this.conn).catch((e) => console.error(e));
+    };
+    $("auth-setup-token").onclick = () => {
+      // Le dialogue auto-démarre un flux « oauth » à l'ouverture :
+      // sans annulation explicite, la demande setup_token se
+      // rattacherait au flux vivant (mauvais mode, aucun token
+      // persisté — review #550). On tue le flux courant puis on
+      // relance en mode setup_token ; le démon refuse de toute façon
+      // un rattachement cross-mode (reason:"flow_running").
+      // Bouton désactivé dès le clic : l'annulation est async et un
+      // double-clic lancerait deux transitions concurrentes dont la
+      // réponse stale pourrait annuler le flux already_running
+      // valide — probeStatus le réactive à la prochaine sonde.
+      const btn = $("auth-setup-token") as HTMLButtonElement;
+      btn.disabled = true;
+      const id = this.authId;
+      this.method = "setup_token";
+      this.gen++;
+      this.authId = "";
+      this.stopPoll();
+      void (async () => {
+        if (id) {
+          await call("auth_agent_cancel", {
+            auth: id,
+            conn: this.conn,
+          }).catch(() => {});
+        }
+        void this.startFlow();
+      })();
+    };
+    $("auth-resume-all").onclick = () => {
+      const agent = this.agent;
+      const conn = this.conn;
+      this.close();
+      void this.resumeAuthErrorSessions(agent, conn).catch((e) =>
+        console.error(e),
+      );
     };
     // Le <dialog> se ferme aussi par Échap / clic sur ::backdrop.
     $("dlg-auth").addEventListener("close", () => this.teardown());
@@ -121,6 +169,8 @@ export class AuthDialog {
     this.sessionId = opts.sessionId ?? "";
     this.authId = "";
     this.manual = "";
+    this.method = "oauth";
+    this.setupTokenCapable = false;
     this.submitting = false;
     // Select serveur : toutes les connexions connues, présélection =
     // conn passée (session affichée / carte agent) sinon la 1re.
@@ -187,6 +237,9 @@ export class AuthDialog {
     $("auth-retry").hidden = true;
     $("auth-cancel-flow").hidden = true;
     $("auth-resume").hidden = true; // révélé par onDone seulement
+    $("auth-resume-all").hidden = true; // révélé par onDone seulement
+    $("auth-setup-token").hidden = true; // révélé par probeStatus
+    $("auth-risk").hidden = true;
     ($("auth-submit") as HTMLButtonElement).disabled = false;
     const st = $("auth-state") as HTMLElement;
     st.textContent = t("auth_waiting");
@@ -208,6 +261,8 @@ export class AuthDialog {
         logged_in?: boolean | null;
         state?: string;
         manual?: string;
+        setup_token?: boolean;
+        risk?: string;
       };
       if (g !== this.gen) return; // sonde d'une tentative périmée
       if (!r.supported) {
@@ -217,7 +272,18 @@ export class AuthDialog {
         return;
       }
       const st = $("auth-state") as HTMLElement;
-      if (r.logged_in === true) {
+      // Capacité setup-token : proposée comme voie durable headless
+      // (#480) quand l'agent est claude (file credentials partagée).
+      this.setupTokenCapable = r.setup_token === true;
+      const stb = $("auth-setup-token") as HTMLButtonElement;
+      stb.hidden = !this.setupTokenCapable;
+      stb.disabled = false; // réactivé par la sonde (anti double-clic)
+      // Avertissement préventif : login par fichier + sessions
+      // concurrentes = race de refresh possible.
+      $("auth-risk").hidden = r.risk !== "refresh_race";
+      if (r.state === "wiped") {
+        st.textContent = t("auth_state_wiped");
+      } else if (r.logged_in === true) {
         st.textContent = t("auth_already_ok");
       } else if (r.logged_in === false) {
         st.textContent = t("auth_state_expired");
@@ -242,6 +308,7 @@ export class AuthDialog {
       const r = (await call("auth_agent_login", {
         agent: this.agent,
         conn,
+        ...(this.method === "setup_token" ? { method: "setup_token" } : {}),
       })) as AuthSnapshot;
       if (g !== this.gen || conn !== this.conn) {
         if (r.auth) {
@@ -418,6 +485,36 @@ export class AuthDialog {
     $("auth-input-wrap").hidden = true;
     $("auth-cancel-flow").hidden = true;
     $("auth-resume").hidden = !this.sessionId;
+    // Sessions error:auth de l'agent (un wipe OAuth en tue
+    // souvent plusieurs) — proposition de reprise groupée.
+    void this.offerResumeAll();
+  }
+
+  private async offerResumeAll() {
+    const g = this.gen;
+    let n = 0;
+    try {
+      const r = await call<SessionMeta[]>("list_sessions", {
+        conn: this.conn,
+      });
+      // list_sessions fusionne TOUTES les connexions côté bridge
+      // (params.conn ignoré) et injecte s.conn par entrée — sans ce
+      // filtre le compteur mélangerait les sessions error:auth des
+      // autres démons (review #550).
+      n = (r ?? []).filter(
+        (s) =>
+          (s.conn ?? "web") === this.conn &&
+          s.agent === this.agent &&
+          s.last_error?.kind === "auth" &&
+          s.state === "error",
+      ).length;
+    } catch {
+      return;
+    }
+    if (g !== this.gen || n === 0) return;
+    const b = $("auth-resume-all") as HTMLButtonElement;
+    b.textContent = `${t("auth_resume_all")} (${n})`;
+    b.hidden = false;
   }
 
   private onFailed(detail?: string) {

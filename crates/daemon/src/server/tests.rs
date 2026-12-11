@@ -1728,3 +1728,268 @@ async fn peer_resume_enqueues_before_respawn() {
         .iter()
         .any(|e| matches!(e.kind, proto::EventKind::PeerMessage { .. })));
 }
+
+/// #480 — un flux `oauth` vivant ne doit JAMAIS être rattaché à une
+/// demande `setup_token` : le single-flight refuse cross-mode
+/// (`reason:"flow_running"`) au lieu de retourner `already_running`
+/// sur le mauvais mode — sinon aucun token n'est persisté alors que
+/// l'utilisateur a explicitement choisi la voie durable.
+#[tokio::test]
+async fn auth_login_refuse_rattachement_cross_mode() {
+    let d = daemon_test("auth-xmode").await;
+    // Profil claude minimal — relu par agent_profile (reload à
+    // chaque appel) : pas besoin d'un vrai `claude` sur le PATH,
+    // le single-flight est vérifié AVANT driver_usable.
+    std::fs::write(
+        d.root.join("config.toml"),
+        "[agents.claude]\ncommand = [\"claude\"]\n",
+    )
+    .unwrap();
+    // Flux OAuth vivant factice : process endormi, état non terminal.
+    let dir = std::env::temp_dir().join(format!("ac-auth-xmode-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let script = dir.join("fake-login.sh");
+    std::fs::write(&script, "#!/bin/sh\nsleep 60\n").unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+    }
+    let argv: &'static [&'static str] = Box::leak(
+        vec![Box::leak(script.to_string_lossy().into_owned().into_boxed_str()) as &'static str]
+            .into_boxed_slice(),
+    );
+    let driver = crate::auth::AuthDriver {
+        tool: "claude",
+        status_argv: &["true"],
+        login_argv: argv,
+        mode: crate::auth::LoginMode::PasteCode,
+        manual: "manual",
+        status_parse: crate::auth::StatusParse::ClaudeJson,
+        setup_argv: Some(&["claude", "setup-token"]),
+    };
+    let flow = crate::auth::AuthFlow::start(
+        "a-live".into(),
+        "claude".into(),
+        driver,
+        HashMap::new(),
+        Arc::new(|_| {}),
+        Arc::new(|| crate::auth::AuthStatus::LoggedOut),
+        None,
+    )
+    .unwrap();
+    d.auth_flows.lock().unwrap().insert("a-live".into(), flow);
+    // setup_token demandé alors qu'un flux oauth vit → refus
+    // explicite, surtout PAS already_running.
+    let r = d
+        .h_auth_agent_login("claude".into(), Some("setup_token".into()), None)
+        .await
+        .unwrap();
+    assert_eq!(r["reason"], "flow_running");
+    assert_eq!(r["running_mode"], "paste_code");
+    assert!(r.get("already_running").is_none());
+    // Même mode (défaut oauth) → already_running conservé.
+    let r2 = d
+        .h_auth_agent_login("claude".into(), None, None)
+        .await
+        .unwrap();
+    assert_eq!(r2["already_running"], true);
+    // Ménage : tue le faux processus.
+    let _ = d.h_auth_agent_cancel("a-live".into()).await;
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// #480 review : `resume_session` sur une session « error » (process
+/// encore vivant — hold_error n'est posé que si is_alive) ne doit
+/// PAS répondre `already:true` sans rien faire : c'est un
+/// REdémarrage réel (kill_for_respawn + respawn) sur le MÊME
+/// native_session_id, pour que le jeton/env réparé (setup-token,
+/// CLAUDE_CODE_OAUTH_TOKEN — injecté uniquement au spawn) atteigne
+/// enfin le process. Le succès du spawn solde l'erreur.
+#[tokio::test]
+async fn resume_session_error_restart() {
+    let d = daemon_test("errresume").await;
+    // Faux agent ACP (même fixture que session/agent/tests.rs) :
+    // initialize → loadSession annoncé ; session/load écho de l'id
+    // (contexte natif conservé) ; session/prompt → end_turn.
+    let dir = d.root.join("fakebin");
+    std::fs::create_dir_all(&dir).unwrap();
+    let script = dir.join("fake-agent.py");
+    std::fs::write(
+        &script,
+        r#"import sys, json
+
+def ok(mid, result):
+    print(json.dumps({"jsonrpc": "2.0", "id": mid, "result": result}), flush=True)
+
+def err(mid, message):
+    print(json.dumps({"jsonrpc": "2.0", "id": mid,
+        "error": {"code": -32000, "message": message}}), flush=True)
+
+for line in sys.stdin:
+    line = line.strip()
+    if not line:
+        continue
+    msg = json.loads(line)
+    mid = msg.get("id")
+    method = msg.get("method")
+    params = msg.get("params") or {}
+    if mid is None:
+        continue
+    if method == "initialize":
+        ok(mid, {"protocolVersion": 1,
+                 "agentCapabilities": {"loadSession": True}})
+    elif method == "session/load":
+        ok(mid, {"sessionId": params.get("sessionId")})
+    elif method == "session/new":
+        ok(mid, {"sessionId": "new-native-1"})
+    elif method == "session/prompt":
+        ok(mid, {"stopReason": "end_turn"})
+"#,
+    )
+    .unwrap();
+    let mut profile = advisor_profile(&[]);
+    profile.name = "fakeerr".into();
+    profile.commands = vec![vec!["python3".into(), script.display().to_string()]];
+    d.agents.write().await.insert("fakeerr".into(), profile);
+    // Session en erreur auth : la retenue n'existe en prod que sur
+    // un process vivant, mais kill_for_respawn est sans effet sur
+    // un process absent — le test couvre la voie respawn, pas le
+    // hold lui-même.
+    let mut tm = test_meta("s-err");
+    tm.agent = "fakeerr".into();
+    tm.state = "error".into();
+    tm.native_session_id = Some("native-err-1".into());
+    tm.last_error = Some(proto::LastError {
+        message: "OAuth session expired and could not be refreshed".into(),
+        kind: "auth".into(),
+        at: proto::now_iso(),
+        count: 1,
+        retry_at: None,
+    });
+    let sdir = crate::session::Session::create_dir(&d.root, &tm).unwrap();
+    let s = crate::session::Session::open(sdir, &d.compact, Arc::clone(&d.caps)).unwrap();
+    d.sessions.write().await.insert("s-err".into(), s.clone());
+    // Avant le fix : {"already": true} — aucune reprise réelle.
+    let r = d
+        .h_resume_session("s-err".into(), None, false)
+        .await
+        .unwrap();
+    assert_eq!(r["restarted"], true, "{r}");
+    assert!(r.get("already").is_none(), "{r}");
+    // Spawn réussi (fake ACP) : erreur soldée, état idle, et le
+    // contexte natif est CONSERVÉ (pas de session/new).
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    loop {
+        if s.meta_snapshot().state == "idle" {
+            break;
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "state={}",
+            s.meta_snapshot().state
+        );
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    }
+    let m = s.meta_snapshot();
+    assert!(m.last_error.is_none(), "{:?}", m.last_error);
+    assert_eq!(m.native_session_id.as_deref(), Some("native-err-1"));
+}
+
+/// #480 review : `persist_agent_oauth_token` écrit le token en
+/// `[agents.<id>.env]` de config.toml — section TOML correcte,
+/// fichier sorti en 0600 même si l'original était 0644, profil
+/// hot-appliqué.
+#[tokio::test]
+async fn persist_agent_oauth_token_env_0600() {
+    let d = daemon_test("oauthtok").await;
+    // Le profil doit vivre dans config.toml : persist_agent_oauth_
+    // token recharge les profils avant de poser le token — un profil
+    // inséré à la main dans la map serait écrasé par le reload.
+    // Pire cas review #550 : le fichier est en 0644 (writer
+    // concurrent) — le 0600 doit être forcé DANS la section
+    // critique d'écriture (sur le contenu), pas sur l'ancien inode.
+    let cfg = d.root.join("config.toml");
+    std::fs::write(
+        &cfg,
+        "[agents.claudetok]\nname = \"claudetok\"\ncommand = [\"claude\"]\n",
+    )
+    .unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&cfg, std::fs::Permissions::from_mode(0o644)).unwrap();
+    }
+    d.persist_agent_oauth_token("claudetok", "sk-ant-oat01-TOK".into())
+        .await
+        .unwrap();
+    // Section [agents.claudetok.env] persistée, token présent.
+    let toml = std::fs::read_to_string(d.root.join("config.toml")).unwrap();
+    assert!(toml.contains("[agents.claudetok.env]"), "{toml}");
+    assert!(toml.contains("CLAUDE_CODE_OAUTH_TOKEN"), "{toml}");
+    assert!(toml.contains("sk-ant-oat01-TOK"), "{toml}");
+    // 0600 : le secret n'est pas lisible par les autres users.
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mode = std::fs::metadata(d.root.join("config.toml"))
+            .unwrap()
+            .permissions()
+            .mode()
+            & 0o777;
+        assert_eq!(mode, 0o600, "config.toml mode {mode:o}");
+    }
+    // Hot-apply : la map vivante porte le token sans reload.
+    let p = d.agents.read().await.get("claudetok").unwrap().clone();
+    assert_eq!(
+        p.env.get("CLAUDE_CODE_OAUTH_TOKEN").map(String::as_str),
+        Some("sk-ant-oat01-TOK")
+    );
+}
+
+/// #550 review : `persist_agent_oauth_token` et `h_agents_params_set`
+/// tiennent `agents.write()` sur toute leur transaction (lecture →
+/// persist → hot-apply) — deux écritures concurrentes sur le même
+/// profil ne peuvent plus se croiser : dans les DEUX ordres le
+/// résultat final contient le token ET l'édition (le second chemin
+/// clone le profil déjà à jour).
+#[tokio::test]
+async fn persist_token_vs_params_set_no_lost_update() {
+    let d = daemon_test("tokrace").await;
+    // Profil déclaré dans config.toml : persist_agent_oauth_token
+    // recharge les profils avant de poser le token — un profil
+    // inséré à la main dans la map serait écrasé par le reload.
+    std::fs::write(
+        d.root.join("config.toml"),
+        "[agents.claude]\nname = \"claude\"\ncommand = [\"claude\"]\n",
+    )
+    .unwrap();
+    // h_agents_params_set travaille sur la map vivante sans reload :
+    // peupler une première fois (persist_agent_oauth_token recharge
+    // lui-même à chaque appel).
+    d.reload_agent_profiles().await;
+    for i in 0..10 {
+        let token = format!("sk-ant-oat01-T{i:02}-PAD");
+        let mut params = HashMap::new();
+        params.insert("claude".to_string(), format!("claude,--flag{i}"));
+        let (r1, r2) = tokio::join!(
+            d.persist_agent_oauth_token("claude", token),
+            d.h_agents_params_set(params),
+        );
+        r1.unwrap();
+        r2.unwrap();
+    }
+    // config.toml : token présent (section env) — le secret n'a pas
+    // été perdu par une réécriture concurrente.
+    let toml = std::fs::read_to_string(d.root.join("config.toml")).unwrap();
+    assert!(toml.contains("CLAUDE_CODE_OAUTH_TOKEN"), "{toml}");
+    assert!(toml.contains("sk-ant-oat01-T09"), "{toml}");
+    // Map vivante : token + dernière commande éditée (le second
+    // writer a relu le profil à jour, pas un clone périmé).
+    let p = d.agents.read().await.get("claude").unwrap().clone();
+    assert!(p.env.contains_key("CLAUDE_CODE_OAUTH_TOKEN"));
+    assert_eq!(
+        p.commands,
+        vec![vec!["claude".to_string(), "--flag9".to_string()]]
+    );
+}

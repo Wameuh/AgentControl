@@ -566,6 +566,24 @@ impl Daemon {
             info!("session resumed (fresh context): {session}");
             return Ok(json!({"session": session, "fresh": true}));
         }
+        // Session en état « error » : le process est encore VIVANT
+        // (hold_error n'est posé que si is_alive — et s'il meurt
+        // ensuite on_agent_exit la passe « dead »). Le early-return
+        // « already » ci-dessous la sauterait sans rejouer le
+        // process : un jeton/env réparé depuis (setup-token,
+        // CLAUDE_CODE_OAUTH_TOKEN) n'est injecté qu'au spawn et
+        // n'atteindrait jamais la session — la « reprise » n'en
+        // était pas une (#480 review). Resume explicite =
+        // redémarrage réel sur le MÊME contexte natif :
+        // kill_for_respawn solde le hold + les RPC en vol, et le
+        // succès du spawn solde l'erreur (take_error_hold +
+        // clear_last_error + idle dans spawn_agent).
+        if native_id.is_none() && s.meta_snapshot().state == "error" {
+            s.kill_for_respawn().await;
+            self.respawn(&s, true).await?;
+            info!("session resumed (error restart): {session}");
+            return Ok(json!({"session": session, "restarted": true}));
+        }
         if s.is_alive() && native_id.is_none() {
             return Ok(json!({"session": session, "already": true}));
         }

@@ -141,7 +141,11 @@ export class AgentCapsDialog {
       if (a.via) badges.push(`<span class="badge">${esc(a.via)}</span>`);
       // Santé auth sondée par le démon (item #402) : badge « auth
       // expirée » avant que le prochain prompt ne meure en error:auth.
-      if (a.auth?.state === "expired")
+      // Compat (#480) : list_agents rapporte le wipe en additif —
+      // state reste "expired" (vieux clients) + flag `wiped`.
+      if (a.auth?.wiped)
+        badges.push(`<span class="badge warn">${esc(t("auth_badge_wiped"))}</span>`);
+      else if (a.auth?.state === "expired")
         badges.push(`<span class="badge warn">${esc(t("auth_badge_expired"))}</span>`);
       else if (a.auth?.state === "unknown")
         badges.push(`<span class="badge">${esc(t("auth_state_unknown"))}</span>`);

@@ -244,16 +244,41 @@ fn diff_agent_maps(
     out
 }
 
-/// Schéma déclaratif : un param `list` par profil, clé = id du profil,
-/// valeur courante = argv joint en CSV (préremplit le formulaire).
-/// Tri par id pour un affichage stable.
+/// Clé d'un param env de profil : `<id>.env.<NAME>` — distincte de la
+/// clé commande `<id>` (argv CSV). Les ids de profil sont en
+/// `[a-z0-9-]` : le séparateur `.env.` ne peut pas être ambigu.
+fn env_param_key(profile: &str, name: &str) -> String {
+    format!("{profile}.env.{name}")
+}
+
+/// Inverse de `env_param_key` — `None` pour une clé commande.
+fn split_env_param(key: &str) -> Option<(&str, &str)> {
+    let (id, name) = key.split_once(".env.")?;
+    // '=' ou NUL dans le nom → Command::env paniquerait au spawn
+    // (review #550) : rejeté ici, la clé retombe sur la branche
+    // « commande » et est refusée comme profil inconnu.
+    (!id.is_empty()
+        && !name.is_empty()
+        && !name.contains('.')
+        && !name.contains('=')
+        && !name.contains('\0'))
+    .then_some((id, name))
+}
+
+/// Schéma déclaratif : un param `list` par profil (argv de la
+/// commande) + un param `string` par variable d'env `[agents.*.env]`
+/// — les clés ressemblant à des secrets (`*_TOKEN`, `*_KEY`…) sont
+/// `secret:true` donc masquées dans les réponses RPC et le formulaire
+/// (#480 : un CLAUDE_CODE_OAUTH_TOKEN posé par `claude setup-token`
+/// ne doit pas être lisible en clair). Tri par id puis clé env pour
+/// un affichage stable.
 pub(crate) fn params_schema(agents: &HashMap<String, AgentProfile>) -> Vec<ParamSpec> {
     let mut ids: Vec<&String> = agents.keys().collect();
     ids.sort();
     ids.into_iter()
-        .map(|id| {
+        .flat_map(|id| {
             let p = &agents[id];
-            ParamSpec {
+            let mut v = vec![ParamSpec {
                 choice_set: None,
                 key: id.clone(),
                 label: p.name.clone(),
@@ -271,43 +296,126 @@ pub(crate) fn params_schema(agents: &HashMap<String, AgentProfile>) -> Vec<Param
                 choice_labels: Vec::new(),
                 open_enum: false,
                 group: None,
+            }];
+            let mut env_keys: Vec<&String> = p.env.keys().collect();
+            env_keys.sort();
+            for k in env_keys {
+                let secret = proto::env_key_is_secret(k);
+                v.push(ParamSpec {
+                    choice_set: None,
+                    key: env_param_key(id, k),
+                    label: k.clone(),
+                    description: Some(format!(
+                        "env var of profile « {id} » — persisted in \
+                         [agents.{id}.env] of config.toml; {}",
+                        if secret {
+                            "secret: masked here, a new value replaces it, empty keeps it"
+                        } else {
+                            "empty value removes it"
+                        }
+                    )),
+                    required: false,
+                    kind: ParamKind::String,
+                    default: None,
+                    secret,
+                    validation: None,
+                    choices: Vec::new(),
+                    choice_labels: Vec::new(),
+                    open_enum: false,
+                    group: Some(p.name.clone()),
+                });
             }
+            v
         })
         .collect()
 }
 
 /// Valeurs courantes sous forme chaîne — `spec.params` de l'item
-/// `agents` (argv CSV par profil).
+/// `agents` (argv CSV par profil + env par `<id>.env.<NAME>`). Les
+/// env secrets sont renvoyées masquées (`PARAM_SECRET_MASK`) : la
+/// valeur réelle ne quitte jamais le démon par RPC ; le client
+/// n'envoie jamais le masque (champ vide = inchangé, cf.
+/// params-form) et `apply_edits` le traite comme « conserver ».
 pub(crate) fn params_values(agents: &HashMap<String, AgentProfile>) -> HashMap<String, String> {
-    agents
-        .iter()
-        .map(|(id, p)| {
-            // La commande affichée/éditée = celle qui tournerait
-            // (premier candidat résolu, sinon le premier) — les
-            // fallbacks restent un réglage config.toml-only.
-            (
-                id.clone(),
-                super::misc::effective_command(&p.commands).join(","),
-            )
-        })
-        .collect()
+    let mut out = HashMap::new();
+    for (id, p) in agents {
+        // La commande affichée/éditée = celle qui tournerait
+        // (premier candidat résolu, sinon le premier) — les
+        // fallbacks restent un réglage config.toml-only.
+        out.insert(
+            id.clone(),
+            super::misc::effective_command(&p.commands).join(","),
+        );
+        for (k, v) in &p.env {
+            out.insert(
+                env_param_key(id, k),
+                if proto::env_key_is_secret(k) {
+                    proto::PARAM_SECRET_MASK.to_string()
+                } else {
+                    v.clone()
+                },
+            );
+        }
+    }
+    out
 }
 
-/// Parse le patch `{id: argv-csv}` en profils complets mis à jour.
-/// Refuse un id inconnu (pas de création de profil par cette voie —
-/// `[agents.*]` reste le chemin pour en ajouter) et une commande vide
-/// (un profil sans argv ne peut pas spawner ; retirer l'override
-/// d'un built-in n'est pas non plus exprimable ici).
+/// Profil en cours d'édition dans `edits` — cloné du vivant à la
+/// première clé le concernant (commande `<id>` ou env `<id>.env.*`),
+/// tous les patchs du même profil fusionnent dans UN edit.
+fn profile_edit<'a>(
+    agents: &HashMap<String, AgentProfile>,
+    edits: &'a mut HashMap<String, AgentProfile>,
+    id: &str,
+) -> Result<&'a mut AgentProfile> {
+    if !edits.contains_key(id) {
+        let p = agents
+            .get(id)
+            .with_context(|| format!("unknown agent profile « {id} »"))?
+            .clone();
+        edits.insert(id.to_string(), p);
+    }
+    Ok(edits.get_mut(id).unwrap())
+}
+
+/// Parse le patch `{id: argv-csv, <id>.env.<NAME>: valeur}` en
+/// profils complets mis à jour. Refuse un id inconnu (pas de création
+/// de profil par cette voie — `[agents.*]` reste le chemin pour en
+/// ajouter) et une commande vide (un profil sans argv ne peut pas
+/// spawner ; retirer l'override d'un built-in n'est pas non plus
+/// exprimable ici). Une valeur env vide SUPPRIME la variable ; la
+/// valeur masquée `PARAM_SECRET_MASK` (« •••••• ») conserve
+/// l'existante (jamais une saisie réelle — les clients n'envoient
+/// que les clés modifiées).
 pub(crate) fn apply_edits(
     agents: &HashMap<String, AgentProfile>,
     params: &HashMap<String, String>,
 ) -> Result<Vec<(String, AgentProfile)>> {
-    let mut edits = Vec::with_capacity(params.len());
-    for (id, csv) in params {
-        let profile = agents
-            .get(id)
-            .with_context(|| format!("unknown agent profile « {id} »"))?;
-        let argv: Vec<String> = csv
+    let mut edits: HashMap<String, AgentProfile> = HashMap::new();
+    for (key, raw) in params {
+        if let Some((id, name)) = split_env_param(key) {
+            let v = raw.trim();
+            let p = profile_edit(agents, &mut edits, id)?;
+            // Masque renvoyé tel quel = conserver ; secret + vide =
+            // conserver aussi (le formulaire ne sait pas exprimer la
+            // suppression d'un secret — « empty keeps it », review
+            // #550). Un non-secret vide supprime, lui.
+            if v == proto::PARAM_SECRET_MASK || (v.is_empty() && proto::env_key_is_secret(name)) {
+                continue;
+            }
+            if v.is_empty() {
+                p.env.remove(name);
+            } else {
+                // NUL dans la valeur → Command::env paniquerait au
+                // spawn (review #550).
+                anyhow::ensure!(!v.contains('\0'), "env « {name} »: NUL not allowed");
+                p.env.insert(name.to_string(), v.to_string());
+            }
+            // Persisté en [agents.<id>] → provenance config.
+            p.via = super::AgentVia::Config;
+            continue;
+        }
+        let argv: Vec<String> = raw
             .split(',')
             .map(str::trim)
             .filter(|s| !s.is_empty())
@@ -315,17 +423,17 @@ pub(crate) fn apply_edits(
             .collect();
         anyhow::ensure!(
             !argv.is_empty(),
-            "« {id} »: empty command — at least one argument required"
+            "« {key} »: empty command — at least one argument required"
         );
-        let mut next = profile.clone();
+        let p = profile_edit(agents, &mut edits, key)?;
         // L'édition remplace TOUTES les commandes candidates par
         // l'argv saisi — les fallbacks se règlent dans config.toml
         // (`command = [[…], […]]`), pas par ce formulaire.
-        next.commands = vec![argv];
+        p.commands = vec![argv];
         // Persisté en [agents.<id>] → provenance config.
-        next.via = super::AgentVia::Config;
-        edits.push((id.clone(), next));
+        p.via = super::AgentVia::Config;
     }
+    let mut edits: Vec<(String, AgentProfile)> = edits.into_iter().collect();
     edits.sort_by(|a, b| a.0.cmp(&b.0));
     Ok(edits)
 }
@@ -382,7 +490,11 @@ fn serialize_commands<S: serde::Serializer>(
 /// Réécrit `[agents.<id>]` pour chaque édit en UNE passe toml_edit +
 /// un seul write atomique — un patch multi-profils n'est jamais
 /// persisté à moitié. `agents_tbl` absent → créé ; présent non-table
-/// → erreur (jamais d'écrasement aveugle).
+/// → erreur (jamais d'écrasement aveugle). Une section réécrite
+/// contenant un env secret (`*_TOKEN`/`*_KEY`…) force les perms du
+/// .part à 0600 SOUS config_lock, sur le contenu — un chmod
+/// d'avant-verrou porterait sur un inode qu'un writer concurrent
+/// peut remplacer entre-temps (review #550).
 pub(crate) fn persist(root: &Path, edits: &[(String, AgentProfile)]) -> Result<()> {
     // Read-modify-write entier sous le verrou commun config.toml —
     // les writers `[backlog_orchestrator]` et `[agents.*]` partagent
@@ -404,6 +516,24 @@ pub(crate) fn persist(root: &Path, edits: &[(String, AgentProfile)]) -> Result<(
     let agents_tbl = doc["agents"]
         .as_table_mut()
         .context("config.toml « agents » key is not a table")?;
+    // Une section réécrite peut porter un secret env
+    // (`*_TOKEN`/`*_KEY`…, #480) : les perms du .part sont décidées
+    // ICI, sous config_lock et sur le contenu — pas sur un chmod
+    // d'avant-verrou qui porterait sur un inode déjà remplacé par
+    // un writer concurrent (review #550). Sans secret : on recopie
+    // les perms de l'original comme avant.
+    let has_secret = edits.iter().any(|(_, p)| {
+        p.env
+            .iter()
+            .any(|(k, v)| !v.is_empty() && proto::env_key_is_secret(k))
+    });
+    #[cfg(unix)]
+    let perms = if has_secret {
+        use std::os::unix::fs::PermissionsExt;
+        Some(std::fs::Permissions::from_mode(0o600))
+    } else {
+        perms
+    };
     for (id, p) in edits {
         let view = AgentToml {
             name: &p.name,
@@ -663,6 +793,10 @@ impl Daemon {
             }));
         }
         let edits = apply_edits(&agents, &params)?;
+        // persist() force 0600 sous config_lock quand une section
+        // réécrite porte un env secret (`*_TOKEN`/`*_KEY`…, #480) —
+        // la décision se prend sur le contenu dans la section
+        // critique, pas sur un chmod d'avant-verrou (review #550).
         persist(&self.root, &edits)?;
         for (id, p) in edits {
             agents.insert(id, p);
@@ -676,280 +810,47 @@ impl Daemon {
             "restarted": false, // profils lus à chaque spawn
         }))
     }
-}
 
+    /// Pose `CLAUDE_CODE_OAUTH_TOKEN` sur le profil et persiste
+    /// `[agents.<id>]` — appelé par le flux auth `setup_token` (#480) :
+    /// le token longue durée (~1 an, sans rotation) remplace la
+    /// dépendance au refresh token du fichier credentials, sujet à la
+    /// race de refresh entre sessions concurrentes. La valeur n'est
+    /// JAMAIS journalisée — seul ce chemin l'écrit, directement dans
+    /// config.toml (atomique .part+rename sous config_lock, perms
+    /// 0600 : le fichier porte désormais un secret en clair).
+    /// Hot-apply immédiat : les prochains spawns voient le token sans
+    /// attendre le re-scan périodique.
+    pub(crate) async fn persist_agent_oauth_token(&self, agent: &str, token: String) -> Result<()> {
+        // Hot-reload AVANT le verrou : agent_profile() le prendrait en
+        // interne (agents.write()) → deadlock sous le write-lock qu'on
+        // s'apprête à tenir.
+        self.reload_agent_profiles().await;
+        // Même transaction que h_agents_params_set : write-lock tenu
+        // de la lecture du profil courant au persist + hot-apply —
+        // un component_set_params concurrent ne peut plus réécrire la
+        // section depuis un clone périmé (perte du token ou de
+        // l'édition, review #550).
+        let mut agents = self.agents.write().await;
+        let mut p = agents
+            .get(agent)
+            .cloned()
+            .ok_or_else(|| anyhow::anyhow!("unknown agent: {agent}"))?;
+        p.env.insert("CLAUDE_CODE_OAUTH_TOKEN".to_string(), token);
+        // Persisté en [agents.<id>] → provenance config (comme une
+        // édition du composant agents).
+        p.via = super::AgentVia::Config;
+        // persist() force 0600 sous config_lock : le token est un
+        // secret env → config.toml ressortira en 0600 sans fenêtre
+        // 0644 (review #550).
+        persist(&self.root, &[(agent.to_string(), p.clone())])?;
+        // Hot-apply dans la même section critique : la map vivante
+        // reflète la config persistée — sinon un spawn entre le
+        // persist et le prochain reload raterait le token (et la
+        // sonde auth le verrait absent).
+        agents.insert(agent.to_string(), p);
+        Ok(())
+    }
+}
 #[cfg(test)]
-mod tests {
-    use super::*;
-
-    fn profile(command: &[&str]) -> AgentProfile {
-        AgentProfile {
-            name: "Test".into(),
-            commands: vec![command.iter().map(|s| s.to_string()).collect()],
-            via: super::super::AgentVia::Builtin,
-            env: HashMap::new(),
-            compact: Default::default(),
-            max_instances: super::super::DEFAULT_MAX_INSTANCES,
-            catalogue_cmd: None,
-            model_override_cmd: None,
-            extra_models: Vec::new(),
-            advisor_models: Vec::new(),
-            provision_skills: true,
-        }
-    }
-
-    #[test]
-    fn apply_edits_valide_et_remplace_la_commande() {
-        let mut agents = HashMap::new();
-        agents.insert("cursor".to_string(), profile(&["cursor-agent", "acp"]));
-        let params = HashMap::from([("cursor".to_string(), "agent,acp".to_string())]);
-        let edits = apply_edits(&agents, &params).unwrap();
-        assert_eq!(edits.len(), 1);
-        assert_eq!(edits[0].1.commands, vec![vec!["agent", "acp"]]);
-        // L'original n'est pas muté.
-        assert_eq!(agents["cursor"].commands, vec![vec!["cursor-agent", "acp"]]);
-    }
-
-    #[test]
-    fn apply_edits_refuse_inconnu_et_vide() {
-        let agents = HashMap::from([("devin".to_string(), profile(&["devin", "acp"]))]);
-        assert!(apply_edits(
-            &agents,
-            &HashMap::from([("nope".to_string(), "x".to_string())])
-        )
-        .is_err());
-        assert!(apply_edits(
-            &agents,
-            &HashMap::from([("devin".to_string(), " , ".to_string())])
-        )
-        .is_err());
-    }
-
-    #[test]
-    fn persist_recrit_section_complete_en_preservant_le_reste() {
-        let dir = std::env::temp_dir().join(format!("ac-agents-{}", std::process::id()));
-        std::fs::create_dir_all(&dir).unwrap();
-        std::fs::write(
-            dir.join("config.toml"),
-            "# user comment\n[agents.devin.env]\nDEVIN_PERMISSION_MODE = \"{mode}\"\n\n[backlog_orchestrator]\nenabled = true\n",
-        )
-        .unwrap();
-        let mut p = profile(&["agent", "acp"]);
-        p.name = "Cursor CLI".into();
-        p.env.insert("FOO".into(), "bar".into());
-        persist(&dir, &[("cursor".to_string(), p)]).unwrap();
-        let text = std::fs::read_to_string(dir.join("config.toml")).unwrap();
-        assert!(text.contains("# user comment"));
-        assert!(text.contains("DEVIN_PERMISSION_MODE"));
-        assert!(text.contains("enabled = true"));
-        assert!(text.contains("[agents.cursor]"));
-        assert!(
-            text.contains("command = [\"agent\", \"acp\"]")
-                || text.contains("command = [ \"agent\", \"acp\" ]")
-        );
-        assert!(text.contains("FOO = \"bar\""));
-        let _ = std::fs::remove_dir_all(&dir);
-    }
-
-    fn conf(command: &[&str]) -> AgentConf {
-        AgentConf {
-            name: None,
-            command: super::super::cfg::AgentCommand::Argv(
-                command.iter().map(|s| s.to_string()).collect(),
-            ),
-            env: HashMap::new(),
-            compact: Default::default(),
-            max_instances: None,
-            catalogue_cmd: None,
-            model_override_cmd: None,
-            extra_models: Vec::new(),
-            advisor_models: Vec::new(),
-            provision_skills: None,
-        }
-    }
-
-    /// Merge hot-reload : built-ins toujours présents, une section
-    /// `[agents.*]` upserte son profil (override d'un built-in ou
-    /// nouveau custom) et un id absent des deux sources disparaît —
-    /// le résultat est exactement ce qu'aurait un boot.
-    #[test]
-    fn merged_agent_profiles_reflete_la_config() {
-        let confs = HashMap::from([
-            ("cursor".to_string(), conf(&["my-cursor", "acp"])),
-            ("codex".to_string(), conf(&["codex-acp"])),
-        ]);
-        let m = merged_agent_profiles(confs);
-        assert!(m.contains_key("devin"));
-        // Override : la section remplace le built-in entier.
-        assert_eq!(
-            m["cursor"].commands,
-            vec![vec!["my-cursor".to_string(), "acp".to_string()]]
-        );
-        assert_eq!(m["codex"].commands, vec![vec!["codex-acp".to_string()]]);
-        // Section retirée de la config → le custom disparaît, le
-        // built-in revient à sa définition d'origine.
-        let m2 = merged_agent_profiles(HashMap::new());
-        assert!(!m2.contains_key("codex"));
-        assert_ne!(
-            m2["cursor"].commands,
-            vec![vec!["my-cursor".to_string(), "acp".to_string()]]
-        );
-        assert_eq!(
-            m2["cursor"]
-                .commands
-                .last()
-                .unwrap()
-                .last()
-                .map(String::as_str),
-            Some("acp")
-        );
-    }
-
-    /// Une ligne de log par changement : ajout, retrait, modification.
-    #[test]
-    fn diff_agent_maps_une_ligne_par_changement() {
-        let mut old = HashMap::new();
-        old.insert("a".to_string(), profile(&["a"]));
-        old.insert("b".to_string(), profile(&["b"]));
-        let mut new = old.clone();
-        new.insert("c".to_string(), profile(&["c"]));
-        new.get_mut("b").unwrap().commands = vec![vec!["b2".to_string()]];
-        new.remove("a");
-        let lines = diff_agent_maps(&old, &new);
-        assert_eq!(lines.len(), 3, "{lines:?}");
-        assert!(lines.iter().any(|l| l.contains("« a » removed")));
-        assert!(lines.iter().any(|l| l.contains("« b » updated")));
-        assert!(lines.iter().any(|l| l.contains("« c » added")));
-        // Identique → silencieux.
-        assert!(diff_agent_maps(&old, &old).is_empty());
-    }
-
-    /// `comp set` persiste la section PUIS hot-applique : le profil
-    /// relu via agent_confs + profile_from_conf doit être IDENTIQUE —
-    /// sinon chaque set déclencherait un replace + log au reload.
-    #[test]
-    fn persist_puis_merged_est_idempotent() {
-        let dir = std::env::temp_dir().join(format!("ac-agents-idem-{}", std::process::id()));
-        std::fs::create_dir_all(&dir).unwrap();
-        let mut p = profile(&["agent", "acp"]);
-        p.name = "Cursor CLI".into();
-        p.env.insert("FOO".into(), "bar".into());
-        // Persisté en [agents.*] → relu via:config.
-        p.via = super::super::AgentVia::Config;
-        persist(&dir, &[("cursor".to_string(), p.clone())]).unwrap();
-        let text = std::fs::read_to_string(dir.join("config.toml")).unwrap();
-        let merged = merged_agent_profiles(agent_confs(&text).unwrap());
-        assert_eq!(merged["cursor"], p);
-        let _ = std::fs::remove_dir_all(&dir);
-    }
-
-    /// Un profil multi-commandes (fallbacks) est persisté en
-    /// `command = [[…], […]]` et relu tel quel par AgentConf.
-    #[test]
-    fn persist_command_fallbacks() {
-        let dir = std::env::temp_dir().join(format!("ac-agents-fb-{}", std::process::id()));
-        std::fs::create_dir_all(&dir).unwrap();
-        let mut p = profile(&["claude-code-acp"]);
-        p.commands.push(vec!["claude-agent-acp".to_string()]);
-        persist(&dir, &[("claude".to_string(), p)]).unwrap();
-        let text = std::fs::read_to_string(dir.join("config.toml")).unwrap();
-        assert!(
-            text.contains("[[\"claude-code-acp\"], [\"claude-agent-acp\"]]")
-                || text.contains("[[ \"claude-code-acp\" ], [ \"claude-agent-acp\" ]]")
-        );
-        // Relisible : AgentConf::command → deux candidates dans l'ordre.
-        let conf = agent_confs(&text).unwrap();
-        assert_eq!(
-            conf["claude"].command.argvs(),
-            vec![vec!["claude-code-acp"], vec!["claude-agent-acp"]]
-        );
-        let _ = std::fs::remove_dir_all(&dir);
-    }
-
-    #[test]
-    fn persist_cree_la_section_absente() {
-        let dir = std::env::temp_dir().join(format!("ac-agents-new-{}", std::process::id()));
-        std::fs::create_dir_all(&dir).unwrap();
-        persist(&dir, &[("cursor".to_string(), profile(&["agent", "acp"]))]).unwrap();
-        let text = std::fs::read_to_string(dir.join("config.toml")).unwrap();
-        assert!(text.contains("[agents.cursor]"));
-        assert!(text.contains("\"agent\""));
-        // Relisible par le loader de config (AgentConf::command requis).
-        #[derive(serde::Deserialize)]
-        struct C {
-            agents: HashMap<String, AgentConfShim>,
-        }
-        #[derive(serde::Deserialize)]
-        struct AgentConfShim {
-            command: Vec<String>,
-        }
-        let c: C = toml::from_str(&text).unwrap();
-        assert_eq!(c.agents["cursor"].command, vec!["agent", "acp"]);
-        let _ = std::fs::remove_dir_all(&dir);
-    }
-
-    /// caps_stale_at (sweep #268) : absent → epoch (priorité max),
-    /// frais → None, périmé → son timestamp, illisible → None.
-    #[test]
-    fn caps_stale_at_classes_les_profils() {
-        let now = chrono::DateTime::parse_from_rfc3339("2026-11-17T12:00:00Z")
-            .unwrap()
-            .with_timezone(&chrono::Utc);
-        // Jamais sondé : epoch → toujours stale.
-        let never = caps_stale_at(None, now).unwrap();
-        assert_eq!(never.timestamp(), 0);
-        // Frais (< CAPS_STALE_AFTER) : rien à faire.
-        let fresh = (now - chrono::Duration::hours(1)).to_rfc3339();
-        assert_eq!(caps_stale_at(Some(&fresh), now), None);
-        // Périmé (> CAPS_STALE_AFTER) : stale au timestamp lu.
-        let old = (now - chrono::Duration::hours(25)).to_rfc3339();
-        let t = caps_stale_at(Some(&old), now).unwrap();
-        assert!(now - t >= CAPS_STALE_AFTER);
-        // Illisible : None — pas de re-probe en boucle sur corruption.
-        assert_eq!(caps_stale_at(Some("pas-une-date"), now), None);
-        // Frontière : pile CAPS_STALE_AFTER → stale (>=).
-        let edge = (now - CAPS_STALE_AFTER).to_rfc3339();
-        assert!(caps_stale_at(Some(&edge), now).is_some());
-    }
-
-    /// Le preset devin déclare le catalogue modèles complet : sonde
-    /// `devin models list` + override side-channel `devin -r` (tolérance
-    /// exit 1 non-TTY) + repli statique extra_models + env DEVIN_MODEL.
-    /// Un profil sans `model_override_cmd` ne sert aucune valeur
-    /// catalogue (h_model_catalog l'exige).
-    #[test]
-    fn preset_devin_catalogue_complet() {
-        let d = &default_agents()["devin"];
-        assert_eq!(d.catalogue_cmd.as_deref(), Some("devin models list"));
-        let ov = d.model_override_cmd.as_deref().unwrap();
-        assert!(ov.contains("{native_sid}") && ov.contains("{model}"));
-        assert_eq!(
-            d.env.get("DEVIN_MODEL").map(String::as_str),
-            Some("{model}")
-        );
-        // Repli statique : valeurs coeur du catalogue (uids réels) —
-        // au moins adaptive + une variante swe-2 et flash.
-        for v in ["adaptive", "swe-2-high", "swe-2-flash-max"] {
-            assert!(
-                d.extra_models.iter().any(|e| e.value == v),
-                "extra_models missing {v}"
-            );
-        }
-        // Pas de doublons de valeur.
-        let mut seen = std::collections::HashSet::new();
-        assert!(d.extra_models.iter().all(|e| seen.insert(&e.value)));
-        assert_eq!(d.commands, vec![vec!["devin", "acp"]]);
-    }
-
-    /// caps_retry_after (sweep #268) : backoff ×2 par échec, plafonné —
-    /// un profil en échec permanent ne doit pas affamer les autres.
-    #[test]
-    fn caps_retry_after_backoff() {
-        assert_eq!(caps_retry_after(1), CAPS_SWEEP_EVERY);
-        assert_eq!(caps_retry_after(2), CAPS_SWEEP_EVERY * 2);
-        assert_eq!(caps_retry_after(4), CAPS_SWEEP_EVERY * 8);
-        // Plafond 24 h quel que soit le nombre d'échecs.
-        assert_eq!(caps_retry_after(100), CAPS_RETRY_MAX);
-        assert!(caps_retry_after(u32::MAX) <= CAPS_RETRY_MAX);
-    }
-}
+mod tests;

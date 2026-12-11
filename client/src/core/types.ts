@@ -266,9 +266,18 @@ export type AgentOpt = {
   extra_models?: { value: string; label?: string }[];
   /** Santé auth sondée côté démon (item #402 — RPC auth_agent_*,
    *  cache TTL 10 min rafraîchi en tâche de fond par list_agents) :
-   *  `state` = "ok" | "expired" | "unknown", `checked_at` epoch s.
-   *  null/absent = jamais sondé ou agent sans driver. */
-  auth?: { state: string; checked_at?: number } | null;
+   *  `state` = "ok" | "expired" | "unknown" (+ flag additif
+   *  `wiped:true` quand les credentials ont été effacés par une race
+   *  de refresh — #480 ; state reste "expired" pour les vieux
+   *  clients), `checked_at` epoch s, `refresh_expires_at` = échéance
+   *  du refresh-token si le driver la rapporte. null/absent = jamais
+   *  sondé ou agent sans driver. */
+  auth?: {
+    state: string;
+    checked_at?: number;
+    refresh_expires_at?: number | null;
+    wiped?: boolean;
+  } | null;
 };
 
 /** Coût catalogue d'un modèle (RPC model_costs) : `label` compact pour

@@ -339,6 +339,19 @@ impl Session {
         // TENTATIVE (spawn_attempts boucle jusqu'à 2 essais) : le flag
         // d'un kill en vol ne doit pas survivre au process suivant.
         self.expected_exit.store(false, Ordering::SeqCst);
+        // Le token longue durée (setup-token #480) peut arriver via le
+        // profil OU l'env du démon lui-même — dans les deux cas le
+        // process n'utilise plus le fichier credentials : le flag
+        // mémorise l'env effectif du spawn pour auth_race_risk.
+        self.oauth_token_env.store(
+            envs.get("CLAUDE_CODE_OAUTH_TOKEN")
+                .map(|v| !v.is_empty())
+                .unwrap_or(false)
+                || std::env::var("CLAUDE_CODE_OAUTH_TOKEN")
+                    .map(|v| !v.is_empty())
+                    .unwrap_or(false),
+            Ordering::SeqCst,
+        );
         // Baseline des annonces config_options : une liste jugée
         // « fraîche » au replay pending_config doit avoir été écrite
         // APRÈS ce point (réponse handshake ou event de ce spawn).

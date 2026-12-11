@@ -872,6 +872,13 @@ impl Components {
             spec.name
         );
         expand_home_fields(&mut spec);
+        // Valeur env masquée par `masked_spec` (« •••••• », #480) =
+        // « inchangée » : restaurée depuis la spec courante avant
+        // comparaison/persist — sinon un round-trip lecture → upsert
+        // graverait le masque ou serait refusé « env scellé ».
+        if let Some(prev) = self.specs.read().await.get(name).cloned() {
+            restore_masked_env(&mut spec, &prev);
+        }
         check_editable(&spec)?;
         // `choice_set` est de la métadonnée RPC (factorisation des
         // enums dupliqués, proto ≥ COMPONENTS) — jamais une entrée
@@ -1892,6 +1899,30 @@ fn rand_hex() -> Result<String> {
         .context("/dev/urandom")?
         .read_exact(&mut b)?;
     Ok(b.iter().map(|x| format!("{x:02x}")).collect())
+}
+
+/// Remplace dans `spec.env` les valeurs masquées RPC
+/// (`PARAM_SECRET_MASK`) par celles de la spec courante — une clé
+/// absente de `prev` est retirée (le masque n'est jamais une valeur
+/// voulue). Sans ça, l'upsert d'une spec relue masquerait le secret
+/// ou divergerait du scellé `env`.
+fn restore_masked_env(spec: &mut ComponentSpec, prev: &ComponentSpec) {
+    let masked: Vec<String> = spec
+        .env
+        .iter()
+        .filter(|(_, v)| v.as_str() == proto::PARAM_SECRET_MASK)
+        .map(|(k, _)| k.clone())
+        .collect();
+    for k in masked {
+        match prev.env.get(&k) {
+            Some(v) => {
+                spec.env.insert(k, v.clone());
+            }
+            None => {
+                spec.env.remove(&k);
+            }
+        }
+    }
 }
 
 /// Normalise `~`/`~/…` en tête de champ → HOME du démon, partout où

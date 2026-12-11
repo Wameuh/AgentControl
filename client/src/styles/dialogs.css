@@ -338,6 +338,13 @@ dialog input[type="checkbox"]:focus-visible {
 }
 .auth-done { color: var(--ok, #3a7); font-size: 12.5px; margin: 4px 0; }
 .auth-failed { color: var(--err); font-size: 12.5px; margin: 4px 0; }
+/* Avertissement race de refresh OAuth (#480) — discret, en haut du
+   dialogue, révélé par la sonde auth_agent_status (risk). */
+.auth-risk {
+  border: 1px solid var(--warn, var(--gold)); border-radius: 8px;
+  color: var(--warn, var(--gold)); font-size: 12px;
+  padding: 6px 10px; margin: 6px 0;
+}
 
 /* Répartition mémoire (#dlg-mem — clic sur l'indicateur `mem` de la
    barre d'état) : sections par source, lignes rôle → valeur. */
