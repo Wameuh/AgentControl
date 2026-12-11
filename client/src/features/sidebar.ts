@@ -13,7 +13,7 @@ import { connLabel } from "../core/conn";
 import type { PrEntry, SessionMeta } from "../core/types";
 import { getLang, t } from "../i18n";
 import { gemSVG } from "../crystal";
-import { aggregateIcon, AGG_ICON_ROLE, dotCls, dotIcon, dotRole, sessionDisplayTitle, sessionNeedsAction, sessionStateLabel, setAppIcon } from "./status";
+import { aggregateIcon, AGG_ICON_ROLE, dotCls, dotIcon, sessionDisplayTitle, sessionNeedsAction, sessionStateLabel, setAppIcon } from "./status";
 import { icon } from "../ui/icons";
 import { bindCtx, hideSessCtx, menuBtn, placeMenu } from "../ui/ctxmenu";
 import { nav } from "../ui/nav";

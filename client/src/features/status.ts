@@ -124,7 +124,10 @@ export function setAppIcon(state: string) {
 /** État agrégé de la flotte → la valeur passée à setAppIcon : « red » si
  *  une question attend, « gold » si un agent tourne, « violet » si une
  *  session compacte, « base » tant qu'il reste des sessions vivantes,
- *  « grey » sinon. Partagé par l'icône fenêtre et l'onglet Agents mobile. */
+ *  « grey » sinon. Partagé par l'icône fenêtre et l'onglet Agents mobile.
+ *  « red » pour waiting_input est un signal d'URGENCE (action requise),
+ *  pas la teinte d'erreur des gemmes — la pastille session reste bleue
+ *  « attention » ; l'icône fenêtre reste rouge pour rester visible. */
 export function aggregateIcon(list: SessionMeta[]): string {
   const live = list.filter((s) =>
     !s.offline && s.state !== "dead" && s.state !== "interrupted" &&

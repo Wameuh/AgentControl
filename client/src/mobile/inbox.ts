@@ -144,6 +144,11 @@ function render(list: SessionMeta[]) {
     for (const x of secs) {
       const chip = document.createElement("button");
       chip.className = "mh-chip";
+      // Gemme du 1er rôle de la section : pour « todo » c'est
+      // « inference » (rouge) même si la section ne contient que des
+      // sessions « attention » bleues — le rouge y est le signal
+      // d'agrégat « action requise », pas la teinte d'une session
+      // précise (les puces d'état, elles, restent bleues).
       // « À traiter » : le libellé embarque déjà le compte ({n} waiting) ;
       // les autres puces = compte + libellé de section.
       chip.innerHTML = x.id === "todo"
