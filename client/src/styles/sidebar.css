@@ -595,5 +595,10 @@ button:disabled { opacity: .5; cursor: default; }
   padding: 8px 16px;
 }
 /* Comme #chat.map-open : les enfants du chat sont masqués (visibility
-   conserve layout et scrolls) pendant qu'un panneau de vue est ouvert. */
-#chat.sideview-open > :not(#repos-view):not(#backlog-view) { visibility: hidden; }
+   conserve layout et scrolls) pendant qu'un panneau de vue est ouvert.
+   Les overlays (.chat-overlay : Réglages, Journaux, recherche…) sont
+   exemptés : ils s'ouvrent pendant la vue et doivent pouvoir prendre
+   le focus IMMÉDIATEMENT — leur visibilité réelle est tranchée par le
+   MutationObserver de sidebar.ts une microtâche plus tard (avant tout
+   paint), qui referme le panneau de vue. */
+#chat.sideview-open > :not(#repos-view):not(#backlog-view):not(.chat-overlay) { visibility: hidden; }

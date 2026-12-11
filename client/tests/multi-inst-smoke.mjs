@@ -353,12 +353,32 @@ ok((await pD.evaluate(() =>
   document.querySelector("#settings-view")?.inert === false &&
   document.querySelector("#chat-header")?.inert === true)) === true,
   "I2 settings-view interactif, contenu #chat toujours inert sous l'overlay");
+// Le focus doit être pris IMMÉDIATEMENT à l'ouverture (avant que
+// l'observer referme la vue) : les overlays/search sont exemptés de
+// l'inert et du visibility:hidden du panneau.
+ok((await pD.evaluate(() => document.activeElement?.id)) === "settings-view",
+  "I2b focus sur settings-view dès l'ouverture depuis Backlog");
 await pD.keyboard.press("Escape");
 await sleep(400);
 ok((await pD.evaluate(() =>
   document.querySelector("#settings-view")?.hidden === true &&
   [...document.querySelectorAll("#chat > [inert]")].length === 0)) === true,
   "I3 Échap referme Réglages, inert entièrement levé");
+// Ctrl+F depuis la vue Backlog : la recherche s'ouvre ET prend le
+// focus (exemptée d'inert/visibility comme les overlays).
+await pD.evaluate(() => document.getElementById("sv-backlog")?.click());
+await sleep(700);
+await pD.keyboard.down("Control");
+await pD.keyboard.press("f");
+await pD.keyboard.up("Control");
+await sleep(500);
+ok((await pD.evaluate(() =>
+  document.activeElement?.id === "search-input" &&
+  document.getElementById("backlog-view")?.hidden === true &&
+  document.getElementById("search-wrap")?.hidden === false)) === true,
+  "I4 Ctrl+F depuis Backlog → recherche ouverte et focalisée, vue refermée");
+await pD.evaluate(() => document.getElementById("search-close")?.click());
+await sleep(300);
 
 // ---------- J : panneau fichiers overlay vs vues plein #chat (narrow) ----------
 // Fenêtre ~860 px : sidebar 250 + dispo ~610 < CHAT_MIN_W+FP_MIN_W →

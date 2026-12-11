@@ -548,6 +548,16 @@ export class Sidebar {
     "logs-view", "stats-view", "plugin-view",
   ];
 
+  /** Éléments de #chat exemptés de l'inert du panneau de vue : les
+   *  overlays gèrent leur propre cycle inert (voir CHAT_OVERLAY_IDS)
+   *  et search-wrap doit pouvoir recevoir le focus dès open() — la
+   *  vue se referme une microtâche plus tard via le MutationObserver,
+   *  AVANT le paint : exempté, son input.focus() réussit tout de
+   *  suite et la recherche est utilisable dès son apparition. */
+  private static readonly SIDE_INERT_EXEMPT = new Set([
+    ...Sidebar.CHAT_OVERLAY_IDS, "search-wrap",
+  ]);
+
   /** Un overlay plein #chat (Réglages, Journaux, Composants…) est
    *  visible → les panneaux de vue doivent céder la place : deux
    *  panneaux absolus inset:0 ne peuvent coexister (le dernier dans
@@ -571,7 +581,7 @@ export class Sidebar {
       if (el.id === keep) {
         el.inert = false;
       } else if (on) {
-        el.inert = !Sidebar.CHAT_OVERLAY_IDS.includes(el.id);
+        el.inert = !Sidebar.SIDE_INERT_EXEMPT.has(el.id);
       } else if (!this.chatOverlayUp()) {
         el.inert = false;
       }
