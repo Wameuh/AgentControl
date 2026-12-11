@@ -835,6 +835,25 @@
             </header>
             <iframe id="pv-frame" sandbox="allow-scripts" title="Plugin view"></iframe>
           </div>
+          <!-- Vues « Dépôts » / « Backlog » desktop : panneaux pleins
+               dans #chat (même mécanique que settings-view) — les
+               listes #pr-list / #backlog-list y sont déplacées au boot
+               (sidebar.init). Sur Android elles restent dans la
+               sidebar, qui EST l'écran d'accueil. -->
+          <div id="repos-view" tabindex="-1" hidden>
+            <header id="rv-head">
+              <span id="rv-title" data-i18n="view_repos">Repos</span>
+              <span class="comp-sp"></span>
+              <button type="button" id="rv-close" data-icon="close" data-i18n-title="close" title="Close"></button>
+            </header>
+          </div>
+          <div id="backlog-view" tabindex="-1" hidden>
+            <header id="blv-head">
+              <span id="blv-title" data-i18n="view_backlog">Backlog</span>
+              <span class="comp-sp"></span>
+              <button type="button" id="blv-close" data-icon="close" data-i18n-title="close" title="Close"></button>
+            </header>
+          </div>
         </main>
         <aside id="file-panel" hidden>
           <div id="file-resize" title="Drag to resize"></div>

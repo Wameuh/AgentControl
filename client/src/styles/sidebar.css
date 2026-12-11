@@ -475,20 +475,30 @@ button:disabled { opacity: .5; cursor: default; }
 }
 .bl-repo-filter select:focus { border-color: var(--accent); outline: none; }
 .bl-item .bl-when { color: var(--dim); font-size: 11px; flex: none; white-space: nowrap; }
-/* Section « Activité » dépliable — graphe canvas + cartes stats. */
+/* Section « Activité » dépliable — graphe canvas + cartes stats.
+   Largeur bornée : dans le panneau plein #chat (desktop), une section
+   qui s'étirerait sur ~1700 px rendrait graphe et légende illisibles. */
+.bl-metrics { max-width: 780px; }
 .bl-metrics .bl-m-head { cursor: pointer; }
 .bl-m-body { padding: 2px 8px 6px; }
-.bl-m-body select {
-  width: 100%; padding: 3px 6px; font-size: 11px; margin-bottom: 6px;
+/* Sélecteur de fenêtre libellé (« Fenêtre des métriques ») — la valeur
+   seule (« 7 j ») ne disait pas ce qu'elle contrôlait. */
+.bl-m-win { display: flex; align-items: center; gap: 8px; margin-bottom: 6px; }
+.bl-m-win-l { font-size: 11px; color: var(--dim); }
+.bl-m-win select {
+  padding: 3px 6px; font-size: 11px;
   background: var(--panel-solid); color: var(--ink);
   border: 1px solid var(--line); border-radius: 7px;
 }
-.bl-m-body select:focus { border-color: var(--accent); outline: none; }
+.bl-m-win select:focus { border-color: var(--accent); outline: none; }
 #bl-mcanvas { display: block; width: 100%; height: 120px; }
 .bl-m-legend {
-  display: flex; gap: 10px; padding: 3px 1px 5px;
+  display: flex; flex-wrap: wrap; gap: 3px 10px; padding: 3px 1px 5px;
   font-size: 11px; color: var(--dim);
 }
+/* Chaque entrée de légende reste sur une ligne — sans nowrap, une
+   légende étroite cassait « En attente » mot par mot. */
+.bl-m-legend span { white-space: nowrap; }
 .bl-m-legend .bl-m-dot {
   display: inline-block; width: 8px; height: 8px;
   border-radius: 50%; margin-right: 4px;
@@ -529,7 +539,12 @@ button:disabled { opacity: .5; cursor: default; }
 .bl-m-err .ic { width: 12px; height: 12px; flex: none; }
 
 /* Bannière « démon obsolète » (#421) — sous la barre connexion :
-   protocole pré-cap détecté via daemon_status.frame_cap absent. */
+   protocole pré-cap détecté via daemon_status.frame_cap absent.
+   Le message occupe toute la ligne (flex-basis 100%) et les actions
+   passent à la ligne suivante : dans la sidebar ~230 px, coller le
+   bouton sur le texte le comprimait à un mot par ligne (~350 px de
+   haut) — la bannière tient désormais en ~2 lignes de message +
+   une ligne d'actions, quelle que soit la largeur. */
 #daemon-stale.ds-bar {
   display: flex; align-items: center; gap: 6px; flex: none; flex-wrap: wrap;
   margin: 4px 0 6px; padding: 6px 8px;
@@ -537,9 +552,13 @@ button:disabled { opacity: .5; cursor: default; }
   background: color-mix(in srgb, var(--gold) 8%, transparent);
   border: 1px solid color-mix(in srgb, var(--gold) 35%, transparent); border-radius: 8px;
 }
-#daemon-stale .ds-msg { flex: 1; min-width: 0; overflow-wrap: break-word; }
+#daemon-stale .ds-msg {
+  flex: 1 1 100%; min-width: 0; overflow-wrap: break-word;
+  display: -webkit-box; -webkit-line-clamp: 2; -webkit-box-orient: vertical;
+  overflow: hidden;
+}
 #daemon-stale .ds-go {
-  flex: none; padding: 3px 8px; font: inherit; font-size: 11px;
+  flex: none; margin-left: auto; padding: 3px 8px; font: inherit; font-size: 11px;
   color: var(--ink); background: rgba(var(--accent-rgb), .18);
   border: 1px solid var(--line); border-radius: 6px; cursor: pointer;
 }
@@ -549,3 +568,28 @@ button:disabled { opacity: .5; cursor: default; }
   color: var(--dim); cursor: pointer; display: inline-flex;
 }
 #daemon-stale .ds-x .ic { width: 11px; height: 11px; display: block; }
+
+/* ── Panneaux « Dépôts » / « Backlog » (desktop) ────────────────────────
+   Vues plein #chat (même mécanique que settings-view) : la sidebar
+   garde onglets + filtre + sessions ; le contenu occupe toute la zone
+   de discussion au lieu d'être confiné dans ~230 px. Les listes
+   #pr-list / #backlog-list y sont déplacées au boot (sidebar.init) —
+   Android les garde dans la sidebar, qui EST l'accueil. */
+#repos-view, #backlog-view {
+  position: absolute; inset: 0; z-index: 25;
+  display: flex; flex-direction: column;
+  background: var(--bg);
+}
+#repos-view[hidden], #backlog-view[hidden] { display: none; }
+#rv-head, #blv-head {
+  display: flex; align-items: center; gap: 10px; flex: none;
+  padding: 10px 16px; background: var(--glass); backdrop-filter: blur(14px);
+  border-bottom: 1px solid var(--line);
+}
+#rv-head span, #blv-head span { font-weight: 500; }
+#repos-view #pr-list, #backlog-view #backlog-list {
+  padding: 8px 16px;
+}
+/* Comme #chat.map-open : les enfants du chat sont masqués (visibility
+   conserve layout et scrolls) pendant qu'un panneau de vue est ouvert. */
+#chat.sideview-open > :not(#repos-view):not(#backlog-view) { visibility: hidden; }

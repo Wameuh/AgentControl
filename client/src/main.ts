@@ -215,6 +215,9 @@ chat.bind(renderer, {
     // point unique qui couvre tous les chemins d'ouverture (liste,
     // notif, carte du diagramme, puce de session des PRs, « À traiter »).
     nav.enterSession();
+    // Desktop : une vue plein #chat (Dépôts/Backlog) masquerait la
+    // session ouverte → retour à la vue agents.
+    sidebar.noteSessionOpened();
     files.onSessionOpened();
     term.onSessionSwitched();
     pins.sessionOpened();

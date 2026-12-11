@@ -293,10 +293,10 @@ ok((await pD.evaluate(() => document.querySelector("#components-view")?.hidden))
 await pD.evaluate(() => document.querySelector("#sv-backlog")?.click());
 await sleep(900); // fetch initial + rendu
 ok((await pD.evaluate(() =>
+  document.querySelector("#backlog-view")?.hidden === false &&
   !document.querySelector("#backlog-list")?.hidden &&
-  document.querySelector("#session-list")?.hidden === true &&
   document.querySelector("#sv-backlog")?.classList.contains("on"))) === true,
-  "H1 onglet Backlog → #backlog-list visible, sessions masquées");
+  "H1 onglet Backlog → panneau plein #chat (desktop), liste visible, sidebar = navigateur");
 ok((await pD.evaluate(() => document.querySelectorAll("#backlog-list .bl-item").length)) === 4,
   "H2 4 items rendus (wip+pending+done)");
 ok((await pD.evaluate(() => document.querySelector("#backlog-list .bl-sec.wip .bl-agent span")?.textContent)) === "Fix login crash",

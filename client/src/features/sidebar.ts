@@ -496,13 +496,57 @@ export class Sidebar {
 
   /** Bascule agents ↔ repos ↔ backlog (persistée). Passer en repos
    *  resynchronise le registre ; passer en backlog démarre son fetch
-   *  rapide (le quitter retombe sur la cadence badge ~60 s). */
+   *  rapide (le quitter retombe sur la cadence badge ~60 s). Desktop :
+   *  repos/backlog sont des panneaux plein #chat — tout overlay de
+   *  discussion ouvert doit d'abord sortir (deux panneaux pleins ne
+   *  peuvent coexister). */
   private setView(v: "agents" | "repos" | "backlog") {
     if (this.view === v) return;
     this.view = v;
     localStorage.setItem("ac-sideview", v);
+    if (!isAndroid() && v !== "agents") this.closeChatOverlays();
     this.applyView();
     if (v === "repos") void this.refresh();
+  }
+
+  /** Session ouverte par n'importe quel chemin (chat.onSessionOpened —
+   *  liste, notif, carte du diagramme, puce PR, « À traiter ») : une
+   *  vue plein #chat masquerait la discussion → retour à agents. */
+  noteSessionOpened() {
+    if (!isAndroid() && this.view !== "agents") this.setView("agents");
+  }
+
+  /** Un overlay plein #chat (Réglages, Journaux, Composants…) est
+   *  visible → les panneaux de vue doivent céder la place : deux
+   *  panneaux absolus inset:0 ne peuvent coexister (le dernier dans
+   *  le DOM gagnerait, l'autre resterait « ouvert » en dessous). */
+  private chatOverlayUp(): boolean {
+    return [
+      "conn-view", "settings-view", "map-view", "components-view",
+      "logs-view", "stats-view", "plugin-view",
+    ].some((id) => {
+      const el = document.getElementById(id) as HTMLElement | null;
+      return !!el && !el.hidden;
+    });
+  }
+
+  /** Inert des éléments de #chat recouverts par un panneau de vue —
+   *  même mécanisme que setChatInert des overlays (clics + tabulation
+   *  hors du panneau). Le relèvement n'a lieu que si aucun autre
+   *  overlay n'est ouvert (sinon on ré-exposerait #input derrière lui). */
+  private setSideInert(on: boolean) {
+    const keep = on
+      ? this.view === "repos" ? "repos-view" : "backlog-view"
+      : "";
+    for (const el of [...($("chat").children)] as HTMLElement[]) {
+      if (el.id === keep) {
+        el.inert = false;
+      } else if (on) {
+        el.inert = true;
+      } else if (!this.chatOverlayUp()) {
+        el.inert = false;
+      }
+    }
   }
 
   /** Ouverture/fermeture du diagramme — notifiée par MapView via deps.
@@ -583,10 +627,26 @@ export class Sidebar {
     $("sv-repos").setAttribute("aria-selected", String(!m && v === "repos"));
     $("sv-backlog").setAttribute("aria-selected", String(!m && v === "backlog"));
     $("sv-map").setAttribute("aria-selected", String(m));
-    $("session-list").hidden = v !== "agents";
+    $("session-list").hidden = isAndroid() ? v !== "agents" : false;
     $("pr-list").hidden = v !== "repos";
     $("backlog-list").hidden = v !== "backlog";
-    $("btn-new-session").hidden = v !== "agents";
+    $("btn-new-session").hidden = isAndroid() ? v !== "agents" : false;
+    // Desktop : les vues repos/backlog vivent dans des panneaux plein
+    // #chat — la sidebar garde onglets + filtre + sessions (navigateur
+    // permanent). Le diagramme (mapOpen) garde la priorité : les
+    // panneaux se masquent sans perdre la vue sous-jacente.
+    const desk = !isAndroid();
+    const reposOpen = desk && v === "repos" && !m;
+    const backlogOpen = desk && v === "backlog" && !m;
+    $("repos-view").hidden = !reposOpen;
+    $("backlog-view").hidden = !backlogOpen;
+    $("chat").classList.toggle("sideview-open", reposOpen || backlogOpen);
+    this.setSideInert(reposOpen || backlogOpen);
+    // Le focus va au panneau (tabindex=-1, sans scroll) — comme les
+    // autres vues plein #chat : Échap et la tabulation restent dans
+    // la vue au lieu de tomber sur le composer masqué.
+    if (reposOpen) $("repos-view").focus({ preventScroll: true });
+    else if (backlogOpen) $("backlog-view").focus({ preventScroll: true });
     // Titre de la barre d'accueil mobile : libellé de la vue courante.
     if (isAndroid()) {
       $("m-home-title").textContent = t(
@@ -1441,12 +1501,57 @@ export class Sidebar {
       this.sessionAction(s, "delete", row ?? undefined);
     });
     $("sd-cancel").onclick = () => sd.close("cancel");
+    // Desktop : les listes des vues Repos/Backlog vivent dans les
+    // panneaux plein #chat (#repos-view / #backlog-view) — la sidebar
+    // reste le navigateur de sessions. Android : elles restent en
+    // place, la sidebar EST l'écran d'accueil.
+    if (!isAndroid()) {
+      $("repos-view").appendChild($("pr-list"));
+      $("backlog-view").appendChild($("backlog-list"));
+    }
     // Sélecteur de vue agents ↔ repos ↔ backlog : état persisté,
     // restauration avant le premier refresh (repos se synchronise
     // dessus, backlog démarre son fetch borné via applyView).
     const sv = localStorage.getItem("ac-sideview");
     this.view = sv === "repos" || sv === "backlog" ? sv : "agents";
     this.applyView();
+    // ✕ des panneaux plein #chat → retour à la vue agents (le choix
+    // reste persisté : recliquer l'onglet rouvre la vue).
+    for (const [viewId, closeId] of [
+      ["repos-view", "rv-close"],
+      ["backlog-view", "blv-close"],
+    ] as const) {
+      $(closeId).onclick = () => this.setView("agents");
+      $(viewId).addEventListener("keydown", (e) => {
+        if (e.key === "Escape") this.setView("agents");
+      });
+    }
+    // Un overlay de discussion ouvert pendant une vue plein #chat
+    // (Réglages, Journaux, Composants…) → retour à agents : deux
+    // panneaux absolus inset:0 ne peuvent coexister. Le callback est
+    // idempotent — il ne fait que refléter la priorité des overlays.
+    if (!isAndroid()) {
+      const mo = new MutationObserver(() => {
+        if (this.view === "agents" || this.mapOpen) return;
+        for (const id of [
+          "conn-view", "settings-view", "components-view", "logs-view",
+          "stats-view", "plugin-view", "search-wrap",
+        ]) {
+          const el = document.getElementById(id) as HTMLElement | null;
+          if (el && !el.hidden) {
+            this.setView("agents");
+            return;
+          }
+        }
+      });
+      for (const id of [
+        "conn-view", "settings-view", "components-view", "logs-view",
+        "stats-view", "plugin-view", "search-wrap",
+      ]) {
+        const el = document.getElementById(id);
+        if (el) mo.observe(el, { attributes: true, attributeFilter: ["hidden"] });
+      }
+    }
     // Sélection d'un autre onglet que « Diagramme » = navigation : la
     // vue diagramme se ferme, comme le font les clics session (elle ne
     // persiste pas par-dessus le contenu demandé — no-op si déjà fermée).
