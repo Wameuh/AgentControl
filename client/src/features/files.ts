@@ -809,17 +809,27 @@ export class FileExplorer {
       : Math.max(240, this.filePanelAvail() - CHAT_MIN_W);
   }
 
-  /** Applique le mode (dock ↔ overlay) et re-plafonne la largeur —
-   *  même politique que la sidebar : localStorage n'est pas touché,
-   *  la largeur voulue survit au ré-agrandissement. */
+  /** Largeur « voulue » du panneau : préférence persistée par le drag,
+   *  défaut 620 px (largeur d'ouverture historique — l'arbre + le
+   *  viewer ont besoin de place). Source unique du dimensionnement :
+   *  le plafond du mode courant borne l'AFFICHAGE, jamais la
+   *  préférence — ré-agrandissement = restauration (#485 review). */
+  private fpWantedW(): number {
+    const saved = Number(localStorage.getItem("ac-filepanel-w"));
+    return saved > 0 ? saved : 620;
+  }
+
+  /** Applique le mode (dock ↔ overlay) et la largeur = préférence
+   *  « voulue » bornée par le mode courant. Ne touche JAMAIS
+   *  localStorage : le re-plafonnement passif ne doit pas écraser la
+   *  largeur choisie — seul le drag la persiste. */
   private syncFilePanelLayout() {
     if (isAndroid()) return;
     const p = $("file-panel");
     if (p.hidden) return;
     p.classList.toggle("fp-overlay", this.filePanelOverlay());
-    const max = this.filePanelMaxW();
-    const cur = parseFloat(p.style.width) || p.getBoundingClientRect().width;
-    if (cur > max) p.style.width = `${Math.round(max)}px`;
+    const w = Math.min(this.fpWantedW(), this.filePanelMaxW());
+    p.style.width = `${Math.round(w)}px`;
   }
 
   /** Indice de débordement de #fv-bar (m-45) : la barre défile en
@@ -2007,6 +2017,10 @@ export class FileExplorer {
         }
       } else if (e.key === "Escape") {
         e.preventDefault();
+        // Scoper la touche : un Échap remontant à window fermerait
+        // aussi l'overlay du panneau (#485) — même garde que l'éditeur
+        // de file du composer.
+        e.stopPropagation();
         this.exitEdit();
       }
     });
@@ -2079,14 +2093,15 @@ export class FileExplorer {
           up();
           return;
         }
-        // Borné par le mode courant : docké → plancher du fil
-        // (CHAT_MIN_W) ; overlay → place moins la sidebar (#485).
-        const w = Math.min(
+        // « Voulu » = distance au bord droit, NON plafonné : le
+        // plafond du mode courant borne l'affichage, la préférence
+        // survit au ré-agrandissement (#485 review).
+        const wanted = Math.min(
           Math.max(window.innerWidth - ev.clientX, 240),
-          this.filePanelMaxW(),
+          window.innerWidth - 8,
         );
-        panel.style.width = `${w}px`;
-        localStorage.setItem("ac-filepanel-w", String(w));
+        panel.style.width = `${Math.min(wanted, this.filePanelMaxW())}px`;
+        localStorage.setItem("ac-filepanel-w", String(wanted));
         // Le split md (côte-à-côte ↔ empilé) dépend de la largeur.
         this.updateSplitLayout();
       };
@@ -2168,12 +2183,18 @@ export class FileExplorer {
     // Panneau en overlay (#485) : mode modal — Échap le referme pour
     // rendre le fil d'une frappe (le ✕ passe par closeFilePanel, garde
     // dirty comprise). Docké : Échap ne fait rien, panneau persistant.
+    // Hiérarchie : defaultPrevented = touche déjà consommée (éditeur,
+    // recherche…) ; et la touche doit viser le panneau ou le neutre —
+    // un Échap dans un champ du fil ne le démonte pas.
     window.addEventListener("keydown", (e) => {
       const p = $("file-panel");
-      if (e.key === "Escape" && !p.hidden && p.classList.contains("fp-overlay")
-          && !document.querySelector("dialog[open]")) {
-        this.closeFilePanel();
-      }
+      if (e.key !== "Escape" || e.defaultPrevented || p.hidden
+          || !p.classList.contains("fp-overlay")
+          || document.querySelector("dialog[open]")) return;
+      const t = e.target as HTMLElement | null;
+      const inPanel = t instanceof HTMLElement && !!t.closest("#file-panel");
+      if (!inPanel && document.activeElement !== document.body) return;
+      this.closeFilePanel();
     });
 
     // Chemins de fichiers cliquables dans les messages → panneau latéral.
@@ -2193,13 +2214,9 @@ export class FileExplorer {
       if (opening) {
         p.hidden = false;
         nav.push("files");
-        // L'arbre + le viewer ont besoin de largeur (desktop seulement :
-        // sur Android le panneau est fixe plein écran, pas de width inline).
-        if (!isAndroid()) {
-          const w = Math.max(Number(p.style.width.replace("px", "")) || 0, 620);
-          p.style.width = `${Math.min(w, this.filePanelMaxW())}px`;
-        }
-        // Mode dock ↔ overlay + re-plafonnement selon la place réelle.
+        // Largeur = préférence « voulue » bornée par le mode courant +
+        // bascule dock ↔ overlay selon la place réelle (sync gère les
+        // deux — desktop seulement, no-op Android).
         this.syncFilePanelLayout();
         // Arbre déjà affiché dans le flottant détaché : setTreeVisible
         // rechargerait l'arbre (watches actives → pas périmé) et
