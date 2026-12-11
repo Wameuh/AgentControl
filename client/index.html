@@ -1279,9 +1279,18 @@
 
     <dialog id="dlg-session">
       <form method="dialog">
-        <div id="ss-head"></div>
-        <div id="ss-opts"></div>
-        <div id="ss-acts"></div>
+        <!-- #ss-scroll = zone défilante interne : le bouton « Fermer » et
+             le dégradé #ss-fade restent accrochés au bas de la feuille
+             (l'ancien overflow-y du <dialog> laissait la section ACTIONS
+             sous la ligne de flottaison sans indice — M-19). -->
+        <div id="ss-wrap">
+          <div id="ss-scroll">
+            <div id="ss-head"></div>
+            <div id="ss-opts"></div>
+            <div id="ss-acts"></div>
+          </div>
+          <div id="ss-fade" hidden></div>
+        </div>
         <!-- data-lint-ok : la barre sticky déborde volontairement du form
              (marges négatives = pleine largeur de la sheet) — le lint
              d'overflow ne doit pas la compter comme une faute du form. -->

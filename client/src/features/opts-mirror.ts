@@ -65,6 +65,9 @@ function optLabel(labelText: string, refresh = false): HTMLElement {
   lab.appendChild(txt);
   const caps = $("btn-caps-refresh") as HTMLButtonElement;
   if (refresh && !caps.hidden) {
+    // .ss-refresh saigne de 8 px à droite (marge négative, même motif
+    // que le menu sticky) — débordement voulu, opt-out du lint.
+    lab.setAttribute("data-lint-ok", "x");
     const r = document.createElement("button");
     r.type = "button";
     r.className = "ss-refresh";

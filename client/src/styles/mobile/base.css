@@ -1,7 +1,7 @@
 /* ── Android / tactile — règles génériques + chrome de l'app ──────────── */
 #scrim {
   position: fixed; inset: 0; z-index: 39;
-  background: rgba(0, 0, 0, .45);
+  background: rgba(0, 0, 0, .55);
 }
 #tb-more, #chat-more { display: none; }
 /* WebView Android : backdrop-filter rend flou/lent → surfaces solides. */

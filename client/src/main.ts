@@ -610,7 +610,7 @@ $("about-updates").onclick = () => {
 // Menus ⋮ (Android) : l'app-level ouvre Settings/About ; en session le
 // ⋮ du header ouvre la feuille Session (S2 — réglages + actions).
 $("tb-more").onclick = () =>
-  nav.sheet(appMenuItems(() => comps.capable(), () => statsPanel.capable(app.current?.conn ?? conns.knownConns()[0] ?? "default"), () => updates.open()));
+  nav.sheet(appMenuItems(() => comps.capable(), () => statsPanel.capable(app.current?.conn ?? conns.knownConns()[0] ?? "default"), () => updates.open()), t("ss_app"));
 $("chat-more").onclick = () => openSessionSheet();
 $("about-gh").addEventListener("click", (e) => {
   e.preventDefault();

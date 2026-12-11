@@ -44,5 +44,5 @@ export function openConnSheet() {
       fn: () => $("btn-agent-caps").click(),
     });
   }
-  nav.sheet(items);
+  nav.sheet(items, t("conn_h"));
 }

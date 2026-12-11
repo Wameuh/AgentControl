@@ -8,6 +8,7 @@
 
 import { $, esc } from "../core/dom";
 import { isAndroid } from "../core/chrome";
+import { t } from "../i18n";
 import { closeSettingsSection } from "../mobile/settings-mobile";
 import { icon, type IconName } from "./icons";
 
@@ -229,8 +230,24 @@ export class OverlayNav {
   /** No-op si le voile appartient à un autre overlay. */
   hideScrim(owner: ScrimOwner) { this.scrimOff(owner); }
 
-  sheet(items: SheetItem[]) {
+  sheet(items: SheetItem[], title?: string) {
     this.omenu.innerHTML = "";
+    // En-tête commun aux feuilles (m-36) : poignée en CSS (::before),
+    // titre optionnel et ✕ — la feuille Session (dialog) a déjà les siens.
+    const head = document.createElement("div");
+    head.className = "om-head";
+    const tl = document.createElement("span");
+    tl.className = "om-title";
+    tl.textContent = title ?? "";
+    head.appendChild(tl);
+    const x = document.createElement("button");
+    x.type = "button";
+    x.className = "om-close";
+    x.setAttribute("aria-label", t("close"));
+    x.innerHTML = icon("close");
+    x.onclick = () => this.closeSheet();
+    head.appendChild(x);
+    this.omenu.appendChild(head);
     for (const it of items) {
       const b = document.createElement("button");
       b.className = "om-item" + (it.danger ? " danger" : "");

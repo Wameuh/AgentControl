@@ -220,7 +220,35 @@ body.android #m-sbar-stop[hidden] { display: none; }
 body.android #m-sbar-stop .ic { width: 15px; height: 15px; }
 
 /* ── Feuille Session (S2) : réglages + actions de la session ouverte ──── */
-body.android #dlg-session form { gap: 6px; }
+/* Le dialog devient un conteneur flex borné : #ss-scroll défile en
+   interne, « Fermer » et le dégradé #ss-fade restent fixés au bas —
+   avant, tout le dialog scrollait et la fin de la feuille (section
+   ACTIONS incluse) tombait sous la ligne de flottaison sans indice. */
+/* Scopé à [open] : un display d'auteur sur <dialog> écraserait la règle
+   UA `dialog:not([open]) { display:none }` et laisserait la feuille
+   fermée rendue dans le DOM (focusable, fantôme possible). */
+body.android #dlg-session[open] {
+  display: flex; flex-direction: column; overflow: hidden;
+}
+body.android #dlg-session form {
+  flex: 1; min-height: 0; display: flex; flex-direction: column; gap: 6px;
+}
+body.android #dlg-session menu { flex: none; }
+body.android #ss-wrap {
+  flex: 1; min-height: 0; position: relative; display: flex;
+}
+body.android #ss-scroll {
+  flex: 1; min-width: 0; min-height: 0; overflow-y: auto;
+  overscroll-behavior: contain;
+}
+/* Indice de défilement (M-19) : dégradé vers la couleur de la feuille,
+   visible tant que du contenu reste sous la ligne de flottaison —
+   piloté par syncSheetFade (session-sheet.ts). */
+body.android #ss-fade {
+  position: absolute; left: 0; right: 0; bottom: 0; height: 34px; z-index: 2;
+  pointer-events: none;
+  background: linear-gradient(to top, var(--panel-solid) 30%, transparent);
+}
 body.android #ss-head {
   display: flex; align-items: center; gap: 12px; padding: 2px 2px 8px;
 }
@@ -295,8 +323,13 @@ body.android .ss-radio.ss-fusion .ic { width: 16px; height: 16px; color: var(--d
 body.android .ss-free { display: flex; gap: 8px; }
 body.android .ss-free input { flex: 1; min-width: 0; }
 body.android .ss-free .ss-apply { flex: none; padding: 6px 14px; }
+/* Colonnes adaptatives (B-2) : auto-fill pose autant de colonnes
+   ≥ ~104 px que la largeur permet — 3 environnements 412 dp au lieu
+   de 4 fixes qui poussaient la 4e action hors écran. */
 body.android .ss-grid {
-  display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 6px 2px;
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(104px, 1fr));
+  gap: 6px 2px;
 }
 body.android .ss-act {
   display: flex; flex-direction: column; align-items: center; gap: 5px;
@@ -305,9 +338,11 @@ body.android .ss-act {
 }
 body.android .ss-act:active { background: rgba(var(--tint-rgb), .07); }
 body.android .ss-act .ic { width: 20px; height: 20px; }
+/* Libellé sur 2 lignes max plutôt qu'ellipsé : les actions restent
+   identifiables dans des colonnes de ~120 px. */
 body.android .ss-act span {
-  max-width: 100%; overflow: hidden; text-overflow: ellipsis;
-  white-space: nowrap;
+  display: -webkit-box; -webkit-line-clamp: 2; -webkit-box-orient: vertical;
+  max-width: 100%; overflow: hidden; overflow-wrap: break-word;
 }
 body.android .ss-danger {
   display: flex; align-items: center; gap: 11px; width: 100%;

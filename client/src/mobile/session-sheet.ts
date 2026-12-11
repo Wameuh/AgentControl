@@ -44,6 +44,18 @@ let deps: SessionSheetDeps;
 
 export function initSessionSheet(d: SessionSheetDeps) {
   deps = d;
+  const sc = $("ss-scroll");
+  sc?.addEventListener("scroll", syncSheetFade, { passive: true });
+  window.addEventListener("resize", syncSheetFade);
+}
+
+/** Indice de défilement de la feuille (M-19) : #ss-fade n'apparaît que
+ *  tant que du contenu reste sous la ligne de flottaison. */
+function syncSheetFade() {
+  const sc = $("ss-scroll");
+  const fade = $("ss-fade");
+  if (!sc || !fade) return;
+  fade.hidden = sc.scrollHeight - sc.scrollTop - sc.clientHeight <= 4;
 }
 
 const dlg = () => $("dlg-session") as HTMLDialogElement;
@@ -57,8 +69,12 @@ let killArmed = false;
 export function openSessionSheet() {
   if (!isAndroid() || !app.current || dlg().open) return;
   killArmed = false;
+  // La zone défilante interne persiste entre ouvertures : repartir en haut.
+  $("ss-scroll")?.scrollTo({ top: 0 });
   renderSheet();
   dlg().showModal();
+  // Mesures de débordement impossibles tant que le dialog est fermé.
+  syncSheetFade();
 }
 
 /** Re-rend la feuille si elle est ouverte (états/options/visibilités des
@@ -84,6 +100,7 @@ function renderSheet() {
   renderHead(s);
   renderOpts();
   renderActs(s);
+  syncSheetFade();
 }
 
 // ── En-tête : gemme + titre renommable + sous-ligne agent·conn·cwd ───────
@@ -170,7 +187,7 @@ function renderOpts() {
   }
 }
 
-// ── Actions : grille 4 colonnes + ligne danger ───────────────────────────
+// ── Actions : grille adaptative + ligne danger ───────────────────────────
 
 /** Mêmes entrées et mêmes conditions que l'ancien menu ⋮ du chat. */
 function actionItems(s: SessionMeta): SheetItem[] {
