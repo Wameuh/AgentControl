@@ -54,9 +54,12 @@ body.android #tb-settings, body.android #tb-about,
 body.android #tb-logs, body.android #tb-components,
 body.android .tb-update,
 body.android #tb-map { display: none; }
-/* Hors accueil, #chat (fixed inset:0) recouvre la titlebar : la masquer
-   évite qu'elle ne transparaisse sous les overlays transparents (#map-view). */
-body.android:not(.m-home) #titlebar { visibility: hidden; }
+/* Hors accueil et hors diagramme, #chat (fixed inset:0) recouvre la
+   titlebar : la masquer évite qu'elle ne transparaisse sous les
+   overlays transparents (#map-view). En m-map la barre reste : le
+   diagramme est une vue plein écran comme l'accueil (m-37), pas une
+   modale — #chat descend sous elle (sidebar.css). */
+body.android:not(:is(.m-home, .m-map)) #titlebar { visibility: hidden; }
 body.android #tb-more { display: inline-block; font-size: 22px; min-width: 44px; min-height: 44px; padding: 10px 13px; }
 
 /* ── Cibles tactiles ≥44px (audit Android) ────────────────────────────── */
