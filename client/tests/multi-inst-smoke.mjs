@@ -57,12 +57,13 @@ const PATCH = `(() => {
     });
   };
 })();`;
-const initPage = async (saved, cliConn, delays = {}, vp = null) => {
+const initPage = async (saved, cliConn, delays = {}, vp = null, extraLS = "") => {
   const p = await b.newPage();
   await p.setViewport(vp ?? { width: 1280, height: 860 });
   await p.evaluateOnNewDocument(mock);
   await p.evaluateOnNewDocument(PATCH);
   await p.evaluateOnNewDocument(`window.__saved = ${JSON.stringify(saved)}; window.__cliConn = ${JSON.stringify(cliConn)}; window.__delays = ${JSON.stringify(delays)};`);
+  if (extraLS) await p.evaluateOnNewDocument(extraLS);
   await p.goto(BASE + "/#desktop", { waitUntil: "domcontentloaded" });
   await p.waitForSelector("#btn-connect", { timeout: 15000 });
   await sleep(1200);
@@ -438,6 +439,29 @@ ok((await pN.evaluate(() =>
   document.getElementById("file-panel")?.hidden === false)) === true,
   "J3 ouverture fichier depuis Backlog → vue refermée, fichier visible");
 await pN.close();
+
+// ---------- K : boot avec vue persistée + aucune connexion up ----------
+// ac-sideview=backlog restauré alors que chat.init a déjà ouvert
+// #conn-view (updateEmptyState, rien de joignable) : le panneau ne doit
+// PAS recouvrir l'overlay — la vue cède vers agents, l'accueil reste
+// visible et la bascule toggle fonctionne du premier clic.
+const pK = await initPage([], null, {}, null,
+  'localStorage.setItem("ac-sideview", "backlog")');
+await sleep(800);
+ok((await pK.evaluate(() =>
+  document.getElementById("conn-view")?.hidden === false &&
+  document.getElementById("backlog-view")?.hidden === true &&
+  document.getElementById("chat")?.classList.contains("sideview-open") === false)) === true,
+  "K1 boot sans connexion + ac-sideview=backlog → conn-view visible, panneau cédé");
+await pK.evaluate(() => document.getElementById("btn-connect")?.click());
+await sleep(300);
+ok((await pK.evaluate(() => document.getElementById("conn-view")?.hidden)) === true,
+  "K2 toggle « connexion » cohérent (1er clic ferme la vue ouverte)");
+await pK.evaluate(() => document.getElementById("btn-connect")?.click());
+await sleep(300);
+ok((await pK.evaluate(() => document.getElementById("conn-view")?.hidden)) === false,
+  "K3 2e clic rouvre conn-view");
+await pK.close();
 
 console.log(`\n${fails === 0 ? "SMOKE OK" : "SMOKE FAIL"} — ${fails} échec(s)`);
 await b.close();

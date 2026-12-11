@@ -677,6 +677,16 @@ export class Sidebar {
     const desk = !isAndroid();
     const reposOpen = desk && v === "repos" && !m;
     const backlogOpen = desk && v === "backlog" && !m;
+    // Un overlay déjà ouvert prime sur le panneau — même arbitrage que
+    // le MutationObserver, mais aussi au boot : conn-view peut être
+    // ouverte par chat.init() AVANT ce premier applyView (observer pas
+    // encore installé, aucune mutation à observer). La vue cède vers
+    // agents ; on ne ferme PAS l'overlay (connView.close() marquerait
+    // l'accueil comme repoussé alors que rien n'est up).
+    if ((reposOpen || backlogOpen) && this.chatOverlayUp()) {
+      this.setView("agents");
+      return;
+    }
     $("repos-view").hidden = !reposOpen;
     $("backlog-view").hidden = !backlogOpen;
     // Un panneau latéral (ré)affiché alors qu'un overlay/search-wrap est
