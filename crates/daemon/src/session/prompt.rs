@@ -264,9 +264,7 @@ fn clock_utc_target(hh: u32, mm: u32, now: std::time::SystemTime) -> Option<std:
     use chrono::Datelike;
     let now_unix = unix_secs(now);
     let dt = chrono::DateTime::<chrono::Utc>::from(now);
-    let Some(day) = chrono::NaiveDate::from_ymd_opt(dt.year(), dt.month(), dt.day()) else {
-        return None;
-    };
+    let day = chrono::NaiveDate::from_ymd_opt(dt.year(), dt.month(), dt.day())?;
     for offset in [0i64, 1] {
         let target_unix = day
             .checked_add_signed(chrono::Duration::days(offset))
@@ -341,10 +339,9 @@ fn parse_meridiem_clock(s: &str) -> Option<(u32, u32, usize)> {
     let marker = &rest[spaces..];
     let (add, suffix) = if let Some(r) = marker.strip_prefix("am") {
         (0, r)
-    } else if let Some(r) = marker.strip_prefix("pm") {
-        (12, r)
     } else {
-        return None;
+        let r = marker.strip_prefix("pm")?;
+        (12, r)
     };
     // `am`/`pm` doit être un mot : « 3pmx » n'est pas une heure.
     if suffix
