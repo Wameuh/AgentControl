@@ -65,7 +65,7 @@ body.android #s-rail { display: none; }
 .s-rail-item .ic { width: 15px; height: 15px; flex: none; display: block; }
 .s-rail-item:hover:not(:disabled) { background: rgba(var(--tint-rgb), .07); border-color: transparent; color: var(--ink); }
 .s-rail-item[aria-current="true"] { background: rgba(var(--accent-rgb), .14); color: var(--ink); }
-.s-rail-item[aria-current="true"] .ic { color: var(--accent); }
+.s-rail-item[aria-current="true"] .ic { color: var(--accent-ink); }
 .s-rail-item .s-rail-dirty {
   width: 6px; height: 6px; border-radius: 50%; background: var(--accent); margin-left: auto;
 }
@@ -83,7 +83,7 @@ body.android #s-rail { display: none; }
   font-size: 13px; font-weight: 600; color: var(--ink); user-select: none;
 }
 .s-sec summary::-webkit-details-marker { display: none; }
-.s-sec summary:hover .s-sec-title { color: var(--accent); }
+.s-sec summary:hover .s-sec-title { color: var(--accent-ink); }
 .s-sec summary:focus-visible {
   outline: 2px solid var(--accent); outline-offset: -2px; border-radius: 12px;
 }

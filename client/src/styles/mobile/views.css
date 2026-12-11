@@ -36,7 +36,7 @@ body.android.m-home #m-search {
   background: none; border: 0; color: var(--muted); font: inherit; cursor: pointer;
 }
 body.android.m-home #m-search .ic { width: 20px; height: 20px; display: block; }
-body.android.m-home.m-filter #m-search { color: var(--accent); }
+body.android.m-home.m-filter #m-search { color: var(--accent-ink); }
 
 /* Overlays plein #chat : le conteneur #chat (fixed inset:0) couvre la
    status bar — chaque vue descend son contenu de l'inset haut. */
@@ -65,7 +65,7 @@ body.android #connview-body { padding: 16px; }
 #c-pubkey {
   margin: 0; padding: 8px; font-size: 11px; white-space: pre-wrap;
   word-break: break-all; user-select: all; max-height: 90px; overflow: auto;
-  background: rgba(var(--tint-rgb), .05); border-radius: 6px; color: var(--accent);
+  background: rgba(var(--tint-rgb), .05); border-radius: 6px; color: var(--accent-ink);
 }
 #c-pubkey-box { display: flex; flex-direction: column; gap: 6px;
   font-size: 13px; color: var(--muted); }

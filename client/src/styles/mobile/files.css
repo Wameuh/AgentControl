@@ -63,7 +63,7 @@ body.android .fnode[data-rel$=".md"] .fico { color: var(--violet); }
 body.android .fnode[data-rel$=".pdf"] .fico { color: var(--red); }
 body.android .fnode[data-rel$=".png"] .fico, body.android .fnode[data-rel$=".jpg"] .fico,
 body.android .fnode[data-rel$=".svg"] .fico, body.android .fnode[data-rel$=".mp4"] .fico { color: var(--opal); }
-body.android .fnode.is-dir .fico { color: var(--accent); }
+body.android .fnode.is-dir .fico { color: var(--accent-ink); }
 body.android .fnode .fsize { font-size: 12px; }
 body.android .fempty, body.android .ferr { font-size: 12px; }
 body.android #fv-status, body.android #fv-loadall { font-size: 12px; }
