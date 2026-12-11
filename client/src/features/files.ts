@@ -827,9 +827,16 @@ export class FileExplorer {
     if (isAndroid()) return;
     const p = $("file-panel");
     if (p.hidden) return;
-    p.classList.toggle("fp-overlay", this.filePanelOverlay());
-    const w = Math.min(this.fpWantedW(), this.filePanelMaxW());
-    p.style.width = `${Math.round(w)}px`;
+    const overlay = this.filePanelOverlay();
+    const w = Math.round(Math.min(this.fpWantedW(), this.filePanelMaxW()));
+    const changed = p.classList.contains("fp-overlay") !== overlay
+      || Math.abs((parseFloat(p.style.width) || 0) - w) > 0.5;
+    p.classList.toggle("fp-overlay", overlay);
+    p.style.width = `${w}px`;
+    // Largeur/mode réellement changés → les mesures qui en dépendent
+    // (orientation du split md, fondu fv-bar) se rejouent sur la
+    // nouvelle géométrie (#485 review).
+    if (changed) this.updateSplitLayout();
   }
 
   /** Indice de débordement de #fv-bar (m-45) : la barre défile en
@@ -2169,31 +2176,41 @@ export class FileExplorer {
     const savedFt = Number(localStorage.getItem(FT_W_KEY));
     if (savedFt > 0) side.style.width = `${savedFt}px`;
     // Redimensionnement fenêtre (rotation mobile, split desktop) :
-    // l'orientation du split md suit la place disponible ; le panneau
-    // re-bascule dock ↔ overlay et re-plafonne sa largeur (#485).
-    window.addEventListener("resize", () => {
-      this.updateSplitLayout();
+    // le panneau re-bascule dock ↔ overlay et re-plafonne sa largeur
+    // D'ABORD (#485 — syncFilePanelLayout rejoue les mesures dépendantes
+    // quand il change quelque chose), puis le split md se ré-évalue.
+    const onViewportChange = () => {
       this.syncFilePanelLayout();
-    });
+      this.updateSplitLayout();
+    };
+    window.addEventListener("resize", onViewportChange);
     // La sidebar est redimensionnable sans event resize fenêtre : sa
     // largeur entre dans le calcul dock/overlay → on l'observe.
-    new ResizeObserver(() => this.syncFilePanelLayout()).observe($("sidebar"));
+    new ResizeObserver(onViewportChange).observe($("sidebar"));
     // Débordement de la barre du viewer → fondu indicateur (m-45).
     $("fv-bar").addEventListener("scroll", () => this.syncFvBarFade(), { passive: true });
+    // Le contenu de la barre change sans scroll ni resize (boutons zoom
+    // PDF affichés/masqués, bascule encodage…) → le fondu se recalcule
+    // aussi sur mutation, sinon .fv-more peut manquer à l'ouverture.
+    new MutationObserver(() => this.syncFvBarFade()).observe($("fv-bar"), {
+      childList: true, subtree: true, attributes: true,
+      attributeFilter: ["hidden", "class", "style"],
+    });
     // Panneau en overlay (#485) : mode modal — Échap le referme pour
     // rendre le fil d'une frappe (le ✕ passe par closeFilePanel, garde
     // dirty comprise). Docké : Échap ne fait rien, panneau persistant.
     // Hiérarchie : defaultPrevented = touche déjà consommée (éditeur,
-    // recherche…) ; et la touche doit viser le panneau ou le neutre —
-    // un Échap dans un champ du fil ne le démonte pas.
+    // recherche…) ; hors panneau, seuls les vrais champs éditables
+    // (composer, inputs…) gardent leur Échap — boutons, liens et focus
+    // body restent neutres et referment l'overlay.
     window.addEventListener("keydown", (e) => {
       const p = $("file-panel");
       if (e.key !== "Escape" || e.defaultPrevented || p.hidden
           || !p.classList.contains("fp-overlay")
           || document.querySelector("dialog[open]")) return;
       const t = e.target as HTMLElement | null;
-      const inPanel = t instanceof HTMLElement && !!t.closest("#file-panel");
-      if (!inPanel && document.activeElement !== document.body) return;
+      if (t instanceof HTMLElement && !t.closest("#file-panel")
+          && t.closest("input, textarea, select, [contenteditable]")) return;
       this.closeFilePanel();
     });
 
