@@ -249,12 +249,146 @@ fn unix_to_system(unix: i64) -> std::time::SystemTime {
 /// le backoff reprend la main.
 pub(super) const RESET_MAX_AHEAD: i64 = 24 * 3600;
 
+/// Horizon max d'une échéance STRUCTURÉE (`rate_limit_update` /
+/// `resetsAt` epoch) : les fenêtres glissantes vont jusqu'à ~7 j
+/// (claude `seven_day`). La donnée est machine-exacte — contrairement
+/// à un texte ambigu — on programme la reprise même lointaine, bornée
+/// à 8 j pour écarter une valeur aberrante.
+pub(super) const RESET_STRUCTURED_MAX_AHEAD: i64 = 8 * 24 * 3600;
+
+fn sane_reset_target(target: i64, now_unix: i64) -> Option<i64> {
+    ((-300..=RESET_MAX_AHEAD).contains(&(target - now_unix))).then_some(target)
+}
+
+fn clock_utc_target(hh: u32, mm: u32, now: std::time::SystemTime) -> Option<std::time::SystemTime> {
+    use chrono::Datelike;
+    let now_unix = unix_secs(now);
+    let dt = chrono::DateTime::<chrono::Utc>::from(now);
+    let day = chrono::NaiveDate::from_ymd_opt(dt.year(), dt.month(), dt.day())?;
+    for offset in [0i64, 1] {
+        let target_unix = day
+            .checked_add_signed(chrono::Duration::days(offset))
+            .and_then(|d| d.and_hms_opt(hh, mm, 0))
+            .map(|n| n.and_utc().timestamp());
+        if let Some(t) = target_unix {
+            if let Some(t) = sane_reset_target(t, now_unix) {
+                return Some(unix_to_system(t));
+            }
+        }
+    }
+    None
+}
+
+/// `HH:MM` 24 h en tête de `s` — retourne (heure, minute, octets lus).
+fn parse_hhmm_clock(s: &str) -> Option<(u32, u32, usize)> {
+    let b = s.as_bytes();
+    let mut i = 0;
+    while i < b.len() && b[i].is_ascii_digit() {
+        i += 1;
+    }
+    if i == 0 || i > 2 || b.get(i) != Some(&b':') {
+        return None;
+    }
+    let hh: u32 = s[..i].parse().ok()?;
+    let m0 = i + 1;
+    let mut j = m0;
+    while j < b.len() && b[j].is_ascii_digit() {
+        j += 1;
+    }
+    if j - m0 != 2 {
+        return None;
+    }
+    let mm: u32 = s[m0..j].parse().ok()?;
+    (hh <= 23 && mm <= 59).then_some((hh, mm, j))
+}
+
+/// Heure 12 h en tête de `s` : `3pm`, `3:05 pm`, `11:50am` — retourne
+/// (heure 0-23, minute, octets lus incluant le suffixe am/pm).
+fn parse_meridiem_clock(s: &str) -> Option<(u32, u32, usize)> {
+    let b = s.as_bytes();
+    let mut i = 0;
+    while i < b.len() && b[i].is_ascii_digit() {
+        i += 1;
+    }
+    if i == 0 || i > 2 {
+        return None;
+    }
+    let h12: u32 = s[..i].parse().ok()?;
+    if !(1..=12).contains(&h12) {
+        return None;
+    }
+    let mut minute = 0;
+    let mut j = i;
+    if b.get(j) == Some(&b':') {
+        let m0 = j + 1;
+        let mut k = m0;
+        while k < b.len() && b[k].is_ascii_digit() {
+            k += 1;
+        }
+        if k - m0 != 2 {
+            return None;
+        }
+        minute = s[m0..k].parse().ok()?;
+        if minute > 59 {
+            return None;
+        }
+        j = k;
+    }
+    let rest = &s[j..];
+    let spaces = rest.len() - rest.trim_start().len();
+    let marker = &rest[spaces..];
+    let (add, suffix) = if let Some(r) = marker.strip_prefix("am") {
+        (0, r)
+    } else {
+        let r = marker.strip_prefix("pm")?;
+        (12, r)
+    };
+    // `am`/`pm` doit être un mot : « 3pmx » n'est pas une heure.
+    if suffix
+        .chars()
+        .next()
+        .is_some_and(|c| c.is_ascii_alphabetic())
+    {
+        return None;
+    }
+    let hour = if h12 == 12 { add } else { h12 + add };
+    Some((hour, minute, j + spaces + 2))
+}
+
+/// Le premier mot alphabétique après l'heure est un fuseau UTC/GMT —
+/// tolère `(UTC)`, `UTC)`, `UTC.` ; exige le marqueur pour ne pas
+/// capter une heure locale ambigue (« meet at 5:30 »).
+fn utc_clock_marked(rest: &str) -> bool {
+    rest.split(|c: char| !c.is_ascii_alphabetic())
+        .find(|w| !w.is_empty())
+        .is_some_and(|w| w == "utc" || w == "gmt")
+}
+
+/// `at HH:MM UTC` ou `at 3pm (UTC)` après un mot-clé de reset —
+/// `s` est déjà lowercase. Jour J puis J+1 comme l'heure absolue
+/// historique (un reset annoncé le soir vise le lendemain).
+fn parse_reset_clock(s: &str, now: std::time::SystemTime) -> Option<std::time::SystemTime> {
+    let s = s.trim_start();
+    let s = s.strip_prefix("at ").unwrap_or(s).trim_start();
+    for (hh, mm, used) in [parse_meridiem_clock(s), parse_hhmm_clock(s)]
+        .into_iter()
+        .flatten()
+    {
+        if utc_clock_marked(&s[used..]) {
+            return clock_utc_target(hh, mm, now);
+        }
+    }
+    None
+}
+
 /// Échéance de reset annoncée par le provider dans un message
 /// rate_limit : « reset in 15 minutes », « reset in 4 hours 20
 /// minutes » (durée composée), « try again in 2 hours »,
-/// « retry-after: 120 » (secondes nues, convention HTTP), ou heure
-/// absolue « at 13:56 UTC » (jour J, ou J+1 si déjà passée — un reset
-/// de minuit passé le soir vise le lendemain). None = rien
+/// « retry-after: 120 » (secondes nues, convention HTTP), formes
+/// claude « resets 11:50am (UTC) » / « reset at 3pm UTC » / « resets
+/// 3pm UTC » (12 h + fuseau explicite), ou heure absolue 24 h
+/// « at 13:56 UTC » (jour J, ou J+1 si déjà passée — un reset de
+/// minuit passé le soir vise le lendemain). None = rien
 /// d'exploitable ou échéance absurde (> 24 h dans le futur, > 5 min
 /// dans le passé — le backoff classique reprend la main).
 pub(super) fn parse_reset_at(
@@ -263,12 +397,7 @@ pub(super) fn parse_reset_at(
 ) -> Option<std::time::SystemTime> {
     let now_unix = unix_secs(now);
     let m = msg.to_lowercase();
-    let sane = |target: i64| {
-        let d = target - now_unix;
-        (-300..=RESET_MAX_AHEAD)
-            .contains(&d)
-            .then(|| unix_to_system(target))
-    };
+    let sane = |target: i64| sane_reset_target(target, now_unix).map(unix_to_system);
     // (a) durée relative : « reset in 15 minutes », « try again in
     // 2 hours », « reset in 4 hours 20 minutes » — durée composée
     // acceptée. Une annonce refusée par `sane` ne court-circuite PAS
@@ -302,7 +431,24 @@ pub(super) fn parse_reset_at(
             }
         }
     }
-    // (b) heure absolue UTC : « (at 13:56 UTC) » — le suffixe de fuseau
+    // (b) formes « reset(s) [at] <heure UTC> » — claude annonce
+    // « resets 11:50am (UTC) » / « reset at 3pm UTC » sans « in ».
+    // Le mot reset doit être suivi d'un espace (ou du « s » de
+    // « resets » puis d'un espace) pour ne pas capter « resetting ».
+    for (i, _) in m.match_indices("reset") {
+        let mut j = i + "reset".len();
+        if m.as_bytes().get(j) == Some(&b's') {
+            j += 1;
+        }
+        let rest = &m[j..];
+        if !rest.chars().next().is_some_and(|c| c.is_whitespace()) {
+            continue;
+        }
+        if let Some(t) = parse_reset_clock(rest, now) {
+            return Some(t);
+        }
+    }
+    // (c) heure absolue UTC : « (at 13:56 UTC) » — le suffixe de fuseau
     // est exigé pour ne pas capter « meet at 5:30 ». Candidate jour J
     // puis J+1 : une annonce du soir pour « 18:01 UTC » vise le
     // lendemain, pas une heure déjà passée.
@@ -988,6 +1134,39 @@ impl Session {
         }
     }
 
+    /// Re-enfile la livraison fautive conservée — appelée quand une
+    /// conversion quota → rate_limit survient APRÈS l'échec (snapshot
+    /// limited arrivé trop tard pour classifier le tour) : sans ça le
+    /// timer de reprise tirerait sur une file vide et la session
+    /// resterait en « error » sans rien rejouer. Retourne vrai si une
+    /// entrée a été remise en file.
+    pub(super) fn requeue_failed_prompt(&self) -> bool {
+        let Some(p) = self.last_failed_prompt.lock().unwrap().take() else {
+            return false;
+        };
+        self.prompt_queue.lock().unwrap().push_front(p);
+        self.emit_queue_changed();
+        true
+    }
+
+    /// Classification d'un échec de tour : le texte d'abord, puis
+    /// l'instantané rate_limit structuré — un `quota` texte alors
+    /// qu'une fenêtre limited avec `resetsAt` exact est déjà connue
+    /// (rate_limit_event arrivé AVANT le result, ordre normal claude)
+    /// est un throttle à échéance, pas un forfait bloqué.
+    pub(super) fn classify_turn_error(&self, msg: &str) -> &'static str {
+        let kind = classify_error(msg);
+        if kind == "quota"
+            && self
+                .rate_limit_reset_at(unix_secs(std::time::SystemTime::now()))
+                .is_some()
+        {
+            "rate_limit"
+        } else {
+            kind
+        }
+    }
+
     /// /compact en tête de file en attente de la fin de TOUS les
     /// prompts en vol — `busy` ne couvre que le runner de file : un
     /// steer concurrent peut survivre à la fin du tour principal
@@ -1137,12 +1316,22 @@ impl Session {
                     // il est remis en file, son src User devient
                     // UserJournaled : le user_message est déjà dans le
                     // journal, un second emit au drain le dupliquerait.
+                    let src2 = if src == PromptSrc::User {
+                        PromptSrc::UserJournaled
+                    } else {
+                        src
+                    };
+                    // Livraison fautive conservée : une conversion
+                    // quota → rate_limit tardive (snapshot limited
+                    // arrivé après le result) la re-enfilera via
+                    // requeue_failed_prompt — sans elle la reprise
+                    // programmée tirerait sur une file vide.
+                    *self.last_failed_prompt.lock().unwrap() = Some(QueuedPrompt {
+                        text: next.clone(),
+                        src: src2,
+                        peer: peer.clone(),
+                    });
                     if kind == "rate_limit" || !self.is_alive() {
-                        let src2 = if src == PromptSrc::User {
-                            PromptSrc::UserJournaled
-                        } else {
-                            src
-                        };
                         self.prompt_queue.lock().unwrap().push_front(QueuedPrompt {
                             text: next.clone(),
                             src: src2,
@@ -1359,7 +1548,7 @@ impl Session {
                     message: format!("prompt failed: {msg}"),
                 });
                 TurnOutcome::Failed {
-                    kind: classify_error(&msg),
+                    kind: self.classify_turn_error(&msg),
                     msg,
                 }
             }
