@@ -12,7 +12,7 @@ import { isAndroid } from "../core/chrome";
 import { icon } from "../ui/icons";
 import { nav } from "../ui/nav";
 import { t } from "../i18n";
-import { dotCls, dotIcon, sessionDisplayTitle } from "../features/status";
+import { dotCls, dotIcon, sessionDisplayTitle, sessionStateLabel } from "../features/status";
 import { sessionBypass } from "../features/bypass";
 import { sessionConfigParts } from "../features/modelbar";
 import { refreshSessionSheet } from "./session-sheet";
@@ -57,6 +57,7 @@ export function renderSessionBar() {
     gemCls = cls;
     gem.innerHTML = dotIcon(st, s.last_error);
   }
+  gem.title = sessionStateLabel(st);
   gem.classList.toggle("spin", st === "working" || st === "compacting");
   $("m-sbar-name").textContent = sessionDisplayTitle(s);
   // « agent · modèle · effort » — libellés des options sélectionnées

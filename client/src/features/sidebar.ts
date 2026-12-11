@@ -13,7 +13,7 @@ import { connLabel } from "../core/conn";
 import type { PrEntry, SessionMeta } from "../core/types";
 import { getLang, t } from "../i18n";
 import { gemSVG } from "../crystal";
-import { aggregateIcon, AGG_ICON_ROLE, dotCls, dotIcon, dotRole, sessionDisplayTitle, sessionStateLabel, setAppIcon } from "./status";
+import { aggregateIcon, AGG_ICON_ROLE, dotCls, dotIcon, sessionDisplayTitle, sessionNeedsAction, sessionStateLabel, setAppIcon } from "./status";
 import { icon } from "../ui/icons";
 import { bindCtx, hideSessCtx, menuBtn, placeMenu } from "../ui/ctxmenu";
 import { nav } from "../ui/nav";
@@ -794,17 +794,18 @@ export class Sidebar {
     // Section « À traiter » en tête (desktop — le mobile a son accueil
     // par état dans inbox.ts, ce bloc en est la contrepartie sidebar) :
     // les sessions qui attendent une action (waiting_input, failed,
-    // error — même rôle gemme « inference » que la section mobile)
-    // remontent ici EN PLUS de leur place dans l'arbre. Hors filtre
-    // uniquement pour les sessions offline exclues : une connexion
-    // morte n'a rien d'actionnable à traiter.
+    // error — sessionNeedsAction, indépendante du rôle chromatique :
+    // waiting_input a désormais la teinte « attention » bleue, pas
+    // « inference ») remontent ici EN PLUS de leur place dans l'arbre.
+    // Hors filtre uniquement pour les sessions offline exclues : une
+    // connexion morte n'a rien d'actionnable à traiter.
     if (!isAndroid()) {
       const todo = app.lastSessions
         .filter(
           (s) =>
             !this.pendingDel.has(s.id) &&
             !s.offline &&
-            dotRole(s.state, s.last_error) === "inference" &&
+            sessionNeedsAction(s.state, s.last_error) &&
             (!f ||
               hit(sessionDisplayTitle(s)) || hit(s.title) || hit(s.agent) ||
               hit(s.origin ?? "") || hit(s.group ? grpNorm(s.group) : "")),
@@ -1342,7 +1343,7 @@ export class Sidebar {
     div.dataset.sid = s.id;
     div.className = "sess" + (gDepth ? " in-grp" : "") + (depth > 0 ? " sub" : "") +
       (s.offline ? " offline" : "") + (app.current?.id === s.id ? " active" : "") +
-      (dotRole(s.state, s.last_error) === "inference" ? " needs" : "");
+      (sessionNeedsAction(s.state, s.last_error) ? " needs" : "");
     // `chain` = clés de pliage gouvernant la ligne (conn + groupe
     // porteur + ancêtres) — indexées pour le toggle ciblé (#369).
     if (this.foldHidden(chain)) div.style.display = "none";

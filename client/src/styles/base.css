@@ -78,8 +78,30 @@
      résolus ici pour ne plus dépendre du fallback implicite. */
   --fg: var(--ink);
   --fg-dim: var(--muted);
+  /* Famille UI — les puces d'état (.badge, .sess-st) la forcent
+     explicitement : rendues dans un contexte mono (carte outil,
+     terminal…), elles ne doivent jamais hériter du monospace
+     (revue galerie c-4). */
+  --sans: Instrument, system-ui, sans-serif;
   --mono: Mono, ui-monospace, monospace;
   --danger: var(--err);
+  /* Palette d'états de session — une teinte par état, partagée par les
+     gemmes (crystal.ts), les pastilles et le diagramme. Les paires
+     d'états adjacents sont calibrées pour un deltaE2000 ≥ 15 dans les
+     deux thèmes et un contraste ≥ 4,5:1 en usage texte — vérifié par
+     tests/status-palette-test.mjs. */
+  --st-busy: var(--gold);       /* working · running · starting */
+  --st-idle: #8fbf6f;           /* idle — vert plus franc que --sage
+                                   pour décoller de l'or --st-busy */
+  --st-wait: #4f9e95;           /* wait · wait-asleep · asleep —
+                                   attente transitoire (backoff, veille) */
+  --st-att: #82b0d9;            /* waiting_input — une réponse est due */
+  --st-err: var(--err);         /* failed · error */
+  --st-compact: var(--violet);  /* compacting */
+  /* ≥4,5:1 sur --panel-solid (surface réelle des badges/ sidebar —
+     vérifié par tests/status-palette-test.mjs) : #7c7f84 n'y atteignait
+     que ~4,3:1 pour du texte 11 px (revue #556). */
+  --st-dead: #8b8e93;           /* dead · interrupted · gone — éteint */
   /* Panneau secondaire = puits de code (inset contrasté) — pas
      --panel-solid qui aplatirait l'inset sur le fond du dialog. */
   --panel2: var(--code-bg);
@@ -96,7 +118,7 @@ a, img { -webkit-user-drag: none; }
 html, body, #app { height: 100%; margin: 0; }
 body {
   color: var(--ink);
-  font: 14px/1.55 Instrument, system-ui, sans-serif;
+  font: 14px/1.55 var(--sans);
   overflow: hidden;
 }
 /* Placeholder = --dim (le plus clair des textes AA) : la couleur
@@ -162,6 +184,16 @@ body {
      (≥ ~0,15 de luminance) — il faut un quasi-blanc pour rester ≥4,5:1
      (le crème #f5f1e4 du sombre ne monte qu'à ~4,2 sur le sable clair). */
   --on-accent: #fffef8;
+  /* Palette d'états — mêmes rôles qu'en sombre, teintes assorties pour
+     le papier (deltaE2000 ≥ 15 entre états adjacents, contraste texte
+     ≥ 4,5:1 — tests/status-palette-test.mjs). */
+  --st-busy: var(--gold);
+  --st-idle: var(--sage);
+  --st-wait: #2f6a72;
+  --st-att: #2f5f96;
+  --st-err: var(--err);
+  --st-compact: var(--violet);
+  --st-dead: #3c4148;
 }
 :root.light ::-webkit-scrollbar-thumb { background: rgba(var(--tint-rgb), .2); }
 :root.light button { background: rgba(var(--tint-rgb), .05); }

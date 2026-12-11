@@ -27,7 +27,9 @@ const PENDING_TTL = 30_000;
 /** Sections dans l'ordre d'affichage — clé i18n du libellé + rôles de
  *  gemme couverts (`DOT_ROLE[dotKey]`). */
 const SECTIONS: { id: string; label: Parameters<typeof t>[0]; roles: string[] }[] = [
-  { id: "todo", label: "home_todo", roles: ["inference"] },
+  // « todo » = action requise : inference (failed/error) + attention
+  // (waiting_input — teinte bleue propre, même sémantique fonctionnelle).
+  { id: "todo", label: "home_todo", roles: ["inference", "attention"] },
   { id: "active", label: "home_active", roles: ["human", "agent"] },
   { id: "wait", label: "home_waiting", roles: ["wait"] },
   { id: "idle", label: "home_idle", roles: ["neutral", "slate"] },
@@ -142,6 +144,11 @@ function render(list: SessionMeta[]) {
     for (const x of secs) {
       const chip = document.createElement("button");
       chip.className = "mh-chip";
+      // Gemme du 1er rôle de la section : pour « todo » c'est
+      // « inference » (rouge) même si la section ne contient que des
+      // sessions « attention » bleues — le rouge y est le signal
+      // d'agrégat « action requise », pas la teinte d'une session
+      // précise (les puces d'état, elles, restent bleues).
       // « À traiter » : le libellé embarque déjà le compte ({n} waiting) ;
       // les autres puces = compte + libellé de section.
       chip.innerHTML = x.id === "todo"

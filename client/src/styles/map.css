@@ -40,7 +40,7 @@ body.android #map-svg { touch-action: none; }
    rester sous e-know dans le fichier pour garder la priorité. */
 #map-svg .e.st-absent { stroke-dasharray: 2 5; opacity: .4; }
 #map-svg .e.st-failed { stroke: var(--err); opacity: .65; }
-#map-svg .e.st-degraded { stroke: var(--warn); }
+#map-svg .e.st-degraded { stroke: var(--st-att); }
 #map-svg .e.st-dead, #map-svg .e.st-interrupted, #map-svg .e.st-asleep {
   opacity: .4;
 }
@@ -53,9 +53,11 @@ body.android #map-svg { touch-action: none; }
 @keyframes mdash { to { stroke-dashoffset: -14; } }
 /* Arête « spawned » teintée par l'état de l'enfant — working/starting
    passent par .flow (accent animé, prioritaire), dead par st-dead. */
-#map-svg .e.e-s.st-idle { stroke: var(--sage); opacity: .75; }
-#map-svg .e.e-s.st-waiting_input { stroke: var(--red); opacity: .8; }
-#map-svg .e.e-s.st-compacting { stroke: var(--violet); opacity: .8; }
+#map-svg .e.e-s.st-idle { stroke: var(--st-idle); opacity: .75; }
+#map-svg .e.e-s.st-waiting_input { stroke: var(--st-att); opacity: .8; }
+#map-svg .e.e-s.st-wait { stroke: var(--st-wait); opacity: .8; }
+#map-svg .e.e-s.st-compacting { stroke: var(--st-compact); opacity: .8; }
+#map-svg .e.e-s.st-error, #map-svg .e.e-s.st-failed { stroke: var(--st-err); opacity: .8; }
 
 /* --- Zones de groupe (champ `group` des sessions) ---
    Cadre hull en pointillés translucide sous les arêtes et nœuds, label
@@ -107,38 +109,45 @@ body.android #map-svg { touch-action: none; }
 #map-svg .n-daemon .nc { stroke: var(--accent); stroke-width: 2; }
 #map-svg .n-daemon .nl { fill: var(--ink); font-weight: 500; }
 
-/* Anneau d'état des nœuds (sessions + composants) — mêmes couleurs que
-   les gemmes de la sidebar : or working, rouge attente/échec, violet
-   compacting, sauge idle/running, ardoise dead. */
+/* Anneau d'état des nœuds (sessions + composants) — palette --st-*
+   (base.css), partagée avec les gemmes et les pastilles : or actif,
+   bleu attention (waiting_input), rouge erreur, sarcelle attente
+   (wait), sauge idle, violet compacting, gris éteint (dead…). */
 .n.st-working .nc, .n.st-running .nc {
-  stroke: var(--gold); animation: mpulse 1.6s ease-in-out infinite;
+  stroke: var(--st-busy); animation: mpulse 1.6s ease-in-out infinite;
 }
-.n.st-starting .nc { stroke: var(--gold); animation: mpulse 1.2s ease-in-out infinite; }
-.n.st-waiting_input .nc, .n.st-failed .nc, .n.st-error .nc {
-  stroke: var(--red); animation: mpulse 1.1s ease-in-out infinite;
+.n.st-starting .nc { stroke: var(--st-busy); animation: mpulse 1.2s ease-in-out infinite; }
+.n.st-waiting_input .nc {
+  stroke: var(--st-att); animation: mpulse 1.1s ease-in-out infinite;
 }
-.n.st-compacting .nc { stroke: var(--violet); animation: mpulse 1.4s ease-in-out infinite; }
-.n.st-idle .nc { stroke: var(--sage); }
+.n.st-failed .nc, .n.st-error .nc {
+  stroke: var(--st-err); animation: mpulse 1.1s ease-in-out infinite;
+}
+.n.st-compacting .nc { stroke: var(--st-compact); animation: mpulse 1.4s ease-in-out infinite; }
+.n.st-idle .nc { stroke: var(--st-idle); }
+/* wait (backoff rate_limit, veille réveillable) : sarcelle, pulsation
+   plus lente — transitoire, pas une panne. */
+.n.st-wait .nc { stroke: var(--st-wait); animation: mpulse 2.6s ease-in-out infinite; }
 .n-comp.st-running .nc { stroke: var(--sage); }
-.n-comp.st-degraded .nc { stroke: var(--gold); }
-.n-comp.st-stopped .nc { stroke: var(--dim); }
-/* tool : nœud passif — `installed` ≈ présent (sage discret), `absent`
-   = simple observation (dim + tirets, pas une panne). */
+.n-comp.st-degraded .nc { stroke: var(--st-att); }
+.n-comp.st-stopped .nc { stroke: var(--st-dead); }
+/* tool : nœud passif — `installed` ≈ présent (sauge discret), `absent`
+   = simple observation (gris, pas une panne). */
 .n-comp.st-installed .nc { stroke: var(--sage); }
 .n-comp.st-absent { opacity: .55; }
-.n-comp.st-absent .nc { stroke: var(--dim); stroke-dasharray: 3 4; }
-.n.st-dead .nc, .n.st-interrupted .nc, .n.st-asleep .nc { stroke: var(--dim); }
+.n-comp.st-absent .nc { stroke: var(--st-dead); stroke-dasharray: 3 4; }
+.n.st-dead .nc, .n.st-interrupted .nc, .n.st-asleep .nc { stroke: var(--st-dead); }
 .n.st-dead, .n.st-interrupted, .n.st-asleep { opacity: .55; }
 @keyframes mpulse { 50% { stroke-opacity: .3; } }
 
 /* Pastille d'état en coin des nœuds composant. */
-.n-comp .nd { fill: var(--dim); }
+.n-comp .nd { fill: var(--st-dead); }
 .n-comp.st-running .nd { fill: var(--sage); }
-.n-comp.st-starting .nd { fill: var(--gold); }
-.n-comp.st-degraded .nd { fill: var(--gold); }
-.n-comp.st-failed .nd { fill: var(--red); }
+.n-comp.st-starting .nd { fill: var(--st-busy); }
+.n-comp.st-degraded .nd { fill: var(--st-att); }
+.n-comp.st-failed .nd { fill: var(--st-err); }
 .n-comp.st-installed .nd { fill: var(--sage); }
-.n-comp.st-absent .nd { fill: var(--dim); }
+.n-comp.st-absent .nd { fill: var(--st-dead); }
 
 /* --- Légende --- */
 #map-legend {
@@ -152,11 +161,16 @@ body.android #map-svg { touch-action: none; }
 #map-legend span { display: inline-flex; align-items: center; gap: 5px; flex: none; }
 #map-legend b { font-weight: 400; }
 .lg-dot { width: 9px; height: 9px; border-radius: 50%; }
-.lg-dot.st-working { background: var(--gold); }
-.lg-dot.st-waiting_input { background: var(--red); }
-.lg-dot.st-idle { background: var(--sage); }
-.lg-dot.st-error { background: var(--red); }
-.lg-dot.st-dead { background: var(--dim); }
+/* Pastilles d'état = palette --st-* (base.css) — une teinte par état,
+   les libellés de la légende reprennent les clés sess_st_* pour le
+   même vocabulaire que les badges et la sidebar. */
+.lg-dot.st-working, .lg-dot.st-running, .lg-dot.st-starting { background: var(--st-busy); }
+.lg-dot.st-waiting_input { background: var(--st-att); }
+.lg-dot.st-wait, .lg-dot.st-wait-asleep, .lg-dot.st-asleep { background: var(--st-wait); }
+.lg-dot.st-idle { background: var(--st-idle); }
+.lg-dot.st-compacting { background: var(--st-compact); }
+.lg-dot.st-error, .lg-dot.st-failed { background: var(--st-err); }
+.lg-dot.st-dead, .lg-dot.st-interrupted, .lg-dot.st-gone { background: var(--st-dead); }
 .lg-flow { width: 16px; height: 0; border-top: 2px dashed var(--accent); }
 /* Échantillons de nœuds — mêmes formes que dans le graphe :
    démon = cercle accentué, programme = chip, agent = cercle. */

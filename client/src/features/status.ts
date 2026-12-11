@@ -9,13 +9,15 @@ import { $ } from "../core/dom";
 import { t, type Key } from "../i18n";
 import type { SessionMeta } from "../core/types";
 
-/** Gemme d'état : dorée working, violette compacting, rouge question/failed,
- *  verte idle, grise dead, **opale wait** — attente transitoire (backoff
- *  rate_limit à reprise auto, session endormie réveillable) distincte des
- *  échecs terminaux et de la demande d'input utilisateur. */
+/** Gemme d'état : or working, violet compacting, bleu attention
+ *  (waiting_input — une réponse est due), rouge failed/error, verte
+ *  idle, grise dead/interrupted, **sarcelle wait** — attente transitoire
+ *  (backoff rate_limit à reprise auto, session endormie réveillable)
+ *  distincte des échecs terminaux et de la demande d'input utilisateur.
+ *  Les teintes CSS correspondantes vivent dans --st-* (base.css). */
 const DOT_ROLE: Record<string, string> = {
   working: "human", running: "human", starting: "human",
-  waiting_input: "inference", failed: "inference", error: "inference",
+  waiting_input: "attention", failed: "inference", error: "inference",
   compacting: "agent",
   idle: "neutral",
   interrupted: "slate", dead: "slate", asleep: "slate",
@@ -28,10 +30,11 @@ interface LastError {
 
 /** Clé effective de l'indicateur : `error` + `kind=rate_limit` (backoff,
  *  reprise auto — pas une panne) et `asleep` (endormie, réveillable — pas
- *  morte) basculent sur la teinte `wait` ; `waiting_input` reste rouge
- *  (attente UTILISATEUR, action requise — sémantique différente) et
- *  `error`+`kind=quota` aussi (forfait épuisé — bloqué jusqu'à action
- *  humaine, pas une attente qui se résout seule). */
+ *  morte) basculent sur la teinte `wait` ; `waiting_input` passe au
+ *  rôle chromatique `attention` (bleu — demande d'input utilisateur,
+ *  sémantique différente du wait passif) et `error`+`kind=quota` reste
+ *  en `inference` (forfait épuisé — bloqué jusqu'à action humaine,
+ *  pas une attente qui se résout seule). */
 function dotKey(state: string, lastError?: LastError | null): string {
   if (state === "error" && lastError?.kind === "rate_limit") return "wait";
   if (state === "asleep" || state === "wait-asleep") return "wait";
@@ -95,6 +98,19 @@ export function dotCls(state: string, lastError?: LastError | null): string {
   return Object.hasOwn(DOT_ROLE, k) ? k : "dead";
 }
 
+/** Vrai si l'état attend une action utilisateur (waiting_input, failed,
+ *  error) — sémantique FONCTIONNELLE indépendante du rôle chromatique
+ *  de la gemme : le surlignage « needs » et la section « À traiter »
+ *  doivent couvrir waiting_input même si sa teinte n'est plus
+ *  « inference » (bleu attention). */
+export function sessionNeedsAction(
+  state: string,
+  lastError?: LastError | null,
+): boolean {
+  const k = dotKey(state, lastError);
+  return k === "waiting_input" || k === "failed" || k === "error";
+}
+
 /** Icône fenêtre : rouge si une question attend, dorée si un agent tourne,
  *  violette si une session compacte, grise sans agent vivant, gemme sauge
  *  sinon (no-op sur Android). */
@@ -108,7 +124,10 @@ export function setAppIcon(state: string) {
 /** État agrégé de la flotte → la valeur passée à setAppIcon : « red » si
  *  une question attend, « gold » si un agent tourne, « violet » si une
  *  session compacte, « base » tant qu'il reste des sessions vivantes,
- *  « grey » sinon. Partagé par l'icône fenêtre et l'onglet Agents mobile. */
+ *  « grey » sinon. Partagé par l'icône fenêtre et l'onglet Agents mobile.
+ *  « red » pour waiting_input est un signal d'URGENCE (action requise),
+ *  pas la teinte d'erreur des gemmes — la pastille session reste bleue
+ *  « attention » ; l'icône fenêtre reste rouge pour rester visible. */
 export function aggregateIcon(list: SessionMeta[]): string {
   const live = list.filter((s) =>
     !s.offline && s.state !== "dead" && s.state !== "interrupted" &&

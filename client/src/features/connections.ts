@@ -747,7 +747,11 @@ export class ConnectionManager {
         `${icon(allRe ? "refresh" : "warn")} ` +
         esc(bad.length === 1 ? connLabel(bad[0][0])
           : allRe ? t("reconnecting") : t("conns_down", { n: bad.length }));
-      chip.className = "badge " + (allRe ? "warn" : "st-dead");
+      // st-error (rouge) et non st-dead : le chip signale une panne
+      // involontaire (gone est exclu de `bad`), même sémantique que
+      // .cv-st-down — st-dead est désormais le gris « éteint » des
+      // sessions terminées, pas une alerte.
+      chip.className = "badge " + (allRe ? "warn" : "st-error");
       // tip() suffixe déjà « — reconnecter » sur les conns down ; le chip
       // n'ajoute son propre rappel que si tout est « en essai » (cliquer
       // reste un retry immédiat).

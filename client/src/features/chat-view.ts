@@ -35,7 +35,7 @@ import { sessionBypass } from "./bypass";
 import { costFor, ensureCosts } from "./modelcosts";
 import { notifications } from "./notifications";
 import { catalogFor, ensureCatalog } from "./modelcatalog";
-import { sessionDisplayTitle, sessionStateLabel } from "./status";
+import { dotCls, sessionDisplayTitle, sessionStateLabel } from "./status";
 import type { EventRenderer, SysRun } from "./event-renderers";
 import { probeDomFlush, telemetryActive } from "./telemetry";
 import { TailCache } from "./tail-cache";
@@ -1081,7 +1081,10 @@ export class ChatView {
       app.current.state === "compacting"
         ? `${sessionStateLabel("compacting")} · ${this.compactAge()}`
         : sessionStateLabel(app.current.state);
-    st.className = `badge st-${app.current.state}`;
+    // dotCls (pas l'état brut) : error+kind=rate_limit et les états
+    // endormis partagent la teinte « wait » sarcelle avec la sidebar,
+    // la gemme et le diagramme — le badge suit la même clé effective.
+    st.className = `badge st-${dotCls(app.current.state, app.current.last_error)}`;
     // Le gem tourne aussi pendant "compacting" (le démon retient les
     // envois en file jusqu'au signal de fin du compact) — en améthyste
     // pour distinguer la compaction d'un vrai tour.
