@@ -94,8 +94,9 @@
   color: var(--violet);
 }
 /* Indicateur d'état : la même gemme cristal que le logo, colorée par rôle —
-   sable (working), améthyste (compacting), grenat (waiting_input/failed),
-   neutre (idle), ardoise (interrupted/dead). */
+   or (working), améthyste (compacting), bleu attention (waiting_input),
+   grenat (failed/error), vert (idle), sarcelle (wait), ardoise
+   (interrupted/dead) — teintes --st-* de base.css. */
 #session-list .sess .dot,
 #m-home-state .sess .dot {
   width: 15px; height: 15px; flex: none;

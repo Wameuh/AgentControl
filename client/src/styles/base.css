@@ -98,7 +98,10 @@
   --st-att: #82b0d9;            /* waiting_input — une réponse est due */
   --st-err: var(--err);         /* failed · error */
   --st-compact: var(--violet);  /* compacting */
-  --st-dead: #7c7f84;           /* dead · interrupted · gone — éteint */
+  /* ≥4,5:1 sur --panel-solid (surface réelle des badges/ sidebar —
+     vérifié par tests/status-palette-test.mjs) : #7c7f84 n'y atteignait
+     que ~4,3:1 pour du texte 11 px (revue #556). */
+  --st-dead: #8b8e93;           /* dead · interrupted · gone — éteint */
   /* Panneau secondaire = puits de code (inset contrasté) — pas
      --panel-solid qui aplatirait l'inset sur le fond du dialog. */
   --panel2: var(--code-bg);

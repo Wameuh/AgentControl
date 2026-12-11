@@ -7,8 +7,10 @@
 //   - deltaE2000 ≥ SEUIL entre chaque paire d'états (working/idle/wait/
 //     waiting_input/error/dead/compacting — les états « aux limites »
 //     d'une session) ;
-//   - contraste WCAG ≥ 4,5:1 de chaque teinte sur --bg (usage texte :
-//     libellés de badges et pastilles).
+//   - contraste WCAG ≥ 4,5:1 de chaque teinte sur --panel-solid — la
+//     surface la plus défavorable réelle (badges, sidebar, en-tête ;
+//     --bg est plus sombre en dark et laissait passer un gris à ~4,3:1,
+//     revue #556).
 // Usage : node tests/status-palette-test.mjs — Node ≥ 22.18 requis.
 
 import { readFileSync } from "node:fs";
@@ -161,7 +163,10 @@ const SEUIL_CR = 4.5;  // WCAG AA pour texte normal
 
 function checkPalette(vars, names, label) {
   const cols = Object.fromEntries(names.map((s) => [s, hexOf(vars, s)]));
-  const bg = hexOf(vars, "bg");
+  // Surface de référence = --panel-solid (pire fond réel pour du texte
+  // de statut : badges au-dessus d'un voile +7 % de teinte, sidebar et
+  // en-tête en --glass) — pas --bg, trop optimiste.
+  const bg = hexOf(vars, "panel-solid");
 
   // Toutes les paires : le pire couple pilote le seuil.
   let minPair = Infinity, minName = "";
@@ -180,7 +185,7 @@ function checkPalette(vars, names, label) {
   for (const s of names) {
     const cr = contrast(cols[s], bg);
     console.log(`  --${s} #${cols[s].map((c) => c.toString(16).padStart(2, "0")).join("")} contraste ${cr.toFixed(2)}:1`);
-    ok(cr >= SEUIL_CR, `${label} --${s} contraste ≥ ${SEUIL_CR}:1 sur --bg (${cr.toFixed(2)})`);
+    ok(cr >= SEUIL_CR, `${label} --${s} contraste ≥ ${SEUIL_CR}:1 sur --panel-solid (${cr.toFixed(2)})`);
   }
 }
 
