@@ -235,11 +235,11 @@ impl Session {
 
     /// Erreur retenue pendant qu'un snapshot limited arrive : le
     /// `resetsAt` structuré est la source de vérité machine-exacte.
-    /// - `quota` → `rate_limit` : le provider dit « limité » — le texte
-    ///   d'erreur n'avait pas d'échéance lisible mais la fenêtre a un
-    ///   reset connu (ou au moins un backoff rate_limit borné). La
-    ///   livraison fautive conservée est re-enfilée pour que la
-    ///   reprise programmée rejoue réellement un tour.
+    /// - `quota` → `rate_limit` seulement si un reset exploitable est
+    ///   connu — même critère que `classify_turn_error`/`hold_error`
+    ///   (un limited sans resetsAt reste un quota bloqué, pas un
+    ///   backoff à l'aveugle). La livraison fautive conservée est
+    ///   re-enfilée pour que la reprise programmée rejoue un tour.
     /// - `rate_limit` → recalage seulement si l'échéance bouge :
     ///   retry_at ≈ reset + jitter (5-15 s), une tolérance de 2 min
     ///   évite de réarmer (et de réémettre une sysline) à l'identique
@@ -253,6 +253,13 @@ impl Session {
         };
         match e.kind.as_str() {
             "quota" => {
+                let now_unix = std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .map(|d| d.as_secs() as i64)
+                    .unwrap_or(0);
+                if self.rate_limit_reset_at(now_unix).is_none() {
+                    return;
+                }
                 self.requeue_failed_prompt();
                 self.hold_error("rate_limit", &e.message);
             }

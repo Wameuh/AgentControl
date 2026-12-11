@@ -1413,6 +1413,67 @@ async fn rate_limit_structured_seven_day_and_quota_conversion() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// Course ACP : le snapshot limited arrive APRÈS la classification
+/// `quota` du tour mais AVANT l'installation du hold — le
+/// réarmement de note_rate_limit est alors sans effet (error_held
+/// faux). hold_error doit réévaluer à l'installation : conversion +
+/// re-enfilement du prompt fautif.
+#[tokio::test]
+async fn rate_limit_structured_hold_install_reclassifies() {
+    let (s, dir) = tmp_session("rl-race");
+    // 1. Classification quota : aucun snapshot encore visible.
+    assert_eq!(
+        s.classify_turn_error("You've hit your usage limit"),
+        "quota"
+    );
+    // 2. Le rate_limit_event limited arrive entre-temps — la
+    //    conversion de note_rate_limit sort sans effet (pas de hold).
+    let now = prompt::unix_secs(std::time::SystemTime::now()) as u64;
+    let reset = now + 3600;
+    s.note_rate_limit(proto::RateLimitInfo {
+        status: "rejected".into(),
+        rate_limit_type: Some("five_hour".into()),
+        resets_at: Some(reset),
+        windows: vec![proto::RateLimitWindow {
+            name: "five_hour".into(),
+            status: "rejected".into(),
+            utilization: 1.0,
+            resets_at: Some(reset),
+        }],
+        ..Default::default()
+    });
+    // 3. Le drain installe le hold avec le kind quota classé — il
+    //    doit reclasser rate_limit, armer le timer ET re-enfiler la
+    //    livraison fautive conservée.
+    *s.last_failed_prompt.lock().unwrap() = Some(QueuedPrompt {
+        text: "continue".into(),
+        src: PromptSrc::UserJournaled,
+        peer: None,
+    });
+    s.hold_error("quota", "You've hit your usage limit");
+    let le = s.meta_snapshot().last_error.unwrap();
+    assert_eq!(le.kind, "rate_limit", "quota reclassé à l'install du hold");
+    let retry = le.retry_at.expect("retry_at set");
+    let d = retry - prompt::unix_secs(std::time::SystemTime::now());
+    assert!(
+        (3400..=3700).contains(&d),
+        "retry ~1h sur resetsAt, got {d}s"
+    );
+    assert!(s
+        .error_hold
+        .lock()
+        .unwrap()
+        .as_ref()
+        .unwrap()
+        .timer
+        .is_some());
+    assert_eq!(
+        s.prompt_queue.lock().unwrap().front().unwrap().text,
+        "continue"
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 /// Un premier snapshot Limited SANS reset peut être enrichi du
 /// resetsAt par l'event suivant : même classe (pas de transition,
 /// pas de sysline) mais l'échéance armée est recalée sur la valeur

@@ -1050,6 +1050,24 @@ impl Session {
     /// ré-armera si l'échec persiste. None = jamais de retry
     /// automatique (model/auth/other).
     pub(super) fn hold_error(&self, kind: &str, msg: &str) {
+        // Un `quota` texte peut être reclassé `rate_limit` à
+        // l'installation du hold : le snapshot limited a pu arriver
+        // entre la classification du tour et ce point (course ACP —
+        // notifications session/update et réponse prompt traitées en
+        // parallèle). Sans réévaluation la session resterait « quota
+        // épuisé » sans reprise alors que le resetsAt exact est connu.
+        // Le prompt fautif conservé est re-enfilé pour que la reprise
+        // programmée rejoue réellement un tour.
+        let kind = if kind == "quota"
+            && self
+                .rate_limit_reset_at(prompt::unix_secs(std::time::SystemTime::now()))
+                .is_some()
+        {
+            self.requeue_failed_prompt();
+            "rate_limit"
+        } else {
+            kind
+        };
         // Échéance annoncée par le provider : le `resetsAt` epoch de
         // l'instantané rate_limit (machine-exact, fenêtre 5 h/7 j)
         // prime sur le parsing du texte d'erreur (« resets 11:50am
