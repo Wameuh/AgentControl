@@ -379,6 +379,26 @@ ok((await pD.evaluate(() =>
   "I4 Ctrl+F depuis Backlog → recherche ouverte et focalisée, vue refermée");
 await pD.evaluate(() => document.getElementById("search-close")?.click());
 await sleep(300);
+// I5 : recherche ouverte PENDANT le diagramme — l'observer ignore les
+// ouvertures sous mapOpen ; à la fermeture du diagramme, applyView
+// réaffiche le panneau Backlog et doit fermer la recherche restée
+// ouverte (sinon search-wrap invisible mais focusable dessous).
+await pD.evaluate(() => document.getElementById("sv-backlog")?.click());
+await sleep(700);
+await pD.evaluate(() => document.getElementById("sv-map")?.click());
+await sleep(700);
+await pD.keyboard.down("Control");
+await pD.keyboard.press("f");
+await pD.keyboard.up("Control");
+await sleep(400);
+await pD.evaluate(() => document.getElementById("map-close")?.click());
+await sleep(500);
+ok((await pD.evaluate(() =>
+  document.getElementById("backlog-view")?.hidden === false &&
+  document.getElementById("search-wrap")?.hidden === true)) === true,
+  "I5 Ctrl+F sous le diagramme puis fermeture → Backlog réaffiché, recherche refermée");
+await pD.evaluate(() => document.getElementById("sv-agents")?.click());
+await sleep(300);
 
 // ---------- J : panneau fichiers overlay vs vues plein #chat (narrow) ----------
 // Fenêtre ~860 px : sidebar 250 + dispo ~610 < CHAT_MIN_W+FP_MIN_W →

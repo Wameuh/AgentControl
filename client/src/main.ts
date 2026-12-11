@@ -302,7 +302,7 @@ sidebar.bind(conns, groups, newSess, chat, settings, connView, comps, map, logsP
 // recherche n'a pas de close() dans closeChatOverlays — on la ferme
 // explicitement pour qu'elle ne réapparaisse pas sous le panneau ;
 // le panneau fichiers en mode overlay (.fp-overlay, z 30 > 25) est
-// fermé aussi — sinon il reste ouvert mais invisible dessous.
+// fermé aussi — sinon il recouvrirait la vue au premier plan.
 sidebar.onOpenView = () => {
   search.close();
   files.closeOverlay();

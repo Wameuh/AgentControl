@@ -1004,9 +1004,9 @@ export class FileExplorer {
 
   /** Panneau flottant (.fp-overlay — fenêtre trop étroite pour docker)
    *  ouvert : à fermer quand un panneau plein #chat (Dépôts/Backlog)
-   *  prend la zone, sinon il reste ouvert mais entièrement recouvert
-   *  (z 30 > 25) et focusable à la tabulation. Le mode docké n'est pas
-   *  concerné : il occupe sa colonne à droite, hors #chat. */
+   *  prend la zone — son z-index 30 le garde au premier plan, il
+   *  recouvrirait la vue demandée. Le mode docké n'est pas concerné :
+   *  il occupe sa colonne à droite, hors #chat. */
   closeOverlay() {
     const p = $("file-panel");
     if (!p.hidden && p.classList.contains("fp-overlay")) {

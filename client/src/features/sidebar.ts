@@ -679,6 +679,12 @@ export class Sidebar {
     const backlogOpen = desk && v === "backlog" && !m;
     $("repos-view").hidden = !reposOpen;
     $("backlog-view").hidden = !backlogOpen;
+    // Un panneau latéral (ré)affiché alors qu'un overlay/search-wrap est
+    // resté ouvert pendant mapOpen (l'observer ignore alors les
+    // ouvertures) → onOpenView les ferme : deux surfaces visibles sous
+    // #chat ne peuvent coexister. Idempotent — setView appelle déjà le
+    // même hook avant applyView.
+    if (reposOpen || backlogOpen) this.onOpenView?.();
     $("chat").classList.toggle("sideview-open", reposOpen || backlogOpen);
     this.setSideInert(reposOpen || backlogOpen);
     // Le focus va au panneau (tabindex=-1, sans scroll) — comme les
