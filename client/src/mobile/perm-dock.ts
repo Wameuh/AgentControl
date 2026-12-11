@@ -6,7 +6,6 @@
 // ---------------------------------------------------------------------------
 
 import { $, esc } from "../core/dom";
-import { isAndroid } from "../core/chrome";
 import { app } from "../core/state";
 import { t } from "../i18n";
 import { icon } from "../ui/icons";
@@ -34,7 +33,6 @@ function setDockH(d: HTMLElement) {
 }
 
 export function initPermDock(jump: JumpFn) {
-  if (!isAndroid()) return;
   jumpToSeq = jump;
   // Les cartes perm vivent dans #events et passent .done à la résolution —
   // observer enfants + changements de classe, regroupés par rAF.
@@ -63,15 +61,23 @@ function sync() {
   const cards = pendingCards();
   // Le dock est la surface actionnable : les cartes permission du fil
   // se réduisent à un rappel tant qu'il est affiché — jamais deux
-  // copies de la même demande avec deux ordres. (Les cartes question
-  // gardent leur formulaire : pas de .perm-opts/.perm-reminder.)
+  // copies de la même demande avec deux ordres. (Seules les questions
+  // à formulaire structuré .q-form, hors de portée du dock, gardent
+  // leur formulaire complet dans le fil.)
   const willShow = cards.length > 0 || app.current?.state === "waiting_input";
+  // Une carte peut être repliée (.pd-owned) quand le dock la prend en
+  // charge : permissions toujours ; questions seulement si le dock sait
+  // y répondre (saisie libre simple — le formulaire structuré .q-form
+  // reste dans le fil, le dock n'affiche alors qu'un bouton « Afficher »).
+  const dockable = (c: HTMLElement) =>
+    !c.classList.contains("question") ||
+    (!!c.querySelector(".q-input") && !c.querySelector(".q-form"));
   for (const c of $("events").querySelectorAll<HTMLElement>(
-    ".ev.perm[data-req]:not(.done):not(.question)")) {
-    c.classList.toggle("pd-owned", willShow);
+    ".ev.perm[data-req]:not(.done)")) {
+    c.classList.toggle("pd-owned", willShow && dockable(c));
   }
   for (const c of $("events").querySelectorAll<HTMLElement>(".ev.perm.pd-owned")) {
-    if (!willShow || c.classList.contains("done") || c.classList.contains("question"))
+    if (!willShow || c.classList.contains("done") || !dockable(c))
       c.classList.remove("pd-owned");
   }
   if (!cards.length) {

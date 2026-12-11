@@ -707,7 +707,8 @@ initHomeShell(conns);
 initInbox(sidebar);
 initGestures(sidebar);
 initMapGestures();
-// Dock de permission (S3) + composer pilule (C1) — no-ops hors Android.
+// Dock de permission (S3) — toutes plateformes (#483) ; composer pilule
+// (C1) — no-op hors Android.
 initPermDock((seq) => chat.jumpToSeq(seq));
 initComposerMobile(composer);
 // Paramètres en liste → sous-écrans (Y4) — no-op hors Android.

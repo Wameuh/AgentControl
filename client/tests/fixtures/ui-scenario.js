@@ -402,7 +402,8 @@
       E({ type: "agent_text", text: "J'ai découpé la frame `model_costs` en pages de 32 Ko. Je lance les tests du démon." }),
       E({ type: "tool_call", call_id: "w3", title: "Run cargo test -p agentcontrol-daemon", status: "running", excerpt: "" }),
       st("waiting_input"),
-      E({ type: "permission_request", request_id: "p1", title: "Autoriser l'exécution de cargo test -p agentcontrol-daemon ?",
+      E({ type: "permission_request", request_id: "p1", call_id: "w3",
+        title: "Autoriser l'exécution de cargo test -p agentcontrol-daemon ?",
         options: perm }),
       E({ type: "usage_update", used: 212000, size: 262000 }),
     ];

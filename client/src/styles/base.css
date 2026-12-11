@@ -118,7 +118,10 @@ body {
      par la règle groupée plus bas. */
   --link: color-mix(in srgb, var(--accent) 60%, var(--ink));
   --msg-user-link: var(--link);
-  --on-accent: #f5f1e4;
+  /* Texte sur bloc --accent plein : les accents clairs sont tous sombres
+     (≥ ~0,15 de luminance) — il faut un quasi-blanc pour rester ≥4,5:1
+     (le crème #f5f1e4 du sombre ne monte qu'à ~4,2 sur le sable clair). */
+  --on-accent: #fffef8;
 }
 :root.light ::-webkit-scrollbar-thumb { background: rgba(var(--tint-rgb), .2); }
 :root.light button { background: rgba(var(--tint-rgb), .05); }
