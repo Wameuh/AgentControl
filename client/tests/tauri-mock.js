@@ -344,6 +344,12 @@
           return p.then(() => null);
         case "pair_attempt": return p.then(() => "SHA256:DemoFingerprintOfPairedKey");
         case "check_update": return p.then(() => { throw new Error("offline"); });
+        // Statistiques du process client (statusbar #sb-stats) — sans
+        // cette entrée le invoke tombait sur le default null → « — »
+        // figé dans les captures (m-47).
+        case "sys_stats": return p.then(() => ({
+          rss_mb: 182, cpu: 1.4, rx_bps: 2048, tx_bps: 640,
+        }));
         case "other_instances": return p.then(() => []);
         case "ensure_daemon": case "save_connection": case "update_client":
           return p.then(() => null);

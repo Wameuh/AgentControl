@@ -5,6 +5,21 @@
   background: var(--glass); backdrop-filter: blur(14px);
   border-left: 1px solid var(--line);
 }
+/* Mode « overlay » (#485) : fenêtre trop étroite pour docker le panneau
+   ET garantir une largeur de fil utilisable — le dock comprimerait le
+   composer sous le seuil d'usage (constantes CHAT_MIN_W/FP_MIN_W dans
+   features/files.ts). Le panneau devient flottant au-dessus du chat,
+   ancré à droite de #app-body ; la sidebar reste visible et le panneau
+   garde sa poignée de redimensionnement. La bascule est faite par le
+   JS (syncFilePanelLayout) — jamais sur Android (panneau déjà plein
+   écran via styles/mobile/files.css). */
+#file-panel.fp-overlay {
+  position: absolute; top: 0; right: 0; bottom: 0; z-index: 30;
+  /* 100 % = largeur de #app-body (son containing block) — le panneau
+     ne déborde jamais sur la sidebar. */
+  width: min(620px, 100%); max-width: none;
+  box-shadow: -14px 0 34px rgba(0, 0, 0, .45);
+}
 #file-head {
   display: flex; align-items: center; gap: 8px; padding: 9px 12px;
   border-bottom: 1px solid var(--line);
@@ -26,6 +41,14 @@
   overflow-x: auto; scrollbar-width: none;
 }
 #fv-bar::-webkit-scrollbar { display: none; }
+/* Barre du viewer : quand le contenu déborde à droite (panneau étroit),
+   la scrollbar étant masquée il n'y a aucun indice — fondu sur le bord
+   droit tant qu'il reste du contenu à révéler (m-45). Posé/retiré par
+   syncFvBarFade (features/files.ts). */
+#fv-bar.fv-more {
+  -webkit-mask-image: linear-gradient(to right, #000 calc(100% - 28px), transparent);
+  mask-image: linear-gradient(to right, #000 calc(100% - 28px), transparent);
+}
 #fv-back, #fv-name { display: none; }
 /* Titre du viewer : nom de fichier (Android) au-dessus du chemin
    complet — #fv-path tronque à GAUCHE (direction: rtl + ellipsis),

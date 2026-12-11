@@ -1,5 +1,8 @@
 #app { position: relative; z-index: 1; display: flex; flex-direction: column; height: 100%; }
-#app-body { flex: 1; display: flex; min-height: 0; }
+/* relative : containing block du panneau fichiers en mode overlay
+   (.fp-overlay, fichiers.css) — le float s'ancre sous la titlebar et
+   au-dessus du statusbar, sans jamais toucher ni l'un ni l'autre. */
+#app-body { flex: 1; display: flex; min-height: 0; position: relative; }
 
 
 /* Hauteur totale de la titlebar — référence unique pour tout ce qui doit
