@@ -1,7 +1,7 @@
 // ---------------------------------------------------------------------------
-// Menu « Application » mobile : entrées du ⋮ de la titlebar — partagées
-// entre ce ⋮ (hors session) et la section Application de la feuille
-// Session (en session, titlebar masquée sous m-in-session).
+// Menu « Application » mobile : entrées du ⋮ de la titlebar (accueil).
+// Le diagramme n'y figure pas : c'est déjà un onglet de la barre basse
+// (#side-view, visible en m-home) — le répéter était redondant (m-36).
 // ---------------------------------------------------------------------------
 
 import { $ } from "../core/dom";
@@ -16,7 +16,6 @@ export function appMenuItems(
   openUpdates: () => void,
 ): SheetItem[] {
   const items: SheetItem[] = [
-    { icon: "map", label: t("map_title"), fn: () => $("tb-map").click() },
     { icon: "scroll", label: t("logs"), fn: () => $("tb-logs").click() },
   ];
   if (statsCapable())
