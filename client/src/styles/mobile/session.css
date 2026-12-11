@@ -224,7 +224,10 @@ body.android #m-sbar-stop .ic { width: 15px; height: 15px; }
    interne, « Fermer » et le dégradé #ss-fade restent fixés au bas —
    avant, tout le dialog scrollait et la fin de la feuille (section
    ACTIONS incluse) tombait sous la ligne de flottaison sans indice. */
-body.android #dlg-session {
+/* Scopé à [open] : un display d'auteur sur <dialog> écraserait la règle
+   UA `dialog:not([open]) { display:none }` et laisserait la feuille
+   fermée rendue dans le DOM (focusable, fantôme possible). */
+body.android #dlg-session[open] {
   display: flex; flex-direction: column; overflow: hidden;
 }
 body.android #dlg-session form {

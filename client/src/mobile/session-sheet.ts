@@ -187,7 +187,7 @@ function renderOpts() {
   }
 }
 
-// ── Actions : grille 4 colonnes + ligne danger ───────────────────────────
+// ── Actions : grille adaptative + ligne danger ───────────────────────────
 
 /** Mêmes entrées et mêmes conditions que l'ancien menu ⋮ du chat. */
 function actionItems(s: SessionMeta): SheetItem[] {
