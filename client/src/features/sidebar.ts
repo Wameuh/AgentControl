@@ -497,6 +497,13 @@ export class Sidebar {
     } else {
       this.renderList();
     }
+    // Desktop : la sidebar reste le navigateur de sessions même quand
+    // le panneau plein #chat montre Dépôts/Backlog — la liste doit
+    // suivre les données (sinon figée, voire vide au boot avec une vue
+    // persistée : le premier refresh ne rendait que la vue active).
+    // Le filtre partagé s'applique aux deux : taper filtre les PR du
+    // panneau ET les sessions du navigateur.
+    if (!isAndroid() && v !== "agents") this.renderList();
   }
 
   /** Bascule agents ↔ repos ↔ backlog (persistée). Passer en repos
