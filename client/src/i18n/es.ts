@@ -933,6 +933,7 @@ export const es: Record<Key, string> = {
   tool_run: "+{n} herramientas",
   tool_st_pending: "pendiente", tool_st_running: "en curso",
   tool_st_done: "hecho", tool_st_failed: "falló",
+  tool_st_wait_perm: "autorización pendiente",
   msg_copy: "Copiar mensaje",
   term_key_esc: "Esc",
   term_key_ctrl: "Ctrl",

@@ -144,6 +144,13 @@ export class EventRenderer {
    *  un second clic avant la résolution renverrait un doublon. Vidé en
    *  finally à chaque respond ; swapé avec le reste de l'état de rendu. */
   pending = new Set<string>();
+  /** Permissions en attente, indexées par call_id d'outil : le bloc
+   *  outil affiche « autorisation requise » au lieu de « en cours »
+   *  tant que la demande n'est pas résolue (m-1). `permCall` garde le
+   *  call_id par request_id pour lever l'état au *_resolved ; les deux
+   *  sont swapés avec le reste de l'état de rendu par conversation. */
+  toolWait = new Map<string, Set<string>>();
+  permCall = new Map<string, string>();
   // Updates reçues avant leur bloc tool_call (bloc dans une page
   // d'historique pas encore chargée) — flushées quand le bloc est rendu.
   pendingToolUpdates = new Map<string, AcEvent[]>();
@@ -309,6 +316,7 @@ export class EventRenderer {
         const d = mkEv("resolved", ev.seq);
         const rid = ev.request_id as string;
         this.answered.add(rid);
+        this.clearToolWait(rid);
         const raw = ev.outcome ?? ev.answer;
         d.innerHTML = `${icon("check")} ${esc(t("resolved") + formatResolved(raw))}`;
         const card = $("events").querySelector(`[data-req="${rid}"]`);
@@ -593,11 +601,59 @@ export class EventRenderer {
     // tool_call_update terminal ne viendra — ne jamais ré-animer.
     const orphan =
       this.toolBoundarySeq > 0 && stSeq > 0 && stSeq < this.toolBoundarySeq;
+    // Permission pendante sur ce call : l'outil n'est pas « en cours »,
+    // il attend une décision — pas d'animation, badge dédié (m-1).
+    const waiting =
+      !!d.dataset.callId && !!this.toolWait.get(d.dataset.callId)?.size;
     d.querySelector(".tool-head")?.classList.toggle(
       "tool-active",
       !!st && TOOL_ACTIVE.has(st) && app.alive && !orphan &&
-        !this.toolActivitySuspended,
+        !this.toolActivitySuspended && !waiting,
     );
+    this.syncToolWaitBadge(d, waiting);
+  }
+
+  /// Badge « autorisation requise » tant qu'une permission est pendante
+  /// sur ce call ; sinon restaure le badge du dernier statut ACP connu.
+  private syncToolWaitBadge(d: HTMLElement, waiting: boolean) {
+    const badge = d.querySelector<HTMLElement>(".tool-head .badge");
+    if (!badge) return;
+    const st = d.dataset.toolStatus ?? "";
+    if (waiting) {
+      if (!badge.classList.contains("st-waitperm")) {
+        badge.textContent = t("tool_st_wait_perm");
+        badge.className = "badge st-waitperm";
+      }
+    } else if (badge.classList.contains("st-waitperm") && st) {
+      badge.textContent = toolStatusLabel(st);
+      badge.className = `badge st-${st}`;
+    }
+  }
+
+  /// permission_request avec call_id : mémorise le lien et repeint le
+  /// bloc outil si déjà rendu. Appelé au rendu de la carte — les events
+  /// déjà résolus (answered) ne re-posent pas l'attente.
+  private markToolWait(callId: string, rid: string) {
+    this.permCall.set(rid, callId);
+    let s = this.toolWait.get(callId);
+    if (!s) this.toolWait.set(callId, (s = new Set()));
+    s.add(rid);
+    const blk = this.toolBlocks.get(callId);
+    if (blk) this.syncToolHead(blk);
+  }
+
+  /// *_resolved : retire la demande de l'attente de l'outil et repeint.
+  private clearToolWait(rid: string) {
+    const cid = this.permCall.get(rid);
+    if (!cid) return;
+    this.permCall.delete(rid);
+    const s = this.toolWait.get(cid);
+    if (s) {
+      s.delete(rid);
+      if (!s.size) this.toolWait.delete(cid);
+    }
+    const blk = this.toolBlocks.get(cid);
+    if (blk) this.syncToolHead(blk);
   }
 
   private renderToolCall(ev: AcEvent): HTMLElement {
@@ -876,6 +932,11 @@ export class EventRenderer {
     // une fois (principale), quel que soit l'ordre du agent.
     const sorted = sortPermOptions(opts);
     const primaryIdx = permPrimaryIndex(sorted);
+    // Lien vers le tool call (m-1) : le bloc outil passe en
+    // « autorisation requise » tant que la demande est pendante.
+    const callId = ev.call_id as string | undefined;
+    const rid = ev.request_id as string;
+    if (callId && !this.answered.has(rid)) this.markToolWait(callId, rid);
     d.innerHTML =
       `<div class="perm-title">${icon("lock")} ${esc(ev.title as string)}` +
       (kind ? ` <span class="perm-kind">${esc(kind)}</span>` : "") +
@@ -930,7 +991,8 @@ export class EventRenderer {
         <input class="q-input" placeholder='${t("answer_ph")}' />
         <button class="btn-allow">${t("answer_btn")}</button>
         <button class="btn-reject">${t("ignore_btn")}</button>
-      </div>`;
+      </div>
+      <div class="perm-reminder">${esc(t("perm_dock_remind"))}</div>`;
     const input = d.querySelector<HTMLInputElement>(".q-input")!;
     const answer = (val: string | null, btn: HTMLElement) =>
       this.respondCard(ev.request_id as string, d, btn, {

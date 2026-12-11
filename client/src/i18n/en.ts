@@ -931,6 +931,7 @@ export const en = {
   tool_run: "+{n} tools",
   tool_st_pending: "pending", tool_st_running: "running",
   tool_st_done: "done", tool_st_failed: "failed",
+  tool_st_wait_perm: "approval needed",
   msg_copy: "Copy message",
   term_key_esc: "Esc",
   term_key_ctrl: "Ctrl",

@@ -71,6 +71,10 @@ interface ConvCache {
   pendingToolUpdates: Map<string, AcEvent[]>;
   answered: Set<string>;
   pending: Set<string>;
+  /** Attentes d'autorisation des outils (call_id → rids, rid → call_id)
+   *  — vit avec le fragment comme toolBlocks. */
+  toolWait: Map<string, Set<string>>;
+  permCall: Map<string, string>;
   lastText: { thought: boolean; norm: string; el: HTMLElement } | null;
   userMsgs: number;
   headSeen: boolean;
@@ -360,6 +364,8 @@ export class ChatView {
     this.renderer.pendingToolUpdates = new Map();
     this.renderer.answered = new Set();
     this.renderer.pending = new Set();
+    this.renderer.toolWait = new Map();
+    this.renderer.permCall = new Map();
     this.renderer.lastText = null;
     this.renderer.userMsgs = 0;
     this.renderer.headSeen = false;
@@ -420,6 +426,8 @@ export class ChatView {
       pendingToolUpdates: this.renderer.pendingToolUpdates,
       answered: this.renderer.answered,
       pending: this.renderer.pending,
+      toolWait: this.renderer.toolWait,
+      permCall: this.renderer.permCall,
       lastText: this.renderer.lastText,
       userMsgs: this.renderer.userMsgs,
       headSeen: this.renderer.headSeen,
@@ -460,6 +468,8 @@ export class ChatView {
     this.eventsEl.appendChild(c.frag);
     this.renderer.toolBlocks = c.toolBlocks;
     this.renderer.toolBoundarySeq = c.toolBoundarySeq;
+    this.renderer.toolWait = c.toolWait;
+    this.renderer.permCall = c.permCall;
     // Vue ancrée restaurée : la fenêtre peut ignorer la frontière de
     // cycle — tool-active reste suspendu jusqu'au retour au présent.
     this.renderer.setToolSuspended(c.hasMoreNewer);

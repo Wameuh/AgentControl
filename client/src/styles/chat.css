@@ -385,7 +385,7 @@ body:not(.android) #chat-more { display: inline-flex; }
    droite DE LA COLONNE, plus au bord de la fenêtre (fini les ~600 px
    de vide en grand écran). Les panneaux du fil (file, épinglés,
    étapes) suivent la colonne ; le terminal reste pleine largeur. */
-#events, #queue-bar, #queue-panel, #pins-panel, #steps-panel, #composer {
+#events, #queue-bar, #queue-panel, #pins-panel, #steps-panel, #perm-dock, #composer {
   /* width:100% requis : sans taille transverse définie, les marges
      auto absorbent tout l'espace libre et l'item se shrink-wrappe
      (fit-content) au lieu de s'étirer puis se centrer.
@@ -747,11 +747,21 @@ img.md-img {
   background: var(--accent); border-color: var(--accent);
   filter: brightness(1.1);
 }
-/* Rappel quand le dock mobile porte la demande : la carte du fil ne
+/* Thème clair : `:root.light button` (base.css, spécificité 0,2,1) repose
+   un fond teinté sur TOUS les boutons — il battait .perm-primary (0,2,0)
+   et rendait « Autoriser une fois » blanc-sur-beige (~1,3:1). Même
+   rattrapage que settings.css : la primaire pleine accent est reposée
+   ici avec une spécificité supérieure. */
+:root .perm-opts .perm-primary {
+  background: var(--accent); border-color: var(--accent);
+  color: var(--on-accent);
+}
+/* Rappel quand le dock porte la demande : la carte du fil ne
    montre plus que le titre + cette ligne (.pd-owned posé par
-   perm-dock.ts, Android uniquement). */
+   perm-dock.ts dès qu'une demande est en attente). */
 .perm-reminder { display: none; flex-basis: 100%; color: var(--dim); font-size: 12.5px; }
-.perm.pd-owned .perm-detail, .perm.pd-owned .perm-opts { display: none; }
+.perm.pd-owned .perm-detail, .perm.pd-owned .perm-opts,
+.perm.pd-owned .q-row, .perm.pd-owned .q-form { display: none; }
 .perm.pd-owned .perm-reminder { display: block; }
 .perm.done { opacity: .5; pointer-events: none; }
 /* Envoi du respond en vol : posé AVANT le roundtrip RPC — filet accent,
@@ -791,6 +801,104 @@ img.md-img {
 .q-free { flex: none; width: 100%; box-sizing: border-box; }
 .q-actions { flex-basis: auto; }
 .perm-plan { max-height: 320px; font-size: 13px; }
+
+/* ── Dock de demande (S3) : la permission/question en attente vit dans
+     une carte flottante au-dessus du composer — toutes plateformes
+     (#483 : sur desktop la demande pouvait sortir de l'écran sans
+     rappel, M-8). Bord plein teinté rouge : la carte réclame une
+     décision. Les boutons délèguent aux vrais boutons de la carte
+     dans le fil (perm-dock.ts). Largeur = colonne de lecture via la
+     règle groupée plus haut. ── */
+#perm-dock { display: none; }
+#perm-dock:not([hidden]) {
+  display: block; flex: none; margin-top: 8px;
+  border: 1px solid color-mix(in srgb, var(--red) 45%, var(--line));
+  border-radius: 14px; background: var(--panel-solid);
+  box-shadow: 0 10px 28px rgba(0, 0, 0, .3);
+  animation: sheet-up .2s ease-out;
+}
+#perm-dock .pd-card { padding: 10px 12px 12px; }
+/* Envoi du respond en vol (carte .pending) : le dock reflète l'état —
+   boutons désactivés, carte estompée. */
+#perm-dock .pd-card.pending { opacity: .7; }
+#perm-dock .pd-head { display: flex; align-items: center; gap: 8px; min-height: 40px; }
+#perm-dock .pd-head > .ic { width: 16px; height: 16px; color: var(--red); }
+#perm-dock .pd-question .pd-head > .ic { color: var(--accent); }
+#perm-dock .pd-title {
+  flex: 1; min-width: 0; font-size: 14.5px; font-weight: 500; color: var(--ink);
+  cursor: pointer;
+  /* Deux lignes max : le titre n'est plus tronqué à une ligne (G12)
+     tout en bornant la hauteur du dock. */
+  display: -webkit-box; -webkit-line-clamp: 2; -webkit-box-orient: vertical;
+  overflow: hidden;
+}
+#perm-dock .pd-kind {
+  flex: none; font-size: 12px; color: var(--dim); padding: 2px 8px;
+  border: 1px solid var(--line); border-radius: 999px;
+}
+#perm-dock .pd-nav { display: flex; align-items: center; gap: 2px; flex: none; }
+#perm-dock .pd-count { font-size: 12px; color: var(--dim); min-width: 30px; text-align: center; }
+#perm-dock .pd-arrow {
+  min-width: 44px; min-height: 44px; padding: 8px; border-radius: 10px;
+  color: var(--dim); display: inline-flex; align-items: center; justify-content: center;
+}
+#perm-dock .pd-arrow .ic { width: 16px; height: 16px; }
+#perm-dock .pd-arrow .pd-rot { transform: rotate(90deg); }
+#perm-dock .pd-arrow:last-child .ic { transform: rotate(-90deg); }
+#perm-dock .pd-detail { margin: 2px 0 6px; }
+#perm-dock .pd-detail summary {
+  font-size: 12.5px; color: var(--dim); cursor: pointer;
+  overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
+}
+#perm-dock .pd-detail pre {
+  font-size: 12px; max-height: 140px; overflow: auto; margin: 6px 0 0;
+  padding: 8px; border-radius: 8px; background: rgba(var(--tint-rgb), .05);
+  white-space: pre-wrap; word-break: break-word;
+}
+#perm-dock .pd-opts {
+  display: grid; grid-template-columns: 1fr 1fr 1.45fr; gap: 10px; margin-top: 10px;
+}
+#perm-dock .pd-opts button {
+  min-height: 44px; border-radius: 12px; font-size: 14.5px;
+  border: 1px solid var(--line); color: var(--ink);
+  /* Libellés longs (« Toujours autoriser ») : retour à la ligne explicite
+     + respiration — le bouton ne doit pas coller à son voisin (m-33). */
+  padding: 8px 10px; line-height: 1.25; text-align: center;
+}
+#perm-dock .pd-opts .btn-reject { color: var(--red); }
+#perm-dock .pd-opts .pd-primary {
+  background: var(--accent); border-color: var(--accent);
+  color: var(--on-accent); font-weight: 500;
+}
+#perm-dock .pd-qrow { display: flex; gap: 10px; margin-top: 10px; }
+#perm-dock .pd-qrow input {
+  flex: 1; min-width: 0; min-height: 44px; font-size: 16px;
+  border: 1px solid var(--line); border-radius: 12px; padding: 8px 12px;
+  background: rgba(var(--tint-rgb), .05); color: var(--ink);
+}
+#perm-dock .pd-qrow button {
+  flex: none; min-height: 44px; border-radius: 12px; font-size: 14.5px;
+  border: 1px solid var(--line); color: var(--ink); padding: 8px 14px;
+}
+#perm-dock .pd-qrow .btn-reject { color: var(--red); }
+#perm-dock .pd-qrow .pd-primary {
+  background: var(--accent); border-color: var(--accent);
+  color: var(--on-accent); font-weight: 500;
+}
+/* Demande hors DOM (paginée plus haut) : ligne discrète + bouton Show. */
+#perm-dock .pd-off {
+  display: flex; align-items: center; gap: 8px;
+  min-height: 48px; padding: 8px 10px;
+}
+#perm-dock .pd-off > .ic { width: 15px; height: 15px; color: var(--red); flex: none; }
+#perm-dock .pd-off span {
+  flex: 1; min-width: 0; font-size: 13.5px; color: var(--ink);
+  overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
+}
+#perm-dock .pd-off .pd-show {
+  flex: none; min-height: 44px; padding: 6px 16px; border-radius: 12px;
+  border: 1px solid var(--line-strong); color: var(--ink); font-size: 14px;
+}
 
 /* Composer */
 #composer {
@@ -1024,6 +1132,9 @@ select option { background: var(--panel-solid); color: var(--ink); }
 .badge.warn, .badge.st-interrupted { color: var(--gold); border-color: rgba(224, 201, 150, .4); }
 .badge.st-asleep { color: var(--violet); border-color: rgba(196, 169, 220, .45); }
 .badge.st-failed, .badge.st-dead, .badge.st-error { color: var(--err); border-color: rgba(232, 148, 134, .45); cursor: pointer; }
+/* Outil bloqué sur une permission en attente (m-1) : teinte or —
+   « en cours » ne dit pas que l'agent attend une décision. */
+.badge.st-waitperm { color: var(--gold); border-color: rgba(224, 201, 150, .45); }
 /* Pastille « Sans confirmation » (Bypass Permissions) : icône + texte ;
    le texte ellipsise avant que la pastille ne doive disparaître, et le
    media 1100 px la réduit à l'icône seule (info-bulle conservée). */
