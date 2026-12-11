@@ -49,7 +49,7 @@
    starting/degraded (transitoire ou à regarder), plein sinon. */
 .comp-dot { width: 10px; height: 10px; border-radius: 50%; flex: none;
   background: var(--st-dead); }
-.comp-dot.cst-running { background: var(--st-busy); }
+.comp-dot.cst-running { background: var(--sage); }
 /* tool : `installed` ≈ présent (sauge), `absent` = observation grise. */
 .comp-dot.cst-installed { background: var(--sage); }
 .comp-dot.cst-absent { background: var(--st-dead); opacity: .55; }

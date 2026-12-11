@@ -40,7 +40,7 @@ body.android #map-svg { touch-action: none; }
    rester sous e-know dans le fichier pour garder la priorité. */
 #map-svg .e.st-absent { stroke-dasharray: 2 5; opacity: .4; }
 #map-svg .e.st-failed { stroke: var(--err); opacity: .65; }
-#map-svg .e.st-degraded { stroke: var(--warn); }
+#map-svg .e.st-degraded { stroke: var(--st-att); }
 #map-svg .e.st-dead, #map-svg .e.st-interrupted, #map-svg .e.st-asleep {
   opacity: .4;
 }

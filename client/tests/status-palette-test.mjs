@@ -42,7 +42,9 @@ const darkVars = varsOf(darkBlock);
 const lightVars = varsOf(lightBlock);
 
 function resolve(vars, name, seen = new Set()) {
-  let v = vars.get(name);
+  // :root.light hérite de :root — une var absente du bloc clair
+  // retombe sur la valeur dark (ex. --ok n'est définie qu'en :root).
+  let v = vars.get(name) ?? darkVars.get(name);
   if (v === undefined) throw new Error(`var ${name} absente`);
   while (v.startsWith("var(")) {
     const inner = v.slice(4, -1);
@@ -67,6 +69,12 @@ const STATES = [
   "st-compact",  // compacting
   "st-dead",     // dead · interrupted · gone
 ];
+
+// Séries du graphe backlog (features/backlog.ts drawMetrics) — elles
+// doivent rester disjointes ET insensibles à l'accent utilisateur :
+// aucune ne passe par --accent/--warn (devient --violet sous l'accent
+// violet → collision wip/working, revue #556).
+const CHART = ["st-wait", "st-busy", "ok", "st-compact"];
 
 function hexOf(vars, name) {
   const v = resolve(vars, `--${name}`);
@@ -151,30 +159,35 @@ const ok = (c, n) => {
 const SEUIL_DE = 15;   // deltaE2000 — en dessous, deux teintes se confondent
 const SEUIL_CR = 4.5;  // WCAG AA pour texte normal
 
-for (const [theme, vars] of [["dark", darkVars], ["light", lightVars]]) {
-  console.log(`palette --st-* (${theme})`);
-  const cols = Object.fromEntries(STATES.map((s) => [s, hexOf(vars, s)]));
+function checkPalette(vars, names, label) {
+  const cols = Object.fromEntries(names.map((s) => [s, hexOf(vars, s)]));
   const bg = hexOf(vars, "bg");
 
-  // Toutes les paires d'états : le pire couple pilote le seuil.
+  // Toutes les paires : le pire couple pilote le seuil.
   let minPair = Infinity, minName = "";
-  for (let i = 0; i < STATES.length; i++) {
-    for (let j = i + 1; j < STATES.length; j++) {
-      const de = deltaE2000(lab(cols[STATES[i]]), lab(cols[STATES[j]]));
+  for (let i = 0; i < names.length; i++) {
+    for (let j = i + 1; j < names.length; j++) {
+      const de = deltaE2000(lab(cols[names[i]]), lab(cols[names[j]]));
       if (de < minPair) {
         minPair = de;
-        minName = `${STATES[i]} ↔ ${STATES[j]}`;
+        minName = `${names[i]} ↔ ${names[j]}`;
       }
     }
   }
   console.log(`  min deltaE2000 = ${minPair.toFixed(1)} (${minName})`);
-  ok(minPair >= SEUIL_DE, `deltaE2000 min ≥ ${SEUIL_DE} —worst: ${minName}`);
+  ok(minPair >= SEUIL_DE, `${label} deltaE2000 min ≥ ${SEUIL_DE} — worst: ${minName}`);
 
-  for (const s of STATES) {
+  for (const s of names) {
     const cr = contrast(cols[s], bg);
     console.log(`  --${s} #${cols[s].map((c) => c.toString(16).padStart(2, "0")).join("")} contraste ${cr.toFixed(2)}:1`);
-    ok(cr >= SEUIL_CR, `--${s} contraste ≥ ${SEUIL_CR}:1 sur --bg (${cr.toFixed(2)})`);
+    ok(cr >= SEUIL_CR, `${label} --${s} contraste ≥ ${SEUIL_CR}:1 sur --bg (${cr.toFixed(2)})`);
   }
+}
+
+for (const [theme, vars] of [["dark", darkVars], ["light", lightVars]]) {
+  console.log(`palette (${theme})`);
+  checkPalette(vars, STATES, "états");
+  checkPalette(vars, CHART, "séries backlog");
 }
 
 if (fails) {

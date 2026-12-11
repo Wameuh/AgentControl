@@ -674,11 +674,19 @@ export class MapView {
       const k = c.kind in KIND_ICON ? c.kind : "tool";
       const w = chipW.get(c.name)!;
       const label = trunc(c.name, 17);
+      // État localisé (comp_st_*) plutôt que la valeur brute du
+      // proto — info-bulle identique au panneau Composants. Un état
+      // absent ou inconnu (compCls replie sur « stopped » pour la
+      // classe) n'est PAS traduit comme un état réel : on montre la
+      // valeur brute, ou « ? » si le démon n'en fournit pas.
+      const rawSt = c.status?.state;
+      const stLabel =
+        rawSt && COMP_STATES.has(rawSt)
+          ? t(`comp_st_${rawSt}` as Key)
+          : (rawSt ?? "?");
       const tip = [
         c.name,
-        // État localisé (comp_st_*) plutôt que la valeur brute du
-        // proto — info-bulle identique au panneau Composants.
-        `${c.kind} · ${t(`comp_st_${st}` as Key)}`,
+        `${c.kind} · ${stLabel}`,
         c.status?.version ?? "",
         c.status?.version_outdated
           ? `⚠ ${t("comp_outdated", { v: c.status.version_min ?? "?" })}`

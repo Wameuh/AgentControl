@@ -1139,7 +1139,7 @@ select option { background: var(--panel-solid); color: var(--ink); }
 /* Outil bloqué sur une permission en attente (m-1) : même teinte
    « attention » que waiting_input — une décision est due. */
 .badge.st-waitperm { color: var(--st-att); border-color: color-mix(in srgb, var(--st-att) 45%, transparent); }
-/* Pastille « Sans confirmation » (Bypass Permissions) : icône + texte ;
+/* Pastille « Bypass actif » (Bypass Permissions) : icône + texte ;
    le texte ellipsise avant que la pastille ne doive disparaître, et le
    media 1100 px la réduit à l'icône seule (info-bulle conservée). */
 #chat-bypass {

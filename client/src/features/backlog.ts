@@ -742,7 +742,7 @@ export class BacklogView {
           `<canvas id="bl-mcanvas"></canvas>` +
           `<div class="bl-m-legend">` +
           `<span><i class="bl-m-dot" style="background:var(--st-wait)"></i>${esc(t("bl_pending"))}</span>` +
-          `<span><i class="bl-m-dot" style="background:var(--accent)"></i>${esc(t("bl_wip"))}</span>` +
+          `<span><i class="bl-m-dot" style="background:var(--st-busy)"></i>${esc(t("bl_wip"))}</span>` +
           `<span><i class="bl-m-dot" style="background:var(--ok)"></i>${esc(t("bl_m_workers"))}</span>` +
           `<span><i class="bl-m-dot" style="background:var(--st-compact)"></i>${esc(t("bl_m_working"))}</span>` +
           `</div>` +
@@ -952,13 +952,14 @@ export class BacklogView {
     ctx.textAlign = "right";
     ctx.fillText(t("bl_now"), w - padR, h - 4);
 
-    // Séries = palette d'états --st-* : pending (file d'attente) en
-    // sarcelle « wait », wip à l'accent, workers en ok, working en
-    // violet — teintes disjointes (l'ancien --warn/or était
-    // indiscernable de l'accent sable, revue galerie M-3).
+    // Séries = palette d'états --st-* uniquement (pas d'alias d'accent
+    // utilisateur : --accent devient --violet sous l'accent violet et
+    // recollerait wip sur working — revue). pending (file d'attente)
+    // en sarcelle « wait », wip à l'or « busy », workers en ok,
+    // working en violet — teintes disjointes dans les deux thèmes.
     const series: [keyof MetricsSample, string][] = [
       ["pending", "--st-wait"],
-      ["wip", "--accent"],
+      ["wip", "--st-busy"],
       ["workers_alive", "--ok"],
       ["working", "--st-compact"],
     ];

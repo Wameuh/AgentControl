@@ -11,7 +11,7 @@ const PALETTES: Record<string, string[]> = {
   inference: ["#a8504a", "#ce7770", "#e89486", "#6b302e", "#b9635c", "#9e4b49", "#f4b0a0", "#813937"],
   wait: ["#3f6f6a", "#5a8f85", "#7fb0a2", "#2e5350", "#4d7f78", "#689a90", "#a8cfc4", "#426a63"],
   // « attention » = waiting_input (une réponse est due) — bleu, distinct
-  // de l'inference rouge (échec) et du wait sarcelle (attente passived).
+  // de l'inference rouge (échec) et du wait sarcelle (attente passive).
   attention: ["#4a73a8", "#7098ce", "#86a9e8", "#2e4b6b", "#5c84b9", "#49729e", "#a0baf4", "#375a81"],
 };
 

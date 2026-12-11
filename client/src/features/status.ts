@@ -30,10 +30,11 @@ interface LastError {
 
 /** Clé effective de l'indicateur : `error` + `kind=rate_limit` (backoff,
  *  reprise auto — pas une panne) et `asleep` (endormie, réveillable — pas
- *  morte) basculent sur la teinte `wait` ; `waiting_input` reste rouge
- *  (attente UTILISATEUR, action requise — sémantique différente) et
- *  `error`+`kind=quota` aussi (forfait épuisé — bloqué jusqu'à action
- *  humaine, pas une attente qui se résout seule). */
+ *  morte) basculent sur la teinte `wait` ; `waiting_input` passe au
+ *  rôle chromatique `attention` (bleu — demande d'input utilisateur,
+ *  sémantique différente du wait passif) et `error`+`kind=quota` reste
+ *  en `inference` (forfait épuisé — bloqué jusqu'à action humaine,
+ *  pas une attente qui se résout seule). */
 function dotKey(state: string, lastError?: LastError | null): string {
   if (state === "error" && lastError?.kind === "rate_limit") return "wait";
   if (state === "asleep" || state === "wait-asleep") return "wait";
@@ -95,6 +96,19 @@ export function sessionDisplayTitle(s: SessionMeta): string {
 export function dotCls(state: string, lastError?: LastError | null): string {
   const k = dotKey(state, lastError);
   return Object.hasOwn(DOT_ROLE, k) ? k : "dead";
+}
+
+/** Vrai si l'état attend une action utilisateur (waiting_input, failed,
+ *  error) — sémantique FONCTIONNELLE indépendante du rôle chromatique
+ *  de la gemme : le surlignage « needs » et la section « À traiter »
+ *  doivent couvrir waiting_input même si sa teinte n'est plus
+ *  « inference » (bleu attention). */
+export function sessionNeedsAction(
+  state: string,
+  lastError?: LastError | null,
+): boolean {
+  const k = dotKey(state, lastError);
+  return k === "waiting_input" || k === "failed" || k === "error";
 }
 
 /** Icône fenêtre : rouge si une question attend, dorée si un agent tourne,

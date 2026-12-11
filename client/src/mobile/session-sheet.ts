@@ -7,7 +7,7 @@
 // entrées d'application vivent dans le ⋮ de l'accueil (phase 3).
 // ---------------------------------------------------------------------------
 
-import { $, esc, showErr } from "../core/dom";
+import { $, esc, q, showErr } from "../core/dom";
 import { isAndroid } from "../core/chrome";
 import { app } from "../core/state";
 import { t } from "../i18n";
@@ -109,7 +109,7 @@ function renderHead(s: SessionMeta) {
   const head = $("ss-head");
   const spin = s.state === "working" || s.state === "compacting";
   head.innerHTML =
-    `<span class="ss-gem${spin ? " spin" : ""}" data-lint-ok title="${esc(sessionStateLabel(s.state))}">${dotIcon(s.state, s.last_error)}</span>` +
+    `<span class="ss-gem${spin ? " spin" : ""}" data-lint-ok title="${q(esc(sessionStateLabel(s.state)))}">${dotIcon(s.state, s.last_error)}</span>` +
     `<div id="ss-titles"><div id="ss-title-row">` +
     `<span id="ss-title">${esc(sessionDisplayTitle(s))}</span>` +
     `<button id="ss-rename" type="button" title="${esc(t("ctx_rename"))}" aria-label="${esc(t("ctx_rename"))}">${icon("edit")}</button>` +
