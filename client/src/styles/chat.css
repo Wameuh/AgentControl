@@ -14,7 +14,7 @@
      celui de la fenêtre : 50% - demi-largeur + 34 px = bord de colonne
      moins padding 16 et marge 18. Le max() garde 34 px sous le bord sur
      les fenêtres étroites et en pleine largeur. */
-  position: absolute; right: max(34px, calc(50% - var(--read-col-h, 450px) + 34px)); bottom: 100px; z-index: 15;
+  position: absolute; right: max(34px, calc(50% - var(--read-col-h, 450px) + 34px)); bottom: calc(100px + var(--dock-h, 0px)); z-index: 15;
   border-radius: 999px; padding: 7px 14px; font-size: 14px;
   background: var(--panel-solid); border: 1px solid var(--line-strong);
   color: var(--accent); cursor: pointer; box-shadow: 0 4px 18px rgba(0, 0, 0, .4);
