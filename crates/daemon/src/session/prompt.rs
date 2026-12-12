@@ -1,6 +1,7 @@
 //! Envoi de prompts : file FIFO (user/peer), runner séquentiel, steer,
 //! réponses aux permissions/questions de l'agent, snapshot de la file.
 
+use super::agent::WriteHook;
 use super::compact::is_compact_cmd;
 use super::*;
 use anyhow::{bail, Context, Result};
@@ -140,6 +141,12 @@ pub(super) struct SteerDelivery {
     pub flight_text: String,
     /// Armé quand la bulle est émise.
     pub delivered: Arc<AtomicBool>,
+    /// Accusé d'écriture transmis à la writer task : résolu APRÈS le
+    /// callback (ou droppé si la ligne ne part jamais). L'appelant
+    /// garde le receiver et DOIT l'attendre avant de lire `delivered`
+    /// — sinon le verdict RPC peut tomber pendant que le callback
+    /// n'a pas encore armé le flag (#498 review).
+    pub settled_tx: oneshot::Sender<()>,
 }
 
 /// Backoff du retry `rate_limit` : 60 s au premier échec, doublé à
@@ -689,6 +696,7 @@ impl Session {
                 // requeue se fait alors en UserJournaled pour ne pas
                 // la dupliquer au drain.
                 let delivered = Arc::new(AtomicBool::new(false));
+                let (settled_tx, settled_rx) = oneshot::channel();
                 let res = s
                     .prompt_rpc(
                         &text,
@@ -701,9 +709,14 @@ impl Session {
                             }),
                             flight_text: text.clone(),
                             delivered: delivered.clone(),
+                            settled_tx,
                         }),
                     )
                     .await;
+                // Sort de l'écriture stdin tranché (callback fait ou
+                // ligne abandonnée) — delivered fait foi pour tous les
+                // arbitrages ci-dessous (#498 review).
+                let _ = settled_rx.await;
                 // Kill pendant le RPC : Ok = remis à l'agent avant la
                 // mort (journalisable hors clear) ; Err = jamais livré.
                 if s.spawn_gen.load(Ordering::SeqCst) != gen {
@@ -914,6 +927,7 @@ impl Session {
             // « steer pair en vol » couvre la fenêtre où le message
             // n'est ni en file ni dans le journal (#472).
             let delivered = Arc::new(AtomicBool::new(false));
+            let (settled_tx, settled_rx) = oneshot::channel();
             let delivery = SteerDelivery {
                 event: peer
                     .as_ref()
@@ -921,6 +935,7 @@ impl Session {
                     .map(|p| p.event(queue_text)),
                 flight_text: queue_text.to_string(),
                 delivered: delivered.clone(),
+                settled_tx,
             };
             let peer_from = peer
                 .as_ref()
@@ -937,6 +952,9 @@ impl Session {
                 self.reset_text_anchor();
             }
             let res = self.prompt_rpc(&prompt_text, Some(delivery)).await;
+            // Sort de l'écriture stdin tranché — delivered fait foi
+            // pour les arbitrages (#498 review).
+            let _ = settled_rx.await;
             // Kill pendant le RPC : même arbitrage que le steer user —
             // resolve_superseded_peer_steer tranche clear (abandon) vs
             // respawn préservé (remise en file, métadonnées pair
@@ -1478,30 +1496,44 @@ impl Session {
         // doit précéder la réponse du steer dans le journal (#469
         // review). steer_flight_end soldé ici : le message a quitté la
         // zone de file pour la discussion — plus rien « en cours ».
-        let on_written = steer.map(|d| {
+        let hook = steer.map(|d| {
+            let SteerDelivery {
+                event,
+                flight_text,
+                delivered,
+                settled_tx,
+            } = d;
             let me = self.me.clone();
-            Box::new(move || {
+            let on_written = Box::new(move || {
                 let Some(s) = me.upgrade() else { return };
                 if s.context_reset_since(gen) {
                     return;
                 }
-                if let Some(ev) = d.event {
+                // Les chunks reçus avant l'écriture précèdent
+                // chronologiquement la bulle : flush d'abord, sinon
+                // ils seraient journalisés après elle (#498 review).
+                s.flush_text();
+                if let Some(ev) = event {
                     s.emit_pre_flush(ev);
-                    d.delivered.store(true, Ordering::SeqCst);
+                    delivered.store(true, Ordering::SeqCst);
                 }
-                s.steer_flight_end(&d.flight_text);
-            }) as Box<dyn FnOnce() + Send>
+                s.steer_flight_end(&flight_text);
+            }) as Box<dyn FnOnce() + Send>;
+            WriteHook {
+                on_written,
+                settled: settled_tx,
+            }
         });
         self.active_prompts.fetch_add(1, Ordering::SeqCst);
         if self.spawn_gen.load(Ordering::SeqCst) == gen {
             self.set_state("working");
         }
-        let resp = match on_written {
-            Some(f) => {
+        let resp = match hook {
+            Some(h) => {
                 self.acp_request_on_written(
                     "session/prompt",
                     acp::session_prompt_params(&sid, text),
-                    f,
+                    h,
                 )
                 .await
             }
@@ -2265,6 +2297,7 @@ impl Session {
                 .map(|p| p.wrap(&text))
                 .unwrap_or_else(|| text.clone());
             let delivered = Arc::new(AtomicBool::new(false));
+            let (settled_tx, settled_rx) = oneshot::channel();
             let delivery = SteerDelivery {
                 event: if src == PromptSrc::User {
                     Some(EventKind::UserMessage {
@@ -2280,6 +2313,7 @@ impl Session {
                 },
                 flight_text: text.clone(),
                 delivered: delivered.clone(),
+                settled_tx,
             };
             // Même trace « steer pair en vol » que send_peer_inner :
             // le PeerMessage n'existe pas encore dans le journal (#472).
@@ -2289,7 +2323,11 @@ impl Session {
             if let Some((f, t)) = &peer_from {
                 s.peer_steer_begin(f, *t);
             }
-            match s.prompt_rpc(&prompt_text, Some(delivery)).await {
+            let res = s.prompt_rpc(&prompt_text, Some(delivery)).await;
+            // Sort de l'écriture stdin tranché — delivered fait foi
+            // pour les arbitrages (#498 review).
+            let _ = settled_rx.await;
+            match res {
                 Ok(res) => {
                     // Kill pendant le RPC : Ok = remis à l'agent avant
                     // la mort — resolve_superseded_queued journalise

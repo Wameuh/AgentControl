@@ -36,6 +36,22 @@ enum PendingSettle {
 pub(super) struct StdinLine {
     pub line: String,
     pub on_written: Option<Box<dyn FnOnce() + Send>>,
+    /// Accusé « sort de l'écriture tranché » : résolu par la writer
+    /// task APRÈS on_written (succès) ; droppé avec la ligne si elle
+    /// ne part jamais (envoi impossible, file purgée au break, écriture
+    /// en échec) — le receiver voit Err dans les deux cas. La
+    /// continuation steer DOIT l'attendre avant de lire `delivered` :
+    /// sans ça le verdict RPC peut être interprété pendant que le
+    /// callback n'a pas encore armé le flag (#498 review).
+    pub settled: Option<oneshot::Sender<()>>,
+}
+
+/// Rappel d'écriture + accusé pour `acp_request_on_written`.
+pub(crate) struct WriteHook {
+    /// Invoqué après write_all+flush réussi sur stdin.
+    pub on_written: Box<dyn FnOnce() + Send>,
+    /// Voir `StdinLine::settled`.
+    pub settled: oneshot::Sender<()>,
 }
 
 /// Taille max d'une sortie inline dans un event — au-delà, le contenu
@@ -425,11 +441,16 @@ impl Session {
                     }
                     let _ = stdin.flush().await;
                     // Remise effective (#498) : la ligne est dans le
-                    // pipe de l'agent — les callbacks des lignes non
-                    // écrites (file abandonnée au break) ne sont jamais
-                    // invoqués.
+                    // pipe de l'agent — le callback (bulle + delivered)
+                    // passe AVANT l'accusé : une fois `settled` résolu,
+                    // `delivered` fait foi. Les lignes non écrites
+                    // (file abandonnée au break) voient leur sender
+                    // droppé → le receiver se résout en Err.
                     if let Some(f) = msg.on_written {
                         f();
+                    }
+                    if let Some(tx) = msg.settled {
+                        let _ = tx.send(());
                     }
                 }
             });
@@ -1326,23 +1347,34 @@ impl Session {
     }
 
     pub(super) fn write_line(&self, v: &Value) -> Result<()> {
-        self.write_line_raw(serde_json::to_string(v)?, None)
+        self.write_line_raw(serde_json::to_string(v)?, None, None)
     }
 
-    /// write_line + rappel « remise effective » transporté jusqu'à la
-    /// writer task : invoqué après l'écriture réelle sur stdin, jamais
-    /// si l'empilement ou l'écriture échoue (#498).
+    /// write_line + rappel « remise effective » et accusé d'écriture
+    /// transportés jusqu'à la writer task : le rappel n'est invoqué
+    /// qu'après l'écriture réelle sur stdin, jamais si l'empilement
+    /// ou l'écriture échoue ; l'accusé se résout (ou est droppé) dans
+    /// tous les cas pour que la continuation steer puisse trancher
+    /// `delivered` sans course (#498).
     fn write_line_raw(
         &self,
         line: String,
         on_written: Option<Box<dyn FnOnce() + Send>>,
+        settled: Option<oneshot::Sender<()>>,
     ) -> Result<()> {
         let guard = self.stdin_tx.lock().unwrap();
         match guard.as_ref() {
             Some(tx) => {
                 // SendError<StdinLine> n'est pas Sync (le rappel
                 // FnOnce) — erreur convertie à la main.
-                if tx.send(StdinLine { line, on_written }).is_err() {
+                if tx
+                    .send(StdinLine {
+                        line,
+                        on_written,
+                        settled,
+                    })
+                    .is_err()
+                {
                     bail!("agent stdin closed");
                 }
                 Ok(())
@@ -1360,14 +1392,18 @@ impl Session {
     /// requête sur le stdin de l'agent — la « remise effective » pour
     /// les steers (#498) : la bulle est journalisée et `steer_pending`
     /// soldé en plein tour, sans attendre le verdict du RPC qui ne
-    /// revient qu'en fin de tour pour un steer accepté.
+    /// revient qu'en fin de tour pour un steer accepté. `hook.settled`
+    /// est résolu après le rappel (ou droppé si la ligne ne part
+    /// jamais) — la continuation DOIT l'attendre avant de lire
+    /// `delivered`, sinon le verdict peut être interprété pendant que
+    /// le callback n'a pas encore armé le flag.
     pub async fn acp_request_on_written(
         &self,
         method: &str,
         params: Value,
-        on_written: Box<dyn FnOnce() + Send>,
+        hook: WriteHook,
     ) -> Result<Value> {
-        self.acp_request_inner(method, params, None, Some(on_written))
+        self.acp_request_inner(method, params, None, Some(hook))
             .await
     }
 
@@ -1457,17 +1493,22 @@ impl Session {
         method: &str,
         params: Value,
         timeout: Option<std::time::Duration>,
-        on_written: Option<Box<dyn FnOnce() + Send>>,
+        hook: Option<WriteHook>,
     ) -> Result<Value> {
         let id = self.acp_next_id.fetch_add(1, Ordering::SeqCst);
         let (tx, rx) = oneshot::channel();
         self.acp_pending.lock().unwrap().insert(id, tx);
         let msg = acp::request(id, method, params);
-        // Le rappel on_written voyage dans la ligne : il n'est invoqué
-        // qu'après l'écriture RÉELLE sur stdin par la writer task —
-        // la « remise effective » du steer (#498), pas le simple
-        // empilement dans le canal.
-        if let Err(e) = self.write_line_raw(serde_json::to_string(&msg)?, on_written) {
+        // Le rappel on_written et l'accusé settled voyagent dans la
+        // ligne : invoqué qu'après l'écriture RÉELLE sur stdin par la
+        // writer task — la « remise effective » du steer (#498), pas
+        // le simple empilement dans le canal. Si l'envoi échoue, le
+        // hook est droppé avec la ligne → settled se résout en Err.
+        let (on_written, settled) = match hook {
+            Some(h) => (Some(h.on_written), Some(h.settled)),
+            None => (None, None),
+        };
+        if let Err(e) = self.write_line_raw(serde_json::to_string(&msg)?, on_written, settled) {
             self.acp_pending.lock().unwrap().remove(&id);
             return Err(e);
         }
