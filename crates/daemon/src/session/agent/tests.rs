@@ -1803,6 +1803,23 @@ async fn wait_journal_kind(dir: &Path, kind: &'static str) -> bool {
     false
 }
 
+/// Attente d'une sysline par son `code` i18n ("steer_refused"…) —
+/// `type_tag` des System vaut toujours "system", le code est dans le
+/// champ `code` de l'event.
+async fn wait_sysline_code(dir: &Path, code: &str) -> bool {
+    for _ in 0..200 {
+        let j = Journal::open(dir).unwrap();
+        let found = j.read_page(dir, None, 200).unwrap().iter().any(
+            |e| matches!(&e.kind, EventKind::System { code: c, .. } if c.as_deref() == Some(code)),
+        );
+        if found {
+            return true;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    }
+    false
+}
+
 /// #469/#498 : un steer n'est journalisé en `user_message` qu'à la
 /// remise — l'écriture du session/prompt sur stdin : pendant
 /// l'attente du verdict il vit dans `steer_pending` (zone de file),
@@ -1963,7 +1980,7 @@ async fn steer_twins_same_text_verdict_keeps_pending() {
     // Verdict de A : refus → sysline steer_refused ; le message A est
     // remis en file « déjà journalisé ».
     std::fs::write(dir.join("go1"), "").unwrap();
-    assert!(wait_journal_kind(&dir, "steer_refused").await);
+    assert!(wait_sysline_code(&dir, "steer_refused").await);
     // L'agent est désormais suspendu sur go2 : l'écriture de B ne
     // peut pas aboutir — son entrée doit être toujours là. Avant le
     // fix, le verdict d'A l'avait retirée par correspondance de texte.
