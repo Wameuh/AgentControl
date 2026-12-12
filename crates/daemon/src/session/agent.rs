@@ -26,6 +26,18 @@ enum PendingSettle {
     Retry,
 }
 
+/// Ligne en file vers le stdin de l'agent + rappel « remise
+/// effective » (#498) invoqué par la writer task APRÈS un
+/// write_all+flush réussi — jamais si l'écriture échoue (process
+/// mort, pipe brisé, file purgée) : le steer n'est alors pas
+/// « delivered » et son requeue se fait en « non journalisé ». Le
+/// canal est FIFO : les remises sont constatées dans l'ordre réel
+/// des écritures.
+pub(super) struct StdinLine {
+    pub line: String,
+    pub on_written: Option<Box<dyn FnOnce() + Send>>,
+}
+
 /// Taille max d'une sortie inline dans un event — au-delà, le contenu
 /// part en blob sur disque et l'event ne garde qu'un extrait.
 const MAX_INLINE: usize = 32 * 1024;
@@ -401,17 +413,24 @@ impl Session {
         let stderr = child.stderr.take().context("stderr")?;
 
         // Writer task
-        let (tx, mut rx) = mpsc::unbounded_channel::<String>();
+        let (tx, mut rx) = mpsc::unbounded_channel::<StdinLine>();
         {
             let mut stdin = stdin;
             tokio::spawn(async move {
-                while let Some(line) = rx.recv().await {
-                    if stdin.write_all(line.as_bytes()).await.is_err()
-                        || stdin.write_all(b"\n").await.is_err()
-                    {
+                while let Some(msg) = rx.recv().await {
+                    let written = stdin.write_all(msg.line.as_bytes()).await.is_ok()
+                        && stdin.write_all(b"\n").await.is_ok();
+                    if !written {
                         break;
                     }
                     let _ = stdin.flush().await;
+                    // Remise effective (#498) : la ligne est dans le
+                    // pipe de l'agent — les callbacks des lignes non
+                    // écrites (file abandonnée au break) ne sont jamais
+                    // invoqués.
+                    if let Some(f) = msg.on_written {
+                        f();
+                    }
                 }
             });
         }
@@ -1307,10 +1326,25 @@ impl Session {
     }
 
     pub(super) fn write_line(&self, v: &Value) -> Result<()> {
+        self.write_line_raw(serde_json::to_string(v)?, None)
+    }
+
+    /// write_line + rappel « remise effective » transporté jusqu'à la
+    /// writer task : invoqué après l'écriture réelle sur stdin, jamais
+    /// si l'empilement ou l'écriture échoue (#498).
+    fn write_line_raw(
+        &self,
+        line: String,
+        on_written: Option<Box<dyn FnOnce() + Send>>,
+    ) -> Result<()> {
         let guard = self.stdin_tx.lock().unwrap();
         match guard.as_ref() {
             Some(tx) => {
-                tx.send(serde_json::to_string(v)?)?;
+                // SendError<StdinLine> n'est pas Sync (le rappel
+                // FnOnce) — erreur convertie à la main.
+                if tx.send(StdinLine { line, on_written }).is_err() {
+                    bail!("agent stdin closed");
+                }
                 Ok(())
             }
             None => bail!("agent not running"),
@@ -1429,15 +1463,13 @@ impl Session {
         let (tx, rx) = oneshot::channel();
         self.acp_pending.lock().unwrap().insert(id, tx);
         let msg = acp::request(id, method, params);
-        if let Err(e) = self.write_line(&msg) {
+        // Le rappel on_written voyage dans la ligne : il n'est invoqué
+        // qu'après l'écriture RÉELLE sur stdin par la writer task —
+        // la « remise effective » du steer (#498), pas le simple
+        // empilement dans le canal.
+        if let Err(e) = self.write_line_raw(serde_json::to_string(&msg)?, on_written) {
             self.acp_pending.lock().unwrap().remove(&id);
             return Err(e);
-        }
-        // Remise effective : la requête est entre les mains de
-        // l'agent — le rappel du steer journalise sa bulle ici, pas à
-        // la réponse du RPC (#498).
-        if let Some(f) = on_written {
-            f();
         }
         let res = match timeout {
             Some(t) => match tokio::time::timeout(t, rx).await {

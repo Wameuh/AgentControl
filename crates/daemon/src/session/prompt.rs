@@ -1778,7 +1778,7 @@ impl Session {
                     serde_json::json!({ "err": why }),
                     format!("steer interrupted ({why}) — message queued"),
                 ));
-                // Bulbe déjà journalisée à la remise (écriture sur
+                // Bulle déjà journalisée à la remise (écriture sur
                 // stdin, #498) ? UserJournaled : le drain livre sans
                 // la réémettre — jamais de doublon.
                 let src = if journaled {
@@ -1844,7 +1844,7 @@ impl Session {
                 if self.is_waking() {
                     self.arm_wake_pending();
                 }
-                // Bulbe déjà journalisée à la remise (écriture sur
+                // Bulle déjà journalisée à la remise (écriture sur
                 // stdin, #498) ? peer.journaled posé : le drain livre
                 // sans réémettre le PeerMessage — jamais de doublon.
                 let peer = peer.map(|mut p| {
@@ -1938,7 +1938,7 @@ impl Session {
                 if self.is_waking() {
                     self.arm_wake_pending();
                 }
-                // Bulbe déjà journalisée à la remise (écriture sur
+                // Bulle déjà journalisée à la remise (écriture sur
                 // stdin, #498) ? src User → UserJournaled et
                 // peer.journaled posé : le drain livre sans réémettre
                 // — jamais de doublon.
@@ -2369,7 +2369,7 @@ impl Session {
                         serde_json::json!({ "err": format!("{e}") }),
                         format!("steer refused ({e}) — message put back in queue"),
                     ));
-                    // Bulbe déjà journalisée à la remise (écriture
+                    // Bulle déjà journalisée à la remise (écriture
                     // sur stdin, #498) ? src User → UserJournaled et
                     // peer.journaled posé : le drain livre sans
                     // réémettre — la sysline steer_requeued documente

@@ -116,7 +116,7 @@ pub struct Session {
     /// Diffusion live vers les clients subscribés.
     pub events_tx: broadcast::Sender<Event>,
     /// Lignes à écrire sur le stdin de l'agent.
-    stdin_tx: Mutex<Option<mpsc::UnboundedSender<String>>>,
+    stdin_tx: Mutex<Option<mpsc::UnboundedSender<agent::StdinLine>>>,
     /// Requêtes ACP sortantes en attente de réponse.
     acp_pending: Mutex<HashMap<u64, oneshot::Sender<Result<Value, String>>>>,
     /// Permissions / questions de l'agent en attente de réponse utilisateur.
@@ -799,10 +799,11 @@ impl Session {
     }
 
     /// emit() sans flush préalable de cur_text — réservé aux events
-    /// « bulle » d'un steer accepté (user_message #469, peer_message
-    /// #472) : la bulle doit précéder la réponse du steer dans le
-    /// journal même quand son texte est déjà accumulé. prompt_rpc
-    /// appelle flush_text() juste après. Tout autre event passerait
+    /// « bulle » d'un steer à la remise effective (user_message #469/
+    /// #498, peer_message #472/#498) : la bulle doit précéder la
+    /// réponse du steer dans le journal même quand son texte est déjà
+    /// accumulé. La remise soldant steer_pending émet queue_changed
+    /// juste après, qui flushe cur_text. Tout autre event passerait
     /// sinon APRÈS le flush d'emit_inner et inverserait l'ordre
     /// bulle/agent_text.
     pub(crate) fn emit_pre_flush(&self, kind: EventKind) {
