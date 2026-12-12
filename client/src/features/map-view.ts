@@ -10,9 +10,9 @@
 // Layout déterministe = arbre radial sectorisé : chaque racine (composant
 // ou session sans parent) reçoit un secteur angulaire proportionnel à son
 // nombre de feuilles, subdivisé récursivement entre ses enfants — les
-// formes ne peuvent pas se chevaucher (secteurs disjoints ; les labels
-// texte sous les nœuds peuvent encore se chevaucher sur les arbres très
-// denses). Le rayon code la profondeur : démon au
+// formes ne peuvent pas se chevaucher (secteurs disjoints) et les
+// libellés sont placés par collision (map-svg.ts) — décalés avec un
+// leader quand la place nominale est prise. Le rayon code la profondeur : démon au
 // centre, programmes (chips) sur l'anneau interne, agents (cercles) à
 // RC + profondeur·STEP. Parent : `origin = component:<name>` (#24/§2.3.1),
 // la session `spawned_by`, le démon sinon.
@@ -29,6 +29,16 @@ import { hydrateIcons, icon, type IconName } from "../ui/icons";
 import { nav } from "../ui/nav";
 import { dotCls, dotIcon, sessionDisplayTitle, sessionStateLabel } from "./status";
 import { gemSVG } from "../crystal";
+import { groupZones } from "./map-groups";
+import {
+  fitW,
+  nest,
+  rectHit,
+  textW,
+  trunc,
+  type Box,
+  type Pt,
+} from "./map-svg";
 
 const R_DAEMON = 27;
 const R_SESS = 15;
@@ -59,39 +69,12 @@ const compCls = (s?: string) => (s && COMP_STATES.has(s) ? s : "stopped");
 /** États de session « en vol » → arête parente animée (flux actif). */
 const ACTIVE = new Set(["working", "running", "starting"]);
 
-/** Niche un <svg> complet (icon()/gemSVG()) dans le SVG du diagramme. */
-const nest = (svg: string, x: number, y: number, s: number) =>
-  svg.replace("<svg ", `<svg x="${x}" y="${y}" width="${s}" height="${s}" `);
-
-const trunc = (s: string, n: number) =>
-  s.length > n ? `${s.slice(0, n - 1)}…` : s;
-
-// Mesure texte réelle (canvas 2d, fonte = stack --sans) pour le
-// placement des libellés de sessions — les largeurs en dur
-// sous-estimaient les titres longs et causaient les chevauchements.
-let measCtx: CanvasRenderingContext2D | null = null;
-const textW = (txt: string, px: number) => {
-  measCtx ??= document.createElement("canvas").getContext("2d");
-  measCtx!.font = `${px}px Instrument, system-ui, sans-serif`;
-  return measCtx!.measureText(txt).width;
-};
-/** Tronque à la largeur max (px) au lieu d'un nombre de caractères —
-    un libellé long occupe la place réellement disponible, pas plus. */
-const fitW = (txt: string, px: number, maxW: number) => {
-  if (textW(txt, px) <= maxW) return txt;
-  let t2 = txt;
-  while (t2.length > 1 && textW(`${t2}…`, px) > maxW) t2 = t2.slice(0, -1);
-  return `${t2}…`;
-};
-
 const fmtUp = (s: number) =>
   s >= 3600
     ? `${Math.floor(s / 3600)}h${String(Math.floor((s % 3600) / 60)).padStart(2, "0")}`
     : s >= 60
       ? `${Math.floor(s / 60)}m${String(Math.floor(s % 60)).padStart(2, "0")}`
       : `${Math.floor(s)}s`;
-
-type Pt = [number, number];
 
 export interface MapDeps {
   /** Clé connKey de la connexion liée — "" tant que rien n'est bindé. */
@@ -134,6 +117,9 @@ export class MapView {
   /** La légende a été repliée/dépliée à la main — ne plus appliquer le
    *  défaut « repliée sur étroit » aux ouvertures suivantes. */
   private legendTouched = false;
+  /** Demi-tail du graphe en unités SVG (posée par render) — viewBox
+   *  recalculé par applyViewBox à chaque ouverture/resize. */
+  private graphM = 0;
 
   bind(d: MapDeps) {
     this.deps = d;
@@ -201,6 +187,21 @@ export class MapView {
     if (this.legendTouched) return;
     const narrow = isAndroid() || $("map-body").clientWidth < 950;
     leg.classList.toggle("map-leg-min", narrow);
+  }
+
+  /** viewBox selon la place disponible dans #map-body — voir render.
+   *  Rejoué au resize pour que l'échelle suive la fenêtre (rotation
+   *  Android, redimensionnement) sans attendre un tick de données. */
+  private applyViewBox() {
+    const M = this.graphM;
+    if (!M) return;
+    const body = $("map-body");
+    const minDim = Math.min(body.clientWidth, body.clientHeight) || 2 * M;
+    let D = Math.max(M, minDim / 2.4); // échelle max ≈ 1.2
+    if (minDim / (2 * M) < 0.9)
+      // Trop petit pour tout montrer lisiblement → zoom avant, pan.
+      D = Math.min(D, Math.max(minDim / 1.8, M * 0.5));
+    $("map-svg").setAttribute("viewBox", `${-D} ${-D} ${2 * D} ${2 * D}`);
   }
 
   // --- Données -----------------------------------------------------------
@@ -462,106 +463,13 @@ export class MapView {
     }
 
     // --- Zones de groupe (champ `group` des sessions) ----------------
-    // Cadre labellé = hull convexe paddé autour des membres placés :
-    // les racines portant le même groupe sont adjacentes (ordre ci-
-    // dessus) → la zone reste compacte ; un groupe couvrant plusieurs
-    // arbres les englobe où qu'ils tombent. Sessions sans groupe : pas
-    // de cadre (zone à part par exclusion). Clic sur le cadre ou le
-    // label → repli en chip « nom · N » (les nœuds et arêtes des
-    // membres sont masqués, l'espace angulaire reste réservé → pas de
-    // saut de layout au repli).
-    const GRP_PAD = 34; // R_SESS + label en dessous du nœud
-    const byGrp = new Map<string, Pt[]>();
-    const sessGrp = new Map<string, string>(); // session id → groupe
-    for (const s of sess) {
-      if (!s.group) continue;
-      const sp = pos.get(`s:${s.id}`);
-      if (!sp) continue;
-      sessGrp.set(s.id, s.group);
-      const a = byGrp.get(s.group) ?? [];
-      a.push(sp);
-      byGrp.set(s.group, a);
-    }
-    const centroid = (pts: Pt[]): Pt => {
-      let x = 0;
-      let y = 0;
-      for (const p of pts) {
-        x += p[0];
-        y += p[1];
-      }
-      return [x / pts.length, y / pts.length];
-    };
-    // Monotone chain — hull convexe des positions (≥3 points).
-    const hull = (pts: Pt[]): Pt[] => {
-      const p = [...pts].sort((a, b) => a[0] - b[0] || a[1] - b[1]);
-      const cross = (o: Pt, a: Pt, b: Pt) =>
-        (a[0] - o[0]) * (b[1] - o[1]) - (a[1] - o[1]) * (b[0] - o[0]);
-      const scan = (arr: Pt[]): Pt[] => {
-        const h: Pt[] = [];
-        for (const pt of arr) {
-          while (
-            h.length >= 2 &&
-            cross(h[h.length - 2], h[h.length - 1], pt) <= 0
-          )
-            h.pop();
-          h.push(pt);
-        }
-        return h;
-      };
-      const lo = scan(p);
-      const hi = scan([...p].reverse());
-      lo.pop();
-      hi.pop();
-      return [...lo, ...hi];
-    };
-    // Padding approché : chaque sommet est repoussé radialement depuis
-    // le centroïde — suffisant pour un cadre visuel (pas un offset).
-    const padded = (h: Pt[], c: Pt, pad: number): Pt[] =>
-      h.map(([x, y]) => {
-        const dx = x - c[0];
-        const dy = y - c[1];
-        const d = Math.hypot(dx, dy) || 1;
-        return [x + (dx / d) * pad, y + (dy / d) * pad];
-      });
-    const groups: string[] = [];
-    // Libellés de groupes rendus dans la couche `map-top` — au-dessus
-    // des nœuds et des arêtes (sinon les chips de sessions les
-    // masquaient, M-6/m-10). Chaque libellé garde son `data-group`
-    // pour le clic de repli.
-    const top: string[] = [];
-    // Chips des groupes repliés — rendues dans la couche `nodes` (au-
-    // dessus des nœuds, contrairement aux cadres qui restent dessous).
-    const grpChips: string[] = [];
-    const hiddenIds = new Set<string>();
-    // Membres des groupes repliés — pré-calculé : leurs nœuds ne sont
-    // pas des obstacles (masqués) et leurs sessions ne sont pas rendues.
-    for (const s of sess)
-      if (s.group && this.collapsed.has(s.group)) hiddenIds.add(s.id);
-    // Position de la chip de chaque groupe replié — les arêtes « spawned »
-    // vers un parent masqué en partent (au lieu du point fantôme).
-    const grpChipPos = new Map<string, Pt>();
-    // Boîtes (unités SVG) des obstacles au placement des libellés :
-    // nœuds, chips, libellés de groupe et libellés déjà posés.
-    interface Box {
-      x: number;
-      y: number;
-      w: number;
-      h: number;
-      owner?: string;
-    }
+    // Cadres + libellés + chips de repli — voir map-groups.ts. Les
+    // obstacles de placement (nœuds, chips, libellés de groupes)
+    // sont remplis en passant : le placement des libellés de sessions
+    // ci-dessous les consomme.
     const obstacles: Box[] = [];
-    const rectHit = (b: Box, pad: number, owner?: string) =>
-      obstacles.some(
-        (o) =>
-          o.owner !== owner &&
-          b.x - pad < o.x + o.w &&
-          b.x + b.w + pad > o.x &&
-          b.y - pad < o.y + o.h &&
-          b.y + b.h + pad > o.y,
-      );
-    // Nœuds (démon, programmes, sessions) = obstacles posés AVANT les
-    // libellés de groupe : un libellé de groupe glissé hors de son
-    // cadre ne doit pas recouvrir un nœud voisin, et réciproquement.
+    // Démon + chips programmes = obstacles (les nœuds sessions sont
+    // ajoutés par groupZones, qui connaît les groupes repliés).
     obstacles.push({
       x: -R_DAEMON - 8,
       y: -R_DAEMON - 8,
@@ -578,163 +486,21 @@ export class MapView {
         h: CHIP_H + 12,
       });
     }
-    for (const s of sess) {
-      const sp = pos.get(`s:${s.id}`);
-      if (!sp || hiddenIds.has(s.id)) continue;
-      obstacles.push({
-        x: sp[0] - R_SESS - 6,
-        y: sp[1] - R_SESS - 6,
-        w: 2 * (R_SESS + 6),
-        h: 2 * (R_SESS + 6),
-        owner: s.id,
-      });
-    }
-    // Cadre capsule commun : 2 membres, ou hull dégénéré (≥3 membres
-    // colinéaires — chaîne spawned_by linéaire = même angle, rayons
-    // croissants → hull réduit à ses 2 extrémités).
-    const capsule = (x1: number, y1: number, x2: number, y2: number) =>
-      `<line class="grp-caps" x1="${x1.toFixed(1)}" y1="${y1.toFixed(1)}" ` +
-      `x2="${x2.toFixed(1)}" y2="${y2.toFixed(1)}" stroke-width="${2 * GRP_PAD}"/>`;
-    const grpLabel = (
-      g: string,
-      lx: number,
-      ly: number,
-      lbl: string,
-      tip: string,
-    ) => {
-      const w = Math.min(240, textW(lbl, 11) + 10);
-      // Glissement horizontal le long du haut du cadre si le libellé
-      // déborde sur un nœud voisin (le texte est plus large que le
-      // cadre pour les petits groupes).
-      for (const dx of [0, 30, -30, 60, -60, 90, -90, 120, -120]) {
-        const b: Box = { x: lx + dx - w / 2 - 2, y: ly - 13, w: w + 4, h: 17 };
-        if (rectHit(b, 3)) continue;
-        lx += dx;
-        break;
-      }
-      obstacles.push({
-        x: lx - w / 2 - 2,
-        y: ly - 13,
-        w: w + 4,
-        h: 17,
-      });
-      top.push(
-        `<g class="grp-lbl" data-group="${q(esc(g))}">` +
-          `<title>${esc(tip)}</title>` +
-          `<text class="grp-label" x="${lx.toFixed(1)}" y="${ly.toFixed(1)}">${lbl}</text></g>`,
-      );
-    };
-    for (const [g, pts] of [...byGrp].sort((a, b) =>
-      a[0].localeCompare(b[0]),
-    )) {
-      const [cx, cy] = centroid(pts);
-      if (this.collapsed.has(g)) {
-        for (const s of sess)
-          if (s.group === g) hiddenIds.add(s.id);
-        grpChipPos.set(g, [cx, cy]);
-        const w = Math.max(86, trunc(g, 16).length * 7.2 + 66);
-        obstacles.push({
-          x: cx - w / 2 - 5,
-          y: cy - CHIP_H / 2 - 5,
-          w: w + 10,
-          h: CHIP_H + 10,
-        });
-        grpChips.push(
-          `<g class="n n-grp" transform="translate(${cx.toFixed(1)} ${cy.toFixed(1)})" ` +
-            `data-group="${q(esc(g))}" role="button" tabindex="0">` +
-            `<title>${esc(pts.length === 1 ? t("map_grp_expand_1") : t("map_grp_expand", { n: String(pts.length) }))}</title>` +
-            `<rect class="nc" x="${(-w / 2).toFixed(1)}" y="${-CHIP_H / 2}" ` +
-            `width="${w.toFixed(1)}" height="${CHIP_H}" rx="9"/>` +
-            nest(icon("folder"), -w / 2 + 7, -8, 16) +
-            `<text class="nt" x="${(-w / 2 + 28).toFixed(1)}" y="4.5">` +
-            `${esc(trunc(g, 16))} · ${pts.length}</text></g>`,
-        );
-        continue;
-      }
-      const lbl = esc(trunc(g, 20));
-      const tip = t("map_grp_collapse");
-      const head = `<g class="grp" data-group="${q(esc(g))}" role="button" tabindex="0">` +
-        `<title>${esc(tip)}</title>`;
-      if (pts.length === 1) {
-        // Membre unique : cadre circulaire autour du nœud.
-        const [x, y] = pts[0];
-        groups.push(
-          `${head}<circle class="grp-hull" cx="${x.toFixed(1)}" cy="${y.toFixed(1)}" r="${GRP_PAD}"/></g>`,
-        );
-        grpLabel(g, x, y - GRP_PAD - 7, lbl, tip);
-      } else {
-        const h = padded(hull(pts), [cx, cy], GRP_PAD);
-        if (h.length < 3) {
-          const [[x1, y1], [x2, y2]] = h;
-          // Tous les membres confondus → ligne nulle = rien de rendu :
-          // fallback cercle, même gabarit que le membre unique.
-          if (x1 === x2 && y1 === y2)
-            groups.push(
-              `${head}<circle class="grp-hull" cx="${x1.toFixed(1)}" cy="${y1.toFixed(1)}" ` +
-                `r="${GRP_PAD}"/></g>`,
-            );
-          else groups.push(`${head}${capsule(x1, y1, x2, y2)}</g>`);
-          grpLabel(
-            g,
-            (x1 + x2) / 2,
-            Math.min(y1, y2) - GRP_PAD - 7,
-            lbl,
-            tip,
-          );
-        } else {
-          // Cadre ovoïde : ellipse orientée sur l'axe principal de la
-          // covariance 2×2 des positions (direction propre de λmax —
-          // atan2(0,0)=0 → cas isotrope : axe arbitraire). Demi-axes =
-          // étendue projetée + GRP_PAD, puis scale uniforme jusqu'à
-          // containment de tous les membres (un fit naïf peut exclure
-          // un point excentrique).
-          let sxx = 0;
-          let sxy = 0;
-          let syy = 0;
-          for (const [x, y] of pts) {
-            const dx = x - cx;
-            const dy = y - cy;
-            sxx += dx * dx;
-            sxy += dx * dy;
-            syy += dy * dy;
-          }
-          const tr = (sxx + syy) / 2;
-          const rt = Math.sqrt(Math.max(0, tr * tr - (sxx * syy - sxy * sxy)));
-          const th = Math.atan2(tr + rt - sxx, sxy);
-          const ca = Math.cos(th);
-          const sa = Math.sin(th);
-          const prj: Pt[] = pts.map(([x, y]) => {
-            const dx = x - cx;
-            const dy = y - cy;
-            return [dx * ca + dy * sa, -dx * sa + dy * ca];
-          });
-          let ea = GRP_PAD;
-          let eb = GRP_PAD;
-          for (const [u, v] of prj) {
-            ea = Math.max(ea, Math.abs(u) + GRP_PAD);
-            eb = Math.max(eb, Math.abs(v) + GRP_PAD);
-          }
-          let k = 0;
-          for (const [u, v] of prj)
-            k = Math.max(k, (u * u) / (ea * ea) + (v * v) / (eb * eb));
-          if (k > 1) {
-            const f = Math.sqrt(k) + 1e-3;
-            ea *= f;
-            eb *= f;
-          }
-          // Label en haut de la bounding box de l'ellipse orientée :
-          // demi-hauteur = √((a·sinθ)² + (b·cosθ)²).
-          const hb = Math.hypot(ea * sa, eb * ca);
-          const deg = (th * 180) / Math.PI;
-          groups.push(
-            `${head}<ellipse class="grp-hull" cx="${cx.toFixed(1)}" ` +
-              `cy="${cy.toFixed(1)}" rx="${ea.toFixed(1)}" ry="${eb.toFixed(1)}" ` +
-              `transform="rotate(${deg.toFixed(1)} ${cx.toFixed(1)} ${cy.toFixed(1)})"/></g>`,
-          );
-          grpLabel(g, cx, cy - hb - 7, lbl, tip);
-        }
-      }
-    }
+    const {
+      groups,
+      top,
+      grpChips,
+      hiddenIds,
+      grpChipPos,
+      sessGrp,
+    } = groupZones({
+      sess,
+      pos,
+      collapsed: this.collapsed,
+      chipH: CHIP_H,
+      sessR: R_SESS,
+      obstacles,
+    });
 
     // --- Arêtes ---
     // daemon→programme : « supervises » (kind process, cycle de vie géré)
@@ -886,7 +652,7 @@ export class MapView {
           w,
           h: LABEL_H,
         };
-        if (!rectHit(b, 4, s.id)) {
+        if (!rectHit(obstacles, b, 4, s.id)) {
           pick = c;
           break;
         }
@@ -949,16 +715,12 @@ export class MapView {
     // viewBox : ni trop zoomé sur grand écran (nœuds et légende
     // prennent des tailles démesurées — c-10), ni trop petit sur écran
     // étroit (libellés ~7 px — m-44) : sous le seuil de lisibilité on
-    // croppe et la vue reste pannable/zoomable (map-gestures).
-    const M = Math.ceil(Math.max(RC + dmax * STEP + R_SESS + 58, 220));
-    const body = $("map-body");
-    const minDim = Math.min(body.clientWidth, body.clientHeight) || 2 * M;
-    let D = Math.max(M, minDim / 2.4); // échelle max ≈ 1.2
-    if (minDim / (2 * M) < 0.9)
-      // Trop petit pour tout montrer lisiblement → zoom avant, pan.
-      D = Math.min(D, Math.max(minDim / 1.8, M * 0.5));
+    // croppe et la vue reste pannable/zoomable (map-gestures). Le
+    // calcul vit dans applyViewBox — rejoué au resize (observer dans
+    // init) sans attendre un changement de données.
+    this.graphM = Math.ceil(Math.max(RC + dmax * STEP + R_SESS + 58, 220));
+    this.applyViewBox();
     const svg = $("map-svg");
-    svg.setAttribute("viewBox", `${-D} ${-D} ${2 * D} ${2 * D}`);
     svg.innerHTML =
       `<g class="map-groups">${groups.join("")}</g>` +
       `<g class="edges">${edges.join("")}</g>` +
@@ -1098,5 +860,18 @@ export class MapView {
       if (e.key === "Escape" && this.isOpen() && !document.querySelector("dialog[open]"))
         this.close();
     });
+    // viewBox et repli de la légende dépendent de la taille de
+    // #map-body : redimensionnement/rotation → recalcul (le poll de
+    // données ne les recalcule pas, sa signature est inchangée).
+    let rz = 0;
+    new ResizeObserver(() => {
+      window.clearTimeout(rz);
+      rz = window.setTimeout(() => {
+        if (this.isOpen()) {
+          this.applyViewBox();
+          this.applyLegendDefault();
+        }
+      }, 120);
+    }).observe($("map-body"));
   }
 }

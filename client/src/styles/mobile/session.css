@@ -175,11 +175,14 @@ body.android #qp-title { font-size: 14px; }
 body.android #qp-count { font-size: 12px; }
 
 /* ── Barre de session (S1) : remplace titlebar + chat-header dans
-     l'écran session — body.m-in-session est posé par renderSessionBar. ── */
+     l'écran session — body.m-in-session est posé par renderSessionBar.
+     Exception m-map : le diagramme est une vue d'accueil (titlebar +
+     puce connexion conservées, m-37) même quand une session reste
+     chargée en arrière-plan — m-in-session ne doit pas la masquer. ── */
 #m-sbar { display: none; }
-body.android.m-in-session #titlebar,
-body.android.m-in-session #chat-header { display: none; }
-body.android.m-in-session #m-sbar {
+body.android.m-in-session:not(.m-map) #titlebar,
+body.android.m-in-session:not(.m-map) #chat-header { display: none; }
+body.android.m-in-session:not(.m-map) #m-sbar {
   display: flex; align-items: center; gap: 2px; flex: none;
   min-height: var(--tb-h);
   padding: env(safe-area-inset-top) 6px 0;
