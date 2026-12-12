@@ -905,6 +905,7 @@ export const de: Record<Key, string> = {
   stats_dist_agents: "Nach Agent", stats_dist_models: "Nach Modell",
   stats_chart_title: "Tagesaktivität", stats_legend_active: "Aktivzeit",
   stats_legend_msgs: "Nachrichten", stats_chart_note: "jede Reihe hat eine eigene Skala",
+  stats_others: "Sonstige / nicht zugeordnet",
   comp_view: "Ansicht öffnen",
   pv_unsupported: "Plugin-Ansichten erfordern einen aktuellen Daemon — bitte aktualisieren.",
   pv_noweb: "Dieser Daemon stellt seine Weboberfläche nicht bereit — Plugin-Ansichten nicht verfügbar.",

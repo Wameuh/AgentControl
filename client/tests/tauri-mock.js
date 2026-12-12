@@ -176,7 +176,9 @@
       { agent: "mock", models: [null], share: 0.15, usd: 0, acu: 2.5 },
     ];
     const out = [];
-    for (let i = 45; i >= 0; i--) {
+    // i=0 → aujourd'hui : la RPC rend les jours en DESCENDANT
+    // (aujourd'hui d'abord) — l'ordre compte pour le client.
+    for (let i = 0; i <= 45; i++) {
       const d = new Date(Date.now() - i * 86400000);
       const date = d.toISOString().slice(0, 10);
       // Week-end creux, un jour « chargé » il y a 6 jours.

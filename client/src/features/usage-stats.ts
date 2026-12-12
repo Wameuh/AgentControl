@@ -54,6 +54,9 @@ interface AgentUse {
   agent_messages: number;
   costs: Record<string, number>;
   models: ModelUse[];
+  /** Nb de modèles tronqués par la RPC (MAX_DAY_MODELS) — la part
+   *  reste dans les totaux de l'agent, pas dans `models`. */
+  models_omitted?: number;
 }
 
 interface DayRow {
@@ -64,6 +67,9 @@ interface DayRow {
   agent_messages: number;
   costs: Record<string, number>;
   by_agent: AgentUse[];
+  /** Nb d'agents tronqués par la RPC (MAX_DAY_AGENTS) — leur usage
+   *  reste dans les totaux du jour, pas dans `by_agent`. */
+  agents_omitted?: number;
 }
 
 interface StatsResp {
@@ -92,6 +98,11 @@ const PALETTE = [
   "--gold",
 ] as const;
 const colorOf = (i: number) => `var(${PALETTE[i % PALETTE.length]})`;
+
+/** Clé du bucket « autres / non attribué » dans les agrégats — les
+ *  troncatures RPC (*_omitted) et le temps sans modèle/agent
+ *  renseigné ne sont pas des noms d'entités. */
+const KEY_OTHER = "\u0002other";
 
 /** Premier jour UTC couvert par la fenêtre glissante. */
 function windowStart(days: number): string {
@@ -411,6 +422,37 @@ export class StatsPanel {
     return tot;
   }
 
+  /** Série calendaire continue de la fenêtre (ascendant) : la RPC
+   *  n'émet que les jours AEC usage — les trous sont synthétisés à
+   *  zéro pour que la moyenne/jour et le graphe temporel restent
+   *  honnêtes (sinon 1 h d'usage sur 30 j s'afficherait « 1 h/jour »
+   *  et deux journées d'usage séparées de semaines deviendraient
+   *  adjacentes). */
+  private series(): DayRow[] {
+    const byDate = new Map(this.rows.map((d) => [d.date, d]));
+    const today = new Date().toISOString().slice(0, 10);
+    const out: DayRow[] = [];
+    for (
+      let d = new Date(`${windowStart(this.days)}T00:00:00Z`), i = 0;
+      d.toISOString().slice(0, 10) <= today && i < 400;
+      d.setUTCDate(d.getUTCDate() + 1), i++
+    ) {
+      const date = d.toISOString().slice(0, 10);
+      out.push(
+        byDate.get(date) ?? {
+          date,
+          sessions: 0,
+          active_secs: 0,
+          user_messages: 0,
+          agent_messages: 0,
+          costs: {},
+          by_agent: [],
+        },
+      );
+    }
+    return out;
+  }
+
   private agentTotals() {
     const m = new Map<
       string,
@@ -422,24 +464,77 @@ export class StatsPanel {
         costs: Record<string, number>;
       }
     >();
-    for (const d of this.rows) {
-      for (const a of d.by_agent) {
-        let v = m.get(a.agent);
-        if (!v) {
-          v = {
-            active_secs: 0,
-            user_messages: 0,
-            agent_messages: 0,
-            sessions: 0,
-            costs: {},
-          };
-          m.set(a.agent, v);
+    const bump = (
+      map: Map<
+        string,
+        {
+          active_secs: number;
+          user_messages: number;
+          agent_messages: number;
+          sessions: number;
+          costs: Record<string, number>;
         }
+      >,
+      key: string,
+    ) => {
+      let v = map.get(key);
+      if (!v) {
+        v = {
+          active_secs: 0,
+          user_messages: 0,
+          agent_messages: 0,
+          sessions: 0,
+          costs: {},
+        };
+        map.set(key, v);
+      }
+      return v;
+    };
+    for (const d of this.rows) {
+      // Reliquat du jour = agents tronqués par la RPC (*_omitted) —
+      // leurs métriques restent dans les totaux du jour.
+      const rem = {
+        active_secs: d.active_secs,
+        user_messages: d.user_messages,
+        agent_messages: d.agent_messages,
+        sessions: d.sessions,
+        costs: { ...d.costs },
+      };
+      for (const a of d.by_agent) {
+        const v = bump(m, a.agent);
         v.active_secs += a.active_secs;
         v.user_messages += a.user_messages;
         v.agent_messages += a.agent_messages;
         v.sessions += a.sessions;
         this.addCosts(v.costs, a.costs);
+        rem.active_secs -= a.active_secs;
+        rem.user_messages -= a.user_messages;
+        rem.agent_messages -= a.agent_messages;
+        rem.sessions -= a.sessions;
+        for (const [c, x] of Object.entries(a.costs)) {
+          rem.costs[c] = (rem.costs[c] ?? 0) - x;
+        }
+      }
+      // Bucket « autres » seulement si la RPC a réellement tronqué
+      // (agents_omitted) ET que le reliquat dépasse le bruit
+      // d'arrondi round3 — sinon les répartitions totaliseraient
+      // 100 % sans ligne parasite.
+      if (
+        (d.agents_omitted ?? 0) > 0 &&
+        (rem.active_secs > 1 ||
+          rem.user_messages > 0 ||
+          rem.agent_messages > 0 ||
+          rem.sessions > 0 ||
+          Object.values(rem.costs).some((x) => Math.abs(x) > 0.001))
+      ) {
+        const v = bump(m, KEY_OTHER);
+        v.active_secs += Math.max(0, rem.active_secs);
+        v.user_messages += Math.max(0, rem.user_messages);
+        v.agent_messages += Math.max(0, rem.agent_messages);
+        v.sessions += Math.max(0, rem.sessions);
+        for (const [c, x] of Object.entries(rem.costs)) {
+          if (Math.abs(x) > 0.0001) v.costs[c] = (v.costs[c] ?? 0) + x;
+        }
       }
     }
     return m;
@@ -455,19 +550,59 @@ export class StatsPanel {
         costs: Record<string, number>;
       }
     >();
+    const bump = (
+      map: typeof m,
+      key: string,
+    ): {
+      active_secs: number;
+      user_messages: number;
+      agent_messages: number;
+      costs: Record<string, number>;
+    } => {
+      let v = map.get(key);
+      if (!v) {
+        v = { active_secs: 0, user_messages: 0, agent_messages: 0, costs: {} };
+        map.set(key, v);
+      }
+      return v;
+    };
     for (const d of this.rows) {
       for (const a of d.by_agent) {
+        // Reliquat de l'agent = modèles tronqués (models_omitted) —
+        // même honnêteté que le bucket agents ci-dessus.
+        const rem = {
+          active_secs: a.active_secs,
+          user_messages: a.user_messages,
+          agent_messages: a.agent_messages,
+          costs: { ...a.costs },
+        };
         for (const mu of a.models) {
-          const name = mu.model ?? "";
-          let v = m.get(name);
-          if (!v) {
-            v = { active_secs: 0, user_messages: 0, agent_messages: 0, costs: {} };
-            m.set(name, v);
-          }
+          const v = bump(m, mu.model ?? "");
           v.active_secs += mu.active_secs;
           v.user_messages += mu.user_messages;
           v.agent_messages += mu.agent_messages;
           this.addCosts(v.costs, mu.costs);
+          rem.active_secs -= mu.active_secs;
+          rem.user_messages -= mu.user_messages;
+          rem.agent_messages -= mu.agent_messages;
+          for (const [c, x] of Object.entries(mu.costs)) {
+            rem.costs[c] = (rem.costs[c] ?? 0) - x;
+          }
+        }
+        if (
+          (a.models_omitted ?? 0) > 0 &&
+          (rem.active_secs > 1 ||
+            rem.user_messages > 0 ||
+            rem.agent_messages > 0 ||
+            Object.values(rem.costs).some((x) => Math.abs(x) > 0.001))
+        ) {
+          const v = bump(m, KEY_OTHER);
+          v.active_secs += Math.max(0, rem.active_secs);
+          v.user_messages += Math.max(0, rem.user_messages);
+          v.agent_messages += Math.max(0, rem.agent_messages);
+          for (const [c, x] of Object.entries(rem.costs)) {
+            if (Math.abs(x) > 0.0001) v.costs[c] = (v.costs[c] ?? 0) + x;
+          }
         }
       }
     }
@@ -509,9 +644,16 @@ export class StatsPanel {
     return `${p >= 10 ? Math.round(p) : Math.round(p * 10) / 10} %`;
   }
 
+  /** Nom affichable d'une clé d'agrégat (KEY_OTHER → libellé i18n). */
+  private dispName(key: string): string {
+    return key === KEY_OTHER ? t("stats_others") : key;
+  }
+
   private summaryHtml(): string {
     const tot = this.totals();
-    const days = this.rows.length;
+    // Dénominateur = jours CALENDAIRES de la fenêtre (série à zéros
+    // pour les jours sans usage) — pas les seuls jours avec usage.
+    const days = this.series().length;
     let h = `<div class="stats-sec"><div class="stats-sec-title">${esc(t("stats_sum_title"))}</div><div class="stats-cards">`;
     h += this.card(t("stats_col_active"), esc(this.fmtDur(tot.active_secs)));
     h += this.card(t("stats_col_sessions"), esc(String(tot.sessions)));
@@ -531,12 +673,12 @@ export class StatsPanel {
     const tm = this.topOf(this.modelTotals());
     if (ta)
       h += this.card(
-        `${t("stats_top_agent")} · ${ta.name || "?"}`,
+        `${t("stats_top_agent")} · ${this.dispName(ta.name) || "?"}`,
         esc(this.fmtDur(ta.active_secs)),
       );
     if (tm)
       h += this.card(
-        `${t("stats_top_model")} · ${tm.name || t("stats_model_unknown")}`,
+        `${t("stats_top_model")} · ${this.dispName(tm.name) || t("stats_model_unknown")}`,
         esc(this.fmtDur(tm.active_secs)),
       );
     return `${h}</div></div>`;
@@ -586,10 +728,13 @@ export class StatsPanel {
     const tot = this.totals();
     const grand = Math.max(tot.active_secs, 1e-9);
     const agents = [...this.agentTotals().entries()]
-      .map(([name, v]) => ({ name, ...v }))
+      .map(([name, v]) => ({ name: this.dispName(name), ...v }))
       .sort((a, b) => b.active_secs - a.active_secs || a.name.localeCompare(b.name));
     const models = [...this.modelTotals().entries()]
-      .map(([name, v]) => ({ name: name || t("stats_model_unknown"), ...v }))
+      .map(([name, v]) => ({
+        name: name === KEY_OTHER ? this.dispName(name) : name || t("stats_model_unknown"),
+        ...v,
+      }))
       .sort((a, b) => b.active_secs - a.active_secs || a.name.localeCompare(b.name));
     const row = (
       name: string,
@@ -702,7 +847,10 @@ export class StatsPanel {
   private drawChart() {
     const c = $("stats-chart") as HTMLCanvasElement | null;
     if (!c || !this.rows.length) return;
-    const days = [...this.rows].reverse(); // RPC = descendant → chrono
+    // Série calendaire continue (zéros pour les jours sans usage) —
+    // le graphe temporel garde les vrais écarts au lieu de collapsing
+    // les journées d'usage consécutives.
+    const days = this.series();
     const w = c.clientWidth || 320;
     const h = c.clientHeight || 140;
     const dpr = window.devicePixelRatio || 1;
@@ -774,6 +922,7 @@ export class StatsPanel {
     }
     // Étiquettes d'axe : ~8 dates max, aux jours pleins.
     ctx.font = "9px ui-monospace, SFMono-Regular, monospace";
+    ctx.fillStyle = dim;
     ctx.textAlign = "center";
     const step = Math.max(1, Math.ceil(n / 8));
     for (let i = 0; i < n; i++) {

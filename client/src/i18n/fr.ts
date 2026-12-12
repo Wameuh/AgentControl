@@ -902,6 +902,7 @@ export const fr: Record<Key, string> = {
   stats_dist_agents: "Par agent", stats_dist_models: "Par modèle",
   stats_chart_title: "Activité par jour", stats_legend_active: "Durée active",
   stats_legend_msgs: "Messages", stats_chart_note: "chaque série a sa propre échelle",
+  stats_others: "Autres / non attribués",
   comp_view: "Ouvrir la vue",
   pv_unsupported: "Les vues plugin exigent un démon récent — mettez-le à jour.",
   pv_noweb: "Ce démon n'expose pas son interface web — vues plugin indisponibles.",
