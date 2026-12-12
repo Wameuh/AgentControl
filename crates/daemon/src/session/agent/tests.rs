@@ -1536,6 +1536,73 @@ for line in sys.stdin:
     script
 }
 
+/// Faux agent « steers jumeaux » (#498 review) : le 1er prompt pend
+/// (tour en vol) ; le steer A (prompt 2) est lu puis REFUSÉ sur `go1`,
+/// après quoi l'agent n'ouvre plus stdin tant que `go2` est absent —
+/// la ligne du steer B (très longue, > tampon pipe) reste bloquée en
+/// écriture côté daemon ; le prompt 3 (B) est accepté ensuite. Sert à
+/// vérifier que le verdict du steer A ne solde pas l'entrée
+/// steer_pending du jumeau B au même texte.
+fn fake_agent_steer_twins(dir: &Path) -> PathBuf {
+    let script = dir.join("fake-agent-steer-twins.py");
+    let go1 = dir.join("go1");
+    let go2 = dir.join("go2");
+    std::fs::write(
+        &script,
+        format!(
+            r#"import sys, json, os, time
+
+prompts = 0
+GO1 = r"{go1}"
+GO2 = r"{go2}"
+
+def ok(mid, result):
+    print(json.dumps({{"jsonrpc": "2.0", "id": mid, "result": result}}), flush=True)
+
+def err(mid, message):
+    print(json.dumps({{"jsonrpc": "2.0", "id": mid,
+        "error": {{"code": -32000, "message": message}}}}), flush=True)
+
+for line in sys.stdin:
+    line = line.strip()
+    if not line:
+        continue
+    msg = json.loads(line)
+    mid = msg.get("id")
+    method = msg.get("method")
+    params = msg.get("params") or {{}}
+    if mid is None:
+        continue
+    if method == "initialize":
+        ok(mid, {{"protocolVersion": 1,
+                 "agentCapabilities": {{"loadSession": True}}}})
+    elif method == "session/load":
+        ok(mid, {{"sessionId": params.get("sessionId")}})
+    elif method == "session/new":
+        ok(mid, {{"sessionId": "new-native-1"}})
+    elif method == "session/prompt":
+        prompts += 1
+        if prompts == 1:
+            continue  # tour principal : jamais de réponse
+        if prompts == 2:
+            # steer A : lu, refusé sur go1 — puis plus rien n'est lu
+            # tant que go2 est absent (ligne de B bloquée en écriture).
+            while not os.path.exists(GO1):
+                time.sleep(0.02)
+            err(mid, "cannot inject into running turn")
+            while not os.path.exists(GO2):
+                time.sleep(0.02)
+            continue
+        ok(mid, {{"stopReason": "end_turn"}})
+"#,
+            go1 = go1.display(),
+            go2 = go2.display()
+        ),
+    )
+    .unwrap();
+    script
+}
+
 /// Faux agent « steer refusé puis tour principal terminé » (#498
 /// review) : le 1er prompt attend le fichier `go` puis répond
 /// end_turn ; le steer (2e prompt, lu après) est REFUSÉ ; tout
@@ -1827,6 +1894,101 @@ async fn steer_journaled_at_write_before_verdict() {
     tokio::time::sleep(std::time::Duration::from_millis(500)).await;
     let ums = user_messages(&dir);
     assert_eq!(ums.len(), 2, "{ums:?}");
+    s.kill().await;
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// #498 review : deux steers AU MÊME TEXTE en vol — le verdict du
+/// premier (ici un refus) ne doit PAS solder l'entrée steer_pending
+/// du second : la remise (hook d'écriture) solde déjà chaque vol
+/// exactement une fois, un second retrait par texte volerait
+/// l'occurrence du jumeau encore en file « injection en cours ».
+/// Le steer B est volontairement bloqué en écriture (ligne > tampon
+/// pipe, agent qui ne lit plus stdin) : sa bulle et son entrée ne
+/// peuvent venir que de son propre hook.
+#[tokio::test]
+async fn steer_twins_same_text_verdict_keeps_pending() {
+    let Some(py) = python() else {
+        eprintln!("python missing — test skipped");
+        return;
+    };
+    let (s, dir) = tmp_session("steer-twins", "native-steer-twins");
+    let agent = fake_agent_steer_twins(&dir);
+    let cmd = vec![py, agent.display().to_string()];
+    let ok = s
+        .spawn_agent(
+            &cmd,
+            &Default::default(),
+            Some("native-steer-twins".into()),
+            true,
+            json!([]),
+            None,
+            SpawnHints::default(),
+        )
+        .await
+        .unwrap();
+    assert!(ok && s.is_alive());
+    s.send_prompt("main turn", false, false).await.unwrap();
+    tokio::time::sleep(std::time::Duration::from_millis(400)).await;
+    assert!(s.busy.load(std::sync::atomic::Ordering::SeqCst));
+    // Texte > tampon pipe (64 Kio) : la 2e ligne identique ne peut
+    // pas partir tant que l'agent ne lit plus stdin.
+    let big = "x".repeat(80_000);
+    let s_a = s.clone();
+    let text_a = big.clone();
+    tokio::spawn(async move {
+        let _ = s_a.send_prompt(&text_a, false, true).await;
+    });
+    tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+    let s_b = s.clone();
+    let text_b = big.clone();
+    tokio::spawn(async move {
+        let _ = s_b.send_prompt(&text_b, false, true).await;
+    });
+    tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+    // A est écrite et lue par l'agent (en attente de go1) ; B est
+    // encore bloquée en écriture. On attend que le hook d'A ait soldé
+    // SA propre entrée (deux occurrences « big » → une) — la bulle
+    // d'A est émise dans le même callback, juste avant le solde.
+    for _ in 0..200 {
+        if s.steer_pending_snapshot() == vec![big.clone()] {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    }
+    assert_eq!(s.steer_pending_snapshot(), vec![big.clone()]);
+    assert!(wait_user_message(&dir, &big, true).await);
+    // Verdict de A : refus → sysline steer_refused ; le message A est
+    // remis en file « déjà journalisé ».
+    std::fs::write(dir.join("go1"), "").unwrap();
+    assert!(wait_journal_kind(&dir, "steer_refused").await);
+    // L'agent est désormais suspendu sur go2 : l'écriture de B ne
+    // peut pas aboutir — son entrée doit être toujours là. Avant le
+    // fix, le verdict d'A l'avait retirée par correspondance de texte.
+    assert_eq!(s.steer_pending_snapshot(), vec![big.clone()]);
+    // go2 : l'agent lit B → écriture effective → bulle + solde par
+    // le hook ; le verdict Ok ne doit rien retirer de plus.
+    std::fs::write(dir.join("go2"), "").unwrap();
+    for _ in 0..200 {
+        if s.steer_pending_snapshot().is_empty()
+            && user_messages(&dir)
+                .iter()
+                .filter(|(t, st)| t == &big && *st)
+                .count()
+                == 2
+        {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    }
+    assert!(s.steer_pending_snapshot().is_empty());
+    assert_eq!(
+        user_messages(&dir)
+            .iter()
+            .filter(|(t, st)| t == &big && *st)
+            .count(),
+        2
+    );
     s.kill().await;
     let _ = std::fs::remove_dir_all(&dir);
 }
