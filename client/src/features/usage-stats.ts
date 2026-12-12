@@ -5,14 +5,28 @@
 // messages, sessions et coûts PAR DEVISE par agent puis par modèle.
 // Overlay plein #chat (même mécanisme que logs-view/settings-view).
 //
+// Refonte #499 : le panneau est un vrai tableau de bord —
+//   1. synthèse de la fenêtre chargée (totaux, moyenne/jour, tops) ;
+//   2. graphe temporel canvas maison (barres durée active + courbe
+//      messages, comme le graphe backlog — pas de lib de chart) ;
+//   3. répartition visuelle par agent puis par modèle (barres de
+//      proportion) ;
+//   4. tableau à en-têtes explicites, colonnes alignées et cohérentes
+//      entre lignes jour/agent/modèle (sessions « — » sur les modèles),
+//      messages user et agent dans des colonnes distinctes, barre de
+//      composition (part des enfants dans la durée active du parent).
+//
 // Honnêteté des unités : les agents ne rapportent pas la même chose —
 // les coûts restent affichés par devise (« 1.2 USD », « 3 ACU »),
 // jamais additionnés entre devises ; « n/r » quand l'agent ne rapporte
 // rien. Le modèle est « (inconnu) » tant que le journal n'a pas de
-// config_options « model » (#447 affinera la timeline).
+// config_options « model » (#447 affinera la timeline). Les deux séries
+// du graphe sont normalisées chacune à son max — échelles propres,
+// noté sous la légende.
 // ---------------------------------------------------------------------------
 
-import { $, esc } from "../core/dom";
+import { $, esc, q } from "../core/dom";
+import { themeRgb } from "../core/chrome";
 import { call, isUnknownMethod } from "../core/rpc";
 import { app } from "../core/state";
 import { t } from "../i18n";
@@ -65,6 +79,20 @@ const LS_WIN = "ac-stats-win";
 const WINS = [1, 7, 15, 30, 365] as const;
 const PAGE_LIMIT = 92; // max accepté par la RPC (`limit` ≤ 92)
 
+/** Palette des barres de répartition — vars thème (lisibles clair et
+ *  sombre), index stable = rang dans la liste triée. */
+const PALETTE = [
+  "--accent",
+  "--ok",
+  "--warn",
+  "--violet",
+  "--opal",
+  "--red",
+  "--sage",
+  "--gold",
+] as const;
+const colorOf = (i: number) => `var(${PALETTE[i % PALETTE.length]})`;
+
 /** Premier jour UTC couvert par la fenêtre glissante. */
 function windowStart(days: number): string {
   const d = new Date();
@@ -92,6 +120,9 @@ export class StatsPanel {
   private err: string | null = null;
   /** Jours dépliés (date → true) — l'état survit au re-render. */
   private expanded = new Set<string>();
+  /** ResizeObserver du canvas du graphe (rebind à chaque render —
+   *  le DOM est reconstruit en innerHTML). */
+  private chartRo: ResizeObserver | null = null;
 
   constructor() {
     const v = Number(localStorage.getItem(LS_WIN));
@@ -351,12 +382,250 @@ export class StatsPanel {
     return parts.length ? esc(parts.join(" · ")) : `<span class="stats-nr">n/r</span>`;
   }
 
+  // -------------------------------------------------------------------
+  // Agrégats (toutes les pages chargées — synthèse honnête : elle
+  // couvre ce qui est affiché, « jours plus anciens » inclus)
+  // -------------------------------------------------------------------
+
+  private addCosts(dst: Record<string, number>, src: Record<string, number>) {
+    for (const [c, v] of Object.entries(src)) {
+      dst[c] = (dst[c] ?? 0) + v;
+    }
+  }
+
+  private totals() {
+    const tot = {
+      active_secs: 0,
+      sessions: 0,
+      user_messages: 0,
+      agent_messages: 0,
+      costs: {} as Record<string, number>,
+    };
+    for (const d of this.rows) {
+      tot.active_secs += d.active_secs;
+      tot.sessions += d.sessions;
+      tot.user_messages += d.user_messages;
+      tot.agent_messages += d.agent_messages;
+      this.addCosts(tot.costs, d.costs);
+    }
+    return tot;
+  }
+
+  private agentTotals() {
+    const m = new Map<
+      string,
+      {
+        active_secs: number;
+        user_messages: number;
+        agent_messages: number;
+        sessions: number;
+        costs: Record<string, number>;
+      }
+    >();
+    for (const d of this.rows) {
+      for (const a of d.by_agent) {
+        let v = m.get(a.agent);
+        if (!v) {
+          v = {
+            active_secs: 0,
+            user_messages: 0,
+            agent_messages: 0,
+            sessions: 0,
+            costs: {},
+          };
+          m.set(a.agent, v);
+        }
+        v.active_secs += a.active_secs;
+        v.user_messages += a.user_messages;
+        v.agent_messages += a.agent_messages;
+        v.sessions += a.sessions;
+        this.addCosts(v.costs, a.costs);
+      }
+    }
+    return m;
+  }
+
+  private modelTotals() {
+    const m = new Map<
+      string,
+      {
+        active_secs: number;
+        user_messages: number;
+        agent_messages: number;
+        costs: Record<string, number>;
+      }
+    >();
+    for (const d of this.rows) {
+      for (const a of d.by_agent) {
+        for (const mu of a.models) {
+          const name = mu.model ?? "";
+          let v = m.get(name);
+          if (!v) {
+            v = { active_secs: 0, user_messages: 0, agent_messages: 0, costs: {} };
+            m.set(name, v);
+          }
+          v.active_secs += mu.active_secs;
+          v.user_messages += mu.user_messages;
+          v.agent_messages += mu.agent_messages;
+          this.addCosts(v.costs, mu.costs);
+        }
+      }
+    }
+    return m;
+  }
+
+  /** Plus gros consommateur de durée active — départage stable par nom. */
+  private topOf(
+    m: Map<string, { active_secs: number }>,
+  ): { name: string; active_secs: number } | null {
+    let best: { name: string; active_secs: number } | null = null;
+    for (const [name, v] of m) {
+      if (
+        !best ||
+        v.active_secs > best.active_secs ||
+        (v.active_secs === best.active_secs && name < best.name)
+      )
+        best = { name, active_secs: v.active_secs };
+    }
+    return best;
+  }
+
+  // -------------------------------------------------------------------
+  // Sections
+  // -------------------------------------------------------------------
+
+  private card(label: string, value: string): string {
+    return (
+      `<div class="stats-card"><div class="stats-card-v">${value}</div>` +
+      `<div class="stats-card-k">${esc(label)}</div></div>`
+    );
+  }
+
+  /** « 12 % » / « 4,5 % » / « <1 % » — pourcentages de répartition. */
+  private fmtPct(frac: number): string {
+    const p = frac * 100;
+    if (p <= 0) return "0 %";
+    if (p < 1) return "<1 %";
+    return `${p >= 10 ? Math.round(p) : Math.round(p * 10) / 10} %`;
+  }
+
+  private summaryHtml(): string {
+    const tot = this.totals();
+    const days = this.rows.length;
+    let h = `<div class="stats-sec"><div class="stats-sec-title">${esc(t("stats_sum_title"))}</div><div class="stats-cards">`;
+    h += this.card(t("stats_col_active"), esc(this.fmtDur(tot.active_secs)));
+    h += this.card(t("stats_col_sessions"), esc(String(tot.sessions)));
+    h += this.card(t("stats_col_msg_user"), esc(String(tot.user_messages)));
+    h += this.card(t("stats_col_msg_agent"), esc(String(tot.agent_messages)));
+    h += this.card(
+      t("stats_avg_day"),
+      esc(this.fmtDur(days ? tot.active_secs / days : 0)),
+    );
+    // Une carte par devise — jamais additionnées entre elles.
+    for (const [c, v] of Object.entries(tot.costs)
+      .filter(([, x]) => x !== 0)
+      .sort(([a], [b]) => a.localeCompare(b))) {
+      h += this.card(c, esc(v.toFixed(2)));
+    }
+    const ta = this.topOf(this.agentTotals());
+    const tm = this.topOf(this.modelTotals());
+    if (ta)
+      h += this.card(
+        `${t("stats_top_agent")} · ${ta.name || "?"}`,
+        esc(this.fmtDur(ta.active_secs)),
+      );
+    if (tm)
+      h += this.card(
+        `${t("stats_top_model")} · ${tm.name || t("stats_model_unknown")}`,
+        esc(this.fmtDur(tm.active_secs)),
+      );
+    return `${h}</div></div>`;
+  }
+
+  private chartHtml(): string {
+    return (
+      `<div class="stats-sec"><div class="stats-sec-title">${esc(t("stats_chart_title"))}</div>` +
+      `<canvas id="stats-chart"></canvas>` +
+      `<div class="stats-legend">` +
+      `<span><i class="stats-dot" style="background:var(--accent)"></i>${esc(t("stats_legend_active"))}</span>` +
+      `<span><i class="stats-dot" style="background:var(--warn)"></i>${esc(t("stats_legend_msgs"))}</span>` +
+      `<span class="stats-legend-note">${esc(t("stats_chart_note"))}</span>` +
+      `</div></div>`
+    );
+  }
+
+  /** Barre de part unique (part du total de la fenêtre). */
+  private shareBar(frac: number, color: string): string {
+    const w = Math.max(0, Math.min(100, frac * 100));
+    return (
+      `<span class="stats-pbar"><i style="width:${w.toFixed(2)}%;background:${color}"></i></span>`
+    );
+  }
+
+  /** Barre de composition : les enfants (agents d'un jour, modèles
+   *  d'un agent) partagent `total` — le reliquat non attribué reste
+   *  vide, honnêtement visible. */
+  private compBar(
+    parts: { name: string; active: number }[],
+    total: number,
+  ): string {
+    if (total <= 0 || !parts.length) return `<span class="stats-pbar"></span>`;
+    const segs = [...parts]
+      .sort((a, b) => b.active - a.active)
+      .map((p, i) => {
+        const w = Math.max(0, Math.min(100, (p.active / total) * 100));
+        const tip = `${p.name} — ${this.fmtDur(p.active)} (${this.fmtPct(p.active / total)})`;
+        return `<i style="width:${w.toFixed(2)}%;background:${colorOf(i)}" title="${q(esc(tip))}"></i>`;
+      })
+      .join("");
+    return `<span class="stats-pbar">${segs}</span>`;
+  }
+
+  /** Liste de répartition (agents ou modèles agrégés sur la fenêtre). */
+  private distHtml(): string {
+    const tot = this.totals();
+    const grand = Math.max(tot.active_secs, 1e-9);
+    const agents = [...this.agentTotals().entries()]
+      .map(([name, v]) => ({ name, ...v }))
+      .sort((a, b) => b.active_secs - a.active_secs || a.name.localeCompare(b.name));
+    const models = [...this.modelTotals().entries()]
+      .map(([name, v]) => ({ name: name || t("stats_model_unknown"), ...v }))
+      .sort((a, b) => b.active_secs - a.active_secs || a.name.localeCompare(b.name));
+    const row = (
+      name: string,
+      active: number,
+      user: number,
+      agentMsgs: number,
+      costs: Record<string, number>,
+      i: number,
+    ) => {
+      const color = colorOf(i);
+      return (
+        `<div class="stats-dist-row">` +
+        `<span class="stats-dist-name"><i class="stats-dot" style="background:${color}"></i>${esc(name)}</span>` +
+        this.shareBar(active / grand, color) +
+        `<span class="stats-dist-pct">${esc(this.fmtPct(active / grand))}</span>` +
+        `<span class="stats-dist-val num">${esc(this.fmtDur(active))}</span>` +
+        `<span class="stats-dist-msgs num">${esc(String(user))} · ${esc(String(agentMsgs))}</span>` +
+        `<span class="stats-dist-costs">${this.fmtCosts(costs)}</span>` +
+        `</div>`
+      );
+    };
+    let h = `<div class="stats-sec"><div class="stats-sec-title">${esc(t("stats_dist_agents"))}</div>`;
+    h += agents.map((a, i) => row(a.name, a.active_secs, a.user_messages, a.agent_messages, a.costs, i)).join("");
+    h += `</div><div class="stats-sec"><div class="stats-sec-title">${esc(t("stats_dist_models"))}</div>`;
+    h += models.map((m, i) => row(m.name, m.active_secs, m.user_messages, m.agent_messages, m.costs, i)).join("");
+    return `${h}</div>`;
+  }
+
   private render() {
     const body = $("stats-body");
     const cov = $("stats-cov") as HTMLElement;
     body.innerHTML = "";
     cov.hidden = true;
     this.syncNote();
+    this.chartRo?.disconnect();
+    this.chartRo = null;
     if (!this.effectiveCapable(this.selectedConn())) return; // note dédiée affichée
     if (this.err) {
       body.innerHTML = `<div class="stats-note err">${esc(this.err)}</div>`;
@@ -370,12 +639,38 @@ export class StatsPanel {
       body.innerHTML = `<div class="stats-note">${esc(t("stats_empty"))}</div>`;
       return;
     }
+    const dash = document.createElement("div");
+    dash.className = "stats-dash";
+    dash.innerHTML = this.summaryHtml() + this.chartHtml() + this.distHtml();
+    const wrap = document.createElement("div");
+    wrap.className = "stats-table-wrap";
     const tbl = document.createElement("table");
     tbl.className = "stats-table";
+    const thead = document.createElement("thead");
+    // Deux rangées : « Messages » regroupe user/agent — les colonnes
+    // restent alignées et explicites sur les 3 niveaux de lignes.
+    thead.innerHTML =
+      `<tr>` +
+      `<th rowspan="2">${esc(t("stats_col_date"))}</th>` +
+      `<th rowspan="2">${esc(t("stats_col_share"))}</th>` +
+      `<th rowspan="2" class="num">${esc(t("stats_col_active"))}</th>` +
+      `<th rowspan="2" class="num">${esc(t("stats_col_sessions"))}</th>` +
+      `<th colspan="2">${esc(t("stats_col_msgs"))}</th>` +
+      `<th rowspan="2" class="num">${esc(t("stats_col_costs"))}</th>` +
+      `</tr><tr>` +
+      `<th class="num">${esc(t("stats_col_msg_user"))}</th>` +
+      `<th class="num">${esc(t("stats_col_msg_agent"))}</th>` +
+      `</tr>`;
+    tbl.appendChild(thead);
+    const tbody = document.createElement("tbody");
     for (const d of this.rows) {
-      tbl.appendChild(this.dayBlock(d));
+      tbody.appendChild(this.dayBlock(d));
     }
-    body.appendChild(tbl);
+    tbl.appendChild(tbody);
+    wrap.appendChild(tbl);
+    body.appendChild(dash);
+    body.appendChild(wrap);
+    this.watchChart();
     // Couverture honnête (#467) : la fenêtre peut être plus large que
     // l'historique agrégé (feature récente, sessions supprimées,
     // démon neuf). Une fois toutes les pages drainées, le jour le
@@ -389,8 +684,108 @@ export class StatsPanel {
     }
   }
 
+  /** Redessine le graphe quand le panneau change de largeur — le
+   *  canvas suit `width:100%` en CSS, seul le backing store DPR est
+   *  à recaler (pattern drawMetrics du backlog). */
+  private watchChart() {
+    const c = $("stats-chart") as HTMLCanvasElement | null;
+    if (!c) return;
+    this.chartRo = new ResizeObserver(() => this.drawChart());
+    this.chartRo.observe(c);
+    this.drawChart();
+  }
+
+  /** Barres = durée active / jour, courbe = messages / jour — canvas
+   *  maison (pas de lib de chart), couleurs = vars thème résolues.
+   *  Chaque série est normalisée à son propre max (échelles propres,
+   *  noté dans la légende). */
+  private drawChart() {
+    const c = $("stats-chart") as HTMLCanvasElement | null;
+    if (!c || !this.rows.length) return;
+    const days = [...this.rows].reverse(); // RPC = descendant → chrono
+    const w = c.clientWidth || 320;
+    const h = c.clientHeight || 140;
+    const dpr = window.devicePixelRatio || 1;
+    c.width = Math.round(w * dpr);
+    c.height = Math.round(h * dpr);
+    const ctx = c.getContext("2d");
+    if (!ctx) return;
+    ctx.scale(dpr, dpr);
+    const padT = 10, padB = 18, padL = 4, padR = 4;
+    const iw = w - padL - padR;
+    const ih = h - padT - padB;
+    let maxA = 0, maxM = 0;
+    for (const d of days) {
+      maxA = Math.max(maxA, d.active_secs);
+      maxM = Math.max(maxM, d.user_messages + d.agent_messages);
+    }
+    maxA = Math.max(maxA, 1);
+    maxM = Math.max(maxM, 1);
+
+    const dim = themeRgb("--dim") ?? "#888";
+    ctx.strokeStyle = dim;
+    ctx.fillStyle = dim;
+    ctx.lineWidth = 1;
+    ctx.globalAlpha = 0.25;
+    for (const g of [0, 0.5, 1]) {
+      const y = padT + ih * g;
+      ctx.beginPath();
+      ctx.moveTo(padL, y);
+      ctx.lineTo(w - padR, y);
+      ctx.stroke();
+    }
+    ctx.globalAlpha = 1;
+
+    const n = days.length;
+    const slot = iw / n;
+    const bw = Math.min(slot * 0.62, 26);
+    const accent = themeRgb("--accent") ?? "#cdb68c";
+    const warn = themeRgb("--warn") ?? "#e0c996";
+    days.forEach((d, i) => {
+      const x = padL + i * slot + (slot - bw) / 2;
+      const bh = (d.active_secs / maxA) * ih;
+      if (bh > 0) {
+        ctx.fillStyle = accent;
+        ctx.globalAlpha = 0.85;
+        ctx.fillRect(x, padT + ih - bh, bw, bh);
+        ctx.globalAlpha = 1;
+      }
+    });
+    // Courbe messages : points centrés sur chaque slot.
+    ctx.strokeStyle = warn;
+    ctx.lineWidth = 1.5;
+    ctx.beginPath();
+    days.forEach((d, i) => {
+      const cx = padL + i * slot + slot / 2;
+      const cy = padT + ih * (1 - (d.user_messages + d.agent_messages) / maxM);
+      if (i === 0) ctx.moveTo(cx, cy);
+      else ctx.lineTo(cx, cy);
+    });
+    ctx.stroke();
+    ctx.fillStyle = warn;
+    for (const [i, d] of days.entries()) {
+      const m = d.user_messages + d.agent_messages;
+      if (!m) continue;
+      const cx = padL + i * slot + slot / 2;
+      const cy = padT + ih * (1 - m / maxM);
+      ctx.beginPath();
+      ctx.arc(cx, cy, 1.8, 0, Math.PI * 2);
+      ctx.fill();
+    }
+    // Étiquettes d'axe : ~8 dates max, aux jours pleins.
+    ctx.font = "9px ui-monospace, SFMono-Regular, monospace";
+    ctx.textAlign = "center";
+    const step = Math.max(1, Math.ceil(n / 8));
+    for (let i = 0; i < n; i++) {
+      if (i % step !== 0 && i !== n - 1) continue;
+      ctx.fillText(days[i].date.slice(5), padL + i * slot + slot / 2, h - 5);
+    }
+  }
+
   /** Un jour = ligne résumé cliquable + sous-lignes agents/modèles
-   *  dépliées (détail honnête : chaque unité reste sous son agent). */
+   *  dépliées (détail honnête : chaque unité reste sous son agent).
+   *  7 colonnes stables : date, répartition, durée, sessions,
+   *  msgs user, msgs agent, coûts. */
   private dayBlock(d: DayRow): DocumentFragment {
     const frag = document.createDocumentFragment();
     const open = this.expanded.has(d.date);
@@ -398,9 +793,14 @@ export class StatsPanel {
     tr.className = "stats-day";
     tr.innerHTML =
       `<td class="stats-date">${icon(open ? "chev-down" : "chev-right")}${esc(d.date)}</td>` +
-      `<td class="num">${this.fmtDur(d.active_secs)}</td>` +
-      `<td class="num">${d.sessions}</td>` +
-      `<td class="num">${d.user_messages + d.agent_messages}</td>` +
+      `<td class="stats-share">${this.compBar(
+        d.by_agent.map((a) => ({ name: a.agent, active: a.active_secs })),
+        d.active_secs,
+      )}</td>` +
+      `<td class="num">${esc(this.fmtDur(d.active_secs))}</td>` +
+      `<td class="num">${esc(String(d.sessions))}</td>` +
+      `<td class="num">${esc(String(d.user_messages))}</td>` +
+      `<td class="num">${esc(String(d.agent_messages))}</td>` +
       `<td class="stats-costs">${this.fmtCosts(d.costs)}</td>`;
     tr.onclick = () => {
       if (this.expanded.has(d.date)) this.expanded.delete(d.date);
@@ -420,9 +820,17 @@ export class StatsPanel {
     tr.className = "stats-agent";
     tr.innerHTML =
       `<td class="stats-agent-name">${esc(a.agent)}</td>` +
-      `<td class="num">${this.fmtDur(a.active_secs)}</td>` +
-      `<td class="num">${a.sessions}</td>` +
-      `<td class="num">${a.user_messages + a.agent_messages}</td>` +
+      `<td class="stats-share">${this.compBar(
+        a.models.map((m) => ({
+          name: m.model ?? t("stats_model_unknown"),
+          active: m.active_secs,
+        })),
+        a.active_secs,
+      )}</td>` +
+      `<td class="num">${esc(this.fmtDur(a.active_secs))}</td>` +
+      `<td class="num">${esc(String(a.sessions))}</td>` +
+      `<td class="num">${esc(String(a.user_messages))}</td>` +
+      `<td class="num">${esc(String(a.agent_messages))}</td>` +
       `<td class="stats-costs">${this.fmtCosts(a.costs)}</td>`;
     frag.appendChild(tr);
     for (const m of a.models) {
@@ -430,8 +838,15 @@ export class StatsPanel {
       mr.className = "stats-model";
       mr.innerHTML =
         `<td class="stats-model-name">${esc(m.model ?? t("stats_model_unknown"))}</td>` +
-        `<td class="num">${this.fmtDur(m.active_secs)}</td>` +
-        `<td class="num">${m.user_messages + m.agent_messages}</td>` +
+        // Feuille : sa part dans la durée active de l'agent parent.
+        `<td class="stats-share">${this.shareBar(
+          a.active_secs > 0 ? m.active_secs / a.active_secs : 0,
+          colorOf(0),
+        )}</td>` +
+        `<td class="num">${esc(this.fmtDur(m.active_secs))}</td>` +
+        `<td class="num stats-na">—</td>` +
+        `<td class="num">${esc(String(m.user_messages))}</td>` +
+        `<td class="num">${esc(String(m.agent_messages))}</td>` +
         `<td class="stats-costs">${this.fmtCosts(m.costs)}</td>`;
       frag.appendChild(mr);
     }
