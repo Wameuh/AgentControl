@@ -31,6 +31,7 @@ import {
   stripCatalogBadge,
   thoughtLevelOpt,
 } from "./modelbar";
+import { cfgModeLabel, cfgOptTitle, cfgValueLabel } from "./cfg-i18n";
 import { sessionBypass } from "./bypass";
 import { costFor, ensureCosts } from "./modelcosts";
 import { notifications } from "./notifications";
@@ -1140,8 +1141,8 @@ export class ChatView {
       ms.hidden = false;
       ms.innerHTML = "";
       const items = modeOpt
-        ? modeOpt.options.map((o) => ({ v: o.value, label: o.name || o.value }))
-        : app.current.available_modes.map((m) => ({ v: m, label: m }));
+        ? modeOpt.options.map((o) => ({ v: o.value, label: cfgModeLabel(o.value, o.name || o.value) }))
+        : app.current.available_modes.map((m) => ({ v: m, label: cfgModeLabel(m) }));
       for (const it of items) {
         const o = document.createElement("option");
         o.value = it.v;
@@ -1399,12 +1400,12 @@ export class ChatView {
     for (const o of copts) {
       if (o === modeOpt || o === modelOpt || o === boundThought || !(o.options?.length)) continue;
       const sel = document.createElement("select");
-      sel.title = o.name || o.id;
+      sel.title = cfgOptTitle(o);
       sel.dataset.cfgid = o.id;
       for (const opt of o.options) {
         const el = document.createElement("option");
         el.value = opt.value;
-        el.textContent = opt.name || opt.value;
+        el.textContent = cfgValueLabel(o, opt.value, opt.name || opt.value);
         sel.appendChild(el);
       }
       sel.value = o.currentValue ?? "";

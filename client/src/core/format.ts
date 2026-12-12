@@ -4,7 +4,7 @@
 // ---------------------------------------------------------------------------
 
 import { esc, q } from "./escape.ts";
-import { t } from "../i18n/index.ts";
+import { getLang, t } from "../i18n/index.ts";
 
 // Option « images en ligne » (Settings) : politique de chargement des
 // images DISTANTES (http/https) dans les rendus markdown et linkify —
@@ -687,27 +687,46 @@ export const VID_MIME: Record<string, string> = {
   avi: "video/x-msvideo",
 };
 
-export const fmtSize = (n: number) =>
-  n >= 1 << 20 ? `${(n / (1 << 20)).toFixed(1)} MB`
-  : n >= 1024 ? `${(n / 1024).toFixed(0)} kB`
-  : `${n} B`;
+/** Unités de taille localisées : fr « Ko/Mo/o », en « KB/MB/B »,
+ *  es/de « KB/MB/B » — le fil d'agent écrit « Ko », l'arbre fichiers
+ *  « kB » : une seule convention par langue. */
+const SIZE_UNITS: Record<string, [string, string, string]> = {
+  fr: ["Mo", "Ko", "o"],
+};
+const SIZE_UNITS_DEFAULT: [string, string, string] = ["MB", "kB", "B"];
+
+export const fmtSize = (n: number) => {
+  const [mu, ku, bu] = SIZE_UNITS[getLang()] ?? SIZE_UNITS_DEFAULT;
+  return n >= 1 << 20 ? `${(n / (1 << 20)).toFixed(1)} ${mu}`
+  : n >= 1024 ? `${(n / 1024).toFixed(0)} ${ku}`
+  : `${n} ${bu}`;
+};
 
 export const fmtTok = (n: number) =>
   n >= 1e6 ? `${(n / 1e6).toFixed(1)}M` : n >= 1e3 ? `${Math.round(n / 1e3)}k` : String(n);
 
-/** Durée courte pour les tooltips (âge d'un waiter, #189) :
- *  "34 s", "12 min", "1 h 05", "2 j". < 1 s → "0 s" (l'appelant
- *  affiche « à l'instant »). */
+/** Unités de durée par langue : en « s/min/h/d », fr « s/min/h/j »,
+ *  es « s/min/h/d », de « s/Min/Std./T ». */
+const DUR_UNITS: Record<string, [string, string, string, string]> = {
+  fr: ["s", "min", "h", "j"],
+  de: ["s", "Min.", "Std.", "T"],
+};
+const DUR_UNITS_DEFAULT: [string, string, string, string] = ["s", "min", "h", "d"];
+
+/** Durée courte pour les tooltips (âge d'un waiter, #189), unités
+ *  localisées : "34 s", "12 min", "1 h 05", "2 j" (fr). < 1 s → "0 s"
+ *  (l'appelant affiche « à l'instant »). */
 export const fmtDur = (secs: number): string => {
+  const [us, um, uh, ud] = DUR_UNITS[getLang()] ?? DUR_UNITS_DEFAULT;
   const s = Math.max(0, Math.round(secs));
-  if (s < 60) return `${s} s`;
-  if (s < 3600) return `${Math.floor(s / 60)} min`;
+  if (s < 60) return `${s} ${us}`;
+  if (s < 3600) return `${Math.floor(s / 60)} ${um}`;
   if (s < 86400) {
     const h = Math.floor(s / 3600);
     const m = Math.round((s % 3600) / 60);
-    if (m === 0) return `${h} h`;
-    if (m === 60) return `${h + 1} h`;
-    return `${h} h ${String(m).padStart(2, "0")}`;
+    if (m === 0) return `${h} ${uh}`;
+    if (m === 60) return `${h + 1} ${uh}`;
+    return `${h} ${uh} ${String(m).padStart(2, "0")}`;
   }
-  return `${Math.floor(s / 86400)} j`;
+  return `${Math.floor(s / 86400)} ${ud}`;
 };

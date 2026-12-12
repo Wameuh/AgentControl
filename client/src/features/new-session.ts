@@ -12,6 +12,7 @@ import { confirmBypass, isBypassMode } from "./bypass";
 import { costFor, ensureCosts } from "./modelcosts";
 import { catalogFor, ensureCatalog } from "./modelcatalog";
 import { groupModelOpts, modelLabel, splitModel } from "./modelbar";
+import { cfgEffortLabel, cfgModeLabel } from "./cfg-i18n";
 import type { GroupStore } from "./groups";
 
 /** Valeur sentinelle des selects mode/modèle : saisie libre. */
@@ -115,6 +116,10 @@ export class NewSessionDialog {
         }
       }
     }
+    // Modes : ids techniques annoncés par l'agent (bypassPermissions…)
+    // → libellés produit localisés ; le nom brut reste le repli.
+    if (kind === "mode")
+      for (const x of vals) x.label = cfgModeLabel(x.v, x.label);
     return { vals, cur };
   }
 
@@ -193,8 +198,9 @@ export class NewSessionDialog {
       twrap.hidden = false;
       const d = document.createElement("option");
       d.value = "";
-      const curLabel = topt.currentValue
-        ? topt.options.find((o) => o.value === topt.currentValue)?.name
+      const curOpt = topt.options.find((o) => o.value === topt.currentValue);
+      const curLabel = curOpt
+        ? cfgEffortLabel(curOpt.value, curOpt.name || curOpt.value)
         : undefined;
       d.textContent = curLabel
         ? `${t("opt_default")} (${curLabel})`
@@ -203,7 +209,7 @@ export class NewSessionDialog {
       for (const o of topt.options) {
         const el = document.createElement("option");
         el.value = o.value;
-        el.textContent = o.name || o.value;
+        el.textContent = cfgEffortLabel(o.value, o.name || o.value);
         tsel.appendChild(el);
       }
     }

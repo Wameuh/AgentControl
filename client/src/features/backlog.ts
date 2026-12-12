@@ -30,7 +30,7 @@ import { themeRgb } from "../core/chrome";
 import { icon } from "../ui/icons";
 import { nav } from "../ui/nav";
 import { bindHScroll } from "../mobile/hscroll";
-import { t, type Key } from "../i18n";
+import { getLang, t, type Key } from "../i18n";
 import type { CompItem, ComponentItem } from "../core/types";
 
 /** Nom canonique du composant file dans le catalogue embarqué —
@@ -792,7 +792,7 @@ export class BacklogView {
     const dur = (s: number | null | undefined) =>
       s == null ? "—" : fmtDur(s);
     const num = (x: number | null | undefined) =>
-      x == null ? "—" : String(Math.round(x * 10) / 10);
+      x == null ? "—" : new Intl.NumberFormat(getLang(), { maximumFractionDigits: 1 }).format(x);
     return (
       `<div class="bl-m-cards">` +
       card("bl_m_lead", dur(a?.lead_time_avg_s)) +
@@ -1151,10 +1151,12 @@ function shortId(id: string): string {
 }
 
 /** Durée en secondes → « 42 s », « 23 m », « 5,5 h », « 3,2 j » —
- *  compact façon `rel`, une décimale sous 10 unités, entier au-delà. */
+ *  compact façon `rel`, une décimale sous 10 unités, entier au-delà.
+ *  Séparateur décimal localisé (virgule en fr/es/de, point en en). */
 function fmtDur(sec: number): string {
+  const nf = new Intl.NumberFormat(getLang(), { maximumFractionDigits: 1 });
   const r = (v: number, u: string) =>
-    `${v < 10 ? Math.round(v * 10) / 10 : Math.round(v)} ${u}`;
+    `${nf.format(v < 10 ? Math.round(v * 10) / 10 : Math.round(v))} ${u}`;
   if (sec < 90) return r(sec, "s");
   if (sec < 5400) return r(sec / 60, "m");
   if (sec < 129600) return r(sec / 3600, "h");

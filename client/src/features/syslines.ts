@@ -97,10 +97,10 @@ export function sysLineText(ev: AcEvent): string {
         : T("sys_agent_respawned");
     }
     case "watchdog_silence": {
-      const secs = fmt(num(p, "secs"));
+      const d = fmtDur(num(p, "secs"));
       return num(p, "tools") > 0
-        ? T("sys_watchdog_silence_tools", { secs, tools: fmt(num(p, "tools")) })
-        : T("sys_watchdog_silence", { secs });
+        ? T("sys_watchdog_silence_tools", { d, tools: fmt(num(p, "tools")) })
+        : T("sys_watchdog_silence", { d });
     }
     case "compact_agent": {
       const k = COMPACT_OUTCOME[str(p, "outcome")] ?? "sys_compact_agent_done";
@@ -115,7 +115,7 @@ export function sysLineText(ev: AcEvent): string {
       // → repli générique plutôt qu'un « après 0 s » faux. Rejet
       // métier : la compaction n'a jamais démarré.
       if (reason === "timeout" && num(p, "secs") > 0) {
-        return T("sys_compact_done_timeout", { secs: fmt(num(p, "secs")) });
+        return T("sys_compact_done_timeout", { d: fmtDur(num(p, "secs")) });
       }
       if (reason === "command rejected") {
         return T("sys_compact_rejected");
