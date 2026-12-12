@@ -80,7 +80,13 @@ async function drawQr(payload: string) {
  *  vérité reste pair_poll → "expired", l'affichage est indicatif). */
 function startCountdown(s: PairSession) {
   const tick = () => {
-    $("qr-ttl").textContent = s.left > 0 ? t("qr_ttl", { d: fmtDur(s.left) }) : "";
+    // Expiration : arrondi plafond à la minute — 119 s restants doivent
+    // afficher « 2 min », pas « 1 min » (fmtDur arrondit à l'entier
+    // inférieur par unité).
+    const ceilMin =
+      s.left >= 60 ? s.left + ((60 - (s.left % 60)) % 60) : s.left;
+    $("qr-ttl").textContent =
+      s.left > 0 ? t("qr_ttl", { d: fmtDur(ceilMin) }) : "";
   };
   tick();
   clearInterval(qrTimer);

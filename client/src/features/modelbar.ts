@@ -210,7 +210,10 @@ export function fillEfforts(base: string, cur: string) {
     o.value = e;
     // "[context=…,effort=…]" → contenu lisible sans les crochets
     // ("[]" de cursor = variante par défaut → garder "[]" plutôt que vide)
-    const label = e.startsWith("[") ? e.slice(1, -1) || e : e;
+    const label = cfgEffortLabel(
+      e,
+      e.startsWith("[") ? e.slice(1, -1) || e : e,
+    );
     // Libellé pur pour les résumés (sessionConfigParts) — sans le
     // suffixe coût ajouté au textContent.
     o.dataset.lbl = label;
