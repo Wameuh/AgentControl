@@ -801,7 +801,9 @@ export class StatsPanel {
       `<th rowspan="2" class="num">${esc(t("stats_col_active"))}</th>` +
       `<th rowspan="2" class="num">${esc(t("stats_col_sessions"))}</th>` +
       `<th colspan="2">${esc(t("stats_col_msgs"))}</th>` +
-      `<th rowspan="2" class="num">${esc(t("stats_col_costs"))}</th>` +
+      // « Coûts » = texte (« 1.2 USD · 3 ACU »), pas une valeur
+      // numérique — aligné à gauche comme les cellules .stats-costs.
+      `<th rowspan="2">${esc(t("stats_col_costs"))}</th>` +
       `</tr><tr>` +
       `<th class="num">${esc(t("stats_col_msg_user"))}</th>` +
       `<th class="num">${esc(t("stats_col_msg_agent"))}</th>` +

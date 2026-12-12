@@ -128,7 +128,10 @@
   font-variant-numeric: tabular-nums; color: var(--dim); white-space: nowrap;
 }
 .stats-share { width: 110px; }
-.stats-share .stats-pbar { max-width: 110px; }
+/* Dans une cellule (pas de flex parent), la barre doit occuper la
+   colonne : block + width:100% — le flex:1 de .stats-pbar ne vaut
+   que pour les rangées de répartition. */
+.stats-share .stats-pbar { display: block; width: 100%; max-width: 110px; }
 .stats-day { cursor: pointer; }
 .stats-day:hover td { background: var(--glass); }
 .stats-date { font-weight: 500; white-space: nowrap; }
@@ -150,7 +153,7 @@ body.android #stats-head {
   flex-wrap: wrap; row-gap: 6px;
 }
 body.android #stats-head > select { max-width: 46vw; min-height: 44px; }
-body.android #stats-head button { min-height: 44px; }
+body.android #stats-head button { min-height: 44px; min-width: 44px; }
 body.android #stats-head select { font-size: 15px; }
 body.android .stats-dist-name { flex-basis: 110px; }
 body.android .stats-dist-msgs, body.android .stats-dist-costs { display: none; }
