@@ -752,6 +752,8 @@ export const es: Record<Key, string> = {
   life_compacting: "Compactando el contexto…",
   life_asleep: "Sesión en reposo — el proceso del agente se liberó; se reanudará donde lo dejó.",
   life_dead: "el proceso del agente se ha detenido",
+  life_rl: "Límite de tasa o cuota — el demonio reintenta automáticamente, no hace falta acción.",
+  life_error_kind: "Error — {kind}",
   life_wake: "Despertar",
   resume_wait: "reanudando el agente…",
   resume_ok: "agente reanudado",

@@ -80,19 +80,30 @@ export class Steps {
 
   /** Hauteur cumulée des zones ancrées en bas de #chat : le panneau
    *  overlay se cale juste au-dessus (composer inclus — il grandit
-   *  avec la saisie multi-lignes). */
+   *  avec la saisie multi-lignes ; file/épinglés/terminal ouverts
+   *  comptent aussi pour ne pas être recouverts — revue PR #561). */
   private syncBottom() {
     let b = 0;
-    for (const id of ["composer", "sess-life", "perm-dock"]) {
+    for (const id of [
+      "queue-bar", "queue-panel", "pins-panel", "term-panel",
+      "perm-dock", "sess-life", "composer",
+    ]) {
       const el = $(id);
       if (el && !el.hidden) b += el.offsetHeight;
     }
-    this.panel.style.setProperty("--sp-bottom", `${b}px`);
+    // Garde-fou : un terminal très haut ne doit pas pousser le panneau
+    // hors du viewport (120 px = hauteur mini du panneau).
+    const host = this.panel.offsetParent as HTMLElement | null;
+    const max = host ? Math.max(0, host.clientHeight - 120) : Infinity;
+    this.panel.style.setProperty("--sp-bottom", `${Math.min(b, max)}px`);
   }
 
   private watchBottom() {
     this.bottomObs?.disconnect();
-    const els = ["composer", "sess-life", "perm-dock"]
+    const els = [
+      "queue-bar", "queue-panel", "pins-panel", "term-panel",
+      "perm-dock", "sess-life", "composer",
+    ]
       .map((id) => $(id))
       .filter((el): el is HTMLElement => !!el);
     if (!els.length || typeof ResizeObserver === "undefined") return;

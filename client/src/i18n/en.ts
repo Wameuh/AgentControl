@@ -750,6 +750,8 @@ export const en = {
   life_compacting: "Compacting the context…",
   life_asleep: "Session asleep — the agent process is freed, it will resume where it left off.",
   life_dead: "the agent process has stopped",
+  life_rl: "Rate limit or quota — the daemon retries automatically, no action needed.",
+  life_error_kind: "Error — {kind}",
   life_wake: "Wake up",
   resume_wait: "resuming agent…",
   resume_ok: "agent resumed",

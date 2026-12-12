@@ -752,6 +752,8 @@ export const de: Record<Key, string> = {
   life_compacting: "Kontext wird kompaktiert…",
   life_asleep: "Sitzung im Standby — der Agentprozess wurde freigegeben, sie wird dort fortgesetzt, wo sie aufgehört hat.",
   life_dead: "der Agentprozess wurde beendet",
+  life_rl: "Ratenlimit oder Kontingent — der Daemon versucht es automatisch erneut, keine Aktion nötig.",
+  life_error_kind: "Fehler — {kind}",
   life_wake: "Aufwecken",
   resume_wait: "Agent wird fortgesetzt…",
   resume_ok: "Agent fortgesetzt",

@@ -1475,31 +1475,49 @@ export class ChatView {
       return;
     }
     const st = s.state ?? "";
-    const dead =
-      st === "dead" || st === "interrupted" || st === "failed" || st === "error";
+    // « dead » = process réellement arrêté (dead/interrupted/failed).
+    // « error » est à part : le process peut être encore vivant et le
+    // démon gère certains kinds tout seul (rate_limit/quota = attente
+    // avec retry auto) — ne jamais affirmer « arrêté » ni pousser un
+    // restart manuel dans ce cas (revue PR #561).
+    const dead = st === "dead" || st === "interrupted" || st === "failed";
+    const errored = st === "error";
+    const errKind = s.last_error?.kind ?? "";
+    const rlWait = errored && (errKind === "rate_limit" || errKind === "quota");
     const asleep = st === "asleep" || st === "wait-asleep";
-    const active = dead || asleep || st === "starting" || st === "compacting";
+    const active = dead || errored || asleep || st === "starting" || st === "compacting";
     if (!active) {
       bar.hidden = true;
       return;
     }
     bar.hidden = false;
-    const kind = dead ? "dead" : asleep ? "asleep" : st;
+    const kind = dead ? "dead" : asleep ? "asleep" : rlWait ? "wait" : st;
     const txt =
       st === "starting" ? t("life_starting")
       : st === "compacting" ? t("life_compacting")
       : asleep ? t("life_asleep")
-      : `${sessionStateLabel(st)} — ${t("life_dead")}`;
+      : rlWait ? t("life_rl")
+      : dead ? `${sessionStateLabel(st)} — ${t("life_dead")}`
+      : errKind ? t("life_error_kind", { kind: errKind })
+      : sessionStateLabel("error");
+    const ic =
+      st === "starting" || st === "compacting" ? "loader"
+      : dead || errored ? "warn"
+      : rlWait ? "clock"
+      : "sleep";
     let html =
       `<div class="sl-row sl-${kind}">` +
-      `<span class="sl-ic">${icon(st === "starting" || st === "compacting" ? "loader" : dead ? "warn" : "sleep")}</span>` +
+      `<span class="sl-ic">${icon(ic)}</span>` +
       `<span class="sl-txt">${esc(txt)}</span>`;
-    if (dead || asleep) {
-      html += `<button type="button" class="sl-act" data-life="resume">${esc(dead ? t("resume") : t("life_wake"))}</button>`;
+    // Actions : relancer un process mort ou débloquer une erreur
+    // (resume_session rejoue le spawn même si le process vivait),
+    // réveiller une session endormie — jamais sur une attente
+    // rate_limit/quota que le démon solde seul.
+    if (dead || asleep || (errored && !rlWait)) {
+      html += `<button type="button" class="sl-act" data-life="resume">${esc(asleep ? t("life_wake") : t("resume"))}</button>`;
       // Échec d'auth : le dialogue guidé (login + reprise) est plus
       // efficace qu'un simple relancer — proposé quand le démon le connaît.
-      if (dead && s.last_error?.kind === "auth" &&
-          this.deps.authCapable(s.conn ?? "default")) {
+      if (errKind === "auth" && this.deps.authCapable(s.conn ?? "default")) {
         html += `<button type="button" class="sl-act" data-life="auth">${esc(t("auth_btn"))}</button>`;
       }
     }

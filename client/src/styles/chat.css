@@ -402,7 +402,7 @@ body:not(.android) #chat-more { display: inline-flex; }
    droite DE LA COLONNE, plus au bord de la fenêtre (fini les ~600 px
    de vide en grand écran). Les panneaux du fil (file, épinglés,
    étapes) suivent la colonne ; le terminal reste pleine largeur. */
-#events, #queue-bar, #queue-panel, #pins-panel, #steps-panel, #perm-dock, #composer {
+#events, #queue-bar, #queue-panel, #pins-panel, #steps-panel, #perm-dock, #sess-life, #composer {
   /* width:100% requis : sans taille transverse définie, les marges
      auto absorbent tout l'espace libre et l'item se shrink-wrappe
      (fit-content) au lieu de s'étirer puis se centrer.
@@ -1391,6 +1391,8 @@ html.nocv #events > .ev {
 .sl-ic .ic { width: 14px; height: 14px; display: block; }
 .sl-ic .ic-loader { animation: spin 1s linear infinite; }
 .sl-dead .sl-ic, .sl-asleep .sl-ic { color: var(--warn, var(--dim)); }
+.sl-error .sl-ic { color: var(--err); }
+.sl-wait .sl-ic { color: var(--st-wait, var(--dim)); }
 .sl-txt {
   flex: 1; min-width: 0; font-size: 12px; color: var(--muted);
   overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
