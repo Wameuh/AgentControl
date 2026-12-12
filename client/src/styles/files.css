@@ -68,7 +68,10 @@
   color: var(--dim); font-size: 11px; white-space: nowrap;
   min-width: 0; overflow: hidden; text-overflow: ellipsis;
   flex: none;
+  display: inline-flex; align-items: center; gap: 4px;
 }
+#fv-status .ic { width: 11px; height: 11px; flex: none; }
+#fv-status .ic-loader { animation: spin 1s linear infinite; }
 #fv-enc {
   background: transparent; color: var(--muted); border: 1px solid var(--line);
   border-radius: 4px; font-size: 11px; padding: 1px 3px;
@@ -79,6 +82,9 @@
 #fv-loadall {
   background: none; border: 1px solid var(--line); border-radius: 4px;
   color: var(--dim); font-size: 11px; padding: 1px 7px; cursor: pointer;
+  /* « tout charger » sur une ligne : sans nowrap le libellé cassait
+     sur 2 lignes dans une barre déjà saturée (revue m-5). */
+  white-space: nowrap; flex: none;
 }
 #fv-loadall:hover { color: var(--ink); border-color: var(--accent); }
 #fv-md, #fv-edit, #fv-save, #fv-zin, #fv-zout {
@@ -88,6 +94,13 @@
 #fv-md:hover, #fv-edit:hover, #fv-save:hover:not(:disabled),
 #fv-zin:hover, #fv-zout:hover { color: var(--ink); }
 #fv-md.on, #fv-edit.on { color: var(--accent-ink); }
+/* « Éditer » : pastille explicite au lieu d'un texte collé au bord
+   droit de la barre (revue m-5) — après la règle groupée pour gagner
+   à spécificité égale. */
+#fv-edit {
+  padding: 3px 8px; border: 1px solid var(--line); border-radius: 6px;
+}
+#fv-edit.on { border-color: var(--accent); }
 #fv-save:disabled { opacity: .35; cursor: default; }
 /* Bandeau conflit : le fichier a changé sur disque pendant l'édition */
 #fv-conflict {
@@ -198,6 +211,12 @@ body.android #fv-bar .fv-lbl { font-size: 13px; }
   max-width: calc(100% - 200px);
   display: flex; flex-direction: column;
   border-right: 1px solid var(--line);
+}
+/* Panneau docké (desktop) : l'explorateur est plafonné pour laisser au
+   viewer une largeur de lecture correcte — à 620 px de panneau le
+   partage 44/56 ne laissait que ~350 px de preview (revue m-9). */
+#file-panel:not(.fp-overlay) #ft-side {
+  width: clamp(200px, 40%, 280px);
 }
 /* Poignée explorateur ↔ preview : affichée seulement quand la colonne
    explorateur l'est (le layout Android empilé n'a pas de split). */

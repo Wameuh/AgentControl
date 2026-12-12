@@ -552,7 +552,10 @@ export class FileExplorer {
     if (this.dirty) {
       st.textContent = `● ${t("fv_dirty")}`;
     } else if (!cur.done && !cur.binary) {
-      st.textContent = `${fmtSize(cur.loaded)} / ${fmtSize(cur.size)}`;
+      // Chargement en cours : spinner + progression — « 0 B/0 B » nu
+      // laissait croire le viewer gelé (revue m-5).
+      st.innerHTML =
+        `${icon("loader")} ${esc(fmtSize(cur.loaded))} / ${esc(fmtSize(cur.size))}`;
     } else {
       st.textContent = fmtSize(cur.size);
     }
@@ -815,13 +818,16 @@ export class FileExplorer {
   }
 
   /** Largeur « voulue » du panneau : préférence persistée par le drag,
-   *  défaut 620 px (largeur d'ouverture historique — l'arbre + le
-   *  viewer ont besoin de place). Source unique du dimensionnement :
+   *  défaut 700 px (à 620 l'explorateur + le viewer laissaient ~350 px
+   *  de preview — trop étroit pour lire un fichier, revue m-9).
+   *  Source unique du dimensionnement :
    *  le plafond du mode courant borne l'AFFICHAGE, jamais la
    *  préférence — ré-agrandissement = restauration (#485 review). */
   private fpWantedW(): number {
     const saved = Number(localStorage.getItem("ac-filepanel-w"));
-    return saved > 0 ? saved : 620;
+    // 700 px par défaut : à 620 l'explorateur + le viewer laissaient
+    // ~350 px de preview — trop étroit pour lire un fichier (revue m-9).
+    return saved > 0 ? saved : 700;
   }
 
   /** Applique le mode (dock ↔ overlay) et la largeur = préférence
@@ -2141,9 +2147,10 @@ export class FileExplorer {
 
     // Splitter explorateur ↔ preview (#ft-side / #file-viewer) : drag
     // borné (≥ FT_SIDE_MIN côté arbre, ≥ FT_VIEW_MIN côté preview),
-    // largeur persistée, dbl-clic = retour au 44 % par défaut, flèches
-    // ←/→ quand la poignée a le focus. Masqué par CSS quand #ft-side
-    // est caché ou sous body.android (layout empilé, pas de split).
+    // largeur persistée, dbl-clic = retour à la largeur CSS par défaut
+    // (clamp docké / 44 % overlay), flèches ←/→ quand la poignée a le
+    // focus. Masqué par CSS quand #ft-side est caché ou sous
+    // body.android (layout empilé, pas de split).
     const side = $("ft-side");
     const sd = $("ft-split");
     sd.setAttribute("aria-label", sd.title);

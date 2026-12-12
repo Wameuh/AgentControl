@@ -402,7 +402,7 @@ body:not(.android) #chat-more { display: inline-flex; }
    droite DE LA COLONNE, plus au bord de la fenêtre (fini les ~600 px
    de vide en grand écran). Les panneaux du fil (file, épinglés,
    étapes) suivent la colonne ; le terminal reste pleine largeur. */
-#events, #queue-bar, #queue-panel, #pins-panel, #steps-panel, #perm-dock, #composer {
+#events, #queue-bar, #queue-panel, #pins-panel, #steps-panel, #perm-dock, #sess-life, #composer {
   /* width:100% requis : sans taille transverse définie, les marges
      auto absorbent tout l'espace libre et l'item se shrink-wrappe
      (fit-content) au lieu de s'étirer puis se centrer.
@@ -952,9 +952,11 @@ img.md-img {
   position: absolute; left: 0; bottom: 0; height: 2px;
   background: var(--accent); transition: width .15s;
 }
-/* Bouton « + » : carré icône, aligné sur le champ. */
+/* Bouton « + » : carré icône, centré sur la hauteur de la ligne
+   input+boutons — flex-start le collait en haut dès que le champ ou
+   « Envoyer » dépassait sa hauteur (revue c-3). */
 #btn-attach {
-  align-self: flex-start; display: inline-flex; align-items: center;
+  align-self: center; display: inline-flex; align-items: center;
   justify-content: center; width: 38px; height: 38px; flex: none;
   border-radius: 10px; border: 1px solid var(--line);
   background: rgba(var(--tint-rgb), .05); color: var(--dim); cursor: pointer;
@@ -966,7 +968,7 @@ img.md-img {
    « + » ; l'état « écoute » = icône stop + anneau pulsant réactif au
    niveau (--stt-lvl posé par stt_level), lisible sans la couleur seule. */
 #btn-mic {
-  align-self: flex-start; display: inline-flex; align-items: center;
+  align-self: center; display: inline-flex; align-items: center;
   justify-content: center; width: 38px; height: 38px; flex: none;
   border-radius: 10px; border: 1px solid var(--line);
   background: rgba(var(--tint-rgb), .05); color: var(--dim);
@@ -1377,6 +1379,32 @@ html.nocv #events > .ev {
 }
 
 
+/* Bandeau d'état de cycle de vie (#sess-life, revue #493 M-11) :
+   démarrage / morte / veille / compactage — indication + action. */
+#sess-life {
+  flex-shrink: 0; padding: 6px 14px;
+  border-top: 1px solid var(--line);
+  background: rgba(var(--tint-rgb), .02);
+}
+.sl-row { display: flex; align-items: center; gap: 8px; }
+.sl-ic { flex: none; display: inline-flex; color: var(--dim); }
+.sl-ic .ic { width: 14px; height: 14px; display: block; }
+.sl-ic .ic-loader { animation: spin 1s linear infinite; }
+.sl-dead .sl-ic, .sl-asleep .sl-ic { color: var(--warn, var(--dim)); }
+.sl-error .sl-ic { color: var(--err); }
+.sl-wait .sl-ic { color: var(--st-wait, var(--dim)); }
+.sl-txt {
+  flex: 1; min-width: 0; font-size: 12px; color: var(--muted);
+  overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
+}
+.sl-act {
+  flex: none; padding: 3px 10px; font-size: 11.5px;
+  border: 1px solid var(--line); border-radius: 8px;
+  background: var(--glass); color: var(--fg);
+}
+.sl-act:hover:not(:disabled) { border-color: var(--accent); color: var(--accent-ink); }
+.sl-act:disabled { opacity: .5; cursor: default; }
+
 /* File d'attente des prompts */
 #queue-bar {
   display: flex; flex-wrap: wrap; gap: 6px;
@@ -1392,6 +1420,17 @@ html.nocv #events > .ev {
 #queue-open .ic { width: 12px; height: 12px; }
 #queue-open .n { font-variant-numeric: tabular-nums; }
 #queue-open.on { border-color: var(--accent); color: var(--accent-ink); }
+/* Puce résumé (panneau ouvert ou mobile) : le 1er message doit être
+   tronqué, sinon sa largeur intrinsèque déborde #queue-bar — hors
+   Android le bouton reste flex:none et ne se compresse pas (revue
+   #561). */
+#queue-open.q-chip {
+  flex: 0 1 auto; max-width: 100%; min-width: 0; overflow: hidden;
+}
+#queue-open.q-chip .q-ex {
+  min-width: 0; overflow: hidden; text-overflow: ellipsis;
+  white-space: nowrap;
+}
 .q-item {
   display: flex; align-items: center; gap: 5px; max-width: 340px;
   /* min-width:auto (min-content) : la chip ne se comprime pas sous ses
@@ -1400,6 +1439,11 @@ html.nocv #events > .ev {
   background: var(--glass); border: 1px solid var(--line);
   border-radius: 8px; padding: 3px 8px; font-size: 11.5px;
 }
+/* Puces-résumé cliquables (M-13) : ouvrent #queue-panel — curseur,
+   survol et focus clavier explicites. */
+.q-item.q-sum { cursor: pointer; }
+.q-item.q-sum:hover { border-color: var(--accent); }
+.q-item.q-sum:focus-visible { outline: 2px solid var(--accent); outline-offset: 1px; }
 .q-item .q-txt {
   flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis;
   white-space: nowrap; color: var(--muted);
@@ -1582,12 +1626,28 @@ body.android .ev.pinned .pin-tag { opacity: 1; }
 .pin-unpin .ic { width: 11px; height: 11px; display: block; }
 .pin-unpin:hover { border-color: var(--accent); color: var(--accent-ink); }
 
-/* Panneau des étapes de tâche (skill ac-steps) : dans le flux comme
-   #pins-panel — nom + badge coloré par statut. */
+/* Panneau des étapes de tâche (skill ac-steps) : OVERLAY au-dessus des
+   zones basses du fil — en flux il rognait le fil d'un coup sec et son
+   fond translucide laissait voir le fil en light (revue m-3). La bande
+   inférieure (--sp-bottom, mesurée par Steps sur queue/pins/terminal/
+   perm-dock/sess-life/composer) le garde au-dessus de la zone de saisie
+   et des panneaux ouverts ; --sp-ovl pose le mode flottant
+   (Steps.togglePanel). */
 #steps-panel {
-  flex-shrink: 0; display: flex; flex-direction: column; max-height: 42%;
+  flex-shrink: 0; display: flex; flex-direction: column;
   border-top: 1px solid var(--line);
   background: rgba(var(--tint-rgb), .02);
+}
+#steps-panel.sp-ovl {
+  position: absolute; z-index: 20;
+  left: 50%; transform: translateX(-50%);
+  bottom: var(--sp-bottom, 0px);
+  width: min(calc(100% - 24px), var(--read-col-w, 900px));
+  max-width: none; margin-inline: 0;
+  max-height: min(55%, 420px);
+  border: 1px solid var(--line); border-radius: 12px;
+  box-shadow: 0 -8px 30px rgba(0, 0, 0, .45);
+  background: var(--panel-solid);
 }
 #sp-head {
   display: flex; align-items: center; gap: 8px; flex: none;

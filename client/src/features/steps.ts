@@ -29,6 +29,12 @@ export class Steps {
   private sid = "";
   /** Sid avec un session_info en vol — dedup des déclencheurs. */
   private loading = "";
+  /** Zones dont la hauteur pousse le panneau overlay (bas du #chat). */
+  private bottomObs: ResizeObserver | null = null;
+  /** Liste rechargée/modifiée → le badge « étape en cours » du header
+   *  doit se resynchroniser (injecté par main.ts, évite l'import
+   *  circulaire features → features). */
+  onItemsChanged: () => void = () => {};
 
   init() {
     $("btn-steps").onclick = () => this.togglePanel();
@@ -39,6 +45,13 @@ export class Steps {
     return !this.panel.hidden;
   }
 
+  /** Une étape « in_progress » existe — pilote le badge « étape en
+   *  cours » du header (revue m-3 : idle + étapes actives ≠
+   *  « au repos »). */
+  active(): boolean {
+    return this.items.some((s) => s.status === "in_progress");
+  }
+
   togglePanel() {
     if (this.isOpen) {
       this.close();
@@ -46,6 +59,12 @@ export class Steps {
     }
     if (!app.current) return;
     this.panel.hidden = false;
+    // Overlay : ne pousse plus le fil (revue m-3). --sp-bottom = hauteur
+    // des zones sous le panneau (composer, bandeau lifecycle, dock
+    // permissions) — recalculée à l'ouverture et à chaque resize.
+    this.panel.classList.add("sp-ovl");
+    this.syncBottom();
+    this.watchBottom();
     this.renderPanel();
     // Liste potentiellement modifiée par l'agent/depuis un autre client
     // → refresh à chaque ouverture (session_info porte `steps`).
@@ -54,6 +73,42 @@ export class Steps {
 
   close() {
     this.panel.hidden = true;
+    this.panel.classList.remove("sp-ovl");
+    this.bottomObs?.disconnect();
+    this.bottomObs = null;
+  }
+
+  /** Hauteur cumulée des zones ancrées en bas de #chat : le panneau
+   *  overlay se cale juste au-dessus (composer inclus — il grandit
+   *  avec la saisie multi-lignes ; file/épinglés/terminal ouverts
+   *  comptent aussi pour ne pas être recouverts — revue PR #561). */
+  private syncBottom() {
+    let b = 0;
+    for (const id of [
+      "queue-bar", "queue-panel", "pins-panel", "term-panel",
+      "perm-dock", "sess-life", "composer",
+    ]) {
+      const el = $(id);
+      if (el && !el.hidden) b += el.offsetHeight;
+    }
+    // Garde-fou : un terminal très haut ne doit pas pousser le panneau
+    // hors du viewport (120 px = hauteur mini du panneau).
+    const host = this.panel.offsetParent as HTMLElement | null;
+    const max = host ? Math.max(0, host.clientHeight - 120) : Infinity;
+    this.panel.style.setProperty("--sp-bottom", `${Math.min(b, max)}px`);
+  }
+
+  private watchBottom() {
+    this.bottomObs?.disconnect();
+    const els = [
+      "queue-bar", "queue-panel", "pins-panel", "term-panel",
+      "perm-dock", "sess-life", "composer",
+    ]
+      .map((id) => $(id))
+      .filter((el): el is HTMLElement => !!el);
+    if (!els.length || typeof ResizeObserver === "undefined") return;
+    this.bottomObs = new ResizeObserver(() => this.syncBottom());
+    for (const el of els) this.bottomObs.observe(el);
   }
 
   /** Chargement de la liste de la session affichée — idempotent, dedup
@@ -76,6 +131,7 @@ export class Steps {
       this.items = r.steps ?? [];
       this.sid = s.id;
       this.renderPanel();
+      this.onItemsChanged();
     } catch (e) {
       // Load de fond : coupure transitoire → silence ; échec
       // applicatif (vieux démon sans `steps` dans la réponse) → toast.
@@ -97,6 +153,7 @@ export class Steps {
   sessionChanged() {
     const same = app.current && app.current.id === this.sid;
     this.items = [];
+    this.onItemsChanged(); // le badge « étape en cours » retombe à « au repos » tout de suite
     if (!app.current) {
       this.sid = "";
       this.close();
@@ -115,6 +172,7 @@ export class Steps {
     this.items = steps;
     this.sid = s.id;
     this.renderPanel();
+    this.onItemsChanged();
   }
 
   private renderPanel() {

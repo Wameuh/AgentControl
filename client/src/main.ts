@@ -241,6 +241,7 @@ chat.bind(renderer, {
   termCapable: (c) => conns.rpcCapable(c, "term_open", "terminal"),
   pinCapable: (c) => conns.rpcCapable(c, "list_pinned", "pinned"),
   stepsCapable: (c) => conns.rpcCapable(c, "session_set_steps", "steps"),
+  stepsActive: () => steps.active(),
   capsCapable: (c) => conns.rpcCapable(c, "refresh_agent_caps", "agent_caps"),
   authCapable: (c) => conns.rpcCapable(c, "auth_agent_status", "auth_agents"),
   pinsMark: (el) => pins.markNode(el),
@@ -589,6 +590,9 @@ await listen<{ session: string; event: AcEvent }>("session-event", (msg) => {
   // si c'est la session affichée.
   if (event.type === "steps" && app.current && session === app.current.id) {
     steps.onStepsEvent(event.steps as SessionStep[]);
+    // Le badge « étape en cours » du header dépend de la liste —
+    // resync sans attendre le prochain status_changed (revue m-3).
+    chat.updateHeader();
   }
   if (app.current && session === app.current.id) {
     chat.appendEvent(event, true);
@@ -697,6 +701,7 @@ initModelCosts({ capable: (c) => conns.rpcCapable(c, "model_costs", "model_costs
 initModelCatalog({ capable: (c) => conns.rpcCapable(c, "model_catalog", "model_catalog") });
 pins.init();
 steps.init();
+steps.onItemsChanged = () => chat.updateHeader();
 initReadColGrip();
 // Barre + feuille Session mobiles (S1/S2) : câblage des conditions —
 // mêmes gates capability que l'ancien menu ⋮ du header.
