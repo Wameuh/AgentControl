@@ -667,7 +667,7 @@ async fn compact_steer_busy_queues() {
     // Agent « vivant » (stdin factice — le RPC steer resterait en vol
     // sans jamais répondre) + session native connue + tour en vol :
     // le chemin steer de send_prompt est atteignable.
-    let (tx, _rx) = tokio::sync::mpsc::unbounded_channel::<String>();
+    let (tx, _rx) = tokio::sync::mpsc::unbounded_channel::<agent::StdinLine>();
     *s.stdin_tx.lock().unwrap() = Some(tx);
     s.meta.lock().unwrap().native_session_id = Some("n1".into());
     s.busy.store(true, std::sync::atomic::Ordering::SeqCst);
@@ -703,7 +703,7 @@ async fn compact_steer_busy_queues() {
 #[tokio::test]
 async fn compact_steer_queued_busy_held() {
     let (s, dir) = tmp_session("compact-qsteer");
-    let (tx, _rx) = tokio::sync::mpsc::unbounded_channel::<String>();
+    let (tx, _rx) = tokio::sync::mpsc::unbounded_channel::<agent::StdinLine>();
     *s.stdin_tx.lock().unwrap() = Some(tx);
     s.meta.lock().unwrap().native_session_id = Some("n1".into());
     s.busy.store(true, std::sync::atomic::Ordering::SeqCst);

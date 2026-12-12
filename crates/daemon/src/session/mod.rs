@@ -116,7 +116,7 @@ pub struct Session {
     /// Diffusion live vers les clients subscribés.
     pub events_tx: broadcast::Sender<Event>,
     /// Lignes à écrire sur le stdin de l'agent.
-    stdin_tx: Mutex<Option<mpsc::UnboundedSender<String>>>,
+    stdin_tx: Mutex<Option<mpsc::UnboundedSender<agent::StdinLine>>>,
     /// Requêtes ACP sortantes en attente de réponse.
     acp_pending: Mutex<HashMap<u64, oneshot::Sender<Result<Value, String>>>>,
     /// Permissions / questions de l'agent en attente de réponse utilisateur.
@@ -237,10 +237,11 @@ pub struct Session {
     /// au moment de l'échec) — voir l'init pour l'usage.
     last_failed_prompt: Mutex<Option<QueuedPrompt>>,
     /// Steers en vol : textes des session/prompt concurrents tentés et
-    /// pas encore résolus (accepté → `user_message` journalisé à la
-    /// remise établie, refusé → remis en file). Exposés à côté de la
-    /// file (« injection en cours ») : jamais de bulle user pour un
-    /// message qui peut resservir en file (#469).
+    /// pas encore écrits sur stdin (remise effective, #498 — bulle
+    /// journalisée et entrée soldée dès l'écriture ; refusé avant
+    /// l'écriture ou réponse d'erreur → remis en file). Exposés à côté
+    /// de la file (« injection en cours ») : jamais de bulle user pour
+    /// un message qui peut resservir en file (#469).
     steer_pending: Mutex<Vec<String>>,
     /// Sessions sources des steers pair en vol (session/prompt
     /// concurrent pas encore résolu) : le PeerMessage n'est journalisé
@@ -798,10 +799,11 @@ impl Session {
     }
 
     /// emit() sans flush préalable de cur_text — réservé aux events
-    /// « bulle » d'un steer accepté (user_message #469, peer_message
-    /// #472) : la bulle doit précéder la réponse du steer dans le
-    /// journal même quand son texte est déjà accumulé. prompt_rpc
-    /// appelle flush_text() juste après. Tout autre event passerait
+    /// « bulle » d'un steer à la remise effective (user_message #469/
+    /// #498, peer_message #472/#498) : la bulle doit précéder la
+    /// réponse du steer dans le journal même quand son texte est déjà
+    /// accumulé. La remise soldant steer_pending émet queue_changed
+    /// juste après, qui flushe cur_text. Tout autre event passerait
     /// sinon APRÈS le flush d'emit_inner et inverserait l'ordre
     /// bulle/agent_text.
     pub(crate) fn emit_pre_flush(&self, kind: EventKind) {
