@@ -101,8 +101,15 @@ const measure = () => p.evaluate(() => {
   }
   const bpTxt = hdr.querySelector("#chat-bypass .bp-txt");
   const bp = hdr.querySelector("#chat-bypass");
+  const ctTxt = hdr.querySelector("#chat-title .ct-txt");
   return {
     vw: innerWidth,
+    // Largeur de la COLONNE chat (#chat-header = conteneur des paliers
+    // @container, #490) — pas la fenêtre : un panneau latéral peut la
+    // réduire fortement. Les seuils d'ordre de sacrifice se mesurent
+    // sur cette valeur.
+    paneW: Math.round(hr.width),
+    titleTxtW: ctTxt ? Math.round(ctTxt.getBoundingClientRect().width) : null,
     overlaps, spill, clipped,
     bpTxtShown: bpTxt ? getComputedStyle(bpTxt).display !== "none" : null,
     bpW: bp && !bp.hidden ? Math.round(bp.getBoundingClientRect().width) : null,
@@ -127,14 +134,19 @@ for (const w of WIDTHS) {
     if (m.overlaps.length) fails.push(`${tag} superposition: ${m.overlaps.join(" ; ")}`);
     if (m.spill.length) fails.push(`${tag} hors header: ${m.spill.join(" ; ")}`);
     if (m.clipped.length) fails.push(`${tag} rogné sans ellipsis: ${m.clipped.join(" ; ")}`);
-    // Pastille bypass : texte entier au-delà de 1100 px, icône seule
-    // entre 421 et 1100 px (palier CSS = max-width:1100 inclus),
-    // pastille entière effacée ≤ 420 px.
+    // Titre : jamais réduit au chevron seul — .ct-txt garde une largeur
+    // visible (plancher #chat-title) à TOUTES les largeurs (#490).
+    if (m.titleTxtW !== null && m.titleTxtW < 8)
+      fails.push(`${tag} titre: .ct-txt quasi invisible (${m.titleTxtW}px)`);
+    // Pastille bypass (paliers @container sur la colonne chat, #490) :
+    // texte entier > 1050 px de colonne, icône ⚠ seule entre 431 et
+    // 1050 px, pastille entière effacée ≤ 430 px.
     if (sid === "hx-bypass") {
-      if (w >= 1200 && m.bpTxtShown !== true) fails.push(`${tag} bypass: texte attendu visible`);
-      if (w > 420 && w <= 1100 && m.bpTxtShown !== false) fails.push(`${tag} bypass: icône seule attendue (bp-txt display=${m.bpTxtShown})`);
-      if (w > 420 && w <= 1100 && (m.bpW === null || m.bpW > 60)) fails.push(`${tag} bypass: pastille trop large (${m.bpW}px)`);
-      if (w <= 420 && m.bpW) fails.push(`${tag} bypass: pastille attendue effacée (${m.bpW}px)`);
+      const pw = m.paneW;
+      if (pw > 1050 && m.bpTxtShown !== true) fails.push(`${tag} bypass: texte attendu visible`);
+      if (pw > 430 && pw <= 1050 && m.bpTxtShown !== false) fails.push(`${tag} bypass: icône seule attendue (bp-txt display=${m.bpTxtShown})`);
+      if (pw > 430 && pw <= 1050 && (m.bpW === null || m.bpW > 60)) fails.push(`${tag} bypass: pastille trop large (${m.bpW}px)`);
+      if (pw <= 430 && m.bpW) fails.push(`${tag} bypass: pastille attendue effacée (${m.bpW}px)`);
     }
     console.log(`${fails.length ? "✗" : "✓"} ${tag}  [${m.items.join(" ")}]` +
       (m.overlaps.length ? `  OVERLAPS ${m.overlaps}` : "") +

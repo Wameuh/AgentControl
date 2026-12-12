@@ -104,7 +104,11 @@ function renderOptsPanel() {
 function openOpts() {
   closeMore();
   renderOptsPanel();
-  placeUnder(optsBtn(), optsPop());
+  // Le bouton résumé peut être masqué par les paliers responsives
+  // (colonne ≤ 380 px — son entrée vit alors dans ce menu ⋯) : sa boîte
+  // est nulle, on accroche le panneau sous ⋯ à la place.
+  const b = optsBtn();
+  placeUnder(b.getBoundingClientRect().width ? b : moreBtn(), optsPop());
   setExpanded(optsBtn(), optsPop(), true);
 }
 
@@ -140,6 +144,13 @@ function headItems(): (HeadItem | "sep")[] {
   push("btn-search", t("search_title"), "search");
   push("btn-files", t("files_title"), "folder");
   push("btn-term", t("term_title"), "terminal");
+  // Réglages agent : le bouton résumé #agent-opts est masqué par les
+  // paliers responsives les plus bas (colonne ≤ 380 px) — le panneau
+  // reste accessible via cette entrée du menu ⋯ (clic programmatique,
+  // ancré sous ⋯ par openOpts). offsetParent null = display:none.
+  const ao = optsBtn() as HTMLElement;
+  if (!ao.hidden && ao.offsetParent === null)
+    out.push({ label: t("agent_opts_h"), icon: "sliders", fn: () => ao.click() });
   out.push("sep");
   push("btn-first", t("first_post"), "top");
   push("btn-pins", t("pins_title"), "pin");

@@ -63,21 +63,25 @@ export function renderSessionBar() {
   // « agent · modèle · effort » — libellés des options sélectionnées
   // (sessionConfigParts, source unique avec le header desktop ; les
   // selects restent la référence pour le reste du sous-titre).
-  const sub = sessionConfigParts(s);
-  // Jauge desktop = « Contexte N % » + barre : les tokens exacts vivent
-  // dans .ctx-tok (sous-titre mobile), .ctx-pct/.ctx-bar sont visuels.
-  const ctxTok = $("chat-ctx").querySelector(".ctx-tok");
-  const ctxTxt = ctxTok?.textContent || $("chat-ctx").textContent;
-  if (!$("chat-ctx").hidden && ctxTxt) sub.push(ctxTxt);
+  // Bypass en tête de sous-titre : le ⚠ seul était inexplicable —
+  // le libellé « Sans confirmation » lève l'ambiguïté (#490).
+  const bp = sessionBypass(s);
+  const sub = [...(bp ? [t("bypass_badge")] : []), ...sessionConfigParts(s)];
+  // Jauge desktop = « Contexte N % » + barre : sous-titre = le même
+  // libellé pourcentage (lisible, cohérent avec le desktop) ; les
+  // tokens exacts restent dans .ctx-tok, lus par la feuille Session.
+  const ctxEl = $("chat-ctx");
+  const ctxTxt =
+    ctxEl.querySelector(".ctx-pct")?.textContent?.trim() ||
+    ctxEl.querySelector(".ctx-tok")?.textContent ||
+    ctxEl.textContent;
+  if (!ctxEl.hidden && ctxTxt) sub.push(ctxTxt);
   if (st === "dead" || st === "failed" || st === "interrupted") {
     const badge = $("chat-state");
     if (badge.textContent) sub.push(badge.textContent);
   }
   const subEl = $("m-sbar-sub");
   // Chevron = affordance « tap → feuille » (mockup : sous-titre ⌄).
-  // « Bypass Permissions » : ⚠ dans le sous-titre — la barre mobile
-  // n'a pas la place d'une pastille, l'icône + tooltip suffisent.
-  const bp = sessionBypass(s);
   const html = `${bp ? icon("warn") : ""}<span class="m-sub-t">${esc(sub.join(" · "))}</span>${icon("chev-down")}`;
   if (subEl.innerHTML !== html) subEl.innerHTML = html;
   subEl.title = bp ? t("bypass_tip") : "";
