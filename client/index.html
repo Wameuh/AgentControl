@@ -70,12 +70,18 @@
               <span id="m-sbar-name">—</span>
               <span id="m-sbar-sub"></span>
             </button>
-            <button id="m-sbar-stop" hidden data-icon="stop" data-i18n-title="stop" title="Stop"></button>
+            <button id="m-sbar-stop" hidden data-icon="stop" data-i18n-title="stop" data-i18n-aria="stop" title="Stop" aria-label="Stop"></button>
           </header>
           <header id="chat-header">
             <!-- 3 grappes : identité (le titre a la priorité d'espace),
                  réglages agent (UN bouton résumé → panneau libellé),
-                 actions (Interrompre + icônes + ⋯ regroupant le reste). -->
+                 actions (Interrompre + icônes + ⋯ regroupant le reste).
+                 .ch-in = coquille de colonne (largeur --read-col-w,
+                 conteneur des paliers @container) ; .ch-row porte la
+                 mise en flex + gouttières — l'en-tête et le fil
+                 partagent les mêmes bords en grand écran. -->
+            <div class="ch-in">
+            <div class="ch-row">
             <div class="ch-cl ch-id">
               <span id="chat-gem" hidden data-lint-ok></span>
               <button id="chat-title" type="button" data-i18n-title="title_rename" title="Rename">
@@ -97,6 +103,8 @@
               <button id="btn-files" class="act-ico" hidden data-icon="folder" data-i18n-title="files_title" title="Files"></button>
               <button id="btn-term" class="act-ico" hidden data-icon="terminal" data-i18n-title="term_title" title="Terminal"></button>
               <button id="chat-more" hidden aria-haspopup="menu" aria-expanded="false" data-icon="more" data-i18n-title="menu_title" title="Menu"></button>
+            </div>
+            </div>
             </div>
           </header>
           <!-- Panneau « Réglages de l'agent » (desktop) : chaque option

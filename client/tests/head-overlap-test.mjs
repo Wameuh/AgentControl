@@ -64,6 +64,13 @@ await sleep(700);
 const measure = () => p.evaluate(() => {
   const hdr = document.getElementById("chat-header");
   const hr = hdr.getBoundingClientRect();
+  // .ch-in = coquille de colonne : max-width var(--read-col-w) et
+  // conteneur des paliers @container (#490) — les seuils d'ordre de
+  // sacrifice ET le débordement se mesurent sur SA largeur, pas sur
+  // la fenêtre ni sur la colonne chat entière (panneau latéral ou
+  // plafond 900 px : la largeur utile est plus petite que les deux).
+  const col = hdr.querySelector(".ch-in");
+  const cr = col ? col.getBoundingClientRect() : hr;
   const vis = (e) => {
     const r = e.getBoundingClientRect();
     const s = getComputedStyle(e);
@@ -87,7 +94,7 @@ const measure = () => p.evaluate(() => {
       if (a.x < c.r - 0.5 && c.x < a.r - 0.5) overlaps.push(`${a.id} × ${c.id}`);
     }
   }
-  const spill = items.filter((e) => e.r > hr.right + 1 || e.x < hr.left - 1)
+  const spill = items.filter((e) => e.r > cr.right + 1 || e.x < cr.left - 1)
     .map((e) => `${e.id} [${Math.round(e.x)}..${Math.round(e.r)}]`);
   const clipped = [];
   for (const el of hdr.querySelectorAll("*")) {
@@ -101,11 +108,32 @@ const measure = () => p.evaluate(() => {
   }
   const bpTxt = hdr.querySelector("#chat-bypass .bp-txt");
   const bp = hdr.querySelector("#chat-bypass");
+  const ctTxt = hdr.querySelector("#chat-title .ct-txt");
+  // Pastille rate-limit : si elle est affichée, au moins un enfant
+  // (.rl-pct ou .rl-bar) doit rester visible — jamais une pilule vide
+  // (régression attrapée en revue #558 : pct masqué à 1150, barre à
+  // 1050 → badge creux même en severe).
+  const rl = hdr.querySelector("#chat-rl");
+  const rlShown =
+    !!rl && !rl.hidden && getComputedStyle(rl).display !== "none" &&
+    rl.getBoundingClientRect().width > 1;
+  const rlKids = rlShown
+    ? [...rl.children].filter((c) => {
+        const s = getComputedStyle(c);
+        return s.display !== "none" && c.getBoundingClientRect().width > 1;
+      }).length
+    : -1;
   return {
     vw: innerWidth,
+    // Largeur de la COLONNE DE LECTURE utile (.ch-in = conteneur des
+    // paliers @container, #490) — min(colonne chat, --read-col-w) :
+    // un panneau latéral la réduit, le plafond la fige.
+    paneW: Math.round(cr.width),
+    titleTxtW: ctTxt ? Math.round(ctTxt.getBoundingClientRect().width) : null,
     overlaps, spill, clipped,
     bpTxtShown: bpTxt ? getComputedStyle(bpTxt).display !== "none" : null,
     bpW: bp && !bp.hidden ? Math.round(bp.getBoundingClientRect().width) : null,
+    rlEmpty: rlShown && rlKids === 0,
     items: items.map((e) => `${e.id}:${Math.round(e.w)}`),
   };
 });
@@ -127,19 +155,52 @@ for (const w of WIDTHS) {
     if (m.overlaps.length) fails.push(`${tag} superposition: ${m.overlaps.join(" ; ")}`);
     if (m.spill.length) fails.push(`${tag} hors header: ${m.spill.join(" ; ")}`);
     if (m.clipped.length) fails.push(`${tag} rogné sans ellipsis: ${m.clipped.join(" ; ")}`);
-    // Pastille bypass : texte entier au-delà de 1100 px, icône seule
-    // entre 421 et 1100 px (palier CSS = max-width:1100 inclus),
-    // pastille entière effacée ≤ 420 px.
+    // Titre : jamais réduit au chevron seul — .ct-txt garde une largeur
+    // visible (plancher #chat-title) à TOUTES les largeurs (#490).
+    if (m.titleTxtW !== null && m.titleTxtW < 8)
+      fails.push(`${tag} titre: .ct-txt quasi invisible (${m.titleTxtW}px)`);
+    if (m.rlEmpty) fails.push(`${tag} rate-limit: pastille vide affichée`);
+    // Pastille bypass (paliers @container sur la colonne chat, #490) :
+    // texte entier > 1050 px de colonne, icône ⚠ seule entre 431 et
+    // 1050 px, pastille entière effacée ≤ 430 px.
     if (sid === "hx-bypass") {
-      if (w >= 1200 && m.bpTxtShown !== true) fails.push(`${tag} bypass: texte attendu visible`);
-      if (w > 420 && w <= 1100 && m.bpTxtShown !== false) fails.push(`${tag} bypass: icône seule attendue (bp-txt display=${m.bpTxtShown})`);
-      if (w > 420 && w <= 1100 && (m.bpW === null || m.bpW > 60)) fails.push(`${tag} bypass: pastille trop large (${m.bpW}px)`);
-      if (w <= 420 && m.bpW) fails.push(`${tag} bypass: pastille attendue effacée (${m.bpW}px)`);
+      const pw = m.paneW;
+      if (pw > 1050 && m.bpTxtShown !== true) fails.push(`${tag} bypass: texte attendu visible`);
+      if (pw > 430 && pw <= 1050 && m.bpTxtShown !== false) fails.push(`${tag} bypass: icône seule attendue (bp-txt display=${m.bpTxtShown})`);
+      if (pw > 430 && pw <= 1050 && (m.bpW === null || m.bpW > 60)) fails.push(`${tag} bypass: pastille trop large (${m.bpW}px)`);
+      if (pw <= 430 && m.bpW) fails.push(`${tag} bypass: pastille attendue effacée (${m.bpW}px)`);
     }
     console.log(`${fails.length ? "✗" : "✓"} ${tag}  [${m.items.join(" ")}]` +
       (m.overlaps.length ? `  OVERLAPS ${m.overlaps}` : "") +
       (m.clipped.length ? `  CLIPPED ${m.clipped}` : ""));
   }
+}
+
+// Pré-réglage non défaut (#457) : colonne 1200 px sur viewport large —
+// .ch-in suit var(--read-col-w) : l'en-tête s'aligne sur le fil élargi
+// et les paliers se mesurent sur les ~1200 px utiles (le plafond 900 px
+// des viewports ci-dessus était déjà le cas « colonne plafonnée »).
+await p.setViewport({ width: 1600, height: 800, deviceScaleFactor: 1 });
+await p.evaluate(() => {
+  document.documentElement.style.setProperty("--read-col-w", "1200px");
+});
+await sleep(300);
+await open("hx-bypass");
+{
+  const m = await measure();
+  const tag = "1600px+readcol-1200/hx-bypass";
+  if (m.overlaps.length) fails.push(`${tag} superposition: ${m.overlaps.join(" ; ")}`);
+  if (m.spill.length) fails.push(`${tag} hors header: ${m.spill.join(" ; ")}`);
+  if (m.clipped.length) fails.push(`${tag} rogné sans ellipsis: ${m.clipped.join(" ; ")}`);
+  if (m.titleTxtW !== null && m.titleTxtW < 8)
+    fails.push(`${tag} titre: .ct-txt quasi invisible (${m.titleTxtW}px)`);
+  // Colonne chat ~1350 px > 1200 px → .ch-in plafonnée à 1200 : à cette
+  // largeur utile (>1050) la pastille bypass garde son texte entier.
+  if (Math.abs(m.paneW - 1200) > 40)
+    fails.push(`${tag} .ch-in devrait mesurer ~1200 px (mesuré ${m.paneW})`);
+  if (m.bpTxtShown !== true) fails.push(`${tag} bypass: texte attendu visible à 1200 px`);
+  console.log(`${fails.length ? "✗" : "✓"} ${tag}  [${m.items.join(" ")}]` +
+    (m.overlaps.length ? `  OVERLAPS ${m.overlaps}` : ""));
 }
 
 await b.close();

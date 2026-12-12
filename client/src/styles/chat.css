@@ -74,14 +74,27 @@
   .update-progress.indeterminate .upd-p-bar i { animation: none; }
 }
 
-/* En-tête session : 3 grappes fixes — identité (flex, le titre a la
-   priorité d'espace), réglages (bouton résumé), actions. Pas de wrap :
+/* En-tête session : 3 grappes fixes — identité (le titre a la priorité
+   d'espace), réglages (bouton résumé), actions. Pas de wrap :
    quand ça coince, les icônes d'action passent dans le menu ⋯ (media
-   query plus bas) au lieu de passer à la ligne (C4). */
+   query plus bas) au lieu de passer à la ligne (C4).
+   .ch-in = coquille de colonne : même largeur que #events/#composer
+   (max-width var(--read-col-w), #457) → les bords de l'en-tête et du
+   fil sont alignés en grand écran (#490), et c'est le CONTENEUR des
+   paliers @container — les seuils mesurent la largeur utile réelle
+   des grappes (colonne plafonnée), pas la fenêtre ni la colonne chat
+   entière. .ch-row porte la mise en flex + les gouttières. */
 #chat-header {
-  display: flex; align-items: center; gap: 10px; flex-wrap: nowrap;
-  padding: 10px 16px; background: var(--glass); backdrop-filter: blur(14px);
+  padding: 10px 0; background: var(--glass); backdrop-filter: blur(14px);
   border-bottom: 1px solid var(--line);
+}
+.ch-in {
+  width: 100%; max-width: var(--read-col-w, 900px); margin-inline: auto;
+  container-type: inline-size;
+}
+.ch-row {
+  display: flex; align-items: center; gap: 10px; flex-wrap: nowrap;
+  padding-inline: 16px; min-width: 0;
 }
 .ch-cl { display: flex; align-items: center; gap: 8px; min-width: 0; }
 .ch-id { flex: 1 1 auto; min-width: 0; }
@@ -107,10 +120,13 @@
 .ch-act { flex: none; gap: 6px; }
 
 /* Titre = bouton « titre ▾ » : clic → renommage inline. Le texte vit
-   dans .ct-txt (tronqué en priorité — c'est l'élément le plus large
-   de la grappe identité, il absorbe l'essentiel du rétrécissement). */
+   dans .ct-txt. Plancher ~84 px (#490) : le titre est l'info
+   essentielle — il tronque en dernier et reste toujours partiellement
+   visible, jamais réduit au chevron seul (les métadonnées et le
+   résumé des réglages cèdent la place avant, voir les paliers
+   @container plus bas). */
 #chat-title {
-  display: inline-flex; align-items: center; gap: 5px; min-width: 0;
+  display: inline-flex; align-items: center; gap: 5px; min-width: 84px;
   max-width: 100%; padding: 3px 6px; border: 0; border-radius: 7px;
   overflow: hidden; text-overflow: ellipsis;
   background: transparent; color: var(--ink); font: inherit;
@@ -206,24 +222,25 @@ body:not(.android) #chat-more { display: inline-flex; }
 @media (max-width: 900px) {
   #btn-search, #btn-files, #btn-term { display: none !important; }
 }
-/* Requête CONTAINER en renfort (#453) : un panneau Fichiers ouvert
+/* Requête CONTAINER en renfort (#453, #490) : un panneau Fichiers ouvert
    réduit la COLONNE chat à ~250 px même sur grand écran — le media
-   query viewport ne suffit pas. Repli conservé ci-dessus pour les
-   vieux moteurs sans container queries (WebKitGTK). */
-#chat-header { container-type: inline-size; }
-@container (max-width: 620px) {
+   query viewport ne suffit pas. Le conteneur est .ch-in (largeur =
+   colonne de lecture plafonnée) : les paliers d'ordre de sacrifice plus
+   bas s'y mesurent aussi. Repli conservé ci-dessus pour les vieux
+   moteurs sans container queries (WebKitGTK). */
+@container (max-width: 700px) {
   #chat-header #btn-search, #chat-header #btn-files, #chat-header #btn-term {
     display: none !important;
   }
 }
 
-/* Dégradation progressive de l'en-tête (#455) — ordre de sacrifice :
-   1. le titre ellipsise en premier (flex, voir .ch-id) ;
-   2. les chips secondaires allègent leur texte : pastille bypass →
-      icône ⚠ seule (le title garde l'explication, comme les icônes
-      d'action), jauge contexte → sans sa barre ;
-   3. les actions secondaires rejoignent le menu ⋯ (media 900 px
-      ci-dessus) et les textes restants ellipsisent. */
+/* Dégradation progressive de l'en-tête (#455) — REPLI viewport pour
+   les moteurs sans container queries : les paliers @container plus bas
+   (après les définitions des badges) implémentent le vrai ordre de
+   sacrifice sur la largeur de la colonne chat ; ici on allège les
+   chips secondaires : pastille bypass → icône ⚠ seule (le title garde
+   l'explication), jauge contexte → sans sa barre, puis Interrompre
+   icône-seule — les textes restants ellipsisent. */
 @media (max-width: 1100px) {
   #chat-bypass { padding: 3px 8px; }
   #chat-bypass .bp-txt { display: none; }
@@ -1182,6 +1199,88 @@ select option { background: var(--panel-solid); color: var(--ink); }
 #chat-rl.rl-hot .rl-bar i { background: var(--gold); }
 #chat-rl.rl-hot.severe .rl-bar i { background: var(--err); }
 
+/* Paliers « colonne de lecture » de l'en-tête (#490) — placés APRÈS les
+   display:inline-flex des badges pour gagner la cascade. Le conteneur
+   est .ch-in : largeur = min(colonne chat, --read-col-w) — un panneau
+   Fichiers peut réduire la colonne à ~250 px, et une colonne plafonnée
+   à 900 px sur grand écran ne laisse que ~900 px utiles (les @media
+   viewport ne voient ni l'un ni l'autre). Ordre de sacrifice :
+   1. métadonnées — pastille bypass → icône ⚠, libellé puis barre de
+      la jauge rate-limit (non-severe : pastille entière, jamais
+      vide), % et barre de la jauge contexte, état
+      idle/asleep : l'info utile reste (état occupé, severe, barres) ;
+   2. résumé réglages — texte « agent · modèle » rétréci puis
+      chevron seul (le panneau reste accessible) ;
+   3. titre — tronqué en dernier avec un plancher (~84 px) : toujours
+      partiellement visible ;
+   4. actions — Interrompre icône-seule au pire, ⋯ toujours visible,
+      icônes recherche/fichiers/terminal dans le menu ⋯ dès 700 px. */
+@container (max-width: 1150px) {
+  #chat-rl .rl-pct { display: none; }
+  #chat-rl .rl-bar { width: 28px; }
+}
+@container (max-width: 1050px) {
+  #chat-bypass .bp-txt { display: none; }
+  /* Jauge rate-limit : pastille entière pour l'état courant — il ne
+     resterait que sa barre sans le % (masqué à 1150 px), une pilule
+     vide ; .severe garde sa barre (alerte encore parlante). */
+  #chat-rl:not(.severe) { display: none; }
+  #chat-ctx .ctx-pct { display: none; }
+  #chat-ctx .ctx-bar { width: 34px; }
+  #agent-opts { max-width: 170px; }
+}
+@container (max-width: 850px) {
+  /* Rate limit : on ne garde que l'alerte severe (quota réellement
+     atteint — l'info qui explique un agent muet). */
+  #chat-rl:not(.severe) { display: none; }
+  #chat-ctx { display: none; }
+  #chat-state.st-idle, #chat-state.st-asleep { display: none; }
+  #agent-opts { max-width: 130px; }
+}
+@container (max-width: 640px) {
+  /* Gemme animée et « Interrompre » libellé : trop de chips pour la
+     place — l'état occupé reste lisible via le bouton stop icône-seule
+     (la règle display:none doit passer APRÈS leurs display:inline-flex
+     et concurrents — voir aussi le palier media 640 px ci-dessous). */
+  #chat-gem { display: none; }
+  #btn-cancel { width: 30px; padding: 0; }
+  #btn-cancel [data-i18n] { display: none; }
+}
+@container (max-width: 520px) {
+  /* Résumé réglages : plus la place que pour le chevron — le panneau
+     « Réglages de l'agent » reste ouvrable depuis le bouton. */
+  #agent-opts .ao-txt { display: none; }
+}
+@container (max-width: 430px) {
+  /* Dernier cran : toutes les pastilles d'identité s'effacent — titre
+     (plancher) + actions seuls tiennent dans la colonne. L'alerte
+     bypass reste visible dans le panneau Réglages et la feuille
+     Session mobile. #chat-bypass/#chat-rl ont leur propre
+     display:inline-flex (ID) — il faut les nommer pour l'emporter ;
+     .severe explicite car #chat-rl:not(.severe) du palier 850 px a une
+     spécificité supérieure au simple ID. */
+  .ch-id .badge { display: none; }
+  #chat-bypass, #chat-rl, #chat-rl.severe { display: none; }
+}
+@container (max-width: 400px) {
+  /* Colonne quasi nulle (sidebar + panneau latéral) : gouttières et
+     interlignes compactées — les actions essentials gardent leur
+     place, le titre garde son plancher réduit. Sur .ch-row : .ch-in
+     est le conteneur, une requête ne peut pas le styler lui-même. */
+  .ch-row { gap: 6px; padding-inline: 8px; }
+  .ch-act { gap: 4px; }
+}
+@container (max-width: 380px) {
+  /* Plus de place pour le résumé réglages : la grappe disparaît —
+     l'entrée « Réglages de l'agent » du menu ⋯ prend le relais
+     (chat-head.ts la propose quand le bouton n'est pas rendu). */
+  .ch-set { display: none; }
+  /* Titre : plancher minimal + chevron masqué — quelques caractères
+     restent lisibles, jamais le chevron seul. */
+  #chat-title { min-width: 44px; }
+  #chat-title .ct-chev { display: none; }
+}
+
 /* Paliers bas de l'en-tête (#455) — placés APRÈS les display:inline-flex
    de #chat-gem / #chat-ctx pour gagner la cascade :
    ≤640 px : la jauge contexte et la gemme animée s'effacent — trop de
@@ -1189,7 +1288,8 @@ select option { background: var(--panel-solid); color: var(--ink); }
    ≤420 px (navigateur très étroit — la fenêtre bureau est bornée à
    700 px) : les pastilles d'identité s'effacent aussi ; l'alerte
    bypass reste visible dans le panneau Réglages et la feuille Session
-   mobile. */
+   mobile. REPLI viewport (moteurs sans container queries) — les
+   paliers @container ci-dessus font foi sur la largeur de colonne. */
 @media (max-width: 640px) {
   #chat-gem, #chat-ctx { display: none; }
   /* Rate limit : la barre est déjà partie à 950 px ; on ne garde
