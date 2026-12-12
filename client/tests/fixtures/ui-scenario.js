@@ -43,7 +43,10 @@
     devin: {
       label: "Devin CLI", via: "builtin",
       commands: [["devin", "acp"]],
-      modes: ["normal", "plan", "bypass"],
+      // Vocabulaire DEVIN_PERMISSION_MODE (normal/accept-edits/dangerous/
+      // autonomous) + ids de session ACP (plan/smart/ask) — cf.
+      // crates/daemon/src/server/cfg.rs::env_mode.
+      modes: ["normal", "accept-edits", "dangerous", "autonomous", "plan", "smart", "ask", "bypass"],
       models: [
         ["swe-2-max", "SWE-2 Max"], ["swe-2-high", "SWE-2 High"],
         ["swe-2-medium", "SWE-2 Medium"], ["swe-2-flash-max", "SWE-2 Flash Max"],
@@ -53,7 +56,10 @@
       plan: true, advisor: false,
       opts: (mode, model) => [
         co("mode", "Mode", "mode", mode,
-          [opt("normal", "Normal"), opt("plan", "Plan"), opt("bypass", "Bypass Permissions")]),
+          [opt("normal", "Normal"), opt("accept-edits", "Accept Edits"),
+           opt("dangerous", "Dangerous"), opt("autonomous", "Autonomous"),
+           opt("plan", "Plan"), opt("smart", "Smart"), opt("ask", "Ask"),
+           opt("bypass", "Bypass Permissions")]),
         co("model", "Model", "model", model, MODELS(AGENT_DEFS.devin.models)),
         co("thought_level", "Thinking", "thought_level", "max",
           [opt("low", "Low"), opt("medium", "Medium"), opt("high", "High"), opt("max", "Max")]),

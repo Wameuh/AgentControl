@@ -26,10 +26,21 @@ export function cfgOptTitle(o: Pick<ConfigOption, "id" | "name">): string {
 const MODE_LABEL: Record<string, Key> = {
   default: "cfg_mode_default",
   acceptEdits: "cfg_mode_accept_edits",
+  "accept-edits": "cfg_mode_accept_edits",
   dontAsk: "cfg_mode_dont_ask",
   "read-only": "cfg_mode_read_only",
   auto: "cfg_mode_auto",
   "full-access": "cfg_mode_full_access",
+  // Ids de session ACP partagés (orch : plan/smart/ask) et vocabulaire
+  // CLI devin (normal/accept-edits/dangerous/autonomous) — cf.
+  // crates/daemon/src/server/cfg.rs::env_mode.
+  plan: "cfg_mode_plan",
+  smart: "cfg_mode_smart",
+  ask: "cfg_mode_ask",
+  normal: "cfg_mode_normal",
+  agent: "cfg_mode_agent",
+  dangerous: "cfg_mode_dangerous",
+  autonomous: "cfg_mode_autonomous",
   // Ids « bypass » variables selon l'agent (bypassPermissions claude,
   // bypass devin…) — tous ramenés au même libellé produit.
   bypass: "cfg_mode_bypass",
