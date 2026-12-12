@@ -899,6 +899,7 @@ export const en = {
   stats_col_sessions: "Sessions", stats_col_msgs: "Messages",
   stats_col_msg_user: "User", stats_col_msg_agent: "Agent", stats_col_costs: "Costs",
   stats_avg_day: "Avg / day",
+  stats_sum_sessions_day: "Session-days",
   stats_top_agent: "Top agent", stats_top_model: "Top model",
   stats_dist_agents: "By agent", stats_dist_models: "By model",
   stats_chart_title: "Daily activity", stats_legend_active: "Active time",

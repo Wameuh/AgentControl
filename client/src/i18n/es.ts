@@ -901,6 +901,7 @@ export const es: Record<Key, string> = {
   stats_col_sessions: "Sesiones", stats_col_msgs: "Mensajes",
   stats_col_msg_user: "Usuario", stats_col_msg_agent: "Agente", stats_col_costs: "Costes",
   stats_avg_day: "Media / día",
+  stats_sum_sessions_day: "Días-sesión",
   stats_top_agent: "Agente top", stats_top_model: "Modelo top",
   stats_dist_agents: "Por agente", stats_dist_models: "Por modelo",
   stats_chart_title: "Actividad diaria", stats_legend_active: "Tiempo activo",

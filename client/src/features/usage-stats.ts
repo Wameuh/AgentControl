@@ -567,6 +567,15 @@ export class StatsPanel {
       return v;
     };
     for (const d of this.rows) {
+      // Reliquat du JOUR = agents tronqués (agents_omitted) : leurs
+      // métriques restent dans les totaux du jour — même bucket
+      // « autres » que côté agentTotals, ici pour la vue modèles.
+      const remDay = {
+        active_secs: d.active_secs,
+        user_messages: d.user_messages,
+        agent_messages: d.agent_messages,
+        costs: { ...d.costs },
+      };
       for (const a of d.by_agent) {
         // Reliquat de l'agent = modèles tronqués (models_omitted) —
         // même honnêteté que le bucket agents ci-dessus.
@@ -601,8 +610,29 @@ export class StatsPanel {
           v.user_messages += Math.max(0, rem.user_messages);
           v.agent_messages += Math.max(0, rem.agent_messages);
           for (const [c, x] of Object.entries(rem.costs)) {
-            if (Math.abs(x) > 0.0001) v.costs[c] = (v.costs[c] ?? 0) + x;
+            if (Math.abs(x) > 0.001) v.costs[c] = (v.costs[c] ?? 0) + x;
           }
+        }
+        remDay.active_secs -= a.active_secs;
+        remDay.user_messages -= a.user_messages;
+        remDay.agent_messages -= a.agent_messages;
+        for (const [c, x] of Object.entries(a.costs)) {
+          remDay.costs[c] = (remDay.costs[c] ?? 0) - x;
+        }
+      }
+      if (
+        (d.agents_omitted ?? 0) > 0 &&
+        (remDay.active_secs > 1 ||
+          remDay.user_messages > 0 ||
+          remDay.agent_messages > 0 ||
+          Object.values(remDay.costs).some((x) => Math.abs(x) > 0.001))
+      ) {
+        const v = bump(m, KEY_OTHER);
+        v.active_secs += Math.max(0, remDay.active_secs);
+        v.user_messages += Math.max(0, remDay.user_messages);
+        v.agent_messages += Math.max(0, remDay.agent_messages);
+        for (const [c, x] of Object.entries(remDay.costs)) {
+          if (Math.abs(x) > 0.001) v.costs[c] = (v.costs[c] ?? 0) + x;
         }
       }
     }
@@ -656,7 +686,10 @@ export class StatsPanel {
     const days = this.series().length;
     let h = `<div class="stats-sec"><div class="stats-sec-title">${esc(t("stats_sum_title"))}</div><div class="stats-cards">`;
     h += this.card(t("stats_col_active"), esc(this.fmtDur(tot.active_secs)));
-    h += this.card(t("stats_col_sessions"), esc(String(tot.sessions)));
+    // « Sessions-jour » : la RPC découpe à minuit UTC — une session
+    // utilisée 30 j compte 30 fois ; ce n'est PAS un compte de
+    // sessions distinctes (non exposé par usage_stats).
+    h += this.card(t("stats_sum_sessions_day"), esc(String(tot.sessions)));
     h += this.card(t("stats_col_msg_user"), esc(String(tot.user_messages)));
     h += this.card(t("stats_col_msg_agent"), esc(String(tot.agent_messages)));
     h += this.card(
@@ -792,6 +825,16 @@ export class StatsPanel {
     const tbl = document.createElement("table");
     tbl.className = "stats-table";
     const thead = document.createElement("thead");
+    // Largeurs de colonnes fixes (table-layout:fixed + colgroup) —
+    // les 7 colonnes restent alignées et lisibles à toute largeur,
+    // le tableau scrolle horizontalement sous ~640 px (mobile).
+    const colgroup = document.createElement("colgroup");
+    for (const c of ["c-date", "c-share", "c-num", "c-num", "c-num", "c-num", "c-costs"]) {
+      const col = document.createElement("col");
+      col.className = c;
+      colgroup.appendChild(col);
+    }
+    tbl.appendChild(colgroup);
     // Deux rangées : « Messages » regroupe user/agent — les colonnes
     // restent alignées et explicites sur les 3 niveaux de lignes.
     thead.innerHTML =

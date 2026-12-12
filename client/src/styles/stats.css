@@ -114,8 +114,15 @@
    3 niveaux (jour / agent / modèle). */
 .stats-table-wrap { overflow-x: auto; margin-top: 10px; }
 .stats-table {
-  width: 100%; min-width: 560px; border-collapse: collapse; font-size: 13px;
+  width: 100%; min-width: 640px; border-collapse: collapse; font-size: 13px;
+  table-layout: fixed;
 }
+/* Colgroup : date / répartition / durée / sessions / msgs user /
+   msgs agent / coûts — largeurs déterministes toutes lignes confondues. */
+.stats-table col.c-date { width: 108px; }
+.stats-table col.c-share { width: 115px; }
+.stats-table col.c-num { width: 78px; }
+.stats-table col.c-costs { width: auto; }
 .stats-table thead th {
   padding: 4px 8px; text-align: left; font-size: 11px; font-weight: 600;
   text-transform: uppercase; letter-spacing: .4px; color: var(--dim);
@@ -128,17 +135,17 @@
   font-variant-numeric: tabular-nums; color: var(--dim); white-space: nowrap;
 }
 .stats-share { width: 110px; }
-/* Dans une cellule (pas de flex parent), la barre doit occuper la
-   colonne : block + width:100% — le flex:1 de .stats-pbar ne vaut
-   que pour les rangées de répartition. */
-.stats-share .stats-pbar { display: block; width: 100%; max-width: 110px; }
+/* Dans une cellule (pas de parent flex), la barre prend toute la
+   largeur de la colonne MAIS reste un conteneur flex : les segments
+   <i> doivent rester juxtaposés horizontalement, pas s'empiler. */
+.stats-share .stats-pbar { display: flex; width: 100%; max-width: 110px; }
 .stats-day { cursor: pointer; }
 .stats-day:hover td { background: var(--glass); }
 .stats-date { font-weight: 500; white-space: nowrap; }
 .stats-date .ic { width: 12px; height: 12px; display: inline-block; vertical-align: -2px; margin-right: 4px; }
 .stats-costs {
   font-variant-numeric: tabular-nums; white-space: nowrap; color: var(--dim);
-  font-size: 12px;
+  font-size: 12px; overflow: hidden; text-overflow: ellipsis;
 }
 .stats-nr { color: var(--dim); }
 .stats-na { color: var(--dim); }
