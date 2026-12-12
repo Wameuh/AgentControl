@@ -157,9 +157,64 @@
     agents: ["devin", "mock"],
     self_update: true, first_post: true, terminal: true, files: true,
     components: true, orchestrator: true, pinned: true, queue_steer: true,
+    // NB : pas de flag usage_stats ici — usage-stats-smoke.mjs teste
+    // le chemin « démon trop vieux » sur ce mock ; la galerie ajoute
+    // la capacité via CAPS_PATCH (ui-gallery.mjs) et la RPC
+    // usage_stats ci-dessous ne sert alors que les captures.
     web: null,
     host: { cpu: 12.3, mem_used_mb: 3174, mem_total_mb: 8192, load1: 0.42, rss_mb: 96 },
   };
+  // Stats d'usage (#499) : ~6 semaines déterministes (PRNG seedé) pour
+  // que la galerie montre synthèse + graphe + répartitions avec de la
+  // matière — 3 agents, 2 modèles chacun, coûts USD + ACU.
+  const USAGE_DAYS = (() => {
+    let seed = 42;
+    const rnd = () => (seed = (seed * 1103515245 + 12345) % 2147483648) / 2147483648;
+    const AGENTS = [
+      { agent: "devin", models: ["swe-21", "swe-21-free"], share: 0.55, usd: 0.9, acu: 0 },
+      { agent: "claude", models: ["opus", "sonnet"], share: 0.3, usd: 1.6, acu: 0 },
+      { agent: "mock", models: [null], share: 0.15, usd: 0, acu: 2.5 },
+    ];
+    const out = [];
+    for (let i = 45; i >= 0; i--) {
+      const d = new Date(Date.now() - i * 86400000);
+      const date = d.toISOString().slice(0, 10);
+      // Week-end creux, un jour « chargé » il y a 6 jours.
+      const dow = d.getUTCDay();
+      const calm = dow === 0 || dow === 6 ? 0.35 : 1;
+      const spike = i === 6 ? 2.2 : 1;
+      const day = { date, sessions: 0, active_secs: 0, user_messages: 0,
+                    agent_messages: 0, costs: {}, by_agent: [] };
+      for (const a of AGENTS) {
+        const active = Math.round((1800 + rnd() * 5400) * calm * spike * a.share * 3);
+        const user = Math.round((4 + rnd() * 14) * calm * spike);
+        const agentm = Math.round((20 + rnd() * 90) * calm * spike);
+        const sessions = Math.max(1, Math.round(rnd() * 3 * calm + (i === 6 ? 2 : 0)));
+        const costs = {};
+        if (a.usd) costs.USD = Math.round(active / 3600 * a.usd * 100) / 100;
+        if (a.acu) costs.ACU = Math.round(active / 3600 * a.acu * 10) / 10;
+        const models = a.models.map((m, mi) => {
+          // Répartition 70/30 entre les modèles — 100 % si un seul.
+          const w = a.models.length === 1 ? 1 : mi === 0 ? 0.7 : 0.3;
+          const mActive = Math.round(active * w);
+          return { model: m, active_secs: mActive,
+                   user_messages: Math.round(user * w),
+                   agent_messages: Math.round(agentm * w),
+                   costs: Object.fromEntries(Object.entries(costs)
+                     .map(([c, v]) => [c, Math.round(v * w * 100) / 100])) };
+        });
+        day.by_agent.push({ agent: a.agent, sessions, active_secs: active,
+          user_messages: user, agent_messages: agentm, costs, models });
+        day.sessions += sessions;
+        day.active_secs += active;
+        day.user_messages += user;
+        day.agent_messages += agentm;
+        for (const [c, v] of Object.entries(costs)) day.costs[c] = (day.costs[c] ?? 0) + v;
+      }
+      out.push(day);
+    }
+    return out; // descendant (aujourd'hui d'abord), comme la RPC
+  })();
   const FILE = { content: "export async function apiCall(url, opts) {\n  return withRetry(() => fetch(url, opts), 3);\n}\n\nasync function withRetry(fn, n) {\n  try { return await fn(); }\n  catch (e) { if (n > 0) { await sleep(500); return withRetry(fn, n - 1); } throw e; }\n}", truncated: false, path: "/home/agent/api/src/client.ts" };
 
   function rpc(method, args) {
@@ -182,6 +237,15 @@
       }
       case "events": return { events: EVENTS, last_seq: EVENTS.length };
       case "queue_list": return { queue: ["Compile aussi la doc quand tu as fini"] };
+      case "usage_stats": {
+        // Fenêtre glissante comme la RPC : days ≤ 366, une seule page
+        // (next_before null) — le mock n'a pas d'historique au-delà.
+        const win = Math.min(Math.max(args.days ?? 30, 1), 366);
+        const min = new Date(Date.now() - (win - 1) * 86400000)
+          .toISOString().slice(0, 10);
+        return { days: USAGE_DAYS.filter((d) => d.date >= min),
+                 window_days: win, next_before: null };
+      }
       case "list_dir":
         return DIRS[args.path ?? ""] ??
           { dir: `/home/agent/api/${args.path ?? ""}`, entries: [] };
