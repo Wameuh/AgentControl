@@ -172,6 +172,10 @@ export class ChatView {
   /** Tick 1 s de la durée « compacting » affichée dans le badge —
    *  armé tant que la session courante est en compact, sinon null. */
   private compactTick: number | undefined;
+  /** Vue figée « session supprimée » (markGone) : sans session mais
+   *  avec fil + marqueur — l'en-tête NE doit PAS se masquer comme sur
+   *  l'accueil vide (revue PR #561). Soldé par clearConv. */
+  private goneFrozen = false;
 
   private deps = {
     /** Marque la ligne de session active dans la sidebar. */
@@ -388,6 +392,7 @@ export class ChatView {
   /** Vide la zone (sentinelle + empty-state conservés) et réinitialise
    *  l'état de rendu. */
   clearConv() {
+    this.goneFrozen = false;
     for (const n of [...this.eventsEl.children]) {
       if (!this.isDecor(n)) n.remove();
     }
@@ -872,6 +877,7 @@ export class ChatView {
     this.deps.onSessionChanged();
     this.deps.onSessionGone(goneId);
     this.unseenBelow = 0;
+    this.goneFrozen = true;
     $("btn-bottom").hidden = true;
     $("chat-gem").hidden = true;
     for (const b of ["btn-resume", "btn-fresh", "btn-cancel", "btn-alt", "btn-auth"])
@@ -1108,11 +1114,16 @@ export class ChatView {
       $("btn-fresh").hidden = true;
       // Accueil sans session : l'en-tête ne doit pas rester un squelette
       // « — » + pastille vide — il se masque entièrement (revue m-7).
-      const hdr = $("chat-header") as HTMLElement;
-      hdr.hidden = true;
-      const st0 = $("chat-state") as HTMLElement;
-      st0.textContent = "";
-      st0.hidden = true;
+      // SAUF la vue figée « session supprimée » (markGone) : son
+      // marqueur et le badge « supprimée » restent affichés — c'est un
+      // fil encore lisible, pas un accueil vide (revue PR #561).
+      if (!this.goneFrozen) {
+        const hdr = $("chat-header") as HTMLElement;
+        hdr.hidden = true;
+        const st0 = $("chat-state") as HTMLElement;
+        st0.textContent = "";
+        st0.hidden = true;
+      }
       this.updateLife();
       this.deps.syncAltBtn(); // sans session → bouton alternatif caché
       this.deps.afterHeader();
