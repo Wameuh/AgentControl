@@ -109,6 +109,20 @@ const measure = () => p.evaluate(() => {
   const bpTxt = hdr.querySelector("#chat-bypass .bp-txt");
   const bp = hdr.querySelector("#chat-bypass");
   const ctTxt = hdr.querySelector("#chat-title .ct-txt");
+  // Pastille rate-limit : si elle est affichée, au moins un enfant
+  // (.rl-pct ou .rl-bar) doit rester visible — jamais une pilule vide
+  // (régression attrapée en revue #558 : pct masqué à 1150, barre à
+  // 1050 → badge creux même en severe).
+  const rl = hdr.querySelector("#chat-rl");
+  const rlShown =
+    !!rl && !rl.hidden && getComputedStyle(rl).display !== "none" &&
+    rl.getBoundingClientRect().width > 1;
+  const rlKids = rlShown
+    ? [...rl.children].filter((c) => {
+        const s = getComputedStyle(c);
+        return s.display !== "none" && c.getBoundingClientRect().width > 1;
+      }).length
+    : -1;
   return {
     vw: innerWidth,
     // Largeur de la COLONNE DE LECTURE utile (.ch-in = conteneur des
@@ -119,6 +133,7 @@ const measure = () => p.evaluate(() => {
     overlaps, spill, clipped,
     bpTxtShown: bpTxt ? getComputedStyle(bpTxt).display !== "none" : null,
     bpW: bp && !bp.hidden ? Math.round(bp.getBoundingClientRect().width) : null,
+    rlEmpty: rlShown && rlKids === 0,
     items: items.map((e) => `${e.id}:${Math.round(e.w)}`),
   };
 });
@@ -144,6 +159,7 @@ for (const w of WIDTHS) {
     // visible (plancher #chat-title) à TOUTES les largeurs (#490).
     if (m.titleTxtW !== null && m.titleTxtW < 8)
       fails.push(`${tag} titre: .ct-txt quasi invisible (${m.titleTxtW}px)`);
+    if (m.rlEmpty) fails.push(`${tag} rate-limit: pastille vide affichée`);
     // Pastille bypass (paliers @container sur la colonne chat, #490) :
     // texte entier > 1050 px de colonne, icône ⚠ seule entre 431 et
     // 1050 px, pastille entière effacée ≤ 430 px.

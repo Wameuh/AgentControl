@@ -40,6 +40,13 @@
           currentValue: "max", options: [opt("low", "Low"), opt("max", "Max")] },
       ],
       context_used: 156000, context_size: 262000,
+      // Jauge rate-limit warn (#460) : pastille visible dans l'en-tête —
+      // les paliers de sacrifice ne doivent jamais la laisser vide.
+      rate_limit: {
+        status: "allowed_warning",
+        windows: [{ name: "five_hour", status: "allowed_warning",
+                    utilization: 0.87, resets_at: now + 3600 }],
+      },
     }),
     mk({
       id: "hx-working", agent: "claude",
@@ -53,6 +60,13 @@
           currentValue: "opus", options: [opt("opus", "opus"), opt("sonnet", "sonnet")] },
       ],
       context_used: 40000, context_size: 200000,
+      // Jauge rate-limit severe : l'alerte doit rester parlante
+      // (barre colorée) tant que la pastille est affichée.
+      rate_limit: {
+        status: "limited",
+        windows: [{ name: "five_hour", status: "limited",
+                    utilization: 1, resets_at: now + 1800 }],
+      },
     }),
   ];
   const meta = (id) => SESSIONS.find((s) => s.id === id) ?? SESSIONS[0];

@@ -1206,7 +1206,8 @@ select option { background: var(--panel-solid); color: var(--ink); }
    à 900 px sur grand écran ne laisse que ~900 px utiles (les @media
    viewport ne voient ni l'un ni l'autre). Ordre de sacrifice :
    1. métadonnées — pastille bypass → icône ⚠, libellé puis barre de
-      la jauge rate-limit, % et barre de la jauge contexte, état
+      la jauge rate-limit (non-severe : pastille entière, jamais
+      vide), % et barre de la jauge contexte, état
       idle/asleep : l'info utile reste (état occupé, severe, barres) ;
    2. résumé réglages — texte « agent · modèle » rétréci puis
       chevron seul (le panneau reste accessible) ;
@@ -1220,9 +1221,12 @@ select option { background: var(--panel-solid); color: var(--ink); }
 }
 @container (max-width: 1050px) {
   #chat-bypass .bp-txt { display: none; }
+  /* Jauge rate-limit : pastille entière pour l'état courant — il ne
+     resterait que sa barre sans le % (masqué à 1150 px), une pilule
+     vide ; .severe garde sa barre (alerte encore parlante). */
+  #chat-rl:not(.severe) { display: none; }
   #chat-ctx .ctx-pct { display: none; }
   #chat-ctx .ctx-bar { width: 34px; }
-  #chat-rl .rl-bar { display: none; }
   #agent-opts { max-width: 170px; }
 }
 @container (max-width: 850px) {
