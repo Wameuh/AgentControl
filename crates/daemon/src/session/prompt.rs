@@ -675,7 +675,8 @@ impl Session {
                     // Kill entre l'enfilage et la tâche : jamais remis
                     // à l'agent — resolve_superseded tranche clear
                     // (abandon) vs respawn préservé (remise en file).
-                    s.resolve_superseded_steer(&text, None, gen, false).await;
+                    s.resolve_superseded_steer(&text, None, gen, false, true)
+                        .await;
                     return;
                 }
                 // Reprise en main utilisateur — même levée du garde
@@ -715,8 +716,10 @@ impl Session {
                     .await;
                 // Sort de l'écriture stdin tranché (callback fait ou
                 // ligne abandonnée) — delivered fait foi pour tous les
-                // arbitrages ci-dessous (#498 review).
-                let _ = settled_rx.await;
+                // arbitrages ci-dessous ; write_missed = la ligne
+                // n'est jamais partie → le hook n'a pas soldé
+                // steer_pending, le verdict doit le faire (#498 review).
+                let write_missed = settled_rx.await.is_err();
                 // Kill pendant le RPC : Ok = remis à l'agent avant la
                 // mort (journalisable hors clear) ; Err = jamais livré.
                 if s.spawn_gen.load(Ordering::SeqCst) != gen {
@@ -725,6 +728,7 @@ impl Session {
                         Some(res),
                         gen,
                         delivered.load(Ordering::SeqCst),
+                        write_missed,
                     )
                     .await;
                     return;
@@ -736,10 +740,14 @@ impl Session {
                         // si l'écriture ne l'a pas déjà fait — le
                         // client ne voit jamais le message ni dans la
                         // file ni hors du fil.
-                        s.steer_flight_end(&text);
+                        if write_missed {
+                            s.steer_flight_end(&text);
+                        }
                     }
                     Err(e) => {
-                        s.steer_flight_end(&text);
+                        if write_missed {
+                            s.steer_flight_end(&text);
+                        }
                         // Reset de contexte sans bump de génération
                         // (rebind sur agent déjà mort) : le message
                         // appartient à l'ancienne conversation —
@@ -953,8 +961,9 @@ impl Session {
             }
             let res = self.prompt_rpc(&prompt_text, Some(delivery)).await;
             // Sort de l'écriture stdin tranché — delivered fait foi
-            // pour les arbitrages (#498 review).
-            let _ = settled_rx.await;
+            // pour les arbitrages ; write_missed = ligne jamais partie
+            // → le hook n'a pas soldé steer_pending (#498 review).
+            let write_missed = settled_rx.await.is_err();
             // Kill pendant le RPC : même arbitrage que le steer user —
             // resolve_superseded_peer_steer tranche clear (abandon) vs
             // respawn préservé (remise en file, métadonnées pair
@@ -967,11 +976,14 @@ impl Session {
                     Some(res),
                     gen,
                     delivered.load(Ordering::SeqCst),
+                    write_missed,
                 )
                 .await;
                 return Ok(false);
             }
-            self.steer_flight_end(queue_text);
+            if write_missed {
+                self.steer_flight_end(queue_text);
+            }
             if let Err(e) = res {
                 // Reset de contexte sans bump de génération (rebind sur
                 // agent déjà mort) : le message appartient à l'ancienne
@@ -1506,7 +1518,15 @@ impl Session {
             let me = self.me.clone();
             let on_written = Box::new(move || {
                 let Some(s) = me.upgrade() else { return };
+                // L'entrée steer_pending est soldée ICI dans tous les
+                // cas (silencieusement si le contexte a été
+                // réinitialisé — émettre flusherait/journaliserait
+                // dans le journal frais) : une fois `settled` résolu,
+                // les continuations savent que le retrait a eu lieu et
+                // ne le refont pas — exactement-une-fois même avec des
+                // textes dupliqués (#498 review).
                 if s.context_reset_since(gen) {
+                    s.steer_flight_end_quiet(&flight_text);
                     return;
                 }
                 // Les chunks reçus avant l'écriture précèdent
@@ -1729,6 +1749,17 @@ impl Session {
         self.emit_queue_changed();
     }
 
+    /// Retrait d'une occurrence SANS queue_changed — réservé au hook
+    /// d'écriture sur un contexte réinitialisé : émettre passerait par
+    /// emit() qui flusherait cur_text et journaliserait dans le
+    /// journal frais (#498 review).
+    fn steer_flight_end_quiet(&self, text: &str) {
+        let mut p = self.steer_pending.lock().unwrap();
+        if let Some(i) = p.iter().position(|t| t == text) {
+            p.remove(i);
+        }
+    }
+
     /// Résolution d'un steer en vol — un retrait par occurrence
     /// (doublons stricts possibles : le compte doit rester juste).
     fn steer_flight_end(&self, text: &str) {
@@ -1778,14 +1809,22 @@ impl Session {
     /// - jamais parti ou Err : remise en file — UserJournaled si la
     ///   bulle est déjà au journal (#498), User sinon ; sysline
     ///   honnête, jamais de perte.
+    ///
+    /// `write_missed` = la ligne n'est jamais partie → le hook
+    /// d'écriture n'a pas soldé steer_pending, ce resolver le fait —
+    /// sinon le hook l'a déjà fait et un second retrait volerait
+    /// l'occurrence d'un steer jumeau au même texte (#498 review).
     async fn resolve_superseded_steer(
         &self,
         text: &str,
         res: Option<Result<Value>>,
         gen: u64,
         journaled: bool,
+        write_missed: bool,
     ) {
-        self.steer_flight_end(text);
+        if write_missed {
+            self.steer_flight_end(text);
+        }
         if self.context_reset_since(gen) {
             return;
         }
@@ -1833,7 +1872,8 @@ impl Session {
     /// métadonnées n'est pas déjà journalisée ; jamais parti ou Err →
     /// remise en file avec ses métadonnées pair (`journaled` posé si
     /// la bulle est déjà au journal — le drain ne la réémet pas,
-    /// #472 review, #498).
+    /// #472 review, #498). `write_missed` : ligne jamais partie → le
+    /// hook n'a pas soldé steer_pending, ce resolver le fait.
     async fn resolve_superseded_peer_steer(
         &self,
         text: &str,
@@ -1841,8 +1881,11 @@ impl Session {
         res: Option<Result<Value>>,
         gen: u64,
         delivered: bool,
+        write_missed: bool,
     ) {
-        self.steer_flight_end(text);
+        if write_missed {
+            self.steer_flight_end(text);
+        }
         let peer_from = peer
             .as_ref()
             .map(|p| (p.sender_session().to_string(), p.sent_at()));
@@ -1912,7 +1955,9 @@ impl Session {
     /// reset » si clear/rebind a purgé le contexte. `journaled` =
     /// prompt_rpc a déjà émis l'event d'envoi à la remise (user_message
     /// ou peer_message, à l'écriture stdin #498) — ne pas le reproduire
-    /// et requeuer en « déjà journalisé ».
+    /// et requeuer en « déjà journalisé ». `write_missed` : ligne
+    /// jamais partie → le hook n'a pas soldé steer_pending, ce
+    /// resolver le fait.
     /// Ok : user_message pour src User, PeerMessage pour une entrée
     /// pair non journalisée ; Auto/service : rien (déjà tracés).
     #[allow(clippy::too_many_arguments)]
@@ -1925,9 +1970,12 @@ impl Session {
         res: Option<Result<Value>>,
         gen: u64,
         journaled: bool,
+        write_missed: bool,
         ack_tx: oneshot::Sender<Option<String>>,
     ) {
-        self.steer_flight_end(text);
+        if write_missed {
+            self.steer_flight_end(text);
+        }
         if self.context_reset_since(gen) {
             let _ = ack_tx.send(Some("context reset".into()));
             return;
@@ -2258,8 +2306,10 @@ impl Session {
                 // à l'agent — resolve_superseded_queued tranche clear
                 // (abandon) vs respawn préservé (remise en file) et
                 // répond à l'ack (sinon le RPC attendrait le timeout).
-                s.resolve_superseded_queued_steer(&text, src, peer, idx, None, gen, false, ack_tx)
-                    .await;
+                s.resolve_superseded_queued_steer(
+                    &text, src, peer, idx, None, gen, false, true, ack_tx,
+                )
+                .await;
                 return;
             }
             s.emit(EventKind::sys(
@@ -2325,8 +2375,9 @@ impl Session {
             }
             let res = s.prompt_rpc(&prompt_text, Some(delivery)).await;
             // Sort de l'écriture stdin tranché — delivered fait foi
-            // pour les arbitrages (#498 review).
-            let _ = settled_rx.await;
+            // pour les arbitrages ; write_missed = ligne jamais partie
+            // → le hook n'a pas soldé steer_pending (#498 review).
+            let write_missed = settled_rx.await.is_err();
             match res {
                 Ok(res) => {
                     // Kill pendant le RPC : Ok = remis à l'agent avant
@@ -2342,6 +2393,7 @@ impl Session {
                             Some(Ok(res)),
                             gen,
                             delivered.load(Ordering::SeqCst),
+                            write_missed,
                             ack_tx,
                         )
                         .await;
@@ -2358,7 +2410,9 @@ impl Session {
                     // mort) a supprimé la bulle — le message appartient
                     // à l'ancienne conversation, accuser « context
                     // reset » plutôt que « livré » (#469 review).
-                    s.steer_flight_end(&text);
+                    if write_missed {
+                        s.steer_flight_end(&text);
+                    }
                     if let Some(f) = &peer_from {
                         s.peer_steer_end(&f.0, f.1);
                     }
@@ -2383,6 +2437,7 @@ impl Session {
                             Some(Err(e)),
                             gen,
                             delivered.load(Ordering::SeqCst),
+                            write_missed,
                             ack_tx,
                         )
                         .await;
@@ -2391,7 +2446,9 @@ impl Session {
                         }
                         return;
                     }
-                    s.steer_flight_end(&text);
+                    if write_missed {
+                        s.steer_flight_end(&text);
+                    }
                     // Même garde que le steer de send_prompt : reset
                     // de contexte sans bump de génération → abandon,
                     // pas de remise en file dans le nouveau contexte.
