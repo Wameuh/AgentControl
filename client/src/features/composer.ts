@@ -1517,8 +1517,16 @@ export class Composer {
     if (q === this.acQuery && cmds === this.acCmds && !ac.hidden) return;
     this.acQuery = q;
     this.acCmds = cmds;
+    // Builtins et commandes agent homonymes n'apparaissent qu'une fois :
+    // le builtin est intercepté côté client, la commande agent de même
+    // nom ne partirait jamais — garder l'entrée builtin (sa description
+    // est localisée, celle de l'agent est brute).
+    const builtinNames = new Set(BUILTINS().map((b) => b.name.toLowerCase()));
+    const agentCmds = cmds.filter(
+      (c) => !builtinNames.has(cmdName(c).toLowerCase()),
+    );
     const matches = [
-      ...cmds,
+      ...agentCmds,
       ...BUILTINS(),
     ]
       .filter((c) => cmdName(c).toLowerCase().startsWith(q))

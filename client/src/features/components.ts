@@ -330,14 +330,19 @@ export class ComponentsPanel {
     main.className = "comp-main";
     const line1 = document.createElement("div");
     line1.className = "comp-l1";
+    // Badge kind localisé (comp_kind_*) — la valeur brute (« process »,
+    // « tool »…) est du jargon ; kind interne = pas de second badge
+    // « source » redondant derrière.
+    const kindKey = `comp_kind_${it.kind}` as Key;
+    const kindLabel = t(kindKey) === kindKey ? it.kind : t(kindKey);
     line1.innerHTML =
       `<span class="comp-name">${esc(it.name)}</span>` +
-      `<span class="comp-kind k-${it.kind}">${esc(it.kind)}</span>` +
-      (it.source === "internal"
+      `<span class="comp-kind k-${it.kind}">${esc(kindLabel)}</span>` +
+      (it.source === "internal" && it.kind !== "internal"
         ? `<span class="comp-src">${esc(t("comp_internal"))}</span>`
         : "") +
       (it.autostart && it.kind === "process"
-        ? `<span class="comp-src" title="${q(esc(t("comp_f_autostart")))}">auto</span>`
+        ? `<span class="comp-src" title="${q(esc(t("comp_f_autostart")))}">${esc(t("comp_auto"))}</span>`
         : "");
     line1.title = it.description ?? "";
     main.appendChild(line1);
@@ -401,7 +406,7 @@ export class ComponentsPanel {
   private metaText(it: ComponentItem): string {
     const st = it.status;
     const meta: string[] = [];
-    if (st.pid) meta.push(`pid ${st.pid}`);
+    if (st.pid) meta.push(t("comp_pid", { n: st.pid }));
     if (it.kind === "process" && (st.uptime_s ?? 0) > 0)
       meta.push(`↑${fmtUp(st.uptime_s!)}`);
     if ((st.restarts ?? 0) > 0)
@@ -410,12 +415,12 @@ export class ComponentsPanel {
       meta.push(`⚙ ${t("comp_cfg_missing", { l: st.config_required.join(", ") })}`);
     if (st.health)
       meta.push(
-        st.health === "ok" ? "♥ ok"
+        st.health === "ok" ? `♥ ${t("comp_health_ok")}`
         : st.health === "outdated" ? `♥ ${t("comp_health_outdated")}`
-        : "♥ fail",
+        : `♥ ${t("comp_health_fail")}`,
       );
     if (st.last_exit !== undefined && st.last_exit !== null)
-      meta.push(`exit ${st.last_exit}`);
+      meta.push(t("comp_exit_code", { n: st.last_exit }));
     // Version sondée de l'outil managé (status.version — process,
     // external ou tool) + badge « mise à jour requise » sous
     // min_version déclaré (status.version_outdated/version_min).

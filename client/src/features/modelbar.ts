@@ -10,6 +10,7 @@ import { app } from "../core/state";
 import { t } from "../i18n";
 import type { CmdInfo, ConfigOption, SessionMeta } from "../core/types";
 import { confirmBypass, isBypassMode, sessionMode } from "./bypass";
+import { cfgEffortLabel } from "./cfg-i18n";
 import { costFor } from "./modelcosts";
 
 export const cmdName = (c: CmdInfo) => (typeof c === "string" ? c.replace(/^\//, "") : c.name);
@@ -311,8 +312,11 @@ export function fillThoughtLevels(sel: HTMLSelectElement, opt: ConfigOption) {
   for (const o of opt.options) {
     const el = document.createElement("option");
     el.value = o.value;
-    el.textContent = o.name || o.value;
-    el.dataset.lbl = o.name || o.value;
+    // Niveaux d'effort connus (low/medium/high/max) → langue de
+    // l'interface ; le nom brut de l'agent sinon.
+    const label = cfgEffortLabel(o.value, o.name || o.value);
+    el.textContent = label;
+    el.dataset.lbl = label;
     sel.appendChild(el);
   }
   sel.value = opt.currentValue ?? "";

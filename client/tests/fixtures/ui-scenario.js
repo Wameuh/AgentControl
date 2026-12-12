@@ -67,11 +67,6 @@
         { option_id: "once", name: "Allow", kind: "allow_once" },
         { option_id: "no", name: "Reject", kind: "reject_once" },
       ],
-      spawn: [
-        "agent launched — ACP handshake…",
-        "resuming the native session — loading context…",
-        "agent respawned (session/load=true, resumed — 11734 events replayed)",
-      ],
     },
     claude: {
       label: "Claude", via: "auto",
@@ -98,11 +93,6 @@
           kind: "allow_always" },
         { option_id: "no", name: "No", kind: "reject_once" },
       ],
-      spawn: [
-        "acp-claude spawned — claude -p --input-format stream-json…",
-        "resuming native session — replaying history…",
-        "agent respawned (session/load, 9821 events replayed)",
-      ],
     },
     codex: {
       label: "Codex CLI", via: "auto",
@@ -128,11 +118,6 @@
         { option_id: "accept_session", name: "Accept for session", kind: "allow_always" },
         { option_id: "decline", name: "Decline", kind: "reject_once" },
       ],
-      spawn: [
-        "codex-acp spawned — adapter npm…",
-        "resuming rollout — loading context…",
-        "agent respawned (thread/resume, 6110 events replayed)",
-      ],
     },
     cursor: {
       label: "Cursor CLI", via: "builtin",
@@ -156,11 +141,6 @@
         { option_id: "always", name: "Always allow (this session)", kind: "allow_always" },
         { option_id: "reject", name: "Reject", kind: "reject_once" },
       ],
-      spawn: [
-        "cursor-agent acp spawned…",
-        "resuming chat — loading context…",
-        "agent respawned (resume, 4310 events replayed)",
-      ],
     },
     gemini: {
       label: "Gemini CLI", via: "auto",
@@ -176,11 +156,6 @@
         { option_id: "allow", name: "Allow once", kind: "allow_once" },
         { option_id: "always", name: "Always allow", kind: "allow_always" },
         { option_id: "deny", name: "Deny", kind: "reject_once" },
-      ],
-      spawn: [
-        "gemini --experimental-acp spawned…",
-        "resuming session — loading context…",
-        "agent respawned (resume, 2204 events replayed)",
       ],
     },
     opencode: {
@@ -201,11 +176,6 @@
         { option_id: "always", name: "Always", kind: "allow_always" },
         { option_id: "reject", name: "Reject", kind: "reject_once" },
       ],
-      spawn: [
-        "opencode acp spawned…",
-        "resuming session — loading context…",
-        "agent respawned (resume, 1877 events replayed)",
-      ],
     },
     mock: {
       label: "Mock agent", via: "config",
@@ -218,7 +188,6 @@
         { option_id: "ok", name: "Approve", kind: "allow_once" },
         { option_id: "no", name: "Deny", kind: "reject_once" },
       ],
-      spawn: ["mock agent spawned…", "agent respawned (mock)"],
     },
   };
 
@@ -352,11 +321,25 @@
   let seq = 0;
   const E = (o) => ({ seq: ++seq, ts: "14:" + String(10 + (seq % 50)).padStart(2, "0"), ...o });
   const st = (s) => E({ type: "status_changed", state: s });
-  const sys = (t) => E({ type: "system", text: t });
-  const spawnLines = (id, n = 3) => {
-    const l = AGENT_DEFS[agentOf(id)]?.spawn ?? AGENT_DEFS.devin.spawn;
-    return l.slice(0, n);
-  };
+  // Sysline : le démon émet `code` + `params` + `text` (repli vieux
+  // client) — le client traduit via sys_<code>. On reproduit ce
+  // contrat (avant : texte brut anglais, jamais traduit).
+  const sys = (o) =>
+    E({ type: "system", ...(typeof o === "string" ? { text: o } : o) });
+  // Séquence de spawn réelle : agent_launch → load_resume →
+  // agent_respawned {n, load}. Identique pour tous les agents — le
+  // code est générique, pas de argv dans la sysline.
+  const SPAWN_SEQ = [
+    { code: "agent_launch", params: {},
+      text: "agent launched — ACP handshake…" },
+    { code: "load_resume", params: {},
+      text: "resuming the native session — loading context…" },
+    { code: "agent_respawned",
+      params: { n: 11734, load: true },
+      text: "agent respawned (session/load=true, resumed — 11734 events replayed)" },
+    { code: "agent_started", params: {}, text: "agent started" },
+  ];
+  const spawnLines = (_id, n = 3) => SPAWN_SEQ.slice(0, n);
   // Journal bavard type « session longue reprise » — reproduit le flux
   // réel : états, pensées en anglais, outils, réponses, redémarrage.
   function manager() {
@@ -380,11 +363,15 @@
       E({ type: "agent_thought", text: "I've finished the task." }),
       E({ type: "agent_text", text: "C'est bouclé :\n\n- **#433 amendé** avec le verdict — c'est le cap. L'item est rattaché à #429 comme test d'acceptance.\n- **#429 amendé** aussi — il est déjà **wip** chez le worker `s-6c765a63`.\n\nDonc le correctif est déjà en fabrication — tu devrais retrouver les coûts avec la prochaine RC qui embarque #429." }),
       st("idle"),
-      sys("agent resumed"),
+      sys({ code: "agent_respawned", params: { load: true },
+        text: "agent respawned (session/load=true, resumed)" }),
       st("interrupted"),
       ...spawnLines("r5").map(sys),
       st("idle"),
-      sys("ac.compact_enabled=off — effective compact threshold: disabled"),
+      sys({ code: "compact_policy",
+        params: { key: "compact_enabled", value: "off", enabled: false,
+          at_tokens: 0, at_pct: 0, timeout_secs: 0 },
+        text: "ac.compact_enabled=off — effective compact threshold: disabled" }),
       E({ type: "usage_update", used: 156000, size: 262000 }),
     ];
   }
