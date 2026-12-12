@@ -26,6 +26,34 @@ enum PendingSettle {
     Retry,
 }
 
+/// Ligne en file vers le stdin de l'agent + rappel « remise
+/// effective » (#498) invoqué par la writer task APRÈS un
+/// write_all+flush réussi — jamais si l'écriture échoue (process
+/// mort, pipe brisé, file purgée) : le steer n'est alors pas
+/// « delivered » et son requeue se fait en « non journalisé ». Le
+/// canal est FIFO : les remises sont constatées dans l'ordre réel
+/// des écritures.
+pub(super) struct StdinLine {
+    pub line: String,
+    pub on_written: Option<Box<dyn FnOnce() + Send>>,
+    /// Accusé « sort de l'écriture tranché » : résolu par la writer
+    /// task APRÈS on_written (succès) ; droppé avec la ligne si elle
+    /// ne part jamais (envoi impossible, file purgée au break, écriture
+    /// en échec) — le receiver voit Err dans les deux cas. La
+    /// continuation steer DOIT l'attendre avant de lire `delivered` :
+    /// sans ça le verdict RPC peut être interprété pendant que le
+    /// callback n'a pas encore armé le flag (#498 review).
+    pub settled: Option<oneshot::Sender<()>>,
+}
+
+/// Rappel d'écriture + accusé pour `acp_request_on_written`.
+pub(crate) struct WriteHook {
+    /// Invoqué après write_all+flush réussi sur stdin.
+    pub on_written: Box<dyn FnOnce() + Send>,
+    /// Voir `StdinLine::settled`.
+    pub settled: oneshot::Sender<()>,
+}
+
 /// Taille max d'une sortie inline dans un event — au-delà, le contenu
 /// part en blob sur disque et l'event ne garde qu'un extrait.
 const MAX_INLINE: usize = 32 * 1024;
@@ -401,17 +429,29 @@ impl Session {
         let stderr = child.stderr.take().context("stderr")?;
 
         // Writer task
-        let (tx, mut rx) = mpsc::unbounded_channel::<String>();
+        let (tx, mut rx) = mpsc::unbounded_channel::<StdinLine>();
         {
             let mut stdin = stdin;
             tokio::spawn(async move {
-                while let Some(line) = rx.recv().await {
-                    if stdin.write_all(line.as_bytes()).await.is_err()
-                        || stdin.write_all(b"\n").await.is_err()
-                    {
+                while let Some(msg) = rx.recv().await {
+                    let written = stdin.write_all(msg.line.as_bytes()).await.is_ok()
+                        && stdin.write_all(b"\n").await.is_ok();
+                    if !written {
                         break;
                     }
                     let _ = stdin.flush().await;
+                    // Remise effective (#498) : la ligne est dans le
+                    // pipe de l'agent — le callback (bulle + delivered)
+                    // passe AVANT l'accusé : une fois `settled` résolu,
+                    // `delivered` fait foi. Les lignes non écrites
+                    // (file abandonnée au break) voient leur sender
+                    // droppé → le receiver se résout en Err.
+                    if let Some(f) = msg.on_written {
+                        f();
+                    }
+                    if let Some(tx) = msg.settled {
+                        let _ = tx.send(());
+                    }
                 }
             });
         }
@@ -1307,10 +1347,36 @@ impl Session {
     }
 
     pub(super) fn write_line(&self, v: &Value) -> Result<()> {
+        self.write_line_raw(serde_json::to_string(v)?, None, None)
+    }
+
+    /// write_line + rappel « remise effective » et accusé d'écriture
+    /// transportés jusqu'à la writer task : le rappel n'est invoqué
+    /// qu'après l'écriture réelle sur stdin, jamais si l'empilement
+    /// ou l'écriture échoue ; l'accusé se résout (ou est droppé) dans
+    /// tous les cas pour que la continuation steer puisse trancher
+    /// `delivered` sans course (#498).
+    fn write_line_raw(
+        &self,
+        line: String,
+        on_written: Option<Box<dyn FnOnce() + Send>>,
+        settled: Option<oneshot::Sender<()>>,
+    ) -> Result<()> {
         let guard = self.stdin_tx.lock().unwrap();
         match guard.as_ref() {
             Some(tx) => {
-                tx.send(serde_json::to_string(v)?)?;
+                // SendError<StdinLine> n'est pas Sync (le rappel
+                // FnOnce) — erreur convertie à la main.
+                if tx
+                    .send(StdinLine {
+                        line,
+                        on_written,
+                        settled,
+                    })
+                    .is_err()
+                {
+                    bail!("agent stdin closed");
+                }
                 Ok(())
             }
             None => bail!("agent not running"),
@@ -1319,7 +1385,26 @@ impl Session {
 
     /// Envoie une requête JSON-RPC à l'agent et attend la réponse.
     pub async fn acp_request(&self, method: &str, params: Value) -> Result<Value> {
-        self.acp_request_inner(method, params, None).await
+        self.acp_request_inner(method, params, None, None).await
+    }
+
+    /// acp_request + rappel invoqué juste après l'écriture réussie de la
+    /// requête sur le stdin de l'agent — la « remise effective » pour
+    /// les steers (#498) : la bulle est journalisée et `steer_pending`
+    /// soldé en plein tour, sans attendre le verdict du RPC qui ne
+    /// revient qu'en fin de tour pour un steer accepté. `hook.settled`
+    /// est résolu après le rappel (ou droppé si la ligne ne part
+    /// jamais) — la continuation DOIT l'attendre avant de lire
+    /// `delivered`, sinon le verdict peut être interprété pendant que
+    /// le callback n'a pas encore armé le flag.
+    pub async fn acp_request_on_written(
+        &self,
+        method: &str,
+        params: Value,
+        hook: WriteHook,
+    ) -> Result<Value> {
+        self.acp_request_inner(method, params, None, Some(hook))
+            .await
     }
 
     /// acp_request bornée — réservée au handshake : `session/prompt`
@@ -1333,7 +1418,8 @@ impl Session {
         params: Value,
         timeout: std::time::Duration,
     ) -> Result<Value> {
-        self.acp_request_inner(method, params, Some(timeout)).await
+        self.acp_request_inner(method, params, Some(timeout), None)
+            .await
     }
 
     /// Requête ACP à attente GLISSANTE : le délai court (`idle`) est
@@ -1407,12 +1493,22 @@ impl Session {
         method: &str,
         params: Value,
         timeout: Option<std::time::Duration>,
+        hook: Option<WriteHook>,
     ) -> Result<Value> {
         let id = self.acp_next_id.fetch_add(1, Ordering::SeqCst);
         let (tx, rx) = oneshot::channel();
         self.acp_pending.lock().unwrap().insert(id, tx);
         let msg = acp::request(id, method, params);
-        if let Err(e) = self.write_line(&msg) {
+        // Le rappel on_written et l'accusé settled voyagent dans la
+        // ligne : invoqué qu'après l'écriture RÉELLE sur stdin par la
+        // writer task — la « remise effective » du steer (#498), pas
+        // le simple empilement dans le canal. Si l'envoi échoue, le
+        // hook est droppé avec la ligne → settled se résout en Err.
+        let (on_written, settled) = match hook {
+            Some(h) => (Some(h.on_written), Some(h.settled)),
+            None => (None, None),
+        };
+        if let Err(e) = self.write_line_raw(serde_json::to_string(&msg)?, on_written, settled) {
             self.acp_pending.lock().unwrap().remove(&id);
             return Err(e);
         }
