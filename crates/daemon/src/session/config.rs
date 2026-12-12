@@ -864,10 +864,7 @@ impl Session {
     /// la tâche : un prompt reparti entre-temps ré-armera au prochain
     /// point sûr (le flag n'est soldé qu'après les gardes).
     pub(super) fn spawn_config_replay_flush(&self) {
-        if !self
-            .pending_model_scoped_replay
-            .load(Ordering::SeqCst)
-        {
+        if !self.pending_model_scoped_replay.load(Ordering::SeqCst) {
             return;
         }
         if let Some(s) = self.me.upgrade() {

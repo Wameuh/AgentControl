@@ -1612,9 +1612,8 @@ impl Session {
                             // Même dualité id|category « model » que
                             // is_model_config_id (codex/devin
                             // n'annoncent le modèle que par catégorie).
-                            let is_model_opt = |o: &&proto::ConfigOption| {
-                                o.id == "model" || o.category == "model"
-                            };
+                            let is_model_opt =
+                                |o: &&proto::ConfigOption| o.id == "model" || o.category == "model";
                             let prev_model = m
                                 .config_options
                                 .iter()

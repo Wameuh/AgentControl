@@ -2252,9 +2252,7 @@ async fn model_drift_replays_desired_effort() {
     // une condition collante (desired_config, rejouée à chaque spawn
     // et désormais à chaque dérive de modèle annoncée).
     s.set_model("swe-2-high").await.unwrap();
-    s.set_config_option("thought_level", "high")
-        .await
-        .unwrap();
+    s.set_config_option("thought_level", "high").await.unwrap();
     // Premier tour : l'agent annonce model→default + effort→medium.
     s.send_prompt("hi", false, false).await.unwrap();
     // Le rejeu part en spawn détaché à la fin du tour : sonder req.log
