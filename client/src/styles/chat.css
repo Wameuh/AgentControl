@@ -1615,12 +1615,13 @@ body.android .ev.pinned .pin-tag { opacity: 1; }
 .pin-unpin .ic { width: 11px; height: 11px; display: block; }
 .pin-unpin:hover { border-color: var(--accent); color: var(--accent-ink); }
 
-/* Panneau des étapes de tâche (skill ac-steps) : OVERLAY au-dessus du
-   composer — en flux il rognait le fil d'un coup sec et son fond
-   translucide laissait voir le fil en light (revue m-3). La bande
-   inférieure (--sp-bottom, mesurée par Steps sur composer +
-   sess-life + perm-dock) le garde au-dessus de la zone de saisie et
-   des invites ; --sp-ovl pose le mode flottant ( Steps.togglePanel ). */
+/* Panneau des étapes de tâche (skill ac-steps) : OVERLAY au-dessus des
+   zones basses du fil — en flux il rognait le fil d'un coup sec et son
+   fond translucide laissait voir le fil en light (revue m-3). La bande
+   inférieure (--sp-bottom, mesurée par Steps sur queue/pins/terminal/
+   perm-dock/sess-life/composer) le garde au-dessus de la zone de saisie
+   et des panneaux ouverts ; --sp-ovl pose le mode flottant
+   (Steps.togglePanel). */
 #steps-panel {
   flex-shrink: 0; display: flex; flex-direction: column;
   border-top: 1px solid var(--line);

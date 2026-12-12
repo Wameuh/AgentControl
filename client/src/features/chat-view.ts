@@ -555,6 +555,9 @@ export class ChatView {
       this.updateEmptyState();
       // La barre de session mobile lit app.current via afterHeader —
       // sans ce hook, m-in-session resterait posé sur une vue vide.
+      // updateHeader masque aussi le squelette d'en-tête « — » (m-7)
+      // sur ce chemin de fermeture, pas seulement open/markGone.
+      this.updateHeader();
       this.deps.afterHeader();
     }
   }
@@ -1507,8 +1510,8 @@ export class ChatView {
       : sessionStateLabel("error");
     const ic =
       st === "starting" || st === "compacting" ? "loader"
-      : dead || errored ? "warn"
       : rlWait ? "clock"
+      : dead || errored ? "warn"
       : "sleep";
     let html =
       `<div class="sl-row sl-${kind}">` +

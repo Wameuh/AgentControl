@@ -2147,9 +2147,10 @@ export class FileExplorer {
 
     // Splitter explorateur ↔ preview (#ft-side / #file-viewer) : drag
     // borné (≥ FT_SIDE_MIN côté arbre, ≥ FT_VIEW_MIN côté preview),
-    // largeur persistée, dbl-clic = retour au 44 % par défaut, flèches
-    // ←/→ quand la poignée a le focus. Masqué par CSS quand #ft-side
-    // est caché ou sous body.android (layout empilé, pas de split).
+    // largeur persistée, dbl-clic = retour à la largeur CSS par défaut
+    // (clamp docké / 44 % overlay), flèches ←/→ quand la poignée a le
+    // focus. Masqué par CSS quand #ft-side est caché ou sous
+    // body.android (layout empilé, pas de split).
     const side = $("ft-side");
     const sd = $("ft-split");
     sd.setAttribute("aria-label", sd.title);

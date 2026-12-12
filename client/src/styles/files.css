@@ -98,7 +98,7 @@
    droit de la barre (revue m-5) — après la règle groupée pour gagner
    à spécificité égale. */
 #fv-edit {
-  padding: 3px 8px; border: 1px solid transparent; border-radius: 6px;
+  padding: 3px 8px; border: 1px solid var(--line); border-radius: 6px;
 }
 #fv-edit.on { border-color: var(--accent); }
 #fv-save:disabled { opacity: .35; cursor: default; }
