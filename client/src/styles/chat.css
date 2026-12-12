@@ -78,18 +78,22 @@
    d'espace), réglages (bouton résumé), actions. Pas de wrap :
    quand ça coince, les icônes d'action passent dans le menu ⋯ (media
    query plus bas) au lieu de passer à la ligne (C4).
-   #chat-header = conteneur de requêtes (largeur = colonne chat, pas
-   fenêtre) + barre pleine largeur ; .ch-in centre les grappes sur la
-   colonne de lecture ~900 px comme #events/#composer — les bords de
-   l'en-tête et du fil sont alignés en grand écran (#490). */
+   .ch-in = coquille de colonne : même largeur que #events/#composer
+   (max-width var(--read-col-w), #457) → les bords de l'en-tête et du
+   fil sont alignés en grand écran (#490), et c'est le CONTENEUR des
+   paliers @container — les seuils mesurent la largeur utile réelle
+   des grappes (colonne plafonnée), pas la fenêtre ni la colonne chat
+   entière. .ch-row porte la mise en flex + les gouttières. */
 #chat-header {
   padding: 10px 0; background: var(--glass); backdrop-filter: blur(14px);
   border-bottom: 1px solid var(--line);
-  container-type: inline-size;
 }
 .ch-in {
+  width: 100%; max-width: var(--read-col-w, 900px); margin-inline: auto;
+  container-type: inline-size;
+}
+.ch-row {
   display: flex; align-items: center; gap: 10px; flex-wrap: nowrap;
-  width: 100%; max-width: 900px; margin-inline: auto;
   padding-inline: 16px; min-width: 0;
 }
 .ch-cl { display: flex; align-items: center; gap: 8px; min-width: 0; }
@@ -220,10 +224,10 @@ body:not(.android) #chat-more { display: inline-flex; }
 }
 /* Requête CONTAINER en renfort (#453, #490) : un panneau Fichiers ouvert
    réduit la COLONNE chat à ~250 px même sur grand écran — le media
-   query viewport ne suffit pas. Le conteneur est #chat-header (largeur
-   = colonne) : les paliers d'ordre de sacrifice plus bas s'y mesurent
-   aussi. Repli conservé ci-dessus pour les vieux moteurs sans
-   container queries (WebKitGTK). */
+   query viewport ne suffit pas. Le conteneur est .ch-in (largeur =
+   colonne de lecture plafonnée) : les paliers d'ordre de sacrifice plus
+   bas s'y mesurent aussi. Repli conservé ci-dessus pour les vieux
+   moteurs sans container queries (WebKitGTK). */
 @container (max-width: 700px) {
   #chat-header #btn-search, #chat-header #btn-files, #chat-header #btn-term {
     display: none !important;
@@ -1195,11 +1199,12 @@ select option { background: var(--panel-solid); color: var(--ink); }
 #chat-rl.rl-hot .rl-bar i { background: var(--gold); }
 #chat-rl.rl-hot.severe .rl-bar i { background: var(--err); }
 
-/* Paliers « colonne chat » de l'en-tête (#490) — placés APRÈS les
+/* Paliers « colonne de lecture » de l'en-tête (#490) — placés APRÈS les
    display:inline-flex des badges pour gagner la cascade. Le conteneur
-   est #chat-header : un panneau Fichiers peut réduire la colonne à
-   ~250 px alors que la fenêtre reste large — les @media viewport
-   ci-dessus ne voient pas ce rétrécissement. Ordre de sacrifice :
+   est .ch-in : largeur = min(colonne chat, --read-col-w) — un panneau
+   Fichiers peut réduire la colonne à ~250 px, et une colonne plafonnée
+   à 900 px sur grand écran ne laisse que ~900 px utiles (les @media
+   viewport ne voient ni l'un ni l'autre). Ordre de sacrifice :
    1. métadonnées — pastille bypass → icône ⚠, libellé puis barre de
       la jauge rate-limit, % et barre de la jauge contexte, état
       idle/asleep : l'info utile reste (état occupé, severe, barres) ;
@@ -1256,8 +1261,9 @@ select option { background: var(--panel-solid); color: var(--ink); }
 @container (max-width: 400px) {
   /* Colonne quasi nulle (sidebar + panneau latéral) : gouttières et
      interlignes compactées — les actions essentials gardent leur
-     place, le titre garde son plancher réduit. */
-  .ch-in { gap: 6px; padding-inline: 8px; }
+     place, le titre garde son plancher réduit. Sur .ch-row : .ch-in
+     est le conteneur, une requête ne peut pas le styler lui-même. */
+  .ch-row { gap: 6px; padding-inline: 8px; }
   .ch-act { gap: 4px; }
 }
 @container (max-width: 380px) {

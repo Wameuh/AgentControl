@@ -64,6 +64,13 @@ await sleep(700);
 const measure = () => p.evaluate(() => {
   const hdr = document.getElementById("chat-header");
   const hr = hdr.getBoundingClientRect();
+  // .ch-in = coquille de colonne : max-width var(--read-col-w) et
+  // conteneur des paliers @container (#490) — les seuils d'ordre de
+  // sacrifice ET le débordement se mesurent sur SA largeur, pas sur
+  // la fenêtre ni sur la colonne chat entière (panneau latéral ou
+  // plafond 900 px : la largeur utile est plus petite que les deux).
+  const col = hdr.querySelector(".ch-in");
+  const cr = col ? col.getBoundingClientRect() : hr;
   const vis = (e) => {
     const r = e.getBoundingClientRect();
     const s = getComputedStyle(e);
@@ -87,7 +94,7 @@ const measure = () => p.evaluate(() => {
       if (a.x < c.r - 0.5 && c.x < a.r - 0.5) overlaps.push(`${a.id} × ${c.id}`);
     }
   }
-  const spill = items.filter((e) => e.r > hr.right + 1 || e.x < hr.left - 1)
+  const spill = items.filter((e) => e.r > cr.right + 1 || e.x < cr.left - 1)
     .map((e) => `${e.id} [${Math.round(e.x)}..${Math.round(e.r)}]`);
   const clipped = [];
   for (const el of hdr.querySelectorAll("*")) {
@@ -104,11 +111,10 @@ const measure = () => p.evaluate(() => {
   const ctTxt = hdr.querySelector("#chat-title .ct-txt");
   return {
     vw: innerWidth,
-    // Largeur de la COLONNE chat (#chat-header = conteneur des paliers
-    // @container, #490) — pas la fenêtre : un panneau latéral peut la
-    // réduire fortement. Les seuils d'ordre de sacrifice se mesurent
-    // sur cette valeur.
-    paneW: Math.round(hr.width),
+    // Largeur de la COLONNE DE LECTURE utile (.ch-in = conteneur des
+    // paliers @container, #490) — min(colonne chat, --read-col-w) :
+    // un panneau latéral la réduit, le plafond la fige.
+    paneW: Math.round(cr.width),
     titleTxtW: ctTxt ? Math.round(ctTxt.getBoundingClientRect().width) : null,
     overlaps, spill, clipped,
     bpTxtShown: bpTxt ? getComputedStyle(bpTxt).display !== "none" : null,
@@ -152,6 +158,33 @@ for (const w of WIDTHS) {
       (m.overlaps.length ? `  OVERLAPS ${m.overlaps}` : "") +
       (m.clipped.length ? `  CLIPPED ${m.clipped}` : ""));
   }
+}
+
+// Pré-réglage non défaut (#457) : colonne 1200 px sur viewport large —
+// .ch-in suit var(--read-col-w) : l'en-tête s'aligne sur le fil élargi
+// et les paliers se mesurent sur les ~1200 px utiles (le plafond 900 px
+// des viewports ci-dessus était déjà le cas « colonne plafonnée »).
+await p.setViewport({ width: 1600, height: 800, deviceScaleFactor: 1 });
+await p.evaluate(() => {
+  document.documentElement.style.setProperty("--read-col-w", "1200px");
+});
+await sleep(300);
+await open("hx-bypass");
+{
+  const m = await measure();
+  const tag = "1600px+readcol-1200/hx-bypass";
+  if (m.overlaps.length) fails.push(`${tag} superposition: ${m.overlaps.join(" ; ")}`);
+  if (m.spill.length) fails.push(`${tag} hors header: ${m.spill.join(" ; ")}`);
+  if (m.clipped.length) fails.push(`${tag} rogné sans ellipsis: ${m.clipped.join(" ; ")}`);
+  if (m.titleTxtW !== null && m.titleTxtW < 8)
+    fails.push(`${tag} titre: .ct-txt quasi invisible (${m.titleTxtW}px)`);
+  // Colonne chat ~1350 px > 1200 px → .ch-in plafonnée à 1200 : à cette
+  // largeur utile (>1050) la pastille bypass garde son texte entier.
+  if (Math.abs(m.paneW - 1200) > 40)
+    fails.push(`${tag} .ch-in devrait mesurer ~1200 px (mesuré ${m.paneW})`);
+  if (m.bpTxtShown !== true) fails.push(`${tag} bypass: texte attendu visible à 1200 px`);
+  console.log(`${fails.length ? "✗" : "✓"} ${tag}  [${m.items.join(" ")}]` +
+    (m.overlaps.length ? `  OVERLAPS ${m.overlaps}` : ""));
 }
 
 await b.close();

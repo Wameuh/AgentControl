@@ -64,7 +64,7 @@ export function renderSessionBar() {
   // (sessionConfigParts, source unique avec le header desktop ; les
   // selects restent la référence pour le reste du sous-titre).
   // Bypass en tête de sous-titre : le ⚠ seul était inexplicable —
-  // le libellé « Sans confirmation » lève l'ambiguïté (#490).
+  // le libellé bypass_badge (« Bypass actif ») lève l'ambiguïté (#490).
   const bp = sessionBypass(s);
   const sub = [...(bp ? [t("bypass_badge")] : []), ...sessionConfigParts(s)];
   // Jauge desktop = « Contexte N % » + barre : sous-titre = le même
