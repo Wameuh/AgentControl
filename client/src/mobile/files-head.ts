@@ -7,6 +7,7 @@
 
 import { $, esc } from "../core/dom";
 import { icon } from "../ui/icons";
+import { bindHScroll } from "./hscroll";
 import { recentFiles, recentsId } from "../core/recent-files";
 
 /** Dossier racine courant — posé par setFileTitle, sert à afficher les
@@ -14,12 +15,15 @@ import { recentFiles, recentsId } from "../core/recent-files";
 let rootDir = "";
 
 /** Titre de l'explorateur = dernier segment du dossier racine ; le
- *  chemin complet passe en sous-titre (tronqué à gauche par le CSS). */
+ *  chemin complet reste en tooltip (la racine de l'arbre l'affiche
+ *  déjà — le sous-titre le répétait, revue galerie m-38). */
 export function setFileTitle(dir: string) {
   rootDir = dir;
+  const el = $("file-title");
+  el.title = dir;
   $("file-title-name").textContent = dir.split("/").filter(Boolean).pop() ?? dir;
-  $("file-title-path").textContent = dir;
-  $("file-title").hidden = false;
+  $("file-title-path").textContent = "";
+  el.hidden = false;
 }
 
 /** Rangée « Récents » : une puce par fichier récemment ouvert (6 max),
@@ -48,4 +52,7 @@ export function renderRecents(
     box.appendChild(b);
   }
   box.hidden = false;
+  // Débordement horizontal possible → fondu de bord (revue galerie M-23).
+  box.classList.add("hscroll");
+  bindHScroll(box);
 }

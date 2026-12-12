@@ -98,9 +98,14 @@ body.android .msg.user { max-width: 85%; border-radius: 18px 18px 5px 18px; }
 /* Tables markdown : bloc scrollable plutôt que colonnes écrasées. */
 body.android .md table.mdt { display: block; overflow-x: auto; max-width: 100%; }
 /* Bouton « retour à la ligne » : à gauche de .md-copy — visuel 30px dans
-   une cible tactile 44px (le ::before porte le chrome du bouton). */
+   une cible tactile 44px (le ::before porte le chrome du bouton).
+   .md-copy passe aussi à 44px (m-32) : décalé à droite:52 pour ne pas
+   empiéter sur sa cible. */
+body.android .md-copy {
+  width: 44px; height: 44px; top: 4px; right: 4px;
+}
 body.android .md-wrap {
-  position: absolute; top: 0; right: 30px; z-index: 2;
+  position: absolute; top: 0; right: 52px; z-index: 2;
   width: 44px; height: 44px; border: 0; background: transparent;
   color: var(--dim); opacity: 1;
   display: inline-flex; align-items: center; justify-content: center;

@@ -80,5 +80,12 @@ body.android #c-pubkey-box { font-size: 15px; }
 body.android #settings-view:not(.m-sub) .s-sec > summary {
   min-height: 56px;
 }
+/* Résumé d'état : 2 lignes à droite au lieu d'une ellipse — les options
+   de select longues (« Mettre en file pour le prochain tour »)
+   restaient tronquées illisibles (revue galerie m-40). */
+body.android .s-sec-state {
+  white-space: normal; text-align: right;
+  display: -webkit-box; -webkit-line-clamp: 2; -webkit-box-orient: vertical;
+}
 body.android #settings-view.m-sub .s-sec:not([open]) { display: none; }
 body.android #settings-view.m-sub .s-sec[open] > summary { display: none; }

@@ -915,8 +915,11 @@ export class SettingsPanel {
       `${opt("s-sendmode")} · ${opt("s-images")} · ${opt("s-prefetch")} · ${opt("s-colw")}`;
     const sndOn = ($("s-snd") as HTMLInputElement).checked;
     const notifOn = !isWeb && ($("s-notif") as HTMLInputElement).checked;
+    // Canaux nommés (« Son activé · 60 % · OS désactivé ») — les états
+    // nus « activé · 60% · OS activé » ne disaient pas de quel canal
+    // il s'agissait (revue galerie m-40).
     $("s-st-notif").textContent = [
-      sndOn ? `${t("st_on")} · ${($("s-snd-vol") as HTMLInputElement).value}%` : t("st_off"),
+      `${t("alerts_sound")} ${sndOn ? `${t("st_on")} · ${($("s-snd-vol") as HTMLInputElement).value} %` : t("st_off")}`,
       ...(isWeb ? [] : [`${t("notif_short")} ${notifOn ? t("st_on") : t("st_off")}`]),
     ].join(" · ");
     $("s-st-conn").textContent = this.pairConns.length

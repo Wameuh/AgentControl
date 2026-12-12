@@ -90,3 +90,34 @@ body.android #fctx, body.android #sctx, body.android #evctx {
 }
 body.android #fctx button, body.android #sctx button, body.android #evctx button { padding: 14px 16px; font-size: 16px; text-align: left; width: 100%; }
 body.android #fctx .fctx-path, body.android #sctx .fctx-path, body.android #evctx .fctx-path { padding: 10px 16px 6px; font-size: 12px; }
+
+/* Feuille connexion (M-24) : bloc d'état au-dessus des actions — une
+   ligne par démon connu (point d'état + nom + état/version), la
+   courante marquée « courant ». */
+body.android .cs-status {
+  display: flex; flex-direction: column;
+  margin: 0 0 6px; padding: 2px 16px 8px;
+  border-bottom: 1px solid var(--line);
+}
+body.android .cs-conn {
+  display: flex; align-items: center; gap: 10px;
+  padding: 9px 0; font-size: 14.5px; min-width: 0;
+}
+body.android .cs-conn .conn-st { flex: none; }
+body.android .cs-conn .conn-st .ic { width: 10px; height: 10px; display: block; }
+body.android .cs-conn .conn-st.warn .ic { width: 13px; height: 13px; }
+body.android .cs-name {
+  font-weight: 500; color: var(--ink); min-width: 0;
+  overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
+}
+body.android .cs-state {
+  margin-left: auto; flex: none; font-size: 12px; color: var(--dim);
+  white-space: nowrap;
+}
+body.android .cs-cur {
+  display: inline-block; margin-right: 6px; padding: 1px 7px;
+  border-radius: 999px; font-size: 10.5px; font-weight: 600;
+  color: var(--accent-ink); background: rgba(var(--accent-rgb), .16);
+  vertical-align: 1px;
+}
+body.android .cs-empty { padding: 10px 0; font-size: 13px; color: var(--dim); }

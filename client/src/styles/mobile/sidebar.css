@@ -11,6 +11,12 @@ body.android #sidebar {
    overflow-y, les sections (flotte, files, agents) dépassaient le bas
    du sidebar sans recours (lint d'overflow #453). */
 body.android #m-home-state { flex: 1; min-height: 0; overflow-y: auto; }
+/* Le FAB « Nouvel agent » (~130 px au-dessus du bas) recouvrait la
+   dernière ligne de l'accueil (« 17 h 53 », moitié de titre — M-20) :
+   marge de fin de liste calée sur le haut du FAB + barre d'onglets. */
+body.android #m-home-state {
+  padding-bottom: calc(140px + env(safe-area-inset-bottom));
+}
 /* Écran Session / overlays : #chat glisse depuis la droite. Il reste
    dans le DOM (pas de display:none) : xterm, le fil et leurs mesures
    restent valides ; visibility libère la surface sans tout démonter. */
@@ -129,7 +135,7 @@ body.android #btn-new-session .ic { width: 17px; height: 17px; display: block; }
 /* ── Dépôts (N5) : PR en cartes — titre 2 lignes, puces d'état colorées
    (classes st-* existantes), chip session sur sa propre ligne ────────── */
 body.android #pr-list .pr {
-  padding: 12px; margin: 0 10px 8px; border: 1px solid var(--line);
+  padding: 12px 12px 10px; margin: 0 10px 8px; border: 1px solid var(--line);
   border-radius: 12px; background: var(--panel);
 }
 body.android #pr-list .pr:hover { background: var(--panel); }
@@ -143,7 +149,7 @@ body.android #pr-list .pr .pr-t {
 }
 body.android #pr-list .pr .pr-st { font-size: 10.5px; padding: 2px 7px; }
 body.android #pr-list .pr .pr-sub {
-  flex-wrap: wrap; row-gap: 4px; font-size: 12px; margin-top: 8px;
+  flex-wrap: wrap; row-gap: 4px; font-size: 12px; margin-top: 6px;
 }
 body.android #pr-list .pr .pr-branch,
 body.android #pr-list .pr .pr-repo-lbl { font-size: 12px; }
@@ -152,6 +158,19 @@ body.android #pr-list .pr .pr-sess {
   min-height: 44px; font-size: 12.5px;
 }
 body.android #pr-list .pr .pr-sess .dot { width: 14px; height: 14px; }
+/* Bannière « démon obsolète » (M-21) : compacte — message et actions
+   sur la même ligne (le passage forcé à la ligne gonflait la bannière
+   à ~89 dp), cibles ≥44px. */
+body.android #daemon-stale.ds-bar {
+  margin: 4px 0 8px; padding: 6px 10px; font-size: 12.5px;
+}
+body.android #daemon-stale .ds-msg { flex: 1 1 auto; }
+body.android #daemon-stale .ds-go {
+  min-height: 44px; padding: 6px 14px; font-size: 13px;
+}
+body.android #daemon-stale .ds-x {
+  min-width: 44px; min-height: 44px; align-items: center; justify-content: center;
+}
 body.android #pr-list .pr-note { font-size: 12px; padding: 8px 10px; }
 body.android .pr-repo { font-size: 12px; }
 body.android .pr-repo .pr-n { font-size: 12px; }
@@ -165,6 +184,13 @@ body.android .bl-m-card { flex: none; min-width: 132px; }
 body.android .bl-m-card .bl-m-v { font-size: 15px; }
 body.android .bl-m-card .bl-m-k { font-size: 12px; }
 body.android #bl-mw { min-height: 44px; font-size: 12px; }
+/* Steppers orchestrateur : cibles 44px (18px sur desktop — M-22). */
+body.android .bl-m-step {
+  min-width: 44px; height: 44px; padding: 0 10px; font-size: 18px;
+}
+body.android .bl-m-ctl { gap: 10px; }
+body.android .bl-m-ctl-l { font-size: 13px; }
+body.android .bl-m-step-v { font-size: 14px; min-width: 20px; }
 body.android .bl-metrics .grp-head.bl-m-head { font-size: 12px; }
 body.android .bl-m-legend { font-size: 12px; }
 body.android .bl-item {
@@ -179,9 +205,16 @@ body.android .bl-item::before {
 }
 body.android .bl-item .bl-blocked { order: 3; }
 body.android .bl-item .bl-agent,
-body.android .bl-item .bl-repo { order: 10; font-size: 11.5px; min-height: 30px; }
+body.android .bl-item .bl-repo { order: 10; font-size: 12px; min-height: 34px; }
 body.android .bl-item .bl-cta { order: 10; margin: 2px 0 0; min-height: 44px; }
-body.android .bl-item .bl-when { order: 20; margin-left: auto; font-size: 11.5px; }
+/* « il y a 43 j » ne doit plus occuper sa propre ligne : même ordre
+   que les puces d'info (10) — margin-left:auto le cale à droite de la
+   2e ligne sans le pousser seul sur une 3e (revue galerie m-39). */
+body.android .bl-item .bl-when { order: 10; margin-left: auto; font-size: 12px; }
+/* Cadenas « bloqué » : la dépendance devient lisible — #id affiché à
+   côté du cadenas au lieu d'un cadenas muet (m-39). */
+body.android .bl-item .bl-blocked { gap: 3px; font-size: 11px; }
+body.android .bl-item .bl-agent { max-width: 58%; }
 
 /* ── Accueil « par état » (N3) : segmenté, flotte, sections, cartes ─── */
 body.android #m-home-seg {
@@ -193,9 +226,9 @@ body.android #m-home-seg {
 body.android #m-home-seg[hidden] { display: none; }
 body.android .mh-sec-t #m-home-seg { margin: 0; }
 body.android .mh-seg {
-  min-height: 30px; padding: 3px 14px; border: 0; border-radius: 999px;
+  min-height: 44px; padding: 3px 16px; border: 0; border-radius: 999px;
   background: transparent; color: var(--muted);
-  font: inherit; font-size: 12px; font-weight: 500; cursor: pointer;
+  font: inherit; font-size: 13px; font-weight: 500; cursor: pointer;
 }
 body.android .mh-seg.on { background: var(--panel-solid); color: var(--ink); }
 body.android .mh-fleet {
@@ -204,9 +237,9 @@ body.android .mh-fleet {
 }
 body.android .mh-chip {
   display: inline-flex; align-items: center; gap: 6px; flex: none;
-  min-height: 32px; padding: 4px 12px; border: 1px solid var(--line);
+  min-height: 44px; padding: 4px 14px; border: 1px solid var(--line);
   border-radius: 999px; background: var(--panel);
-  color: var(--muted); font: inherit; font-size: 12px; cursor: pointer;
+  color: var(--muted); font: inherit; font-size: 13px; cursor: pointer;
 }
 body.android .mh-chip b { color: var(--ink); font-weight: 600; }
 body.android .mh-chip svg { width: 15px; height: 15px; }

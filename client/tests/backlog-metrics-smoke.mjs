@@ -70,15 +70,30 @@ try {
     })));
   ok(steps.length === 2 && steps[0].val === "5" && steps[1].val === "2",
     `steppers orchestrateur rendus (${JSON.stringify(steps)})`);
-  // « + » sur max_workers → component_set_params {max_workers:"6"} —
-  // le mock mute spec.params, le prochain list_components confirme.
+  // « + » sur max_workers → double-tap (M-22) : le premier tap arme
+  // (cible « 5 → 6 » affichée, aucune RPC), le second dans les 3 s
+  // applique → component_set_params {max_workers:"6"} — le mock mute
+  // spec.params, le prochain list_components confirme.
+  await p1.evaluate(() =>
+    document.querySelector('[data-orch-step="max_workers:+1"]').click());
+  await sleep(300);
+  const armedVal = await p1.evaluate(() =>
+    document.querySelector('[data-orch-step="max_workers:+1"]')
+      ?.closest(".bl-m-ctl")?.querySelector(".bl-m-step-v")?.textContent);
+  const armed = await p1.evaluate(() =>
+    document.querySelector('[data-orch-step="max_workers:+1"]')
+      ?.closest(".bl-m-ctl")?.classList.contains("armed"));
+  const noRpc = await p1.evaluate(() =>
+    (window.__setParamsCalls ?? []).length === 0);
+  ok(armed && armedVal === "5 → 6" && noRpc,
+    `premier tap → armé « 5 → 6 » sans RPC (${armedVal}, armed=${armed})`);
   await p1.evaluate(() =>
     document.querySelector('[data-orch-step="max_workers:+1"]').click());
   await sleep(300);
   const setCall = await p1.evaluate(() => window.__setParamsCalls?.at(-1));
   ok(setCall?.name === "backlog-orchestrator" &&
      setCall?.params?.max_workers === "6",
-    `stepper + → component_set_params (${JSON.stringify(setCall)})`);
+    `second tap → component_set_params (${JSON.stringify(setCall)})`);
   await p1.waitForFunction(
     () => document.querySelector(
       '[data-orch-step="max_workers:+1"]')
