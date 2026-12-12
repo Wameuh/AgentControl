@@ -77,14 +77,60 @@ impl CostCache {
 /// de coût connue → comportement inchangé.
 fn catalog_argv(command: &[String]) -> Option<Vec<String>> {
     let bin = command.first()?;
-    let base = Path::new(bin)
-        .file_name()?
-        .to_string_lossy()
-        .to_lowercase();
+    let base = Path::new(bin).file_name()?.to_string_lossy().to_lowercase();
     match base.as_str() {
         "devin" => Some(vec![bin.clone(), "models".into()]),
         _ => None,
     }
+}
+
+/// Page bornée d'une `CostMap` pour `model_costs` (proto ≥
+/// CLIENT_PROTO_COMPONENTS, #429) : entrées triées par id, fenêtre
+/// `offset`/`limit` ET budget octets — la frame reste sous
+/// `MAX_FRAME_BYTES` quel que soit le catalogue (1051 modèles devin
+/// ≈ 200 Ko). `next_offset` = rang de la prochaine entrée, null = fin.
+pub fn page_costs(costs: &CostMap, offset: Option<u64>, limit: Option<u32>) -> serde_json::Value {
+    /// Budget OCTETS d'une page — même marge que les pages sessions
+    /// (~44 Kio, enveloppe incluse sous le cap de frame).
+    const PAGE_BYTES: usize = 44 * 1024;
+    const DEFAULT_LIMIT: u64 = 400;
+    const MAX_LIMIT: u64 = 2000;
+    let mut keys: Vec<&String> = costs.keys().collect();
+    keys.sort();
+    let total = keys.len() as u64;
+    let start = offset.unwrap_or(0).min(total) as usize;
+    let maxn = limit
+        .map(|l| l as u64)
+        .unwrap_or(DEFAULT_LIMIT)
+        .clamp(1, MAX_LIMIT);
+    let mut models = serde_json::Map::new();
+    let mut bytes = 0usize;
+    let mut end = start;
+    while end < keys.len() && (end - start) < maxn as usize {
+        let k = keys[end];
+        // Estimation par entrée : clé + valeur sérialisée + guillemets/
+        // séparateurs — la borne est approchée, jamais dépassée de
+        // plus d'une entrée.
+        let sz = k.len()
+            + serde_json::to_string(&costs[k])
+                .map(|s| s.len())
+                .unwrap_or(0)
+            + 16;
+        if end > start && bytes + sz > PAGE_BYTES {
+            break;
+        }
+        bytes += sz;
+        if let Ok(v) = serde_json::to_value(&costs[k]) {
+            models.insert(k.clone(), v);
+        }
+        end += 1;
+    }
+    let next = (end < keys.len()).then_some(end as u64);
+    serde_json::json!({
+        "models": serde_json::Value::Object(models),
+        "next_offset": next,
+        "total": total,
+    })
 }
 
 /// Exécute la commande catalogue avec une borne de temps (une CLI qui
@@ -146,13 +192,14 @@ fn parse_devin_models(out: &str) -> CostMap {
             continue; // « aliases: », « Pass a family slug… » & co.
         }
         let Some(lb) = t.rfind('[') else { continue };
-        let Some(rb) = t[lb..].rfind(']') else { continue };
+        let Some(rb) = t[lb..].rfind(']') else {
+            continue;
+        };
         let detail = t[lb + 1..lb + rb].trim().to_string();
-        let Some(label) = price_of(&detail) else { continue };
-        map.insert(
-            uid.to_string(),
-            ModelCost { label, detail },
-        );
+        let Some(label) = price_of(&detail) else {
+            continue;
+        };
+        map.insert(uid.to_string(), ModelCost { label, detail });
     }
     map
 }
@@ -171,9 +218,7 @@ fn price_of(detail: &str) -> Option<String> {
     }
     // « Free » n'est reconnu que comme token entier (virgule ou ·) —
     // « Sidekick: Free » ne doit PAS le déclencher.
-    let free = detail
-        .split(|c| c == '·' || c == ',')
-        .any(|t| t.trim() == "Free");
+    let free = detail.split(['·', ',']).any(|t| t.trim() == "Free");
     free.then(|| "Free".to_string())
 }
 
@@ -217,8 +262,53 @@ Pass a family slug, alias, or model UID to `--model`.
         assert_eq!(m["swe-2-medium-lightning"].label, "$1/$5");
         assert_eq!(m["fusion-a-sidekick-b"].label, "$4/$20");
         assert_eq!(m.len(), 3);
-        assert!(m["swe-2-medium-lightning"]
-            .detail
-            .contains("Cached input"));
+        assert!(m["swe-2-medium-lightning"].detail.contains("Cached input"));
+    }
+
+    /// #429 : `model_costs` paginé (proto ≥ COMPONENTS) — chaque page
+    /// reste sous le cap de frame quelle que soit la taille du
+    /// catalogue (1051 modèles devin ≈ 200 Ko non paginé), `next_offset`
+    /// énumère tout sans trou ni doublon.
+    #[test]
+    fn page_costs_pagine_sous_le_cap() {
+        let mut costs = CostMap::new();
+        for i in 0..3000 {
+            costs.insert(
+                format!("model-{i:04}"),
+                ModelCost {
+                    label: "$1/$2".into(),
+                    detail: "d".repeat(200),
+                },
+            );
+        }
+        let mut offset = None;
+        let mut seen = 0usize;
+        let mut pages = 0usize;
+        loop {
+            let v = page_costs(&costs, offset, Some(400));
+            let models = v["models"].as_object().unwrap();
+            let bytes = serde_json::to_string(&v).unwrap().len();
+            assert!(bytes < proto::MAX_FRAME_BYTES, "page {pages} = {bytes} o");
+            seen += models.len();
+            pages += 1;
+            assert!(pages < 100, "pagination ne termine pas");
+            match v["next_offset"].as_u64() {
+                Some(n) => offset = Some(n),
+                None => break,
+            }
+        }
+        assert_eq!(seen, 3000);
+        // Tri stable + total + fin de pagination.
+        let last = page_costs(&costs, Some(2999), Some(400));
+        assert_eq!(last["total"], 3000);
+        assert!(last["next_offset"].is_null());
+        assert!(last["models"]
+            .as_object()
+            .unwrap()
+            .contains_key("model-2999"));
+        // offset au-delà → page vide, next_offset null.
+        let past = page_costs(&costs, Some(9999), Some(400));
+        assert!(past["models"].as_object().unwrap().is_empty());
+        assert!(past["next_offset"].is_null());
     }
 }

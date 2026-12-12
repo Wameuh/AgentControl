@@ -7,6 +7,8 @@ mod commands;
 mod instance;
 mod state;
 mod stream;
+#[cfg(target_os = "windows")]
+mod windows_pin;
 
 use state::AppState;
 use tauri::Manager;
@@ -85,6 +87,16 @@ impl client_core::SecretBox for KeystoreBox {
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
+    // Un fichier de log par instance (« client-<pid>-<ms>.log ») :
+    // les fenêtres multi-instances ne partagent plus client.log —
+    // rotation isolée, vue « self » propre au panneau Logs. À poser
+    // avant la première ligne écrite (writer paresseux mais unique).
+    // Le ms évite la confusion si l'OS réutilise le pid.
+    client_core::init_log_base(&format!(
+        "client-{}-{}",
+        std::process::id(),
+        client_core::unix_ms()
+    ));
     // Workaround WebKitGTK : webview blanche/noire après unfocus ou au boot
     // (compositing GPU — bug connu Tauri sur Linux/Wayland/Nvidia).
     #[cfg(not(target_os = "android"))]
@@ -103,6 +115,13 @@ pub fn run() {
     // les raccourcis des installateurs.
     #[cfg(target_os = "windows")]
     set_app_user_model_id(context.config().identifier.as_str());
+    // Pins taskbar créés avant l'AUMID explicite : .lnk sans
+    // System.AppUserModel.ID → icône « sautée » à chaque update.
+    // Réparation one-shot en arrière-plan (PowerShell + IPropertyStore,
+    // + IconLocation/refresh shell depuis #392) — l'état alimente la
+    // ligne « Icône épinglée » des Réglages (pinfix_status/repair).
+    #[cfg(target_os = "windows")]
+    windows_pin::spawn_fix(context.config().identifier.as_str());
     let builder = tauri::Builder::default()
         .plugin(tauri_plugin_opener::init())
         .plugin(tauri_plugin_dialog::init())
@@ -151,16 +170,19 @@ pub fn run() {
             cli_conn: cli_conn_arg(),
             next_gen: std::sync::atomic::AtomicU64::new(0),
             list_page: Mutex::new(std::collections::HashMap::new()),
+            pr_page: Mutex::new(std::collections::HashMap::new()),
+            pr_cache: Mutex::new(std::collections::HashMap::new()),
         })
         .invoke_handler(tauri::generate_handler![
             commands::connect::connect,
             commands::connect::disconnect,
             commands::connect::subscribe,
-            commands::connect::ensure_daemon,
+            commands::ensure_daemon::ensure_daemon,
             commands::session::call,
             commands::files::write_download,
             commands::files::clipboard_file_stat,
             commands::files::clipboard_file_read,
+            commands::files::clipboard_image_read,
             commands::saved::saved_connections,
             commands::saved::save_connection,
             commands::saved::remove_connection,
@@ -174,6 +196,7 @@ pub fn run() {
             commands::pair::pair_devices,
             commands::pair::pair_revoke,
             commands::pair::pair_attempt,
+            commands::open_url::open_url_ext,
             commands::system::app_version,
             commands::system::platform,
             commands::system::cli_conn,
@@ -181,14 +204,18 @@ pub fn run() {
             commands::system::spawn_instance,
             commands::system::ssh_pubkey,
             commands::system::sys_stats,
+            commands::system::mem_breakdown,
             commands::system::log_tail,
             commands::system::log_read,
+            commands::system::log_scopes,
             commands::system::log_write,
             commands::system::set_app_icon,
             commands::system::app_signing,
             commands::update::check_update,
             commands::update::update_client,
             commands::update::update_last_status,
+            commands::pinfix::pinfix_status,
+            commands::pinfix::pinfix_repair,
         ]);
     // Chiffrement au repos des secrets (clé app ed25519, clés appairées,
     // connections.json) via Android Keystore — desktop inchangé.
@@ -196,8 +223,12 @@ pub fn run() {
     let builder = builder
         .plugin(tauri_plugin_ac_keystore::init())
         // Verdict « update in-place possible » (signature de l'APK
-        // installé vs certificat release) — garde-fou uninstall Android.
-        .plugin(tauri_plugin_ac_device::init());
+        // installé vs certificat release) — garde-fou uninstall Android
+        // (+ barres système lisibles dans les deux thèmes, Y4).
+        .plugin(tauri_plugin_ac_device::init())
+        // Retour haptique : envoi, réponse à une demande, question au
+        // premier plan — coupé avec les sons côté webview.
+        .plugin(tauri_plugin_haptics::init());
     builder
         .run(context)
         .expect("error while running tauri application");

@@ -1,24 +1,29 @@
 #!/usr/bin/env python3
-"""E2E démon — resync des specs catalogue au chargement (bug #97).
+"""E2E démon — resync des specs catalogue au chargement (bug #97)
+et tolérance d'une spec dont l'entrée catalogue a disparu.
 
 Une spec persistée est un SNAPSHOT de l'entrée catalogue à l'install :
 avant le fix, un composant installé avant l'enrichissement de l'entrée
-(params_schema/render/healthcheck…) gardait l'ancienne surface à vie —
-agentreviewer installé pré-#76 n'exposait pas le param `repos`.
+(params_schema/render/healthcheck…) gardait l'ancienne surface à vie.
 
-Scénario : components.toml avec une spec « agentreviewer » vieux format
-(sans catalog/params_schema/render) + params utilisateur (valeur à
-conserver, clé zombie retirée du catalogue, valeur invalide sous le
-schéma resserré). Au boot du démon isolé :
-  - les champs catalogue-owned sont rafraîchis (params_schema avec
-    `repos`, render, healthcheck sentinelle, catalog = "agentreviewer"),
-  - les choix utilisateur survivent (params.repo, description,
-    autostart),
-  - zombie + valeur invalide sont purgés (component chargé quand même),
-  - components.toml N'EST PAS réécrit au boot (merge en mémoire),
-  - `component_set_params` accepte ensuite la nouvelle clé `repos`
-    (l'ancienne spec aurait répondu « paramètre non déclaré ») et le
-    rendu écrit la config managée.
+Scénario : components.toml avec
+  1. une spec « agentbacklog » vieux format (sans catalog/params_schema,
+     healthcheck « d'époque ») + params utilisateur (valeur à conserver,
+     clé zombie) — au boot du démon isolé :
+       - les champs catalogue-owned sont rafraîchis (catalog =
+         "agentbacklog", params_schema avec `install_spec`, healthcheck
+         renvoyé à la valeur de l'entrée),
+       - les choix utilisateur survivent (params.install_spec,
+         description, autostart),
+       - la clé zombie est purgée (component chargé quand même),
+       - components.toml N'EST PAS réécrit au boot (merge en mémoire),
+       - `component_set_params` accepte ensuite `install_spec`.
+  2. une spec « agentreviewer » orpheline — entrée catalogue retirée du
+     binaire (la review PR est désormais interne, orch_review) : la spec
+     reste un composant ordinaire (catalog:false, params conservés,
+     origine `catalog` purgée), sans crash du démon.
+  3. une spec « freetool » hors catalogue (sans schéma) : ses params
+     libres sont préservés.
 
 Usage : cargo build --release -p agentcontrol-daemon &&
         python3 client/tests/comp-resync-daemon-e2e.py
@@ -44,9 +49,20 @@ def check(name, ok, extra=""):
 
 class Conn:
     """Ligne JSON par ligne sur le socket TCP du démon — démux par id."""
-    def __init__(self, port):
+    def __init__(self, port, home):
         self.sock = socket.create_connection(("127.0.0.1", port), timeout=30)
         self.f = self.sock.makefile("rwb")
+        # B1 : le port TCP exige `auth` en première ligne — daemon.token
+        # vit à la racine du démon (0600). FileNotFoundError = démon pas
+        # encore prêt → la boucle d'appel retente.
+        token = open(os.path.join(home, "daemon.token")).read().strip()
+        self.f.write((json.dumps({"id": 0, "req": "auth", "token": token}) + "\n").encode())
+        self.f.flush()
+        line = self.f.readline()
+        if not line:
+            raise OSError("conn fermée avant la réponse auth")
+        resp = json.loads(line)
+        assert resp.get("ok"), f"tcp auth refusée: {resp}"
         self.n = 0
         self.lock = threading.Lock()
         self.pending = {}
@@ -99,12 +115,30 @@ def main():
     with open(os.path.join(home, "config.toml"), "w") as f:
         f.write('bind_tcp = "127.0.0.1:%d"\n' % port)
 
-    # Spec « agentreviewer » vieux format : ni catalog/params_schema/
-    # render — params posés « à la main » (valeur à garder, clé zombie,
-    # entier invalide) + description/autostart choix utilisateur.
+    # Spec « agentbacklog » vieux format : ni catalog/params_schema —
+    # healthcheck « d'époque » + params posés « à la main » (valeur à
+    # garder, clé zombie) + description/autostart choix utilisateur.
     components_toml = os.path.join(home, "components.toml")
     with open(components_toml, "w") as f:
         f.write(
+            '[[components]]\n'
+            'name = "agentbacklog"\n'
+            'kind = "tool"\n'
+            'command = ["agentbacklog", "--version"]\n'
+            'autostart = false\n'
+            'description = "File FIFO custom descr"\n'
+            '\n'
+            '[components.healthcheck]\n'
+            'kind = "command"\n'
+            'argv = ["true"]\n'
+            '\n'
+            '[components.params]\n'
+            'install_spec = "agentbacklog"\n'
+            'zombie = "dead-key"\n'
+            '\n'
+            # Spec orpheline : son entrée catalogue (« agentreviewer »)
+            # n'existe plus dans le binaire — la spec doit être conservée
+            # comme composant ordinaire, sans resync ni crash.
             '[[components]]\n'
             'name = "agentreviewer"\n'
             'kind = "process"\n'
@@ -112,22 +146,19 @@ def main():
             'autostart = false\n'
             'restart = "on-failure"\n'
             'restart_sec = 5\n'
-            'description = "Watcher custom descr"\n'
-            '\n'
-            '[components.healthcheck]\n'
-            'kind = "command"\n'
-            'argv = ["sh", "-c", "test -r ~/.config/agentreviewer/config.toml"]\n'
+            'catalog = "agentreviewer"\n'
+            'description = "Legacy watcher spec"\n'
             '\n'
             '[components.params]\n'
-            'repo = "Wameuh/AgentControl"\n'
-            'repo_dir = "/tmp/clone"\n'
-            'zombie = "dead-key"\n'
-            'max_parallel = "not-an-int"\n'
+            'repo = "o/r"\n'
+            'zombie = "x"\n'
             '\n'
-            # Entrée sans schéma : ses params sont libres (set_params
-            # accepte toute clé) — le resync ne doit pas les purger.
+            # Entrée hors catalogue (sans schéma) : ses params sont
+            # libres (set_params accepte toute clé) — le resync ne doit
+            # pas les purger. « agentbacklog » serait catalogué
+            # (install_spec) : les clés non déclarées y sont purgées.
             '[[components]]\n'
-            'name = "agentbacklog"\n'
+            'name = "freetool"\n'
             'kind = "tool"\n'
             'command = ["agentbacklog", "--version"]\n'
             '\n'
@@ -135,8 +166,6 @@ def main():
             'meta = "free-note"\n'
         )
 
-    # HOME isolé : le render borne ses écritures sous HOME — l'écrire
-    # dans le tempdir garde le vrai ~/.config/agentreviewer intact.
     env = dict(os.environ, AGENTCONTROL_HOME=home, HOME=home)
     daemon = subprocess.Popen([DAEMON], env=env, stdout=subprocess.DEVNULL,
                               stderr=subprocess.STDOUT)
@@ -145,7 +174,7 @@ def main():
         t0 = time.time()
         while time.time() - t0 < 15:
             try:
-                c = Conn(port)
+                c = Conn(port, home)
                 break
             except OSError:
                 if daemon.poll() is not None:
@@ -156,49 +185,37 @@ def main():
             print("listener introuvable après 15 s")
             sys.exit(2)
 
-        item = c.result("component_info", name="agentreviewer")
+        item = c.result("component_info", name="agentbacklog")
         spec = item.get("spec", {})
 
         # --- Champs catalogue-owned rafraîchis -------------------------
         check("item.catalog = true", item.get("catalog") is True, str(item.get("catalog")))
-        check("spec.catalog = agentreviewer",
-              spec.get("catalog") == "agentreviewer", str(spec.get("catalog")))
+        check("spec.catalog = agentbacklog",
+              spec.get("catalog") == "agentbacklog", str(spec.get("catalog")))
         keys = [p.get("key") for p in spec.get("params_schema", [])]
-        check("params_schema rafraîchi (clé « repos » présente)",
-              "repos" in keys, str(keys))
-        check("render restauré",
-              isinstance(spec.get("render"), dict)
-              and "agentreviewer/config.toml" in spec["render"].get("path", ""),
-              str(spec.get("render")))
-        hc = spec.get("healthcheck", {})
-        check("healthcheck = sentinelle catalogue (grep owner/repo)",
-              hc.get("kind") == "command"
-              and any("owner/repo" in a for a in hc.get("argv", [])),
-              str(hc))
+        check("params_schema rafraîchi (clé « install_spec » présente)",
+              keys == ["install_spec"], str(keys))
+        check("healthcheck d'époque resynchronisé (none)",
+              spec.get("healthcheck", {}).get("kind") in (None, "none"),
+              str(spec.get("healthcheck")))
         check("command catalogue",
-              spec.get("command") == ["agent-reviewer", "--watch"],
+              spec.get("command") == ["agentbacklog", "--version"],
               str(spec.get("command")))
 
         # --- Choix utilisateur préservés / hygiène ---------------------
         params = spec.get("params", {})
-        check("param user « repo » conservé",
-              params.get("repo") == "Wameuh/AgentControl", str(params))
-        check("param user « repo_dir » conservé",
-              params.get("repo_dir") == "/tmp/clone", str(params))
+        check("param user « install_spec » conservé",
+              params.get("install_spec") == "agentbacklog", str(params))
         check("clé zombie purgée", "zombie" not in params, str(params))
-        # « params » RPC = valeurs effectives (défauts ∪ posées) : la
-        # valeur « not-an-int » a été purgée → le défaut « 1 » s'affiche.
-        check("valeur invalide purgée (max_parallel → défaut)",
-              params.get("max_parallel") == "1", str(params))
         check("description utilisateur conservée",
-              spec.get("description") == "Watcher custom descr",
+              spec.get("description") == "File FIFO custom descr",
               str(spec.get("description")))
         check("autostart utilisateur conservé",
               spec.get("autostart") is False, str(spec.get("autostart")))
 
         # --- Params libres (entrée sans schéma) préservés --------------
-        bl = c.result("component_info", name="agentbacklog")
-        check("params libres sans schéma préservés (agentbacklog)",
+        bl = c.result("component_info", name="freetool")
+        check("params libres sans schéma préservés (freetool)",
               bl.get("spec", {}).get("params", {}).get("meta") == "free-note",
               str(bl.get("spec", {}).get("params")))
 
@@ -208,17 +225,27 @@ def main():
         check("components.toml inchangé au boot (pas de réécriture)",
               "params_schema" not in txt, "params_schema écrit au boot")
 
-        # --- La nouvelle clé est utilisable (le bug : « non déclaré ») -
-        r = c.result("component_set_params", name="agentreviewer",
-                     params={"repos": '[{"repo":"a/b","repo_dir":"/x"}]'})
+        # --- La spec orpheline est conservée comme composant ordinaire -
+        orp = c.result("component_info", name="agentreviewer")
+        ospec = orp.get("spec", {})
+        check("spec orpheline chargée (catalog:false)",
+              orp.get("catalog") is False, str(orp.get("catalog")))
+        check("origine catalogue purgée de la spec orpheline",
+              not ospec.get("catalog"), str(ospec.get("catalog")))
+        check("command orphelin préservé",
+              ospec.get("command") == ["agent-reviewer", "--watch"],
+              str(ospec.get("command")))
+        oparams = ospec.get("params", {})
+        check("params orphelins préservés (pas de resync)",
+              oparams.get("repo") == "o/r" and oparams.get("zombie") == "x",
+              str(oparams))
+
+        # --- Le param déclaré reste utilisable (le bug : « non déclaré »)
+        r = c.result("component_set_params", name="agentbacklog",
+                     params={"install_spec": "git+https://git.acme.corp/ab"})
         params = r.get("params", {})
-        check("comp set « repos » accepté sur spec resynchronisée",
-              "repos" in params, str(params))
-        rendered = os.path.join(home, ".config/agentreviewer/config.toml")
-        with open(rendered) as f:
-            cfg = f.read()
-        check("config rendue contient le nouveau param « repos »",
-              'repos = [{' in cfg and '"a/b"' in cfg, cfg[:200])
+        check("comp set « install_spec » accepté sur spec resynchronisée",
+              params.get("install_spec") == "git+https://git.acme.corp/ab", str(params))
     finally:
         daemon.terminate()
         try:

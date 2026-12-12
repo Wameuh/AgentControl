@@ -4,37 +4,15 @@
 // Deux pages Chromium = deux instances, chacune avec sa conn mockée.
 // Usage : node tests/multi-inst-smoke.mjs   (après npm run build)
 import puppeteer from "puppeteer-core";
-import { spawn } from "node:child_process";
 import { readFileSync } from "node:fs";
+import { startVitePreview } from "./lib/vite-preview.mjs";
 
 const EXE = process.env.CHROME_BIN ?? "/usr/bin/chromium";
-// detached:true → kill(-pid) tue tout le groupe (npx → sh → vite) : sinon le
-// preview survit orphelin après la fin du test.
-// Port éphémère (`--port 0`) lu sur la sortie vite — un port fixe est
-// squatté par les previews des autres worktrees et le test pilotait
-// alors leur build (faux négatifs déjà observés).
-const server = spawn("npx", ["vite", "preview", "--port", "0", "--strictPort"], { stdio: ["ignore", "pipe", "ignore"], detached: true });
-const BASE = await new Promise((res, rej) => {
-  let buf = "";
-  const to = setTimeout(() => rej(new Error("vite preview: URL introuvable")), 15000);
-  server.stdout.on("data", (d) => {
-    buf += d;
-    const m = buf.match(/https?:\/\/localhost:(\d+)/);
-    if (m) {
-      clearTimeout(to);
-      res(`http://localhost:${m[1]}`);
-    }
-  });
-});
-// Attendre que le preview serve (npx cold peut dépasser 2 s) — un
-// goto prématuré donnait ERR_CONNECTION_REFUSED avant le cleanup.
-for (let i = 0; i < 40; i++) {
-  try {
-    const r = await fetch(BASE + "/");
-    if (r.ok) break;
-  } catch {}
-  await new Promise((r) => setTimeout(r, 250));
-}
+// vite preview : port libre + poll HTTP jusqu'à réponse — la sortie
+// vite n'est pas un contrat fiable (muette >60 s sur runner GHA) et
+// un port fixe squatté piloterait le build d'un autre worktree
+// (faux négatifs déjà observés).
+const { server, base: BASE } = await startVitePreview();
 const b = await puppeteer.launch({ executablePath: EXE, headless: true, args: ["--no-sandbox"] });
 const mock = readFileSync("tests/tauri-mock.js", "utf8");
 
@@ -61,18 +39,31 @@ const PATCH = `(() => {
       return new Promise((r) => setTimeout(r, d)).then(() => inv(cmd, args));
     }
     if (cmd === "disconnect") { window.__calls.disconnect.push(args?.conn); window.__live.delete(args?.conn); }
-    return inv(cmd, args).then((r) =>
-      cmd === "call" && args?.method === "list_sessions" && Array.isArray(r)
-        ? r.map((s) => ({ ...s, conn: args?.conn ?? [...window.__live].pop() ?? "local" }))
-        : r);
+    const ck = () => args?.params?.conn ?? args?.conn ?? [...window.__live].pop() ?? "local";
+    return inv(cmd, args).then((r) => {
+      if (cmd !== "call") return r;
+      // Les objets porteurs d'une clé conn (sessions, métas, entrées du
+      // registre PR) sont retaggés sur la conn de la page — list_sessions
+      // l'était déjà ; session_info.meta (app.current) et pr_list
+      // alimentent capable()/badges sur la même clé, sans ça ils
+      // pointaient vers la conn mockée en dur (« ssh:pi5.local:22 »).
+      if (args?.method === "list_sessions" && Array.isArray(r))
+        return r.map((s) => ({ ...s, conn: ck() }));
+      if (args?.method === "session_info" && r?.meta)
+        return { ...r, meta: { ...r.meta, conn: ck() } };
+      if (args?.method === "pr_list" && Array.isArray(r))
+        return r.map((x) => ({ ...x, conn: ck() }));
+      return r;
+    });
   };
 })();`;
-const initPage = async (saved, cliConn, delays = {}) => {
+const initPage = async (saved, cliConn, delays = {}, vp = null, extraLS = "") => {
   const p = await b.newPage();
-  await p.setViewport({ width: 1280, height: 860 });
+  await p.setViewport(vp ?? { width: 1280, height: 860 });
   await p.evaluateOnNewDocument(mock);
   await p.evaluateOnNewDocument(PATCH);
   await p.evaluateOnNewDocument(`window.__saved = ${JSON.stringify(saved)}; window.__cliConn = ${JSON.stringify(cliConn)}; window.__delays = ${JSON.stringify(delays)};`);
+  if (extraLS) await p.evaluateOnNewDocument(extraLS);
   await p.goto(BASE + "/#desktop", { waitUntil: "domcontentloaded" });
   await p.waitForSelector("#btn-connect", { timeout: 15000 });
   await sleep(1200);
@@ -89,7 +80,9 @@ const pA = await initPage(SAVED_A, null);
 
 const clsA = () => pA.evaluate(() => [...document.documentElement.classList].join(" "));
 const titleA = () => pA.evaluate(() => document.title);
-const connHeaders = (p) => p.evaluate(() => [...document.querySelectorAll(".grp-head .grp-name")].map((n) => n.textContent.trim()));
+// Headers de CONNEXION uniquement : la section « À traiter » (#437)
+// ajoute un .grp-head.sess-todo-head en tête — exclu du comptage.
+const connHeaders = (p) => p.evaluate(() => [...document.querySelectorAll(".grp-head.grp-conn .grp-name")].map((n) => n.textContent.trim()));
 
 ok((await clsA()).includes("conn-tinted"), "A1 :root.conn-tinted posé (conn colorée liée)");
 ok((await clsA()).includes("theme-violet"), "A2 accent violet appliqué (couleur de la conn)");
@@ -99,7 +92,13 @@ ok((await titleA()) === "AgentControl — local", `A4 titre fenêtre nommé (${a
 ok((await pA.evaluate(() => document.querySelector("#titlebar-title")?.textContent)) === "AgentControl — local", "A5 titlebar custom nommée");
 const headsA = await connHeaders(pA);
 ok(headsA.length === 1 && headsA[0] === "local", `A6 une seule conn liée (${headsA})`);
-ok((await pA.evaluate(() => document.querySelectorAll(".sess").length)) === 4, "A7 sessions de la conn visibles");
+// Lignes de l'arbre uniquement : les sessions inference sont doublées
+// dans la section « À traiter » (#437) — un .sess n'appartient à
+// l'arbre que s'il suit un header .grp-conn.
+ok((await pA.evaluate(() => [...document.querySelectorAll("#session-list .sess")]
+  .filter((s) => { for (let n = s.previousElementSibling; n; n = n.previousElementSibling)
+    if (n.classList.contains("grp-conn")) return true; return false; }).length)) === 4,
+  "A7 sessions de la conn visibles");
 
 // ---------- Instance B : conn ssh-native couleur gold, visée par --conn ----------
 const SAVED_B = [{ kind: "local" }, { kind: "ssh", host: "me@pi5.local", remote_port: 7331, port: 22, native: true, color: "gold" }];
@@ -295,10 +294,10 @@ ok((await pD.evaluate(() => document.querySelector("#components-view")?.hidden))
 await pD.evaluate(() => document.querySelector("#sv-backlog")?.click());
 await sleep(900); // fetch initial + rendu
 ok((await pD.evaluate(() =>
+  document.querySelector("#backlog-view")?.hidden === false &&
   !document.querySelector("#backlog-list")?.hidden &&
-  document.querySelector("#session-list")?.hidden === true &&
   document.querySelector("#sv-backlog")?.classList.contains("on"))) === true,
-  "H1 onglet Backlog → #backlog-list visible, sessions masquées");
+  "H1 onglet Backlog → panneau plein #chat (desktop), liste visible, sidebar = navigateur");
 ok((await pD.evaluate(() => document.querySelectorAll("#backlog-list .bl-item").length)) === 4,
   "H2 4 items rendus (wip+pending+done)");
 ok((await pD.evaluate(() => document.querySelector("#backlog-list .bl-sec.wip .bl-agent span")?.textContent)) === "Fix login crash",
@@ -338,6 +337,131 @@ await pD.evaluate(() => document.querySelector("#bl-install")?.click());
 await sleep(900);
 ok((await pD.evaluate(() => document.querySelectorAll("#backlog-list .bl-item").length)) >= 5,
   "H11 Intégrer → component_install → file visible");
+
+// ---------- I : overlay ouvert DEPUIS une vue plein #chat (desktop) ----------
+// La vue backlog est encore ouverte : un overlay de discussion doit
+// prendre le pas ET rester interactif — régression « inert collé »
+// (la vue pré-inertait les panneaux overlay ; leur setChatInert saute
+// leur propre id → ils restaient inertes à l'écran).
+await pD.evaluate(() => document.querySelector("#tb-settings")?.click());
+await sleep(700);
+ok((await pD.evaluate(() =>
+  document.querySelector("#settings-view")?.hidden === false &&
+  document.querySelector("#backlog-view")?.hidden === true &&
+  document.querySelector("#chat")?.classList.contains("sideview-open") === false)) === true,
+  "I1 Réglages depuis Backlog → overlay ouvert, panneau refermé");
+ok((await pD.evaluate(() =>
+  document.querySelector("#settings-view")?.inert === false &&
+  document.querySelector("#chat-header")?.inert === true)) === true,
+  "I2 settings-view interactif, contenu #chat toujours inert sous l'overlay");
+// Le focus doit être pris IMMÉDIATEMENT à l'ouverture (avant que
+// l'observer referme la vue) : les overlays/search sont exemptés de
+// l'inert et du visibility:hidden du panneau.
+ok((await pD.evaluate(() => document.activeElement?.id)) === "settings-view",
+  "I2b focus sur settings-view dès l'ouverture depuis Backlog");
+await pD.keyboard.press("Escape");
+await sleep(400);
+ok((await pD.evaluate(() =>
+  document.querySelector("#settings-view")?.hidden === true &&
+  [...document.querySelectorAll("#chat > [inert]")].length === 0)) === true,
+  "I3 Échap referme Réglages, inert entièrement levé");
+// Ctrl+F depuis la vue Backlog : la recherche s'ouvre ET prend le
+// focus (exemptée d'inert/visibility comme les overlays).
+await pD.evaluate(() => document.getElementById("sv-backlog")?.click());
+await sleep(700);
+await pD.keyboard.down("Control");
+await pD.keyboard.press("f");
+await pD.keyboard.up("Control");
+await sleep(500);
+ok((await pD.evaluate(() =>
+  document.activeElement?.id === "search-input" &&
+  document.getElementById("backlog-view")?.hidden === true &&
+  document.getElementById("search-wrap")?.hidden === false)) === true,
+  "I4 Ctrl+F depuis Backlog → recherche ouverte et focalisée, vue refermée");
+await pD.evaluate(() => document.getElementById("search-close")?.click());
+await sleep(300);
+// I5 : recherche ouverte PENDANT le diagramme — l'observer ignore les
+// ouvertures sous mapOpen ; à la fermeture du diagramme, applyView
+// réaffiche le panneau Backlog et doit fermer la recherche restée
+// ouverte (sinon search-wrap invisible mais focusable dessous).
+await pD.evaluate(() => document.getElementById("sv-backlog")?.click());
+await sleep(700);
+await pD.evaluate(() => document.getElementById("sv-map")?.click());
+await sleep(700);
+await pD.keyboard.down("Control");
+await pD.keyboard.press("f");
+await pD.keyboard.up("Control");
+await sleep(400);
+await pD.evaluate(() => document.getElementById("map-close")?.click());
+await sleep(500);
+ok((await pD.evaluate(() =>
+  document.getElementById("backlog-view")?.hidden === false &&
+  document.getElementById("search-wrap")?.hidden === true)) === true,
+  "I5 Ctrl+F sous le diagramme puis fermeture → Backlog réaffiché, recherche refermée");
+await pD.evaluate(() => document.getElementById("sv-agents")?.click());
+await sleep(300);
+
+// ---------- J : panneau fichiers overlay vs vues plein #chat (narrow) ----------
+// Fenêtre ~860 px : sidebar 250 + dispo ~610 < CHAT_MIN_W+FP_MIN_W →
+// #file-panel passe en .fp-overlay (z 30, au-dessus des overlays #chat
+// z 25). Sans coordination, une vue Dépôts/Backlog la laissait ouverte
+// mais invisible dessous — et ouvrir un fichier pendant la vue ne
+// montrait rien.
+const pN = await initPage(SAVED_A, null, {}, { width: 860, height: 800 });
+await pN.evaluate(() => document.querySelector("#session-list .sess")?.click());
+await sleep(1200);
+await pN.evaluate(() => document.getElementById("btn-files")?.click());
+await pN.waitForSelector(".fnode", { visible: true, timeout: 9000 }).catch(() => {});
+await sleep(500);
+ok((await pN.evaluate(() => {
+  const p = document.getElementById("file-panel");
+  return !p.hidden && p.classList.contains("fp-overlay");
+})) === true, "J1 fenêtre étroite → panneau fichiers en mode overlay");
+await pN.evaluate(() => document.querySelector(".fnode:not(.is-dir)")?.click());
+await sleep(800);
+await pN.evaluate(() => document.getElementById("sv-backlog")?.click());
+await sleep(900);
+ok((await pN.evaluate(() =>
+  document.getElementById("file-panel")?.hidden === true &&
+  document.getElementById("backlog-view")?.hidden === false)) === true,
+  "J2 vue Backlog → panneau fichiers overlay fermé, vue visible");
+// Rouvrir le panneau puis un fichier PENDANT la vue : openFilePanel =
+// navigation → la vue cède, le panneau overlay (z 30) reste au premier
+// plan. btn-files/.fnode sont inertes pour l'utilisateur mais .click()
+// programmatique tire quand même le handler — même chemin que Ctrl+P.
+await pN.evaluate(() => document.getElementById("btn-files")?.click());
+await sleep(700);
+await pN.waitForSelector(".fnode", { visible: true, timeout: 9000 }).catch(() => {});
+await pN.evaluate(() => document.querySelector(".fnode:not(.is-dir)")?.click());
+await sleep(900);
+ok((await pN.evaluate(() =>
+  document.getElementById("backlog-view")?.hidden === true &&
+  document.getElementById("file-panel")?.hidden === false)) === true,
+  "J3 ouverture fichier depuis Backlog → vue refermée, fichier visible");
+await pN.close();
+
+// ---------- K : boot avec vue persistée + aucune connexion up ----------
+// ac-sideview=backlog restauré alors que chat.init a déjà ouvert
+// #conn-view (updateEmptyState, rien de joignable) : le panneau ne doit
+// PAS recouvrir l'overlay — la vue cède vers agents, l'accueil reste
+// visible et la bascule toggle fonctionne du premier clic.
+const pK = await initPage([], null, {}, null,
+  'localStorage.setItem("ac-sideview", "backlog")');
+await sleep(800);
+ok((await pK.evaluate(() =>
+  document.getElementById("conn-view")?.hidden === false &&
+  document.getElementById("backlog-view")?.hidden === true &&
+  document.getElementById("chat")?.classList.contains("sideview-open") === false)) === true,
+  "K1 boot sans connexion + ac-sideview=backlog → conn-view visible, panneau cédé");
+await pK.evaluate(() => document.getElementById("btn-connect")?.click());
+await sleep(300);
+ok((await pK.evaluate(() => document.getElementById("conn-view")?.hidden)) === true,
+  "K2 toggle « connexion » cohérent (1er clic ferme la vue ouverte)");
+await pK.evaluate(() => document.getElementById("btn-connect")?.click());
+await sleep(300);
+ok((await pK.evaluate(() => document.getElementById("conn-view")?.hidden)) === false,
+  "K3 2e clic rouvre conn-view");
+await pK.close();
 
 console.log(`\n${fails === 0 ? "SMOKE OK" : "SMOKE FAIL"} — ${fails} échec(s)`);
 await b.close();

@@ -1,6 +1,6 @@
 {
   "name": "agentcontrol-client",
-  "version": "0.10.3",
+  "version": "0.11.0",
   "private": true,
   "type": "module",
   "scripts": {
@@ -8,11 +8,13 @@
     "build": "tsc && vite build",
     "build:bin": "tauri build --no-bundle",
     "check": "tsc && cargo check --manifest-path src-tauri/Cargo.toml",
-    "tauri": "tauri"
+    "tauri": "tauri",
+    "gallery": "npm run build && node tests/ui-gallery.mjs"
   },
   "dependencies": {
     "@tauri-apps/api": "^2",
     "@tauri-apps/plugin-dialog": "^2.8.3",
+    "@tauri-apps/plugin-haptics": "~2.4.2",
     "@tauri-apps/plugin-notification": "~2.7.0",
     "@xterm/addon-fit": "^0.11.0",
     "@xterm/xterm": "^6.0.0",

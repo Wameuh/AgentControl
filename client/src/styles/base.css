@@ -26,6 +26,9 @@
   --gold: #e0c996;
   --violet: #c4a9dc;
   --red: #e89486;
+  /* Opale — teinte de la gemme « wait » (fichiers récents, sessions en
+     veille) : entre sauge et ardoise, lisible sur --panel-solid. */
+  --opal: #7fb0a2;
   /* Couleur de marque GitLab (onglet Dépôts — tag/icone forge). */
   --forge-gitlab: #e2893d;
   /* --tint-rgb : canaux rgb des voiles neutres (surfaces de hover, fonds
@@ -37,16 +40,71 @@
   --glass: rgba(15, 20, 17, .72);
   --panel: rgba(13, 19, 15, .82);
   --panel-solid: #161c18;
+  /* Voile du fil de discussion : --bg à alpha élevé — la triangulation
+     du mesh transparaît en filigrane sans nuire au contraste du texte.
+     Alpha seul, pas de backdrop-filter : le flou sur une grande surface
+     scrollable coûte en fps (déjà désarmé sur Android, mobile/base.css). */
+  --thread-bg: color-mix(in srgb, var(--bg) 85%, transparent);
   --code-bg: #0d1310;
   --accent: var(--sand);
   --accent-rgb: 205, 182, 140;
+  /* Teinte « sauge » en valeur de surface, indépendante du thème actif
+     — la pastille .cv-dot.c-sage doit suivre l'accent de connexion,
+     pas la var d'état --sand (remontée pour le texte en clair). */
+  --accent-sage: #cdb68c;
+  /* Liens = accent éclairci vers l'encre (teintes pastel des accents
+     flashys sous le seuil AA sur le fond teinté) ; dans les bulles
+     user, variante foncée par thème (--msg-user-link). */
+  --link: color-mix(in srgb, var(--accent) 70%, var(--ink));
   --ok: var(--sage);
   --warn: var(--gold);
   --err: var(--red);
   --border: var(--line);
   --msg-user-bg: var(--accent);
   --msg-user-fg: #1a1d16;
-  --msg-user-link: #5b3f7d;
+  /* Bronze foncé dérivé de l'accent sable — la fin du violet sur or
+     (4,3:1, sous le seuil) ; ≈5,5:1 sur la bulle. */
+  --msg-user-link: #54380d;
+  /* Texte posé sur un bloc --accent plein (perm-primary, CTA) —
+     distinct de --msg-user-fg, qui ne vise plus que la bulle. */
+  --on-accent: #1a1d16;
+  /* Accent « encre » : la couleur d'accent assombrie vers --ink, réservée
+     aux usages texte/icône. En sombre l'accent est déjà clair sur fond
+     sombre → alias direct ; en clair le mix garantit ≥4,5:1 sur les
+     surfaces teintées (les pastels d'accent restent pour les fills,
+     bordures et le mesh — contraste non-texte 3:1 suffisant). */
+  --accent-ink: var(--accent);
+  /* Alias historiques utilisés çà et là (web, mobile, dialogs) —
+     résolus ici pour ne plus dépendre du fallback implicite. */
+  --fg: var(--ink);
+  --fg-dim: var(--muted);
+  /* Famille UI — les puces d'état (.badge, .sess-st) la forcent
+     explicitement : rendues dans un contexte mono (carte outil,
+     terminal…), elles ne doivent jamais hériter du monospace
+     (revue galerie c-4). */
+  --sans: Instrument, system-ui, sans-serif;
+  --mono: Mono, ui-monospace, monospace;
+  --danger: var(--err);
+  /* Palette d'états de session — une teinte par état, partagée par les
+     gemmes (crystal.ts), les pastilles et le diagramme. Les paires
+     d'états adjacents sont calibrées pour un deltaE2000 ≥ 15 dans les
+     deux thèmes et un contraste ≥ 4,5:1 en usage texte — vérifié par
+     tests/status-palette-test.mjs. */
+  --st-busy: var(--gold);       /* working · running · starting */
+  --st-idle: #8fbf6f;           /* idle — vert plus franc que --sage
+                                   pour décoller de l'or --st-busy */
+  --st-wait: #4f9e95;           /* wait · wait-asleep · asleep —
+                                   attente transitoire (backoff, veille) */
+  --st-att: #82b0d9;            /* waiting_input — une réponse est due */
+  --st-err: var(--err);         /* failed · error */
+  --st-compact: var(--violet);  /* compacting */
+  /* ≥4,5:1 sur --panel-solid (surface réelle des badges/ sidebar —
+     vérifié par tests/status-palette-test.mjs) : #7c7f84 n'y atteignait
+     que ~4,3:1 pour du texte 11 px (revue #556). */
+  --st-dead: #8b8e93;           /* dead · interrupted · gone — éteint */
+  /* Panneau secondaire = puits de code (inset contrasté) — pas
+     --panel-solid qui aplatirait l'inset sur le fond du dialog. */
+  --panel2: var(--code-bg);
   --radius: 14px;
 }
 
@@ -60,9 +118,12 @@ a, img { -webkit-user-drag: none; }
 html, body, #app { height: 100%; margin: 0; }
 body {
   color: var(--ink);
-  font: 14px/1.55 Instrument, system-ui, sans-serif;
+  font: 14px/1.55 var(--sans);
   overflow: hidden;
 }
+/* Placeholder = --dim (le plus clair des textes AA) : la couleur
+   native du user-agent tombait à ~3:1 dans les deux thèmes (m-2). */
+::placeholder { color: var(--dim); }
 #mesh-bg { position: fixed; inset: 0; z-index: 0; }
 
 /* Thème clair : même univers minéral, fond papier */
@@ -70,30 +131,71 @@ body {
   color-scheme: light;
   --bg: #e9e5d8;
   --ink: #2b2a24;
-  --muted: #5c5a4e;
-  --dim: #7a7768;
-  --sand: #8a6f3e;
-  --sage: #4f6b42;
-  --gold: #93712f;
-  --violet: #6b4d8c;
-  --red: #b04a3e;
-  --forge-gitlab: #cf6f1e;
+  /* Neutres « encre » remontés sous le seuil AA (le --dim #7a7768
+     n'atteignait que 3,6:1) : --muted et --dim restent sous --ink en
+     luminance, mais tout texte secondaire tient ≥4,5:1 même sur les
+     fonds teintés accent les plus sombres (violet fort ≈ 4,6:1). */
+  --muted: #53513f;
+  --dim: #57553e;
+  /* Teintes d'état : chaque valeur est choisie pour ≥4,5:1 sur papier
+     ET sur le fond teinté le plus défavorable (accent fort). */
+  --sand: #65512a;
+  --sage: #3f5a35;
+  --gold: #6a4e10;
+  --violet: #634684;
+  --red: #8f342a;
+  --opal: #335955;
+  --forge-gitlab: #77460d;
+  /* L'accent « sauge » par défaut n'est plus var(--sand) : --sand est
+     remonté pour le texte, l'accent de surface garde sa teinte
+     d'origine (fills, bordures, mesh, surfaces teintées inchangés). */
+  --accent: #8a6f3e;
+  /* Même teinte que l'accent « sauge » clair — littérale, car
+     var(--accent) suivrait les classes theme-* et accent-strong. */
+  --accent-sage: #8a6f3e;
   --tint-rgb: 43, 42, 36;
   --line: rgba(var(--tint-rgb), .16);
   --line-strong: rgba(var(--tint-rgb), .32);
   --glass: rgba(233, 229, 216, .72);
   --panel: rgba(240, 237, 228, .85);
   --panel-solid: #efece2;
-  /* Puits de code papier : plus creux que --bg (comme #0d1310 sous
-     #121614 en sombre) — sinon texte --ink sombre sur puits noir. */
-  --code-bg: #d6d1bf;
+  /* Même voile que le sombre, alpha un peu plus haut : le papier doit
+     rester la surface de lecture dominante face aux facettes du mesh. */
+  --thread-bg: color-mix(in srgb, var(--bg) 88%, transparent);
+  /* Puits de code gris très clair — neutre, ni kaki ni lavande. */
+  --code-bg: #e7e5db;
   --accent-rgb: 138, 111, 62;
-  --msg-user-bg: var(--accent);
-  --msg-user-fg: #f5f1e4;
-  --msg-user-link: #dccdf0;
+  /* Accent « encre » : 50 % d'accent + 50 % d'encre — même famille de
+     teinte, ≥5,5:1 sur toutes les surfaces teintées (les accents
+     clairs à 100 % tombaient à 3,2–4,2:1 en texte). */
+  --accent-ink: color-mix(in srgb, var(--accent) 50%, var(--ink));
+  /* Bulle = teinte accent plus marquée (30 % au lieu de 18 %) : le
+     beige pâle était indiscernable du fond papier (m-4). Le texte --ink
+     et les liens --msg-user-link restent ≥4,5:1 dans tous les accents. */
+  --msg-user-bg: color-mix(in srgb, var(--accent) 30%, #f6f3ea);
+  --msg-user-fg: var(--ink);
+  /* --link porte le mix une fois : --msg-user-link s'y réfère sans
+     circularité, et les overrides des blocs theme-X / accent-strong
+     du sombre (qui matchent aussi les elements .light) sont re-battus
+     par la règle groupée plus bas. */
+  --link: color-mix(in srgb, var(--accent) 55%, var(--ink));
+  --msg-user-link: var(--link);
+  /* Texte sur bloc --accent plein : les accents clairs sont tous sombres
+     (≥ ~0,15 de luminance) — il faut un quasi-blanc pour rester ≥4,5:1
+     (le crème #f5f1e4 du sombre ne monte qu'à ~4,2 sur le sable clair). */
+  --on-accent: #fffef8;
+  /* Palette d'états — mêmes rôles qu'en sombre, teintes assorties pour
+     le papier (deltaE2000 ≥ 15 entre états adjacents, contraste texte
+     ≥ 4,5:1 — tests/status-palette-test.mjs). */
+  --st-busy: var(--gold);
+  --st-idle: var(--sage);
+  --st-wait: #2f6a72;
+  --st-att: #2f5f96;
+  --st-err: var(--err);
+  --st-compact: var(--violet);
+  --st-dead: #3c4148;
 }
 :root.light ::-webkit-scrollbar-thumb { background: rgba(var(--tint-rgb), .2); }
-:root.light .msg.agent { background: rgba(107, 77, 140, .08); border-color: rgba(107, 77, 140, .3); }
 :root.light button { background: rgba(var(--tint-rgb), .05); }
 
 /* Couleur d'accent — dimension orthogonale à dark/light : la classe
@@ -103,10 +205,10 @@ body {
    (valeurs :root, famille khaki/olive de la gemme neutre). Les vars gemme
    --sage/--gold/--violet/--red gardent leur sens d'état (badges, dots,
    toasts) — l'accent ne les réassigne pas. Sombre : accent clair + bulle
-   à texte foncé ; clair : accent soutenu + bulle à texte clair. */
+   à texte foncé ; clair : bulle = teinte claire de l'accent, texte foncé. */
 :root.theme-gold {
   --accent: #e0c996; --accent-rgb: 224, 201, 150;
-  --msg-user-fg: #1a1d16; --msg-user-link: #5b3f7d;
+  --msg-user-fg: #1a1d16; --msg-user-link: #5c3f00;
 }
 :root.theme-grey {
   /* Slate froid, plus clair que --muted/--dim pour rester distinct. */
@@ -122,23 +224,22 @@ body {
   --accent: #f2a79a; --accent-rgb: 242, 167, 154;
   --msg-user-fg: #1a1d16; --msg-user-link: #70313a;
 }
+/* Thème clair : la bulle et ses liens sont dérivés de l'accent par les
+   règles :root.light ci-dessus (teinte claire + texte foncé) — les
+   overrides par accent ne portent plus que --accent/--accent-rgb. */
 :root.light.theme-gold {
   /* Ambre soutenu, distinct du sable olive #8a6f3e. */
   --accent: #8a6a1a; --accent-rgb: 138, 106, 26;
-  --msg-user-fg: #f5f1e4; --msg-user-link: #e6d8f5;
 }
 :root.light.theme-grey {
   --accent: #5d6b78; --accent-rgb: 93, 107, 120;
-  --msg-user-fg: #f5f1e4; --msg-user-link: #d7e3f2;
 }
 :root.light.theme-violet {
   --accent: #6b4d8c; --accent-rgb: 107, 77, 140;
-  --msg-user-fg: #f5f1e4; --msg-user-link: #dccdf0;
 }
 :root.light.theme-red {
   /* Brique foncée — contraste sur papier, distincte de --err. */
   --accent: #a03d33; --accent-rgb: 160, 61, 51;
-  --msg-user-fg: #f5f1e4; --msg-user-link: #f4d3d6;
 }
 
 /* Palette de surfaces dérivée de l'accent — l'UI entière suit la couleur
@@ -166,7 +267,7 @@ body {
   --panel:       color-mix(in srgb, var(--accent) 7%,  rgba(240, 237, 228, .85));
   --panel-solid: color-mix(in srgb, var(--accent) 9%,  #efece2);
   --glass:       color-mix(in srgb, var(--accent) 7%,  rgba(233, 229, 216, .72));
-  --code-bg:     color-mix(in srgb, var(--accent) 10%, #d6d1bf);
+  --code-bg:     color-mix(in srgb, var(--accent) 10%, #e7e5db);
 }
 
 /* Intensité d'accent — seconde dimension orthogonale : la classe
@@ -204,23 +305,31 @@ body {
 }
 :root.light.accent-strong {
   --accent: #5f7310; --accent-rgb: 95, 115, 16;
-  --msg-user-fg: #f5f1e4; --msg-user-link: #e0ecb8;
 }
 :root.light.theme-gold.accent-strong {
   --accent: #986000; --accent-rgb: 152, 96, 0;
-  --msg-user-fg: #f5f1e4; --msg-user-link: #ffe4b0;
 }
 :root.light.theme-grey.accent-strong {
   --accent: #2f6cb2; --accent-rgb: 47, 108, 178;
-  --msg-user-fg: #f5f1e4; --msg-user-link: #d5e7ff;
 }
 :root.light.theme-violet.accent-strong {
   --accent: #7d28d4; --accent-rgb: 125, 40, 212;
-  --msg-user-fg: #f5f1e4; --msg-user-link: #ecd9ff;
 }
 :root.light.theme-red.accent-strong {
   --accent: #cf2a12; --accent-rgb: 207, 42, 18;
-  --msg-user-fg: #f5f1e4; --msg-user-link: #ffd9d2;
+}
+/* En clair, les --msg-user-* des blocs theme-X / accent-strong
+   (écrits pour le sombre, mais leurs sélecteurs matchent aussi les
+   elements .light) ne doivent pas gagner : bulle = teinte claire de
+   l'accent + texte foncé, liens dérivés — en accent choisi comme en
+   intensité forte. Placé après tous les blocs pour la cascade. */
+:root.light.accent-strong,
+:root.light.theme-gold, :root.light.theme-grey,
+:root.light.theme-violet, :root.light.theme-red,
+:root.light.theme-gold.accent-strong, :root.light.theme-grey.accent-strong,
+:root.light.theme-violet.accent-strong, :root.light.theme-red.accent-strong {
+  --msg-user-fg: var(--ink);
+  --msg-user-link: var(--link);
 }
 
 /* Surfaces en intensité forte : ~2× les mixes doux, bordures renforcées
@@ -244,7 +353,7 @@ body {
   --panel:       color-mix(in srgb, var(--accent) 13%, rgba(240, 237, 228, .85));
   --panel-solid: color-mix(in srgb, var(--accent) 16%, #efece2);
   --glass:       color-mix(in srgb, var(--accent) 13%, rgba(233, 229, 216, .72));
-  --code-bg:     color-mix(in srgb, var(--accent) 18%, #d6d1bf);
+  --code-bg:     color-mix(in srgb, var(--accent) 18%, #e7e5db);
 }
 
 ::selection { background: var(--accent); color: var(--bg); }

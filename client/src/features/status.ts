@@ -6,15 +6,18 @@
 import { invoke, isWeb } from "../core/bridge";
 import { gemSVG } from "../crystal";
 import { $ } from "../core/dom";
-import { t } from "../i18n";
+import { t, type Key } from "../i18n";
+import type { SessionMeta } from "../core/types";
 
-/** Gemme d'état : dorée working, violette compacting, rouge question/failed,
- *  verte idle, grise dead, **opale wait** — attente transitoire (backoff
- *  rate_limit à reprise auto, session endormie réveillable) distincte des
- *  échecs terminaux et de la demande d'input utilisateur. */
+/** Gemme d'état : or working, violet compacting, bleu attention
+ *  (waiting_input — une réponse est due), rouge failed/error, verte
+ *  idle, grise dead/interrupted, **sarcelle wait** — attente transitoire
+ *  (backoff rate_limit à reprise auto, session endormie réveillable)
+ *  distincte des échecs terminaux et de la demande d'input utilisateur.
+ *  Les teintes CSS correspondantes vivent dans --st-* (base.css). */
 const DOT_ROLE: Record<string, string> = {
   working: "human", running: "human", starting: "human",
-  waiting_input: "inference", failed: "inference", error: "inference",
+  waiting_input: "attention", failed: "inference", error: "inference",
   compacting: "agent",
   idle: "neutral",
   interrupted: "slate", dead: "slate", asleep: "slate",
@@ -27,8 +30,11 @@ interface LastError {
 
 /** Clé effective de l'indicateur : `error` + `kind=rate_limit` (backoff,
  *  reprise auto — pas une panne) et `asleep` (endormie, réveillable — pas
- *  morte) basculent sur la teinte `wait` ; `waiting_input` reste rouge
- *  (attente UTILISATEUR, action requise — sémantique différente). */
+ *  morte) basculent sur la teinte `wait` ; `waiting_input` passe au
+ *  rôle chromatique `attention` (bleu — demande d'input utilisateur,
+ *  sémantique différente du wait passif) et `error`+`kind=quota` reste
+ *  en `inference` (forfait épuisé — bloqué jusqu'à action humaine,
+ *  pas une attente qui se résout seule). */
 function dotKey(state: string, lastError?: LastError | null): string {
   if (state === "error" && lastError?.kind === "rate_limit") return "wait";
   if (state === "asleep" || state === "wait-asleep") return "wait";
@@ -39,12 +45,70 @@ export function dotIcon(state: string, lastError?: LastError | null): string {
   return gemSVG(DOT_ROLE[dotKey(state, lastError)] ?? "slate");
 }
 
+/** Rôle de gemme d'un état (`DOT_ROLE[dotKey]` ou "slate") — sert au
+ *  regroupement « par état » de l'accueil mobile (N3). */
+export function dotRole(state: string, lastError?: LastError | null): string {
+  return DOT_ROLE[dotKey(state, lastError)] ?? "slate";
+}
+
+/** Libellé utilisateur d'un état de session (badge du header,
+ *  tooltips sidebar/cartes) — les états machine bruts ne doivent pas
+ *  fuir dans l'UI ; un état inconnu retombe sur la valeur brute. */
+const STATE_LABEL: Record<string, Key> = {
+  idle: "sess_st_idle",
+  starting: "sess_st_starting",
+  working: "sess_st_working",
+  running: "sess_st_running",
+  waiting_input: "sess_st_waiting_input",
+  compacting: "sess_st_compacting",
+  asleep: "sess_st_asleep",
+  wait: "sess_st_wait",
+  "wait-asleep": "sess_st_wait_asleep",
+  dead: "sess_st_dead",
+  failed: "sess_st_error",
+  error: "sess_st_error",
+  interrupted: "sess_st_interrupted",
+  gone: "sess_st_gone",
+};
+
+export function sessionStateLabel(state: string): string {
+  const k = STATE_LABEL[state];
+  return k ? t(k) : state;
+}
+
+/** Titre affiché d'une session : le défaut historique « session »
+ *  (meta.json écrite avant que le démon dérive le titre du prompt ou
+ *  du cwd — ou titre réellement choisi ainsi) est remplacé par le
+ *  nom du dossier de travail : trois lignes « session » ne se
+ *  distinguaient pas en sidebar (#437). Un titre explicite — même
+ *  « session » voulu — reste raw côté démon ; l'heuristique ne vise
+ *  que l'affichage. */
+export function sessionDisplayTitle(s: SessionMeta): string {
+  const raw = (s.title ?? "").trim();
+  if (raw && raw !== "session") return raw;
+  const base = (s.cwd ?? "").split(/[\\/]/).filter(Boolean).pop();
+  return base || raw || "session";
+}
+
 /** Classe `st-*` whitelistée pour l'attribut class : un état arbitraire
  *  (jamais prévu côté démon, mais la confiance n'est pas un filtre)
  *  retombe sur "dead" plutôt que d'être interpolé brut. */
 export function dotCls(state: string, lastError?: LastError | null): string {
   const k = dotKey(state, lastError);
   return Object.hasOwn(DOT_ROLE, k) ? k : "dead";
+}
+
+/** Vrai si l'état attend une action utilisateur (waiting_input, failed,
+ *  error) — sémantique FONCTIONNELLE indépendante du rôle chromatique
+ *  de la gemme : le surlignage « needs » et la section « À traiter »
+ *  doivent couvrir waiting_input même si sa teinte n'est plus
+ *  « inference » (bleu attention). */
+export function sessionNeedsAction(
+  state: string,
+  lastError?: LastError | null,
+): boolean {
+  const k = dotKey(state, lastError);
+  return k === "waiting_input" || k === "failed" || k === "error";
 }
 
 /** Icône fenêtre : rouge si une question attend, dorée si un agent tourne,
@@ -56,6 +120,32 @@ export function setAppIcon(state: string) {
   lastIconState = state;
   invoke("set_app_icon", { state }).catch(() => {});
 }
+
+/** État agrégé de la flotte → la valeur passée à setAppIcon : « red » si
+ *  une question attend, « gold » si un agent tourne, « violet » si une
+ *  session compacte, « base » tant qu'il reste des sessions vivantes,
+ *  « grey » sinon. Partagé par l'icône fenêtre et l'onglet Agents mobile.
+ *  « red » pour waiting_input est un signal d'URGENCE (action requise),
+ *  pas la teinte d'erreur des gemmes — la pastille session reste bleue
+ *  « attention » ; l'icône fenêtre reste rouge pour rester visible. */
+export function aggregateIcon(list: SessionMeta[]): string {
+  const live = list.filter((s) =>
+    !s.offline && s.state !== "dead" && s.state !== "interrupted" &&
+    s.state !== "asleep" && s.state !== "wait-asleep");
+  return live.some((s) => s.state === "waiting_input") ? "red"
+    : live.some((s) =>
+        s.state === "working" || s.state === "running" || s.state === "starting")
+      ? "gold"
+    : live.some((s) => s.state === "compacting") ? "violet"
+    : live.length > 0 ? "base" : "grey";
+}
+
+/** État agrégé (valeur d'aggregateIcon) → rôle de gemme pour l'onglet
+ *  Agents de la barre basse mobile. */
+export const AGG_ICON_ROLE: Record<string, string> = {
+  red: "inference", gold: "human", violet: "agent",
+  base: "neutral", grey: "slate",
+};
 
 /** Bloc `host` du daemon_status de la conn active — absent sur un vieux
  *  démon → la section reste masquée silencieusement. */
@@ -114,14 +204,26 @@ async function updateStatusbar() {
     // n'affiche que le trafic de la WebSocket vers le démon.
     const el = $("sb-stats");
     const host = hostPart();
-    el.textContent = (isWeb
+    // Le segment `mem` est cliquable → dialogue de répartition
+    // (features/meminfo.ts). Web : pas de RSS process → le span est
+    // absent et c'est #sb-stats entier qui ouvre le dialogue.
+    const memSeg = isWeb
+      ? ""
+      : `<span id="sb-mem" class="clk">mem ${Math.round(s.rss_mb)} MB</span>`;
+    const body = isWeb
       ? `↓${fmt(s.rx_bps)} ↑${fmt(s.tx_bps)}`
-      : `mem ${Math.round(s.rss_mb)} MB · cpu ${s.cpu.toFixed(1)}% · ↓${fmt(s.rx_bps)} ↑${fmt(s.tx_bps)}`)
-      + host;
+      : `${memSeg} · cpu ${s.cpu.toFixed(1)}% · ↓${fmt(s.rx_bps)} ↑${fmt(s.tx_bps)}`;
+    const txt = body + host;
+    // Sonde 3 s : n'écrire que si le texte a changé — innerHTML= le
+    // remplace même à l'identique (mutation DOM → invalidation pour rien).
+    if (el.innerHTML !== txt) el.innerHTML = txt;
     // Tooltip : l'espace est trop compté pour expliciter chaque
     // métrique inline — la portée (client / hôte entier / process
-    // démon) est détaillée au survol.
-    el.title = t("sb_stats_tip") + (host ? `\n${t("sb_srv_tip")}` : "");
+    // démon) est détaillée au survol, + le hint du clic mémoire.
+    const tip =
+      `${t("sb_stats_tip")} · ${t("sb_mem_click")}` +
+      (host ? `\n${t("sb_srv_tip")}` : "");
+    if (el.title !== tip) el.title = tip;
   } catch { /* silencieux */ }
 }
 

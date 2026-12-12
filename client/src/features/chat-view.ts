@@ -7,32 +7,45 @@
 
 import { invoke } from "../core/bridge";
 import { $, copyText, esc, showErr } from "../core/dom";
-import { fmtTok } from "../core/format";
+import { expandImgPh, fmtDur, fmtTok } from "../core/format";
+import { flinkAbsPath, flinkRelPath } from "../core/paths";
 import { bgErr, call, callBg, connOp } from "../core/rpc";
 import { app } from "../core/state";
-import type { AcEvent, SessionMeta } from "../core/types";
+import type { AcEvent, RateLimitWindow, SessionMeta } from "../core/types";
 import { gemSVG } from "../crystal";
 import { t } from "../i18n";
 import { icon, type IconName } from "../ui/icons";
 import { hideMenu, menuBtn, placeMenu } from "../ui/ctxmenu";
 import { nav } from "../ui/nav";
+import { isAndroid } from "../core/chrome";
+import { msgMenuItems, openMsgCtx } from "../mobile/msg-actions";
 import {
   fillEfforts,
   fillThoughtLevels,
+  groupModelOpts,
   joinModel,
+  modelLabel,
   modelTransition,
   rememberedEffort,
   splitModel,
+  stripCatalogBadge,
   thoughtLevelOpt,
 } from "./modelbar";
+import { cfgModeLabel, cfgOptTitle, cfgValueLabel } from "./cfg-i18n";
+import { sessionBypass } from "./bypass";
 import { costFor, ensureCosts } from "./modelcosts";
 import { notifications } from "./notifications";
 import { catalogFor, ensureCatalog } from "./modelcatalog";
-import type { EventRenderer } from "./event-renderers";
+import { dotCls, sessionDisplayTitle, sessionNeedsAction, sessionStateLabel } from "./status";
+import type { EventRenderer, SysRun } from "./event-renderers";
+import { probeDomFlush, telemetryActive } from "./telemetry";
+import { TailCache } from "./tail-cache";
+import { SessionPrefetch } from "./session-prefetch";
 
 const MAX_RENDERED = 400;
 const PAGE = 50; // paquets au scroll
 const INITIAL_PAGE = 200; // base d'historique à l'ouverture
+const WINDOW_FILLS = 10; // pages max pour reconstituer la fenêtre initiale
 const JUMP_BEFORE = 40; // contexte rendu avant un résultat de recherche
 const JUMP_AFTER = 40; // … et après
 // Fenêtre de rattrapage du subscribe — doit matcher SUBSCRIBE_REPLAY_MAX
@@ -41,8 +54,6 @@ const JUMP_AFTER = 40; // … et après
 const REPLAY_WINDOW = 500;
 const CACHE_TTL = 10 * 60_000;
 const CACHE_MAX = 6;
-const TAIL_KEEP = 50; // derniers events gardés par session
-const TAIL_MAX = 12; // sessions distinctes gardées (LRU)
 
 // Cache mémoire des conversations : le DOM détaché + l'état de rendu sont
 // conservés à la sortie d'une session → réaffichage instantané au retour,
@@ -55,24 +66,39 @@ interface ConvCache {
   nativeId?: string;
   frag: DocumentFragment;
   toolBlocks: Map<string, HTMLElement>;
+  /** Frontière de cycle agent de la conversation (orphans outils) —
+   *  vit avec le fragment comme toolBlocks. */
+  toolBoundarySeq: number;
   pendingToolUpdates: Map<string, AcEvent[]>;
   answered: Set<string>;
+  pending: Set<string>;
+  /** Attentes d'autorisation des outils (call_id → rids, rid → call_id)
+   *  — vit avec le fragment comme toolBlocks. */
+  toolWait: Map<string, Set<string>>;
+  permCall: Map<string, string>;
   lastText: { thought: boolean; norm: string; el: HTMLElement } | null;
   userMsgs: number;
   headSeen: boolean;
+  /** Run de syslines replié ouvert à la queue du fil (null sinon). */
+  sysRun: SysRun | null;
   /** Seqs des events actuellement rendus — dédup anti-double-push. */
   renderedSeqs: Set<number>;
   minRendered: number;
   renderedCount: number;
   hasMoreHistory: boolean;
   /** Vue ancrée en plein journal (saut de recherche) : du contenu plus
-   *  récent existe après le dernier seq rendu. */
+   *  récent existe après le dernier seq rendu. En vue ancrée le
+   *  sticky-bottom est INERTE : l'utilisateur y navigue explicitement,
+   *  les events live sont tamponnés (pendingLive) et ⇥ ramène au
+   *  présent — le retour au bas réarme le stick (scrollBottom). */
   hasMoreNewer: boolean;
   /** Events live tamponnés pendant que la vue est ancrée. */
   pendingLive: AcEvent[];
   unseenBelow: number;
   lastSeq: number;
   scrollTop: number;
+  /** « Stuck » au moment du stash : l'utilisateur était collé en bas —
+   *  la restauration réépingle (et guérit l'écart de croissance async). */
   atBottom: boolean;
   ts: number;
 }
@@ -85,12 +111,11 @@ export class ChatView {
 
   private openSeq = 0;
   private convCache = new Map<string, ConvCache>();
-  // Queue brute des N derniers events par session — filet de secours du
-  // stash DOM : expiré/évincé → la réouverture réaffiche la queue
-  // instantanément, puis subscribe(after_seq) rejoue le trou borné. Les
-  // pushes n'arrivent que pour la session ouverte → seules les sessions
-  // visitées remplissent leur queue.
-  private tailCache = new Map<string, { conn: string; evs: AcEvent[]; nativeId?: string }>();
+  // Queue brute des derniers events par session — alimentée par le rendu
+  // live ET par le prefetch d'arrière-plan (sessions jamais visitées
+  // comprises, #419) ; voir tail-cache.ts.
+  private tails = new TailCache();
+  private prefetch = new SessionPrefetch(this.tails);
   private minRendered = Number.MAX_SAFE_INTEGER;
   private maxRendered = 0;
   private renderedCount = 0;
@@ -99,6 +124,9 @@ export class ChatView {
   private renderedSeqs = new Set<number>();
   private loadingPage = false;
   private hasMoreHistory = true;
+  // Vue ancrée : le sticky-bottom est inerte (navigation explicite de
+  // l'utilisateur, events live tamponnés) — ⇥ ramène au présent et
+  // réarme le stick via scrollBottom.
   private hasMoreNewer = false;
   private pendingLive: AcEvent[] = [];
   /** Events live en attente de rendu — flushés groupés sur le prochain
@@ -107,9 +135,23 @@ export class ChatView {
   private liveQueue: AcEvent[] = [];
   private liveRaf = 0;
   /** Batch du flushLive en cours : position lue une fois par frame
-   *  (nearBottom/scrollBottom par event = un layout synchrone chacun),
+   *  (stick/scrollBottom par event = un layout synchrone chacun),
    *  comptage des bulles ajoutées pour le badge « nouveaux ». */
   private liveBatch: { near: boolean; appended: number } | null = null;
+  /** « Stuck » — l'utilisateur est collé en bas et veut y rester
+   *  (comportement chat/Slack). Posé quand le scroll atteint le bas,
+   *  levé dès que la position affichée n'est plus en bas (scroll
+   *  volontaire vers le haut, saut de recherche, pagination). C'est un
+   *  FLAG et non un nearBottom() réévalué : une croissance async du
+   *  contenu (image lazy, <details> ouvert, highlight différé) après le
+   *  dernier append ne doit pas décoller le suivi — le ResizeObserver
+   *  réépingle tant que le flag tient. */
+  private stickBottom = true;
+  /** Enfants de #events suivis par le ResizeObserver du sticky-bottom
+   *  (un RO sur le scrollport ne tire pas sur scrollHeight). Synchronisé
+   *  par MutationObserver — aucune liste manuelle à tenir à jour. */
+  private stickObserved = new Set<Element>();
+  private stickRO: ResizeObserver | null = null;
   private jumpSeq = 0; // invalidation des sauts de recherche en vol
   private loadSeq = 0; // propriété du load en cours : un finally périmé ne doit pas libérer le flag d'un load plus récent
   /** open() en vol : les events live sont tamponnés (pendingLive) —
@@ -119,10 +161,21 @@ export class ChatView {
   private opening = false;
   private unseenBelow = 0;
   private convLoadingEl: HTMLElement | null = null;
+  /** Indicateur « historique en cours » sous une queue préfetchée —
+   *  distinct de la gemme plein écran : la queue est déjà rendue, la
+   *  fenêtre d'historique se complète en arrière-plan (#419). */
+  private histLoadingEl: HTMLElement | null = null;
   /** Hôtes en cours d'auto-connexion (écran vide "connexion à…"). */
   private connectingHosts: string[] = [];
   /** Callback stable pour ensureCosts — dédupliqué côté modelcosts. */
   private readonly costsReady = () => this.updateHeader();
+  /** Tick 1 s de la durée « compacting » affichée dans le badge —
+   *  armé tant que la session courante est en compact, sinon null. */
+  private compactTick: number | undefined;
+  /** Vue figée « session supprimée » (markGone) : sans session mais
+   *  avec fil + marqueur — l'en-tête NE doit PAS se masquer comme sur
+   *  l'accueil vide (revue PR #561). Soldé par clearConv. */
+  private goneFrozen = false;
 
   private deps = {
     /** Marque la ligne de session active dans la sidebar. */
@@ -134,6 +187,9 @@ export class ChatView {
     /** Bouton d'envoi alternatif (steer ↔ file selon la préférence) —
      *  icône + visibilité resynchronisés par updateHeader. */
     syncAltBtn: () => {},
+    /** Barre de session mobile (S1) — resynchronisée à la fin de
+     *  updateHeader + setChatTitle (no-op hors Android). */
+    afterHeader: () => {},
     /** Bouton « premier post » affiché seulement si le démon de la conn
      *  connaît first_post. */
     firstPostCapable: (_conn: string) => false,
@@ -142,8 +198,19 @@ export class ChatView {
     pinCapable: (_conn: string) => false,
     /** Marque l'état épinglé d'un nœud rendu (feature pins). */
     pinsMark: (_el: HTMLElement) => {},
+    /** Bouton « étapes » affiché seulement si le démon de la conn
+     *  connaît session_set_steps (daemon_status.steps). */
+    stepsCapable: (_conn: string) => false,
     /** L'arbre fichiers suit le workspace de la session ouverte. */
     onSessionOpened: () => {},
+    /** Navigation UTILISATEUR vers une session (open(nav=true)) —
+     *  tiré au DÉBUT de open(), avant tout chargement : les vues plein
+     *  #chat (Dépôts/Backlog) doivent céder immédiatement, pas après un
+     *  session_info qui peut échouer. Les réouvertes techniques
+     *  (reopenIfConn, rechargements) passent nav=false et n'y passent
+     *  pas — consulter Dépôts pendant une reconnexion ne doit pas
+     *  éjecter l'utilisateur. */
+    onSessionNav: () => {},
     /** Session affichée changée ou disparue (suppression, conn coupée,
      *  journal vidé) — la recherche ferme, ses résultats sont d'un
      *  autre journal. */
@@ -165,9 +232,16 @@ export class ChatView {
     /** Bouton refresh mode/modèle — capability `agent_caps` du démon
      *  (champ `caps` de list_agents + RPC refresh_agent_caps). */
     capsCapable: (_conn: string) => false,
+    /** Bouton « Ré-authentifier » — capability `auth_agents` du
+     *  démon (RPC auth_agent_* — auth guidée, item #402). */
+    authCapable: (_conn: string) => false,
     /** agent_text live réellement rendu en queue (ni trou comblé ni
      *  replay) → candidat à la lecture auto TTS (#138). */
     onAgentText: (_ev: AcEvent) => {},
+    /** Une étape de tâche est « in_progress » (skill ac-steps) : le
+     *  badge d'état « au repos » d'une session idle serait contradictoire
+     *  — on affiche « étape en cours » à la place (revue galerie m-3). */
+    stepsActive: (): boolean => false,
   };
 
   bind(renderer: EventRenderer, d: Partial<typeof this.deps>) {
@@ -181,7 +255,7 @@ export class ChatView {
       this.convLoadingEl = document.createElement("div");
       this.convLoadingEl.id = "conv-loading";
       this.convLoadingEl.innerHTML =
-        `<span class="load-gem">${gemSVG("agent")}</span>` +
+        `<span class="load-gem" data-lint-ok>${gemSVG("agent")}</span>` +
         `<span class="cl-ico" hidden>${icon("warn")}</span>` +
         `<span class="cl-txt">${esc(t("loading"))}</span>` +
         `<button class="cl-retry" hidden>${esc(t("retry"))}</button>`;
@@ -199,6 +273,21 @@ export class ChatView {
     }
   }
 
+  /** Ligne « chargement de l'historique… » visible tant qu'une fenêtre
+   *  d'historique se complète derrière une queue déjà rendue. */
+  private showHistLoading(v: boolean) {
+    if (!this.histLoadingEl) {
+      this.histLoadingEl = document.createElement("div");
+      this.histLoadingEl.className = "ev sysline hist-loading";
+      this.histLoadingEl.innerHTML = `${icon("loader")} ${esc(t("history_loading"))}`;
+    }
+    if (v) {
+      if (!this.histLoadingEl.isConnected) this.eventsEl.appendChild(this.histLoadingEl);
+    } else {
+      this.histLoadingEl.remove();
+    }
+  }
+
   /** Échec de chargement sans cache : message centré + bouton Réessayer. */
   private showConvError(msg: string) {
     this.showConvLoading(true);
@@ -210,7 +299,7 @@ export class ChatView {
     retry.removeAttribute("hidden");
     retry.onclick = () => {
       const id = app.current?.id;
-      if (id) void this.open(id, true);
+      if (id) void this.open(id, true, "", true);
     };
   }
 
@@ -264,7 +353,27 @@ export class ChatView {
         $("btn-new-session").click();
       };
     } else {
-      el.hidden = true;
+      // Des sessions existent mais aucune n'est ouverte : le centre vide
+      // n'est pas une impasse — proposer d'ouvrir la plus urgente
+      // (action requise) ou la première de la liste (revue m-7).
+      el.hidden = false;
+      h.textContent = t("empty_pick_h");
+      txt.textContent = t("empty_pick_txt");
+      const pick =
+        app.lastSessions.find((s) => sessionNeedsAction(s.state, s.last_error)) ??
+        app.lastSessions[0];
+      if (pick) {
+        cta.hidden = false;
+        cta.textContent = t("empty_open", { title: sessionDisplayTitle(pick) });
+        const pid = pick.id;
+        const pconn = pick.conn ?? "";
+        cta.onclick = () => {
+          nav.closeDrawer();
+          void this.open(pid, false, pconn, true);
+        };
+      } else {
+        cta.hidden = true;
+      }
     }
   }
 
@@ -283,15 +392,22 @@ export class ChatView {
   /** Vide la zone (sentinelle + empty-state conservés) et réinitialise
    *  l'état de rendu. */
   clearConv() {
+    this.goneFrozen = false;
     for (const n of [...this.eventsEl.children]) {
       if (!this.isDecor(n)) n.remove();
     }
     this.renderer.toolBlocks = new Map();
+    this.renderer.toolBoundarySeq = 0;
+    this.renderer.setToolSuspended(false);
     this.renderer.pendingToolUpdates = new Map();
     this.renderer.answered = new Set();
+    this.renderer.pending = new Set();
+    this.renderer.toolWait = new Map();
+    this.renderer.permCall = new Map();
     this.renderer.lastText = null;
     this.renderer.userMsgs = 0;
     this.renderer.headSeen = false;
+    this.renderer.sysRun = null;
     this.renderedSeqs = new Set();
     this.minRendered = Number.MAX_SAFE_INTEGER;
     this.maxRendered = 0;
@@ -308,6 +424,7 @@ export class ChatView {
     }
     this.loadingPage = false;
     this.unseenBelow = 0;
+    this.stickBottom = true; // conversation neuve → collée en bas
     this.jumpSeq++; // un saut de recherche en vol ne doit plus réinjecter sa fenêtre
     $("btn-bottom").hidden = true;
   }
@@ -324,10 +441,13 @@ export class ChatView {
     const frag = document.createDocumentFragment();
     let lastSeq = 0;
     let n0 = 0;
-    const atBottom = this.nearBottom();
+    // Le flag « stuck » est stashé, pas un nearBottom() instantané :
+    // une croissance async post-append peut laisser un écart > 120 px
+    // sans que l'utilisateur ait rien demandé — il reste collé en bas.
+    const atBottom = this.stickBottom;
     const scroll = this.eventsEl.scrollTop; // lu avant détachement (clamp après)
     for (const n of [...this.eventsEl.children]) {
-      if (this.isDecor(n) || n === this.convLoadingEl) continue;
+      if (this.isDecor(n) || n === this.convLoadingEl || n === this.histLoadingEl) continue;
       const s = Number((n as HTMLElement).dataset.seq ?? 0);
       if (s > lastSeq) lastSeq = s;
       frag.appendChild(n);
@@ -340,11 +460,16 @@ export class ChatView {
       nativeId: app.current?.native_session_id ?? undefined,
       frag,
       toolBlocks: this.renderer.toolBlocks,
+      toolBoundarySeq: this.renderer.toolBoundarySeq,
       pendingToolUpdates: this.renderer.pendingToolUpdates,
       answered: this.renderer.answered,
+      pending: this.renderer.pending,
+      toolWait: this.renderer.toolWait,
+      permCall: this.renderer.permCall,
       lastText: this.renderer.lastText,
       userMsgs: this.renderer.userMsgs,
       headSeen: this.renderer.headSeen,
+      sysRun: this.renderer.sysRun,
       renderedSeqs: this.renderedSeqs,
       minRendered: this.minRendered,
       renderedCount: this.renderedCount,
@@ -380,11 +505,24 @@ export class ChatView {
     }
     this.eventsEl.appendChild(c.frag);
     this.renderer.toolBlocks = c.toolBlocks;
+    this.renderer.toolBoundarySeq = c.toolBoundarySeq;
+    this.renderer.toolWait = c.toolWait;
+    this.renderer.permCall = c.permCall;
+    // Vue ancrée restaurée : la fenêtre peut ignorer la frontière de
+    // cycle — tool-active reste suspendu jusqu'au retour au présent.
+    this.renderer.setToolSuspended(c.hasMoreNewer);
+    // Le fragment peut porter des tool-active posés quand la session
+    // était vivante : resynchroniser tout de suite sur l'app.alive
+    // déduit de listMeta — session_info (plus tard, ou en échec)
+    // refera la passe sur l'état réel.
+    this.renderer.syncToolActivity();
     this.renderer.pendingToolUpdates = c.pendingToolUpdates;
     this.renderer.answered = c.answered;
+    this.renderer.pending = c.pending;
     this.renderer.lastText = c.lastText;
     this.renderer.userMsgs = c.userMsgs;
     this.renderer.headSeen = c.headSeen;
+    this.renderer.sysRun = c.sysRun;
     this.renderedSeqs = c.renderedSeqs;
     this.minRendered = c.minRendered;
     this.maxRendered = c.lastSeq; // dernier seq rendu = borne haute du cache
@@ -394,21 +532,23 @@ export class ChatView {
     this.pendingLive = c.pendingLive;
     this.loadingPage = false;
     this.unseenBelow = c.unseenBelow;
+    this.stickBottom = c.atBottom;
     if (c.atBottom) this.scrollBottom();
     else this.eventsEl.scrollTop = c.scrollTop;
     this.updateBottomBtn();
   }
 
-  /** Oublie la conversation cachée d'une session (suppression). */
+  /** Oublie la conversation cachée d'une session (suppression, journal
+   *  vidé). */
   dropConv(id: string) {
     this.convCache.delete(id);
-    this.tailCache.delete(id);
+    this.tails.delete(id);
   }
 
   /** Purge les conversations cachées des sessions d'une connexion. */
   dropConvsForConn(conn: string) {
     for (const [k, c] of this.convCache) if (c.conn === conn) this.convCache.delete(k);
-    for (const [k, tc] of this.tailCache) if (tc.conn === conn) this.tailCache.delete(k);
+    this.tails.deleteConn(conn);
   }
 
   /** La session affichée vivait sur `conn` (supprimée) → zone vidée. */
@@ -418,6 +558,12 @@ export class ChatView {
       this.clearConv();
       this.deps.onSessionChanged();
       this.updateEmptyState();
+      // La barre de session mobile lit app.current via afterHeader —
+      // sans ce hook, m-in-session resterait posé sur une vue vide.
+      // updateHeader masque aussi le squelette d'en-tête « — » (m-7)
+      // sur ce chemin de fermeture, pas seulement open/markGone.
+      this.updateHeader();
+      this.deps.afterHeader();
     }
   }
 
@@ -428,7 +574,11 @@ export class ChatView {
     }
   }
 
-  async open(id: string, force = false, conn = "") {
+  async open(id: string, force = false, conn = "", nav = false) {
+    // Sortie de vue immédiate pour les ouvertures demandées par
+    // l'utilisateur — avant le chargement : si session_info échoue,
+    // l'écran d'erreur n'est pas masqué derrière un panneau plein #chat.
+    if (nav) this.deps.onSessionNav();
     // Ouverture dans l'app = notifs done/error vues : les retirer du
     // shade OS (équivalent du clic autoCancel, sans le clic — #184).
     // Point d'entrée unique : sidebar, backlog, map, lien peer et clic
@@ -520,6 +670,9 @@ export class ChatView {
       return;
     }
     app.alive = info.alive;
+    // Le fragment restauré du cache peut porter des tool-active posés
+    // quand la session était vivante — resynchroniser sur l'état réel.
+    this.renderer.syncToolActivity();
     // listMeta absente → current était null pendant le chargement : la
     // session affichée ne devient celle-ci qu'ici — refire le
     // changement (brouillon du composer, recherche, chips garés).
@@ -552,6 +705,9 @@ export class ChatView {
         });
         if (stale()) { sys.remove(); return; }
         app.alive = info2.alive;
+        // Pas de syncToolActivity ici : le respawn a tué les outils
+        // « running » du journal — les animer serait une promesse
+        // trompeuse (leurs events n'avaient pas de statut terminal).
         app.current = info2.meta;
         if (!app.current.conn && connHint) app.current.conn = connHint;
         sys.innerHTML = `${icon("check")} ${esc(t("resume_ok"))}`;
@@ -590,27 +746,37 @@ export class ChatView {
     // ne doit PAS tuer le subscribe ni la vue live derrière.
     let afterSeq = fresh?.lastSeq ?? 0;
     if (!fresh) {
-      let tail = this.tailCache.get(id);
+      let tail = this.tails.get(id);
       const tailLastSeq = tail?.evs.length ? tail.evs[tail.evs.length - 1].seq : 0;
+      const wantConn = (app.current?.conn ?? connHint) || "default";
+      if (tail && tail.conn !== wantConn) {
+        this.tails.delete(id);
+        tail = undefined;
+      }
       if (tail && staleCache({ nativeId: tail.nativeId, lastSeq: tailLastSeq })) {
-        this.tailCache.delete(id);
+        this.tails.delete(id);
         tail = undefined;
         journalReset = true;
       }
       if (tail && tailLastSeq && info.last_seq - tailLastSeq <= REPLAY_WINDOW) {
         // Queue brute encore fraîche → réaffichage instantané ; le
         // subscribe rejoue le trou (borné) depuis le dernier seq connu.
+        // Une queue née du prefetch n'a jamais été rendue : on complète
+        // la fenêtre d'historique en arrière-plan derrière l'indicateur.
+        const fillOlder = tail.prefetchOnly === true;
+        const firstSeq = tail.evs[0]?.seq ?? 0;
         for (const ev of tail.evs) this.appendEvent(ev, false);
         afterSeq = tailLastSeq;
         this.showConvLoading(false);
+        if (fillOlder && firstSeq) {
+          this.showHistLoading(true);
+          this.fillInitialBefore(id, firstSeq, wantConn, seq);
+        }
         this.scrollBottom();
       } else {
-        let page = { events: [] as AcEvent[], last_seq: 0 };
+        let chunks: AcEvent[][] = [];
         try {
-          page = await callBg<{ events: AcEvent[]; last_seq: number }>("events", {
-            session: id,
-            limit: INITIAL_PAGE,
-          });
+          ({ chunks } = await this.historyChunks(id, connHint));
         } catch (e) {
           // Transitoire → silence : la page vide rabat afterSeq sur la
           // fenêtre de fin et le subscribe rejoue le trou.
@@ -618,11 +784,16 @@ export class ChatView {
         }
         if (stale()) return;
         this.showConvLoading(false);
-        for (const ev of page.events) this.appendEvent(ev, false);
+        // chunks[0] = suffixe le plus proche de la fin (rendu en queue) ;
+        // les suivants, plus anciens, sont prependés au-dessus dans
+        // l'ordre — prependEvents ré-ancre sur children[1] à chaque appel.
+        const head = chunks.shift() ?? [];
+        for (const ev of head) this.appendEvent(ev, false);
+        for (const chunk of chunks) this.prependEvents(chunk);
         // Page vide (échec events ou journal vide) : partir de la fin de la
         // fenêtre plutôt que 0 — un subscribe(0) resterait rejoué intégral.
-        afterSeq = page.events.length
-          ? page.events[page.events.length - 1].seq
+        afterSeq = head.length
+          ? head[head.length - 1].seq
           : Math.max(0, info.last_seq - REPLAY_WINDOW);
         this.scrollBottom();
       }
@@ -698,14 +869,21 @@ export class ChatView {
     const goneId = app.current.id;
     this.dropConv(goneId);
     app.current = null;
+    // Process tué côté serveur : plus rien ne tourne — couper
+    // tool-active (session_deleted est éphémère, jamais journalisé :
+    // aucune frontière par seq ne couvre ce cas).
+    app.alive = false;
+    this.renderer.syncToolActivity();
     this.deps.onSessionChanged();
     this.deps.onSessionGone(goneId);
     this.unseenBelow = 0;
+    this.goneFrozen = true;
     $("btn-bottom").hidden = true;
     $("chat-gem").hidden = true;
-    for (const b of ["btn-resume", "btn-cancel", "btn-alt"]) $(b).hidden = true;
+    for (const b of ["btn-resume", "btn-fresh", "btn-cancel", "btn-alt", "btn-auth"])
+      $(b).hidden = true;
     const st = $("chat-state");
-    st.textContent = "gone";
+    st.textContent = sessionStateLabel("gone");
     st.className = "badge st-dead";
     this.updateHeader();
   }
@@ -722,7 +900,30 @@ export class ChatView {
     }
   }
 
-  /** Jauge de contexte dans le header : "53k/200k" + tooltip détaillé. */
+  /** Tooltip du sélecteur auto-compact : état effectif, portée
+   *  (session vs hérité) et seuil effectif — la donnée vient de
+   *  session_info.meta.compact (politique déjà résolue côté démon). */
+  private compactTitle(c: NonNullable<SessionMeta["compact"]>): string {
+    const th =
+      [
+        c.at_tokens != null ? `≥ ${fmtTok(c.at_tokens)}` : null,
+        c.at_pct != null ? `≥ ${Math.round(c.at_pct * 100)} %` : null,
+      ]
+        .filter(Boolean)
+        .join(" · ") || "—";
+    return t("compact_title", {
+      state: c.enabled ? t("compact_opt_on") : t("compact_opt_off"),
+      scope:
+        c.override?.enabled !== undefined
+          ? t("compact_src_session")
+          : t("compact_src_inherit"),
+      threshold: th,
+    });
+  }
+
+  /** Jauge de contexte dans le header : « Contexte 60 % » + mini-barre
+   *  (seuil >80 % coloré) — les tokens exacts restent dans l'infobulle
+   *  et dans .ctx-tok (lu par la barre/sous-titre mobile). */
   updateCtx() {
     const el = $("chat-ctx");
     const used = app.current?.context_used;
@@ -733,13 +934,109 @@ export class ChatView {
     }
     const pct = Math.round((used / size) * 100);
     el.hidden = false;
-    el.textContent = `${fmtTok(used)}/${fmtTok(size)}`;
-    el.title = t("ctx_title", {
-      used: used.toLocaleString(),
-      size: size.toLocaleString(),
-      pct,
+    el.innerHTML =
+      `<span class="ctx-pct">${esc(t("ctx_pct", { pct }))}</span>` +
+      `<span class="ctx-bar"><i style="width:${Math.min(100, pct)}%"></i></span>` +
+      `<span class="ctx-tok">${esc(fmtTok(used))}/${esc(fmtTok(size))}</span>`;
+    // Seuil compact franchi alors que l'auto-compact est coupé : la
+    // jauge le signale — le démon n'enrôle plus /compact et
+    // l'utilisateur doit voir qu'il est dans la zone à risque (#423).
+    const cp = app.current?.compact;
+    const overOff =
+      !!cp &&
+      !cp.enabled &&
+      ((cp.at_tokens != null && used >= cp.at_tokens) ||
+        (cp.at_pct != null && used >= cp.at_pct * size));
+    el.title =
+      t("ctx_title", {
+        used: used.toLocaleString(),
+        size: size.toLocaleString(),
+        pct,
+      }) + (overOff ? ` — ${t("ctx_over_off")}` : "");
+    el.classList.toggle("ctx-hot", pct >= 80 || overOff);
+  }
+
+  /** Pastille rate limit provider dans le header (#460) : pire
+   *  utilisation des fenêtres + statut — l'état vit dans
+   *  app.current.rate_limit (session_info à l'ouverture, event
+   *  `rate_limit` dédupliqué en live ; le rejeu d'historique ne
+   *  l'écrase pas — session_info porte déjà le snapshot frais).
+   *  Classes calquées sur le démon : allowed/vide = ok,
+   *  allowed_warning/inconnu = warn, rejected/limited = severe ;
+   *  le statut global prime sur les fenêtres, et l'overage ne
+   *  compte que réellement utilisé (is_using_overage) — un
+   *  overageStatus "rejected" avec isUsingOverage false est
+   *  l'état normal, pas un blocage. Teint warn ≥ warn ou
+   *  utilisation ≥ 80 %, severe = limited ; le détail (par
+   *  fenêtre, reset) est en infobulle. */
+  updateRateLimit() {
+    const el = $("chat-rl");
+    const rl = app.current?.rate_limit;
+    if (!rl) {
+      el.hidden = true;
+      return;
+    }
+    const wins = rl.windows ?? [];
+    const worst = wins.reduce<RateLimitWindow | undefined>(
+      (a, b) => ((b.utilization ?? 0) > (a?.utilization ?? -1) ? b : a),
+      undefined,
+    );
+    const pct = worst ? Math.round((worst.utilization ?? 0) * 100) : null;
+    // 0 ok / 1 warn / 2 limited — même priorité que snapshot_class
+    // côté démon (statut global > fenêtres > overage utilisé).
+    const cls = (s?: string | null) =>
+      !s || s === "allowed" ? 0 : s === "rejected" || s === "limited" ? 2 : 1;
+    let sev = rl.status
+      ? cls(rl.status)
+      : Math.max(
+          0,
+          ...wins.map((w) => cls(w.status)),
+          rl.is_using_overage === true ? cls(rl.overage_status) : 0,
+        );
+    // « rejected » couvert par l'overage (extra usage actif, overage
+    // non rejeté) : l'agent répond encore → warn, pas severe — même
+    // règle que snapshot_class côté démon.
+    if (
+      sev === 2 &&
+      rl.is_using_overage === true &&
+      cls(rl.overage_status) !== 2
+    ) {
+      sev = 1;
+    }
+    el.hidden = false;
+    el.innerHTML =
+      `<span class="rl-pct">${esc(t("rl_badge", { pct: pct ?? "—" }))}</span>` +
+      `<span class="rl-bar"><i style="width:${Math.min(100, pct ?? 0)}%"></i></span>`;
+    el.classList.toggle("rl-hot", sev > 0 || (pct ?? 0) >= 80);
+    el.classList.toggle("severe", sev === 2);
+    // Infobulle : statut + une ligne par fenêtre (utilisation, statut,
+    // heure de reset) + prochaine fenêtre de reset.
+    const now = Date.now() / 1000;
+    const lines = wins.map((w) => {
+      const u = Math.round((w.utilization ?? 0) * 100);
+      const rs =
+        w.resets_at != null && w.resets_at > now
+          ? new Date(w.resets_at * 1000).toLocaleTimeString([], {
+              hour: "2-digit",
+              minute: "2-digit",
+            })
+          : "—";
+      const st = w.status && w.status !== "allowed" ? ` · ${w.status}` : "";
+      return `${w.name}: ${u}%${st} · ${rs}`;
     });
-    el.classList.toggle("ctx-hot", pct >= 80);
+    const reset =
+      rl.resets_at != null && rl.resets_at > now
+        ? ` · ${t("rl_reset_in", { d: fmtDur(rl.resets_at - now) })}`
+        : "";
+    el.title =
+      [
+        rl.status ? `status: ${rl.status}` : "",
+        rl.rate_limit_type ? `window: ${rl.rate_limit_type}` : "",
+        rl.is_using_overage ? t("rl_overage") : "",
+        ...lines,
+      ]
+        .filter(Boolean)
+        .join("\n") + reset;
   }
 
   /** "titre — agent" dans le header. La garde `tl` compte : un renommage
@@ -748,31 +1045,109 @@ export class ChatView {
    *  crash qui avorterait open() en plein milieu. */
   setChatTitle() {
     const tl = document.getElementById("chat-title");
-    if (tl && app.current) tl.textContent = `${app.current.title} — ${app.current.agent}`;
+    // #chat-title est un <button> (titre ▾) : le texte vit dans .ct-txt
+    // pour préserver le chevron ; repli textContent pour un markup
+    // ancien sans .ct-txt.
+    if (tl && app.current) {
+      const txt = tl.querySelector(".ct-txt");
+      if (txt) txt.textContent = `${sessionDisplayTitle(app.current)} — ${app.current.agent}`;
+      else tl.textContent = `${sessionDisplayTitle(app.current)} — ${app.current.agent}`;
+    }
+    this.deps.afterHeader();
+  }
+
+  /** Âge du compact en cours pour le badge (« compacting · 34 s ») —
+   *  dérivé de state_since comme l'âge « asleep » de la sidebar. */
+  private compactAge(): string {
+    const since = app.current?.state_since;
+    if (since == null) return "…";
+    return fmtDur(Math.max(0, Date.now() / 1000 - since));
+  }
+
+  /** (D)arme le tick 1 s de la durée compacting — le compact peut
+   *  durer des minutes sans aucun event, le badge doit quand même
+   *  avancer (#412 : une session « morte » qui compacte doit se
+   *  voir comme telle). */
+  private syncCompactTick() {
+    const on = app.current?.state === "compacting";
+    if (on && this.compactTick == null) {
+      this.compactTick = window.setInterval(() => this.tickCompactBadge(), 1000);
+    } else if (!on && this.compactTick != null) {
+      window.clearInterval(this.compactTick);
+      this.compactTick = undefined;
+    }
+  }
+
+  private tickCompactBadge() {
+    if (app.current?.state !== "compacting") {
+      this.syncCompactTick();
+      return;
+    }
+    $("chat-state").textContent = `compacting · ${this.compactAge()}`;
   }
 
   updateHeader() {
+    this.syncCompactTick();
     $("btn-files").hidden = !app.current;
     $("btn-search").hidden = !app.current;
     $("btn-first").hidden =
       !app.current || !this.deps.firstPostCapable(app.current?.conn ?? "default");
     $("btn-pins").hidden =
       !app.current || !this.deps.pinCapable(app.current?.conn ?? "default");
+    $("btn-steps").hidden =
+      !app.current || !this.deps.stepsCapable(app.current?.conn ?? "default");
     $("btn-term").hidden =
       !app.current || !this.deps.termCapable(app.current?.conn ?? "default");
     $("btn-caps-refresh").hidden =
       !app.current || !this.deps.capsCapable(app.current?.conn ?? "default");
+    // « Ré-authentifier » (item #402) : session morte sur un échec
+    // d'auth — le dialogue guidé rejoue le login de l'agent sur SON
+    // hôte de démon puis propose de reprendre la session.
+    $("btn-auth").hidden =
+      !app.current ||
+      app.current.last_error?.kind !== "auth" ||
+      !this.deps.authCapable(app.current?.conn ?? "default");
     if (!app.current) {
       $("chat-ctx").hidden = true;
-      $("chat-opts").hidden = true;
+      $("chat-rl").hidden = true;
+      $("chat-bypass").hidden = true;
+      $("btn-fresh").hidden = true;
+      // Accueil sans session : l'en-tête ne doit pas rester un squelette
+      // « — » + pastille vide — il se masque entièrement (revue m-7).
+      // SAUF la vue figée « session supprimée » (markGone) : son
+      // marqueur et le badge « supprimée » restent affichés — c'est un
+      // fil encore lisible, pas un accueil vide (revue PR #561).
+      if (!this.goneFrozen) {
+        const hdr = $("chat-header") as HTMLElement;
+        hdr.hidden = true;
+        const st0 = $("chat-state") as HTMLElement;
+        st0.textContent = "";
+        st0.hidden = true;
+      }
+      this.updateLife();
       this.deps.syncAltBtn(); // sans session → bouton alternatif caché
+      this.deps.afterHeader();
       return;
     }
+    (($("chat-header") as HTMLElement).hidden = false);
+    const st = $("chat-state");
+    st.hidden = false;
     this.deps.refreshQueue();
     this.updateCtx();
-    const st = $("chat-state");
-    st.textContent = app.current.state;
-    st.className = `badge st-${app.current.state}`;
+    this.updateRateLimit();
+    // « compacting » porte sa durée en direct — la retenue peut
+    // durer jusqu'au timeout démon (3 min) sans event, sans ça la
+    // session paraît morte (#412).
+    st.textContent =
+      app.current.state === "compacting"
+        ? `${sessionStateLabel("compacting")} · ${this.compactAge()}`
+        : app.current.state === "idle" && this.deps.stepsActive()
+          ? t("sess_st_steps_active")
+          : sessionStateLabel(app.current.state);
+    // dotCls (pas l'état brut) : error+kind=rate_limit et les états
+    // endormis partagent la teinte « wait » sarcelle avec la sidebar,
+    // la gemme et le diagramme — le badge suit la même clé effective.
+    st.className = `badge st-${dotCls(app.current.state, app.current.last_error)}`;
     // Le gem tourne aussi pendant "compacting" (le démon retient les
     // envois en file jusqu'au signal de fin du compact) — en améthyste
     // pour distinguer la compaction d'un vrai tour.
@@ -787,6 +1162,13 @@ export class ChatView {
     // meta.json — sauf "starting" : le spawn tourne déjà (afficher
     // Reprendre suggérerait un échec alors que le boot est en cours).
     $("btn-resume").hidden = app.alive || app.current.state === "starting";
+    // « starting » + sid natif = spawn en vol sur un contexte à
+    // reprendre (session/load, initialize) : proposer l'abandon du
+    // contexte natif — le replay d'une très longue session peut durer
+    // des dizaines de minutes (#271). Sans sid natif (session/new en
+    // cours) il n'y a rien à abandonner.
+    $("btn-fresh").hidden =
+      !(app.current.state === "starting" && !!app.current.native_session_id);
     const busySt =
       app.current.state === "working" ||
       app.current.state === "waiting_input" ||
@@ -809,8 +1191,8 @@ export class ChatView {
       ms.hidden = false;
       ms.innerHTML = "";
       const items = modeOpt
-        ? modeOpt.options.map((o) => ({ v: o.value, label: o.name || o.value }))
-        : app.current.available_modes.map((m) => ({ v: m, label: m }));
+        ? modeOpt.options.map((o) => ({ v: o.value, label: cfgModeLabel(o.value, o.name || o.value) }))
+        : app.current.available_modes.map((m) => ({ v: m, label: cfgModeLabel(m) }));
       for (const it of items) {
         const o = document.createElement("option");
         o.value = it.v;
@@ -823,15 +1205,33 @@ export class ChatView {
       ms.hidden = true;
     }
 
+    // « Bypass Permissions » : pastille d'alerte permanente dans le
+    // header — l'agent n'a plus de garde-fou, ça doit se voir de loin.
+    const bypass = sessionBypass(app.current);
+    const bp = $("chat-bypass") as HTMLElement;
+    bp.hidden = !bypass;
+    if (bypass) {
+      // Le texte vit dans .bp-txt : en largeur contrainte la pastille
+      // bascule icône-seule (⚠ + title) sans perdre l'alerte.
+      bp.innerHTML = `${icon("warn")}<span class="bp-txt">${esc(t("bypass_badge"))}</span>`;
+      bp.title = t("bypass_tip");
+    }
+    ms.classList.toggle("bp", bypass);
+
     const md = $("model-select") as HTMLSelectElement;
     const es = $("effort-select") as HTMLSelectElement;
     const mf = $("model-free") as HTMLInputElement;
+    const cs = $("compact-select") as HTMLSelectElement;
     // config_option réellement bindée sur effort-select ce rendu (pensée
     // pour le saut dyn-opts — pas de doublon select générique dessous).
     let boundThought: (typeof copts)[number] | undefined;
-    const rawOpts = modelOpt
-      ? modelOpt.options.map((o) => ({ v: o.value, label: o.name || o.value }))
-      : app.current.available_models.map((m) => ({ v: m, label: m }));
+    const rawOpts: { v: string; name?: string; label: string }[] = modelOpt
+      ? modelOpt.options.map((o) => ({
+          v: o.value,
+          name: o.name,
+          label: modelLabel(o.value, o.name),
+        }))
+      : app.current.available_models.map((m) => ({ v: m, label: modelLabel(m) }));
     // Catalogue complet du profil (model_catalog) : les variantes hors
     // annonce ACP rejoignent les options, badgées « catalogue » — leur
     // application passe par le side-channel démon (close→override→load),
@@ -850,7 +1250,10 @@ export class ChatView {
           // fusionnés à available_models) : le libellé catalogue
           // (« Fable 5.1 ») fait foi sur la valeur brute.
           const o = rawOpts.find((x) => x.v === e.value);
-          if (o && e.label) o.label = e.label;
+          if (o && e.label) {
+            o.name = e.label;
+            o.label = e.label;
+          }
         }
       }
     }
@@ -861,24 +1264,16 @@ export class ChatView {
       md.hidden = false;
       mf.hidden = true;
       // Modèles de base dédupliqués (effort géré à part) + entrée Fusion
-      const bases = new Map<string, string>();
-      // Premier effort annoncé par base — c'est la variante que
-      // resolveModel applique par défaut : le coût affiché sur la base
-      // est celui de cette variante (ex. swe-2-high → -lightning payant).
-      const firstEff = new Map<string, string>();
-      for (const o of rawOpts) {
-        if (o.v.startsWith("fusion-")) continue;
-        const [b, e] = splitModel(o.v);
-        if (!bases.has(b)) bases.set(b, o.label);
-        if (e && !firstEff.has(b)) firstEff.set(b, e);
-      }
       md.innerHTML = "";
-      for (const [b, label] of bases) {
+      for (const g of groupModelOpts(rawOpts)) {
+        if (g.base.startsWith("fusion-")) continue;
         const o = document.createElement("option");
-        o.value = b;
-        const fe = firstEff.get(b);
-        const cost = costFor(fe ? joinModel(b, fe) : b);
-        o.textContent = "🧠 " + label + (cost ? ` · ${cost.label}` : "");
+        o.value = g.base;
+        // Libellé pur pour les résumés « agent · modèle · effort »
+        // (sessionConfigParts) — sans suffixe coût ni badge catalogue.
+        o.dataset.lbl = stripCatalogBadge(g.label);
+        const cost = costFor(g.effort ? joinModel(g.base, g.effort) : g.base);
+        o.textContent = g.label + (cost ? ` · ${cost.label}` : "");
         if (cost?.detail) o.title = cost.detail;
         md.appendChild(o);
       }
@@ -895,7 +1290,7 @@ export class ChatView {
       const curIsFusion = curVal.startsWith("fusion-");
       if (curIsFusion) {
         const fp = rawOpts.find((o) => o.v === curVal);
-        if (fp) fo.textContent = `✨ ${fp.label}`;
+        if (fp) fo.textContent = t("fusion_cur", { label: fp.label });
       }
       const [curBase, curEff] = splitModel(curVal);
       md.value = curIsFusion ? "__fusion" : curBase;
@@ -979,6 +1374,75 @@ export class ChatView {
       }
     }
 
+    // Auto-compact (#423) : réglage daemon `ac.compact_enabled` —
+    // override session persisté (compact.json) ; « défaut » rend le
+    // choix à la politique agent/global. Tri-état : la valeur affichée
+    // reflète l'override session, le titre porte l'état effectif et
+    // le seuil. Labels explicites + libellé « compact auto » devant le
+    // select (#428) — « inherit/on/off » nus ne disaient rien.
+    // Caché sur les démons qui n'exposent pas meta.compact.
+    const cp = app.current.compact;
+    const cl = $("compact-lab");
+    if (cp) {
+      cs.hidden = false;
+      cl.hidden = false;
+      cs.innerHTML = "";
+      // « défaut » embarque l'état effectif résolu (ce que fait la
+      // politique globale MAINTENANT) — sinon l'option est inutilisable.
+      const eff = cp.enabled ? t("compact_opt_on") : t("compact_opt_off");
+      for (const [v, label] of [
+        ["inherit", t("compact_opt_inherit", { state: eff })],
+        ["on", t("compact_opt_on")],
+        ["off", t("compact_opt_off")],
+      ] as const) {
+        const o = document.createElement("option");
+        o.value = v;
+        o.textContent = label;
+        cs.appendChild(o);
+      }
+      cs.value =
+        cp.override?.enabled === undefined
+          ? "inherit"
+          : cp.override.enabled
+            ? "on"
+            : "off";
+      cs.title = this.compactTitle(cp);
+      cs.setAttribute("aria-label", t("compact_lbl"));
+      cs.onchange = () => {
+        const v = cs.value;
+        const sid = app.current!.id;
+        const sconn = app.current!.conn;
+        call("set_config_option", {
+          session: sid,
+          config_id: "ac.compact_enabled",
+          value: v,
+        })
+          .then(() => {
+            // L'état effectif peut basculer (inherit → politique
+            // agent/global) : session_info relit la vérité complète.
+            void callBg<{ meta: SessionMeta }>("session_info", {
+              session: sid,
+              conn: sconn,
+            })
+              .then((i) => {
+                if (app.current?.id === sid && i.meta.compact) {
+                  app.current.compact = i.meta.compact;
+                  this.updateHeader();
+                  this.updateCtx();
+                }
+              })
+              .catch(() => {});
+          })
+          .catch((e) => {
+            showErr(String(e));
+            this.updateHeader();
+          });
+      };
+    } else {
+      cs.hidden = true;
+      cl.hidden = true;
+    }
+
     // Autres options de config exposées par l'agent (ex. Devin : thought_level,
     // speed) — rendues dynamiquement, aucun hardcode.
     const dyn = $("dyn-opts");
@@ -986,11 +1450,12 @@ export class ChatView {
     for (const o of copts) {
       if (o === modeOpt || o === modelOpt || o === boundThought || !(o.options?.length)) continue;
       const sel = document.createElement("select");
-      sel.title = o.name || o.id;
+      sel.title = cfgOptTitle(o);
+      sel.dataset.cfgid = o.id;
       for (const opt of o.options) {
         const el = document.createElement("option");
         el.value = opt.value;
-        el.textContent = opt.name || opt.value;
+        el.textContent = cfgValueLabel(o, opt.value, opt.name || opt.value);
         sel.appendChild(el);
       }
       sel.value = o.currentValue ?? "";
@@ -1003,12 +1468,109 @@ export class ChatView {
       dyn.appendChild(sel);
     }
 
-    // Aucun contrôle visible → masquer le groupe entier : sinon l'item
-    // fantôme ajoute un gap dans le header et peut déclencher un wrap.
-    $("chat-opts").hidden =
-      ms.hidden && md.hidden && es.hidden && mf.hidden &&
-      $("btn-fusion-edit").hidden && $("btn-caps-refresh").hidden &&
-      dyn.children.length === 0;
+    // #chat-opts vit dans #chat-opts-host (masqué) : plus de calcul de
+    // visibilité du groupe — la feuille mobile et le panneau desktop
+    // filtrent déjà les contrôles un à un via leur attribut `hidden`.
+    this.updateLife();
+    this.deps.afterHeader();
+  }
+
+  /** Bandeau d'état de cycle de vie au-dessus du composer (#493) :
+   *  démarrage / morte / veille / compactage ont chacun leur indication
+   *  visuelle ET l'action adaptée — « Relancer » après un agent mort
+   *  (OOM, kill…), « Réveiller » pour une session endormie, spinner +
+   *  libellé pendant le spawn. Masqué sur Android (barre + feuille
+   *  Session ont leur propre rendu) et sans session. */
+  private updateLife() {
+    const bar = $("sess-life") as HTMLElement;
+    const s = app.current;
+    if (isAndroid() || !s) {
+      bar.hidden = true;
+      return;
+    }
+    const st = s.state ?? "";
+    // « dead » = process réellement arrêté (dead/interrupted/failed).
+    // « error » est à part : le process peut être encore vivant et le
+    // démon gère certains kinds tout seul (rate_limit = attente avec
+    // retry auto) — ne jamais affirmer « arrêté » ni pousser un restart
+    // manuel dans ce cas (revue PR #561).
+    const dead = st === "dead" || st === "interrupted" || st === "failed";
+    const errored = st === "error";
+    const errKind = s.last_error?.kind ?? "";
+    // rate_limit SEUL a un retry automatique (error_hold du démon) ;
+    // quota est bloqué jusqu'à action humaine (changement de
+    // plan/profil ou envoi forcé) — pas d'attente passive (revue #561).
+    const rlWait = errored && errKind === "rate_limit";
+    const quota = errored && errKind === "quota";
+    const asleep = st === "asleep" || st === "wait-asleep";
+    const active = dead || errored || asleep || st === "starting" || st === "compacting";
+    if (!active) {
+      bar.hidden = true;
+      return;
+    }
+    bar.hidden = false;
+    const kind = dead ? "dead" : asleep ? "asleep" : rlWait ? "wait" : st;
+    const txt =
+      st === "starting" ? t("life_starting")
+      : st === "compacting" ? t("life_compacting")
+      : asleep ? t("life_asleep")
+      : rlWait ? t("life_rl")
+      : quota ? t("life_quota")
+      : dead ? `${sessionStateLabel(st)} — ${t("life_dead")}`
+      : errKind ? t("life_error_kind", { kind: errKind })
+      : sessionStateLabel("error");
+    const ic =
+      st === "starting" || st === "compacting" ? "loader"
+      : rlWait ? "clock"
+      : dead || errored ? "warn"
+      : "sleep";
+    let html =
+      `<div class="sl-row sl-${kind}">` +
+      `<span class="sl-ic">${icon(ic)}</span>` +
+      `<span class="sl-txt">${esc(txt)}</span>`;
+    // Actions : relancer un process mort ou débloquer une erreur
+    // (resume_session rejoue le spawn même si le process vivait —
+    // valable aussi pour quota : « forced send, set_model or resume
+    // to unblock »), réveiller une session endormie — jamais sur une
+    // attente rate_limit que le démon solde seul.
+    if (dead || asleep || (errored && !rlWait)) {
+      html += `<button type="button" class="sl-act" data-life="resume">${esc(asleep ? t("life_wake") : t("resume"))}</button>`;
+      // Échec d'auth : le dialogue guidé (login + reprise) est plus
+      // efficace qu'un simple relancer — proposé quand le démon le connaît.
+      if (errKind === "auth" && this.deps.authCapable(s.conn ?? "default")) {
+        html += `<button type="button" class="sl-act" data-life="auth">${esc(t("auth_btn"))}</button>`;
+      }
+    }
+    html += `</div>`;
+    bar.innerHTML = html;
+    bar.querySelectorAll<HTMLButtonElement>(".sl-act").forEach((b) => {
+      b.onclick = () => {
+        if (b.dataset.life === "auth") {
+          $("btn-auth").click();
+          return;
+        }
+        void this.lifeResume();
+      };
+    });
+  }
+
+  /** « Relancer » / « Réveiller » du bandeau lifecycle : même chemin que
+   *  #btn-resume — resume_session puis réouverture du journal (le spawn
+   *  peut durer : bouton désarmé pendant l'appel). */
+  private async lifeResume() {
+    const s = app.current;
+    if (!s) return;
+    const bar = $("sess-life") as HTMLElement;
+    const btns = [...bar.querySelectorAll<HTMLButtonElement>(".sl-act")];
+    for (const b of btns) b.disabled = true;
+    try {
+      await call("resume_session", { session: s.id });
+      await this.open(s.id, false, "", true);
+    } catch (e) {
+      showErr(String(e));
+    } finally {
+      for (const b of btns) b.disabled = false;
+    }
   }
 
   private nearBottom() {
@@ -1066,6 +1628,10 @@ export class ChatView {
     const q = this.liveQueue;
     this.liveQueue = [];
     if (!q.length) return;
+    // Sonde télémétrie (#297) : ce batch est LE point de mutation du fil
+    // — sa durée + le nombre de nœuds rendus sont la métrique « DOM
+    // flush » (le coût perçu pendant le stream).
+    const t0 = telemetryActive() ? performance.now() : -1;
     // Coalescing par frame : les tool_call_update d'un même call_id sont
     // des snapshots cumulés de la sortie — seul le dernier est jamais
     // visible, rendre les intermédiaires coûtetrait un layout chacun
@@ -1076,10 +1642,11 @@ export class ChatView {
       const ev = q[i];
       if (ev.type === "tool_call_update") lastUpd.set(ev.call_id as string, i);
     }
-    // nearBottom lu UNE fois avant la frame : le scroll ne peut pas
-    // bouger pendant la boucle (single thread) — le relire par event
-    // forçait un layout synchrone par event (lag de frappe en stream).
-    const batch = { near: this.nearBottom(), appended: 0 };
+    // « Stuck » lu UNE fois avant la frame : le flag ne bouge que sur
+    // scroll (jamais pendant la boucle, single thread) — nearBottom()
+    // réévalué ici perdrait l'état dès qu'une croissance async a ouvert
+    // un écart > 120 px sans scroll de l'utilisateur.
+    const batch = { near: this.stickBottom, appended: 0 };
     this.liveBatch = batch;
     try {
       for (let i = 0; i < q.length; i++) {
@@ -1091,7 +1658,15 @@ export class ChatView {
           if (ev.seq > this.maxRendered) this.maxRendered = ev.seq;
           continue;
         }
-        this.appendEventNow(ev, true);
+        // Un event qui jette (render ou updateToolBlock) ne doit pas
+        // manger le reste du batch : sans catch le finally s'exécute mais
+        // tous les events suivants du frame sont perdus → vue figée,
+        // perçue comme un crash. On loggue l'event fautif et on continue.
+        try {
+          this.appendEventNow(ev, true);
+        } catch (err) {
+          console.error(`[chat] appendEvent seq=${ev.seq} type=${ev.type}:`, err);
+        }
       }
     } finally {
       this.liveBatch = null;
@@ -1105,12 +1680,20 @@ export class ChatView {
       }
     }
     this.trimRendered();
+    if (t0 >= 0) probeDomFlush(performance.now() - t0, batch.appended);
   }
 
   private appendEventNow(ev: AcEvent, live: boolean) {
     // La queue enregistre aussi les updates (dedup par seq) — sinon une
     // réouverture via tail rend les tool_call sans leur output streamé.
-    if (app.current) this.pushTail(app.current.id, app.current.conn ?? "default", ev);
+    if (app.current) {
+      this.tails.push(
+        app.current.id,
+        app.current.conn ?? "default",
+        ev,
+        app.current.native_session_id,
+      );
+    }
     // Vue ancrée (saut de recherche) ou rechargement en vol (open) :
     // l'event live n'est pas contigu avec le rendu — il est tamponné
     // jusqu'au retour au présent ; le compteur du bouton ⇥ reflète ce
@@ -1179,9 +1762,10 @@ export class ChatView {
         this.eventsEl.getBoundingClientRect().top
     ) {
       this.eventsEl.scrollTop += this.eventsEl.scrollHeight - sh;
-      // La compensation a bougé scrollTop : la position mise en cache
-      // pour la frame n'est plus fiable (cas rare — trou comblé live).
-      if (this.liveBatch) this.liveBatch.near = this.nearBottom();
+      // La compensation a bougé scrollTop : le flag « stuck » reste la
+      // référence (sa sémantique ne dépend pas de la géométrie
+      // instantanée — voir son commentaire de déclaration).
+      if (this.liveBatch) this.liveBatch.near = this.stickBottom;
     }
     this.deps.pinsMark(node);
     // lastText reste ancré sur le dernier texte de la vue — un nœud
@@ -1208,13 +1792,11 @@ export class ChatView {
     if (live && !insertAt) {
       if (this.liveBatch) {
         this.liveBatch.appended++;
+      } else if (this.stickBottom) {
+        this.scrollBottom();
       } else {
-        const nearBottom = this.nearBottom();
-        if (nearBottom) this.scrollBottom();
-        else {
-          this.unseenBelow++;
-          this.updateBottomBtn();
-        }
+        this.unseenBelow++;
+        this.updateBottomBtn();
       }
     }
     if (!this.liveBatch) this.trimRendered();
@@ -1269,35 +1851,6 @@ export class ChatView {
     }
   }
 
-  /** Alimente la queue brute de la session (les derniers TAIL_KEEP events
-   *  rendus) — dédup par seq, LRU bornée à TAIL_MAX sessions. */
-  private pushTail(id: string, conn: string, ev: AcEvent) {
-    let t = this.tailCache.get(id);
-    if (!t) {
-      t = { conn, evs: [], nativeId: app.current?.native_session_id ?? undefined };
-      this.tailCache.set(id, t);
-      while (this.tailCache.size > TAIL_MAX) {
-        this.tailCache.delete(this.tailCache.keys().next().value!);
-      }
-    }
-    // L'id natif peut être (ré)assigné après la création de l'entrée —
-    // toujours le recaler sur la méta courante pour refléter le cycle
-    // des events poussés.
-    t.nativeId = app.current?.native_session_id ?? undefined;
-    const evs = t.evs;
-    // Insertion triée : un replay hors-ordre (resync) prend sa place au
-    // lieu d'être droppé ; un seq déjà présent est ignoré. Les resets de
-    // cycle ne passent pas par ici — session_cleared vide l'entrée via
-    // dropConv.
-    let i = evs.length;
-    while (i > 0 && evs[i - 1].seq > ev.seq) i--;
-    // i pointe après le dernier élément ≤ ev.seq : le doublon éventuel
-    // est en i-1 (evs[i] est le premier strictement > ev.seq).
-    if (i > 0 && evs[i - 1].seq === ev.seq) return;
-    evs.splice(i, 0, ev);
-    if (evs.length > TAIL_KEEP) evs.splice(0, evs.length - TAIL_KEEP);
-  }
-
   private prependEvents(events: AcEvent[]) {
     if (!events.length) {
       this.hasMoreHistory = false;
@@ -1309,6 +1862,10 @@ export class ChatView {
     // préserve l'ordre croissant de la page (children[1] bougerait).
     const anchor = this.eventsEl.children[1] ?? null;
     const pageCalls: string[] = [];
+    // Le run de syslines replié de la vue live ne doit pas absorber les
+    // events de la page (seqs plus anciennes, insérés en tête) — on le
+    // restaure tel quel en sortie de prepend.
+    const savedRun = this.renderer.sysRun;
     this.renderer.inPrepend = true;
     try {
       for (const ev of events) {
@@ -1335,6 +1892,7 @@ export class ChatView {
       this.updateBottomBtn();
     } finally {
       this.renderer.inPrepend = false;
+      this.renderer.sysRun = savedRun;
     }
   }
 
@@ -1393,6 +1951,10 @@ export class ChatView {
       this.unseenBelow = this.pendingLive.length;
       this.hasMoreNewer =
         this.maxRendered < after.last_seq || this.pendingLive.length > 0;
+      // Fenêtre de recherche : si elle ne rejoint pas la fin du journal,
+      // la frontière de cycle peut manquer → tool-active suspendu tant
+      // que la vue est ancrée (re-synchronisé à la sortie d'ancre).
+      this.renderer.setToolSuspended(this.hasMoreNewer);
       if (!this.hasMoreNewer) this.flushPendingLive();
       const target = node() ?? this.closestEv(seq);
       if (target) this.scrollToNode(target);
@@ -1450,6 +2012,9 @@ export class ChatView {
       for (const ev of page.events) this.appendEvent(ev, false);
       if (this.maxRendered >= page.last_seq) {
         this.hasMoreNewer = false;
+        // Retour au présent : la fenêtre couvre la fin du journal —
+        // les frontières connues sont exactes, réarmer tool-active.
+        this.renderer.setToolSuspended(false);
         this.flushPendingLive();
       }
     } catch (e) {
@@ -1484,6 +2049,7 @@ export class ChatView {
       // dans pendingLive (clearConv l'a recréée) → concat, pas écrasement.
       this.pendingLive = [...pending, ...this.pendingLive];
       this.hasMoreNewer = false;
+      this.renderer.setToolSuspended(false);
       this.scrollBottom();
       this.flushPendingLive();
     } catch (e) {
@@ -1507,24 +2073,74 @@ export class ChatView {
   private flushPendingLive() {
     const rest = this.pendingLive.filter((e) => e.seq > this.maxRendered);
     this.pendingLive = [];
+    const t0 = telemetryActive() ? performance.now() : -1;
     this.suppressAutoRead = true;
     try {
       for (const ev of rest) this.appendEventNow(ev, true);
     } finally {
       this.suppressAutoRead = false;
     }
+    if (t0 >= 0) probeDomFlush(performance.now() - t0, rest.length);
   }
 
   /** Menu contextuel « Copier » sur la sélection du fil (même composant
    *  #evctx que les menus session/fichier — action-sheet sur Android). */
-  private openSelCtx(x: number, y: number, txt: string) {
+  private openSelCtx(x: number, y: number, txt: string, msgEl?: HTMLElement) {
     const ctx = this.selCtx;
     ctx.innerHTML = "";
     menuBtn(ctx, t("copy"), "", () => {
       hideMenu(ctx, "evctx");
       void copyText(txt);
     });
+    // Appui long Android avec sélection : les actions du message ciblé
+    // complètent « Copier » (mêmes entrées que le menu sans sélection).
+    if (msgEl && isAndroid()) msgMenuItems(ctx, msgEl);
     placeMenu(ctx, "evctx", x, y);
+  }
+
+  /** Clic droit / appui long sur un chemin de fichier du fil (.flink —
+   *  lien [texte](path), chemin auto-linké, refs dans les messages) :
+   *  copie du chemin sans avoir à l'ouvrir ni le sélectionner. Deux
+   *  variantes quand le cwd de la session permet de résoudre :
+   *  absolu (ctx_copy_path, comme le menu de l'explorateur) puis
+   *  relatif au cwd. `~…` ou cwd inconnu → copie du chemin tel quel. */
+  private openFileLinkCtx(x: number, y: number, raw: string) {
+    const ctx = this.selCtx;
+    ctx.innerHTML = "";
+    const cwd = app.current?.cwd ?? "";
+    const abs = flinkAbsPath(raw, cwd);
+    if (abs) {
+      menuBtn(ctx, t("ctx_copy_path"), "", () => {
+        hideMenu(ctx, "evctx");
+        void copyText(abs);
+      });
+      const rel = flinkRelPath(abs, cwd);
+      if (rel) {
+        menuBtn(ctx, t("ctx_copy_path_rel"), "", () => {
+          hideMenu(ctx, "evctx");
+          void copyText(rel);
+        });
+      }
+    } else {
+      menuBtn(ctx, t("ctx_copy_path"), "", () => {
+        hideMenu(ctx, "evctx");
+        void copyText(raw);
+      });
+    }
+    placeMenu(ctx, "evctx", x, y);
+  }
+
+  /** Ctrl+A scopé au fil (#370) — appelé par le handler global de
+   *  main.ts : WebKitGTK n'exécute pas le select-all natif hors contenu
+   *  éditable. Renvoie true si la sélection/le focus touche #events
+   *  (tout le fil est alors sélectionné) ; false sinon → le raccourci
+   *  garde son comportement par défaut ailleurs. */
+  selectAll(): boolean {
+    const sel = getSelection();
+    const node = sel?.anchorNode ?? document.activeElement;
+    if (!node || !this.eventsEl.contains(node)) return false;
+    sel?.selectAllChildren(this.eventsEl);
+    return true;
   }
 
   /** Ligne système dans le fil (retourne l'élément pour mises à jour). */
@@ -1544,6 +2160,75 @@ export class ChatView {
     return s.bottom > r.top && s.top < r.bottom;
   }
 
+  /** Fenêtre d'historique bornée : la borne OCTETS du démon (#415)
+   *  tronque chaque page (`more`) — une queue de gros events (catalogues
+   *  de modèles, diffs, sorties) peut renvoyer une poignée d'events pour
+   *  une demande de INITIAL_PAGE. Sans repli, la fenêtre initiale tient
+   *  en quelques nœuds, ne déborde pas et le scroll-up n'a plus de prise
+   *  (sentinelle jamais visible). On pagine donc vers l'arrière jusqu'à
+   *  fenêtre remplie ou tête du journal — borné à WINDOW_FILLS appels.
+   *  `chunks` = pages du plus récent au plus ancien ; `head` = tête du
+   *  journal atteinte (page courte sans troncuration, ou page vide). */
+  private async historyChunks(sid: string, conn: string, beforeSeq?: number) {
+    const chunks: AcEvent[][] = [];
+    let cursor = beforeSeq;
+    let fetched = 0;
+    let head = false;
+    for (let guard = 0; guard < WINDOW_FILLS && fetched < INITIAL_PAGE; guard++) {
+      const page = await callBg<{ events: AcEvent[]; more?: boolean }>("events", {
+        session: sid,
+        // conn absente/vide → callBg injecte la conn affichée (comportement
+        // historique de l'appel initial, qui ne la précisait pas).
+        ...(conn ? { conn } : {}),
+        ...(cursor != null ? { before_seq: cursor } : {}),
+        limit: INITIAL_PAGE,
+      });
+      if (!page.events.length) {
+        head = true;
+        break;
+      }
+      chunks.push(page.events);
+      fetched += page.events.length;
+      if (page.events.length < INITIAL_PAGE && !page.more) {
+        head = true;
+        break;
+      }
+      cursor = page.events[0].seq; // avant_seq exclusif → pas de doublon
+    }
+    return { chunks, head };
+  }
+
+  /** Complète la fenêtre d'historique derrière une queue préfetchée :
+   *  `before_seq` = premier seq rendu, limite INITIAL_PAGE — mêmes
+   *  bornes que le chargement sans cache, mais sans bloquer le subscribe
+   *  ni masquer la queue déjà affichée. */
+  private async fillInitialBefore(id: string, beforeSeq: number, conn: string, openSeq: number) {
+    const sid = id;
+    const os = openSeq;
+    const js = this.jumpSeq;
+    const ls = ++this.loadSeq;
+    this.loadingPage = true;
+    try {
+      const { chunks, head } = await this.historyChunks(sid, conn, beforeSeq);
+      if (app.current?.id !== sid || os !== this.openSeq || js !== this.jumpSeq) return;
+      // Du plus récent au plus ancien : chaque prepend se hisse au-dessus
+      // du précédent (ancre children[1]) — l'ordre chronologique tient.
+      for (const chunk of chunks) this.prependEvents(chunk);
+      if (head) this.hasMoreHistory = false;
+    } catch (e) {
+      bgErr("events", e, conn);
+    } finally {
+      if (ls !== this.loadSeq) return;
+      this.loadingPage = false;
+      this.showHistLoading(false);
+      // La sentinelle est restée visible pendant le remplissage
+      // (scroll-up anticipé) — ou le fill est devenu périmé au profit
+      // d'une autre session : reprendre la pagination là où elle
+      // s'était arrêtée sur le flag loadingPage.
+      if (this.hasMoreHistory && this.sentinelVisible()) void this.loadOlderPages();
+    }
+  }
+
   /** Charge les pages anciennes tant que la sentinelle reste visible.
    *  Une page peut ne produire AUCUN nœud — les rafales de
    *  tool_call_update (streaming d'outputs, ~50+ events d'affilée)
@@ -1560,7 +2245,7 @@ export class ChatView {
     try {
       while (this.hasMoreHistory && this.sentinelVisible()) {
         const prevMin = this.minRendered;
-        const page = await callBg<{ events: AcEvent[] }>("events", {
+        const page = await callBg<{ events: AcEvent[]; more?: boolean }>("events", {
           session: sid,
           before_seq: this.minRendered,
           limit: PAGE,
@@ -1571,8 +2256,9 @@ export class ChatView {
         this.prependEvents(page.events);
         // Page courte = tête du journal atteinte (trous de compaction
         // inclus : le démon rend ce qui reste, jamais plus) — rien de
-        // plus ancien à chercher.
-        if (page.events.length < PAGE) this.hasMoreHistory = false;
+        // plus ancien à chercher. `more` = troncature par borne
+        // d'octets côté démon (#302) : la suite existe, on continue.
+        if (page.events.length < PAGE && !page.more) this.hasMoreHistory = false;
         // Garde-fou : la progression repose sur le contrat « page
         // strictement < before_seq » → minRendered décroît à chaque
         // tour ; sans ça la boucle enverrait des RPC à l'infini.
@@ -1585,7 +2271,41 @@ export class ChatView {
     }
   }
 
+  /** Aligne les cibles du ResizeObserver sticky sur les enfants
+   *  actuels de #events (ajouts ET retraits — unobserve des nœuds
+   *  détachés, sinon le RO les garderait vivants indéfiniment). */
+  private syncStickTargets() {
+    if (!this.stickRO) return;
+    const cur = new Set<Element>(Array.from(this.eventsEl.children));
+    for (const n of this.stickObserved) {
+      if (!cur.has(n)) {
+        this.stickRO.unobserve(n);
+        this.stickObserved.delete(n);
+      }
+    }
+    for (const n of cur) {
+      if (!this.stickObserved.has(n)) {
+        this.stickRO.observe(n);
+        this.stickObserved.add(n);
+      }
+    }
+  }
+
   init() {
+    // Sticky-bottom : croissance async du contenu (images lazy, <details>,
+    // rendu différé) APRÈS le scrollBottom du batch — le scrollport ne
+    // change pas de taille, seuls ses enfants grandissent : on les
+    // observe un par un. Le MutationObserver maintient la liste des
+    // cibles sans instrumentation des points d'insertion/suppression.
+    this.stickRO = new ResizeObserver(() => {
+      // Vue ancrée : pas de suivi automatique (cf. hasMoreNewer).
+      if (this.stickBottom && !this.hasMoreNewer) this.scrollBottom();
+    });
+    new MutationObserver(() => this.syncStickTargets()).observe(this.eventsEl, {
+      childList: true,
+    });
+    this.syncStickTargets();
+
     // Scroll : chargement des pages anciennes via sentinel
     const observer = new IntersectionObserver((entries) => {
       if (entries[0].isIntersecting) void this.loadOlderPages();
@@ -1594,6 +2314,13 @@ export class ChatView {
 
     this.eventsEl.addEventListener("scroll", () => {
       this.updateBottomBtn();
+      // Le flag « stuck » suit la position AFFICHÉE : tout scroll qui
+      // finit en bas (manuel, scrollBottom, compensation de trim/prepend
+      // qui préserve le bas) re-sticke ; tout scroll qui n'y finit pas
+      // (remontée volontaire, saut de recherche) décolle. Les événements
+      // scroll sont dispatchés après layout → la géométrie lue ici est
+      // déjà la position finale du geste.
+      this.stickBottom = this.nearBottom();
       // Pagination avant (vue ancrée) : le fond de la fenêtre est atteint
       // et du contenu plus récent existe → charger la page suivante.
       if (this.hasMoreNewer && this.nearBottom()) void this.loadNewerPage();
@@ -1604,16 +2331,37 @@ export class ChatView {
     };
     // Clic droit sur une sélection du fil → menu « Copier » (le handler
     // global de main.ts avale le contextmenu hors sélection — sans ça le
-    // texte de la discussion n'était pas copiable). Sans sélection on ne
-    // fait rien : le preventDefault global garde son rôle.
+    // texte de la discussion n'était pas copiable). Android : appui long
+    // sur un message = contextmenu — avec sélection les actions de
+    // message s'ajoutent à « Copier », sans sélection elles les remplacent
+    // (S4 — les boutons survol .pin-tag/.msg-tts sont masqués).
     this.eventsEl.addEventListener("contextmenu", (e) => {
+      const msgEl = (e.target as HTMLElement).closest<HTMLElement>(".ev.msg");
       const sel = getSelection();
-      if (!sel || sel.isCollapsed || !this.eventsEl.contains(sel.anchorNode)) return;
-      const txt = sel.toString();
-      if (!txt.trim()) return;
-      e.preventDefault();
-      e.stopPropagation();
-      this.openSelCtx(e.clientX, e.clientY, txt);
+      const txt =
+        sel && !sel.isCollapsed && this.eventsEl.contains(sel.anchorNode)
+          ? sel.toString()
+          : "";
+      if (txt.trim()) {
+        e.preventDefault();
+        e.stopPropagation();
+        this.openSelCtx(e.clientX, e.clientY, txt, msgEl ?? undefined);
+        return;
+      }
+      // Lien fichier du fil → menu « copier le chemin » (avant la branche
+      // Android : l'appui long dessus ouvre le même menu).
+      const flink = (e.target as HTMLElement).closest<HTMLElement>(".flink");
+      if (flink?.dataset.path) {
+        e.preventDefault();
+        e.stopPropagation();
+        this.openFileLinkCtx(e.clientX, e.clientY, flink.dataset.path);
+        return;
+      }
+      if (isAndroid() && msgEl) {
+        e.preventDefault();
+        e.stopPropagation();
+        openMsgCtx(e.clientX, e.clientY, msgEl);
+      }
     });
     // Fermeture du menu « Copier » : clic ailleurs / Échap / scroll du
     // fil — même contrat que #fctx/#sctx (un clic DANS le menu ne doit
@@ -1635,7 +2383,15 @@ export class ChatView {
       },
       true,
     );
+    // Placeholder image distante (réglage « au clic », N6) : l'<img> n'est
+    // insérée qu'au geste — jamais de requête au simple affichage.
+    this.eventsEl.addEventListener("click", (e) => {
+      if (expandImgPh(e.target as HTMLElement)) e.preventDefault();
+    });
     // Boot : écran d'accueil avant la première réponse de list_sessions.
     this.updateEmptyState();
+    // Prefetch des queues des sessions actives (#419) — intervalle
+    // réglable (ac-prefetch-ms, 0 = off), relu à chaque tick.
+    this.prefetch.start();
   }
 }

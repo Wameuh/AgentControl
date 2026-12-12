@@ -14,6 +14,7 @@
 
 import { t } from "../i18n";
 import { $, esc } from "./dom";
+import { perfProbes } from "./probe";
 
 type Pending = {
   resolve: (v: unknown) => void;
@@ -38,8 +39,24 @@ const DEDUP_METHODS = new Set([
   "list_native_sessions", "get_blob", "read_file", "download_path",
   "daemon_log_tail", "list_components", "component_info",
   "component_logs", "component_catalog", "component_query",
-  "forge_list", "pr_list", "pr_sync", "backlog_metrics", "subscribe",
+  "component_choices",
+  "forge_list", "pr_list", "pr_list_page", "pr_sync", "backlog_metrics",
+  "usage_stats", "list_sessions_page", "session_catalogs",
+  "subscribe",
 ]);
+
+/** Vrai si l'erreur signifie « le démon ne connaît pas cette variante »
+ *  — et SEULEMENT ça (#421) : « response too large: <method>… »
+ *  contient le nom de la méthode mais relève du cap de frame, pas
+ *  d'un parse — replier dessus basculait en liste non paginée, frame
+ *  géante rejetée à chaque poll. */
+function isUnknownVariant(msg: string): boolean {
+  return (
+    msg.includes("unknown variant") ||
+    msg.includes("unrecognized") ||
+    msg.includes("malformed response")
+  );
+}
 
 class WsClient {
   private ws: WebSocket | null = null;
@@ -229,7 +246,7 @@ class WsClient {
     if (ws !== this.ws) return;
     this.ws = null;
     this.failAll(new Error(t("conn_offline")));
-    this.emit("conn-dead", { conn: WEB_CONN, why: "websocket fermée" });
+    this.emit("conn-dead", { conn: WEB_CONN, why: "websocket closed" });
     void this.reverifyToken();
   }
 
@@ -262,7 +279,7 @@ class WsClient {
         // Même télémétrie que la fusion Tauri : silent_ms prouve le
         // transport vivant (trafic entrant récent) → le watchdog
         // distingue lenteur démon et blackhole.
-        const isTimeout = e instanceof Error && e.message === "timeout démon";
+        const isTimeout = e instanceof Error && e.message === "daemon timeout";
         return {
           [WEB_CONN]: {
             error: isTimeout ? "timeout" : String(e),
@@ -277,14 +294,148 @@ class WsClient {
     }
     if ((method === "list_sessions" || method === "pr_list") && conn === undefined) {
       try {
-        const arr = await this.callInner<Record<string, unknown>[]>(method, p);
+        // Les deux listes passent par leurs variantes paginées : les
+        // réponses non paginées dépassaient le cap de frame protocole
+        // (64 Kio, #415 — avant : pr_list 1,9 Mo #367, list_sessions
+        // ~350 Kio+ selon le nombre de sessions) ; repli automatique
+        // sur les variantes unitaires pour les vieux démons.
+        const arr =
+          method === "pr_list"
+            ? await this.prListAll(p)
+            : method === "list_sessions"
+              ? await this.listSessionsAll(p)
+              : await this.callInner<Record<string, unknown>[]>(method, p);
         return arr.map((x) => ({ ...x, conn: WEB_CONN })) as T;
       } catch (e) {
         console.error(`[ws] ${method}:`, e);
         return [{ conn: WEB_CONN, conn_error: true }] as T;
       }
     }
+    if (method === "session_info") {
+      // proto≥2 : meta élidé de ses catalogues (#421) —
+      // session_catalogs les fusionne avant retour.
+      const v = await this.callInner<Record<string, unknown>>(method, p);
+      return (await this.mergeSessionCatalogs(v, p)) as T;
+    }
     return this.callInner<T>(method, p);
+  }
+
+  /** Fusionne `session_catalogs` dans `meta` d'une réponse
+   *  `session_info` marquée `catalogs_split` (#421) — transparent
+   *  pour les appelants (sélecteurs, slash-commands). Sans marqueur
+   *  (vieux démon) ou en échec : meta inchangée. */
+  private async mergeSessionCatalogs(
+    v: Record<string, unknown>,
+    params: Record<string, unknown>,
+  ): Promise<Record<string, unknown>> {
+    if (v?.catalogs_split !== true) return v;
+    const session = params.session;
+    if (typeof session !== "string" || !session) return v;
+    try {
+      const cat = await this.callInner<Record<string, unknown>>(
+        "session_catalogs", { session });
+      const meta = v.meta as Record<string, unknown> | undefined;
+      if (meta && cat && typeof cat === "object") {
+        for (const k of [
+          "available_commands", "config_options",
+          "available_models", "advisor_models",
+        ]) {
+          if (k in cat) meta[k] = cat[k];
+        }
+      }
+    } catch {
+      // Endpoint absent/injoignable : meta garde ses [] — dégradé.
+    }
+    return v;
+  }
+
+  /** `pr_list` paginé via `pr_list_page` — même contrat que le bridge
+   *  Tauri : pages bornées (~48 Kio côté démon), `next_offset` null =
+   *  fin ; repli sur `pr_list` (réponse unique) si le démon est trop
+   *  vieux (`parse: unknown variant`). */
+  private async prListAll(
+    params: Record<string, unknown>,
+  ): Promise<Record<string, unknown>[]> {
+    const all: Record<string, unknown>[] = [];
+    let offset = 0;
+    for (let i = 0; i < 40; i++) {
+      let v: {
+        prs?: Record<string, unknown>[];
+        next_offset?: number | null;
+      };
+      try {
+        v = await this.callInner("pr_list_page", {
+          ...params,
+          limit: 50,
+          offset,
+        });
+      } catch (e) {
+        const msg = e instanceof Error ? e.message : String(e);
+        // Repli UNIQUEMENT sur « variante inconnue » (#421) :
+        // « response too large: pr_list_page… » contient le nom de la
+        // méthode mais relève du cap de frame — replier dessus
+        // basculait en pr_list non paginé, frame géante rejetée à
+        // chaque poll.
+        if (isUnknownVariant(msg)) {
+          return this.callInner<Record<string, unknown>[]>("pr_list", params);
+        }
+        throw e;
+      }
+      const prs = v.prs;
+      if (!Array.isArray(prs)) throw new Error("pr_list_page: malformed response");
+      all.push(...prs);
+      const next = v.next_offset;
+      if (typeof next === "number" && next > offset) {
+        offset = next;
+      } else {
+        return all;
+      }
+    }
+    console.warn("[ws] pr_list: borne de pages atteinte — liste tronquée");
+    return all;
+  }
+
+  /** `list_sessions` paginé via `list_sessions_page` — même motif que
+   *  prListAll : les SessionMeta (commandes, options, modèles) sont
+   *  lourdes et la réponse unique dépassait le cap de frame (#415).
+   *  Repli `list_sessions` pour les vieux démons. */
+  private async listSessionsAll(
+    params: Record<string, unknown>,
+  ): Promise<Record<string, unknown>[]> {
+    const all: Record<string, unknown>[] = [];
+    let offset = 0;
+    for (let i = 0; i < 40; i++) {
+      let v: {
+        sessions?: Record<string, unknown>[];
+        next_offset?: number | null;
+      };
+      try {
+        v = await this.callInner("list_sessions_page", {
+          ...params,
+          limit: 25,
+          offset,
+        });
+      } catch (e) {
+        const msg = e instanceof Error ? e.message : String(e);
+        if (isUnknownVariant(msg)) {
+          return this.callInner<Record<string, unknown>[]>("list_sessions", params);
+        }
+        throw e;
+      }
+      const sessions = v.sessions;
+      if (!Array.isArray(sessions)) {
+        throw new Error("list_sessions_page: malformed response");
+      }
+      all.push(...sessions);
+      const next = v.next_offset;
+      if (typeof next === "number" && next > offset) {
+        offset = next;
+      } else {
+        return all;
+      }
+    }
+    console.warn("[ws] list_sessions: borne de pages atteinte — liste tronquée");
+    return all;
   }
 
   private async callInner<T>(method: string, params: Record<string, unknown>): Promise<T> {
@@ -315,7 +466,7 @@ class WsClient {
     const p = new Promise<T>((resolve, reject) => {
       const timer = setTimeout(() => {
         this.pending.delete(id);
-        reject(new Error("timeout démon"));
+        reject(new Error("daemon timeout"));
       }, CALL_TIMEOUT);
       this.pending.set(id, {
         resolve: resolve as (v: unknown) => void,
@@ -332,12 +483,24 @@ class WsClient {
     const data = typeof m.data === "string" ? m.data : "";
     this.rxTotal += data.length;
     this.lastRxAt = Date.now();
+    // Sonde télémétrie (#297) : octets + coût du JSON.parse par message.
+    const probe = perfProbes.wsMsg;
+    const t0 = probe ? performance.now() : 0;
     let v: Record<string, unknown>;
     try {
       v = JSON.parse(data);
     } catch {
       return;
     }
+    // Frame au-dessus du cap protocole (64 Kio, #415) : le démon
+    // n'en émet plus — sa présence signale un vieux démon ou un push
+    // non borné ; le warn nomme le genre sans re-parser.
+    if (data.length > 64 * 1024) {
+      console.warn(
+        `[ws] giant frame ${data.length} B — push=${String(v.push ?? "?")}`,
+      );
+    }
+    probe?.(data.length, performance.now() - t0);
     if (v.push) {
       // Push démon → nom d'event Tauri équivalent (le payload conserve
       // la forme brute : {session, event} / {term, data} / {term, code}
@@ -351,7 +514,9 @@ class WsClient {
               ? "term-exit"
               : v.push === "dir_changed"
                 ? "dir-changed"
-                : null;
+                : v.push === "auth_event"
+                  ? "auth-event"
+                  : null;
       if (ev) this.emit(ev, v);
       return;
     }

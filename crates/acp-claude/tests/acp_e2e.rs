@@ -1,0 +1,2330 @@
+//! Tests d'intégration acp-claude : le binary tourne contre un faux
+//! `claude` (tests/fake_claude.py, scenario JSON) via ACPD_CLAUDE_BIN.
+//! Couvre handshake, prompt streaming, tools, permissions, cancel,
+//! configOptions, usage/compact updates, session/load replay et
+//! races (permission en vol + prompt, stdin close, doublons).
+
+use serde_json::{json, Value};
+use std::io::Write;
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+use tokio::process::{Child, ChildStdin, Command};
+use tokio::sync::mpsc;
+
+const FAKE: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fake_claude.py");
+
+struct Client {
+    _child: Child,
+    stdin: ChildStdin,
+    rx: mpsc::Receiver<Value>,
+    notes: Arc<Mutex<Vec<Value>>>,
+    next_id: u64,
+}
+
+async fn start(scenario: Value) -> (Client, tempfile::TempDir) {
+    let dir = tempfile::tempdir().unwrap();
+    let scen = dir.path().join("scenario.json");
+    std::fs::write(&scen, scenario.to_string()).unwrap();
+    let bin = env!("CARGO_BIN_EXE_acp-claude");
+    let mut cmd = Command::new(bin);
+    cmd.env("ACPD_CLAUDE_BIN", FAKE)
+        .env("FAKE_SCENARIO", &scen)
+        .env("FAKE_PIDFILE", dir.path().join("fake.pid"))
+        .env("FAKE_DUMP", dir.path().join("dump.jsonl"))
+        .env("HOME", dir.path())
+        .env("PATH", std::env::var("PATH").unwrap_or_default());
+    // "_env": {"ACPD_*": "…"} — timings du fallback/watchdog par test.
+    if let Some(env) = scenario.get("_env").and_then(Value::as_object) {
+        for (k, v) in env {
+            if let Some(vs) = v.as_str() {
+                cmd.env(k, vs);
+            }
+        }
+    }
+    let mut child = cmd
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::null())
+        .spawn()
+        .expect("spawn acp-claude");
+    let stdin = child.stdin.take().unwrap();
+    let stdout = child.stdout.take().unwrap();
+    let (tx, rx) = mpsc::channel(256);
+    tokio::spawn(async move {
+        let mut lines = BufReader::new(stdout).lines();
+        while let Ok(Some(l)) = lines.next_line().await {
+            if let Ok(v) = serde_json::from_str::<Value>(l.trim()) {
+                let _ = tx.send(v).await;
+            }
+        }
+    });
+    (
+        Client {
+            _child: child,
+            stdin,
+            rx,
+            notes: Arc::new(Mutex::new(Vec::new())),
+            next_id: 1,
+        },
+        dir,
+    )
+}
+
+impl Client {
+    async fn send(&mut self, msg: Value) {
+        let mut l = msg.to_string();
+        l.push('\n');
+        self.stdin.write_all(l.as_bytes()).await.unwrap();
+        self.stdin.flush().await.unwrap();
+    }
+
+    async fn call(&mut self, method: &str, params: Value) -> Value {
+        match self.call_res(method, params).await {
+            Ok(v) => v,
+            Err(e) => panic!("RPC {method} error: {e}"),
+        }
+    }
+
+    /// call() qui rend l'erreur RPC au lieu de paniquer.
+    async fn call_res(&mut self, method: &str, params: Value) -> Result<Value, Value> {
+        let id = self.next_id;
+        self.next_id += 1;
+        self.send(json!({"jsonrpc":"2.0","id":id,"method":method,"params":params}))
+            .await;
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(30);
+        loop {
+            let v = self.recv(deadline).await;
+            if v.get("id") == Some(&json!(id)) {
+                return if let Some(e) = v.get("error") {
+                    Err(e.clone())
+                } else {
+                    Ok(v.get("result").cloned().unwrap_or(Value::Null))
+                };
+            }
+        }
+    }
+
+    async fn notify(&mut self, method: &str, params: Value) {
+        self.send(json!({"jsonrpc":"2.0","method":method,"params":params}))
+            .await;
+    }
+
+    /// Répond à une requête agent→client (permission, elicitation…).
+    async fn respond_to(&mut self, req_id: &Value, result: Value) {
+        self.send(json!({"jsonrpc":"2.0","id":req_id,"result":result}))
+            .await;
+    }
+
+    async fn recv(&mut self, deadline: tokio::time::Instant) -> Value {
+        let left = deadline.saturating_duration_since(tokio::time::Instant::now());
+        match tokio::time::timeout(left.max(Duration::from_millis(1)), self.rx.recv()).await {
+            Ok(Some(v)) => {
+                // collecte les notifications pour assertions
+                if v.get("method").is_some() {
+                    self.notes.lock().unwrap().push(v.clone());
+                }
+                v
+            }
+            _ => panic!("timeout waiting acp message"),
+        }
+    }
+
+    /// Attend une notification session/update du `sessionUpdate` donné.
+    async fn wait_update(&mut self, kind: &str) -> Value {
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(30);
+        loop {
+            // d'abord le backlog collecté
+            let found = self
+                .notes
+                .lock()
+                .unwrap()
+                .iter()
+                .find_map(|n| update_of(n, kind).cloned());
+            if let Some(u) = found {
+                return u;
+            }
+            let v = self.recv(deadline).await;
+            if v.get("method") == Some(&json!("session/update")) {
+                if let Some(u) = update_of(&v, kind) {
+                    return u.clone();
+                }
+            }
+        }
+    }
+
+    /// wait_update restreint aux notes reçues APRÈS `seen` (index dans
+    /// `notes`) et filtrées par `pred` — pour les enchaînements
+    /// d'annonces config_option_update.
+    async fn wait_update_scan(
+        &mut self,
+        kind: &str,
+        seen: usize,
+        pred: impl Fn(&Value) -> bool,
+    ) -> Value {
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(30);
+        loop {
+            {
+                let notes = self.notes.lock().unwrap();
+                for n in notes.iter().skip(seen) {
+                    if let Some(u) = update_of(n, kind) {
+                        if pred(u) {
+                            return u.clone();
+                        }
+                    }
+                }
+            }
+            let _ = self.recv(deadline).await;
+        }
+    }
+}
+
+fn update_of<'a>(n: &'a Value, kind: &str) -> Option<&'a Value> {
+    let u = n.pointer("/params/update")?;
+    if u.get("sessionUpdate").and_then(Value::as_str) == Some(kind) {
+        Some(u)
+    } else {
+        None
+    }
+}
+
+fn init_scenario(turns: Value) -> Value {
+    json!({
+        "init": {
+            "commands": [
+                {"name": "compact", "description": "Compact conversation", "argumentHint": ""},
+                {"name": "review", "description": "Review", "argumentHint": ""}
+            ],
+            "models": [
+                {"value": "default", "displayName": "Default", "resolvedModel": "claude-opus-9"},
+                {"value": "haiku", "displayName": "Haiku", "resolvedModel": "claude-haiku-9"}
+            ]
+        },
+        "turns": turns,
+    })
+}
+
+async fn handshake(c: &mut Client) -> Value {
+    c.call(
+        "initialize",
+        json!({"protocolVersion":1,"clientCapabilities":{}}),
+    )
+    .await;
+    c.call(
+        "session/new",
+        json!({"cwd":"/tmp","mcpServers":[],"capabilities":{"compaction":{}}}),
+    )
+    .await
+}
+
+// ---------------------------------------------------------------------------
+
+#[tokio::test]
+async fn handshake_exposes_modes_models_config() {
+    let (mut c, _d) = start(init_scenario(json!([]))).await;
+    let r = handshake(&mut c).await;
+    assert!(r["sessionId"].as_str().unwrap().len() > 8);
+    assert_eq!(r["modes"]["currentModeId"], "default");
+    let modes: Vec<&str> = r["modes"]["availableModes"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|m| m["id"].as_str())
+        .collect();
+    for m in ["default", "acceptEdits", "plan", "bypassPermissions"] {
+        assert!(modes.contains(&m), "missing mode {m}");
+    }
+    assert_eq!(r["models"]["currentModelId"], "default");
+    let opts = r["configOptions"].as_array().unwrap();
+    assert!(opts.iter().any(|o| o["id"] == "mode"));
+    assert!(opts.iter().any(|o| o["id"] == "model"));
+    // available_commands_update avec compact annoncé.
+    let cmds = c.wait_update("available_commands_update").await;
+    let names: Vec<&str> = cmds["availableCommands"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|x| x["name"].as_str())
+        .collect();
+    assert!(names.contains(&"compact"), "compact non annoncé: {names:?}");
+}
+
+#[tokio::test]
+async fn prompt_streams_chunks_tools_usage() {
+    let turn = json!([
+        {"type":"stream_event","event":{"type":"content_block_delta","delta":{"type":"text_delta","text":"Hello"}}},
+        {"type":"stream_event","event":{"type":"content_block_delta","delta":{"type":"thinking_delta","thinking":"hmm"}}},
+        {"type":"assistant","message":{"role":"assistant","content":[
+            {"type":"tool_use","id":"toolu_1","name":"Bash","input":{"command":"ls"}}
+        ],"usage":{"input_tokens":100,"output_tokens":10,"cache_read_input_tokens":50,"cache_creation_input_tokens":0}}},
+        {"type":"user","message":{"role":"user","content":[
+            {"type":"tool_result","tool_use_id":"toolu_1","content":[{"type":"text","text":"file.txt"}]}
+        ]}},
+        {"type":"assistant","message":{"role":"assistant","content":[
+            {"type":"text","text":"done"}
+        ],"usage":{"input_tokens":200,"output_tokens":20,"cache_read_input_tokens":50,"cache_creation_input_tokens":0}}},
+        {"type":"result","subtype":"success","is_error":false,"stop_reason":"end_turn",
+         "usage":{"input_tokens":200,"output_tokens":20,"cache_read_input_tokens":50,"cache_creation_input_tokens":0},
+         "total_cost_usd":0.01,
+         "modelUsage":{"claude":{"contextWindow":200000,"costUSD":0.01}}}
+    ]);
+    let mut scen = init_scenario(json!([turn]));
+    scen["default_turn"] = json!([]);
+    let (mut c, _d) = start(scen).await;
+    let r = handshake(&mut c).await;
+    let sid = r["sessionId"].as_str().unwrap().to_string();
+
+    // prompt : on lit les updates jusqu'à la réponse.
+    let id = c.next_id;
+    c.next_id += 1;
+    c.send(
+        json!({"jsonrpc":"2.0","id":id,"method":"session/prompt","params":{
+        "sessionId":sid,"prompt":[{"type":"text","text":"hi"}]}}),
+    )
+    .await;
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(30);
+    let mut resp = None;
+    let mut saw_chunk = false;
+    let mut saw_tool = false;
+    let mut saw_tool_upd = false;
+    let mut saw_usage = false;
+    while resp.is_none() {
+        let v = c.recv(deadline).await;
+        if v.get("id") == Some(&json!(id)) {
+            resp = Some(v);
+            continue;
+        }
+        if let Some(u) = v.pointer("/params/update") {
+            match u["sessionUpdate"].as_str().unwrap_or("") {
+                "agent_message_chunk" => saw_chunk = true,
+                "tool_call" => {
+                    saw_tool = true;
+                    assert_eq!(u["toolCallId"], "toolu_1");
+                    assert_eq!(u["title"], "$ ls");
+                }
+                "tool_call_update" => {
+                    saw_tool_upd = true;
+                    assert_eq!(u["status"], "completed");
+                }
+                "usage_update" => {
+                    saw_usage = true;
+                    assert!(u["used"].as_u64().unwrap() > 0);
+                    assert_eq!(u["size"], 200000);
+                    assert_eq!(u["cost"]["currency"], "USD");
+                }
+                _ => {}
+            }
+        }
+    }
+    let resp = resp.unwrap();
+    assert_eq!(resp["result"]["stopReason"], "end_turn");
+    assert!(saw_chunk && saw_tool && saw_tool_upd && saw_usage);
+}
+
+#[tokio::test]
+async fn permission_roundtrip() {
+    // Le tour : tool_use → control_request can_use_tool → (attend la
+    // réponse ACP) → tool_result + result.
+    let turn = json!([
+        {"type":"assistant","message":{"role":"assistant","content":[
+            {"type":"tool_use","id":"toolu_p","name":"Write","input":{"file_path":"/tmp/x","content":"hi"}}
+        ]}},
+        {"type":"control_request","request_id":"req_77","request":{
+            "subtype":"can_use_tool","tool_name":"Write",
+            "input":{"file_path":"/tmp/x","content":"hi"},
+            "tool_use_id":"toolu_p"}},
+        {"_perm_wait":"req_77"},
+        {"type":"user","message":{"role":"user","content":[
+            {"type":"tool_result","tool_use_id":"toolu_p","is_error":false,"content":[{"type":"text","text":"ok"}]}
+        ]}},
+        {"type":"result","subtype":"success","is_error":false,"stop_reason":"end_turn",
+         "usage":{"input_tokens":1,"output_tokens":1},"total_cost_usd":0.0}
+    ]);
+    let mut scen = init_scenario(json!([turn]));
+    scen["default_turn"] = json!([]);
+    let (mut c, _d) = start(scen).await;
+    let r = handshake(&mut c).await;
+    let sid = r["sessionId"].as_str().unwrap().to_string();
+
+    let id = c.next_id;
+    c.next_id += 1;
+    c.send(
+        json!({"jsonrpc":"2.0","id":id,"method":"session/prompt","params":{
+        "sessionId":sid,"prompt":[{"type":"text","text":"write"}]}}),
+    )
+    .await;
+    // La permission arrive comme requête (avec id) — on la trouve en
+    // lisant les messages.
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(30);
+    let mut perm_id = None;
+    while perm_id.is_none() {
+        let v = c.recv(deadline).await;
+        if v.get("method") == Some(&json!("session/request_permission")) {
+            perm_id = v.get("id").cloned();
+            // Vérifie le toolCall mappé.
+            let tc = &v["params"]["toolCall"];
+            assert_eq!(tc["toolCallId"], "toolu_p");
+            assert_eq!(tc["kind"], "edit");
+            assert!(tc["rawInput"]["file_path"] == "/tmp/x");
+        }
+    }
+    c.respond_to(
+        &perm_id.unwrap(),
+        json!({"outcome":{"outcome":"selected","optionId":"allow"}}),
+    )
+    .await;
+    // Le prompt doit se résoudre end_turn.
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(30);
+    loop {
+        let v = c.recv(deadline).await;
+        if v.get("id") == Some(&json!(id)) {
+            assert_eq!(v["result"]["stopReason"], "end_turn");
+            break;
+        }
+    }
+}
+
+#[tokio::test]
+async fn ask_user_question_elicitation_roundtrip() {
+    // AskUserQuestion → elicitation/create (form) ; la réponse accept
+    // est repliée en updatedInput.answers pour le control_response.
+    let input = json!({"questions": [
+        {"header":"Projet","question":"Type ?","multiSelect":false,
+         "options":[{"label":"Mobile","description":"app"},{"label":"API"}]},
+        {"header":"Fonctions","question":"Lesquelles ?","multiSelect":true,
+         "options":[{"label":"Auth"},{"label":"Dashboard"}]}
+    ]});
+    let turn = json!([
+        {"type":"assistant","message":{"role":"assistant","content":[
+            {"type":"tool_use","id":"toolu_q","name":"AskUserQuestion","input":input}
+        ]}},
+        {"type":"control_request","request_id":"req_q","request":{
+            "subtype":"can_use_tool","tool_name":"AskUserQuestion",
+            "input":input,"tool_use_id":"toolu_q"}},
+        {"_perm_wait":"req_q"},
+        {"type":"user","message":{"role":"user","content":[
+            {"type":"tool_result","tool_use_id":"toolu_q","is_error":false,"content":[{"type":"text","text":"ok"}]}
+        ]}},
+        {"type":"result","subtype":"success","is_error":false,"stop_reason":"end_turn",
+         "usage":{"input_tokens":1,"output_tokens":1},"total_cost_usd":0.0}
+    ]);
+    let mut scen = init_scenario(json!([turn]));
+    scen["default_turn"] = json!([]);
+    let (mut c, _d) = start(scen).await;
+    let r = handshake(&mut c).await;
+    let sid = r["sessionId"].as_str().unwrap().to_string();
+
+    let id = c.next_id;
+    c.next_id += 1;
+    c.send(
+        json!({"jsonrpc":"2.0","id":id,"method":"session/prompt","params":{
+        "sessionId":sid,"prompt":[{"type":"text","text":"plan"}]}}),
+    )
+    .await;
+    // L'elicitation arrive comme requête agent→client.
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(30);
+    let mut elicit_id = None;
+    while elicit_id.is_none() {
+        let v = c.recv(deadline).await;
+        if v.get("method") == Some(&json!("elicitation/create")) {
+            elicit_id = v.get("id").cloned();
+            let p = &v["params"];
+            assert_eq!(p["mode"], "form");
+            assert_eq!(p["sessionId"], sid);
+            let props = &p["requestedSchema"]["properties"];
+            assert!(props["question_0"]["oneOf"].is_array());
+            assert!(props["question_1"]["items"]["anyOf"].is_array());
+            assert!(props["question_0_custom"].is_object());
+        }
+    }
+    // Réponse formulaire : choix unique + multi + texte libre.
+    c.respond_to(
+        &elicit_id.unwrap(),
+        json!({"action":"accept","content":{
+            "question_0":"API",
+            "question_1":["Auth","Dashboard"],
+            "question_1_custom":"Redis, not Memcached"
+        }}),
+    )
+    .await;
+    // Le prompt se résout ; le control_response allow a porté les answers.
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(30);
+    loop {
+        let v = c.recv(deadline).await;
+        if v.get("id") == Some(&json!(id)) {
+            assert_eq!(v["result"]["stopReason"], "end_turn");
+            break;
+        }
+    }
+}
+
+#[tokio::test]
+async fn cancel_mid_turn() {
+    let turn = json!([
+        {"type":"assistant","message":{"role":"assistant","content":[{"type":"text","text":"working"}]}},
+        {"_sleep":0.3},
+        {"type":"result","subtype":"success","is_error":false,"stop_reason":"cancelled",
+         "usage":{"input_tokens":1,"output_tokens":1},"total_cost_usd":0.0}
+    ]);
+    let mut scen = init_scenario(json!([turn]));
+    scen["default_turn"] = json!([]);
+    scen["on_interrupt"] = json!([
+        {"type":"result","subtype":"success","is_error":false,"stop_reason":"cancelled",
+         "usage":{"input_tokens":1,"output_tokens":1},"total_cost_usd":0.0}
+    ]);
+    let (mut c, _d) = start(scen).await;
+    let r = handshake(&mut c).await;
+    let sid = r["sessionId"].as_str().unwrap().to_string();
+
+    let id = c.next_id;
+    c.next_id += 1;
+    c.send(
+        json!({"jsonrpc":"2.0","id":id,"method":"session/prompt","params":{
+        "sessionId":sid,"prompt":[{"type":"text","text":"long"}]}}),
+    )
+    .await;
+    // laisse le tour démarrer puis cancel.
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    c.notify("session/cancel", json!({"sessionId":sid})).await;
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(30);
+    loop {
+        let v = c.recv(deadline).await;
+        if v.get("id") == Some(&json!(id)) {
+            assert_eq!(v["result"]["stopReason"], "cancelled");
+            break;
+        }
+    }
+}
+
+/// Résultat post-interrupt réel (claude 2.1.x) : terminal_reason
+/// aborted_* mais subtype/is_error peuvent annoncer une erreur —
+/// error_during_execution + is_error=true quand l'interrupt tombe
+/// pendant le thinking (#424). Jamais compté en échec.
+#[tokio::test]
+async fn cancel_mid_turn_error_result_is_cancelled() {
+    let aborted_result = json!({
+        "type":"result","subtype":"error_during_execution","is_error":true,
+        "terminal_reason":"aborted_streaming","stop_reason":null,
+        "errors":["[ede_diagnostic] result_type=user last_content_type=n/a stop_reason=null"],
+        "usage":{"input_tokens":1,"output_tokens":1},"total_cost_usd":0.0
+    });
+    let turn = json!([
+        {"type":"assistant","message":{"role":"assistant","content":[{"type":"text","text":"working"}]}},
+        {"_sleep":0.3},
+        aborted_result.clone()
+    ]);
+    let mut scen = init_scenario(json!([turn]));
+    scen["default_turn"] = json!([]);
+    scen["on_interrupt"] = json!([aborted_result]);
+    let (mut c, _d) = start(scen).await;
+    let r = handshake(&mut c).await;
+    let sid = r["sessionId"].as_str().unwrap().to_string();
+
+    let id = c.next_id;
+    c.next_id += 1;
+    c.send(
+        json!({"jsonrpc":"2.0","id":id,"method":"session/prompt","params":{
+        "sessionId":sid,"prompt":[{"type":"text","text":"long"}]}}),
+    )
+    .await;
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    // Double stop : idempotent, le second interrupt est ignoré.
+    c.notify("session/cancel", json!({"sessionId":sid})).await;
+    c.notify("session/cancel", json!({"sessionId":sid})).await;
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(30);
+    loop {
+        let v = c.recv(deadline).await;
+        if v.get("id") == Some(&json!(id)) {
+            // Ok + stopReason cancelled — PAS une erreur JSON-RPC.
+            assert_eq!(v["result"]["stopReason"], "cancelled");
+            break;
+        }
+    }
+}
+
+/// Stop pendant une permission en attente : le deny interrupt dénonce
+/// le control_request, claude avorte le tour → aborted_tools soldé en
+/// cancelled, pas en échec.
+#[tokio::test]
+async fn cancel_during_permission_is_cancelled() {
+    let turn = json!([
+        {"type":"assistant","message":{"role":"assistant","content":[
+            {"type":"tool_use","id":"toolu_c","name":"Write","input":{"file_path":"/tmp/x","content":"hi"}}
+        ]}},
+        {"type":"control_request","request_id":"req_c","request":{
+            "subtype":"can_use_tool","tool_name":"Write",
+            "input":{"file_path":"/tmp/x","content":"hi"},
+            "tool_use_id":"toolu_c"}},
+        {"_perm_wait":"req_c"},
+        // Permission niée (interrupt) → claude avorte : result
+        // aborted_tools, is_error possible — fin normale.
+        {"type":"result","subtype":"error_during_execution","is_error":true,
+         "terminal_reason":"aborted_tools","stop_reason":null,
+         "usage":{"input_tokens":1,"output_tokens":1},"total_cost_usd":0.0}
+    ]);
+    let mut scen = init_scenario(json!([turn]));
+    scen["default_turn"] = json!([]);
+    let (mut c, _d) = start(scen).await;
+    let r = handshake(&mut c).await;
+    let sid = r["sessionId"].as_str().unwrap().to_string();
+
+    let id = c.next_id;
+    c.next_id += 1;
+    c.send(
+        json!({"jsonrpc":"2.0","id":id,"method":"session/prompt","params":{
+        "sessionId":sid,"prompt":[{"type":"text","text":"write"}]}}),
+    )
+    .await;
+    // La permission arrive — on NE répond PAS, on stoppe à la place.
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(30);
+    loop {
+        let v = c.recv(deadline).await;
+        if v.get("method") == Some(&json!("session/request_permission")) {
+            break;
+        }
+    }
+    c.notify("session/cancel", json!({"sessionId":sid})).await;
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(30);
+    loop {
+        let v = c.recv(deadline).await;
+        if v.get("id") == Some(&json!(id)) {
+            assert_eq!(v["result"]["stopReason"], "cancelled");
+            break;
+        }
+    }
+}
+
+/// Un vrai échec (terminal_reason api_error, pas aborted) reste une
+/// erreur — le garde-fou abort n'avale pas les erreurs réelles.
+#[tokio::test]
+async fn api_error_result_still_fails() {
+    let turn = json!([
+        {"type":"result","subtype":"success","is_error":true,
+         "terminal_reason":"api_error","stop_reason":"stop_sequence",
+         "errors":["Failed to authenticate: OAuth session expired"],
+         "usage":{"input_tokens":1,"output_tokens":1},"total_cost_usd":0.0}
+    ]);
+    let mut scen = init_scenario(json!([turn]));
+    scen["default_turn"] = json!([]);
+    let (mut c, _d) = start(scen).await;
+    let r = handshake(&mut c).await;
+    let sid = r["sessionId"].as_str().unwrap().to_string();
+
+    let res = c
+        .call_res(
+            "session/prompt",
+            json!({"sessionId":sid,"prompt":[{"type":"text","text":"hi"}]}),
+        )
+        .await;
+    let err = res.expect_err("api error must surface as RPC error");
+    assert!(err["message"]
+        .as_str()
+        .unwrap()
+        .contains("Failed to authenticate"));
+}
+
+#[tokio::test]
+async fn config_mode_model_via_config_option() {
+    let (mut c, _d) = start(init_scenario(json!([]))).await;
+    let r = handshake(&mut c).await;
+    let sid = r["sessionId"].as_str().unwrap().to_string();
+    // set_mode legacy
+    let m = c
+        .call("session/set_mode", json!({"sessionId":sid,"modeId":"plan"}))
+        .await;
+    assert_eq!(m, json!({}));
+    // set_model legacy
+    c.call(
+        "session/set_model",
+        json!({"sessionId":sid,"modelId":"haiku"}),
+    )
+    .await;
+    // set_config_option mode/model
+    c.call(
+        "session/set_config_option",
+        json!({"sessionId":sid,"configId":"mode","value":"acceptEdits"}),
+    )
+    .await;
+    c.call(
+        "session/set_config_option",
+        json!({"sessionId":sid,"configId":"model","value":"default"}),
+    )
+    .await;
+    // current_mode_update pour plan puis acceptEdits.
+    let u = c.wait_update("current_mode_update").await;
+    // (le premier set_mode a déjà émis plan — on vérifie juste qu'une
+    // announcement est arrivée)
+    assert!(u["currentModeId"].is_string());
+}
+
+#[tokio::test]
+async fn compact_manual_full_loop() {
+    let turn = json!([
+        {"type":"system","subtype":"status","status":"compacting"},
+        {"type":"system","subtype":"compact_boundary","compact_metadata":{
+            "trigger":"manual","pre_tokens":50000,"post_tokens":8000,"duration_ms":100}},
+        {"type":"result","subtype":"success","is_error":false,"stop_reason":"end_turn",
+         "usage":{"input_tokens":8000,"output_tokens":10,"cache_read_input_tokens":0,"cache_creation_input_tokens":0},
+         "total_cost_usd":0.0,
+         "modelUsage":{"claude":{"contextWindow":200000,"costUSD":0.0}}}
+    ]);
+    let mut scen = init_scenario(json!([turn]));
+    scen["default_turn"] = json!([]);
+    let (mut c, _d) = start(scen).await;
+    let r = handshake(&mut c).await;
+    let sid = r["sessionId"].as_str().unwrap().to_string();
+    let id = c.next_id;
+    c.next_id += 1;
+    c.send(
+        json!({"jsonrpc":"2.0","id":id,"method":"session/prompt","params":{
+        "sessionId":sid,"prompt":[{"type":"text","text":"/compact"}]}}),
+    )
+    .await;
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(30);
+    let mut saw_compact = false;
+    let mut saw_usage_reduced = false;
+    loop {
+        let v = c.recv(deadline).await;
+        if let Some(u) = v.pointer("/params/update") {
+            match u["sessionUpdate"].as_str().unwrap_or("") {
+                "compaction_update" => {
+                    if u["status"] == "completed" {
+                        saw_compact = true;
+                    }
+                }
+                "usage_update" if u["used"].as_u64().unwrap_or(0) <= 8000 => {
+                    saw_usage_reduced = true;
+                }
+                _ => {}
+            }
+        }
+        if v.get("id") == Some(&json!(id)) {
+            assert_eq!(v["result"]["stopReason"], "end_turn");
+            break;
+        }
+    }
+    assert!(saw_compact, "compaction_update completed manquant");
+    assert!(saw_usage_reduced, "usage_update réduit manquant");
+}
+
+#[tokio::test]
+async fn usage_never_uses_turn_aggregate() {
+    // #410 : result.usage est un AGRÉGAT des appels du tour — la
+    // jauge ne doit refléter que le dernier snapshot par appel.
+    // Turn 1 : snapshots 60k → 62k, result annonce 500k (> size).
+    // Turn 2 : compact_boundary post=8k puis snapshot 9k, result 600k.
+    let asst = |used_in: u64, used_cr: u64, text: &str| {
+        json!({"type":"assistant","message":{"role":"assistant","content":[
+            {"type":"text","text":text}
+        ],"usage":{"input_tokens":used_in,"output_tokens":5,
+            "cache_read_input_tokens":used_cr,"cache_creation_input_tokens":0}}})
+    };
+    let turn1 = json!([
+        asst(1000, 59000, "a"),
+        asst(2000, 60000, "b"),
+        {"type":"result","subtype":"success","is_error":false,"stop_reason":"end_turn",
+         "usage":{"input_tokens":500000,"output_tokens":10,
+            "cache_read_input_tokens":0,"cache_creation_input_tokens":0},
+         "total_cost_usd":0.5,
+         "modelUsage":{"claude":{"contextWindow":200000,"costUSD":0.5}}}
+    ]);
+    let turn2 = json!([
+        {"type":"system","subtype":"compact_boundary","compact_metadata":{
+            "trigger":"auto","pre_tokens":62000,"post_tokens":8000,"duration_ms":10}},
+        asst(1000, 8000, "c"),
+        {"type":"result","subtype":"success","is_error":false,"stop_reason":"end_turn",
+         "usage":{"input_tokens":600000,"output_tokens":10,
+            "cache_read_input_tokens":0,"cache_creation_input_tokens":0},
+         "total_cost_usd":1.0,
+         "modelUsage":{"claude":{"contextWindow":200000,"costUSD":1.0}}}
+    ]);
+    let (mut c, _d) = start(init_scenario(json!([turn1, turn2]))).await;
+    let r = handshake(&mut c).await;
+    let sid = r["sessionId"].as_str().unwrap().to_string();
+
+    send_prompt(&mut c, &sid, "one").await;
+    send_prompt(&mut c, &sid, "two").await;
+
+    // Toutes les usage_update notées, dans l'ordre.
+    let useds: Vec<u64> = c
+        .notes
+        .lock()
+        .unwrap()
+        .iter()
+        .filter_map(|n| update_of(n, "usage_update"))
+        .filter_map(|u| u["used"].as_u64())
+        .collect();
+    assert!(!useds.is_empty(), "aucune usage_update");
+    // Jamais d'agrégat : rien au-dessus de la fenêtre, et les valeurs
+    // agrégées 500k/600k sont absentes par construction du filtre.
+    assert!(
+        useds.iter().all(|&u| u <= 200_000),
+        "used > contextWindow (agrégat ?) : {useds:?}"
+    );
+    // Le reset post-compaction (8k) a été émis…
+    assert!(useds.contains(&8000), "reset compact manquant: {useds:?}");
+    // …et la jauge finale = dernier snapshot du tour 2 (9k), pas
+    // l'agrégat 600k.
+    assert_eq!(*useds.last().unwrap(), 9000, "useds: {useds:?}");
+}
+
+#[tokio::test]
+async fn load_replays_transcript_in_order() {
+    let (mut c, dir) = start(init_scenario(json!([]))).await;
+    // Transcript factice dans le HOME isolé.
+    let proj = dir.path().join(".claude/projects/-tmp");
+    std::fs::create_dir_all(&proj).unwrap();
+    let sid = "sess-replay-1";
+    let mut f = std::fs::File::create(proj.join(format!("{sid}.jsonl"))).unwrap();
+    let entries = [
+        json!({"type":"user","sessionId":sid,"cwd":"/tmp","message":{"role":"user","content":[{"type":"text","text":"first question"}]}}),
+        json!({"type":"assistant","sessionId":sid,"message":{"role":"assistant","content":[{"type":"text","text":"first answer"}]}}),
+        json!({"type":"user","sessionId":sid,"message":{"role":"user","content":[{"type":"tool_result","tool_use_id":"t1","content":[{"type":"text","text":"res"}]}]}}),
+    ];
+    for e in &entries {
+        writeln!(f, "{e}").unwrap();
+    }
+    drop(f);
+
+    // Les updates de replay arrivent AVANT la réponse session/load.
+    let id = c.next_id;
+    c.next_id += 1;
+    c.send(
+        json!({"jsonrpc":"2.0","id":id,"method":"session/load","params":{
+        "sessionId":sid,"cwd":"/tmp","mcpServers":[]}}),
+    )
+    .await;
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(30);
+    let mut order = Vec::new();
+    loop {
+        let v = c.recv(deadline).await;
+        if v.get("id") == Some(&json!(id)) {
+            assert_eq!(v["result"]["sessionId"], sid);
+            break;
+        }
+        if let Some(u) = v.pointer("/params/update") {
+            order.push(u["sessionUpdate"].as_str().unwrap_or("").to_string());
+        }
+    }
+    // user_message_chunk puis agent_message_chunk puis tool_call_update.
+    let pos = |k: &str| order.iter().position(|x| x == k);
+    assert!(pos("user_message_chunk").is_some());
+    assert!(pos("agent_message_chunk").is_some());
+    assert!(pos("tool_call_update").is_some());
+    assert!(
+        pos("user_message_chunk").unwrap() < pos("agent_message_chunk").unwrap()
+            && pos("agent_message_chunk").unwrap() < pos("tool_call_update").unwrap(),
+        "ordre replay incorrect: {order:?}"
+    );
+    // load d'une session inexistante → erreur (fallback session/new côté démon).
+    let id2 = c.next_id;
+    c.next_id += 1;
+    c.send(
+        json!({"jsonrpc":"2.0","id":id2,"method":"session/load","params":{
+        "sessionId":"nope","cwd":"/tmp","mcpServers":[]}}),
+    )
+    .await;
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(30);
+    loop {
+        let v = c.recv(deadline).await;
+        if v.get("id") == Some(&json!(id2)) {
+            assert!(v.get("error").is_some());
+            break;
+        }
+    }
+}
+
+#[tokio::test]
+async fn session_list_and_rename() {
+    let (mut c, dir) = start(init_scenario(json!([]))).await;
+    // une session native factice
+    let proj = dir.path().join(".claude/projects/-tmp");
+    std::fs::create_dir_all(&proj).unwrap();
+    let mut f = std::fs::File::create(proj.join("native-9.jsonl")).unwrap();
+    writeln!(
+        f,
+        "{}",
+        json!({"type":"user","sessionId":"native-9","cwd":"/tmp","message":{"role":"user","content":[{"type":"text","text":"list me"}]}})
+    )
+    .unwrap();
+    drop(f);
+    let r = c.call("session/list", json!({})).await;
+    let sessions = r["sessions"].as_array().unwrap();
+    assert!(sessions.iter().any(|s| s["sessionId"] == "native-9"));
+    assert_eq!(sessions[0]["title"], "list me");
+    // rename best-effort
+    let rr = c
+        .call(
+            "session/rename",
+            json!({"sessionId":"native-9","title":"Mon titre"}),
+        )
+        .await;
+    assert_eq!(rr, json!({}));
+}
+
+#[tokio::test]
+async fn prompt_during_open_permission_is_queued() {
+    // Race : un 2e prompt arrive pendant qu'une permission est en vol —
+    // claude le met en file, on répond permission puis les deux
+    // results arrivent dans l'ordre.
+    let turn1 = json!([
+        {"type":"control_request","request_id":"req_50","request":{
+            "subtype":"can_use_tool","tool_name":"Bash","input":{"command":"rm -rf /"},"tool_use_id":"t1"}},
+        {"_perm_wait":"req_50"},
+        {"type":"result","subtype":"success","is_error":false,"stop_reason":"end_turn",
+         "usage":{"input_tokens":1,"output_tokens":1},"total_cost_usd":0.0}
+    ]);
+    let turn2 = json!([
+        {"type":"assistant","message":{"role":"assistant","content":[{"type":"text","text":"second"}]}},
+        {"type":"result","subtype":"success","is_error":false,"stop_reason":"end_turn",
+         "usage":{"input_tokens":1,"output_tokens":1},"total_cost_usd":0.0}
+    ]);
+    let scen = init_scenario(json!([turn1, turn2]));
+    let (mut c, _d) = start(scen).await;
+    let r = handshake(&mut c).await;
+    let sid = r["sessionId"].as_str().unwrap().to_string();
+
+    // prompt 1
+    let id1 = c.next_id;
+    c.next_id += 1;
+    c.send(
+        json!({"jsonrpc":"2.0","id":id1,"method":"session/prompt","params":{
+        "sessionId":sid,"prompt":[{"type":"text","text":"one"}]}}),
+    )
+    .await;
+    // prompt 2 pendant que la permission est ouverte
+    tokio::time::sleep(Duration::from_millis(150)).await;
+    let id2 = c.next_id;
+    c.next_id += 1;
+    c.send(
+        json!({"jsonrpc":"2.0","id":id2,"method":"session/prompt","params":{
+        "sessionId":sid,"prompt":[{"type":"text","text":"two"}]}}),
+    )
+    .await;
+    // attendre la permission puis allow
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(30);
+    let mut perm_id = None;
+    while perm_id.is_none() {
+        let v = c.recv(deadline).await;
+        if v.get("method") == Some(&json!("session/request_permission")) {
+            perm_id = v.get("id").cloned();
+        }
+    }
+    c.respond_to(
+        &perm_id.unwrap(),
+        json!({"outcome":{"outcome":"selected","optionId":"reject"}}),
+    )
+    .await;
+    // les deux prompts se résolvent (ordre FIFO des results).
+    let mut done = Vec::new();
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(30);
+    while done.len() < 2 {
+        let v = c.recv(deadline).await;
+        if v.get("id") == Some(&json!(id1)) || v.get("id") == Some(&json!(id2)) {
+            done.push(v["id"].clone());
+        }
+    }
+    done.sort_by_key(|v| v.as_u64().unwrap());
+    assert_eq!(done, vec![json!(id1), json!(id2)]);
+}
+
+#[tokio::test]
+async fn duplicate_new_and_stdin_close() {
+    let (mut c, _d) = start(init_scenario(json!([]))).await;
+    let r1 = handshake(&mut c).await;
+    let r2 = c
+        .call("session/new", json!({"cwd":"/tmp","mcpServers":[]}))
+        .await;
+    assert_ne!(r1["sessionId"], r2["sessionId"]);
+    // fermeture stdin → le process adaptateur doit mourir proprement.
+    drop(c.stdin);
+    drop(c.rx);
+    let mut child = c._child;
+    let status = tokio::time::timeout(Duration::from_secs(10), child.wait())
+        .await
+        .expect("acp-claude ne sort pas à la fermeture stdin")
+        .unwrap();
+    // mort = n'importe quel statut (success ou non) — l'essentiel est qu'il a fini.
+    let _ = status;
+}
+
+/// Envoie un session/prompt et rend la réponse JSON-RPC complète
+/// (result OU error) — pour les tours qui échouent.
+async fn send_prompt(c: &mut Client, sid: &str, text: &str) -> Value {
+    let id = c.next_id;
+    c.next_id += 1;
+    c.send(
+        json!({"jsonrpc":"2.0","id":id,"method":"session/prompt","params":{
+        "sessionId":sid,"prompt":[{"type":"text","text":text}]}}),
+    )
+    .await;
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(30);
+    loop {
+        let v = c.recv(deadline).await;
+        if v.get("id") == Some(&json!(id)) {
+            return v;
+        }
+    }
+}
+
+#[tokio::test]
+async fn result_failures_have_honest_messages_and_keep_session() {
+    // #380 : les combos `result` en échec doivent produire un message
+    // explicite — jamais le nu « claude result success » — et ne pas
+    // tuer le process claude : le prompt suivant répond normalement.
+    let turns = json!([
+        // 1. subtype=success + is_error : tour clos sur erreur
+        //    (auth ici — forme réelle observée headless).
+        [
+            {"type":"result","subtype":"success","is_error":true,
+             "stop_reason":"stop_sequence","terminal_reason":"api_error",
+             "num_turns":1,"duration_ms":200,
+             "result":"Failed to authenticate: OAuth session expired and could not be refreshed",
+             "api_error_status":null,
+             "usage":{"input_tokens":1,"output_tokens":1},"total_cost_usd":0.0}
+        ],
+        // 2. error_max_turns avec errors[] rempli.
+        [
+            {"type":"result","subtype":"error_max_turns","is_error":true,
+             "stop_reason":"max_turn_requests","num_turns":50,
+             "errors":["Reached maximum number of turns (50)"],
+             "usage":{"input_tokens":1,"output_tokens":1},"total_cost_usd":0.0}
+        ],
+        // 3. error_during_execution + champs api_error_* (surcharge).
+        [
+            {"type":"result","subtype":"error_during_execution","is_error":true,
+             "terminal_reason":"api_error","num_turns":2,
+             "api_error_type":"overloaded_error","api_error_status":529,
+             "api_error_code":"overloaded","result":"",
+             "usage":{"input_tokens":1,"output_tokens":1},"total_cost_usd":0.0}
+        ],
+        // 4. cancel → stopReason cancelled, pas une erreur.
+        [
+            {"type":"result","subtype":"success","is_error":false,
+             "stop_reason":"cancelled","num_turns":1,
+             "usage":{"input_tokens":1,"output_tokens":1},"total_cost_usd":0.0}
+        ]
+    ]);
+    let mut scen = init_scenario(turns);
+    scen["default_turn"] = json!([]);
+    let (mut c, _d) = start(scen).await;
+    let r = handshake(&mut c).await;
+    let sid = r["sessionId"].as_str().unwrap().to_string();
+
+    // 1. success + is_error → erreur explicite, contexte complet.
+    let v = send_prompt(&mut c, &sid, "one").await;
+    let msg = v["error"]["message"].as_str().unwrap_or("").to_string();
+    assert!(msg.contains("despite success subtype"), "{msg}");
+    assert!(msg.contains("Failed to authenticate"), "{msg}");
+    assert!(msg.contains("terminal_reason=api_error"), "{msg}");
+    assert!(msg.contains("turns=1"), "{msg}");
+    assert!(!msg.contains("claude result success"), "{msg}");
+
+    // 2. error_max_turns → errors[] jointes + stop_reason.
+    let v = send_prompt(&mut c, &sid, "two").await;
+    let msg = v["error"]["message"].as_str().unwrap_or("").to_string();
+    assert!(msg.contains("Reached maximum number of turns"), "{msg}");
+    assert!(msg.contains("error_max_turns"), "{msg}");
+    assert!(msg.contains("stop_reason=max_turn_requests"), "{msg}");
+
+    // 3. error_during_execution → champs api_error_* exposés.
+    let v = send_prompt(&mut c, &sid, "three").await;
+    let msg = v["error"]["message"].as_str().unwrap_or("").to_string();
+    assert!(msg.contains("type=overloaded_error"), "{msg}");
+    assert!(msg.contains("http=529"), "{msg}");
+    assert!(msg.contains("error_during_execution"), "{msg}");
+
+    // 4. cancelled → succès côté ACP, la session vit toujours.
+    let v = send_prompt(&mut c, &sid, "four").await;
+    assert_eq!(v["result"]["stopReason"], "cancelled");
+}
+
+#[tokio::test]
+async fn ctrl_init_failure_kills_claude_no_orphan() {
+    // ctrl initialize en échec → session/new erreur ET le process
+    // claude est tué (pas d'orphelin attendant stdin).
+    let scen = json!({"init_error": true, "turns": []});
+    let (mut c, dir) = start(scen).await;
+    c.call("initialize", json!({"protocolVersion":1})).await;
+    let id = c.next_id;
+    c.next_id += 1;
+    c.send(
+        json!({"jsonrpc":"2.0","id":id,"method":"session/new","params":{
+        "cwd":"/tmp","mcpServers":[]}}),
+    )
+    .await;
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(30);
+    loop {
+        let v = c.recv(deadline).await;
+        if v.get("id") == Some(&json!(id)) {
+            assert!(v.get("error").is_some(), "session/new aurait dû échouer");
+            break;
+        }
+    }
+    // Le pid du fake claude est mort.
+    let pidfile = dir.path().join("fake.pid");
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+    let mut pid: Option<i32> = None;
+    while pid.is_none() {
+        if let Ok(s) = std::fs::read_to_string(&pidfile) {
+            pid = s.trim().parse().ok();
+        } else {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        if tokio::time::Instant::now() > deadline {
+            panic!("fake.pid jamais écrit");
+        }
+    }
+    // kill(pid, 0) → erreur = process mort ; EPERM = vivant.
+    let alive = unsafe { libc::kill(pid.unwrap(), 0) } == 0;
+    assert!(
+        !alive,
+        "claude orphelin : pid {} encore vivant",
+        pid.unwrap()
+    );
+}
+
+// ---------------------------------------------------------------------------
+// thought_level : niveau d'effort par-modèle (supportedEffortLevels).
+// ---------------------------------------------------------------------------
+
+/// Scénario avec capacités d'effort par modèle : default/haiku en
+/// ont (niveaux DIFFÉRENTS), old non.
+fn effort_scenario() -> Value {
+    let mut s = init_scenario(json!([]));
+    s["init"]["models"] = json!([
+        {"value":"default","displayName":"Default","resolvedModel":"claude-opus-9",
+         "supportsEffort":true,"supportedEffortLevels":["low","medium","high","xhigh","max"]},
+        {"value":"haiku","displayName":"Haiku","resolvedModel":"claude-haiku-9",
+         "supportsEffort":true,"supportedEffortLevels":["low","medium","high"]},
+        {"value":"old","displayName":"Old","resolvedModel":"claude-old-1",
+         "supportsEffort":false}
+    ]);
+    s["default_effort"] = json!("medium");
+    s
+}
+
+/// Extrait l'option thought_level d'une liste de configOptions.
+fn thought_level_opt(opts: &Value) -> Option<&Value> {
+    opts.as_array()?
+        .iter()
+        .find(|o| o["id"] == "thought_level" || o["category"] == "thought_level")
+}
+
+fn opt_values(opt: &Value) -> Vec<String> {
+    opt["options"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|o| o["value"].as_str().map(String::from))
+        .collect()
+}
+
+#[tokio::test]
+async fn thought_level_exposed_with_per_model_levels() {
+    let (mut c, _d) = start(effort_scenario()).await;
+    let r = handshake(&mut c).await;
+    let opt =
+        thought_level_opt(&r["configOptions"]).expect("thought_level absent des configOptions");
+    // Niveaux du modèle COURANT (default), pas une liste globale.
+    assert_eq!(
+        opt_values(opt),
+        vec!["low", "medium", "high", "xhigh", "max"]
+    );
+    // currentValue = niveau résolu rapporté par get_settings.
+    assert_eq!(opt["currentValue"], "medium");
+    // mode/model toujours présents (pas de régression).
+    assert!(r["configOptions"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|o| o["id"] == "model"));
+}
+
+#[tokio::test]
+async fn thought_level_set_model_reemits_options() {
+    let (mut c, dir) = start(effort_scenario()).await;
+    let r = handshake(&mut c).await;
+    let sid = r["sessionId"].as_str().unwrap().to_string();
+
+    // Set effort → apply_flag_settings côté claude + annonce.
+    let seen = c.notes.lock().unwrap().len();
+    c.call(
+        "session/set_config_option",
+        json!({"sessionId":sid,"configId":"thought_level","value":"high"}),
+    )
+    .await;
+    let u = c
+        .wait_update_scan("config_option_update", seen, |u| {
+            thought_level_opt(&u["configOptions"])
+                .map(|o| o["currentValue"] == "high")
+                .unwrap_or(false)
+        })
+        .await;
+    let opt = thought_level_opt(&u["configOptions"]).expect("thought_level perdu");
+    assert_eq!(opt["currentValue"], "high");
+    // Le fake a bien reçu apply_flag_settings effortLevel=high.
+    let dump = std::fs::read_to_string(dir.path().join("dump.jsonl")).unwrap_or_default();
+    assert!(
+        dump.contains("\"effortLevel\": \"high\"") || dump.contains("\"effortLevel\":\"high\""),
+        "{dump}"
+    );
+
+    // Changement de modèle → options re-émises avec LES niveaux du
+    // nouveau modèle (haiku n'a pas xhigh/max). `seen` AVANT l'appel :
+    // l'update précède la réponse RPC et est déjà dans notes au retour.
+    let seen = c.notes.lock().unwrap().len();
+    c.call(
+        "session/set_config_option",
+        json!({"sessionId":sid,"configId":"model","value":"haiku"}),
+    )
+    .await;
+    // Il peut y avoir plusieurs config_option_update (model announce
+    // puis refresh effort) — on attend celle dont thought_level a les
+    // options haiku.
+    let u = c
+        .wait_update_scan("config_option_update", seen, |u| {
+            thought_level_opt(&u["configOptions"])
+                .map(|o| opt_values(o) == vec!["low", "medium", "high"])
+                .unwrap_or(false)
+        })
+        .await;
+    let opt = thought_level_opt(&u["configOptions"]).unwrap();
+    // L'effort session (high) est toujours valide pour haiku.
+    assert_eq!(opt["currentValue"], "high");
+}
+
+#[tokio::test]
+async fn thought_level_rejects_bad_values_and_unsupported_models() {
+    let (mut c, _d) = start(effort_scenario()).await;
+    let r = handshake(&mut c).await;
+    let sid = r["sessionId"].as_str().unwrap().to_string();
+
+    // Valeur hors liste → refus local explicite (apply_flag_settings
+    // répondrait success même pour du bruit — la garde est ici).
+    let e = c
+        .call_res(
+            "session/set_config_option",
+            json!({"sessionId":sid,"configId":"thought_level","value":"ludicrous"}),
+        )
+        .await
+        .expect_err("valeur invalide acceptée");
+    assert!(
+        e["message"].as_str().unwrap_or("").contains("ludicrous"),
+        "{e}"
+    );
+
+    // Modèle sans support effort → l'option disparaît et le set est refusé.
+    let seen = c.notes.lock().unwrap().len();
+    c.call(
+        "session/set_config_option",
+        json!({"sessionId":sid,"configId":"model","value":"old"}),
+    )
+    .await;
+    c.wait_update_scan("config_option_update", seen, |u| {
+        thought_level_opt(&u["configOptions"]).is_none()
+    })
+    .await;
+    let e = c
+        .call_res(
+            "session/set_config_option",
+            json!({"sessionId":sid,"configId":"thought_level","value":"high"}),
+        )
+        .await
+        .expect_err("effort accepté sur modèle sans support");
+    assert!(
+        e["message"]
+            .as_str()
+            .unwrap_or("")
+            .contains("does not support"),
+        "{e}"
+    );
+}
+
+#[tokio::test]
+async fn thought_level_backend_error_propagates() {
+    let mut scen = effort_scenario();
+    scen["effort_reject"] = json!(true);
+    let (mut c, _d) = start(scen).await;
+    let r = handshake(&mut c).await;
+    let sid = r["sessionId"].as_str().unwrap().to_string();
+    let e = c
+        .call_res(
+            "session/set_config_option",
+            json!({"sessionId":sid,"configId":"thought_level","value":"high"}),
+        )
+        .await
+        .expect_err("refus backend non propagé");
+    assert!(
+        e["message"]
+            .as_str()
+            .unwrap_or("")
+            .contains("effort rejected"),
+        "{e}"
+    );
+    // currentValue inchangé (medium) — pas d'annonce menteuse.
+}
+
+#[tokio::test]
+async fn thought_level_absent_without_effort_capability() {
+    // Régression : modèles sans champs effort → pas d'option, et
+    // get_settings n'est même pas interrogé (fake ne répondrait pas
+    // mais le test vérifie surtout l'absence d'option).
+    let (mut c, _d) = start(init_scenario(json!([]))).await;
+    let r = handshake(&mut c).await;
+    assert!(thought_level_opt(&r["configOptions"]).is_none());
+    assert_eq!(
+        r["configOptions"].as_array().unwrap().len(),
+        2,
+        "configOptions devrait rester mode+model"
+    );
+}
+
+#[tokio::test]
+async fn rate_limit_event_becomes_structured_update() {
+    // #460 : le rate_limit_event claude ne doit plus partir en notice
+    // JSON brute — l'adaptateur émet un rate_limit_update structuré.
+    let rl = |status: &str, util: f64| {
+        json!({
+            "type":"rate_limit_event",
+            "rate_limit_info":{
+                "isUsingOverage":false,
+                "overageDisabledReason":"org_level_disabled",
+                "overageStatus":"rejected",
+                "rateLimitType":"five_hour",
+                "resetsAt":1796645400u64,
+                "status":status,
+                "unifiedWindows":{
+                    "five_hour":{"resetsAt":1796645400u64,"status":status,"utilization":util},
+                    "seven_day":{"resetsAt":1797000000u64,"status":"allowed","utilization":0.42}
+                }
+            }
+        })
+    };
+    let turn = json!([
+        rl("allowed", 0.05),
+        rl("rejected", 1.0),
+        {"type":"result","subtype":"success","is_error":false,"stop_reason":"end_turn",
+         "usage":{"input_tokens":1,"output_tokens":1},"total_cost_usd":0.0}
+    ]);
+    let mut scen = init_scenario(json!([turn]));
+    scen["default_turn"] = json!([]);
+    let (mut c, _d) = start(scen).await;
+    let r = handshake(&mut c).await;
+    let sid = r["sessionId"].as_str().unwrap().to_string();
+
+    let id = c.next_id;
+    c.next_id += 1;
+    c.send(
+        json!({"jsonrpc":"2.0","id":id,"method":"session/prompt","params":{
+        "sessionId":sid,"prompt":[{"type":"text","text":"hi"}]}}),
+    )
+    .await;
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(30);
+    let mut updates = Vec::new();
+    let mut resp = None;
+    while resp.is_none() {
+        let v = c.recv(deadline).await;
+        if v.get("id") == Some(&json!(id)) {
+            resp = Some(v);
+            continue;
+        }
+        if let Some(u) = v.pointer("/params/update") {
+            updates.push(u.clone());
+        }
+    }
+    let rl_updates: Vec<&Value> = updates
+        .iter()
+        .filter(|u| u["sessionUpdate"] == "rate_limit_update")
+        .collect();
+    assert_eq!(rl_updates.len(), 2, "updates: {updates:?}");
+    let u = rl_updates[0];
+    assert_eq!(u["status"], "allowed");
+    assert_eq!(u["rateLimitType"], "five_hour");
+    assert_eq!(u["resetsAt"], 1796645400u64);
+    assert_eq!(u["overageStatus"], "rejected");
+    assert_eq!(u["windows"].as_array().unwrap().len(), 2);
+    let five = u["windows"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|w| w["name"] == "five_hour")
+        .unwrap();
+    assert_eq!(five["utilization"].as_f64().unwrap(), 0.05);
+    assert_eq!(five["resetsAt"], 1796645400u64);
+    assert_eq!(rl_updates[1]["status"], "rejected");
+    // Aucune notice avec le JSON brut.
+    assert!(
+        !updates.iter().any(|u| {
+            u["sessionUpdate"] == "notice"
+                && u["message"].as_str().unwrap_or("").contains("rate limit")
+        }),
+        "notice brute interdite: {updates:?}"
+    );
+}
+
+#[tokio::test]
+async fn rate_limit_event_without_unified_windows() {
+    // #460 revue : certaines auth (API key, Bedrock, Vertex) ou
+    // versions n'envoient pas unifiedWindows — le top-level porte
+    // alors status/utilization/resetsAt, qui doivent être propagés
+    // dans la fenêtre synthétique au lieu d'un utilization 0.0.
+    let turn = json!([
+        {"type":"rate_limit_event",
+         "rate_limit_info":{
+            "status":"rejected",
+            "rateLimitType":"five_hour",
+            "resetsAt":1796645400u64,
+            "utilization":0.97,
+            "isUsingOverage":false,
+            "overageStatus":"rejected"
+         }},
+        {"type":"result","subtype":"success","is_error":false,"stop_reason":"end_turn",
+         "usage":{"input_tokens":1,"output_tokens":1},"total_cost_usd":0.0}
+    ]);
+    let mut scen = init_scenario(json!([turn]));
+    scen["default_turn"] = json!([]);
+    let (mut c, _d) = start(scen).await;
+    let r = handshake(&mut c).await;
+    let sid = r["sessionId"].as_str().unwrap().to_string();
+
+    let id = c.next_id;
+    c.next_id += 1;
+    c.send(
+        json!({"jsonrpc":"2.0","id":id,"method":"session/prompt","params":{
+        "sessionId":sid,"prompt":[{"type":"text","text":"hi"}]}}),
+    )
+    .await;
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(30);
+    let mut updates = Vec::new();
+    let mut resp = None;
+    while resp.is_none() {
+        let v = c.recv(deadline).await;
+        if v.get("id") == Some(&json!(id)) {
+            resp = Some(v);
+            continue;
+        }
+        if let Some(u) = v.pointer("/params/update") {
+            updates.push(u.clone());
+        }
+    }
+    let rl = updates
+        .iter()
+        .find(|u| u["sessionUpdate"] == "rate_limit_update")
+        .expect("rate_limit_update attendu");
+    assert_eq!(rl["status"], "rejected");
+    let wins = rl["windows"].as_array().unwrap();
+    assert_eq!(wins.len(), 1, "{wins:?}");
+    assert_eq!(wins[0]["name"], "five_hour");
+    assert_eq!(wins[0]["status"], "rejected");
+    assert_eq!(wins[0]["utilization"].as_f64().unwrap(), 0.97);
+    assert_eq!(wins[0]["resetsAt"], 1796645400u64);
+}
+
+#[tokio::test]
+async fn rate_limit_event_partial_unified_windows() {
+    // #460 revue round 4 : unifiedWindows présent mais entrées sans
+    // status (vieilles versions) et fenêtre rateLimitType absente —
+    // les champs top-level, autoritaires pour la fenêtre nommée,
+    // doivent compléter l'entrée existante ou la synthétiser.
+    let ev = |info: Value| json!({"type":"rate_limit_event","rate_limit_info":info});
+    let turn = json!([
+        // five_hour sans status ; seven_day (rateLimitType) ABSENTE
+        // d'unifiedWindows → synthétisée depuis le top-level.
+        ev(json!({
+            "status":"rejected",
+            "rateLimitType":"seven_day",
+            "resetsAt":1797000000u64,
+            "utilization":0.91,
+            "unifiedWindows":{
+                "five_hour":{"resetsAt":1796645400u64,"utilization":0.99}
+            }
+        })),
+        // seven_day présente mais sans status ni utilization →
+        // complétée par le top-level ; five_hour garde ses valeurs.
+        ev(json!({
+            "status":"allowed_warning",
+            "rateLimitType":"seven_day",
+            "resetsAt":1797000000u64,
+            "utilization":0.55,
+            "unifiedWindows":{
+                "five_hour":{"status":"allowed","utilization":0.30,"resetsAt":1796645400u64},
+                "seven_day":{"resetsAt":1797000000u64}
+            }
+        })),
+        {"type":"result","subtype":"success","is_error":false,"stop_reason":"end_turn",
+         "usage":{"input_tokens":1,"output_tokens":1},"total_cost_usd":0.0}
+    ]);
+    let mut scen = init_scenario(json!([turn]));
+    scen["default_turn"] = json!([]);
+    let (mut c, _d) = start(scen).await;
+    let r = handshake(&mut c).await;
+    let sid = r["sessionId"].as_str().unwrap().to_string();
+
+    let id = c.next_id;
+    c.next_id += 1;
+    c.send(
+        json!({"jsonrpc":"2.0","id":id,"method":"session/prompt","params":{
+        "sessionId":sid,"prompt":[{"type":"text","text":"hi"}]}}),
+    )
+    .await;
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(30);
+    let mut updates = Vec::new();
+    let mut resp = None;
+    while resp.is_none() {
+        let v = c.recv(deadline).await;
+        if v.get("id") == Some(&json!(id)) {
+            resp = Some(v);
+            continue;
+        }
+        if let Some(u) = v.pointer("/params/update") {
+            updates.push(u.clone());
+        }
+    }
+    let rl: Vec<&Value> = updates
+        .iter()
+        .filter(|u| u["sessionUpdate"] == "rate_limit_update")
+        .collect();
+    assert_eq!(rl.len(), 2, "updates: {updates:?}");
+
+    // Event 1 : five_hour brute (status vide) + seven_day synthétisée.
+    let w1 = rl[0]["windows"].as_array().unwrap();
+    assert_eq!(w1.len(), 2, "{w1:?}");
+    let five1 = w1.iter().find(|w| w["name"] == "five_hour").unwrap();
+    assert_eq!(five1["status"], "");
+    assert_eq!(five1["utilization"].as_f64().unwrap(), 0.99);
+    let seven1 = w1.iter().find(|w| w["name"] == "seven_day").unwrap();
+    assert_eq!(seven1["status"], "rejected");
+    assert_eq!(seven1["utilization"].as_f64().unwrap(), 0.91);
+    assert_eq!(seven1["resetsAt"], 1797000000u64);
+
+    // Event 2 : seven_day complétée par le top-level, five_hour intacte.
+    let w2 = rl[1]["windows"].as_array().unwrap();
+    let five2 = w2.iter().find(|w| w["name"] == "five_hour").unwrap();
+    assert_eq!(five2["status"], "allowed");
+    assert_eq!(five2["utilization"].as_f64().unwrap(), 0.30);
+    let seven2 = w2.iter().find(|w| w["name"] == "seven_day").unwrap();
+    assert_eq!(seven2["status"], "allowed_warning");
+    assert_eq!(seven2["utilization"].as_f64().unwrap(), 0.55);
+    assert_eq!(seven2["resetsAt"], 1797000000u64);
+}
+
+// ---------------------------------------------------------------------------
+// #470 — fallback de completion : end_turn visible mais `result` jamais
+// émis en amont (anthropics/claude-code#30333, #1920, #39700).
+// ---------------------------------------------------------------------------
+
+/// Message assistant de fin de tour (stop_reason terminal).
+fn asst_end(text: &str) -> Value {
+    json!({"type":"assistant","message":{"role":"assistant","content":[
+        {"type":"text","text":text}
+    ],"stop_reason":"end_turn"}})
+}
+
+fn ok_result() -> Value {
+    json!({"type":"result","subtype":"success","is_error":false,
+           "stop_reason":"end_turn",
+           "usage":{"input_tokens":1,"output_tokens":1},"total_cost_usd":0.0})
+}
+
+/// `result` success avec un stop_reason choisi — permet de distinguer
+/// quelle résolution (result vs fallback) a soldé quel prompt.
+fn ok_result_sr(stop: &str) -> Value {
+    json!({"type":"result","subtype":"success","is_error":false,
+           "stop_reason":stop,
+           "usage":{"input_tokens":1,"output_tokens":1},"total_cost_usd":0.0})
+}
+
+/// `result` cancelled — réponse typique d'un interrupt abouti.
+fn cancelled_result() -> Value {
+    json!({"type":"result","subtype":"success","is_error":false,
+           "stop_reason":"cancelled",
+           "usage":{"input_tokens":1,"output_tokens":1},"total_cost_usd":0.0})
+}
+
+/// Timings courts pour les tests de fallback/watchdog.
+fn fast_env() -> Value {
+    json!({
+        "ACPD_RESULT_GRACE_MS": "200",
+        "ACPD_LATE_RESULT_TTL_MS": "5000",
+        "ACPD_SILENCE_WARN_MS": "400",
+        "ACPD_WATCHDOG_TICK_MS": "50",
+        "ACPD_CANCEL_GRACE_MS": "400",
+    })
+}
+
+/// Notices « result missing » collectées (fallback end_turn).
+fn fallback_notices(c: &Client) -> Vec<String> {
+    c.notes
+        .lock()
+        .unwrap()
+        .iter()
+        .filter_map(|n| update_of(n, "notice"))
+        .filter_map(|u| u["message"].as_str().map(String::from))
+        .filter(|m| m.contains("result missing"))
+        .collect()
+}
+
+#[tokio::test]
+async fn end_turn_without_result_resolves_via_fallback() {
+    // Tour 1 : end_turn puis JAMAIS de result (le bug upstream).
+    // Tour 2 : result normal — la session doit rester pleinement
+    // fonctionnelle après un fallback.
+    let mut scen = init_scenario(json!([
+        [asst_end("done")],
+        [asst_end("second"), ok_result()],
+    ]));
+    scen["default_turn"] = json!([]);
+    scen["_env"] = fast_env();
+    let (mut c, _d) = start(scen).await;
+    let r = handshake(&mut c).await;
+    let sid = r["sessionId"].as_str().unwrap().to_string();
+
+    let v = send_prompt(&mut c, &sid, "one").await;
+    assert_eq!(v["result"]["stopReason"], "end_turn");
+
+    let v = send_prompt(&mut c, &sid, "two").await;
+    assert_eq!(v["result"]["stopReason"], "end_turn");
+
+    // Exactement UN fallback tracé — le 2e tour est passé par le
+    // result normal (pending_end armé → pop nominal, pas de crédit
+    // absorbé à tort).
+    let notices = fallback_notices(&c);
+    assert_eq!(notices.len(), 1, "notices: {notices:?}");
+    assert!(notices[0].contains("end_turn fallback"), "{notices:?}");
+}
+
+#[tokio::test]
+async fn sidechain_and_replay_end_turn_do_not_fallback() {
+    // end_turn sur une frame isReplay et sur une sidechain (Task /
+    // background subagent, parent_tool_use_id) ne doit JAMAIS armer
+    // le fallback du prompt principal — sinon on résoudrait le tour
+    // principal sur la foi d'un sous-agent.
+    let turn = json!([
+        {"type":"assistant","isReplay":true,"parent_tool_use_id":null,
+         "message":{"role":"assistant","content":[{"type":"text","text":"old"}],
+                    "stop_reason":"end_turn"}},
+        {"type":"assistant","parent_tool_use_id":"toolu_task",
+         "message":{"role":"assistant","content":[{"type":"text","text":"sub"}],
+                    "stop_reason":"end_turn"}},
+        // Le silence dépasse la grâce : si l'un des deux end_turn
+        // ci-dessus avait armé le fallback, le prompt serait déjà
+        // résolu + notice émise.
+        {"_sleep":0.5},
+        asst_end("main"),
+        ok_result(),
+    ]);
+    let mut scen = init_scenario(json!([turn]));
+    scen["default_turn"] = json!([]);
+    scen["_env"] = fast_env();
+    let (mut c, _d) = start(scen).await;
+    let r = handshake(&mut c).await;
+    let sid = r["sessionId"].as_str().unwrap().to_string();
+
+    let v = send_prompt(&mut c, &sid, "hi").await;
+    assert_eq!(v["result"]["stopReason"], "end_turn");
+    assert!(
+        fallback_notices(&c).is_empty(),
+        "fallback indu par sidechain/replay: {:?}",
+        fallback_notices(&c)
+    );
+}
+
+#[tokio::test]
+async fn late_result_after_fallback_does_not_settle_next_prompt() {
+    // Tour 1 : end_turn, puis result EN RETARD (après la grâce de
+    // 200 ms — le fake dort 600 ms). Le fallback résout P1 et pose un
+    // crédit de late-result.
+    // P2 est envoyé pendant que le fake dort encore dans le script du
+    // tour 1 : son waiter est déjà en file quand le result tardif
+    // arrive — il NE DOIT PAS être soldé par ce result (FIFO).
+    // Le tour 2 n'émet son chunk distinctif qu'après : si P2 était
+    // résolu à tort par le result tardif, sa réponse précéderait le
+    // chunk — le test le détecte.
+    let turn1 = json!([
+        asst_end("one"),
+        {"_sleep":0.6},
+        ok_result(),
+    ]);
+    let turn2 = json!([
+        {"_sleep":0.4},
+        {"type":"stream_event","event":{"type":"content_block_delta",
+            "delta":{"type":"text_delta","text":"P2MARK"}}},
+        asst_end("two"),
+        ok_result(),
+    ]);
+    let mut scen = init_scenario(json!([turn1, turn2]));
+    scen["default_turn"] = json!([]);
+    scen["_env"] = fast_env();
+    let (mut c, _d) = start(scen).await;
+    let r = handshake(&mut c).await;
+    let sid = r["sessionId"].as_str().unwrap().to_string();
+
+    let v1 = send_prompt(&mut c, &sid, "one").await;
+    assert_eq!(v1["result"]["stopReason"], "end_turn");
+
+    // P2 part pendant le sleep du tour 1 (result tardif à ~600 ms).
+    let id2 = c.next_id;
+    c.next_id += 1;
+    c.send(
+        json!({"jsonrpc":"2.0","id":id2,"method":"session/prompt","params":{
+        "sessionId":sid,"prompt":[{"type":"text","text":"two"}]}}),
+    )
+    .await;
+
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(30);
+    let mut saw_mark = false;
+    let mut resp2 = None;
+    while resp2.is_none() {
+        let v = c.recv(deadline).await;
+        if let Some(u) = v.pointer("/params/update") {
+            if u["sessionUpdate"] == "agent_message_chunk"
+                && u.pointer("/content/text").and_then(Value::as_str) == Some("P2MARK")
+            {
+                saw_mark = true;
+            }
+        }
+        if v.get("id") == Some(&json!(id2)) {
+            resp2 = Some(v);
+        }
+    }
+    assert!(
+        saw_mark,
+        "P2 résolu avant son contenu — le result tardif de P1 a été attribué à P2"
+    );
+    assert_eq!(resp2.unwrap()["result"]["stopReason"], "end_turn");
+    assert_eq!(fallback_notices(&c).len(), 1);
+}
+
+#[tokio::test]
+async fn concurrent_prompts_keep_fifo_with_fallback() {
+    // Steer : P2 part pendant que P1 est encore dans sa grâce. Le
+    // tour 2 émet end_turn + result(max_tokens) — le result solde P1
+    // (FIFO, le plus vieux waiter) et P2 est soldé par SON fallback
+    // en end_turn. Les stopReason distincts prouvent l'attribution
+    // sans tri tautologique des ids.
+    let turn1 = json!([asst_end("one")]); // end_turn, pas de result
+    let turn2 = json!([asst_end("two"), ok_result_sr("max_tokens")]);
+    let mut scen = init_scenario(json!([turn1, turn2]));
+    scen["default_turn"] = json!([]);
+    let mut env = fast_env();
+    // Grâce large : le result du tour 2 doit arriver bien avant
+    // l'échéance du fallback de P1 pour garantir l'ordre voulu.
+    env["ACPD_RESULT_GRACE_MS"] = json!("400");
+    scen["_env"] = env;
+    let (mut c, _d) = start(scen).await;
+    let r = handshake(&mut c).await;
+    let sid = r["sessionId"].as_str().unwrap().to_string();
+
+    let id1 = c.next_id;
+    c.next_id += 1;
+    c.send(
+        json!({"jsonrpc":"2.0","id":id1,"method":"session/prompt","params":{
+        "sessionId":sid,"prompt":[{"type":"text","text":"one"}]}}),
+    )
+    .await;
+    // P2 pendant la grâce de P1 (end_turn émis, result jamais venu).
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    let id2 = c.next_id;
+    c.next_id += 1;
+    c.send(
+        json!({"jsonrpc":"2.0","id":id2,"method":"session/prompt","params":{
+        "sessionId":sid,"prompt":[{"type":"text","text":"two"}]}}),
+    )
+    .await;
+
+    let mut stops = std::collections::HashMap::new();
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(30);
+    while stops.len() < 2 {
+        let v = c.recv(deadline).await;
+        if v.get("id") == Some(&json!(id1)) || v.get("id") == Some(&json!(id2)) {
+            let stop = v["result"]["stopReason"]
+                .as_str()
+                .unwrap_or("?")
+                .to_string();
+            stops.insert(v["id"].as_u64().unwrap(), stop);
+        }
+    }
+    // P1 soldé par le result du tour 2 (FIFO) → stop_reason max_tokens ;
+    // P2 soldé par son propre fallback end_turn.
+    assert_eq!(stops[&id1], "max_tokens", "FIFO: {stops:?}");
+    assert_eq!(stops[&id2], "end_turn", "FIFO: {stops:?}");
+    assert_eq!(fallback_notices(&c).len(), 1, "{:?}", fallback_notices(&c));
+}
+
+#[tokio::test]
+async fn next_turn_tool_use_does_not_disarm_pending_fallback() {
+    // Régression review : P1 finit par end_turn sans result — son
+    // fallback est armé. P2 démarre PENDANT la grâce avec un
+    // stop_reason non terminal (tool_use). Cette activité appartient
+    // au tour SUIVANT : elle ne doit pas désarmer la fin de tour de
+    // P1, sinon le result de P2 solderait P1 (FIFO) et P2 resterait
+    // pendu indéfiniment.
+    let turn1 = json!([asst_end("one")]); // end_turn, pas de result
+    let turn2 = json!([
+        {"type":"assistant","message":{"role":"assistant","content":[
+            {"type":"tool_use","id":"toolu_x","name":"Bash",
+             "input":{"command":"ls"}}],
+            "stop_reason":"tool_use"}},
+        {"_sleep":0.35},
+        asst_end("two"),
+        ok_result_sr("max_tokens"),
+    ]);
+    let mut scen = init_scenario(json!([turn1, turn2]));
+    scen["default_turn"] = json!([]);
+    scen["_env"] = fast_env();
+    let (mut c, _d) = start(scen).await;
+    let r = handshake(&mut c).await;
+    let sid = r["sessionId"].as_str().unwrap().to_string();
+
+    let id1 = c.next_id;
+    c.next_id += 1;
+    c.send(
+        json!({"jsonrpc":"2.0","id":id1,"method":"session/prompt","params":{
+        "sessionId":sid,"prompt":[{"type":"text","text":"one"}]}}),
+    )
+    .await;
+    // P2 part pendant la grâce de P1 ; son tour commence par
+    // tool_use (stop_reason non terminal) avant son end_turn.
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    let id2 = c.next_id;
+    c.next_id += 1;
+    c.send(
+        json!({"jsonrpc":"2.0","id":id2,"method":"session/prompt","params":{
+        "sessionId":sid,"prompt":[{"type":"text","text":"two"}]}}),
+    )
+    .await;
+
+    let mut stops = std::collections::HashMap::new();
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(30);
+    while stops.len() < 2 {
+        let v = c.recv(deadline).await;
+        if v.get("id") == Some(&json!(id1)) || v.get("id") == Some(&json!(id2)) {
+            let stop = v["result"]["stopReason"]
+                .as_str()
+                .unwrap_or("?")
+                .to_string();
+            stops.insert(v["id"].as_u64().unwrap(), stop);
+        }
+    }
+    // P1 : fallback end_turn (son propre stop observé). P2 : result
+    // max_tokens de son tour. Un clear() global sur tool_use
+    // inverserait ces attributions et pendrait P2.
+    assert_eq!(stops[&id1], "end_turn", "P1: {stops:?}");
+    assert_eq!(stops[&id2], "max_tokens", "P2: {stops:?}");
+    assert_eq!(fallback_notices(&c).len(), 1, "{:?}", fallback_notices(&c));
+}
+
+#[tokio::test]
+async fn answered_interrupt_does_not_kill_next_prompt() {
+    // Régression review : un cancel dont le tour interrompu produit
+    // bien son result ne doit PAS laisser la deadline armée — un
+    // prompt suivant ne doit pas être tué à cancel_grace alors que
+    // l'interrupt a fonctionné. Le mark `resolved` solde le cancel
+    // dès la première résolution post-interrupt (FIFO).
+    // Tour 1 : 400 ms de silence — le fake ne lit l'interrupt
+    // qu'ensuite et émet le result cancelled (~405 ms).
+    // Tour 2 : ~700 ms de tour, au-delà de cancel_grace (800 ms
+    // depuis le cancel à ~50 ms → deadline ~850 ms) : sans le fix,
+    // le watchdog tuerait le process en plein tour 2.
+    let turn1 = json!([{"_sleep":0.4}]);
+    let turn2 = json!([
+        {"_sleep":0.7},
+        asst_end("two"),
+        ok_result(),
+    ]);
+    let mut scen = init_scenario(json!([turn1, turn2]));
+    scen["on_interrupt"] = json!([cancelled_result()]);
+    scen["default_turn"] = json!([]);
+    let mut env = fast_env();
+    env["ACPD_CANCEL_GRACE_MS"] = json!("800");
+    scen["_env"] = env;
+    let (mut c, _d) = start(scen).await;
+    let r = handshake(&mut c).await;
+    let sid = r["sessionId"].as_str().unwrap().to_string();
+
+    let id1 = c.next_id;
+    c.next_id += 1;
+    c.send(
+        json!({"jsonrpc":"2.0","id":id1,"method":"session/prompt","params":{
+        "sessionId":sid,"prompt":[{"type":"text","text":"one"}]}}),
+    )
+    .await;
+    // Cancel pendant le silence du tour 1 — l'interrupt sera lu par
+    // le fake à la fin de son script et produira le result cancelled.
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    c.notify("session/cancel", json!({"sessionId":sid})).await;
+
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(30);
+    let mut v1 = None;
+    while v1.is_none() {
+        let v = c.recv(deadline).await;
+        if v.get("id") == Some(&json!(id1)) {
+            v1 = Some(v);
+        }
+    }
+    assert_eq!(v1.unwrap()["result"]["stopReason"], "cancelled");
+
+    // Prompt suivant envoyé juste après : son tour dépasse la
+    // deadline du cancel — il doit survivre et répondre normally.
+    let v2 = send_prompt(&mut c, &sid, "two").await;
+    assert_eq!(v2["result"]["stopReason"], "end_turn");
+}
+
+#[tokio::test]
+async fn steer_sent_before_end_turn_keeps_pending_fallback() {
+    // Régression review : P2 (steer) envoyé PENDANT le tour de P1,
+    // AVANT son end_turn. La fin de P1 est armée alors que 2 waiters
+    // sont déjà en file — les frames du tour de P2 ne doivent PAS la
+    // désarmer (attribution ambiguë → on garde, le fallback FIFO
+    // tranche). Sinon P1 perd son fallback et P2 reste pendu.
+    // Tour 1 : 300 ms de tour puis end_turn, JAMAIS de result.
+    // Tour 2 : end_turn + result(max_tokens) — le result solde P1
+    // (FIFO), le fallback solde P2.
+    let turn1 = json!([
+        {"_sleep":0.3},
+        asst_end("one"),
+    ]);
+    let turn2 = json!([asst_end("two"), ok_result_sr("max_tokens")]);
+    let mut scen = init_scenario(json!([turn1, turn2]));
+    scen["default_turn"] = json!([]);
+    scen["_env"] = fast_env();
+    let (mut c, _d) = start(scen).await;
+    let r = handshake(&mut c).await;
+    let sid = r["sessionId"].as_str().unwrap().to_string();
+
+    let id1 = c.next_id;
+    c.next_id += 1;
+    c.send(
+        json!({"jsonrpc":"2.0","id":id1,"method":"session/prompt","params":{
+        "sessionId":sid,"prompt":[{"type":"text","text":"one"}]}}),
+    )
+    .await;
+    // P2 part PENDANT le sleep du tour 1 — avant tout end_turn.
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    let id2 = c.next_id;
+    c.next_id += 1;
+    c.send(
+        json!({"jsonrpc":"2.0","id":id2,"method":"session/prompt","params":{
+        "sessionId":sid,"prompt":[{"type":"text","text":"two"}]}}),
+    )
+    .await;
+
+    let mut stops = std::collections::HashMap::new();
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(30);
+    while stops.len() < 2 {
+        let v = c.recv(deadline).await;
+        if v.get("id") == Some(&json!(id1)) || v.get("id") == Some(&json!(id2)) {
+            let stop = v["result"]["stopReason"]
+                .as_str()
+                .unwrap_or("?")
+                .to_string();
+            stops.insert(v["id"].as_u64().unwrap(), stop);
+        }
+    }
+    // Les deux prompts se résolvent — pas de hang. P1 soldé par le
+    // result du tour 2 (FIFO dégradé), P2 par son fallback.
+    assert_eq!(stops[&id1], "max_tokens", "P1: {stops:?}");
+    assert_eq!(stops[&id2], "end_turn", "P2: {stops:?}");
+    assert_eq!(fallback_notices(&c).len(), 1, "{:?}", fallback_notices(&c));
+}
+
+#[tokio::test]
+async fn refusal_retry_does_not_fallback_prematurely() {
+    // stop_reason=refusal n'est PAS une borne de tour fiable : claude
+    // peut enchainer sur un fallback model (model_refusal_fallback)
+    // avec un silence > grâce. Le fallback ne doit pas tirer sur
+    // refusal — le end_turn de la continuation arme la grâce, et le
+    // result final solde nominalement.
+    let turn = json!([
+        {"type":"system","subtype":"model_refusal_fallback",
+         "fallback_model":"claude-haiku-9"},
+        {"type":"assistant","message":{"role":"assistant","content":[
+            {"type":"text","text":"no"}],
+            "stop_reason":"refusal"}},
+        // Latence de retry > grâce (200 ms) : aucune frame pendant.
+        {"_sleep":0.4},
+        asst_end("two"),
+        ok_result(),
+    ]);
+    let mut scen = init_scenario(json!([turn]));
+    scen["default_turn"] = json!([]);
+    scen["_env"] = fast_env();
+    let (mut c, _d) = start(scen).await;
+    let r = handshake(&mut c).await;
+    let sid = r["sessionId"].as_str().unwrap().to_string();
+
+    let v = send_prompt(&mut c, &sid, "one").await;
+    assert_eq!(v["result"]["stopReason"], "end_turn");
+    assert!(
+        fallback_notices(&c).is_empty(),
+        "fallback prématuré sur refusal/retry: {:?}",
+        fallback_notices(&c)
+    );
+}
+
+#[tokio::test]
+async fn late_result_credit_skips_next_turn_result() {
+    // Régression review : P1 end_turn sans result → fallback + crédit
+    // de late-result. P1 n'émet JAMAIS son result ; P2 part dans la
+    // fenêtre du crédit et finit par max_tokens (stop n'armant PAS
+    // de pending_end). Son result ne doit PAS être absorbé par le
+    // crédit — sinon P2 n'a ni result ni fallback → hang.
+    let turn1 = json!([
+        asst_end("one"),
+        {"_sleep":0.6}, // P2 envoyé pendant ce sleep
+        // pas de result — le bug upstream.
+    ]);
+    // max_tokens n'arme pas de pending_end : seule la corrélation
+    // result↔waiter peut résoudre P2.
+    let turn2 = json!([
+        {"type":"assistant","message":{"role":"assistant","content":[
+            {"type":"text","text":"maxed"}],
+            "stop_reason":"max_tokens"}},
+        ok_result_sr("max_tokens"),
+    ]);
+    let mut scen = init_scenario(json!([turn1, turn2]));
+    scen["default_turn"] = json!([]);
+    scen["_env"] = fast_env();
+    let (mut c, _d) = start(scen).await;
+    let r = handshake(&mut c).await;
+    let sid = r["sessionId"].as_str().unwrap().to_string();
+
+    let v1 = send_prompt(&mut c, &sid, "one").await;
+    assert_eq!(v1["result"]["stopReason"], "end_turn");
+
+    // P2 part pendant le sleep du tour 1 — son result (~610 ms) est
+    // dans la fenêtre du crédit (TTL 5 s) mais stop=max_tokens → ne
+    // doit pas être absorbé.
+    let id2 = c.next_id;
+    c.next_id += 1;
+    c.send(
+        json!({"jsonrpc":"2.0","id":id2,"method":"session/prompt","params":{
+        "sessionId":sid,"prompt":[{"type":"text","text":"two"}]}}),
+    )
+    .await;
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(30);
+    let mut resp2 = None;
+    while resp2.is_none() {
+        let v = c.recv(deadline).await;
+        if v.get("id") == Some(&json!(id2)) {
+            resp2 = Some(v);
+        }
+    }
+    assert_eq!(resp2.unwrap()["result"]["stopReason"], "max_tokens");
+    // Un seul fallback (P1) — P2 résolu par son propre result.
+    assert_eq!(fallback_notices(&c).len(), 1, "{:?}", fallback_notices(&c));
+}
+
+#[tokio::test]
+async fn stop_hook_block_with_steered_prompt_disarms() {
+    // Régression review : Stop hook decision=block alors que P2 est
+    // déjà steeré (2 waiters). La réponse bloquante n'est PAS
+    // ambiguë — elle prouve que le end_turn appartient au tour qui
+    // vient de finir : la fin prématurée est désarmée par identité
+    // (marque `hooked`), pas par le nombre de waiters. Sinon le
+    // fallback résoudrait P1 pendant la continuation et P2 serait
+    // soldé par le fallback de la fin suivante.
+    let turn1 = json!([
+        asst_end("one"),
+        hook_started(),
+        {"_sleep":0.3}, // hook long — P2 envoyé pendant ce sleep
+        hook_response("{\"decision\":\"block\",\"reason\":\"keep going\"}"),
+        asst_end("two"),
+        ok_result(),
+    ]);
+    // Tour de P2 : long + result max_tokens — large pour qu'un
+    // fallback parasite de la fin de P1 ait le temps de tirer.
+    let turn2 = json!([
+        {"_sleep":0.5},
+        asst_end("three"),
+        ok_result_sr("max_tokens"),
+    ]);
+    let mut scen = init_scenario(json!([turn1, turn2]));
+    scen["default_turn"] = json!([]);
+    scen["_env"] = fast_env();
+    let (mut c, _d) = start(scen).await;
+    let r = handshake(&mut c).await;
+    let sid = r["sessionId"].as_str().unwrap().to_string();
+
+    let id1 = c.next_id;
+    c.next_id += 1;
+    c.send(
+        json!({"jsonrpc":"2.0","id":id1,"method":"session/prompt","params":{
+        "sessionId":sid,"prompt":[{"type":"text","text":"one"}]}}),
+    )
+    .await;
+    // P2 steeré pendant le hook — 2 waiters quand la réponse block
+    // arrive.
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    let id2 = c.next_id;
+    c.next_id += 1;
+    c.send(
+        json!({"jsonrpc":"2.0","id":id2,"method":"session/prompt","params":{
+        "sessionId":sid,"prompt":[{"type":"text","text":"two"}]}}),
+    )
+    .await;
+
+    let mut stops = std::collections::HashMap::new();
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(30);
+    while stops.len() < 2 {
+        let v = c.recv(deadline).await;
+        if v.get("id") == Some(&json!(id1)) || v.get("id") == Some(&json!(id2)) {
+            let stop = v["result"]["stopReason"]
+                .as_str()
+                .unwrap_or("?")
+                .to_string();
+            stops.insert(v["id"].as_u64().unwrap(), stop);
+        }
+    }
+    // P1 résolu par le result de son tour (end_turn), P2 par le
+    // sien (max_tokens) — aucun fallback parasite.
+    assert_eq!(stops[&id1], "end_turn", "P1: {stops:?}");
+    assert_eq!(stops[&id2], "max_tokens", "P2: {stops:?}");
+    assert!(
+        fallback_notices(&c).is_empty(),
+        "fallback parasite: {:?}",
+        fallback_notices(&c)
+    );
+}
+
+/// Helpers frames `system` hook (--include-hook-events).
+fn hook_started() -> Value {
+    json!({"type":"system","subtype":"hook_started",
+           "hook_event":"Stop","hook_name":"Stop","hook_id":"h1"})
+}
+
+fn hook_response(stdout: &str) -> Value {
+    json!({"type":"system","subtype":"hook_response",
+           "hook_event":"Stop","hook_name":"Stop","hook_id":"h1",
+           "outcome":"success","exit_code":0,"stdout":stdout})
+}
+
+#[tokio::test]
+async fn stop_hook_block_continuation_waits_for_result() {
+    // Un Stop hook s'exécute APRÈS end_turn et AVANT result. S'il
+    // bloque (decision=block), le tour continue : le fallback ne doit
+    // ni résoudre pendant le hook ni sur le end_turn prématuré — le
+    // result final reste la résolution nominale, sans notice.
+    let turn = json!([
+        asst_end("one"),
+        hook_started(),
+        {"_sleep":0.4}, // hook long : end_turn déjà échu à 200 ms
+        hook_response("{\"decision\":\"block\",\"reason\":\"keep going\"}"),
+        // Continuation : les frames main-chain désarment la fin
+        // prématurée et le nouvel end_turn réarme la grâce.
+        {"type":"assistant","message":{"role":"assistant","content":[
+            {"type":"text","text":"suite"}],
+            "stop_reason":"tool_use"}},
+        asst_end("two"),
+        ok_result(),
+    ]);
+    let mut scen = init_scenario(json!([turn]));
+    scen["default_turn"] = json!([]);
+    scen["_env"] = fast_env();
+    let (mut c, _d) = start(scen).await;
+    let r = handshake(&mut c).await;
+    let sid = r["sessionId"].as_str().unwrap().to_string();
+
+    let v = send_prompt(&mut c, &sid, "one").await;
+    assert_eq!(v["result"]["stopReason"], "end_turn");
+    assert!(
+        fallback_notices(&c).is_empty(),
+        "fallback prématuré pendant/après Stop hook: {:?}",
+        fallback_notices(&c)
+    );
+}
+
+#[tokio::test]
+async fn stop_hook_allow_then_missing_result_still_falls_back() {
+    // Stop hook qui laisse finir (pas de decision=block) suivi d'un
+    // result manquant : le fallback doit tirer APRÈS la réponse du
+    // hook — les hooks ne doivent pas désarmer le fix #470.
+    let turn = json!([
+        asst_end("one"),
+        hook_started(),
+        {"_sleep":0.3},
+        hook_response("{}"),
+        // rien d'autre — pas de result (le bug upstream).
+    ]);
+    let mut scen = init_scenario(json!([turn]));
+    scen["default_turn"] = json!([]);
+    scen["_env"] = fast_env();
+    let (mut c, _d) = start(scen).await;
+    let r = handshake(&mut c).await;
+    let sid = r["sessionId"].as_str().unwrap().to_string();
+
+    let v = send_prompt(&mut c, &sid, "one").await;
+    assert_eq!(v["result"]["stopReason"], "end_turn");
+    let notices = fallback_notices(&c);
+    assert_eq!(notices.len(), 1, "notices: {notices:?}");
+    assert!(notices[0].contains("end_turn fallback"), "{notices:?}");
+}
+
+#[tokio::test]
+async fn silent_mid_turn_warns_then_cancel_kill_recovers() {
+    // Hang SANS end_turn ni result : tool_use puis silence total
+    // (#39700). Le fallback ne peut rien deviner — le watchdog doit
+    // (a) émettre un diagnostic visible, (b) transformer un cancel
+    // sans réponse en kill du process wedged (session reprenable).
+    let turn = json!([
+        {"type":"assistant","message":{"role":"assistant","content":[
+            {"type":"tool_use","id":"toolu_h","name":"Bash","input":{"command":"sleep 999"}}],
+            "stop_reason":"tool_use"}},
+        // rien d'autre — pas de result, pas d'end_turn.
+    ]);
+    let mut scen = init_scenario(json!([turn]));
+    scen["default_turn"] = json!([]);
+    // Pas d'on_interrupt : l'interrupt est ACKé mais le tour ne
+    // produit jamais de result → process wedged.
+    scen["_env"] = fast_env();
+    let (mut c, dir) = start(scen).await;
+    let r = handshake(&mut c).await;
+    let sid = r["sessionId"].as_str().unwrap().to_string();
+
+    let id = c.next_id;
+    c.next_id += 1;
+    c.send(
+        json!({"jsonrpc":"2.0","id":id,"method":"session/prompt","params":{
+        "sessionId":sid,"prompt":[{"type":"text","text":"hang"}]}}),
+    )
+    .await;
+
+    // (a) Notice de silence pendant que le prompt est en vol.
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(30);
+    loop {
+        let v = c.recv(deadline).await;
+        if let Some(u) = v.pointer("/params/update") {
+            if u["sessionUpdate"] == "notice"
+                && u["message"]
+                    .as_str()
+                    .unwrap_or("")
+                    .contains("claude silent")
+            {
+                break;
+            }
+        }
+    }
+
+    // (b) Cancel → interrupt ignoré → cancel_grace → kill → le prompt
+    // se solde en ERREUR (plus de working éternel).
+    c.notify("session/cancel", json!({"sessionId":sid})).await;
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(30);
+    let mut resp = None;
+    let mut saw_kill_notice = false;
+    while resp.is_none() {
+        let v = c.recv(deadline).await;
+        if v.get("id") == Some(&json!(id)) {
+            resp = Some(v);
+            continue;
+        }
+        if let Some(u) = v.pointer("/params/update") {
+            if u["sessionUpdate"] == "notice"
+                && u["message"]
+                    .as_str()
+                    .unwrap_or("")
+                    .contains("did not answer interrupt")
+            {
+                saw_kill_notice = true;
+            }
+        }
+    }
+    assert!(saw_kill_notice, "notice de kill absente");
+    let resp = resp.unwrap();
+    assert!(
+        resp.get("error").is_some(),
+        "prompt aurait dû échouer: {resp}"
+    );
+
+    // Le process claude est réellement mort.
+    let pidfile = dir.path().join("fake.pid");
+    let mut pid: Option<i32> = None;
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+    while pid.is_none() && tokio::time::Instant::now() < deadline {
+        if let Ok(s) = std::fs::read_to_string(&pidfile) {
+            pid = s.trim().parse().ok();
+        } else {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    }
+    let pid = pid.expect("fake.pid jamais écrit");
+    // Le prompt est soldé en erreur AVANT que kill() appelle
+    // start_kill — poller la mort réelle du process.
+    let mut alive = true;
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+    while alive && tokio::time::Instant::now() < deadline {
+        alive = unsafe { libc::kill(pid, 0) } == 0;
+        if alive {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    }
+    assert!(!alive, "process wedged toujours vivant: pid {pid}");
+}
+
+// ---------------------------------------------------------------------------
+// #496 : alias frères partageant un resolvedModel — le system/init du
+// premier tour ne doit pas faire rebasculer le modèle choisi.
+// ---------------------------------------------------------------------------
+
+/// « default » et « opus » résolvent vers le MÊME uid (claude-opus-9) :
+/// le system/init émis par claude à chaque (re)démarrage rapporte cet
+/// uid, et l'alignement sur le premier alias de la liste écrasait le
+/// choix « opus » → « default » au premier prompt.
+#[tokio::test]
+async fn first_turn_init_keeps_chosen_model_alias() {
+    let mut scen = effort_scenario();
+    scen["init"]["models"] = json!([
+        {"value":"default","displayName":"Default","resolvedModel":"claude-opus-9",
+         "supportsEffort":true,"supportedEffortLevels":["low","medium","high","xhigh","max"]},
+        {"value":"opus","displayName":"Opus","resolvedModel":"claude-opus-9",
+         "supportsEffort":true,"supportedEffortLevels":["low","medium","high","xhigh","max"]},
+        {"value":"haiku","displayName":"Haiku","resolvedModel":"claude-haiku-9",
+         "supportsEffort":true,"supportedEffortLevels":["low","medium","high"]}
+    ]);
+    // Le vrai claude émet system/init au premier tour avec l'uid résolu.
+    scen["turns"] = json!([[
+        {"type":"system","subtype":"init","session_id":"native-1",
+         "permissionMode":"default","model":"claude-opus-9"},
+        {"type":"result","subtype":"success","is_error":false,"stop_reason":"end_turn",
+         "usage":{"input_tokens":1,"output_tokens":1},
+         "total_cost_usd":0.0,"modelUsage":{}}
+    ]]);
+    let (mut c, _d) = start(scen).await;
+    let r = handshake(&mut c).await;
+    let sid = r["sessionId"].as_str().unwrap().to_string();
+
+    // Chemin création : modèle PUIS effort (ordre du dialog client).
+    c.call(
+        "session/set_config_option",
+        json!({"sessionId":sid,"configId":"model","value":"opus"}),
+    )
+    .await;
+    c.call(
+        "session/set_config_option",
+        json!({"sessionId":sid,"configId":"thought_level","value":"high"}),
+    )
+    .await;
+
+    let seen = c.notes.lock().unwrap().len();
+    c.call(
+        "session/prompt",
+        json!({"sessionId":sid,"prompt":[{"type":"text","text":"hi"}]}),
+    )
+    .await;
+
+    // La ré-annonce post-init doit conserver « opus » (pas de repli
+    // sur l'alias frère « default ») et l'effort « high ».
+    let u = c
+        .wait_update_scan("config_option_update", seen, |_| true)
+        .await;
+    let model = u["configOptions"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|o| o["id"] == "model")
+        .cloned()
+        .expect("model option missing");
+    assert_eq!(model["currentValue"], "opus", "{u}");
+    let opt = thought_level_opt(&u["configOptions"]).expect("thought_level perdu");
+    assert_eq!(opt["currentValue"], "high", "{u}");
+}

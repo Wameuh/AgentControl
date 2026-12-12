@@ -13,6 +13,7 @@
 
 import { invoke } from "./bridge";
 import { logUi, showErr } from "./dom";
+import { perfProbes } from "./probe";
 import { t } from "../i18n";
 import type { ConnLive } from "./types";
 
@@ -28,6 +29,26 @@ export function initRpc(d: {
   currentConn = d.currentConn;
   connState = d.connState;
   connGone = d.connGone ?? (() => false);
+}
+
+/** Vrai si l'erreur signifie « le démon ne connaît pas cette méthode »
+ *  — parse: unknown variant `x` (vieux ReqKind, #421) ou unknown method
+ *  (formes voisines). À traiter comme une INCAPACITÉ du démon, jamais
+ *  comme une erreur à montrer brute (#459). Volontairement plus large
+ *  que le isUnknownVariant du transport web : ici toute couche
+ *  (bridge Tauri, WS, acctl) peut produire le libellé. */
+export function isUnknownMethod(e: unknown): boolean {
+  const m = String(e);
+  // « client dispatch: unknown method » est produit par le bridge
+  // Tauri LOCAL (req_from sans bras pour la méthode) — jamais émis
+  // par le démon : ce n'est pas une incapacité serveur, ne pas
+  // basculer en « trop ancien » (#478).
+  if (m.includes("client dispatch:")) return false;
+  return (
+    m.includes("unknown variant") ||
+    m.includes("unknown method") ||
+    m.includes("unrecognized")
+  );
 }
 
 /** Erreur « conn perdue » du fast-fail/gate : flaggée pour distinguer le
@@ -46,7 +67,7 @@ function connLostErr(): Error {
 export function isConnLost(e: unknown, ck = ""): boolean {
   if ((e as { connLost?: boolean } | null)?.connLost) return true;
   if (ck && (connState(ck) ?? "ok") !== "ok") return true;
-  return /connexion ferm[ée]e|connection lost|connexion perdue/i.test(String(e));
+  return /connexion ferm[ée]e|connection lost|connexion perdue|connection closed/i.test(String(e));
 }
 
 // Attente bornée du retour « conn prête » : le backoff du
@@ -121,7 +142,18 @@ export async function call<T = unknown>(
     // RPC — tracé comme les autres issues (un fast-fail muet était
     // indistinguable d'un clic sans effet dans client.log).
     if (ck && (connState(ck) ?? "ok") !== "ok") throw connLostErr();
-    const r = await invoke<T>("call", { method, params: p });
+    // Sonde télémétrie (#297) : latence transport par méthode — le
+    // fast-fail ci-dessus n'est pas un appel RPC, il n'est pas mesuré.
+    const probe = perfProbes.rpc;
+    const t1 = probe ? performance.now() : 0;
+    let r: T;
+    try {
+      r = await invoke<T>("call", { method, params: p });
+    } catch (e) {
+      probe?.(method, performance.now() - t1);
+      throw e;
+    }
+    probe?.(method, performance.now() - t1);
     if (traced) {
       const sid =
         r && typeof r === "object" && "session" in r
@@ -132,7 +164,7 @@ export async function call<T = unknown>(
     return r;
   } catch (e) {
     if (traced)
-      logUi("error", `rpc ${method} échec après ${Date.now() - t0} ms (conn ${connLabel}): ${e}`);
+      logUi("error", `rpc ${method} failed after ${Date.now() - t0} ms (conn ${connLabel}): ${e}`);
     throw e;
   }
 }
@@ -155,7 +187,7 @@ export function callBg<T = unknown>(
  *  échec applicatif → toast comme ailleurs. */
 export function bgErr(prefix: string, e: unknown, ck = "") {
   if (isConnLost(e, ck)) {
-    logUi("warn", `${prefix}: ${e} — transitoire conn`);
+    logUi("warn", `${prefix}: ${e} — transient conn`);
     return;
   }
   showErr(`${prefix}: ${e}`);

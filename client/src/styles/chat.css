@@ -1,6 +1,7 @@
-/* Liens de fichiers cliquables dans les messages */
-.flink { color: var(--violet); text-decoration: underline dotted; cursor: pointer; }
-.flink:hover { color: var(--accent); }
+/* Liens de fichiers cliquables dans les messages — une seule couleur
+   de lien, dérivée de l'accent (--link, base.css). */
+.flink { color: var(--link); text-decoration: underline dotted; cursor: pointer; }
+.flink:hover { color: var(--link); text-decoration-style: solid; }
 
 
 /* Chat */
@@ -8,10 +9,15 @@
 
 /* Bouton flottant "revenir au dernier message" (visible si scrollé haut) */
 #btn-bottom {
-  position: absolute; right: 18px; bottom: 100px; z-index: 15;
+  /* Accroché au bord droit de la colonne de lecture (centrée, largeur
+     --read-col-w — 900 px par défaut, cf. core/readwidth.ts #457), pas à
+     celui de la fenêtre : 50% - demi-largeur + 34 px = bord de colonne
+     moins padding 16 et marge 18. Le max() garde 34 px sous le bord sur
+     les fenêtres étroites et en pleine largeur. */
+  position: absolute; right: max(34px, calc(50% - var(--read-col-h, 450px) + 34px)); bottom: calc(100px + var(--dock-h, 0px)); z-index: 15;
   border-radius: 999px; padding: 7px 14px; font-size: 14px;
   background: var(--panel-solid); border: 1px solid var(--line-strong);
-  color: var(--accent); cursor: pointer; box-shadow: 0 4px 18px rgba(0, 0, 0, .4);
+  color: var(--accent-ink); cursor: pointer; box-shadow: 0 4px 18px rgba(0, 0, 0, .4);
 }
 #btn-bottom:hover { color: var(--ink); border-color: var(--accent); }
 #btn-bottom .ic { width: 14px; height: 14px; }
@@ -43,18 +49,296 @@
 .toast.t-error { border-left-color: var(--err); }
 .toast-msg { flex: 1; min-width: 0; white-space: pre-wrap; word-break: break-word; user-select: text; }
 .toast-x { flex: none; padding: 0 5px; font-size: 11px; opacity: .55; }
-.toast-x:hover { opacity: 1; color: var(--accent); }
+.toast-x:hover { opacity: 1; color: var(--accent-ink); }
 
-/* flex-wrap : quand la fenêtre est étroite, #chat-opts (order:20) part
-   en 2e ligne scrollable — les actions (Stop…) restent visibles. */
+/* Progression du téléchargement APK (update Android) : toast dédié non
+   auto-dismiss, remplacé par le résultat d'install. */
+.update-progress { flex-direction: column; gap: 8px; min-width: 260px; }
+.update-progress .upd-p-msg { width: 100%; }
+.update-progress .upd-p-bar {
+  width: 100%; height: 4px; border-radius: 999px; overflow: hidden;
+  background: var(--line);
+}
+.update-progress .upd-p-bar i {
+  display: block; height: 100%; width: 0; border-radius: inherit;
+  background: var(--accent); transition: width .2s ease-out;
+}
+.update-progress.indeterminate .upd-p-bar i {
+  width: 40%; animation: upd-p-slide 1.1s ease-in-out infinite;
+}
+@keyframes upd-p-slide {
+  0% { transform: translateX(-100%); }
+  100% { transform: translateX(250%); }
+}
+@media (prefers-reduced-motion: reduce) {
+  .update-progress.indeterminate .upd-p-bar i { animation: none; }
+}
+
+/* En-tête session : 3 grappes fixes — identité (le titre a la priorité
+   d'espace), réglages (bouton résumé), actions. Pas de wrap :
+   quand ça coince, les icônes d'action passent dans le menu ⋯ (media
+   query plus bas) au lieu de passer à la ligne (C4).
+   .ch-in = coquille de colonne : même largeur que #events/#composer
+   (max-width var(--read-col-w), #457) → les bords de l'en-tête et du
+   fil sont alignés en grand écran (#490), et c'est le CONTENEUR des
+   paliers @container — les seuils mesurent la largeur utile réelle
+   des grappes (colonne plafonnée), pas la fenêtre ni la colonne chat
+   entière. .ch-row porte la mise en flex + les gouttières. */
 #chat-header {
-  display: flex; align-items: center; flex-wrap: wrap; gap: 7px 10px;
-  padding: 10px 16px; background: var(--glass); backdrop-filter: blur(14px);
+  padding: 10px 0; background: var(--glass); backdrop-filter: blur(14px);
   border-bottom: 1px solid var(--line);
 }
-#chat-title { font-weight: 500; flex: 1; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; cursor: text; }
-#chat-title:hover { color: var(--accent); }
-.title-edit { flex: 1; background: transparent; color: var(--ink); border: 0; border-bottom: 1px solid var(--accent); font: inherit; font-weight: 500; outline: none; }
+.ch-in {
+  width: 100%; max-width: var(--read-col-w, 900px); margin-inline: auto;
+  container-type: inline-size;
+}
+.ch-row {
+  display: flex; align-items: center; gap: 10px; flex-wrap: nowrap;
+  padding-inline: 16px; min-width: 0;
+}
+.ch-cl { display: flex; align-items: center; gap: 8px; min-width: 0; }
+.ch-id { flex: 1 1 auto; min-width: 0; }
+/* Badges de l'identité : jamais de dépassement — ils rétrécissent avec
+   ellipsis APRÈS le titre (le flex-shrink est proportionnel à la taille
+   de base : le titre, plus large, absorbe l'essentiel de la perte).
+   Sans quoi leur débordement recouvrait la grappe réglages (#455). */
+/* Filet de sécurité aux largeurs dégénérées (#453) : les badges ont un
+   padding incompressible — sans clip déclaré, leur somme débordait de
+   la grappe (lint d'overflow). Les enfants truncquent déjà en ellipsis
+   en amont ; le clip n'agit qu'en dernier recours. */
+.ch-id, .ch-set { overflow: hidden; text-overflow: ellipsis; }
+.ch-id .badge {
+  flex: 0 1 auto; min-width: 0; max-width: 100%;
+  overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
+}
+/* Réglages agent : rétrécissables aussi — le texte « agent · modèle »
+   ellipsise dans #agent-opts au lieu de déborder sur les actions.
+   Plancher = min-content du bouton (padding + chevron : ~44 px) —
+   en dessous le contenu serait rogné sans ellipsis possible (#455). */
+.ch-set { flex: 0 1 auto; min-width: 0; }
+.ch-set:has(> #agent-opts:not([hidden])) { min-width: 44px; }
+.ch-act { flex: none; gap: 6px; }
+
+/* Titre = bouton « titre ▾ » : clic → renommage inline. Le texte vit
+   dans .ct-txt. Plancher ~84 px (#490) : le titre est l'info
+   essentielle — il tronque en dernier et reste toujours partiellement
+   visible, jamais réduit au chevron seul (les métadonnées et le
+   résumé des réglages cèdent la place avant, voir les paliers
+   @container plus bas). */
+#chat-title {
+  display: inline-flex; align-items: center; gap: 5px; min-width: 84px;
+  max-width: 100%; padding: 3px 6px; border: 0; border-radius: 7px;
+  overflow: hidden; text-overflow: ellipsis;
+  background: transparent; color: var(--ink); font: inherit;
+  font-weight: 500; cursor: pointer;
+}
+#chat-title:hover { color: var(--accent-ink); background: rgba(var(--tint-rgb), .07); }
+#chat-title .ct-txt { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+#chat-title .ct-chev { display: inline-flex; flex: none; color: var(--dim); }
+#chat-title .ct-chev .ic { width: 12px; height: 12px; }
+.title-edit { flex: 1; min-width: 0; background: transparent; color: var(--ink); border: 0; border-bottom: 1px solid var(--accent); font: inherit; font-weight: 500; outline: none; }
+
+/* Bouton résumé des réglages agent : « agent · modèle ▾ » — un seul
+   contrôle pour mode/modèle/effort/vitesse/auto-compact (panneau
+   #agent-opts-pop, voir plus bas). Pilule comme les badges voisins de
+   l'en-tête (état, bypass, contexte) : même famille sans-serif, même
+   graisse — métadonnée neutre, pas de teinte d'alerte (#463). */
+#agent-opts {
+  display: inline-flex; align-items: center; gap: 6px; max-width: 240px;
+  min-width: 44px; overflow: hidden; text-overflow: ellipsis;
+  padding: 4px 12px; border: 1px solid var(--line); border-radius: 999px;
+  background: var(--panel-solid); color: var(--ink);
+  font: inherit; font-size: 12px; font-weight: 500; cursor: pointer;
+}
+#agent-opts:hover { border-color: var(--line-strong); }
+#agent-opts[aria-expanded="true"] { border-color: var(--accent); }
+#agent-opts .ao-txt {
+  min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
+}
+#agent-opts .ao-chev { display: inline-flex; flex: none; color: var(--dim); }
+#agent-opts .ao-chev .ic { width: 11px; height: 11px; }
+
+/* « Interrompre » libellé (état occupé) — action destructive douce :
+   même boîte que les icônes voisines (--line, pas de bordure
+   renforcée, 30 px de haut), l'alerte vit dans la teinte err de
+   l'icône — visible sans être un panneau d'alarme. Le survol passe
+   texte + icône en --err avec une bordure err à mi-force ; l'appui
+   assombrit légèrement. */
+#btn-cancel {
+  display: inline-flex; align-items: center; justify-content: center; gap: 6px;
+  height: 30px; padding: 0 12px;
+  border: 1px solid var(--line); border-radius: 8px;
+  background: var(--panel-solid); color: var(--ink);
+  font: inherit; font-size: 12.5px; cursor: pointer;
+}
+/* Le sélecteur #chat-header button .ic (spécificité supérieure) pose
+   15 px sur toute icône du header — on vise juste en dessous des
+   act-ico (14 px) pour la silhouette « libellé + icône ». */
+#chat-header #btn-cancel .ic {
+  width: 13px; height: 13px; flex: none;
+  color: color-mix(in srgb, var(--err) 55%, var(--dim));
+}
+#btn-cancel:hover {
+  color: var(--err);
+  border-color: color-mix(in srgb, var(--err) 50%, var(--line-strong));
+}
+#chat-header #btn-cancel:hover .ic,
+#chat-header #btn-cancel:focus-visible .ic { color: var(--err); }
+#btn-cancel:active { filter: brightness(.95); }
+#btn-cancel:focus-visible { outline: 2px solid var(--accent); outline-offset: 1px; }
+
+/* Focus clavier + appui pour toute la grappe d'actions : même langage
+   partout (anneau accent, enfoncement léger) — avant, seuls les
+   hovers étaient stylés. #agent-opts a besoin d'un outline rentrant :
+   son conteneur .ch-set porte overflow:hidden, un offset positif
+   serait clippé (pattern summary settings, outline-offset:-2px). */
+#chat-header .act-ico:focus-visible, #chat-header #chat-more:focus-visible {
+  outline: 2px solid var(--accent); outline-offset: 1px;
+}
+#agent-opts:focus-visible {
+  outline: 2px solid var(--accent); outline-offset: -2px;
+}
+#chat-header .act-ico:active, #chat-header #chat-more:active,
+#agent-opts:active { filter: brightness(.96); }
+
+/* Icônes d'action du header : une seule taille de contrôle (B8) —
+   #btn-cancel (libellé) et #chat-title gardent leur propre style. */
+#chat-header .act-ico, #chat-header #chat-more {
+  display: inline-flex; align-items: center; justify-content: center;
+  width: 30px; height: 30px; padding: 0; flex: none;
+  border: 1px solid var(--line); border-radius: 8px;
+  background: var(--panel-solid); color: var(--dim); cursor: pointer;
+}
+#chat-header .act-ico .ic, #chat-more .ic { width: 14px; height: 14px; display: block; }
+#chat-header .act-ico:hover, #chat-more:hover { color: var(--ink); border-color: var(--line-strong); }
+/* ⋯ desktop : visible quand une session est ouverte (géré par
+   syncChatHead) — le display:none de base.css est levé ici. */
+body:not(.android) #chat-more { display: inline-flex; }
+#chat-more[aria-expanded="true"] { color: var(--ink); border-color: var(--accent); }
+
+/* Fenêtre trop étroite : les icônes recherche/fichiers/terminal basculent
+   dans le menu ⋯ au lieu de déformer l'en-tête — Interrompre et ⋯
+   restent toujours visibles. */
+@media (max-width: 900px) {
+  #btn-search, #btn-files, #btn-term { display: none !important; }
+}
+/* Requête CONTAINER en renfort (#453, #490) : un panneau Fichiers ouvert
+   réduit la COLONNE chat à ~250 px même sur grand écran — le media
+   query viewport ne suffit pas. Le conteneur est .ch-in (largeur =
+   colonne de lecture plafonnée) : les paliers d'ordre de sacrifice plus
+   bas s'y mesurent aussi. Repli conservé ci-dessus pour les vieux
+   moteurs sans container queries (WebKitGTK). */
+@container (max-width: 700px) {
+  #chat-header #btn-search, #chat-header #btn-files, #chat-header #btn-term {
+    display: none !important;
+  }
+}
+
+/* Dégradation progressive de l'en-tête (#455) — REPLI viewport pour
+   les moteurs sans container queries : les paliers @container plus bas
+   (après les définitions des badges) implémentent le vrai ordre de
+   sacrifice sur la largeur de la colonne chat ; ici on allège les
+   chips secondaires : pastille bypass → icône ⚠ seule (le title garde
+   l'explication), jauge contexte → sans sa barre, puis Interrompre
+   icône-seule — les textes restants ellipsisent. */
+@media (max-width: 1100px) {
+  #chat-bypass { padding: 3px 8px; }
+  #chat-bypass .bp-txt { display: none; }
+}
+@media (max-width: 950px) {
+  #chat-ctx .ctx-bar { display: none; }
+  #chat-rl .rl-bar { display: none; }
+  #agent-opts { max-width: 170px; }
+}
+@media (max-width: 640px) {
+  /* « Interrompre » passe icône-seule quand il ne reste plus la place
+     que pour l'essentiel (gemme/jauge effacées plus bas — la règle
+     display:none doit passer APRÈS leurs display:inline-flex). */
+  /* icône-seule : même silhouette 30×30 que les act-ico voisines. */
+  #btn-cancel { width: 30px; padding: 0; }
+  #btn-cancel [data-i18n] { display: none; }
+}
+
+/* Panneau « Réglages de l'agent » (desktop) : ancré sous #agent-opts,
+   chaque option libellée — mêmes classes .ss-* que la feuille Session
+   mobile, dimensionnées pour le desktop. */
+#agent-opts-pop {
+  position: fixed; z-index: 84; width: 340px; max-width: calc(100vw - 16px);
+  max-height: 62vh; overflow-y: auto;
+  background: var(--panel-solid); border: 1px solid var(--line-strong);
+  border-radius: 12px; box-shadow: 0 12px 32px rgba(0, 0, 0, .45);
+  padding: 8px 10px 10px;
+  animation: tbm-in .14s cubic-bezier(.2, .8, .2, 1);
+}
+#aop-head {
+  display: flex; align-items: center; justify-content: space-between;
+  padding: 2px 2px 6px; margin-bottom: 4px;
+  border-bottom: 1px solid var(--line);
+}
+#aop-title { font-size: 12px; font-weight: 600; letter-spacing: .09em; text-transform: uppercase; color: var(--dim); }
+#aop-close {
+  display: inline-flex; align-items: center; justify-content: center;
+  width: 26px; height: 26px; padding: 0; border: 0; border-radius: 6px;
+  background: transparent; color: var(--dim); cursor: pointer;
+}
+#aop-close:hover { color: var(--ink); background: rgba(var(--tint-rgb), .07); }
+#aop-close .ic { width: 13px; height: 13px; }
+.aop-bypass {
+  display: flex; align-items: center; gap: 9px;
+  margin: 2px 0 8px; padding: 8px 10px; border-radius: 9px;
+  border: 1px solid color-mix(in srgb, var(--gold) 45%, transparent);
+  background: color-mix(in srgb, var(--gold) 10%, transparent);
+  color: var(--gold); font-size: 12.5px;
+}
+.aop-bypass .ic { width: 15px; height: 15px; flex: none; }
+#agent-opts-pop .ss-sec { display: flex; flex-direction: column; margin-bottom: 6px; }
+#agent-opts-pop .ss-label {
+  display: flex; align-items: center; justify-content: space-between;
+  font-size: 11px; font-weight: 600; letter-spacing: .09em;
+  text-transform: uppercase; color: var(--dim); margin: 4px 2px 3px;
+}
+#agent-opts-pop .ss-sec.bp .ss-label { color: var(--gold); }
+#agent-opts-pop .ss-refresh {
+  display: inline-flex; align-items: center; padding: 2px; margin: -4px -4px -4px 0;
+  border: 0; background: transparent; color: var(--dim); border-radius: 6px; cursor: pointer;
+}
+#agent-opts-pop .ss-refresh:hover { color: var(--ink); }
+#agent-opts-pop .ss-refresh .ic { width: 13px; height: 13px; }
+#agent-opts-pop .ss-seg {
+  display: flex; gap: 3px; padding: 3px; border-radius: 10px;
+  background: rgba(var(--tint-rgb), .06);
+}
+#agent-opts-pop .ss-seg-item {
+  flex: 1; min-width: 0; padding: 5px 8px; border: 0; border-radius: 7px;
+  font-size: 12.5px; color: var(--muted); background: transparent;
+  cursor: pointer; overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
+}
+#agent-opts-pop .ss-seg-item:hover { color: var(--ink); }
+#agent-opts-pop .ss-seg-item.on { background: rgba(var(--tint-rgb), .13); color: var(--ink); font-weight: 500; }
+#agent-opts-pop .ss-radios { display: flex; flex-direction: column; }
+#agent-opts-pop .ss-radio {
+  display: flex; align-items: center; gap: 9px; width: 100%;
+  padding: 5px 8px; border: 0; border-radius: 8px; background: transparent;
+  font-size: 13px; color: var(--ink); text-align: left; cursor: pointer;
+}
+#agent-opts-pop .ss-radio:hover { background: rgba(var(--tint-rgb), .07); }
+#agent-opts-pop .ss-radio .ss-dot {
+  width: 14px; height: 14px; flex: none; border-radius: 50%;
+  border: 1.5px solid var(--line-strong);
+}
+#agent-opts-pop .ss-radio.on .ss-dot {
+  border-color: var(--accent); background: var(--accent);
+  box-shadow: inset 0 0 0 3px var(--panel-solid);
+}
+#agent-opts-pop .ss-radio .ss-rn {
+  flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
+}
+#agent-opts-pop .ss-radio .ss-note { flex: none; font-size: 11.5px; color: var(--dim); }
+#agent-opts-pop .ss-radio.ss-fusion { color: var(--fg); }
+#agent-opts-pop .ss-radio.ss-fusion .ic { width: 14px; height: 14px; color: var(--dim); }
+#agent-opts-pop .ss-free { display: flex; gap: 6px; }
+#agent-opts-pop .ss-free input { flex: 1; min-width: 0; }
+#agent-opts-pop .ss-free .ss-apply { flex: none; padding: 4px 12px; font-size: 12.5px; }
 
 /* Gemme animée — l'agent réfléchit (vrai cristal, palette améthyste) */
 #chat-gem {
@@ -62,6 +346,10 @@
   filter: drop-shadow(0 0 5px rgba(196, 169, 220, .6));
 }
 #chat-gem svg { width: 100%; height: 100%; display: block; animation: gemspin 1.4s ease-in-out infinite; }
+/* gemspin (rotateY) gonfle scrollWidth/Height des ancêtres de ~23 px
+   fantômes — aucun pixel visible hors boîte (mesuré). Le clip borne la
+   propagation aux hôtes à taille fixe ; data-lint-ok l'exempte du lint. */
+#chat-gem, .load-gem { overflow: hidden; }
 @keyframes gemspin {
   0% { transform: rotateY(0) scale(1); }
   50% { transform: rotateY(180deg) scale(.8); }
@@ -105,7 +393,60 @@
 #empty-txt { max-width: 380px; }
 #empty-cta { pointer-events: auto; margin-top: 8px; }
 
-#events { flex: 1; overflow-y: auto; padding: 12px 16px; display: flex; flex-direction: column; gap: 3px; }
+#events {
+  flex: 1; overflow-y: auto; padding: 12px 16px;
+  display: flex; flex-direction: column; gap: 3px;
+}
+/* Colonne de lecture centrée (~900 px bord à bord) : fil, file et
+   composer partagent la même largeur — les bulles user s'alignent à
+   droite DE LA COLONNE, plus au bord de la fenêtre (fini les ~600 px
+   de vide en grand écran). Les panneaux du fil (file, épinglés,
+   étapes) suivent la colonne ; le terminal reste pleine largeur. */
+#events, #queue-bar, #queue-panel, #pins-panel, #steps-panel, #perm-dock, #sess-life, #composer {
+  /* width:100% requis : sans taille transverse définie, les marges
+     auto absorbent tout l'espace libre et l'item se shrink-wrappe
+     (fit-content) au lieu de s'étirer puis se centrer.
+     --read-col-w : préférence locale « ac-read-w » (core/readwidth.ts,
+     #457) — 900 px défaut, 1200 px / 100 % / px libre au choix. */
+  width: 100%; max-width: var(--read-col-w, 900px); margin-inline: auto;
+}
+
+/* Poignée de redimensionnement de la colonne (#457) : fine ligne vertical
+   sur le bord droit de la colonne, zone de saisie de 14 px DANS LA MARGE
+   (left/top/height posés en JS par core/readwidth.ts — jamais sur la
+   scrollbar de #events). Sous les overlays
+   (#chat.*-open, z 25) et masquée par le JS sur Android / fenêtre
+   étroite — le réglage « Pleine largeur » reste accessible dans les
+   Paramètres → Discussion. */
+#read-col-grip {
+  position: absolute; z-index: 6; width: 14px;
+  cursor: col-resize; touch-action: none;
+}
+#read-col-grip::before {
+  /* La boîte de saisie est dans la marge (à droite du bord de colonne) —
+     le filet se peint sur le bord lui-même, à gauche de la boîte. */
+  content: ""; position: absolute; top: 0; bottom: 0; left: 0;
+  width: 2px; border-radius: 2px;
+  background: var(--dim); opacity: .3; transition: opacity .15s, background .15s;
+}
+#read-col-grip:hover::before { opacity: .8; }
+#read-col-grip.drag::before, #read-col-grip.drag {
+  opacity: 1;
+}
+#read-col-grip.drag::before { background: var(--accent); }
+/* Focus clavier : filet accent — l'outline est retiré mais l'indicateur
+   reste visible (le grip est un séparateur redimensionnable). */
+#read-col-grip:focus-visible { outline: none; }
+#read-col-grip:focus-visible::before {
+  opacity: .9; background: var(--accent);
+}
+body.android #read-col-grip { display: none !important; }
+
+/* Voile sous le fil : teinte --bg à alpha élevé (--thread-bg, base.css)
+   — la triangulation du mesh transparaît en filigrane sans compromettre
+   la lecture, et sans backdrop-filter (coût scroll sur grande surface).
+   Les marges de la colonne et l'accueil laissent le mesh plein. */
+#events:has(> .ev) { background: var(--thread-bg); }
 .ev { line-height: 1.45; }
 .msg, .sysline, .errline { padding: 5px 10px; }
 #scroll-sentinel { height: 1px; }
@@ -143,7 +484,7 @@
 .sr-row:hover { background: rgba(var(--tint-rgb), .06); }
 .sr-row.cur { background: rgba(var(--accent-rgb), .14); }
 .sr-type {
-  flex: none; font-size: 10.5px; color: var(--violet);
+  flex: none; font-size: 10.5px; color: var(--muted);
   border: 1px solid var(--line); border-radius: 6px; padding: 1px 6px;
 }
 .sr-ts { flex: none; color: var(--dim); font-size: 11px; }
@@ -154,17 +495,19 @@
 #search-more {
   width: 100%; padding: 8px; background: none; border: 0;
   border-top: 1px solid var(--line); border-radius: 0;
-  color: var(--accent); font-size: 12px; cursor: pointer;
+  color: var(--accent-ink); font-size: 12px; cursor: pointer;
 }
 #search-more:hover { background: rgba(var(--tint-rgb), .05); }
 /* Flash sur le bloc ciblé par un saut de recherche */
 @keyframes hit-flash {
-  0% { background: rgba(224, 201, 150, .35); }
+  0% { background: color-mix(in srgb, var(--gold) 35%, transparent); }
   100% { background: transparent; }
 }
 .ev.hit-flash { animation: hit-flash 1.6s ease-out; border-radius: 8px; }
 
-.ev { max-width: 860px; width: fit-content; }
+/* Largeur des events : la colonne #events fait le plafond — plus de
+   cap propre (860 px) qui décalait la lecture par rapport au composer. */
+.ev { max-width: 100%; width: fit-content; }
 .msg { padding: 9px 14px; border-radius: 14px; white-space: pre-wrap; word-break: break-word; }
 .msg.user {
   background: var(--msg-user-bg); color: var(--msg-user-fg); align-self: flex-end;
@@ -195,7 +538,7 @@
 .um-toggle {
   display: inline-block; margin-top: 3px; padding: 0;
   background: none; border: 0; cursor: pointer; font: inherit;
-  color: var(--msg-user-link); font-size: 12px; font-weight: 700; opacity: .9;
+  color: var(--msg-user-link); font-size: 12px; font-weight: 700;
 }
 .um-toggle:hover { text-decoration: underline; }
 .um-toggle .ic-caret { width: 10px; height: 10px; }
@@ -205,20 +548,31 @@
   display: inline-block; font-size: 10px; font-weight: 700; letter-spacing: .4px;
   text-transform: uppercase; padding: 1px 6px; margin-right: 2px;
   border-radius: 999px; border: 1px solid var(--msg-user-link);
-  color: var(--msg-user-link); vertical-align: 1px; opacity: .85;
+  color: var(--msg-user-link); vertical-align: 1px;
 }
 /* pastille « via <service> » sur un user_message émis par un service
-   (session créée avec origin) — violet : provenance programme, pas humain. */
+   (session créée avec origin) — teinte lien de la bulle : provenance
+   programme, pas humain. */
 .origin-badge {
   display: inline-block; font-size: 10px; font-weight: 700; letter-spacing: .4px;
   padding: 1px 6px; margin-right: 2px;
-  border-radius: 999px; border: 1px solid var(--violet);
-  color: var(--violet); vertical-align: 1px; opacity: .9;
+  border-radius: 999px; border: 1px solid var(--msg-user-link);
+  color: var(--msg-user-link); vertical-align: 1px;
 }
 .msg.agent {
-  background: rgba(196, 169, 220, .1);
-  border: 1px solid rgba(196, 169, 220, .22);
-  border-radius: 14px 14px 14px 4px;
+  /* Message agent = texte plein sur le voile, sans carte : le modèle
+     « surfaces pleines » de la vue Orchestrateur — fini les cartes
+     mauves translucides qui laissaient voir la mosaïque à travers. */
+  width: 100%;
+  background: none; border: 0; border-radius: 0;
+  padding: 6px 0;
+}
+/* Pensée repliée : même colonne pleine largeur que les messages. */
+.thought { width: 100%; }
+/* Mesure de lecture : la prose courante reste ~72 caractères ; le code,
+   les tableaux et les images prennent toute la largeur de la colonne. */
+:is(.msg.agent, .thought) .md > :is(p, .mdl, .mdh, blockquote) {
+  max-width: 72ch;
 }
 /* Message agent→agent : teinte verte + en-tête cliquable (aller à la session pair) */
 .msg.peer {
@@ -248,9 +602,15 @@
 .md .mdh3 { font-size: 14px; } .md .mdh4, .md .mdh5, .md .mdh6 { font-size: 13px; }
 .md .mdl { margin: 6px 0; padding-left: 22px; }
 .md ul.mdl { list-style: disc; }
-.md ol.mdl { list-style: decimal; }
+/* ol plus large : les marqueurs « 10. »/« 99. » (outside) déborderaient
+   de 22px — 30px couvre ~3 chiffres sans casser la densité. */
+.md ol.mdl { list-style: decimal; padding-left: 30px; }
+/* Sous-listes réelles (<ol>/<ul> dans le <li>, #477) : gouttière plus
+   courte aux niveaux profonds ; ol emboîté garde de la place pour les
+   marqueurs multi-chiffres. */
+.md .mdl .mdl { margin: 2px 0; padding-left: 18px; }
+.md .mdl ol.mdl { padding-left: 24px; }
 .md .mdl li { margin: 2px 0; }
-.md .mdl li.md-sub { margin-left: 18px; list-style: circle; }
 .md blockquote {
   margin: 6px 0; padding: 4px 12px; border-left: 3px solid var(--accent);
   background: rgba(var(--tint-rgb), .05); border-radius: 0 8px 8px 0; color: var(--muted);
@@ -296,14 +656,29 @@
 .md .mdt th, .md .mdt td { border: 1px solid var(--line); padding: 4px 10px; text-align: left; }
 .md .mdt th { background: rgba(var(--tint-rgb), .08); }
 .md hr { border: none; border-top: 1px solid var(--line); margin: 10px 0; }
-.md a { color: var(--sage); }
+.md a { color: var(--link); }
 /* Images inline (option Settings) — cliquables via l'<a> englobant */
 img.md-img {
   display: block; max-width: 100%; max-height: 340px;
   margin: 6px 0; border-radius: 8px; border: 1px solid var(--line);
 }
+/* Placeholder d'image distante (mode « au clic », N6) — chip discrète
+   annonçant l'hôte ; le fetch ne part qu'au clic (expandImgPh). */
+.md-img-ph {
+  display: inline-flex; align-items: center; gap: 6px;
+  margin: 4px 0 4px 6px; padding: 3px 10px; font: inherit; font-size: 12px;
+  color: var(--dim); background: rgba(var(--tint-rgb), .06);
+  border: 1px dashed var(--line); border-radius: 8px; cursor: pointer;
+}
+.md-img-ph:hover, .md-img-ph:focus-visible {
+  color: var(--ink); border-color: var(--accent); outline: none;
+}
 .th-body { margin: 6px 0; font-family: Instrument, sans-serif; }
 .sysline { color: var(--dim); font-size: 12px; padding: 1px 8px; }
+/* Run de syslines techniques replié (#435) : une ligne « détails »
+   pour tout le bloc — le détail complet se déplie en dessous. */
+.sysrun-list { padding: 2px 8px 6px 26px; font-size: 12px; color: var(--muted); }
+.sysrun-list > div { padding: 1px 0; }
 .sysline .ic { width: 11px; height: 11px; }
 .sysline .ic-loader { animation: spin 1s linear infinite; }
 .errline { color: var(--err); font-size: 13px; }
@@ -317,28 +692,58 @@ img.md-img {
 
 /* Tool calls pliables */
 .tool {
-  min-width: 320px; max-width: 860px;
+  width: 100%; min-width: 320px;
   border: 1px solid var(--line); border-radius: 12px;
   background: var(--panel); backdrop-filter: blur(8px); overflow: hidden;
 }
 .tool-head { display: flex; align-items: center; gap: 8px; padding: 8px 12px; cursor: pointer; user-select: none; }
 .tool-head:hover { background: rgba(var(--tint-rgb), .05); }
-.tool-head.has-new .tool-ico { animation: pulse 1.2s infinite; color: var(--accent); }
-.tool-ico { flex: none; }
-.tool-title { flex: 1; font-family: Mono, ui-monospace, monospace; font-size: 12.5px; color: var(--accent); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.tool-ico { flex: none; position: relative; }
+/* Activité d'invocation : la clé pulse tant que le tool est
+   pending/running (classe tool-active posée par le renderer, synchronisée
+   à chaque tool_call_update et à la mort de session). Distincte de
+   has-new : sortie arrivée bloc replié = pastille statique, jamais
+   animée — « non lu » ne doit pas se déguiser en « ça tourne ». */
+.tool-head.tool-active .tool-ico { animation: pulse 1.2s infinite; color: var(--accent-ink); }
+.tool-head.has-new .tool-ico { color: var(--accent-ink); }
+.tool-head.has-new .tool-ico::after {
+  content: ""; position: absolute; top: -2px; right: -4px;
+  width: 6px; height: 6px; border-radius: 50%;
+  background: var(--accent);
+}
+@media (prefers-reduced-motion: reduce) {
+  /* L'icône garde l'accent statique : l'activité reste lisible sans
+     mouvement. */
+  .tool-head.tool-active .tool-ico { animation: none; }
+}
+.tool-title { flex: 1; font-family: Mono, ui-monospace, monospace; font-size: 12.5px; color: var(--accent-ink); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .tool-body { border-top: 1px solid var(--line); padding: 9px 12px; }
 .tool-cmd { margin: 0 0 8px; padding: 6px 9px; font: 12px/1.5 Mono, ui-monospace, monospace; white-space: pre-wrap; word-break: break-all; color: var(--fg); background: rgba(var(--tint-rgb), .05); border-left: 2px solid var(--accent); border-radius: 6px; }
 .tool-out { margin: 0; font: 12px/1.5 Mono, ui-monospace, monospace; white-space: pre-wrap; word-break: break-all; color: var(--muted); max-height: 400px; overflow-y: auto; }
-.tool-diff { margin: 8px 0 0; font: 12px Mono, ui-monospace, monospace; color: var(--violet); white-space: pre-wrap; }
+.tool-diff { margin: 8px 0 0; font: 12px Mono, ui-monospace, monospace; color: var(--muted); white-space: pre-wrap; }
 .btn-more, .btn-cmd { margin-top: 7px; font-size: 12px; }
 
-/* Permissions / questions */
+/* Permissions / questions — la demande est l'élément le plus
+   important du fil : fond teinté or (accent pour les questions),
+   titre en en-tête séparé, boutons espacés de 8 px, action
+   principale (allow_once) en plein. */
 .perm {
-  border: 1px solid var(--line); border-left: 3px solid var(--gold);
-  border-radius: 12px; background: var(--panel); padding: 10px 12px;
+  width: 100%;
+  border: 1px solid color-mix(in srgb, var(--gold) 45%, var(--line));
+  border-left: 3px solid var(--gold);
+  border-radius: 12px;
+  background: color-mix(in srgb, var(--gold) 10%, var(--panel));
+  padding: 10px 12px;
   display: flex; flex-wrap: wrap; gap: 8px; align-items: center;
 }
-.perm-title { flex-basis: 100%; font-weight: 500; }
+.perm.question {
+  border-left-color: var(--accent);
+  background: color-mix(in srgb, var(--accent) 10%, var(--panel));
+}
+.perm-title {
+  flex-basis: 100%; font-weight: 600; padding-bottom: 7px;
+  border-bottom: 1px solid var(--line);
+}
 .perm-kind { font-size: 11px; color: var(--gold); border: 1px solid var(--gold); border-radius: 6px; padding: 0 5px; margin-left: 6px; }
 .perm-detail {
   flex-basis: 100%; margin: 0; padding: 7px 9px;
@@ -346,10 +751,171 @@ img.md-img {
   color: var(--muted); background: rgba(var(--tint-rgb), .04);
   border: 1px solid var(--line); border-radius: 8px; max-height: 200px; overflow-y: auto;
 }
+.perm-opts { flex-basis: 100%; display: flex; flex-wrap: wrap; gap: 8px; }
 .btn-allow { border-color: var(--ok); color: var(--ok); }
 .btn-reject { border-color: var(--err); color: var(--err); }
+/* Action principale : allow_once — bouton plein accent, comme le
+   pd-primary du dock mobile. */
+.perm-opts .perm-primary {
+  background: var(--accent); border-color: var(--accent);
+  color: var(--on-accent); font-weight: 500;
+}
+.perm-opts .perm-primary:hover:not(:disabled) {
+  background: var(--accent); border-color: var(--accent);
+  filter: brightness(1.1);
+}
+/* Thème clair : `:root.light button` (base.css, spécificité 0,2,1) repose
+   un fond teinté sur TOUS les boutons — il battait .perm-primary (0,2,0)
+   et rendait « Autoriser une fois » blanc-sur-beige (~1,3:1). Même
+   rattrapage que settings.css : la primaire pleine accent est reposée
+   ici avec une spécificité supérieure. */
+:root .perm-opts .perm-primary {
+  background: var(--accent); border-color: var(--accent);
+  color: var(--on-accent);
+}
+/* Rappel quand le dock porte la demande : la carte du fil ne
+   montre plus que le titre + cette ligne (.pd-owned posé par
+   perm-dock.ts dès qu'une demande est en attente). */
+.perm-reminder { display: none; flex-basis: 100%; color: var(--dim); font-size: 12.5px; }
+.perm.pd-owned .perm-detail, .perm.pd-owned .perm-opts,
+.perm.pd-owned .q-row, .perm.pd-owned .q-form { display: none; }
+.perm.pd-owned .perm-reminder { display: block; }
 .perm.done { opacity: .5; pointer-events: none; }
+/* Envoi du respond en vol : posé AVANT le roundtrip RPC — filet accent,
+   boutons désactivés, spinner (.spin) sur le bouton cliqué. Distinct de
+   .done, qui marque la résolution confirmée. */
+.perm.pending { border-left-color: var(--accent); }
 .q-input { flex: 1; min-width: 160px; background: rgba(var(--tint-rgb), .05); color: var(--ink); border: 1px solid var(--line); border-radius: 8px; padding: 7px 9px; font: inherit; }
+/* Formulaire de question (elicitation — AskUserQuestion…) : chaque
+   propriété du schéma est un champ ; oneOf → radios, array+anyOf →
+   cases, scalaire → saisie libre. */
+.q-form { flex-basis: 100%; display: flex; flex-direction: column; gap: 10px; }
+.q-field { display: flex; flex-direction: column; gap: 4px; }
+.q-label { font-weight: 500; }
+.q-desc { font-size: 12px; color: var(--muted); }
+.q-opts { display: flex; flex-direction: column; gap: 4px; }
+.q-opt { position: relative; display: flex; gap: 8px; align-items: flex-start; cursor: pointer; }
+/* L'input natif reste dans le label (collect(), clavier, tests) mais
+   est masqué : la gemme cristal fait foi visuellement. */
+.q-opt input.q-sr {
+  position: absolute; width: 1px; height: 1px; padding: 0; margin: -1px;
+  overflow: hidden; clip: rect(0 0 0 0); clip-path: inset(50%);
+  white-space: nowrap; border: 0;
+}
+.q-gem {
+  flex: none; width: 18px; height: 18px; margin-top: 1px;
+  display: inline-flex; border-radius: 50%;
+}
+.q-gem[data-shape="square"] { border-radius: 4px; }
+.q-gem svg { width: 100%; height: 100%; display: block; }
+.q-opt input:focus-visible ~ .q-gem { outline: 2px solid var(--accent); outline-offset: 2px; }
+/* Coché : la gemme est teintée de l'accent — le liseré suit la
+   silhouette (drop-shadow) pour rester lisible même quand l'accent
+   « grey » rejoint la teinte ardoise du repos. */
+.q-opt.on .q-gem { filter: drop-shadow(0 0 3px var(--accent)); }
+.q-opt-t { display: flex; flex-direction: column; }
+.q-opt-d { font-size: 12px; color: var(--muted); }
+.q-free { flex: none; width: 100%; box-sizing: border-box; }
+.q-actions { flex-basis: auto; }
+.perm-plan { max-height: 320px; font-size: 13px; }
+
+/* ── Dock de demande (S3) : la permission/question en attente vit dans
+     une carte flottante au-dessus du composer — toutes plateformes
+     (#483 : sur desktop la demande pouvait sortir de l'écran sans
+     rappel, M-8). Bord plein teinté rouge : la carte réclame une
+     décision. Les boutons délèguent aux vrais boutons de la carte
+     dans le fil (perm-dock.ts). Largeur = colonne de lecture via la
+     règle groupée plus haut. ── */
+#perm-dock { display: none; }
+#perm-dock:not([hidden]) {
+  display: block; flex: none; margin-top: 8px;
+  border: 1px solid color-mix(in srgb, var(--red) 45%, var(--line));
+  border-radius: 14px; background: var(--panel-solid);
+  box-shadow: 0 10px 28px rgba(0, 0, 0, .3);
+  animation: sheet-up .2s ease-out;
+}
+#perm-dock .pd-card { padding: 10px 12px 12px; }
+/* Envoi du respond en vol (carte .pending) : le dock reflète l'état —
+   boutons désactivés, carte estompée. */
+#perm-dock .pd-card.pending { opacity: .7; }
+#perm-dock .pd-head { display: flex; align-items: center; gap: 8px; min-height: 40px; }
+#perm-dock .pd-head > .ic { width: 16px; height: 16px; color: var(--red); }
+#perm-dock .pd-question .pd-head > .ic { color: var(--accent-ink); }
+#perm-dock .pd-title {
+  flex: 1; min-width: 0; font-size: 14.5px; font-weight: 500; color: var(--ink);
+  cursor: pointer;
+  /* Deux lignes max : le titre n'est plus tronqué à une ligne (G12)
+     tout en bornant la hauteur du dock. */
+  display: -webkit-box; -webkit-line-clamp: 2; -webkit-box-orient: vertical;
+  overflow: hidden;
+}
+#perm-dock .pd-kind {
+  flex: none; font-size: 12px; color: var(--dim); padding: 2px 8px;
+  border: 1px solid var(--line); border-radius: 999px;
+}
+#perm-dock .pd-nav { display: flex; align-items: center; gap: 2px; flex: none; }
+#perm-dock .pd-count { font-size: 12px; color: var(--dim); min-width: 30px; text-align: center; }
+#perm-dock .pd-arrow {
+  min-width: 44px; min-height: 44px; padding: 8px; border-radius: 10px;
+  color: var(--dim); display: inline-flex; align-items: center; justify-content: center;
+}
+#perm-dock .pd-arrow .ic { width: 16px; height: 16px; }
+#perm-dock .pd-arrow .pd-rot { transform: rotate(90deg); }
+#perm-dock .pd-arrow:last-child .ic { transform: rotate(-90deg); }
+#perm-dock .pd-detail { margin: 2px 0 6px; }
+#perm-dock .pd-detail summary {
+  font-size: 12.5px; color: var(--dim); cursor: pointer;
+  overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
+}
+#perm-dock .pd-detail pre {
+  font-size: 12px; max-height: 140px; overflow: auto; margin: 6px 0 0;
+  padding: 8px; border-radius: 8px; background: rgba(var(--tint-rgb), .05);
+  white-space: pre-wrap; word-break: break-word;
+}
+#perm-dock .pd-opts {
+  display: grid; grid-template-columns: 1fr 1fr 1.45fr; gap: 10px; margin-top: 10px;
+}
+#perm-dock .pd-opts button {
+  min-height: 44px; border-radius: 12px; font-size: 14.5px;
+  border: 1px solid var(--line); color: var(--ink);
+  /* Libellés longs (« Toujours autoriser ») : retour à la ligne explicite
+     + respiration — le bouton ne doit pas coller à son voisin (m-33). */
+  padding: 8px 10px; line-height: 1.25; text-align: center;
+}
+#perm-dock .pd-opts .btn-reject { color: var(--red); }
+#perm-dock .pd-opts .pd-primary {
+  background: var(--accent); border-color: var(--accent);
+  color: var(--on-accent); font-weight: 500;
+}
+#perm-dock .pd-qrow { display: flex; gap: 10px; margin-top: 10px; }
+#perm-dock .pd-qrow input {
+  flex: 1; min-width: 0; min-height: 44px; font-size: 16px;
+  border: 1px solid var(--line); border-radius: 12px; padding: 8px 12px;
+  background: rgba(var(--tint-rgb), .05); color: var(--ink);
+}
+#perm-dock .pd-qrow button {
+  flex: none; min-height: 44px; border-radius: 12px; font-size: 14.5px;
+  border: 1px solid var(--line); color: var(--ink); padding: 8px 14px;
+}
+#perm-dock .pd-qrow .btn-reject { color: var(--red); }
+#perm-dock .pd-qrow .pd-primary {
+  background: var(--accent); border-color: var(--accent);
+  color: var(--on-accent); font-weight: 500;
+}
+/* Demande hors DOM (paginée plus haut) : ligne discrète + bouton Show. */
+#perm-dock .pd-off {
+  display: flex; align-items: center; gap: 8px;
+  min-height: 48px; padding: 8px 10px;
+}
+#perm-dock .pd-off > .ic { width: 15px; height: 15px; color: var(--red); flex: none; }
+#perm-dock .pd-off span {
+  flex: 1; min-width: 0; font-size: 13.5px; color: var(--ink);
+  overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
+}
+#perm-dock .pd-off .pd-show {
+  flex: none; min-height: 44px; padding: 6px 16px; border-radius: 12px;
+  border: 1px solid var(--line-strong); color: var(--ink); font-size: 14px;
+}
 
 /* Composer */
 #composer {
@@ -379,16 +945,18 @@ img.md-img {
 .att-chip .x { flex: none; padding: 1px; color: var(--dim); }
 .att-chip .x:hover { color: var(--ink); }
 .att-chip .x .ic { width: 10px; height: 10px; }
-.att-chip.att-err { border-color: rgba(232, 148, 134, .5); }
+.att-chip.att-err { border-color: color-mix(in srgb, var(--err) 50%, transparent); }
 .att-chip.att-err .s { color: var(--err); }
 /* Progression : filet accent en pied de chip. */
 .att-chip .pg {
   position: absolute; left: 0; bottom: 0; height: 2px;
   background: var(--accent); transition: width .15s;
 }
-/* Bouton « + » : carré icône, aligné sur le champ. */
+/* Bouton « + » : carré icône, centré sur la hauteur de la ligne
+   input+boutons — flex-start le collait en haut dès que le champ ou
+   « Envoyer » dépassait sa hauteur (revue c-3). */
 #btn-attach {
-  align-self: flex-start; display: inline-flex; align-items: center;
+  align-self: center; display: inline-flex; align-items: center;
   justify-content: center; width: 38px; height: 38px; flex: none;
   border-radius: 10px; border: 1px solid var(--line);
   background: rgba(var(--tint-rgb), .05); color: var(--dim); cursor: pointer;
@@ -400,7 +968,7 @@ img.md-img {
    « + » ; l'état « écoute » = icône stop + anneau pulsant réactif au
    niveau (--stt-lvl posé par stt_level), lisible sans la couleur seule. */
 #btn-mic {
-  align-self: flex-start; display: inline-flex; align-items: center;
+  align-self: center; display: inline-flex; align-items: center;
   justify-content: center; width: 38px; height: 38px; flex: none;
   border-radius: 10px; border: 1px solid var(--line);
   background: rgba(var(--tint-rgb), .05); color: var(--dim);
@@ -410,7 +978,7 @@ img.md-img {
 #btn-mic .ic { width: 17px; height: 17px; }
 #btn-mic[hidden] { display: none; }
 #btn-mic.stt-denied { opacity: .45; }
-#btn-mic.stt-on { color: var(--accent); border-color: var(--accent); }
+#btn-mic.stt-on { color: var(--accent-ink); border-color: var(--accent); }
 #btn-mic.stt-on::before {
   content: ""; position: absolute; inset: -5px; border-radius: 13px;
   border: 2px solid var(--accent); pointer-events: none;
@@ -435,7 +1003,7 @@ img.md-img {
 #mic-hint[hidden] { display: none; }
 #mic-hint .mh-link {
   background: none; border: none; padding: 0; font: inherit;
-  color: var(--accent); text-decoration: underline; cursor: pointer;
+  color: var(--accent-ink); text-decoration: underline; cursor: pointer;
 }
 #mic-hint .mh-x {
   margin-left: auto; flex: none; background: none; border: none;
@@ -461,19 +1029,74 @@ img.md-img {
 }
 .ac-item { display: flex; gap: 10px; align-items: baseline; padding: 8px 13px; cursor: pointer; }
 .ac-item:hover, .ac-item.sel { background: rgba(var(--accent-rgb), .08); }
-.ac-item .n { font-family: Mono, ui-monospace, monospace; color: var(--accent); flex: none; }
+.ac-item .n { font-family: Mono, ui-monospace, monospace; color: var(--accent-ink); flex: none; }
 .ac-item .h { color: var(--dim); font-size: 12px; flex: none; }
 .ac-item .d { color: var(--ink); font-size: 12.5px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 
-#input-wrap { position: relative; flex: 1; min-width: 0; display: flex; }
+#input-wrap { position: relative; flex: 1; min-width: min(140px, 100%); display: flex; }
 #input {
   flex: 1; width: 100%; box-sizing: border-box; resize: none; overflow-y: hidden;
   background: rgba(var(--tint-rgb), .05); color: var(--ink);
   border: 1px solid var(--line); border-radius: 10px; padding: 9px 11px; font: inherit;
 }
 #input:focus { border-color: var(--accent); outline: none; }
+/* Aucune session ouverte → composer désactivé (#437) : le champ reste
+   visible (son placeholder explique) mais est grisé, pas supprimé. */
+#input:disabled { opacity: .55; cursor: default; }
+/* field-sizing:content = le navigateur dimensionne le champ sur son
+   contenu (max-height posé par fitInput) — fini la mesure JS
+   (scrollHeight = reflow forcé à chaque frappe). min-height reproduit
+   rows=2 : 2 lignes × line-height 1.55 + padding 18px + bordures 2px.
+   Navigateurs sans support → fitInput manuel (repli JS). */
+@supports (field-sizing: content) {
+  #input {
+    field-sizing: content;
+    min-height: calc(3.1em + 20px);
+    /* Cap posé par fitInput via --fit-cap : une custom property (pas un
+       max-height inline) pour que le miroir #input-wrap.grow lise le
+       même cap. */
+    max-height: var(--fit-cap, none);
+  }
+}
 /* Champ long : scrollable + place réservée à la pill « N lignes » */
 #input-wrap.over #input { overflow-y: auto; padding-right: 62px; }
+/* ---- Repli autosize sans field-sizing : miroir #input-ghost ----
+   #input-wrap.grow : le div miroir (mêmes métriques texte, voir
+   syncGhostStyle) est le seul enfant en flux → sa hauteur intrinsèque
+   dimensionne le wrap (cap --fit-cap), #input est posé en absolute
+   et remplit le wrap. Zéro lecture de layout côté JS.
+   ⚠️ Le padding du miroir DOIT suivre celui de #input : les règles
+   padding de #input (base, .over, body.android) ont leur jumeau
+   #input-ghost — les garder synchrones. */
+#input-ghost { display: none; }
+#input-wrap.grow {
+  min-height: calc(3.1em + 20px); /* = min-height field-sizing (2 lignes) */
+  max-height: var(--fit-cap, none);
+  overflow: hidden;
+}
+#input-wrap.grow #input {
+  /* Longhands, pas `inset` : shorthand Safari ≥14.1, absents de
+     certains WebKitGTK embarqués — pileau exact du bug #294. */
+  position: absolute; top: 0; right: 0; bottom: 0; left: 0;
+  width: 100%; height: 100%;
+  /* ac-nofs sur un moteur à field-sizing : la règle @supports
+     s'appliquerait encore à #input — on la neutralise ici. */
+  field-sizing: normal;
+  max-height: none; min-height: 0;
+  overflow-y: auto; overflow-x: hidden;
+}
+#input-wrap.grow #input-ghost {
+  display: block; visibility: hidden; pointer-events: none;
+  user-select: none; box-sizing: border-box; width: 100%;
+  /* flex item du wrap : sans ça, align-items:stretch lui donne la
+     hauteur du wrap CAPPÉ — offsetHeight ne mesurerait plus le
+     contenu et la détection d'overflow serait aveugle. */
+  align-self: flex-start; flex: none;
+  overflow: hidden; border: 1px solid transparent; border-radius: 10px;
+  font: inherit; white-space: pre-wrap; overflow-wrap: break-word;
+  padding: 9px 11px; /* = padding de #input (chat.css) — synchroniser */
+}
+#input-wrap.grow.over #input-ghost { padding-right: 62px; } /* = .over #input */
 #btn-expand {
   /* right:18px dégage la pill de la scrollbar classique Windows (~14-17px) */
   position: absolute; top: 5px; right: 18px; z-index: 2;
@@ -486,12 +1109,26 @@ img.md-img {
 #btn-expand:hover { color: var(--ink); border-color: var(--accent); }
 #btn-expand .ic { width: 11px; height: 11px; }
 #btn-expand .n { font-variant-numeric: tabular-nums; }
-#cmd-select, #mode-select, #model-select, #effort-select, #model-free, #dyn-opts select {
+#cmd-select, #mode-select, #model-select, #effort-select, #advisor-select, #compact-select, #model-free, #dyn-opts select {
   background: var(--panel-solid); color: var(--ink);
   border: 1px solid var(--line); border-radius: 8px; padding: 5px 7px;
   font: inherit; font-size: 12.5px; max-width: 190px;
 }
 #model-free { width: 130px; }
+/* Mode « bypass » sélectionné : le sélecteur lui-même passe en alerte
+   (en plus de la pastille #chat-bypass) — le choix le plus risqué ne
+   doit pas ressembler aux autres. */
+#mode-select.bp { color: var(--gold); border-color: color-mix(in srgb, var(--gold) 55%, transparent); }
+/* Libellé discret devant le sélecteur auto-compact (#428) — le contrôle
+   reste dans le header (réglage par session comme mode/modèle) mais
+   annonce sa fonction au lieu d'un « inherit/on/off » cryptique. */
+#compact-lab {
+  color: var(--dim); font-size: 11.5px; user-select: none;
+  white-space: nowrap;
+}
+/* Android : la feuille Session porte déjà le libellé de section
+   « Auto-compact » — le span ferait doublon dans la ligne d'options. */
+body.android #compact-lab { display: none; }
 
 /* Popup natif d'un <select> : sous Windows/WebView2 il reste blanc malgré
    color-scheme:dark et les options héritent l'encre claire → texte invisible.
@@ -501,21 +1138,176 @@ select option { background: var(--panel-solid); color: var(--ink); }
 
 /* Badges */
 .badge {
-  font-size: 11px; padding: 3px 10px; border-radius: 999px;
+  font-family: var(--sans); font-size: 11px; padding: 3px 10px; border-radius: 999px;
   background: rgba(var(--tint-rgb), .07); color: var(--muted);
-  border: 1px solid var(--line); font-family: Mono, ui-monospace, monospace;
+  border: 1px solid var(--line);
 }
-.badge.ok, .badge.st-idle, .badge.st-running { color: var(--sage); border-color: rgba(184, 207, 174, .4); }
-/* Occupé/en attente : sand littéral, pas --accent — certains accents
-   (violet, doré) aliaseraient compacting/asleep/warn. « sauge » = sand :
-   le défaut garde le rendu actuel, l'état reste unique sous tout accent. */
-.badge.st-working, .badge.st-waiting_input { color: var(--sand); border-color: rgba(205, 182, 140, .45); }
-.badge.st-compacting { color: var(--violet); border-color: rgba(196, 169, 220, .45); }
-.badge.warn, .badge.st-interrupted { color: var(--gold); border-color: rgba(224, 201, 150, .4); }
-.badge.st-asleep { color: var(--violet); border-color: rgba(196, 169, 220, .45); }
-.badge.st-failed, .badge.st-dead, .badge.st-error { color: var(--err); border-color: rgba(232, 148, 134, .45); cursor: pointer; }
-#chat-ctx { cursor: default; flex: none; }
-#chat-ctx.ctx-hot { color: var(--err); border-color: rgba(232, 148, 134, .45); }
+/* États de session : une teinte par état via --st-* (base.css) — la
+   même palette que les gemmes et le diagramme. waiting_input (bleu
+   attention) est distinct de failed/error (rouge) et de wait
+   (sarcelle) ; dead/interrupted/gone partagent le gris « éteint ». */
+.badge.ok { color: var(--sage); border-color: color-mix(in srgb, var(--sage) 40%, transparent); }
+.badge.st-idle { color: var(--st-idle); border-color: color-mix(in srgb, var(--st-idle) 40%, transparent); }
+.badge.st-running, .badge.st-working, .badge.st-starting { color: var(--st-busy); border-color: color-mix(in srgb, var(--st-busy) 45%, transparent); }
+.badge.st-waiting_input { color: var(--st-att); border-color: color-mix(in srgb, var(--st-att) 45%, transparent); }
+.badge.st-wait, .badge.st-wait-asleep, .badge.st-asleep { color: var(--st-wait); border-color: color-mix(in srgb, var(--st-wait) 45%, transparent); }
+.badge.st-compacting { color: var(--st-compact); border-color: color-mix(in srgb, var(--st-compact) 45%, transparent); }
+.badge.warn { color: var(--gold); border-color: color-mix(in srgb, var(--gold) 40%, transparent); }
+.badge.st-interrupted, .badge.st-dead, .badge.st-gone { color: var(--st-dead); border-color: color-mix(in srgb, var(--st-dead) 45%, transparent); cursor: pointer; }
+.badge.st-failed, .badge.st-error { color: var(--st-err); border-color: color-mix(in srgb, var(--st-err) 45%, transparent); cursor: pointer; }
+/* Outil bloqué sur une permission en attente (m-1) : même teinte
+   « attention » que waiting_input — une décision est due. */
+.badge.st-waitperm { color: var(--st-att); border-color: color-mix(in srgb, var(--st-att) 45%, transparent); }
+/* Pastille « Bypass actif » (Bypass Permissions) : icône + texte ;
+   le texte ellipsise avant que la pastille ne doive disparaître, et le
+   media 1100 px la réduit à l'icône seule (info-bulle conservée). */
+#chat-bypass {
+  display: inline-flex; align-items: center; gap: 6px;
+  min-width: 30px; /* plancher = icône + padding : le ⚠ n'est jamais rogné */
+}
+#chat-bypass .ic { width: 12px; height: 12px; flex: none; }
+#chat-bypass .bp-txt {
+  min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
+}
+#chat-ctx { cursor: default; display: inline-flex; align-items: center; gap: 7px; min-width: 0; }
+#chat-ctx.ctx-hot { color: var(--err); border-color: color-mix(in srgb, var(--err) 45%, transparent); }
+/* Jauge contexte : « Contexte N % » + mini-barre — les tokens exacts
+   restent dans .ctx-tok (lu par la barre/sous-titre mobile, jamais
+   affiché ici : le % + la barre suffisent, le détail est en infobulle).
+   En largeur contrainte c'est le % qui ellipsise, la barre (flex:none)
+   reste entière — la pastille ne déborde jamais (#455). */
+#chat-ctx .ctx-pct {
+  font-family: inherit; min-width: 0;
+  overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
+}
+#chat-ctx .ctx-bar {
+  display: inline-block; width: 52px; height: 5px; flex: none;
+  border-radius: 3px; background: rgba(var(--tint-rgb), .14); overflow: hidden;
+}
+#chat-ctx .ctx-bar i { display: block; height: 100%; background: var(--accent); border-radius: 3px; }
+#chat-ctx.ctx-hot .ctx-bar i { background: var(--err); }
+#chat-ctx .ctx-tok { display: none; }
+/* Pastille rate limit provider (#460) — même langage que la jauge
+   contexte : libellé i18n + mini-barre, warn quand ça coince. */
+#chat-rl { cursor: default; flex: none; display: inline-flex; align-items: center; gap: 7px; }
+#chat-rl.rl-hot { color: var(--gold); border-color: color-mix(in srgb, var(--gold) 40%, transparent); }
+#chat-rl.rl-hot.severe { color: var(--err); border-color: color-mix(in srgb, var(--err) 45%, transparent); }
+#chat-rl .rl-pct { font-family: inherit; }
+#chat-rl .rl-bar {
+  display: inline-block; width: 40px; height: 5px; flex: none;
+  border-radius: 3px; background: rgba(var(--tint-rgb), .14); overflow: hidden;
+}
+#chat-rl .rl-bar i { display: block; height: 100%; background: var(--accent); border-radius: 3px; }
+#chat-rl.rl-hot .rl-bar i { background: var(--gold); }
+#chat-rl.rl-hot.severe .rl-bar i { background: var(--err); }
+
+/* Paliers « colonne de lecture » de l'en-tête (#490) — placés APRÈS les
+   display:inline-flex des badges pour gagner la cascade. Le conteneur
+   est .ch-in : largeur = min(colonne chat, --read-col-w) — un panneau
+   Fichiers peut réduire la colonne à ~250 px, et une colonne plafonnée
+   à 900 px sur grand écran ne laisse que ~900 px utiles (les @media
+   viewport ne voient ni l'un ni l'autre). Ordre de sacrifice :
+   1. métadonnées — pastille bypass → icône ⚠, libellé puis barre de
+      la jauge rate-limit (non-severe : pastille entière, jamais
+      vide), % et barre de la jauge contexte, état
+      idle/asleep : l'info utile reste (état occupé, severe, barres) ;
+   2. résumé réglages — texte « agent · modèle » rétréci puis
+      chevron seul (le panneau reste accessible) ;
+   3. titre — tronqué en dernier avec un plancher (~84 px) : toujours
+      partiellement visible ;
+   4. actions — Interrompre icône-seule au pire, ⋯ toujours visible,
+      icônes recherche/fichiers/terminal dans le menu ⋯ dès 700 px. */
+@container (max-width: 1150px) {
+  #chat-rl .rl-pct { display: none; }
+  #chat-rl .rl-bar { width: 28px; }
+}
+@container (max-width: 1050px) {
+  #chat-bypass .bp-txt { display: none; }
+  /* Jauge rate-limit : pastille entière pour l'état courant — il ne
+     resterait que sa barre sans le % (masqué à 1150 px), une pilule
+     vide ; .severe garde sa barre (alerte encore parlante). */
+  #chat-rl:not(.severe) { display: none; }
+  #chat-ctx .ctx-pct { display: none; }
+  #chat-ctx .ctx-bar { width: 34px; }
+  #agent-opts { max-width: 170px; }
+}
+@container (max-width: 850px) {
+  /* Rate limit : on ne garde que l'alerte severe (quota réellement
+     atteint — l'info qui explique un agent muet). */
+  #chat-rl:not(.severe) { display: none; }
+  #chat-ctx { display: none; }
+  #chat-state.st-idle, #chat-state.st-asleep { display: none; }
+  #agent-opts { max-width: 130px; }
+}
+@container (max-width: 640px) {
+  /* Gemme animée et « Interrompre » libellé : trop de chips pour la
+     place — l'état occupé reste lisible via le bouton stop icône-seule
+     (la règle display:none doit passer APRÈS leurs display:inline-flex
+     et concurrents — voir aussi le palier media 640 px ci-dessous). */
+  #chat-gem { display: none; }
+  #btn-cancel { width: 30px; padding: 0; }
+  #btn-cancel [data-i18n] { display: none; }
+}
+@container (max-width: 520px) {
+  /* Résumé réglages : plus la place que pour le chevron — le panneau
+     « Réglages de l'agent » reste ouvrable depuis le bouton. */
+  #agent-opts .ao-txt { display: none; }
+}
+@container (max-width: 430px) {
+  /* Dernier cran : toutes les pastilles d'identité s'effacent — titre
+     (plancher) + actions seuls tiennent dans la colonne. L'alerte
+     bypass reste visible dans le panneau Réglages et la feuille
+     Session mobile. #chat-bypass/#chat-rl ont leur propre
+     display:inline-flex (ID) — il faut les nommer pour l'emporter ;
+     .severe explicite car #chat-rl:not(.severe) du palier 850 px a une
+     spécificité supérieure au simple ID. */
+  .ch-id .badge { display: none; }
+  #chat-bypass, #chat-rl, #chat-rl.severe { display: none; }
+}
+@container (max-width: 400px) {
+  /* Colonne quasi nulle (sidebar + panneau latéral) : gouttières et
+     interlignes compactées — les actions essentials gardent leur
+     place, le titre garde son plancher réduit. Sur .ch-row : .ch-in
+     est le conteneur, une requête ne peut pas le styler lui-même. */
+  .ch-row { gap: 6px; padding-inline: 8px; }
+  .ch-act { gap: 4px; }
+}
+@container (max-width: 380px) {
+  /* Plus de place pour le résumé réglages : la grappe disparaît —
+     l'entrée « Réglages de l'agent » du menu ⋯ prend le relais
+     (chat-head.ts la propose quand le bouton n'est pas rendu). */
+  .ch-set { display: none; }
+  /* Titre : plancher minimal + chevron masqué — quelques caractères
+     restent lisibles, jamais le chevron seul. */
+  #chat-title { min-width: 44px; }
+  #chat-title .ct-chev { display: none; }
+}
+
+/* Paliers bas de l'en-tête (#455) — placés APRÈS les display:inline-flex
+   de #chat-gem / #chat-ctx pour gagner la cascade :
+   ≤640 px : la jauge contexte et la gemme animée s'effacent — trop de
+   chips pour ~100 px ; l'état reste porté par la pastille .badge.
+   ≤420 px (navigateur très étroit — la fenêtre bureau est bornée à
+   700 px) : les pastilles d'identité s'effacent aussi ; l'alerte
+   bypass reste visible dans le panneau Réglages et la feuille Session
+   mobile. REPLI viewport (moteurs sans container queries) — les
+   paliers @container ci-dessus font foi sur la largeur de colonne. */
+@media (max-width: 640px) {
+  #chat-gem, #chat-ctx { display: none; }
+  /* Rate limit : la barre est déjà partie à 950 px ; on ne garde
+     que l'alerte severe (quota réellement atteint — l'info qui
+     explique un agent muet), le warn/ok est du bruit face au
+     titre. La règle vise l'ID pour battre son display:inline-flex. */
+  #chat-rl:not(.severe) { display: none; }
+}
+@media (max-width: 420px) {
+  .ch-id .badge { display: none; }
+  /* #chat-bypass et #chat-rl ont leur propre display:inline-flex
+     (ID) — il faut les nommer pour que le palier l'emporte ;
+     .severe explicite car #chat-rl:not(.severe) du palier 640 px a
+     une spécificité supérieure au simple ID. */
+  #chat-bypass, #chat-rl, #chat-rl.severe { display: none; }
+}
 
 
 /* Diff inline dans les messages (sinon les --- ressemblent à des barres) */
@@ -534,7 +1326,7 @@ details.th .ic-thought { width: 12px; height: 12px; }
 
 /* Caret d'expand sur les tool calls */
 .tool-head .ic-caret { width: 11px; height: 11px; color: var(--dim); }
-.tool.open .tool-head .ic-caret { transform: rotate(90deg); color: var(--accent); }
+.tool.open .tool-head .ic-caret { transform: rotate(90deg); color: var(--accent-ink); }
 
 /* Tool head : tronquer le titre quand la fenêtre est étroite */
 .tool-head { display: flex; align-items: center; gap: 8px; min-width: 0; overflow: hidden; }
@@ -559,7 +1351,59 @@ details.th .ic-thought { width: 12px; height: 12px; }
    écrasait chaque bloc verticalement quand le contenu débordait (barres
    compressées illisibles). flex-shrink:0 = hauteur naturelle + scroll. */
 #events > .ev { flex-shrink: 0; }
+/* Containment du fil : un event hors viewport n'est ni layouté ni peint
+   (content-visibility:auto) — le coût d'un reflow forcé (fitInput à la
+   frappe, chunks de streaming) ne croît plus avec la longueur du fil.
+   contain-intrinsic-height = hauteur estimée du placeholder ; `auto`
+   mémorise la taille réelle après le premier rendu. Navigateurs sans
+   support → déclaration ignorée, rendu normal. */
+#events > .ev {
+  content-visibility: auto;
+  contain-intrinsic-height: auto 120px;
+}
+/* Repli containment pour les moteurs SANS content-visibility (vieux
+   WebKitGTK/WKWebView — pileau typique du lag #294) : contain:layout
+   isole la mise en page interne de chaque event — un reflow ancêtre
+   (hauteur du composer à la frappe) ne redescend pas dans les sous-
+   arbres propres. Pas de size/paint : la hauteur reste intrinsèque et
+   rien n'est clippé (pin-tag, menus). Supporté depuis Safari 15.4. */
+@supports not (content-visibility: auto) {
+  #events > .ev { contain: layout; }
+}
+/* Debug `ac-nocv` (localStorage) : neutralise content-visibility pour
+   reproduire le webview affecté sur un navigateur moderne — le repli
+   contain:layout ci-dessus prend alors le relais. */
+html.nocv #events > .ev {
+  content-visibility: visible;
+  contain: layout;
+}
 
+
+/* Bandeau d'état de cycle de vie (#sess-life, revue #493 M-11) :
+   démarrage / morte / veille / compactage — indication + action. */
+#sess-life {
+  flex-shrink: 0; padding: 6px 14px;
+  border-top: 1px solid var(--line);
+  background: rgba(var(--tint-rgb), .02);
+}
+.sl-row { display: flex; align-items: center; gap: 8px; }
+.sl-ic { flex: none; display: inline-flex; color: var(--dim); }
+.sl-ic .ic { width: 14px; height: 14px; display: block; }
+.sl-ic .ic-loader { animation: spin 1s linear infinite; }
+.sl-dead .sl-ic, .sl-asleep .sl-ic { color: var(--warn, var(--dim)); }
+.sl-error .sl-ic { color: var(--err); }
+.sl-wait .sl-ic { color: var(--st-wait, var(--dim)); }
+.sl-txt {
+  flex: 1; min-width: 0; font-size: 12px; color: var(--muted);
+  overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
+}
+.sl-act {
+  flex: none; padding: 3px 10px; font-size: 11.5px;
+  border: 1px solid var(--line); border-radius: 8px;
+  background: var(--glass); color: var(--fg);
+}
+.sl-act:hover:not(:disabled) { border-color: var(--accent); color: var(--accent-ink); }
+.sl-act:disabled { opacity: .5; cursor: default; }
 
 /* File d'attente des prompts */
 #queue-bar {
@@ -575,19 +1419,50 @@ details.th .ic-thought { width: 12px; height: 12px; }
 }
 #queue-open .ic { width: 12px; height: 12px; }
 #queue-open .n { font-variant-numeric: tabular-nums; }
-#queue-open.on { border-color: var(--accent); color: var(--accent); }
+#queue-open.on { border-color: var(--accent); color: var(--accent-ink); }
+/* Puce résumé (panneau ouvert ou mobile) : le 1er message doit être
+   tronqué, sinon sa largeur intrinsèque déborde #queue-bar — hors
+   Android le bouton reste flex:none et ne se compresse pas (revue
+   #561). */
+#queue-open.q-chip {
+  flex: 0 1 auto; max-width: 100%; min-width: 0; overflow: hidden;
+}
+#queue-open.q-chip .q-ex {
+  min-width: 0; overflow: hidden; text-overflow: ellipsis;
+  white-space: nowrap;
+}
 .q-item {
   display: flex; align-items: center; gap: 5px; max-width: 340px;
+  /* min-width:auto (min-content) : la chip ne se comprime pas sous ses
+     actions — la barre wrappe sur la ligne suivante au lieu de couper
+     les boutons à droite quand la colonne rétrécit (m-46). */
   background: var(--glass); border: 1px solid var(--line);
   border-radius: 8px; padding: 3px 8px; font-size: 11.5px;
 }
+/* Puces-résumé cliquables (M-13) : ouvrent #queue-panel — curseur,
+   survol et focus clavier explicites. */
+.q-item.q-sum { cursor: pointer; }
+.q-item.q-sum:hover { border-color: var(--accent); }
+.q-item.q-sum:focus-visible { outline: 2px solid var(--accent); outline-offset: 1px; }
 .q-item .q-txt {
   flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis;
   white-space: nowrap; color: var(--muted);
 }
 .q-item button { padding: 1px 5px; font-size: 10px; flex: none; }
-.q-item button:hover:not(:disabled) { border-color: var(--accent); color: var(--accent); }
+.q-item button:hover:not(:disabled) { border-color: var(--accent); color: var(--accent-ink); }
 .q-item button:disabled { opacity: .4; cursor: default; }
+/* « Retirer » = libellé texte (le ✕ icône-only reste réservé à fermer). */
+.q-item .q-drop, .qp-acts .q-drop { color: var(--dim); }
+.q-item .q-drop:hover, .qp-acts .q-drop:hover { color: var(--err); border-color: var(--err); }
+/* Steer en vol (« injection en cours », #469) : chip informatif sans
+   actions — bordure pointillée pour le distinguer d'une vraie entrée
+   de file (éditable/retirable). */
+.q-item.q-steer { border-style: dashed; }
+.q-steer-ic { flex: none; display: inline-flex; color: var(--accent-ink); }
+.q-steer-ic .ic { width: 11px; height: 11px; display: block; }
+/* « Envoyer maintenant » : icône ⚡ + libellé (≠ ⤒ « Premier post »). */
+.qp-sendnow { display: inline-flex; align-items: center; gap: 3px; }
+.qp-sendnow .ic { width: 11px; height: 11px; display: block; }
 
 /* Panneau d'inspection de la file : messages complets + édition inline.
    Dans le flux comme #term-panel — flex-shrink:0 + cap de hauteur, la
@@ -596,6 +1471,14 @@ details.th .ic-thought { width: 12px; height: 12px; }
   flex-shrink: 0; display: flex; flex-direction: column; max-height: 42%;
   border-top: 1px solid var(--line);
   background: rgba(var(--tint-rgb), .02);
+  /* Query container pour les dégradations ci-dessous : sa largeur =
+     colonne de lecture (≤ 900 px, margin auto) — un panneau fichiers
+     docké l'amenuise sans rétrécir la fenêtre, là où une media query
+     viewport serait aveugle (#453). Sur #queue-panel et pas #chat :
+     ses descendants n'ont pas de position:fixed à piéger sur les
+     WebKit/Safari intermédiaires (container-type = containing block
+     des fixed dans l'ancienne spec). */
+  container-type: inline-size;
 }
 #qp-head {
   display: flex; align-items: center; gap: 8px; flex: none;
@@ -603,6 +1486,9 @@ details.th .ic-thought { width: 12px; height: 12px; }
 }
 #qp-title { font-size: 12px; font-weight: 500; color: var(--muted); }
 #qp-count { font-size: 10.5px; }
+#qp-clear { padding: 2px 8px; font-size: 10.5px; color: var(--dim); }
+#qp-clear:hover { color: var(--err); border-color: var(--err); }
+#qp-clear.armed { color: var(--err); border-color: var(--err); }
 #qp-close { margin-left: auto; padding: 2px 7px; }
 #qp-close .ic { width: 12px; height: 12px; display: block; }
 #qp-list {
@@ -630,14 +1516,35 @@ details.th .ic-thought { width: 12px; height: 12px; }
 .qp-acts { display: flex; gap: 4px; flex: none; margin-left: auto; }
 .qp-acts button { padding: 2px 6px; font-size: 10px; }
 .qp-acts button .ic { width: 11px; height: 11px; display: block; }
-.qp-acts button:hover:not(:disabled) { border-color: var(--accent); color: var(--accent); }
+.qp-acts button:hover:not(:disabled) { border-color: var(--accent); color: var(--accent-ink); }
 .qp-acts button:disabled { opacity: .4; cursor: default; }
+/* Steer en vol dans le panneau : même distinction pointillée + tag
+   « injection en cours » (pas d'actions — hors prompt_queue). */
+.qp-item.qp-steer { border-style: dashed; }
+.qp-steer .qp-idx { display: inline-flex; color: var(--accent-ink); }
+.qp-steer .qp-idx .ic { width: 12px; height: 12px; display: block; }
+/* Colonne chat réduite (panneau fichiers docké — plancher ~400 px) :
+   le libellé « Envoyer maintenant » de la file cède la place à son
+   icône ⚡ (l'infobulle garde le sens) pour que les actions restent
+   dans le panneau sans déborder (m-46). Le @container mesure
+   #queue-panel (largeur = colonne chat tant qu'elle est < 900 px). */
+@container (max-width: 470px) {
+  .qp-sendnow span { display: none; }
+}
+.qp-steer-tag {
+  flex: none; align-self: center; font-size: 10px; color: var(--accent-ink);
+  border: 1px solid var(--accent); border-radius: 8px; padding: 1px 6px;
+  white-space: nowrap;
+}
 
 
 /* Messages épinglés : indicateur + action au survol, panneau d'accès. */
 .msg { position: relative; }
+/* Le badge reste DANS la boîte de .ev : content-visibility:auto sur
+   les events impose contain:paint — un débordement (-7px) serait
+   clippé en permanence, pas seulement hors viewport. */
 .pin-tag {
-  position: absolute; top: -7px; right: -7px; z-index: 3;
+  position: absolute; top: 2px; right: 2px; z-index: 3;
   width: 20px; height: 20px; padding: 0;
   display: inline-flex; align-items: center; justify-content: center;
   border-radius: 50%; border: 1px solid var(--line);
@@ -650,9 +1557,11 @@ details.th .ic-thought { width: 12px; height: 12px; }
    l'indicateur discret demandé ; clic = désépingler. */
 .ev.pinned .pin-tag {
   opacity: 1; pointer-events: auto;
-  color: var(--accent); border-color: var(--accent);
+  color: var(--accent-ink); border-color: var(--accent);
 }
-.ev.pinned { outline: 1px solid rgba(var(--accent-rgb), .35); outline-offset: -1px; }
+/* Rayon assorti à la bulle (.msg 14 px) : le contour épinglé épousait
+   les angles vifs du bloc (revue c-2). */
+.ev.pinned { outline: 1px solid rgba(var(--accent-rgb), .35); outline-offset: -1px; border-radius: 14px; }
 /* Pas de survol au tactile : l'épingle est toujours à demi visible. */
 body.android .msg .pin-tag { opacity: .45; pointer-events: auto; }
 body.android .ev.pinned .pin-tag { opacity: 1; }
@@ -667,7 +1576,7 @@ body.android .ev.pinned .pin-tag { opacity: 1; }
 }
 .msg-tts .ic { width: 15px; height: 15px; display: block; }
 .msg-tts:hover { color: var(--ink); opacity: 1; }
-.msg-tts.tts-on { color: var(--accent); opacity: 1; }
+.msg-tts.tts-on { color: var(--accent-ink); opacity: 1; }
 .msg-tts.tts-on .ic { animation: tts-wave 1.6s ease-in-out infinite; }
 @keyframes tts-wave {
   0%, 100% { opacity: 1; }
@@ -702,10 +1611,10 @@ body.android .ev.pinned .pin-tag { opacity: 1; }
 .pin-row:not(.dead):hover { border-color: var(--accent); }
 /* Épinglé mort : journal vidé/compacté — extrait lisible, saut impossible. */
 .pin-row.dead { opacity: .65; }
-.pin-ico { flex: none; color: var(--accent); display: inline-flex; }
+.pin-ico { flex: none; color: var(--accent-ink); display: inline-flex; }
 .pin-ico .ic { width: 12px; height: 12px; }
 .pin-type {
-  flex: none; font-size: 10.5px; color: var(--violet);
+  flex: none; font-size: 10.5px; color: var(--muted);
   border: 1px solid var(--line); border-radius: 6px; padding: 1px 6px;
 }
 .pin-ex {
@@ -717,7 +1626,62 @@ body.android .ev.pinned .pin-tag { opacity: 1; }
 .pin-dead .ic { width: 12px; height: 12px; }
 .pin-unpin { flex: none; padding: 2px 6px; }
 .pin-unpin .ic { width: 11px; height: 11px; display: block; }
-.pin-unpin:hover { border-color: var(--accent); color: var(--accent); }
+.pin-unpin:hover { border-color: var(--accent); color: var(--accent-ink); }
+
+/* Panneau des étapes de tâche (skill ac-steps) : OVERLAY au-dessus des
+   zones basses du fil — en flux il rognait le fil d'un coup sec et son
+   fond translucide laissait voir le fil en light (revue m-3). La bande
+   inférieure (--sp-bottom, mesurée par Steps sur queue/pins/terminal/
+   perm-dock/sess-life/composer) le garde au-dessus de la zone de saisie
+   et des panneaux ouverts ; --sp-ovl pose le mode flottant
+   (Steps.togglePanel). */
+#steps-panel {
+  flex-shrink: 0; display: flex; flex-direction: column;
+  border-top: 1px solid var(--line);
+  background: rgba(var(--tint-rgb), .02);
+}
+#steps-panel.sp-ovl {
+  position: absolute; z-index: 20;
+  left: 50%; transform: translateX(-50%);
+  bottom: var(--sp-bottom, 0px);
+  width: min(calc(100% - 24px), var(--read-col-w, 900px));
+  max-width: none; margin-inline: 0;
+  max-height: min(55%, 420px);
+  border: 1px solid var(--line); border-radius: 12px;
+  box-shadow: 0 -8px 30px rgba(0, 0, 0, .45);
+  background: var(--panel-solid);
+}
+#sp-head {
+  display: flex; align-items: center; gap: 8px; flex: none;
+  padding: 5px 14px; border-bottom: 1px solid var(--line);
+}
+#sp-title { font-size: 12px; font-weight: 500; color: var(--muted); }
+#sp-count { font-size: 10.5px; }
+#sp-close { margin-left: auto; padding: 2px 7px; }
+#sp-close .ic { width: 12px; height: 12px; display: block; }
+#sp-list {
+  flex: 1; min-height: 0; overflow-y: auto;
+  display: flex; flex-direction: column; gap: 6px; padding: 8px 14px;
+}
+.sp-empty { color: var(--dim); font-size: 12.5px; padding: 6px 2px; }
+.sp-row {
+  display: flex; align-items: center; gap: 8px; flex-shrink: 0;
+  background: var(--glass); border: 1px solid var(--line);
+  border-radius: 8px; padding: 6px 10px; font-size: 12.5px;
+}
+.sp-badge {
+  flex: none; font-size: 10.5px; border-radius: 6px; padding: 1px 6px;
+  border: 1px solid var(--line); color: var(--dim);
+}
+.sp-name {
+  flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis;
+  white-space: nowrap; color: var(--muted);
+}
+.sp-in_progress .sp-badge { color: var(--sand); border-color: color-mix(in srgb, var(--sand) 45%, transparent); }
+.sp-in_progress .sp-name { color: var(--ink); }
+.sp-done .sp-badge { color: var(--sage); border-color: color-mix(in srgb, var(--sage) 40%, transparent); }
+.sp-done .sp-name { color: var(--dim); text-decoration: line-through; }
+.sp-abandoned .sp-name { color: var(--dim); text-decoration: line-through; }
 
 
 /* Selects d'options config dynamiques (thought_level, speed…) */
@@ -725,137 +1689,6 @@ body.android .ev.pinned .pin-tag { opacity: 1; }
 #dyn-opts select { max-width: 130px; }
 
 
-/* Paramètres : panneau plein dans la zone de discussion (pas un dialogue) */
-#settings-view {
-  position: absolute; inset: 0; z-index: 25;
-  display: flex; flex-direction: column;
-  background: var(--bg);
-}
-#settings-head {
-  display: flex; align-items: center; gap: 10px; flex: none;
-  padding: 10px 16px; background: var(--glass); backdrop-filter: blur(14px);
-  border-bottom: 1px solid var(--line);
-}
-#settings-title { font-weight: 500; }
-#s-version { flex: 1; color: var(--dim); font-size: 12px; }
-/* Staging (#190) : badge « modifications » + boutons Enregistrer/Annuler. */
-#s-dirty { color: var(--warn, #e0a030); font-size: 11px; }
-.s-act {
-  font: inherit; font-size: 12px; padding: 3px 10px; border-radius: 6px;
-  border: 1px solid var(--line); background: var(--glass); color: var(--fg);
-  cursor: pointer;
-}
-.s-act:disabled { opacity: .4; cursor: default; }
-#settings-body {
-  flex: 1; overflow-y: auto; padding: 20px 22px;
-  display: flex; flex-direction: column; gap: 14px;
-}
-/* Vue large : les sections passent sur 2 colonnes — auto-fit replie tout
-   seul en 1 colonne sous le seuil (~1 018 px de vue), min(480px,100%)
-   évite l'overflow sous 480px. max-width borne à 2 colonnes : liée au
-   minmax(480px) — baisser le min permettrait une 3e colonne
-   (2×620 + gap 14 + padding 2×22 = 1 298). .s-sec garde son cap 620 :
-   1 colonne inchangée, la section remplit sa cellule en 2 colonnes.
-   Android exclu : toujours 1 colonne (drawer, tablettes). */
-body:not(.android) #settings-body {
-  display: grid;
-  grid-template-columns: repeat(auto-fit, minmax(min(480px, 100%), 1fr));
-  align-items: start;
-  align-content: start;
-  max-width: 1298px;
-}
-/* Sections nommées repliables : le résumé d'état à droite du titre garde
-   la valeur courante visible quand la section est fermée. */
-.s-sec {
-  max-width: 620px; border: 1px solid var(--line); border-radius: 12px;
-  background: rgba(var(--tint-rgb), .03);
-}
-.s-sec summary {
-  display: flex; align-items: center; gap: 10px;
-  padding: 11px 14px; cursor: pointer; list-style: none;
-  font-size: 13px; font-weight: 600; color: var(--ink); user-select: none;
-}
-.s-sec summary::-webkit-details-marker { display: none; }
-.s-sec summary:hover .s-sec-title { color: var(--accent); }
-.s-sec summary:focus-visible {
-  outline: 2px solid var(--accent); outline-offset: -2px; border-radius: 12px;
-}
-.s-sec-title { flex: 1; min-width: 0; }
-.s-chev { display: inline-flex; color: var(--dim); flex: none; }
-.s-chev .ic { width: 13px; height: 13px; transition: transform .15s ease; }
-.s-sec:not([open]) .s-chev .ic { transform: rotate(-90deg); }
-.s-sec-state {
-  flex: none; max-width: 55%; overflow: hidden; text-overflow: ellipsis;
-  white-space: nowrap; color: var(--dim); font-size: 12px; font-weight: 400;
-}
-.s-sec-body {
-  display: flex; flex-direction: column; gap: 15px;
-  padding: 14px; border-top: 1px solid var(--line);
-}
-/* Libellé + description courte : le bloc texte pousse le contrôle à
-   droite, la description reste discrète sous le nom du réglage. */
-.s-txt { display: flex; flex-direction: column; gap: 2px; min-width: 0; }
-.s-desc { color: var(--dim); font-size: 12px; font-weight: 400; }
-.s-row {
-  display: flex; align-items: center; gap: 12px;
-  max-width: 560px; font-size: 13px; color: var(--muted);
-}
-.s-row > span { flex: 1; }
-.s-row select {
-  background: rgba(var(--tint-rgb), .07); border: 1px solid var(--line);
-  border-radius: 8px; color: var(--ink); padding: 6px 10px; font: inherit;
-  min-width: 220px;
-}
-.s-row select:focus { border-color: var(--accent); outline: none; }
-.s-row.chk { cursor: pointer; }
-.s-row.chk input { accent-color: var(--accent); width: 15px; height: 15px; flex: none; }
-#s-update-row, #s-pair-row { flex-wrap: wrap; }
-#s-update-status { color: var(--dim); flex: none; }
-/* Alertes sonores : sous-options indentées ; master off = contrôles
-   grisés sauf les boutons « Tester » (toujours cliquables — preview +
-   déblocage autoplay). */
-#s-snd-opts, #s-notif-opts { display: flex; flex-direction: column; gap: 15px; }
-#s-notif-block { margin-top: 18px; display: flex; flex-direction: column; gap: 15px; }
-#s-snd-opts.off input, #s-snd-opts.off label, #s-snd-opts.off span,
-#s-snd-opts.off select,
-#s-notif-opts.off input, #s-notif-opts.off label, #s-notif-opts.off span { opacity: .45; }
-.s-snd-opt { padding-left: 26px; flex-wrap: wrap; }
-.s-snd-opt > label { flex: 1; cursor: pointer; }
-.s-snd-opt > input[type="checkbox"] {
-  accent-color: var(--sand); width: 15px; height: 15px; flex: none;
-}
-/* Sélecteur de preset sonore : plus compact que les selects de section —
-   passe sous le libellé sur les lignes étroites (flex-wrap du parent). */
-.s-preset {
-  min-width: 0; width: 140px; flex: none;
-  padding: 4px 8px; font-size: 12px;
-}
-.s-test { padding: 3px 12px; font-size: 12px; flex: none; }
-#s-snd-vol { accent-color: var(--sand); flex: none; width: 220px; }
-#s-snd-blocked span, #s-notif-denied > span { color: var(--dim); font-size: 12px; }
-/* Accès appairés (paramètres) : liste sous la ligne « Appairer »,
-   même largeur que les réglages. */
-#s-pacc { max-width: 560px; }
-#s-pacc .s-row { margin-bottom: 4px; }
-#s-pacc-state { margin: 0; }
-#cv-pacc { margin-top: 8px; }
-#cv-pacc-state { margin: 0; }
-/* Modèles STT/TTS téléchargeables (settings Android) : ligne descriptive +
-   actions, barre de progression live sous la ligne. */
-#s-stt-models, #s-tts-models { display: flex; flex-direction: column; gap: 14px; }
-.stt-model { display: flex; flex-direction: column; gap: 6px; max-width: 560px; }
-.stt-head { max-width: none; }
-.stt-actions { flex: none; display: flex; gap: 8px; }
-.stt-bar {
-  height: 4px; border-radius: 2px; overflow: hidden;
-  background: rgba(var(--tint-rgb), .10);
-}
-.stt-fill {
-  height: 100%; width: 0; border-radius: 2px;
-  background: var(--accent); transition: width .25s ease;
-}
-.stt-err { color: var(--err); }
-body.android #settings-body { padding-bottom: calc(20px + env(safe-area-inset-bottom)); }
 
 /* Vue connexion : panneau plein dans la zone de discussion (même mécanisme
    que settings-view) — accueil de l'app quand aucune conn n'est up. */
@@ -879,7 +1712,7 @@ body.android #settings-body { padding-bottom: calc(20px + env(safe-area-inset-bo
 }
 #connview-body h4 { margin: 0 0 4px; font-size: 12px; text-transform: uppercase;
   letter-spacing: .06em; color: var(--dim); font-weight: 600; }
-#connview-body section { max-width: 560px; }
+#connview-body section { max-width: 640px; }
 
 /* Liste des connexions enregistrées */
 #cv-saved { list-style: none; margin: 0; padding: 0; display: flex; flex-direction: column; gap: 6px; }
@@ -889,10 +1722,13 @@ body.android #settings-body { padding-bottom: calc(20px + env(safe-area-inset-bo
   padding: 8px 10px; cursor: pointer; min-height: 42px;
 }
 .cv-conn:hover { border-color: var(--accent); }
-.cv-dot { width: 10px; height: 10px; border-radius: 50%; flex: none; background: var(--accent); }
+/* Pastille d'accent d'une connexion sauvegardée : swatch carré (coin
+   marqué) pour ne pas se lire comme une pastille d'état ronde —
+   l'état est dit par .cv-st à côté (revue galerie m-24). */
+.cv-dot { width: 10px; height: 10px; border-radius: 3px; flex: none; background: var(--accent); }
 /* Pastille d'identification : mêmes teintes que les accents de thème
    (:root.theme-<c>) — les vars d'état --gold/--red ne coincident pas. */
-.cv-dot.c-sage { background: var(--sand); }
+.cv-dot.c-sage { background: var(--accent-sage); }
 .cv-dot.c-gold { background: #e0c996; }
 .cv-dot.c-grey { background: #c6cdd5; }
 .cv-dot.c-violet { background: #c4a9dc; }
@@ -903,18 +1739,29 @@ body.android #settings-body { padding-bottom: calc(20px + env(safe-area-inset-bo
 :root.light .cv-dot.c-red { background: #a03d33; }
 .cv-name { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
   font-size: 13px; color: var(--ink); }
-.cv-st { font-size: 11.5px; flex: none; }
+.cv-st { font-family: var(--sans); font-size: 11.5px; flex: none; }
 .cv-st-ok { color: var(--sage); }
 .cv-st-reconnecting { color: var(--warn); }
 .cv-st-down { color: var(--err); }
 .cv-btns { display: flex; gap: 2px; flex: none; }
 .cv-btns button {
   background: none; border: none; color: var(--dim); cursor: pointer;
-  padding: 6px; border-radius: 6px; min-width: 34px; min-height: 34px;
+  padding: 6px 8px; border-radius: 6px; min-width: 34px; min-height: 34px;
+  display: inline-flex; align-items: center; gap: 5px;
+  font-size: 11.5px; white-space: nowrap;
 }
 .cv-btns button:hover { color: var(--ink); background: rgba(var(--tint-rgb), .08); }
 .cv-btns button.danger:hover, .cv-btns button.armed { color: var(--err); }
 .cv-btns .ic { width: 15px; height: 15px; display: inline-block; vertical-align: middle; }
+.cv-bl { line-height: 1; }
+/* Fenêtre/mobile étroit : les libellés des actions repassent en
+   icônes seules (title + aria-label conservés) — 5 boutons
+   libellés débordaient de la carte à ~360 px (revue #563) ;
+   cibles portées à 44 px. */
+@media (max-width: 620px) {
+  .cv-bl { display: none; }
+  .cv-btns button { min-width: 44px; min-height: 44px; padding: 6px; }
+}
 
 /* Progression install/update démon inline */
 #cv-progress {
@@ -932,7 +1779,7 @@ body.android #settings-body { padding-bottom: calc(20px + env(safe-area-inset-bo
 #cv-welcome[hidden] { display: none; }
 .cv-welcome-txt { margin: 0; font-size: 13px; color: var(--muted); max-width: 52ch; }
 #cv-restore {
-  background: var(--accent); color: var(--msg-user-fg); border: none;
+  background: var(--accent); color: var(--on-accent); border: none;
   border-radius: 8px; padding: 9px 16px; font: inherit; font-weight: 600;
   cursor: pointer;
 }
@@ -959,7 +1806,7 @@ body.android #settings-body { padding-bottom: calc(20px + env(safe-area-inset-bo
 
 /* Logs repliables en bas de vue (détails techniques, pas en travers) —
    .log-details partagé : vue connexion + section Updates des paramètres. */
-.log-details { max-width: 560px; }
+.log-details { max-width: 640px; }
 .log-details summary { cursor: pointer; color: var(--dim); font-size: 12.5px; }
 .log-details[open] summary { margin-bottom: 8px; }
 body.android #connview-body { padding-bottom: calc(20px + env(safe-area-inset-bottom)); }

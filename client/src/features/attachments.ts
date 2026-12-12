@@ -2,7 +2,8 @@
 // Pièces jointes du composer : bouton « + » (file picker natif, Android
 // compris), glisser-déposer sur la zone chat/composer, collage depuis le
 // presse-papier (images/File objects ET fichiers copiés depuis un
-// gestionnaire — URI file:// lues via les commandes Tauri clipboard_*).
+// gestionnaire — URI file:// lues via les commandes Tauri clipboard_* ;
+// image non exposée en File sous WebKitGTK/Linux → clipboard_image_read).
 // Chaque fichier part en tranches dans
 // <cwd>/.ac-uploads/<sid>/<ts>-<nom> via les RPC fichiers existants
 // (create_path exclusif + write_file par offset — pas de nouveau RPC) ;
@@ -13,10 +14,11 @@
 
 import { $, esc, notify, showErr } from "../core/dom";
 import { icon, qIco } from "../ui/icons";
+import { nav } from "../ui/nav";
 import { call } from "../core/rpc";
 import { invoke, isWeb } from "../core/bridge";
 import { app } from "../core/state";
-import { isAndroid } from "../core/chrome";
+import { isAndroid, isTextDropTarget } from "../core/chrome";
 import { fmtSize } from "../core/format";
 import { t } from "../i18n";
 
@@ -126,11 +128,27 @@ export class Attachments {
   init() {
     this.sid = app.current?.id ?? null;
     const pick = $("attach-pick") as HTMLInputElement;
-    $("btn-attach").onclick = () => pick.click();
+    // Android : le « + » ouvre une action-sheet (photo / vidéo / fichier)
+    // dont les deux captures passent par des inputs `capture` dédiés —
+    // la webview les traduit en intent caméra/caméscope. Ailleurs le
+    // « + » garde le picker direct, inchangé. Le test est fait au clic :
+    // le flag plateforme se résout en async après l'init.
+    $("btn-attach").onclick = () =>
+      isAndroid() ? this.openAttachSheet() : pick.click();
     pick.addEventListener("change", () => {
       if (pick.files?.length) this.addFiles([...pick.files]);
       pick.value = ""; // re-choisir le même fichier doit re-firer
     });
+    // Captures : File unique (pas de `multiple`), nom OEM souvent
+    // générique → addCapture pose un repli lisible. Annulation = pas de
+    // change ou files vide → aucun chip.
+    for (const [id, kind] of [
+      ["attach-photo", "photo"],
+      ["attach-video", "video"],
+    ] as const) {
+      const input = $(id) as HTMLInputElement;
+      input.addEventListener("change", () => this.addCapture(input, kind));
+    }
     // Collage (image copiée, fichier depuis un gestionnaire) → upload.
     $("input").addEventListener("paste", (e) => {
       const cd = e.clipboardData;
@@ -152,7 +170,7 @@ export class Attachments {
       // text/uri-list / x-special/gnome-copied-files, parfois en
       // text/plain brut « copy\nfile:///… ». La webview ne lit pas les
       // chemins locaux → commandes Tauri clipboard_file_*.
-      const uris = clipboardFileUris(cd);
+      const uris = fileUris(cd);
       if (uris.length) {
         // Web : pas de lecture de chemins locaux — laisser le collage
         // texte se faire (le payload GNOME strict reste lisible) plutôt
@@ -160,35 +178,87 @@ export class Attachments {
         if (isWeb) return;
         e.preventDefault();
         void this.addClipboardUris(uris);
+        return;
+      }
+      // Image copiée non exposée en File : WebKitGTK/Linux ne livre ni
+      // File ni URI dans le paste — repli sur la lecture directe du
+      // presse-papier système (commande Tauri clipboard_image_read,
+      // PNG base64). Un collage texte garde la priorité : le repli ne
+      // s'arme que clipboard vide de texte.
+      if (isLinuxDesktop() && !clipboardHasText(cd)) {
+        e.preventDefault();
+        void this.addClipboardImage();
       }
     });
     // Glisser-déposer : pas de DnD fichier sur Android (bouton seul).
     if (isAndroid()) return;
     const chat = $("chat");
-    const isFiles = (e: DragEvent) =>
-      e.dataTransfer?.types.includes("Files") ?? false;
+    // Cibles de drop : « Files » (navigateur/Tauri) OU drag URI — sous
+    // Linux/WebKitGTK le gestionnaire de fichiers expose text/uri-list
+    // (voire x-special/gnome-copied-files) sans type Files et souvent
+    // sans File object dans dataTransfer.files. getData n'est lisible
+    // qu'au drop : impossible de distinguer fichier file:// et lien
+    // http(s) pendant le dragover → highlight optimiste, tranché au
+    // drop (URI non-fichier → pas de preventDefault, le texte s'insère).
+    const isDropTarget = (e: DragEvent) => {
+      const types = e.dataTransfer?.types;
+      return (
+        !!types &&
+        (types.includes("Files") ||
+          types.includes("text/uri-list") ||
+          types.includes("x-special/gnome-copied-files"))
+      );
+    };
     chat.addEventListener("dragenter", (e) => {
-      if (!isFiles(e)) return;
+      if (!isDropTarget(e)) return;
       e.preventDefault();
       this.dragDepth++;
       chat.classList.add("att-drop");
       $("drop-hint").hidden = false;
     });
     chat.addEventListener("dragover", (e) => {
-      if (!isFiles(e)) return;
+      if (!isDropTarget(e)) return;
       e.preventDefault(); // requis pour autoriser le drop
       if (e.dataTransfer) e.dataTransfer.dropEffect = "copy";
     });
     chat.addEventListener("dragleave", (e) => {
-      if (!isFiles(e)) return;
+      if (!isDropTarget(e)) return;
       if (--this.dragDepth <= 0) this.endDrag();
     });
     chat.addEventListener("drop", (e) => {
-      if (!isFiles(e)) return;
-      e.preventDefault();
+      if (!isDropTarget(e)) return;
+      // Reset inconditionnel : aucun dragleave n'est émis après un drop —
+      // sans lui, hint + .att-drop resteraient affichés (drag de lien
+      // compris, intercepté ou non).
       this.endDrag();
-      const files = e.dataTransfer?.files;
-      if (files?.length) this.addFiles([...files]);
+      const dt = e.dataTransfer;
+      const files = dt?.files;
+      if (files?.length) {
+        e.preventDefault();
+        this.addFiles([...files]);
+        return;
+      }
+      // Drag URI sans File objects (gestionnaire Linux) : les file://
+      // partent en pièces jointes via les commandes Tauri
+      // clipboard_file_* ; une uri-list sans file:// (lien http(s)
+      // draggé depuis un navigateur…) n'est PAS interceptée — le drop
+      // retombe sur l'insertion texte par défaut.
+      const uris = dt ? fileUris(dt) : [];
+      if (uris.length && !isWeb) {
+        e.preventDefault();
+        void this.addClipboardUris(uris);
+        return;
+      }
+      // URI non-fichier (lien http(s)…) : le drop n'insère du texte que
+      // sur une cible éditable — ailleurs le défaut UA serait une
+      // NAVIGATION de la webview vers l'URL (perte de l'UI). « Éditable »
+      // = isTextDropTarget (textarea / input textuel / contenteditable
+      // réel — les checkbox/select de #settings-view et #conn-view,
+      // enfants de #chat, sont exclus). « Files » sans liste exploitable
+      // garde l'ancien preventDefault (rien à insérer).
+      if (!isTextDropTarget(e) || dt?.types.includes("Files")) {
+        e.preventDefault();
+      }
     });
   }
 
@@ -233,6 +303,44 @@ export class Attachments {
       this.parked.delete(id);
       kill(items);
     }
+  }
+
+  /** Action-sheet du « + » sur Android : trois entrées, chacune délègue
+   *  à un input file dédié (captures `capture` ou picker multiple). */
+  private openAttachSheet() {
+    nav.sheet([
+      {
+        icon: "camera",
+        label: t("att_take_photo"),
+        fn: () => ($("attach-photo") as HTMLInputElement).click(),
+      },
+      {
+        icon: "video",
+        label: t("att_take_video"),
+        fn: () => ($("attach-video") as HTMLInputElement).click(),
+      },
+      {
+        icon: "file",
+        label: t("att_pick_file"),
+        fn: () => ($("attach-pick") as HTMLInputElement).click(),
+      },
+    ]);
+  }
+
+  /** Fichier issu d'une capture caméra : entre dans la pipeline
+   *  standard (chips, tranches, chemins dans le message) avec un nom
+   *  de repli quand l'OEM livre un nom générique sans extension. */
+  private addCapture(input: HTMLInputElement, kind: "photo" | "video") {
+    const files = [...(input.files ?? [])];
+    input.value = ""; // re-capture du même média doit re-firer
+    if (!files.length) return; // capture annulée : rien à signaler
+    this.addSources(
+      files.map((f) => ({
+        name: captureName(f, kind),
+        size: f.size,
+        read: (s: number, e: number) => f.slice(s, e).arrayBuffer(),
+      })),
+    );
   }
 
   addFiles(files: File[]) {
@@ -297,6 +405,35 @@ export class Attachments {
     }
   }
 
+  /** Image du presse-papier lue côté système (repli WebKitGTK/Linux) :
+   *  la commande Tauri renvoie un PNG base64 — reconstruit en File
+   *  pour la pipeline d'upload standard (mêmes tranches, mêmes chips).
+   *  Silencieux quand le presse-papier ne porte pas d'image : l'event
+   *  était vide de texte, le preventDefault a suffi. */
+  private async addClipboardImage() {
+    this.syncSession();
+    if (!this.sid) {
+      notify("warn", t("att_no_session"));
+      return;
+    }
+    if (!this.capable(app.current?.conn)) {
+      notify("warn", t("att_unsupported"));
+      return;
+    }
+    try {
+      const img = await invoke<{ mime: string; data: string } | null>(
+        "clipboard_image_read",
+      );
+      if (!img) return;
+      const file = new File([unb64(img.data)], `${t("att_img_name")}.png`, {
+        type: img.mime || "image/png",
+      });
+      this.addFiles([file]);
+    } catch {
+      // Clipboard indisponible ou image illisible : rien à joindre.
+    }
+  }
+
   private addSources(srcs: UploadSrc[]) {
     this.syncSession();
     if (!this.sid) {
@@ -341,7 +478,8 @@ export class Attachments {
     try {
       // Dossiers d'uploads : .ac-uploads/<sid>/ (un par session — le
       // démon purge ce sous-dossier à delete_session). create exclusif
-      // → « existe déjà » = présent, toute autre erreur est fatale.
+      // → collision = présent (already exists ou EEXIST OS), toute
+      // autre erreur est fatale.
       for (const d of [DIR, `${DIR}/${a.sid}`]) {
         await call("create_path", {
           session: a.sid,
@@ -349,7 +487,7 @@ export class Attachments {
           dir: true,
           conn,
         }).catch((e) => {
-          if (!/existe déjà/i.test(String(e))) throw e;
+          if (!isExistsError(e)) throw e;
         });
       }
       // Nom unique : .ac-uploads/<sid>/<ts>-<nom> ; collision → suffixe
@@ -368,7 +506,7 @@ export class Attachments {
           a.abs = r.path;
           break;
         } catch (e) {
-          if (!/existe déjà/i.test(String(e))) throw e;
+          if (!isExistsError(e)) throw e;
           if (n >= 99) throw e;
         }
       }
@@ -477,12 +615,37 @@ export class Attachments {
   }
 }
 
+/// Collision create_path : le démon répond « already exists » sur son
+/// pré-check, mais la course entre le check et create_new/create_dir
+/// remonte l'erreur OS brute (« File exists (os error 17) », Windows
+/// « os error 80/183 ») — les trois forment sont des collisions à
+/// dédupliquer, pas des échecs.
+function isExistsError(e: unknown): boolean {
+  return /existe déjà|already exists|file exists|os error (17|80|183)|eexist/i.test(
+    String(e),
+  );
+}
+
 /// Nom sûr pour le workspace : basename (aucun `../`) + caractères
 /// réduits aux usuels ; vide → « fichier ».
 function sanitizeName(name: string): string {
   const base = name.split(/[\\/]/).pop() ?? "";
   const safe = base.replace(/[^\p{L}\p{N} ._+()-]/gu, "_").trim();
   return safe && safe !== "." && safe !== ".." ? safe : "fichier";
+}
+
+/// Nom d'une capture caméra : le File OEM peut être anonyme ou porter un
+/// nom sans extension (« image », « video ») — repli lisible
+/// `photo-<ts>.<ext MIME>` / `video-<ts>.<ext MIME>` pour que le chemin
+/// donné à l'agent reste parlant.
+function captureName(f: File, kind: "photo" | "video"): string {
+  const n = (f.name ?? "").trim();
+  if (n && /\.[A-Za-z0-9]{1,8}$/.test(n)) return n;
+  const sub = (f.type || "").split("/")[1]?.split("+")[0] ?? "";
+  const ext =
+    (sub === "jpeg" ? "jpg" : sub || (kind === "photo" ? "jpg" : "mp4"))
+      .replace(/[^a-z0-9]/gi, "") || (kind === "photo" ? "jpg" : "mp4");
+  return `${kind}-${Date.now().toString(36)}.${ext.toLowerCase()}`;
 }
 
 /// Collision : `rapport.pdf` → `rapport-2.pdf`, `rapport-3.pdf`…
@@ -494,7 +657,38 @@ function suffixName(name: string, n: number): string {
   return `${name.slice(0, dot)}-${n + 1}${name.slice(dot)}`;
 }
 
-/// URI file:// présentes dans le clipboard du paste. Deux régimes :
+/// Desktop Linux (WebKitGTK) : la webview n'expose pas toujours l'image
+/// collée en File — le repli clipboard_image_read n'a de sens que là
+/// (le chemin File couvre Windows/macOS, Android a sa WebView, le web
+/// n'a pas de clipboard système). Détection UA synchrone, même
+/// convention que core/chrome.
+function isLinuxDesktop(): boolean {
+  return (
+    !isWeb && !isAndroid() && /Linux/i.test(navigator.userAgent)
+  );
+}
+
+/// Le clipboard du paste porte-t-il du texte que la webview insérerait
+/// par défaut ? Oui → le repli image ne s'arme pas (un collage mixte
+/// texte+image garde le comportement texte). Seuls text/plain et
+/// text comptent : une copie d'image depuis un navigateur dépose
+/// image/* + text/html (balise <img>) SANS text/plain — inclure
+/// text/html rendrait le repli inopérant pour ce cas courant, et les
+/// copies riches destinées au texte portent de toute façon une forme
+/// plain. Présence de données, pas contenu non blanc : un collage
+/// d'espaces doit garder son insertion par défaut.
+function clipboardHasText(cd: DataTransfer): boolean {
+  return ["text/plain", "text"].some((mime) => {
+    try {
+      return cd.getData(mime).length > 0;
+    } catch {
+      return false;
+    }
+  });
+}
+
+/// URI file:// portées par un DataTransfer (clipboard du paste ou
+/// drop). Deux régimes :
 /// - MIME dédiés (text/uri-list, x-special/gnome-copied-files) :
 ///   toute ligne file:// compte — ces types ne charrient que des
 ///   fichiers/URI par construction.
@@ -503,7 +697,7 @@ function suffixName(name: string, n: number): string {
 ///   restriction, coller du texte contenant une ligne file:///
 ///   détournerait le collage (texte mangé + fichier uploadé sans
 ///   action explicite).
-function clipboardFileUris(cd: DataTransfer): string[] {
+function fileUris(cd: DataTransfer): string[] {
   const out = new Set<string>();
   for (const mime of ["text/uri-list", "x-special/gnome-copied-files"]) {
     for (const u of clipboardUriLines(cd, mime)) out.add(u);

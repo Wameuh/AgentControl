@@ -26,13 +26,14 @@
 //! (`items_available:false`, champs items → null).
 
 use super::orch::{
-    acwait_live_sids, counts_as_working, now_secs, state_dir, task_poppable, task_status,
-    OrchProbe, Task, COMPONENT_ORIGIN,
+    acwait_live_sids, counts_as_working, now_secs, task_poppable, task_status, OrchProbe, Task,
+    COMPONENT_ORIGIN,
 };
 use super::*;
 use proto::SessionMeta;
 use std::collections::BTreeMap;
 use std::io::Write;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::Ordering;
 
 /// Âge max d'un sample conservé (30 j).
@@ -48,10 +49,11 @@ const COMPACT_EVERY: u64 = 1440;
 /// d'extrapoler une rafale instantanée sur la fenêtre « all ».
 const MIN_SPAN_DAYS: f64 = 1.0 / 24.0;
 
-/// `~/.agentbacklog/metrics.jsonl` — à côté de l'état orchestrateur
-/// (même périmètre « file backlog » : DB, lock, pause, state.json).
-pub(crate) fn metrics_path() -> PathBuf {
-    state_dir().join("metrics.jsonl")
+/// `metrics.jsonl` dans le `state_dir` configuré — à côté de l'état
+/// orchestrateur (même périmètre « file backlog » : lock, pause,
+/// state.json).
+pub(crate) fn metrics_path(cfg: &cfg::OrchCfg) -> PathBuf {
+    cfg.state_dir().join("metrics.jsonl")
 }
 
 /// Sample d'un tick : compteurs instantanés de la file.
@@ -131,11 +133,11 @@ impl OrchProbe {
     /// l'append est séquentiel et la compaction (read→rewrite→rename)
     /// ne peut pas perdre un append concurrent.
     pub(crate) fn metrics_sample(&self, tasks: &[Task], metas: &[SessionMeta]) {
-        let path = metrics_path();
+        let path = metrics_path(&self.cfg.read().unwrap());
         let line = match serde_json::to_string(&build_sample(tasks, metas)) {
             Ok(l) => l,
             Err(e) => {
-                warn!("métriques: sérialisation sample: {e}");
+                warn!("metrics: sample serialization: {e}");
                 return;
             }
         };
@@ -148,7 +150,7 @@ impl OrchProbe {
                 .and_then(|mut f| writeln!(f, "{line}"))
         });
         if let Err(e) = appended {
-            warn!("métriques: append {}: {e}", path.display());
+            warn!("metrics: append {}: {e}", path.display());
             return;
         }
         // Compaction : périodique (borne d'âge) ou pression taille.
@@ -162,10 +164,10 @@ impl OrchProbe {
         self.metrics_appends.store(0, Ordering::Relaxed);
         match compact(&path) {
             Ok((kept, dropped)) if dropped > 0 => {
-                info!("métriques: compaction — {kept} gardés, {dropped} tronqués/corrompus");
+                info!("metrics: compaction — {kept} kept, {dropped} truncated/corrupt");
             }
             Ok(_) => {}
-            Err(e) => warn!("métriques: compaction {}: {e}", path.display()),
+            Err(e) => warn!("metrics: compaction {}: {e}", path.display()),
         }
     }
 }
@@ -226,23 +228,23 @@ fn window_secs(w: Option<&str>) -> Result<(Option<f64>, String)> {
     let num = &w[..w.len().saturating_sub(unit.len_utf8())];
     let n: f64 = num
         .parse()
-        .with_context(|| format!("fenêtre « {w} » invalide (ex. 24h, 7d, 30d, all)"))?;
+        .with_context(|| format!("invalid window « {w} » (e.g. 24h, 7d, 30d, all)"))?;
     let secs = match unit {
         'h' => n * 3_600.0,
         'd' => n * 86_400.0,
-        _ => anyhow::bail!("fenêtre « {w} » invalide (ex. 24h, 7d, 30d, all)"),
+        _ => anyhow::bail!("invalid window « {w} » (e.g. 24h, 7d, 30d, all)"),
     };
     anyhow::ensure!(
         secs > 0.0,
-        "fenêtre « {w} » invalide (ex. 24h, 7d, 30d, all)"
+        "invalid window « {w} » (e.g. 24h, 7d, 30d, all)"
     );
     Ok((Some(secs), w))
 }
 
-/// Série du journal bornée à `since` (None = toute la série) —
+/// Série du journal `path` bornée à `since` (None = toute la série) —
 /// (samples, lignes corrompues ignorées). Fichier absent → vide.
-fn read_samples(since: Option<f64>) -> (Vec<Value>, u64) {
-    let Ok(txt) = std::fs::read_to_string(metrics_path()) else {
+fn read_samples(path: &Path, since: Option<f64>) -> (Vec<Value>, u64) {
+    let Ok(txt) = std::fs::read_to_string(path) else {
         return (Vec::new(), 0);
     };
     let mut out = Vec::new();
@@ -263,6 +265,35 @@ fn read_samples(since: Option<f64>) -> (Vec<Value>, u64) {
         }
     }
     (out, corrupt)
+}
+
+/// Série servie par `backlog_metrics` : décimée par pas constant pour
+/// rester sous ~40 Kio sérialisés — la frame NDJSON doit passer sous
+/// `proto::MAX_FRAME_BYTES` (#429 : la fenêtre « all » sur ~30 j de
+/// ticks renvoyait ~1 Mo). Premier/dernier sample toujours conservés
+/// (bornes de la fenêtre pour le tracé).
+fn bound_samples(samples: &[Value]) -> Vec<Value> {
+    const BUDGET: usize = 40 * 1024;
+    let total: usize = samples
+        .iter()
+        .map(|s| serde_json::to_string(s).map(|x| x.len()).unwrap_or(0))
+        .sum();
+    if total <= BUDGET || samples.len() <= 2 {
+        return samples.to_vec();
+    }
+    // ceil : floor laisserait stride=1 pour BUDGET < total < 2*BUDGET
+    // et la série repartirait entière, potentiellement > MAX_FRAME_BYTES.
+    let stride = total.div_ceil(BUDGET);
+    let mut out = Vec::with_capacity(samples.len() / stride + 2);
+    let mut i = 0;
+    while i < samples.len() {
+        out.push(samples[i].clone());
+        i += stride;
+    }
+    if out.last() != samples.last() {
+        out.push(samples[samples.len() - 1].clone());
+    }
+    out
 }
 
 /// ISO-8601 (AgentBacklog : "…T…Z" en millis) → epoch secondes.
@@ -384,7 +415,8 @@ impl Daemon {
         let (span, label) = window_secs(window.as_deref())?;
         let now = now_secs();
         let since = span.map(|s| now - s);
-        let (samples, corrupt) = read_samples(since);
+        let mpath = metrics_path(&self.orch.cfg.read().unwrap());
+        let (samples, corrupt) = read_samples(&mpath, since);
         // Items = source des agrégats lead-time/attente — best-effort :
         // binaire non résolvable ou --list en échec → agrégats null.
         let items = match self.orch_agentbacklog_bin().await {
@@ -394,16 +426,91 @@ impl Daemon {
             }
             None => None,
         };
+        // Agrégats calculés sur la série COMPLÈTE — `samples` servi au
+        // client est décimé sous le cap de frame (#429 : ~1 Mo de
+        // JSONL → « response too large »). Le tracé n'a besoin que
+        // de la forme (~800 points côté client).
+        let aggregates = aggregates(items.as_deref(), &samples, since, span, now);
         Ok(json!({
             "window": label,
             "since": since,
             "generated_at": proto::now_iso(),
-            "journal": metrics_path().display().to_string(),
+            "journal": mpath.display().to_string(),
             "sample_count": samples.len(),
             "corrupt_lines": corrupt,
-            "samples": samples,
-            "aggregates": aggregates(items.as_deref(), &samples, since, span, now),
+            "samples": bound_samples(&samples),
+            "aggregates": aggregates,
         }))
+    }
+
+    /// `UsageStats{days,before,limit}` — delta-scan des journaux des
+    /// sessions chargées puis requête paginée sur les agrégats
+    /// persistés (usage.rs, #448). L'I/O disque part en
+    /// spawn_blocking : un premier scan d'historique ne doit pas
+    /// geler l'executor async (même motif que read_tail borné).
+    pub(super) async fn h_usage_stats(
+        self: &Arc<Self>,
+        days: Option<u32>,
+        before: Option<String>,
+        limit: Option<u32>,
+    ) -> Result<Value> {
+        let targets: Vec<crate::usage::ScanTarget> = {
+            let sessions = self.sessions.read().await;
+            sessions
+                .values()
+                .map(|s| {
+                    let m = s.meta_snapshot();
+                    (
+                        m.id.clone(),
+                        s.dir.clone(),
+                        m.agent.clone(),
+                        m.model.clone(),
+                    )
+                })
+                .collect()
+        };
+        let valid: std::collections::HashSet<String> =
+            targets.iter().map(|t| t.0.clone()).collect();
+        let usage = self.usage.clone();
+        tokio::task::spawn_blocking(move || -> Result<()> {
+            usage.scan_targets(&targets)?;
+            usage.prune_scans(&valid);
+            Ok(())
+        })
+        .await??;
+        self.usage.query(days, before.as_deref(), limit)
+    }
+
+    /// Backfill initial des stats d'usage (#448) : premier scan de
+    /// tous les journaux chargés au boot, en chunks spawn_blocking
+    /// pour ne pas geler l'executor — le curseur incrémental rend les
+    /// passes suivantes marginales. Les sessions créées ensuite sont
+    /// couvertes par le scan du RPC et du janitor.
+    pub fn usage_backfill(self: &Arc<Self>) {
+        let d = Arc::clone(self);
+        tokio::spawn(async move {
+            let targets: Vec<crate::usage::ScanTarget> = {
+                let sessions = d.sessions.read().await;
+                sessions
+                    .values()
+                    .map(|s| {
+                        let m = s.meta_snapshot();
+                        (
+                            m.id.clone(),
+                            s.dir.clone(),
+                            m.agent.clone(),
+                            m.model.clone(),
+                        )
+                    })
+                    .collect()
+            };
+            for chunk in targets.chunks(8) {
+                let c: Vec<crate::usage::ScanTarget> = chunk.to_vec();
+                let u = d.usage.clone();
+                let _ = tokio::task::spawn_blocking(move || u.scan_targets(&c)).await;
+                tokio::time::sleep(std::time::Duration::from_millis(150)).await;
+            }
+        });
     }
 }
 
@@ -417,6 +524,7 @@ mod tests {
             agent: "devin".into(),
             title: "Backlog-W1".into(),
             cwd: "/workspace".into(),
+            reported_cwd: None,
             created_at: "2026-01-01T00:00:00Z".into(),
             native_session_id: None,
             mode: None,
@@ -440,6 +548,7 @@ mod tests {
             context_size: None,
             last_error: None,
             wait: None,
+            state_since: None,
         }
     }
 
@@ -495,8 +604,8 @@ mod tests {
         assert_eq!(s["poppable"], 2); // le dep-bloqué ne compte pas
         assert_eq!(s["wip"], 1);
         assert_eq!(s["workers_alive"], 2); // dead exclu, non-orch exclus
-        // working : sous-ensemble en activité — seul le meta « working »
-        // (asleep et dead exclus, autres origines exclues).
+                                           // working : sous-ensemble en activité — seul le meta « working »
+                                           // (asleep et dead exclus, autres origines exclues).
         assert_eq!(s["working"], 1);
         assert_eq!(s["by_repo"]["AgentControl"]["pending"], 2);
         assert_eq!(s["by_repo"]["AgentControl"]["wip"], 1);
@@ -582,5 +691,61 @@ mod tests {
         // Le .part ne traîne pas après un rename réussi.
         assert!(!path.with_extension("jsonl.part").exists());
         std::fs::remove_dir_all(&dir).ok();
+    }
+
+    /// #429 : la série servie est décimée sous ~40 Kio — la fenêtre
+    /// « all » sur ~30 j de ticks (1/min) renvoyait ~1 Mo et explosait
+    /// le cap de frame. Premier/dernier sample conservés (bornes de la
+    /// fenêtre pour le tracé), agrégats calculés sur la série complète.
+    #[test]
+    fn bound_samples_tient_le_budget() {
+        let samples: Vec<Value> = (0..50_000)
+            .map(|i| {
+                json!({
+                    "ts": i as f64,
+                    "pending": i % 7,
+                    "poppable": i % 5,
+                    "wip": i % 3,
+                    "workers_alive": i % 4,
+                    "working": i % 2,
+                    "by_repo": {"AgentControl": {"pending": i % 7, "wip": i % 3}},
+                })
+            })
+            .collect();
+        let out = bound_samples(&samples);
+        let bytes: usize = out
+            .iter()
+            .map(|s| serde_json::to_string(s).unwrap().len())
+            .sum();
+        assert!(bytes <= 45 * 1024, "série servie = {bytes} o");
+        assert!(out.len() < samples.len() / 10);
+        assert_eq!(out.first(), samples.first());
+        assert_eq!(out.last(), samples.last());
+        // Sous le budget → inchangée.
+        let small = &samples[..10];
+        assert_eq!(bound_samples(small).len(), 10);
+        // Cas limite : total entre 1× et 2× BUDGET — un stride floor
+        // vaudrait 1 et renverrait la série entière.
+        let pad = "x".repeat(96);
+        let edge: Vec<Value> = (0..400)
+            .map(|i| json!({"ts": i as f64, "pad": pad}))
+            .collect();
+        let edge_bytes: usize = edge
+            .iter()
+            .map(|s| serde_json::to_string(s).unwrap().len())
+            .sum();
+        assert!(edge_bytes > 40 * 1024 && edge_bytes < 80 * 1024);
+        let out_edge = bound_samples(&edge);
+        let out_edge_bytes: usize = out_edge
+            .iter()
+            .map(|s| serde_json::to_string(s).unwrap().len())
+            .sum();
+        assert!(
+            out_edge_bytes <= 45 * 1024,
+            "cas limite = {out_edge_bytes} o"
+        );
+        assert!(out_edge.len() < edge.len());
+        assert_eq!(out_edge.first(), edge.first());
+        assert_eq!(out_edge.last(), edge.last());
     }
 }

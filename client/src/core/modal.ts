@@ -32,25 +32,30 @@ function invisible(d: HTMLDialogElement): boolean {
 function watch() {
   for (const d of document.querySelectorAll<HTMLDialogElement>("dialog[open]")) {
     if (!invisible(d)) continue;
-    logUi("warn", `modal-watchdog: #${d.id} ouvert mais invisible → fermé`);
+    logUi("warn", `modal-watchdog: #${d.id} open but invisible → closed`);
     d.close();
   }
   // `inert` n'a de raison d'être que sous un overlay ouvert de #chat
-  // (#settings-view, #conn-view, #map-view, #components-view ou
-  // #logs-view — enfants directs, posés par setChatInert) : s'ils sont
-  // tous masqués par un chemin qui saute close(), les éléments
-  // recouverts restent inertes → composer/clics morts sans rien à
-  // l'écran.
+  // (#settings-view, #conn-view, #map-view, #components-view,
+  // #logs-view, #stats-view, #plugin-view ou les panneaux de vue
+  // #repos-view/#backlog-view — enfants directs, posés par
+  // setChatInert/setSideInert) : s'ils sont tous masqués par un chemin
+  // qui saute close(), les éléments recouverts restent inertes →
+  // composer/clics morts sans rien à l'écran.
   const overlayUp =
     ($("settings-view") as HTMLElement | null)?.hidden === false ||
     ($("conn-view") as HTMLElement | null)?.hidden === false ||
     ($("map-view") as HTMLElement | null)?.hidden === false ||
     ($("components-view") as HTMLElement | null)?.hidden === false ||
-    ($("logs-view") as HTMLElement | null)?.hidden === false;
+    ($("logs-view") as HTMLElement | null)?.hidden === false ||
+    ($("stats-view") as HTMLElement | null)?.hidden === false ||
+    ($("plugin-view") as HTMLElement | null)?.hidden === false ||
+    ($("repos-view") as HTMLElement | null)?.hidden === false ||
+    ($("backlog-view") as HTMLElement | null)?.hidden === false;
   if (!overlayUp) {
     for (const el of document.querySelectorAll<HTMLElement>("#chat > [inert]")) {
       el.inert = false;
-      logUi("warn", `modal-watchdog: inert résiduel retiré de #${el.id || el.tagName}`);
+      logUi("warn", `modal-watchdog: residual inert removed from #${el.id || el.tagName}`);
     }
   }
   // Même filet pour la classe map-open (vue diagramme à fond transparent :
@@ -59,7 +64,16 @@ function watch() {
   if (($("map-view") as HTMLElement | null)?.hidden !== false &&
       $("chat")?.classList.contains("map-open")) {
     $("chat").classList.remove("map-open");
-    logUi("warn", "modal-watchdog: classe map-open résiduelle retirée de #chat");
+    logUi("warn", "modal-watchdog: residual map-open class removed from #chat");
+  }
+  // Même filet pour sideview-open (panneaux Dépôts/Backlog desktop) —
+  // résiduelle, tout le contenu du chat resterait invisible.
+  const sideUp =
+    ($("repos-view") as HTMLElement | null)?.hidden === false ||
+    ($("backlog-view") as HTMLElement | null)?.hidden === false;
+  if (!sideUp && $("chat")?.classList.contains("sideview-open")) {
+    $("chat").classList.remove("sideview-open");
+    logUi("warn", "modal-watchdog: residual sideview-open class removed from #chat");
   }
 }
 
@@ -86,7 +100,7 @@ export function initModalGuard() {
       openedAt.delete(d.id);
       logUi(
         "info",
-        `modal -#${d.id}` + (t0 ? ` (ouvert ${Math.round((Date.now() - t0) / 1000)}s)` : ""),
+        `modal -#${d.id}` + (t0 ? ` (open ${Math.round((Date.now() - t0) / 1000)}s)` : ""),
       );
     },
     true,

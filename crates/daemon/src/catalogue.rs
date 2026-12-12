@@ -72,6 +72,70 @@ impl CatalogueCache {
     }
 }
 
+/// Page bornée d'un `CatalogList` pour `model_catalog` (proto ≥
+/// CLIENT_PROTO_COMPONENTS_LITE, #465) : fenêtre `offset`/`limit`
+/// dans l'ordre du catalogue SONDÉ (stable tant que le cache vit) ET
+/// budget octets — un catalogue large (1000+ modèles) dépassait le
+/// cap de frame. `next_offset` = rang de la prochaine entrée, null =
+/// fin. Même contrat que `costs::page_costs`.
+pub fn page_catalog(
+    list: &[CatalogEntry],
+    offset: Option<u64>,
+    limit: Option<u32>,
+) -> serde_json::Value {
+    /// Budget OCTETS d'une page — même marge que les pages sessions
+    /// (~44 Kio, enveloppe incluse sous le cap de frame).
+    const PAGE_BYTES: usize = 44 * 1024;
+    const DEFAULT_LIMIT: u64 = 500;
+    const MAX_LIMIT: u64 = 5000;
+    let total = list.len() as u64;
+    let start = offset.unwrap_or(0).min(total) as usize;
+    let maxn = limit
+        .map(|l| l as u64)
+        .unwrap_or(DEFAULT_LIMIT)
+        .clamp(1, MAX_LIMIT);
+    let mut models = Vec::new();
+    let mut bytes = 0usize;
+    let mut end = start;
+    while end < list.len() && (end - start) < maxn as usize {
+        let e = &list[end];
+        // Mesure exacte de la forme sérialisée — l'échappement JSON
+        // gonfle jusqu'à ~6× les chaînes à contrôles/guillemets
+        // (#465 revue : len() brut laissait passer des frames > cap).
+        let sz = crate::jsonutil::json_str_cost(&e.value)
+            + crate::jsonutil::json_str_cost(&e.label)
+            + 16;
+        if end > start && bytes + sz > PAGE_BYTES {
+            break;
+        }
+        if sz > PAGE_BYTES {
+            // Entrée indivisible > budget : forme dégradée bornée —
+            // value/label tronqués plutôt qu'une frame > cap (#465
+            // revue). `value` tronqué ne matchera aucun modèle :
+            // cas pathologique (un nom de modèle > ~40 Kio).
+            let entry = serde_json::json!({
+                "value": crate::jsonutil::json_budget_truncate(&e.value, PAGE_BYTES / 2),
+                "label": crate::jsonutil::json_budget_truncate(&e.label, 4 * 1024),
+            });
+            bytes += serde_json::to_string(&entry)
+                .map(|s| s.len())
+                .unwrap_or(PAGE_BYTES);
+            models.push(entry);
+            end += 1;
+            continue;
+        }
+        bytes += sz;
+        models.push(serde_json::json!({ "value": e.value, "label": e.label }));
+        end += 1;
+    }
+    let next = (end < list.len()).then_some(end as u64);
+    serde_json::json!({
+        "models": models,
+        "next_offset": next,
+        "total": total,
+    })
+}
+
 /// `catalogue_cmd` est une ligne de commande simple (« devin models
 /// list ») : split whitespace, pas de shell — la config est de
 /// confiance mais rester argv-vec évite toute injection par valeur.
@@ -177,5 +241,66 @@ Pass a family slug to `--model`.
         assert_eq!(m[0].label, "SWE-2 High");
         assert_eq!(m[1].value, "swe-2-flash-max");
         assert_eq!(m[1].label, "SWE-2 Flash Max");
+    }
+
+    #[test]
+    fn page_catalog_bornee_meme_pire_cas() {
+        // 1000 entrées ordinaires : pages énumérées sans trou, chaque
+        // page sous le cap.
+        let list: Vec<CatalogEntry> = (0..1000)
+            .map(|i| CatalogEntry {
+                value: format!("model-{i}-{}", "v".repeat(30)),
+                label: format!("Model {i} {}", "L".repeat(60)),
+            })
+            .collect();
+        let mut seen = 0u64;
+        let mut off = None;
+        loop {
+            let page = page_catalog(&list, off, Some(200));
+            let s = serde_json::to_string(&page).unwrap();
+            assert!(s.len() < proto::MAX_FRAME_BYTES, "page {} o", s.len());
+            let n = page["models"].as_array().unwrap().len() as u64;
+            assert!(n > 0);
+            seen += n;
+            off = page["next_offset"].as_u64();
+            if off.is_none() {
+                break;
+            }
+        }
+        assert_eq!(seen, 1000);
+    }
+
+    #[test]
+    fn page_catalog_entree_geante_et_echappee() {
+        use serde_json::Value;
+        // Revue #465 : une SEULE entrée > budget ne doit plus faire
+        // sauter la frame — value/label sont tronqués (forme dégradée).
+        let giant = vec![
+            CatalogEntry {
+                value: "g".repeat(200_000),
+                label: "huge".into(),
+            },
+            CatalogEntry {
+                value: "ok".into(),
+                label: "fine".into(),
+            },
+        ];
+        let page = page_catalog(&giant, None, None);
+        let s = serde_json::to_string(&page).unwrap();
+        assert!(s.len() < proto::MAX_FRAME_BYTES, "page {} o", s.len());
+        let models = page["models"].as_array().unwrap();
+        assert_eq!(models.len(), 2);
+        assert!(models[0]["value"].as_str().unwrap().ends_with('…'));
+        assert_eq!(page["total"], 2);
+        // Entrée massivement échappée : len() brut ≈ 40 o, forme
+        // sérialisée ~240 Ko — la mesure json_str_cost la voit.
+        let esc = vec![CatalogEntry {
+            value: "e".repeat(40_000),
+            label: "\\\"".repeat(30_000),
+        }];
+        let page = page_catalog(&esc, None, None);
+        let s = serde_json::to_string(&page).unwrap();
+        assert!(s.len() < proto::MAX_FRAME_BYTES, "page {} o", s.len());
+        assert_eq!(page["next_offset"], Value::Null);
     }
 }

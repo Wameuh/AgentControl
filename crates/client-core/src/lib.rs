@@ -4,10 +4,10 @@
 //! Le protocole est du NDJSON : Request -> Response, plus des Push en subscribe.
 
 use anyhow::{bail, Context, Result};
-use proto::{ReqKind, Request, Response};
+use proto::{ClientIdentity, ReqKind, Request, Response};
 use serde_json::Value;
 use std::collections::HashMap;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
 use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncWrite, AsyncWriteExt, BufReader};
@@ -23,15 +23,24 @@ type BoxedStream = Box<dyn AsyncRead + Unpin + Send>;
 type BoxedWriter = Box<dyn AsyncWrite + Unpin + Send>;
 
 // ---------------------------------------------------------------------------
-// Mini-log rotatif à niveaux : ~/.agentcontrol/logs/client.log (+ stderr).
+// Mini-log rotatif à niveaux : ~/.agentcontrol/logs/<base>.log (+ stderr).
 // Format : [horodatage ISO] [NIVEAU] fichier.rs:ligne message. Rotation à
-// 1 MiB → client.log.1 … client.log.3 (borné à ~4 MiB au total).
+// 1 MiB → <base>.log.1 … <base>.log.3 (borné à ~4 MiB par base).
 // Seuil via env `AGENTCONTROL_LOG=debug|info|warn|error`
 // (défaut : debug en build dev, info en release).
+//
+// Base « client » = fichier partagé historique (outils one-shot,
+// versions antérieures). Le client desktop appelle init_log_base() au
+// démarrage avec « client-<pid>-<ms> » : chaque instance multi-fenêtres
+// écrit son propre flux, rotation isolée — une instance bavarde
+// n'évince plus les lignes des autres. La vue « toutes » fusionne les
+// bases ; prune_instance_logs() borne la rétention des instances mortes.
 // ---------------------------------------------------------------------------
 
 const LOG_MAX_BYTES: u64 = 1 << 20; // 1 MiB
 const LOG_KEEP: usize = 3;
+/// Base du fichier partagé (historique + process sans init_log_base).
+const LOG_BASE_SHARED: &str = "client";
 
 /// Niveau de gravité d'une ligne de log — DEBUG < INFO < WARN < ERROR.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
@@ -81,20 +90,27 @@ fn min_level() -> Level {
 
 struct LogWriter {
     dir: PathBuf,
+    /// Base du fichier (« client » ou « client-<pid>-<ms> ») — sans
+    /// extension, les segments sont `<base>.log[.N]`.
+    base: String,
     /// Option pour fermer le handle pendant la rotation (rename d'un
     /// fichier ouvert échoue sous Windows).
     file: Option<std::fs::File>,
 }
 
 impl LogWriter {
-    fn open(dir: PathBuf) -> Self {
+    fn open_as(dir: PathBuf, base: &str) -> Self {
         let _ = std::fs::create_dir_all(&dir);
         let file = std::fs::OpenOptions::new()
             .create(true)
             .append(true)
-            .open(dir.join("client.log"))
+            .open(dir.join(format!("{base}.log")))
             .ok();
-        Self { dir, file }
+        Self {
+            dir,
+            base: base.to_string(),
+            file,
+        }
     }
 
     fn write_line(&mut self, line: &str) {
@@ -115,28 +131,83 @@ impl LogWriter {
 
     fn rotate(&mut self) {
         self.file = None; // ferme le handle avant les renommages
-        rotate_logs(&self.dir, LOG_KEEP);
+        rotate_logs(&self.dir, &self.base, LOG_KEEP);
         self.file = std::fs::OpenOptions::new()
             .create(true)
             .append(true)
-            .open(self.dir.join("client.log"))
+            .open(self.dir.join(format!("{}.log", self.base)))
             .ok();
     }
 }
 
-/// client.log → .1, .1 → .2, … au-delà de `keep` : supprimé.
-fn rotate_logs(dir: &PathBuf, keep: usize) {
-    let _ = std::fs::remove_file(dir.join(format!("client.log.{keep}")));
+/// <base>.log → .1, .1 → .2, … au-delà de `keep` : supprimé.
+fn rotate_logs(dir: &Path, base: &str, keep: usize) {
+    let _ = std::fs::remove_file(dir.join(format!("{base}.log.{keep}")));
     for i in (1..keep).rev() {
-        let src = dir.join(format!("client.log.{i}"));
+        let src = dir.join(format!("{base}.log.{i}"));
         if src.exists() {
-            let _ = std::fs::rename(&src, dir.join(format!("client.log.{}", i + 1)));
+            let _ = std::fs::rename(&src, dir.join(format!("{base}.log.{}", i + 1)));
         }
     }
-    let cur = dir.join("client.log");
+    let cur = dir.join(format!("{base}.log"));
     if cur.exists() {
-        let _ = std::fs::rename(&cur, dir.join("client.log.1"));
+        let _ = std::fs::rename(&cur, dir.join(format!("{base}.log.1")));
     }
+}
+
+/// Base de log choisie par init_log_base — « client » par défaut.
+static LOG_NAME: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+
+/// Fixe la base du fichier de log de ce process (« client-<pid>-<ms> »
+/// côté client desktop). À appeler avant la première ligne écrite : le
+/// writer est paresseux mais unique (OnceLock). Caractères limités à
+/// [A-Za-z0-9._-] sans « .. » — toute valeur invalide est ignorée et le
+/// process reste sur le fichier partagé « client ».
+pub fn init_log_base(base: &str) {
+    let ok = !base.is_empty()
+        && base.len() <= 96
+        && !base.contains("..")
+        && base
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.'));
+    if ok {
+        let _ = LOG_NAME.set(base.to_string());
+    }
+}
+
+/// Base du fichier de log de ce process (celle du writer courant).
+pub fn log_base() -> String {
+    LOG_NAME
+        .get()
+        .cloned()
+        .unwrap_or_else(|| LOG_BASE_SHARED.to_string())
+}
+
+/// Vrai si `base` est une base d'instance desktop « client-<pid>-<ms> »
+/// (pid et ms numériques) — seule forme produite par le client Tauri.
+/// « client » (partagé) et les noms étrangers ne matchent pas.
+fn is_instance_base(base: &str) -> bool {
+    let Some(rest) = base.strip_prefix("client-") else {
+        return false;
+    };
+    let mut it = rest.split('-');
+    matches!(
+        (it.next(), it.next(), it.next()),
+        (Some(p), Some(m), None) if is_u64_str(p) && is_u64_str(m)
+    )
+}
+
+fn is_u64_str(s: &str) -> bool {
+    !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit())
+}
+
+/// Horodatage ms Unix — composante d'identité des instances
+/// (client-<pid>-<ms>) : le pid seul peut être réutilisé par l'OS.
+pub fn unix_ms() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_millis() as u64
 }
 
 static LOGFILE: std::sync::OnceLock<std::sync::Mutex<LogWriter>> = std::sync::OnceLock::new();
@@ -166,7 +237,7 @@ pub fn log_path() -> PathBuf {
 }
 
 fn logfile() -> &'static std::sync::Mutex<LogWriter> {
-    LOGFILE.get_or_init(|| std::sync::Mutex::new(LogWriter::open(log_path())))
+    LOGFILE.get_or_init(|| std::sync::Mutex::new(LogWriter::open_as(log_path(), &log_base())))
 }
 
 /// Ajoute une ligne de log (horodatée + niveau + file:line de l'appelant)
@@ -236,7 +307,12 @@ pub fn conn_key_json(cfg: &serde_json::Value) -> String {
             let nat = cfg.get("native").and_then(|v| v.as_bool()).unwrap_or(false)
                 || cfg!(target_os = "android");
             let port = cfg.get("port").and_then(|v| v.as_u64()).unwrap_or(22);
-            format!("{}:{}:{}", if nat { "ssh-native" } else { "ssh" }, s("host"), port)
+            format!(
+                "{}:{}:{}",
+                if nat { "ssh-native" } else { "ssh" },
+                s("host"),
+                port
+            )
         }
         "tcp" => format!("tcp:{}", s("addr")),
         "web" => "web".into(),
@@ -262,7 +338,7 @@ fn load_connections_for_write() -> Option<Vec<serde_json::Value>> {
 /// Ajoute une connexion en tête (dédupliquée par conn_key), max 10.
 pub fn save_connection(cfg: &serde_json::Value) {
     let Some(mut list) = load_connections_for_write() else {
-        log(Level::Warn, "connections.json illisible — sauvegarde refusée");
+        log(Level::Warn, "unreadable connections.json — save refused");
         return;
     };
     let key = conn_key_json(cfg);
@@ -278,7 +354,7 @@ pub fn save_connection(cfg: &serde_json::Value) {
 /// Retire une connexion de la liste (même clé de dédup que save).
 pub fn remove_connection(cfg: &serde_json::Value) {
     let Some(mut list) = load_connections_for_write() else {
-        log(Level::Warn, "connections.json illisible — suppression refusée");
+        log(Level::Warn, "unreadable connections.json — delete refused");
         return;
     };
     let key = conn_key_json(cfg);
@@ -289,40 +365,132 @@ pub fn remove_connection(cfg: &serde_json::Value) {
     );
 }
 
-/// Les N dernières lignes du log (pour l'UI). Si le fichier courant est
-/// trop court (rotation récente), complète depuis client.log.1.
-pub fn log_tail(n: usize) -> String {
-    let dir = log_path();
-    let tail = |p: &std::path::Path, k: usize| -> Vec<String> {
+// ---------------------------------------------------------------------------
+// Lecture des logs par scope — `log_tail` / `log_read`.
+//
+// scope : absent/""/"self" → le fichier de CE process (base du writer) ;
+// "all" → fusion de tous les fichiers client*.log du dossier (partagé
+// « client » legacy + une base par instance desktop) ; toute autre
+// valeur = base explicite (« client-44123-1765… »), validée contre
+// l'injection de chemin. Scope inconnu → self : jamais de fuite
+// croisée par défaut.
+// ---------------------------------------------------------------------------
+
+/// Portée de lecture d'un log.
+enum LogScope {
+    /// Fichier de ce process (log_base()).
+    This,
+    /// Fusion de toutes les bases présentes.
+    All,
+    /// Une base nommée (validée).
+    Base(String),
+}
+
+fn log_scope(scope: Option<&str>) -> LogScope {
+    match scope.map(str::trim) {
+        None | Some("") | Some("self") => LogScope::This,
+        Some("all") => LogScope::All,
+        // Base explicite : mêmes bornes qu'init_log_base + préfixe
+        // « client » requis — toute valeur douteuse retombe sur self.
+        Some(s)
+            if !s.is_empty()
+                && s.len() <= 96
+                && !s.contains("..")
+                && s.chars()
+                    .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.'))
+                && (s == LOG_BASE_SHARED || s.starts_with("client-")) =>
+        {
+            LogScope::Base(s.to_string())
+        }
+        _ => LogScope::This,
+    }
+}
+
+/// Bases de logs présentes dans `dir` : « client » (partagé) + chaque
+/// « client-*.log » courant — les segments `.N` de rotation ne comptent
+/// pas (leurs lignes vivent dans la base parente).
+fn log_bases(dir: &Path) -> Vec<String> {
+    let mut out = Vec::new();
+    if let Ok(rd) = std::fs::read_dir(dir) {
+        for ent in rd.flatten() {
+            let name = ent.file_name();
+            let Some(name) = name.to_str() else { continue };
+            let Some(base) = name.strip_suffix(".log") else {
+                continue;
+            };
+            if base == LOG_BASE_SHARED || base.starts_with("client-") {
+                out.push(base.to_string());
+            }
+        }
+    }
+    out.sort();
+    out.dedup();
+    out
+}
+
+/// Clé de tri d'une ligne de log : le timestamp ISO entre crochets —
+/// format fixe, tri lexicographique = tri chronologique. Les lignes
+/// sans préfixe (continuité, foreign) se trient en tête.
+fn log_ts_key(line: &str) -> &str {
+    line.strip_prefix('[')
+        .and_then(|s| s.split(']').next())
+        .unwrap_or("")
+}
+
+/// Les N dernières lignes d'une base (fichier courant + `.1` si
+/// rotation récente), ordre chronologique. Le `.1` est PLUS ancien que
+/// le courant : la concaténation se fait côté « plus récent d'abord »
+/// puis l'ensemble est inversé — jamais l'inverse (l'ancien code
+/// affichait le segment rotaté après le courant).
+fn tail_base(dir: &Path, base: &str, n: usize) -> Vec<String> {
+    let tail = |p: &Path, k: usize| -> Vec<String> {
         std::fs::read_to_string(p)
             .map(|s| s.lines().rev().take(k).map(String::from).collect())
             .unwrap_or_default()
     };
-    let mut lines = tail(&dir.join("client.log"), n);
+    // Plus récent d'abord : courant puis .1.
+    let mut lines = tail(&dir.join(format!("{base}.log")), n);
     if lines.len() < n {
-        let mut older = tail(&dir.join("client.log.1"), n - lines.len());
-        older.extend(lines);
-        lines = older;
-    }
-    if lines.is_empty() {
-        return "(pas de log)".into();
+        lines.extend(tail(&dir.join(format!("{base}.log.1")), n - lines.len()));
     }
     lines.reverse();
+    lines
+}
+
+/// Les N dernières lignes du log (pour l'UI) — scope-aware.
+/// « self »/absent : cette instance ; « all » : toutes les bases
+/// fusionnées par timestamp ; base explicite : ce flux seul.
+pub fn log_tail(n: usize, scope: Option<&str>) -> String {
+    let dir = log_path();
+    let lines = match log_scope(scope) {
+        LogScope::This => tail_base(&dir, &log_base(), n),
+        LogScope::Base(b) => tail_base(&dir, &b, n),
+        LogScope::All => {
+            let mut all: Vec<String> = log_bases(&dir)
+                .iter()
+                .flat_map(|b| tail_base(&dir, b, n))
+                .collect();
+            all.sort_by(|a, b| log_ts_key(a).cmp(log_ts_key(b)));
+            all.split_off(all.len().saturating_sub(n))
+        }
+    };
+    if lines.is_empty() {
+        return "(no log)".into();
+    }
     lines.join("\n")
 }
 
-/// Lecture incrémentale de client.log pour le suiveur live du panneau
-/// logs (commande Tauri `log_read`) : `{offset, data, size}`.
-/// `offset` = position octet dans client.log ; absent ou > taille
-/// (rotation 1 MiB → fichier recréé) → dernière page bornée `limit`
-/// (défaut 64 Kio, cap 256 Kio). Lignes complètes seulement : une
-/// ligne partielle en cours d'écriture est retenue pour le poll
-/// suivant. La rotation peut théoriquement rendre un offset périmé
-/// valide par coïncidence de taille — fenêtre d'un poll, cosmétique.
-pub fn log_read(offset: Option<u64>, limit: Option<u64>) -> serde_json::Value {
+/// Lecture incrémentale d'une base de log pour le suiveur live du
+/// panneau logs : `{offset, data, size}` avec offset = position octet
+/// dans `<base>.log` ; absent ou > taille (rotation → fichier recréé)
+/// → dernière page bornée `limit` (défaut 64 Kio, cap 256 Kio).
+/// Lignes complètes seulement : une ligne partielle en cours
+/// d'écriture est retenue pour le poll suivant. La rotation peut
+/// théoriquement rendre un offset périmé valide par coïncidence de
+/// taille — fenêtre d'un poll, cosmétique.
+fn read_base(dir: &Path, base: &str, offset: Option<u64>, limit: u64) -> serde_json::Value {
     use std::io::{Read, Seek, SeekFrom};
-    let limit = limit.unwrap_or(64 * 1024).clamp(4 * 1024, 256 * 1024);
-    let path = log_path().join("client.log");
+    let path = dir.join(format!("{base}.log"));
     let empty = || serde_json::json!({ "offset": 0, "data": "", "size": 0 });
     let Ok(mut f) = std::fs::File::open(&path) else {
         return empty();
@@ -382,6 +550,132 @@ pub fn log_read(offset: Option<u64>, limit: Option<u64>) -> serde_json::Value {
     serde_json::json!({ "offset": new_off, "data": data, "size": size })
 }
 
+/// Scope « all » : lecture par fichier puis fusion triée par
+/// timestamp. `offset` est une map {base: position} — chaque base
+/// avance indépendamment (rotations isolées). offset absent →
+/// dernière page par fichier ; map présente mais base nouvelle →
+/// reprise depuis 0 (son historique borné ≤ 1 MiB rattrape en
+/// quelques polls, rien n'est perdu silencieusement).
+fn read_all(dir: &Path, offset: Option<&serde_json::Value>, limit: u64) -> serde_json::Value {
+    let offs = offset.and_then(|v| v.as_object());
+    let mut offsets = serde_json::Map::new();
+    let mut size_total = 0u64;
+    // (clé tri, ordre d'arrivée, ligne) — tri stable : à timestamp
+    // égal, l'ordre des bases est conservé.
+    let mut rows: Vec<(String, usize, String)> = Vec::new();
+    for (seq, base) in log_bases(dir).iter().enumerate() {
+        let per = if offs.is_some() {
+            Some(
+                offs.and_then(|m| m.get(base))
+                    .and_then(|v| v.as_u64())
+                    .unwrap_or(0),
+            )
+        } else {
+            None
+        };
+        let r = read_base(dir, base, per, limit);
+        size_total += r["size"].as_u64().unwrap_or(0);
+        offsets.insert(base.clone(), r["offset"].clone());
+        if let Some(data) = r["data"].as_str() {
+            for line in data.lines() {
+                rows.push((log_ts_key(line).to_string(), seq, line.to_string()));
+            }
+        }
+    }
+    rows.sort_by(|a, b| a.0.cmp(&b.0).then(a.1.cmp(&b.1)));
+    let mut data = String::new();
+    for (_, _, line) in &rows {
+        data.push_str(line);
+        data.push('\n');
+    }
+    serde_json::json!({
+        "offset": serde_json::Value::Object(offsets),
+        "data": data,
+        "size": size_total,
+    })
+}
+
+/// Lecture incrémentale des logs pour le suiveur live du panneau logs
+/// (commande Tauri `log_read`), scope-aware — voir `log_scope`.
+/// `offset` : nombre pour un scope simple, objet {base: pos} pour « all ».
+pub fn log_read(
+    offset: Option<serde_json::Value>,
+    limit: Option<u64>,
+    scope: Option<&str>,
+) -> serde_json::Value {
+    let limit = limit.unwrap_or(64 * 1024).clamp(4 * 1024, 256 * 1024);
+    let dir = log_path();
+    match log_scope(scope) {
+        LogScope::All => read_all(&dir, offset.as_ref(), limit),
+        LogScope::This => {
+            let off = offset.as_ref().and_then(|v| v.as_u64());
+            read_base(&dir, &log_base(), off, limit)
+        }
+        LogScope::Base(b) => {
+            let off = offset.as_ref().and_then(|v| v.as_u64());
+            read_base(&dir, &b, off, limit)
+        }
+    }
+}
+
+/// Rétention des logs d'instances desktop (`client-<pid>-<ms>`).
+/// `live` = bases d'instances encore vivantes — jamais touchées.
+/// Les bases mortes sont triées par leur horodatage d'instance (le ms
+/// du nom — pas de course avec un pid réutilisé) et seules les `keep`
+/// plus récentes survivent, tous segments `.N` compris ; au-delà,
+/// suppression. `client.log*` (partagé) et les noms qui ne sont pas des
+/// bases d'instance strictes ne sont pas concernés. Appelé au boot de
+/// chaque instance — le pire cas disque reste borné :
+/// (live + keep) × ~4 Mio + partagé ~4 Mio.
+pub fn prune_instance_logs(live: &[String], keep: usize) {
+    prune_instance_logs_in(&log_path(), live, keep);
+}
+
+fn prune_instance_logs_in(dir: &Path, live: &[String], keep: usize) {
+    // Regroupe les segments par base : « x.log » et « x.log.N » → base x.
+    let mut groups: std::collections::BTreeMap<String, Vec<PathBuf>> =
+        std::collections::BTreeMap::new();
+    let Ok(rd) = std::fs::read_dir(dir) else {
+        return;
+    };
+    for ent in rd.flatten() {
+        let name = ent.file_name();
+        let Some(name) = name.to_str() else { continue };
+        // Retire le suffixe de segment « .<chiffres> » s'il existe.
+        let base_with_ext = match name.rsplit_once('.') {
+            Some((stem, suf)) if !suf.is_empty() && suf.bytes().all(|b| b.is_ascii_digit()) => stem,
+            _ => name,
+        };
+        let Some(base) = base_with_ext.strip_suffix(".log") else {
+            continue;
+        };
+        if is_instance_base(base) {
+            groups.entry(base.to_string()).or_default().push(ent.path());
+        }
+    }
+    // Bases mortes triées par ms d'instance décroissant.
+    let mut dead: Vec<(u64, String)> = groups
+        .keys()
+        .filter(|b| !live.iter().any(|l| l == *b))
+        .map(|b| {
+            let ms = b
+                .rsplit('-')
+                .next()
+                .and_then(|s| s.parse::<u64>().ok())
+                .unwrap_or(0);
+            (ms, b.clone())
+        })
+        .collect();
+    dead.sort_by_key(|b| std::cmp::Reverse(b.0));
+    for (_, base) in dead.into_iter().skip(keep) {
+        if let Some(files) = groups.remove(&base) {
+            for f in files {
+                let _ = std::fs::remove_file(f);
+            }
+        }
+    }
+}
+
 // ---------------------------------------------------------------------------
 // Transports
 // ---------------------------------------------------------------------------
@@ -390,8 +684,12 @@ pub fn log_read(offset: Option<u64>, limit: Option<u64>) -> serde_json::Value {
 pub enum Transport {
     /// Socket Unix local (démon sur la même machine — dev)
     Unix(PathBuf),
-    /// TCP direct (démon loopback distant via tunnel déjà ouvert, ou local)
-    Tcp(String),
+    /// TCP direct (démon loopback distant via tunnel déjà ouvert, ou
+    /// local). `token` = jeton `daemon.token` attendu en 1re ligne par
+    /// les démons ≥ B1 — pas de canal SSH pour le lire en TCP direct :
+    /// il vient du profil de connexion (champ du formulaire), optionnel
+    /// pour rester compatible avec les démons pré-auth.
+    Tcp { addr: String, token: Option<String> },
     /// Tunnel SSH : spawn `ssh -N -L <local>:127.0.0.1:<remote_port> <host>`
     Ssh {
         host: String,
@@ -411,8 +709,13 @@ pub enum Transport {
         /// Chemin d'une clé privée OpenSSH ; None = clé générée de l'app.
         key_path: Option<PathBuf>,
         /// Empreintes `SHA256:…` de host key épinglées (profil appairé —
-        /// persiste le `hk` du QR). `None` = accept-all historique.
+        /// persiste le `hk` du QR). `None` = clé inconnue refusée
+        /// (TOFU `hostkey-unknown` — sauf `accept_unknown_hostkey`).
         expected_hk: Option<std::collections::HashSet<String>>,
+        /// Repli non interactif : accepte une host key inconnue quand
+        /// `expected_hk` est absent — réservé aux tests/outils, jamais
+        /// posé par l'UI (TOFU avec confirmation + épinglage).
+        accept_unknown_hostkey: bool,
     },
 }
 
@@ -457,7 +760,7 @@ impl SshGuard {
                 killed,
             } => {
                 if killed.load(Ordering::SeqCst) {
-                    return "ssh tué localement (déconnexion/remplacement)".into();
+                    return "ssh killed locally (disconnect/replace)".into();
                 }
                 let st = child
                     .try_lock()
@@ -472,24 +775,18 @@ impl SshGuard {
                     // mort : le serveur a fermé ce seul canal (sshd a
                     // lâché la session ou le forward refusé côté distant).
                     return format!(
-                        "canal forwardé fermé — process ssh encore vivant{}",
+                        "forwarded channel closed — ssh process still alive{}",
                         tail_suffix(&tail)
                     );
                 };
-                let cls = if tail.contains("Timeout, server")
-                    && tail.contains("not responding")
-                {
-                    "keepalive-timeout local (serveur/réseau muet ~90-120 s)"
-                } else if tail.contains("Connection reset")
-                    || tail.contains("reset by peer")
-                {
-                    "RST distant (connexion réinitialisée)"
-                } else if tail.contains("closed by remote")
-                    || tail.contains("Connection to ")
-                {
-                    "EOF distant (le serveur a fermé la session)"
+                let cls = if tail.contains("Timeout, server") && tail.contains("not responding") {
+                    "local keepalive-timeout (server/network silent ~90-120 s)"
+                } else if tail.contains("Connection reset") || tail.contains("reset by peer") {
+                    "remote RST (connection reset)"
+                } else if tail.contains("closed by remote") || tail.contains("Connection to ") {
+                    "remote EOF (the server closed the session)"
                 } else {
-                    "ssh quitté"
+                    "ssh exited"
                 };
                 format!("{cls} [{status}]{}", tail_suffix(&tail))
             }
@@ -559,7 +856,10 @@ pub fn hide_console(cmd: &mut Command) {
 }
 
 async fn open_stream(t: &Transport) -> Result<(BoxedStream, BoxedWriter, Option<Arc<SshGuard>>)> {
-    log(Level::Debug, format!("connect transport={:?}", std::mem::discriminant(t)));
+    log(
+        Level::Debug,
+        format!("connect transport={:?}", std::mem::discriminant(t)),
+    );
     match t {
         Transport::Unix(path) => {
             #[cfg(unix)]
@@ -573,11 +873,13 @@ async fn open_stream(t: &Transport) -> Result<(BoxedStream, BoxedWriter, Option<
             #[cfg(not(unix))]
             {
                 let _ = path;
-                bail!("socket unix non supporté sur cette plateforme — utilisez ssh ou tcp")
+                bail!("unix socket not supported on this platform — use ssh or tcp")
             }
         }
-        Transport::Tcp(addr) => {
-            let s = TcpStream::connect(addr).await.with_context(|| format!("tcp {addr}"))?;
+        Transport::Tcp { addr, .. } => {
+            let s = TcpStream::connect(addr)
+                .await
+                .with_context(|| format!("tcp {addr}"))?;
             let (r, w) = s.into_split();
             Ok((Box::new(r), Box::new(w), None))
         }
@@ -588,10 +890,13 @@ async fn open_stream(t: &Transport) -> Result<(BoxedStream, BoxedWriter, Option<
         } => {
             let local = free_port()?;
             let spec = format!("{local}:127.0.0.1:{remote_port}");
-            log(Level::Debug, format!(
-                "ssh -N -L {spec} {host} args={args:?} SSH_AUTH_SOCK={:?}",
-                std::env::var("SSH_AUTH_SOCK").unwrap_or_else(|_| "<absent>".into())
-            ));
+            log(
+                Level::Debug,
+                format!(
+                    "ssh -N -L {spec} {host} args={args:?} SSH_AUTH_SOCK={:?}",
+                    std::env::var("SSH_AUTH_SOCK").unwrap_or_else(|_| "<missing>".into())
+                ),
+            );
             let mut cmd = Command::new("ssh");
             cmd.args([
                 "-N",
@@ -627,7 +932,7 @@ async fn open_stream(t: &Transport) -> Result<(BoxedStream, BoxedWriter, Option<
             .stderr(std::process::Stdio::piped())
             .kill_on_drop(true);
             hide_console(&mut cmd);
-            let mut child = cmd.spawn().context("spawn ssh — openssh installé ?")?;
+            let mut child = cmd.spawn().context("spawn ssh — is openssh installed?")?;
             let stderr_tail = Arc::new(std::sync::Mutex::new(String::new()));
             // stderr drainé en continu, borné aux ~4 Kio finaux : lu au
             // post-mortem (cause de mort) et le lecteur permanent évite
@@ -675,8 +980,15 @@ async fn open_stream(t: &Transport) -> Result<(BoxedStream, BoxedWriter, Option<
                         };
                         if let Some(st) = dead {
                             let e = guard_err_tail(&guard);
-                            log(Level::Error, format!("ssh mort ({st}): {e}"));
-                            bail!("ssh a quitté ({st}){}", if e.is_empty() { String::new() } else { format!(" : {e}") });
+                            log(Level::Error, format!("ssh dead ({st}): {e}"));
+                            bail!(
+                                "ssh exited ({st}){}",
+                                if e.is_empty() {
+                                    String::new()
+                                } else {
+                                    format!(" : {e}")
+                                }
+                            );
                         }
                         tokio::time::sleep(std::time::Duration::from_millis(200)).await
                     }
@@ -689,8 +1001,18 @@ async fn open_stream(t: &Transport) -> Result<(BoxedStream, BoxedWriter, Option<
                 }
             }
             let e = guard_err_tail(&guard);
-            log(Level::Error, format!("tunnel ssh {host} timeout (stderr: {e})"));
-            bail!("tunnel ssh {host} timeout{}", if e.is_empty() { String::new() } else { format!(" : {e}") })
+            log(
+                Level::Error,
+                format!("tunnel ssh {host} timeout (stderr: {e})"),
+            );
+            bail!(
+                "tunnel ssh {host} timeout{}",
+                if e.is_empty() {
+                    String::new()
+                } else {
+                    format!(" : {e}")
+                }
+            )
         }
         Transport::SshNative {
             host,
@@ -700,9 +1022,11 @@ async fn open_stream(t: &Transport) -> Result<(BoxedStream, BoxedWriter, Option<
             password,
             key_path,
             expected_hk,
+            accept_unknown_hostkey,
         } => {
             let opts = ssh_native::Opts {
                 expected_hk: expected_hk.clone().map(Arc::new),
+                accept_unknown_hostkey: *accept_unknown_hostkey,
                 ..Default::default()
             };
             let (h, ch) = ssh_native::open_direct_tcpip(
@@ -723,6 +1047,478 @@ async fn open_stream(t: &Transport) -> Result<(BoxedStream, BoxedWriter, Option<
             ))
         }
     }
+}
+
+// ---------------------------------------------------------------------------
+// Auth du port TCP (B1) — daemon.token exigé en 1re ligne
+// ---------------------------------------------------------------------------
+
+/// Commande distante de lecture du jeton — le canal SSH authentifié est
+/// le seul chemin de confiance pour le recevoir (jamais en clair sur le
+/// port TCP). Respecte `AGENTCONTROL_HOME` côté serveur.
+const TOKEN_CAT_CMD: &str =
+    "cat \"${AGENTCONTROL_HOME:-$HOME/.agentcontrol}/daemon.token\" 2>/dev/null";
+
+/// Les args de connexion ssh (`-p`, `-i`, `-o`, `-J`…) servent aussi
+/// l'exec de lecture du jeton — ceux qui changent le mode sont retirés :
+/// `-N`/`-f`/`-T`/`-n`/`-t` (pas de commande / fond / tty) et les
+/// forwards `-L`/`-R`/`-D` avec leur argument. Tout autre token est
+/// conservé. (Partagé avec le diag post-mortem — même règle.)
+pub fn sanitize_ssh_args(args: &[String]) -> Vec<String> {
+    let mut out = Vec::with_capacity(args.len());
+    let mut skip_next = false;
+    for a in args {
+        if skip_next {
+            skip_next = false;
+            continue;
+        }
+        match a.as_str() {
+            "-L" | "-R" | "-D" => {
+                skip_next = true;
+                continue;
+            }
+            s if s.starts_with("-L") || s.starts_with("-R") || s.starts_with("-D") => continue,
+            s => {
+                let f = s.strip_prefix('-').unwrap_or("");
+                if !f.is_empty() && f.chars().all(|c| "NfTnt".contains(c)) {
+                    continue;
+                }
+                out.push(a.clone());
+            }
+        }
+    }
+    out
+}
+
+/// Jetons lus via SSH, mémoire seulement — un jeton ne retombe jamais
+/// dans un fichier de profil. `None` = relu et absent (démon pré-B1)
+/// ou exec en échec : le cache négatif évite un exec ssh à chaque
+/// reconnect, et une erreur « auth-required » l'invalide (rotation ou
+/// démon fraîchement upgradé) → refresh forcé.
+static TOKEN_CACHE: std::sync::OnceLock<std::sync::Mutex<HashMap<String, Option<String>>>> =
+    std::sync::OnceLock::new();
+
+fn token_cache() -> &'static std::sync::Mutex<HashMap<String, Option<String>>> {
+    TOKEN_CACHE.get_or_init(Default::default)
+}
+
+/// Purge le jeton mémorisé du transport — appelé quand le démon refuse
+/// le jeton présenté (rotation entre-temps).
+fn invalidate_token(t: &Transport) {
+    if let Ok(mut m) = token_cache().lock() {
+        m.remove(&transport_desc(t));
+    }
+}
+
+/// `ssh host cat daemon.token` via le binaire — `args` sanitisés (les
+/// flags de tunnel/détachement du Transport::Ssh casseraient l'exec).
+async fn ssh_cat_token(host: &str, args: &[String]) -> Option<String> {
+    let mut cmd = Command::new("ssh");
+    cmd.args([
+        "-o",
+        "BatchMode=yes",
+        "-o",
+        "ConnectTimeout=10",
+        "-o",
+        "StrictHostKeyChecking=accept-new",
+    ])
+    .args(sanitize_ssh_args(args))
+    .arg(host)
+    .arg(TOKEN_CAT_CMD)
+    .stderr(std::process::Stdio::null());
+    hide_console(&mut cmd);
+    let out = tokio::time::timeout(std::time::Duration::from_secs(15), cmd.output())
+        .await
+        .ok()?
+        .ok()?;
+    if !out.status.success() {
+        return None;
+    }
+    let t = String::from_utf8_lossy(&out.stdout).trim().to_string();
+    (!t.is_empty()).then_some(t)
+}
+
+/// Lecture du jeton sur le canal SSH authentifié — session native déjà
+/// ouverte (`guard`) ou exec `ssh` indépendant. None = pas de jeton à
+/// présenter (unix, démon pré-B1, ou exec sans résultat).
+async fn fetch_token(t: &Transport, guard: Option<&SshGuard>) -> Option<String> {
+    match (t, guard) {
+        (Transport::Ssh { host, args, .. }, _) => ssh_cat_token(host, args).await,
+        (
+            Transport::SshNative {
+                host,
+                port,
+                user,
+                password,
+                key_path,
+                expected_hk,
+                ..
+            },
+            g,
+        ) => {
+            if let Some(SshGuard::Native(g)) = g {
+                if let Ok((0, out, _)) = g.exec(TOKEN_CAT_CMD).await {
+                    let t = out.trim().to_string();
+                    return (!t.is_empty()).then_some(t);
+                }
+            }
+            // Pas de session réutilisable : connexion jetable (auth
+            // complète — même code que open_direct_tcpip).
+            let opts = ssh_native::Opts {
+                expected_hk: expected_hk.clone().map(Arc::new),
+                ..Default::default()
+            };
+            ssh_native::ssh_exec(
+                host,
+                *port,
+                user,
+                password.as_deref(),
+                key_path.as_deref(),
+                TOKEN_CAT_CMD,
+                None,
+                &opts,
+            )
+            .await
+            .ok()
+            .filter(|(code, _, _)| *code == 0)
+            .and_then(|(_, out, _)| {
+                let t = out.trim().to_string();
+                (!t.is_empty()).then_some(t)
+            })
+        }
+        _ => None,
+    }
+}
+
+/// Jeton à présenter pour `t` : champ du profil en TCP direct, cache
+/// mémoire sinon fetch SSH. `refresh` saute le cache (appelé après un
+/// refus — le jeton a pu tourner).
+async fn transport_token(t: &Transport, guard: Option<&SshGuard>, refresh: bool) -> Option<String> {
+    if let Transport::Tcp { token, .. } = t {
+        return token.clone().filter(|s| !s.is_empty());
+    }
+    if matches!(t, Transport::Unix(_)) {
+        return None;
+    }
+    let key = transport_desc(t);
+    if !refresh {
+        if let Some(hit) = token_cache().lock().ok().and_then(|m| m.get(&key).cloned()) {
+            return hit;
+        }
+    }
+    let tok = fetch_token(t, guard).await;
+    if let Ok(mut m) = token_cache().lock() {
+        m.insert(key, tok.clone());
+    }
+    tok
+}
+
+/// Verdict du handshake d'ouverture TCP.
+enum AuthOutcome {
+    /// Réponse ok — authentifié.
+    Authed,
+    /// « unknown variant `auth` » : démon pré-B1 — la connexion reste
+    /// ouverte et utilisable en mode pré-auth (compat à conserver tant
+    /// que le parc n'est pas mis à jour).
+    PreAuth,
+    /// Réponse d'erreur reçue : jeton absent, faux ou périmé.
+    Refused,
+    /// Aucune réponse avant EOF/erreur/timeout : le pair n'est pas un
+    /// démon joignable (endpoint absent, forward mort, service gelé) —
+    /// distinct d'un `auth-required` réellement reçu. Sur ssh -L c'est
+    /// le cas « démon absent » qui doit proposer l'install (item #379).
+    Silent(Silence),
+}
+
+/// Pourquoi le handshake n'a reçu aucune réponse.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Silence {
+    /// EOF ou erreur de lecture : le canal a été refermé sans réponse.
+    Closed,
+    /// Aucune ligne dans le délai : pair gelé ou service muet.
+    Timeout,
+}
+
+/// Marqueurs d'échec du handshake SANS réponse du pair — consommés par
+/// `classify_connect_stage1` (distincts d'`auth-required`, vraie
+/// réponse d'erreur).
+const ERR_PREAUTH_CLOSED: &str = "preauth-closed";
+const ERR_PREAUTH_TIMEOUT: &str = "preauth-timeout";
+
+/// Envoie `auth` en 1re ligne et lit la réponse — synchrone, avant le
+/// spawn des tasks reader/writer du Client (aucune trame ne part avant).
+/// `token` vide = sonde d'ouverture (le démon refuse s'il exige auth —
+/// la réponse `unknown variant` d'un vieux démon est le signal compat).
+#[cfg(test)]
+async fn auth_handshake(
+    br: &mut BufReader<BoxedStream>,
+    w: &mut BoxedWriter,
+    token: &str,
+) -> Result<AuthOutcome> {
+    auth_handshake_with_identity(br, w, token, &ClientIdentity::default()).await
+}
+
+/// Identité telle qu'elle part sur le fil : assainie + niveau de
+/// protocole du code client-core (pas de l'appelant — il décrit ce
+/// que CE pair sait faire). Le démon s'en sert pour accommoder les
+/// clients pré-cap : cap de frame strict seulement au-delà de
+/// `CLIENT_PROTO_FRAME_CAP`, plafond legacy sinon (#421). Identité
+/// vide → `None` (comportement historique : pas de champ `client`).
+fn wire_identity(identity: &ClientIdentity) -> Option<ClientIdentity> {
+    if identity.is_empty() {
+        return None;
+    }
+    let mut i = identity.sanitized();
+    // Niveau max de CE code : catalogues élidés + session_catalogs +
+    // list_components allégée / model_costs paginé (#429) +
+    // component_info bornée (choice_sets externalisés →
+    // component_choices) / model_catalog paginé (#465).
+    // Un appelant qui déclare explicitement un niveau moindre (acctl,
+    // pont MCP — pas de fusion des catalogues) le conserve.
+    i.proto = Some(i.proto.unwrap_or(proto::CLIENT_PROTO_COMPONENTS_LITE));
+    Some(i)
+}
+
+/// Variante identifiée : `Request.client` voyage sur la ligne `auth`
+/// (additive — un démon ancien ignore le champ, un client ancien est
+/// journalisé `unknown`).
+async fn auth_handshake_with_identity(
+    br: &mut BufReader<BoxedStream>,
+    w: &mut BoxedWriter,
+    token: &str,
+    identity: &ClientIdentity,
+) -> Result<AuthOutcome> {
+    let client = wire_identity(identity);
+    let mut line = serde_json::to_string(&Request {
+        id: 0,
+        req: ReqKind::Auth {
+            token: token.to_string(),
+        },
+        client,
+    })?;
+    line.push('\n');
+    w.write_all(line.as_bytes()).await?;
+    w.flush().await?;
+    // Réponse bornée en temps — un pair gelé ne doit pas pendre le
+    // connect indéfiniment (le démon se donne 10 s pour LIRE la ligne).
+    let got = tokio::time::timeout(
+        std::time::Duration::from_secs(15),
+        (&mut *br).lines().next_line(),
+    )
+    .await;
+    let line = match got {
+        Ok(Ok(Some(l))) => l,
+        // EOF / erreur de lecture : le pair a refermé sans répondre —
+        // endpoint absent ou forward mort, PAS un refus d'auth.
+        Ok(Ok(None)) => {
+            log(
+                Level::Warn,
+                "conn closed before auth response — daemon unreachable?",
+            );
+            return Ok(AuthOutcome::Silent(Silence::Closed));
+        }
+        Ok(Err(e)) => {
+            log(
+                Level::Warn,
+                format!("auth read error before response ({e}) — daemon unreachable?"),
+            );
+            return Ok(AuthOutcome::Silent(Silence::Closed));
+        }
+        // Timeout : le port écoute mais ne répond pas (démon gelé ou
+        // autre service) — pas un refus non plus.
+        Err(_) => {
+            log(
+                Level::Warn,
+                "no auth response within 15 s — daemon unreachable or frozen?",
+            );
+            return Ok(AuthOutcome::Silent(Silence::Timeout));
+        }
+    };
+    let v: Value = serde_json::from_str(&line).unwrap_or_default();
+    if v["ok"].as_bool() == Some(true) {
+        return Ok(AuthOutcome::Authed);
+    }
+    match v["error"].as_str().unwrap_or("") {
+        e if e.contains("unknown variant `auth`") => Ok(AuthOutcome::PreAuth),
+        _ => Ok(AuthOutcome::Refused),
+    }
+}
+
+/// open_stream + retry TOCTOU du port local (ssh -L) — extrait de
+/// `connect` : le retry auth en ré-ouvre une conn neuve (la précédente
+/// est refermée par le démon après « auth-required »).
+async fn open_transport(
+    t: &Transport,
+) -> Result<(BoxedStream, BoxedWriter, Option<Arc<SshGuard>>)> {
+    let mut attempt = 0u8;
+    loop {
+        attempt += 1;
+        match open_stream(t).await {
+            Ok(x) => return Ok(x),
+            Err(e) => {
+                let m = format!("{e:#}");
+                let busy =
+                    m.contains("Address already in use") || m.contains("cannot listen to port");
+                if !busy || attempt >= 4 {
+                    return Err(e);
+                }
+                log(
+                    Level::Warn,
+                    format!("local port busy — tunnel retry {attempt}/3"),
+                );
+                tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+            }
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Classification des échecs de `connect` — `connect-failed:<kind>:<detail>`.
+//
+// Le frontend (conn-view) propose l'install du démon UNIQUEMENT sur
+// `daemon-absent` : tout autre échec (auth refusée, DNS, timeout, port 22
+// fermé, démon gelé) doit remonter sa cause réelle. kinds :
+// `transport` (étage 1 ou canal mort sans signature), `daemon-absent`
+// (transport OK, endpoint démon refusé/inexistant), `daemon-unresponsive`
+// (le port écoute mais ne répond pas — autre service ou démon gelé :
+// installer dessus serait dangereux). `detail` = cause brute (stderr ssh,
+// death reason) bornée ~400 c.
+// ---------------------------------------------------------------------------
+
+fn connect_fail(kind: &str, detail: &str) -> String {
+    // Garde la FIN du détail (le stderr ssh répète ses dernières lignes —
+    // la cause réelle est en queue), bornée comme tail_suffix.
+    let d = detail.trim();
+    let tail: String = if d.chars().count() > 400 {
+        let s: String = d
+            .chars()
+            .rev()
+            .take(400)
+            .collect::<String>()
+            .chars()
+            .rev()
+            .collect();
+        format!("…{s}")
+    } else {
+        d.to_string()
+    };
+    format!("connect-failed:{kind}:{tail}")
+}
+
+/// Étage 1 : `Client::connect` = transport. « Démon absent » n'y est
+/// légitime que pour les transports sans ssh (socket local / tcp : rien
+/// n'écoute) et pour le direct-tcpip russh refusé (SSH authentifié OK,
+/// port démon fermé côté sshd). `msg` = `format!("{e:#}")` de l'erreur.
+pub fn classify_connect_stage1(t: &Transport, msg: &str) -> String {
+    // Contrat existant : le frontend intercepte `hostkey-mismatch:<fp>`
+    // (re-confirmation) et `hostkey-unknown:<fp>` (première connexion —
+    // épinglage TOFU) — les laisser passer tels quels.
+    if msg.contains("hostkey-mismatch:") || msg.contains("hostkey-unknown:") {
+        return msg.to_string();
+    }
+    // `auth-required` : le démon a lu la ligne d'ouverture et refusé —
+    // échec d'authentification, jamais « démon absent » ni transport.
+    if msg.contains(proto::ERR_AUTH_REQUIRED) {
+        return connect_fail("auth", msg);
+    }
+    // Handshake auth sans réponse (EOF/erreur/timeout avant toute ligne
+    // du pair) — PAS un refus auth. Timeout = port qui écoute sans
+    // répondre → unresponsive. EOF = canal fermé : sur les transports
+    // ssh c'est le forward distant mort (démon absent) ; sur TCP un
+    // listener existe mais n'est pas notre démon → transport.
+    if msg.contains(ERR_PREAUTH_TIMEOUT) {
+        return connect_fail("daemon-unresponsive", msg);
+    }
+    if msg.contains(ERR_PREAUTH_CLOSED) {
+        let kind = match t {
+            // ssh -L : stderr du tunnel distingue le refus franc du
+            // port distant (« Connection refused » → absent) des
+            // forwards interdits ou autres causes (« open failed »
+            // sans refused → transport). EOF nu sans signature stderr
+            // = canal forwardé mort → absent.
+            Transport::Ssh { .. }
+                if msg.contains("open failed") && !msg.contains("Connection refused") =>
+            {
+                "transport"
+            }
+            Transport::Ssh { .. } | Transport::SshNative { .. } => "daemon-absent",
+            _ => "transport",
+        };
+        return connect_fail(kind, msg);
+    }
+    let kind = match t {
+        Transport::Unix(_) | Transport::Tcp { .. }
+            if msg.contains("Connection refused")
+                || msg.contains("No such file or directory")
+                || msg.contains("ENOENT") =>
+        {
+            "daemon-absent"
+        }
+        Transport::SshNative { .. }
+            if msg.contains("is the daemon listening on the remote port") =>
+        {
+            "daemon-absent"
+        }
+        Transport::SshNative { .. } if msg.contains("direct-tcpip timeout") => {
+            "daemon-unresponsive"
+        }
+        // ssh CLI (spawn, auth, DNS, timeout, tunnel) et tout le reste :
+        // l'échec est au transport — JAMAIS « démon absent ».
+        _ => "transport",
+    };
+    connect_fail(kind, msg)
+}
+
+/// Étage 2 : transport établi, `daemon_status` a échoué — SEUL cas où
+/// « démon absent » est possible. `rpc_err` = erreur du call,
+/// `death_reason`/`err_tail` = post-mortem du transport (death_reason()
+/// et transport_err_tail() du Client — err_tail vide hors ssh CLI).
+pub fn classify_connect_stage2(
+    t: &Transport,
+    rpc_err: &str,
+    death_reason: &str,
+    err_tail: &str,
+) -> String {
+    let kind = if rpc_err.contains("daemon timeout") {
+        // 60 s sans réponse : le port ÉCOUTE mais ne répond pas — autre
+        // service sur le port ou démon gelé (cf. #302). Installer un
+        // démon par-dessus serait dangereux → classe dédiée, pas d'install.
+        "daemon-unresponsive"
+    } else if rpc_err.contains(proto::ERR_AUTH_REQUIRED) {
+        // Le démon exige un jeton en 1re ligne TCP : un vieux client
+        // (ou un profil sans jeton) le reçoit ici — échec AUTH, jamais
+        // « démon absent » (installer par-dessus ne résoudrait rien).
+        "auth"
+    } else {
+        match t {
+            // ssh -L : le listener local accepte même port distant fermé
+            // → le channel meurt « open failed: connect failed:
+            // Connection refused » dans stderr. SEULE la signature
+            // « Connection refused » compte : « open failed » seul
+            // couvre « administratively prohibited » (politique de
+            // forward — AllowTcpForwarding=no, PermitOpen restrictif)
+            // qui est un problème transport, pas un démon absent.
+            Transport::Ssh { .. }
+                if err_tail.contains("Connection refused")
+                    || death_reason.contains("Connection refused") =>
+            {
+                "daemon-absent"
+            }
+            // russh : session SSH vivante mais canal direct-tcpip
+            // refermé = le démon a lâché la connexion ; une session morte
+            // avec raison (disconnect, keepalive) reste un problème
+            // transport/session.
+            Transport::SshNative { .. } if death_reason.contains("direct-tcpip channel closed") => {
+                "daemon-absent"
+            }
+            // unix : socket accepté puis EOF = démon mort après accept.
+            Transport::Unix(_) if rpc_err.contains("connection closed") => "daemon-absent",
+            _ => "transport",
+        }
+    };
+    // Le détail joint l'erreur RPC et la cause de mort du transport —
+    // « connection closed » seul ne dirait rien à l'utilisateur.
+    connect_fail(kind, &format!("{rpc_err} — {death_reason}"))
 }
 
 // ---------------------------------------------------------------------------
@@ -749,7 +1545,9 @@ fn req_heavy(name: &str) -> bool {
         name,
         "list_sessions"
             | "list_sessions_page"
+            | "session_catalogs"
             | "pr_list"
+            | "pr_list_page"
             | "pr_sync"
             | "events"
             | "search_events"
@@ -759,6 +1557,7 @@ fn req_heavy(name: &str) -> bool {
             | "component_logs"
             | "daemon_log_tail"
             | "backlog_metrics"
+            | "usage_stats"
     )
 }
 
@@ -774,6 +1573,7 @@ fn req_dedupable(name: &str) -> bool {
         "daemon_status"
             | "list_sessions"
             | "list_sessions_page"
+            | "session_catalogs"
             | "list_agents"
             | "model_costs"
             | "model_catalog"
@@ -795,10 +1595,13 @@ fn req_dedupable(name: &str) -> bool {
             | "component_logs"
             | "component_catalog"
             | "component_query"
+            | "component_choices"
             | "forge_list"
             | "pr_list"
+            | "pr_list_page"
             | "pr_sync"
             | "backlog_metrics"
+            | "usage_stats"
             | "subscribe"
     )
 }
@@ -830,9 +1633,18 @@ struct OutQueue {
     heavy: std::collections::VecDeque<Queued>,
 }
 
+/// Canal de réponse d'un waiter — `Arc<Value>` : le `result` n'est
+/// matérialisé qu'une fois par ligne reçue, partagé entre les waiters
+/// dédupliqués sans re-parser le JSON.
+type WaiterTx = oneshot::Sender<Result<Arc<Value>, String>>;
+
 /// Une requête écrite sur le wire, partagée par N callers (dedup) —
 /// `waiters` = (waiter_id, sender) de chaque `call` en vol.
 struct InflightEntry {
+    /// Nom de la méthode RPC — nomme la frame dans les warns « giant
+    /// line » : une réponse géante sans méthode est un aveuglement
+    /// d'investigation (#415).
+    method: String,
     /// Clé dedup (req sérialisé sans id) — retire l'entrée `by_key` à
     /// la solde. None = appel non dédupliquable.
     dedup_key: Option<String>,
@@ -841,7 +1653,11 @@ struct InflightEntry {
     /// couvrent que le trafic réellement sur le wire (une requête
     /// encore en file ne consomme pas encore la socket).
     written: bool,
-    waiters: Vec<(u64, oneshot::Sender<Result<Value, String>>)>,
+    /// Réponse `Result<Arc<Value>>` : la ligne géante n'est
+    /// matérialisée qu'une fois pour N waiters dédupliqués — avant,
+    /// chaque waiter recevait un clone profond du Value complet
+    /// (N × 1,9 Mo de tree JSON pour un pr_list).
+    waiters: Vec<(u64, WaiterTx)>,
 }
 
 /// Table des requêtes en vol : `by_id` = routage des réponses,
@@ -858,7 +1674,16 @@ struct Inflight {
 /// la solde encore, l'appel a été abandonné en vol (timeout externe,
 /// JoinSet droppé, écriture ko) — compteur exposé aux sondes pour
 /// distinguer lenteur et RPC fantôme.
-fn settle_waiter(m: &mut Inflight, c: &Client, id: u64, waiter: u64) {
+///
+/// Entrée dédupliquable soldée à zéro waiter : elle est CONSERVÉE un
+/// temps (ORPHAN_GRACE) au lieu d'être retirée — la réponse du démon
+/// arrive quand même et le prochain appel identique (retry UI après
+/// timeout) se ré-attache via `by_key` au lieu de réémettre une
+/// requête lourde. C'est le pendant client de la dédup des waiters
+/// simultanés, étendu au-delà du timeout (item #367 : pr_list 1,9 Mo
+/// × retries = mort du client). Sans grace, chaque timeout lançait une
+/// nouvelle réponse géante en vol — amplification mortelle.
+fn settle_waiter(m: &mut Inflight, c: &Arc<Client>, id: u64, waiter: u64) {
     let Some(e) = m.by_id.get_mut(&id) else {
         return;
     };
@@ -870,50 +1695,177 @@ fn settle_waiter(m: &mut Inflight, c: &Client, id: u64, waiter: u64) {
     if !e.waiters.is_empty() {
         return;
     }
-    let e = m.by_id.remove(&id).unwrap();
-    if let Some(k) = e.dedup_key {
-        m.by_key.remove(&k);
+    if e.dedup_key.is_none() {
+        // Non dédupliquable : personne ne pourra jamais se ré-attacher
+        // — retrait immédiat comme avant.
+        let e = m.by_id.remove(&id).unwrap();
+        c.dec_open(e.class, e.written);
+        return;
     }
-    c.dec_open(e.class, e.written);
+    schedule_orphan_expiry(Arc::clone(c), id);
+}
+
+/// Durée de grâce d'une entrée orpheline (tous waiters abandonnés,
+/// réponse pas encore arrivée) : un retry identique dans cette
+/// fenêtre se rattache à l'appel en vol au lieu d'en lancer un
+/// nouveau. > await_resp (60 s) pour couvrir l'appelant le plus
+/// patient, borné pour ne pas retenir une entrée dont la réponse ne
+/// viendra jamais.
+const ORPHAN_GRACE: std::time::Duration = std::time::Duration::from_secs(120);
+
+/// Retire une entrée orpheline à ORPHAN_GRACE si elle n'a toujours
+/// aucun waiter (ré-attachée entre-temps → on laisse vivre ; réponse
+/// arrivée → le reader l'a déjà soldée). Une entrée orpheline n'est
+/// jamais écrite deux fois : le writer saute les ids absents de
+/// by_id.
+fn schedule_orphan_expiry(c: Arc<Client>, id: u64) {
+    tokio::spawn(async move {
+        tokio::time::sleep(ORPHAN_GRACE).await;
+        let mut m = c.pending.lock().await;
+        let Some(e) = m.by_id.get(&id) else {
+            return;
+        };
+        if !e.waiters.is_empty() {
+            return;
+        }
+        let e = m.by_id.remove(&id).unwrap();
+        if let Some(k) = e.dedup_key {
+            m.by_key.remove(&k);
+        }
+        c.dec_open(e.class, e.written);
+    });
+}
+
+/// Seuil du warn « giant line » à la réception — symétrique de la borne
+/// outbox côté démon : au-delà, la frame monopolisait le fil NDJSON
+/// (head-of-line) et son diagnostic ne doit pas coûter une analyse des
+/// compteurs rx/tx (#302).
+const GIANT_RX_LINE_BYTES: usize = 256 * 1024;
+
+/// Sonde minimaliste d'une ligne NDJSON reçue : `id`/`ok`/`push`
+/// seulement — `result` n'est jamais matérialisé à ce stade. Les
+/// champs inconnus sont sautés par serde sans allocation : une
+/// réponse de 1,9 Mo dont l'appel est déjà abandonné (timeout →
+/// waiter parti) ne doit pas produire un Value complet pour rien
+/// (item #367).
+#[derive(serde::Deserialize)]
+struct RxProbe {
+    #[serde(default)]
+    id: Option<u64>,
+    #[serde(default)]
+    ok: Option<bool>,
+    /// Présence du champ `push` — la valeur n'est pas lue.
+    #[serde(default)]
+    push: Option<serde::de::IgnoredAny>,
 }
 
 /// Dispatch d'une ligne NDJSON reçue : push broadcast ou réponse RPC.
 /// Une entrée dédupliquée est possible : la réponse est clonée pour
-/// chaque waiter.
-async fn dispatch_rx_line(c: &Client, line: &str) {
-    if line.trim().is_empty() {
+/// chaque waiter — en `Arc<Value>` : une seule matérialisation du
+/// JSON pour N callers, et aucune pour les appels déjà soldés.
+///
+/// Parse paresseux : la réponse n'est désérialisée en `Response`
+/// (result complet) que si l'entrée a encore des waiters. Sinon la
+/// ligne est jetée après la sonde — les réponses tardives sans
+/// waiter sont comptées (`late`) pour les sondes transport.
+async fn dispatch_rx_line(c: &Client, line: &[u8]) {
+    if line.iter().all(|b| b.is_ascii_whitespace()) {
         return;
     }
-    let v: Value = match serde_json::from_str(line) {
-        Ok(v) => v,
+    let probe: RxProbe = match serde_json::from_slice(line) {
+        Ok(p) => p,
         Err(_) => return,
     };
-    if v.get("push").is_some() {
-        let _ = c.pushes.send(v);
+    let giant = line.len() > GIANT_RX_LINE_BYTES;
+    if probe.push.is_some() {
+        if giant {
+            log(
+                Level::Warn,
+                format!("conn {}: giant push line {} bytes", c.desc, line.len()),
+            );
+        }
+        // Push : le broadcast a besoin du Value complet — les events
+        // sont bornés côté démon (excerpts ~4 Kio) et term_data a sa
+        // propre pompe côté client.
+        if let Ok(v) = serde_json::from_slice::<Value>(line) {
+            let _ = c.pushes.send(v);
+        }
         return;
     }
-    if let Ok(resp) = serde_json::from_value::<Response>(v) {
-        let entry = {
-            let mut m = c.pending.lock().await;
-            let e = m.by_id.remove(&resp.id);
-            if let Some(e) = &e {
-                if let Some(k) = &e.dedup_key {
-                    m.by_key.remove(k);
-                }
-            }
-            e
-        };
-        if let Some(e) = entry {
-            c.dec_open(e.class, e.written);
-            let result = if resp.ok {
-                Ok(resp.result.unwrap_or(Value::Null))
-            } else {
-                Err(resp.error.unwrap_or_else(|| "?".into()))
-            };
-            for (_, tx) in e.waiters {
-                let _ = tx.send(result.clone());
+    // Réponse = id + ok présents (Response serde l'exige aussi).
+    let Some(id) = probe.id.filter(|_| probe.ok.is_some()) else {
+        return;
+    };
+    // Méthode RPC de l'appel en vol — nomme la frame dans les warns
+    // « giant line » (l'id seul ne dit pas QUEL rpc la porte, #415).
+    // Disponible tant que l'entrée vit : en vol ou orpheline en grace.
+    let (entry, method) = {
+        let mut m = c.pending.lock().await;
+        let method = m.by_id.get(&id).map(|e| e.method.clone());
+        let e = m.by_id.remove(&id);
+        if let Some(e) = &e {
+            if let Some(k) = &e.dedup_key {
+                m.by_key.remove(k);
             }
         }
+        (e, method)
+    };
+    let Some(e) = entry else {
+        // Id inconnu : réponse tardive d'un appel soldé depuis longtemps
+        // (entrée déjà retirée) — le `result` n'est PAS parsé.
+        c.late_responses.fetch_add(1, Ordering::Relaxed);
+        if giant {
+            log(
+                Level::Warn,
+                format!(
+                    "conn {}: late response id={id} {} bytes — unknown id, result skipped",
+                    c.desc,
+                    line.len()
+                ),
+            );
+        }
+        return;
+    };
+    let method = method.as_deref().unwrap_or("?");
+    c.dec_open(e.class, e.written);
+    if e.waiters.is_empty() {
+        // Entrée orpheline en grace : la réponse arrive mais plus
+        // personne n'attend — même traitement, pas de parse `result`.
+        c.late_responses.fetch_add(1, Ordering::Relaxed);
+        if giant {
+            log(
+                Level::Warn,
+                format!(
+                    "conn {}: late response id={id} {} bytes (method={method}) — orphan, result skipped",
+                    c.desc,
+                    line.len()
+                ),
+            );
+        }
+        return;
+    }
+    if giant {
+        log(
+            Level::Warn,
+            format!(
+                "conn {}: giant line {} bytes (method={method})",
+                c.desc,
+                line.len()
+            ),
+        );
+    }
+    c.parsed_responses.fetch_add(1, Ordering::Relaxed);
+    let resp: Response = match serde_json::from_slice(line) {
+        Ok(r) => r,
+        Err(_) => return,
+    };
+    let result = if resp.ok {
+        Ok(Arc::new(resp.result.unwrap_or(Value::Null)))
+    } else {
+        Err(resp.error.unwrap_or_else(|| "?".into()))
+    };
+    for (_, tx) in e.waiters {
+        let _ = tx.send(result.clone());
     }
 }
 
@@ -969,6 +1921,10 @@ pub struct ClientStats {
     /// timeout pendant qu'un gros fetch se vide montre rx_partial en
     /// hausse (réponse indivisible en vol) plutôt qu'un trou de lien.
     pub rx_partial: u64,
+    /// Réponses arrivées sans waiter — `result` jamais parsé (parse
+    /// paresseux). En hausse sous retry storm : les appels timeout
+    /// ont payé leur ligne sans que personne ne la lise.
+    pub late: u64,
 }
 
 pub struct Client {
@@ -1004,6 +1960,10 @@ pub struct Client {
     last_rx_ms: AtomicU64,
     /// Libellé court du transport (sans secrets) pour le log de mort.
     desc: String,
+    /// Identité client répétée sur les requêtes (`Request.client`) —
+    /// utile aux transports sans handshake auth (unix) et inoffensive
+    /// ailleurs (le démon garde celle du handshake TCP).
+    client_identity: Option<ClientIdentity>,
     /// Positionné par `close()` — distingue une fermeture demandée
     /// (déconnexion/remplacement) d'une mort spontanée du transport.
     closed: AtomicBool,
@@ -1041,6 +2001,13 @@ pub struct Client {
     /// Appels RPC soldés par abandon (timeout/drop/write ko) — compteur
     /// monotone exposé aux sondes : un pic à la mort = RPC fantômes.
     abandoned_calls: AtomicU64,
+    /// Réponses arrivées sans aucun waiter (appel abandonné ou entrée
+    /// orpheline en grace) — leur `result` n'est pas parsé. Exposé aux
+    /// sondes (`late`) : la croissance mesure le gaspillage évité.
+    late_responses: AtomicU64,
+    /// Réponses effectivement matérialisées (`Response` parsé) —
+    /// instrumentation : late + parsed ≈ lignes réponse reçues.
+    parsed_responses: AtomicU64,
 }
 
 fn now_ms() -> u64 {
@@ -1055,7 +2022,7 @@ fn now_ms() -> u64 {
 fn transport_desc(t: &Transport) -> String {
     match t {
         Transport::Unix(p) => format!("unix:{}", p.display()),
-        Transport::Tcp(a) => format!("tcp:{a}"),
+        Transport::Tcp { addr, .. } => format!("tcp:{addr}"),
         Transport::Ssh { host, .. } => format!("ssh:{host}"),
         Transport::SshNative {
             host, port, user, ..
@@ -1069,36 +2036,100 @@ fn transport_desc(t: &Transport) -> String {
 fn io_death_kind(e: &std::io::Error) -> &'static str {
     match e.kind() {
         std::io::ErrorKind::ConnectionReset => "reset socket (RST)",
-        std::io::ErrorKind::ConnectionAborted => "connexion avortée",
-        std::io::ErrorKind::BrokenPipe => "pipe brisé",
-        std::io::ErrorKind::UnexpectedEof => "EOF inattendu",
+        std::io::ErrorKind::ConnectionAborted => "connection aborted",
+        std::io::ErrorKind::BrokenPipe => "broken pipe",
+        std::io::ErrorKind::UnexpectedEof => "unexpected EOF",
         std::io::ErrorKind::TimedOut => "timeout io",
-        std::io::ErrorKind::NotConnected => "socket non connecté",
-        _ => "erreur socket",
+        std::io::ErrorKind::NotConnected => "socket not connected",
+        _ => "socket error",
     }
 }
 
 impl Client {
     pub async fn connect(t: &Transport) -> Result<Arc<Self>> {
+        Self::connect_with_identity(t, &ClientIdentity::default()).await
+    }
+
+    /// `connect` avec identité client (`Request.client`) — le shell
+    /// Tauri y passe sa version réellement buildée (suffixe rc inclus)
+    /// pour que le démon journalise `client=desktop|android v… os…`.
+    pub async fn connect_with_identity(
+        t: &Transport,
+        identity: &ClientIdentity,
+    ) -> Result<Arc<Self>> {
         // Retry sur TOCTOU de free_port() : le port est relâché avant le
         // bind ssh -L → un autre tunnel/process peut le prendre entre-temps.
-        let mut attempt = 0u8;
-        let (r, w, guard) = loop {
-            attempt += 1;
-            match open_stream(t).await {
-                Ok(x) => break x,
-                Err(e) => {
-                    let m = format!("{e:#}");
-                    let busy = m.contains("Address already in use") || m.contains("cannot listen to port");
-                    if !busy || attempt >= 4 {
-                        return Err(e);
+        let (r, w, guard) = open_transport(t).await?;
+        let mut br = BufReader::new(r);
+        let mut w = w;
+        let mut guard = guard;
+        // ── Handshake auth (B1) : la 1re ligne d'une connexion TCP est
+        // le jeton. Le démon récent répond ok / auth-required ; un démon
+        // pré-B1 répond « unknown variant `auth` » → mode pré-auth.
+        // Sur refus : purge du cache + relecture (rotation) puis UNE
+        // seconde tentative — sur connexion neuve : le démon a déjà
+        // refermé la précédente. Unix : pas d'auth, rien à envoyer.
+        if !matches!(t, Transport::Unix(_)) {
+            for attempt in 0..2 {
+                let token = transport_token(t, guard.as_deref(), attempt > 0).await;
+                match auth_handshake_with_identity(
+                    &mut br,
+                    &mut w,
+                    token.as_deref().unwrap_or(""),
+                    identity,
+                )
+                .await?
+                {
+                    AuthOutcome::Authed | AuthOutcome::PreAuth => break,
+                    // Silence total : pas de réponse auth à juger —
+                    // déterministe (endpoint absent/gelé), pas de retry.
+                    // Le marqueur distingue l'échec de `auth-required`
+                    // pour classify_connect_stage1 (install vs auth).
+                    AuthOutcome::Silent(sil) => {
+                        let (marker, why) = match sil {
+                            Silence::Closed => (
+                                ERR_PREAUTH_CLOSED,
+                                "conn closed before auth response — daemon unreachable?",
+                            ),
+                            Silence::Timeout => (
+                                ERR_PREAUTH_TIMEOUT,
+                                "no auth response within 15 s — daemon unreachable or frozen?",
+                            ),
+                        };
+                        // ssh -L : le canal forwardé meurt AVANT que la
+                        // ligne stderr « open failed » n'arrive — même
+                        // fenêtre de vidange que classify_connect_stage2.
+                        if matches!(t, Transport::Ssh { .. }) {
+                            tokio::time::sleep(std::time::Duration::from_millis(250)).await;
+                        }
+                        let suffix =
+                            tail_suffix(&guard.as_deref().map(guard_err_tail).unwrap_or_default());
+                        log(
+                            Level::Warn,
+                            format!("transport {} {why}{suffix}", transport_desc(t)),
+                        );
+                        bail!("{marker}: {why}{suffix}");
                     }
-                    log(Level::Warn, format!("port local occupé — retry tunnel {attempt}/3"));
-                    tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+                    AuthOutcome::Refused if attempt == 0 => {
+                        invalidate_token(t);
+                        log(
+                            Level::Warn,
+                            format!(
+                                "transport {} auth refused — refreshing daemon.token",
+                                transport_desc(t)
+                            ),
+                        );
+                        let (r2, w2, g2) = open_transport(t).await?;
+                        br = BufReader::new(r2);
+                        w = w2;
+                        guard = g2;
+                    }
+                    AuthOutcome::Refused => bail!("{}", proto::ERR_AUTH_REQUIRED),
                 }
             }
-        };
+        }
         let (dead_tx, dead) = watch::channel(false);
+        let client_identity = wire_identity(identity);
         let client = Arc::new(Self {
             pending: Mutex::new(Inflight::default()),
             outq: std::sync::Mutex::new(OutQueue::default()),
@@ -1113,6 +2144,7 @@ impl Client {
             dead_tx,
             last_rx_ms: AtomicU64::new(now_ms()),
             desc: transport_desc(t),
+            client_identity,
             closed: AtomicBool::new(false),
             reader_abort: std::sync::OnceLock::new(),
             dead_info: std::sync::Mutex::new(None),
@@ -1125,10 +2157,12 @@ impl Client {
             rx_partial: AtomicU64::new(0),
             last_tx_ms: AtomicU64::new(now_ms()),
             abandoned_calls: AtomicU64::new(0),
+            late_responses: AtomicU64::new(0),
+            parsed_responses: AtomicU64::new(0),
             me: std::sync::OnceLock::new(),
         });
         let _ = client.me.set(Arc::downgrade(&client));
-        log(Level::Info, format!("transport {} ouvert", client.desc));
+        log(Level::Info, format!("transport {} open", client.desc));
         // Writer task : seul propriétaire du socket sortant — drain la
         // file `outq` en priorisant le trafic léger et en bornant les
         // requêtes lourdes (ReqClass). Sans elle, `call` écrivait sous
@@ -1204,8 +2238,7 @@ impl Client {
                                     }
                                     ReqClass::Heavy => {
                                         c.open_heavy.fetch_add(1, Ordering::Relaxed);
-                                        c.last_heavy_tx_ms
-                                            .store(now_ms(), Ordering::Relaxed);
+                                        c.last_heavy_tx_ms.store(now_ms(), Ordering::Relaxed);
                                     }
                                 }
                                 true
@@ -1221,13 +2254,12 @@ impl Client {
                     c.tx_lines.fetch_add(1, Ordering::Relaxed);
                     c.tx_bytes.fetch_add(n, Ordering::Relaxed);
                     c.last_tx_ms.store(now_ms(), Ordering::Relaxed);
-                    if w.write_all(item.line.as_bytes()).await.is_err()
-                        || w.flush().await.is_err()
+                    if w.write_all(item.line.as_bytes()).await.is_err() || w.flush().await.is_err()
                     {
                         // Écriture impossible = transport mourant : le
                         // signal dead précipite le drain des pendings
                         // (le reader constatera l'EOF/RST symétrique).
-                        c.set_death_reason("écriture impossible (transport mort)".into());
+                        c.set_death_reason("write failed (dead transport)".into());
                         let _ = c.dead_tx.send(true);
                         return;
                     }
@@ -1238,12 +2270,14 @@ impl Client {
         {
             let c = Arc::clone(&client);
             let jh = tokio::spawn(async move {
+                // br vient du handshake auth — il peut déjà bufferiser
+                // des octets arrivés pendant la réponse (push…).
                 // fill_buf/consume plutôt que lines() : une ligne
                 // NDJSON de 150 ko arrive en centaines de chunks —
                 // lines() ne la voit qu'à sa fin et les octets en cours
                 // resteraient invisibles (rx_partial vaudrait 0 pile
                 // pendant la vidange qu'on veut mesurer).
-                let mut br = BufReader::new(r);
+                let mut br = br;
                 // Octets reçus depuis le dernier '\n' — la ligne en
                 // cours de vidange.
                 let mut pending: Vec<u8> = Vec::new();
@@ -1277,10 +2311,12 @@ impl Client {
                         if lb.last() == Some(&b'\r') {
                             lb = &lb[..lb.len() - 1];
                         }
-                        let line = String::from_utf8_lossy(lb).into_owned();
                         start = end + 1;
                         c.rx_lines.fetch_add(1, Ordering::Relaxed);
-                        dispatch_rx_line(&c, &line).await;
+                        // Bytes bruts : la sonde ne copie pas la ligne —
+                        // une réponse de 1,9 Mo orpheline ne produit ni
+                        // String ni Value (item #367).
+                        dispatch_rx_line(&c, lb).await;
                     }
                     if start > 0 {
                         pending.drain(..start);
@@ -1290,8 +2326,7 @@ impl Client {
                 if !pending.is_empty() {
                     // Reliquat sans '\n' à l'EOF — lines() le rendait
                     // comme dernière ligne ; on garde la parité.
-                    let line = String::from_utf8_lossy(&pending).into_owned();
-                    dispatch_rx_line(&c, &line).await;
+                    dispatch_rx_line(&c, &pending).await;
                 }
                 // Fin de boucle = transport mort (EOF ou erreur de lecture).
                 // Post-mortem : cause réelle journalisée + exposée à
@@ -1304,11 +2339,17 @@ impl Client {
                     Some(e) => format!("{} ({e})", io_death_kind(e)),
                     None => match &c.guard {
                         Some(g) => g.death_note(),
-                        None => "eof distant (le pair a fermé)".to_string(),
+                        None => "remote eof (the peer closed)".to_string(),
                     },
                 };
                 c.set_death_reason(format!("{cause}, silent {silent} ms"));
-                log(Level::Warn, format!("conn {}: transport mort — {cause} (silent {silent} ms)", c.desc));
+                log(
+                    Level::Warn,
+                    format!(
+                        "conn {}: transport dead — {cause} (silent {silent} ms)",
+                        c.desc
+                    ),
+                );
                 // dead D'ABORD : un call() qui vérifie entre le drain et
                 // le signal s'insérerait après lui → timeout 60 s, la
                 // classe de bug corrigée ici.
@@ -1329,7 +2370,7 @@ impl Client {
                             // compte ici pour que `aband=` reflète les RPC
                             // en vol tués par la mort du transport.
                             c.abandoned_calls.fetch_add(1, Ordering::Relaxed);
-                            let _ = tx.send(Err("connexion fermée".into()));
+                            let _ = tx.send(Err("connection closed".into()));
                         }
                     }
                 }
@@ -1364,6 +2405,7 @@ impl Client {
             silent_ms: self.silent_ms(),
             tx_age_ms: now_ms().saturating_sub(self.last_tx_ms.load(Ordering::Relaxed)),
             rx_partial: self.rx_partial.load(Ordering::Relaxed),
+            late: self.late_responses.load(Ordering::Relaxed),
         }
     }
 
@@ -1371,6 +2413,17 @@ impl Client {
     /// close() — `None` tant que la connexion est vivante.
     pub fn death_reason(&self) -> Option<String> {
         self.dead_info.lock().ok().and_then(|d| d.clone())
+    }
+
+    /// Contenu brut du stderr du transport ssh CLI (vide pour les autres
+    /// transports) — la classification d'erreur de `connect` y lit les
+    /// signatures « channel N: open failed: connect failed: Connection
+    /// refused » du port démon refusé côté sshd.
+    pub fn transport_err_tail(&self) -> String {
+        self.guard
+            .as_deref()
+            .map(guard_err_tail)
+            .unwrap_or_default()
     }
 
     fn set_death_reason(&self, reason: String) {
@@ -1392,7 +2445,7 @@ impl Client {
         if self.closed.swap(true, Ordering::SeqCst) {
             return;
         }
-        self.set_death_reason("fermeture demandée (déconnexion/remplacement)".into());
+        self.set_death_reason("close requested (disconnect/replace)".into());
         let _ = self.dead_tx.send(true);
         if let Some(h) = self.reader_abort.get() {
             h.abort();
@@ -1409,7 +2462,7 @@ impl Client {
                         self.dec_open(e.class, e.written);
                         for (_, tx) in e.waiters {
                             self.abandoned_calls.fetch_add(1, Ordering::Relaxed);
-                            let _ = tx.send(Err("connexion fermée".into()));
+                            let _ = tx.send(Err("connection closed".into()));
                         }
                     }
                     return;
@@ -1436,11 +2489,7 @@ impl Client {
     /// différé du Drop (jamais de blocage en Drop).
     fn pending_guard(&self, id: u64, waiter: u64) -> PendingGuard {
         PendingGuard {
-            client: self
-                .me
-                .get()
-                .cloned()
-                .unwrap_or_else(std::sync::Weak::new),
+            client: self.me.get().cloned().unwrap_or_else(std::sync::Weak::new),
             id,
             waiter,
         }
@@ -1461,8 +2510,7 @@ impl Client {
     /// vol est re-testé périodiquement même sans notify (les réponses
     /// ne réveillent pas la file).
     fn heavy_gap_remaining(&self) -> std::time::Duration {
-        let elapsed =
-            now_ms().saturating_sub(self.last_heavy_tx_ms.load(Ordering::Relaxed));
+        let elapsed = now_ms().saturating_sub(self.last_heavy_tx_ms.load(Ordering::Relaxed));
         let gap = HEAVY_MIN_GAP_MS.saturating_sub(elapsed);
         std::time::Duration::from_millis(gap.max(100))
     }
@@ -1472,7 +2520,7 @@ impl Client {
         // Reader mort : pas la peine d'écrire — la réponse ne viendra
         // jamais. Échec immédiat plutôt qu'un timeout de 60 s.
         if *self.dead.borrow() {
-            bail!("connexion fermée");
+            bail!("connection closed");
         }
         // Requête sérialisée une fois : nom (classe + dedup) et clé de
         // fusion des appels identiques en vol. Les fields non
@@ -1504,7 +2552,7 @@ impl Client {
             // le check en tête et cet insert — sinon l'entrée
             // s'insèrerait après le drain et attendrait 60 s pour rien.
             if *self.dead.borrow() {
-                bail!("connexion fermée");
+                bail!("connection closed");
             }
             if let Some(k) = &key {
                 if let Some(&lid) = m.by_key.get(k) {
@@ -1522,6 +2570,7 @@ impl Client {
             m.by_id.insert(
                 id,
                 InflightEntry {
+                    method: name.clone(),
                     dedup_key: key.clone(),
                     class,
                     written: false,
@@ -1539,7 +2588,11 @@ impl Client {
         let _pending_guard = self.pending_guard(wire_id, waiter);
         // La requête part en file : le writer dédié l'émet dans l'ordre
         // light→heavy — `call` n'attend plus le mutex d'écriture.
-        let mut s = serde_json::to_string(&Request { id: wire_id, req })?;
+        let mut s = serde_json::to_string(&Request {
+            id: wire_id,
+            req,
+            client: self.client_identity.clone(),
+        })?;
         s.push('\n');
         {
             let mut q = self.outq.lock().unwrap_or_else(|e| e.into_inner());
@@ -1562,20 +2615,24 @@ impl Client {
 
     /// Attend la réponse d'une entrée pending (leader ou follower
     /// dédupliqué) — timeout interne 60 s, log par nom de méthode.
-    async fn await_resp(&self, name: &str, rx: oneshot::Receiver<Result<Value, String>>) -> Result<Value> {
+    async fn await_resp(
+        &self,
+        name: &str,
+        rx: oneshot::Receiver<Result<Arc<Value>, String>>,
+    ) -> Result<Value> {
         match tokio::time::timeout(std::time::Duration::from_secs(60), rx).await {
-            Ok(Ok(Ok(v))) => Ok(v),
+            Ok(Ok(Ok(v))) => Ok((*v).clone()),
             Ok(Ok(Err(e))) => {
                 log(Level::Warn, format!("daemon {name}: {e}"));
                 bail!(e)
             }
             Ok(Err(_)) => {
-                log(Level::Error, format!("daemon {name}: connexion fermée"));
-                bail!("connexion fermée")
+                log(Level::Error, format!("daemon {name}: connection closed"));
+                bail!("connection closed")
             }
             Err(_) => {
                 log(Level::Error, format!("daemon {name}: timeout"));
-                bail!("timeout démon")
+                bail!("daemon timeout")
             }
         }
     }
@@ -1583,13 +2640,41 @@ impl Client {
     /// Souscrit sur la connexion principale — le démon n'a qu'un sub par
     /// connexion, un nouvel appel remplace l'ancien (un seul flux live,
     /// celui de la session ouverte). Plus de tunnel/process ssh dédié.
-    pub async fn subscribe(&self, session: &str, after_seq: u64) -> Result<broadcast::Receiver<Value>> {
+    pub async fn subscribe(
+        &self,
+        session: &str,
+        after_seq: u64,
+    ) -> Result<broadcast::Receiver<Value>> {
         let rx = self.pushes.subscribe();
-        self.call(ReqKind::Subscribe {
-            session: session.into(),
-            after_seq,
-        })
-        .await?;
+        let resp = self
+            .call(ReqKind::Subscribe {
+                session: session.into(),
+                after_seq,
+            })
+            .await?;
+        // Instrumentation du rattrapage (#269) : le démon borne le replay
+        // en events ET en octets — la taille réellement envoyée est
+        // journalisée ici pour corréler les gros transferts aux flaps.
+        let events = resp.get("replay_events").and_then(Value::as_u64);
+        let bytes = resp.get("replay_bytes").and_then(Value::as_u64);
+        if events.unwrap_or(0) > 0 || bytes.unwrap_or(0) > 0 {
+            // Gros rattrapage = le cas à surveiller (lien lent → flap) :
+            // Info seulement au-delà d'un seuil, Debug sinon.
+            let lvl = if bytes.unwrap_or(0) >= 128 * 1024 {
+                Level::Info
+            } else {
+                Level::Debug
+            };
+            log(
+                lvl,
+                format!(
+                    "subscribe {session}: replay {} events / {} o (skipped={})",
+                    events.unwrap_or(0),
+                    bytes.unwrap_or(0),
+                    resp.get("skipped").and_then(Value::as_u64).unwrap_or(0),
+                ),
+            );
+        }
         Ok(rx)
     }
 }
@@ -1605,70 +2690,4 @@ mod secrets;
 pub use secrets::{init_secret_box, SecretBox};
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-
-    fn tmpdir(tag: &str) -> PathBuf {
-        let d = std::env::temp_dir().join(format!("ac-test-{tag}-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&d);
-        std::fs::create_dir_all(&d).unwrap();
-        d
-    }
-
-    #[test]
-    fn req_classifiers() {
-        // Lectures mutualisables ; mutations jamais dédupliquées.
-        assert!(req_dedupable("list_sessions"));
-        assert!(req_dedupable("daemon_status"));
-        assert!(!req_dedupable("send"));
-        assert!(!req_dedupable("new_session"));
-        assert!(!req_dedupable("delete_session"));
-        assert!(!req_dedupable("term_open"));
-        // Grosses réponses = heavy ; sondes et petits RPC = light.
-        assert!(req_heavy("list_sessions"));
-        assert!(req_heavy("get_blob"));
-        assert!(!req_heavy("daemon_status"));
-        assert!(!req_heavy("session_info"));
-        assert!(!req_heavy("send"));
-    }
-
-    #[test]
-    fn level_parse_and_order() {
-        assert_eq!(Level::parse("WARN"), Some(Level::Warn));
-        assert_eq!(Level::parse(" warning "), Some(Level::Warn));
-        assert_eq!(Level::parse("err"), Some(Level::Error));
-        assert_eq!(Level::parse("nope"), None);
-        assert!(Level::Debug < Level::Info && Level::Info < Level::Warn && Level::Warn < Level::Error);
-    }
-
-    #[test]
-    fn rotation_shifts_and_bounds() {
-        let d = tmpdir("rot");
-        let log = d.join("client.log");
-        for i in 0..5 {
-            std::fs::write(&log, format!("gen {i}\n")).unwrap();
-            rotate_logs(&d, 3);
-        }
-        // .1/.2/.3 existent, .4 a été supprimé → contenu borné
-        assert_eq!(std::fs::read_to_string(d.join("client.log.1")).unwrap(), "gen 4\n");
-        assert_eq!(std::fs::read_to_string(d.join("client.log.3")).unwrap(), "gen 2\n");
-        assert!(!d.join("client.log.4").exists());
-    }
-
-    #[test]
-    fn writer_rotates_at_max() {
-        let d = tmpdir("wmax");
-        let mut w = LogWriter::open(d.clone());
-        let line = "x".repeat(1024);
-        // ~1.5 MiB → doit déclencher une rotation
-        for _ in 0..1500 {
-            w.write_line(&line);
-        }
-        assert!(d.join("client.log.1").exists());
-        assert!(std::fs::metadata(d.join("client.log")).unwrap().len() < LOG_MAX_BYTES + 2048);
-        // l'écriture continue après rotation
-        w.write_line("apres rotation");
-        let tail = std::fs::read_to_string(d.join("client.log")).unwrap();
-        assert!(tail.contains("apres rotation"));
-    }
-}
+mod tests;

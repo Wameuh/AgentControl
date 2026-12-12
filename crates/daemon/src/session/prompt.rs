@@ -1,8 +1,8 @@
 //! Envoi de prompts : file FIFO (user/peer), runner séquentiel, steer,
 //! réponses aux permissions/questions de l'agent, snapshot de la file.
 
-use super::*;
 use super::compact::is_compact_cmd;
+use super::*;
 use anyhow::{bail, Context, Result};
 use proto::EventKind;
 use serde_json::Value;
@@ -23,12 +23,16 @@ pub(super) enum TurnOutcome {
 }
 
 /// Classification d'une erreur `session/prompt` — pilote le retry :
-/// `rate_limit` = backoff automatique borné, `model`/`auth`/`other` =
-/// jamais de retry sans action explicite (changer de modèle/réparer
-/// l'auth est une décision humaine).
-/// Ordre des tests : auth > rate_limit > model — un « 403 » est auth
-/// même avec « quota » dans le texte, un « rate limit » ne contient
-/// quasiment jamais « model ».
+/// `rate_limit` = throttle transitoire, backoff automatique borné ;
+/// `quota` = forfait/compte épuisé (quota mensuel, crédits) — état
+/// bloqué SANS retry automatique, la réparation est humaine (plan,
+/// profil agent) ; `model`/`auth`/`other` = jamais de retry sans
+/// action explicite non plus.
+/// Ordre des tests : auth > quota > rate_limit > model — un « 403 »
+/// est auth même avec « quota » dans le texte, et les marqueurs de
+/// forfait (« usage limit », « upgrade your plan », « insufficient
+/// quota »…) priment sur le « rate limit »/« quota » générique :
+/// un quota de plan ne se lève pas à la minute.
 pub(super) fn classify_error(msg: &str) -> &'static str {
     let m = msg.to_lowercase();
     // Codes HTTP en mot entier : « 429 » nu matcherait « 1704290000 »
@@ -42,19 +46,63 @@ pub(super) fn classify_error(msg: &str) -> &'static str {
         || has_code("401")
         || has_code("403")
         || m.contains("authentication")
+        || m.contains("authenticate")
+        || m.contains("oauth")
         || m.contains("credentials")
         || m.contains("login")
         || m.contains("api key")
     {
         return "auth";
     }
+    // Limite de FORFAIT (Cursor : « You've hit your usage limit …
+    // monthly cycle ends », « Upgrade your plan to continue » ;
+    // OpenAI : « insufficient_quota ») — distincte du throttle
+    // passager : aucun retry auto, l'utilisateur change de plan ou
+    // de profil agent. Volontairement restrictif : le « quota »
+    // générique et les fenêtres de modèle gratuit Devin (« free
+    // model rate limit … reset in … ») restent `rate_limit`.
+    // Garde-fou fenêtre glissante : un message qui porte AUSSI une
+    // échéance de reset exploitable (« usage limit … try again in
+    // 3 hours », Codex) est un throttle à horizon — `rate_limit`,
+    // pas un forfait mort. Seule l'absence d'échéance fait basculer
+    // en `quota`.
+    let has_reset = parse_reset_at(msg, std::time::SystemTime::now()).is_some();
+    if !has_reset
+        && (m.contains("usage limit")
+            || m.contains("usage_limit")
+            || m.contains("upgrade your plan")
+            || m.contains("monthly cycle")
+            || m.contains("billing cycle")
+            || m.contains("insufficient_quota")
+            || m.contains("insufficient quota")
+            || m.contains("out of credits")
+            || m.contains("insufficient credits")
+            || m.contains("credit balance")
+            || m.contains("credits exhausted")
+            || m.contains("spend limit")
+            || m.contains("spend_limit"))
+    {
+        return "quota";
+    }
     if m.contains("rate limit")
         || m.contains("ratelimit")
         || m.contains("rate_limit")
         || has_code("429")
+        || has_code("529")
+        // acp-claude : api_error_type=overloaded_error / HTTP 529 —
+        // surcharge transitoire du provider, le retry borné a un sens.
+        || m.contains("overloaded")
         || m.contains("quota")
         || m.contains("too many requests")
         || m.contains("resource exhausted")
+        // « usage limit »/« spend limit » AVEC échéance parsable :
+        // fenêtre glissante (Codex « try again in 3 hours ») — le
+        // quota de forfait a été écarté plus haut, c'est un retry.
+        || (has_reset
+            && (m.contains("usage limit")
+                || m.contains("usage_limit")
+                || m.contains("spend limit")
+                || m.contains("spend_limit")))
     {
         return "rate_limit";
     }
@@ -63,6 +111,10 @@ pub(super) fn classify_error(msg: &str) -> &'static str {
         || m.contains("unknown model")
         || m.contains("model unavailable")
         || (m.contains("does not exist") && m.contains("model"))
+        // codex-acp : « The 'gpt-5.5' model is not supported when using
+        // Codex with a ChatGPT account » — un refus de modèle côté
+        // provider, la réparation attendue est un set_model.
+        || (m.contains("not supported") && m.contains("model"))
     {
         return "model";
     }
@@ -70,10 +122,36 @@ pub(super) fn classify_error(msg: &str) -> &'static str {
 }
 
 /// Backoff du retry `rate_limit` : 60 s au premier échec, doublé à
-/// chaque échec consécutif du même kind, plafonné à 1 h.
+/// chaque échec consécutif du même kind, plafonné à `cap` secondes.
+pub(super) fn backoff_for_capped(count: u32, cap: u64) -> std::time::Duration {
+    // Borne du shift : 60 s × 2^10 ≈ 17 h — au-delà c'est `min(cap)`
+    // qui décide, un cap supérieur serait inatteignable.
+    let secs = 60u64.saturating_mul(1u64 << count.saturating_sub(1).min(10));
+    std::time::Duration::from_secs(secs.min(cap))
+}
+
+/// Backoff standard `rate_limit` : plafond 1 h.
 pub(super) fn backoff_for(count: u32) -> std::time::Duration {
-    let secs = 60u64.saturating_mul(1u64 << count.saturating_sub(1).min(6));
-    std::time::Duration::from_secs(secs.min(3600))
+    backoff_for_capped(count, 3600)
+}
+
+/// Plafond du backoff « fenêtre de quota » (modèle gratuit / limite
+/// de plan sans échéance parsable) : 8 h — les fenêtres constatées
+/// vont de la minute à ~7 h, une boucle horaire gaspillerait des
+/// tentatives et maintiendrait le mode sériel orchestrateur en
+/// vie artificiellement.
+pub(super) const QUOTA_WINDOW_BACKOFF_CAP: u64 = 8 * 3600;
+
+/// Vrai si le message décrit une fenêtre de quota à horizon long
+/// (modèle gratuit Devin, limite de plan) plutôt qu'un throttle
+/// passager à la minute — utilisé pour allonger le backoff quand
+/// aucune échéance de reset n'a pu être parsée.
+pub(super) fn quota_window(msg: &str) -> bool {
+    let m = msg.to_lowercase();
+    m.contains("free model")
+        || m.contains("model rate limit")
+        || (m.contains("rate limit")
+            && (m.contains("reset") || m.contains("upgrade") || m.contains("quota")))
 }
 
 /// Secondes epoch UTC d'un SystemTime (0 si avant l'epoch — jamais en
@@ -96,11 +174,12 @@ pub(super) fn reset_jitter(msg: &str, count: u32) -> u64 {
     5 + h % 11
 }
 
-/// `<n>[.<d>] <unité?>` en tête de `s` — retourne les secondes. Unité
-/// absente → `default_secs` (None = unité exigée). Mots reconnus :
-/// second/sec, minute/min, hour/hr, day — anglais uniquement, le
-/// provider n'annonce pas dans une autre langue.
-fn parse_duration_secs(s: &str, default_secs: Option<u64>) -> Option<u64> {
+/// `<n>[.<d>] <unité?>` en tête de `s` — retourne (secondes, reste
+/// après l'unité). Unité absente → `default_secs` (None = unité
+/// exigée). Mots reconnus : second/sec, minute/min, hour/hr, day —
+/// anglais uniquement, le provider n'annonce pas dans une autre
+/// langue.
+fn parse_duration_secs(s: &str, default_secs: Option<u64>) -> Option<(u64, &str)> {
     let s = s.trim_start_matches(|c: char| !c.is_ascii_digit());
     let int_len = s.bytes().take_while(u8::is_ascii_digit).count();
     if int_len == 0 {
@@ -115,11 +194,14 @@ fn parse_duration_secs(s: &str, default_secs: Option<u64>) -> Option<u64> {
             secs += format!("0.{}", &frac[..flen]).parse::<f64>().ok()?;
         }
     }
-    let unit = rest
-        .trim_start_matches(|c: char| !c.is_ascii_alphabetic())
-        .split(|c: char| !c.is_ascii_alphabetic())
-        .next()
-        .unwrap_or("");
+    // Mot d'unité = premier run alphabétique après le nombre
+    // (le reste avant lui — espaces, tirets — est sauté).
+    let skip = rest
+        .find(|c: char| c.is_ascii_alphabetic())
+        .unwrap_or(rest.len());
+    let word = &rest[skip..];
+    let unit_len = word.bytes().take_while(u8::is_ascii_alphabetic).count();
+    let unit = &word[..unit_len];
     let mult = match unit {
         "" => default_secs?,
         u if u.starts_with("sec") => 1,
@@ -128,30 +210,199 @@ fn parse_duration_secs(s: &str, default_secs: Option<u64>) -> Option<u64> {
         u if u.starts_with("day") => 86400,
         _ => return None,
     };
-    Some((secs * mult as f64).round() as u64)
+    let tail = &rest[skip + unit_len..];
+    Some(((secs * mult as f64).round() as u64, tail))
+}
+
+/// Durée composée « 4 hours 20 minutes » : somme des groupes
+/// `<n> <unité>` consécutifs (séparateurs espace/virgule/"and"
+/// tolérés). Unité exigée sur chaque groupe — « retry after 120 »
+/// reste au parsing unitaire du caller. None = aucun groupe.
+fn parse_duration_chain(s: &str) -> Option<u64> {
+    let mut rest = s;
+    let mut total = 0u64;
+    let mut groups = 0u32;
+    loop {
+        // Séparateurs entre groupes : espaces, virgule, « and ».
+        rest = rest.trim_start_matches(|c: char| c.is_whitespace() || c == ',');
+        if let Some(r) = rest.strip_prefix("and ") {
+            rest = r;
+            continue;
+        }
+        let Some((secs, tail)) = parse_duration_secs(rest, None) else {
+            break;
+        };
+        total = total.saturating_add(secs);
+        groups += 1;
+        rest = tail;
+    }
+    (groups > 0).then_some(total)
 }
 
 fn unix_to_system(unix: i64) -> std::time::SystemTime {
     std::time::UNIX_EPOCH + std::time::Duration::from_secs(unix.max(0) as u64)
 }
 
+/// Horizon max d'une échéance de reset annoncée : 24 h — les
+/// fenêtres de quota constatées (modèles gratuits) vont de la
+/// minute à ~7 h ; au-delà on considère l'annonce inexploitable et
+/// le backoff reprend la main.
+pub(super) const RESET_MAX_AHEAD: i64 = 24 * 3600;
+
+/// Horizon max d'une échéance STRUCTURÉE (`rate_limit_update` /
+/// `resetsAt` epoch) : les fenêtres glissantes vont jusqu'à ~7 j
+/// (claude `seven_day`). La donnée est machine-exacte — contrairement
+/// à un texte ambigu — on programme la reprise même lointaine, bornée
+/// à 8 j pour écarter une valeur aberrante.
+pub(super) const RESET_STRUCTURED_MAX_AHEAD: i64 = 8 * 24 * 3600;
+
+fn sane_reset_target(target: i64, now_unix: i64) -> Option<i64> {
+    ((-300..=RESET_MAX_AHEAD).contains(&(target - now_unix))).then_some(target)
+}
+
+fn clock_utc_target(hh: u32, mm: u32, now: std::time::SystemTime) -> Option<std::time::SystemTime> {
+    use chrono::Datelike;
+    let now_unix = unix_secs(now);
+    let dt = chrono::DateTime::<chrono::Utc>::from(now);
+    let day = chrono::NaiveDate::from_ymd_opt(dt.year(), dt.month(), dt.day())?;
+    for offset in [0i64, 1] {
+        let target_unix = day
+            .checked_add_signed(chrono::Duration::days(offset))
+            .and_then(|d| d.and_hms_opt(hh, mm, 0))
+            .map(|n| n.and_utc().timestamp());
+        if let Some(t) = target_unix {
+            if let Some(t) = sane_reset_target(t, now_unix) {
+                return Some(unix_to_system(t));
+            }
+        }
+    }
+    None
+}
+
+/// `HH:MM` 24 h en tête de `s` — retourne (heure, minute, octets lus).
+fn parse_hhmm_clock(s: &str) -> Option<(u32, u32, usize)> {
+    let b = s.as_bytes();
+    let mut i = 0;
+    while i < b.len() && b[i].is_ascii_digit() {
+        i += 1;
+    }
+    if i == 0 || i > 2 || b.get(i) != Some(&b':') {
+        return None;
+    }
+    let hh: u32 = s[..i].parse().ok()?;
+    let m0 = i + 1;
+    let mut j = m0;
+    while j < b.len() && b[j].is_ascii_digit() {
+        j += 1;
+    }
+    if j - m0 != 2 {
+        return None;
+    }
+    let mm: u32 = s[m0..j].parse().ok()?;
+    (hh <= 23 && mm <= 59).then_some((hh, mm, j))
+}
+
+/// Heure 12 h en tête de `s` : `3pm`, `3:05 pm`, `11:50am` — retourne
+/// (heure 0-23, minute, octets lus incluant le suffixe am/pm).
+fn parse_meridiem_clock(s: &str) -> Option<(u32, u32, usize)> {
+    let b = s.as_bytes();
+    let mut i = 0;
+    while i < b.len() && b[i].is_ascii_digit() {
+        i += 1;
+    }
+    if i == 0 || i > 2 {
+        return None;
+    }
+    let h12: u32 = s[..i].parse().ok()?;
+    if !(1..=12).contains(&h12) {
+        return None;
+    }
+    let mut minute = 0;
+    let mut j = i;
+    if b.get(j) == Some(&b':') {
+        let m0 = j + 1;
+        let mut k = m0;
+        while k < b.len() && b[k].is_ascii_digit() {
+            k += 1;
+        }
+        if k - m0 != 2 {
+            return None;
+        }
+        minute = s[m0..k].parse().ok()?;
+        if minute > 59 {
+            return None;
+        }
+        j = k;
+    }
+    let rest = &s[j..];
+    let spaces = rest.len() - rest.trim_start().len();
+    let marker = &rest[spaces..];
+    let (add, suffix) = if let Some(r) = marker.strip_prefix("am") {
+        (0, r)
+    } else {
+        let r = marker.strip_prefix("pm")?;
+        (12, r)
+    };
+    // `am`/`pm` doit être un mot : « 3pmx » n'est pas une heure.
+    if suffix
+        .chars()
+        .next()
+        .is_some_and(|c| c.is_ascii_alphabetic())
+    {
+        return None;
+    }
+    let hour = if h12 == 12 { add } else { h12 + add };
+    Some((hour, minute, j + spaces + 2))
+}
+
+/// Le premier mot alphabétique après l'heure est un fuseau UTC/GMT —
+/// tolère `(UTC)`, `UTC)`, `UTC.` ; exige le marqueur pour ne pas
+/// capter une heure locale ambigue (« meet at 5:30 »).
+fn utc_clock_marked(rest: &str) -> bool {
+    rest.split(|c: char| !c.is_ascii_alphabetic())
+        .find(|w| !w.is_empty())
+        .is_some_and(|w| w == "utc" || w == "gmt")
+}
+
+/// `at HH:MM UTC` ou `at 3pm (UTC)` après un mot-clé de reset —
+/// `s` est déjà lowercase. Jour J puis J+1 comme l'heure absolue
+/// historique (un reset annoncé le soir vise le lendemain).
+fn parse_reset_clock(s: &str, now: std::time::SystemTime) -> Option<std::time::SystemTime> {
+    let s = s.trim_start();
+    let s = s.strip_prefix("at ").unwrap_or(s).trim_start();
+    for (hh, mm, used) in [parse_meridiem_clock(s), parse_hhmm_clock(s)]
+        .into_iter()
+        .flatten()
+    {
+        if utc_clock_marked(&s[used..]) {
+            return clock_utc_target(hh, mm, now);
+        }
+    }
+    None
+}
+
 /// Échéance de reset annoncée par le provider dans un message
-/// rate_limit : « reset in 15 minutes », « try again in 2 hours »,
-/// « retry-after: 120 » (secondes nues, convention HTTP), ou heure
-/// absolue « at 13:56 UTC ». None = rien d'exploitable ou échéance
-/// absurde (> 1 h dans le futur, > 5 min dans le passé — le backoff
-/// classique reprend la main dans les deux cas).
+/// rate_limit : « reset in 15 minutes », « reset in 4 hours 20
+/// minutes » (durée composée), « try again in 2 hours »,
+/// « retry-after: 120 » (secondes nues, convention HTTP), formes
+/// claude « resets 11:50am (UTC) » / « reset at 3pm UTC » / « resets
+/// 3pm UTC » (12 h + fuseau explicite), ou heure absolue 24 h
+/// « at 13:56 UTC » (jour J, ou J+1 si déjà passée — un reset de
+/// minuit passé le soir vise le lendemain). None = rien
+/// d'exploitable ou échéance absurde (> 24 h dans le futur, > 5 min
+/// dans le passé — le backoff classique reprend la main).
 pub(super) fn parse_reset_at(
     msg: &str,
     now: std::time::SystemTime,
 ) -> Option<std::time::SystemTime> {
     let now_unix = unix_secs(now);
     let m = msg.to_lowercase();
-    let sane = |target: i64| {
-        let d = target - now_unix;
-        (-300..=3600).contains(&d).then(|| unix_to_system(target))
-    };
-    // (a) durée relative : « reset in 15 minutes », « try again in 2 h »
+    let sane = |target: i64| sane_reset_target(target, now_unix).map(unix_to_system);
+    // (a) durée relative : « reset in 15 minutes », « try again in
+    // 2 hours », « reset in 4 hours 20 minutes » — durée composée
+    // acceptée. Une annonce refusée par `sane` ne court-circuite PAS
+    // le scan : l'heure absolue « (at 18:01 UTC) » qui suit peut
+    // rester la bonne échéance.
     for kw in [
         "reset in ",
         "resets in ",
@@ -167,19 +418,49 @@ pub(super) fn parse_reset_at(
         // retry-after admet la forme nue « : 120 » (secondes) ; les
         // autres tournures exigent une unité explicite.
         let bare = kw.starts_with("retry");
-        if let Some(d) = parse_duration_secs(rest, bare.then_some(1)) {
-            return sane(now_unix.saturating_add(d as i64));
+        let d = parse_duration_chain(rest).or_else(|| {
+            if bare {
+                parse_duration_secs(rest, Some(1)).map(|(s, _)| s)
+            } else {
+                None
+            }
+        });
+        if let Some(d) = d {
+            if let Some(t) = sane(now_unix.saturating_add(d as i64)) {
+                return Some(t);
+            }
         }
     }
-    // (b) heure absolue UTC : « (at 13:56 UTC) » — le suffixe de fuseau
-    // est exigé pour ne pas capter « meet at 5:30 ».
+    // (b) formes « reset(s) [at] <heure UTC> » — claude annonce
+    // « resets 11:50am (UTC) » / « reset at 3pm UTC » sans « in ».
+    // Le mot reset doit être suivi d'un espace (ou du « s » de
+    // « resets » puis d'un espace) pour ne pas capter « resetting ».
+    for (i, _) in m.match_indices("reset") {
+        let mut j = i + "reset".len();
+        if m.as_bytes().get(j) == Some(&b's') {
+            j += 1;
+        }
+        let rest = &m[j..];
+        if !rest.chars().next().is_some_and(|c| c.is_whitespace()) {
+            continue;
+        }
+        if let Some(t) = parse_reset_clock(rest, now) {
+            return Some(t);
+        }
+    }
+    // (c) heure absolue UTC : « (at 13:56 UTC) » — le suffixe de fuseau
+    // est exigé pour ne pas capter « meet at 5:30 ». Candidate jour J
+    // puis J+1 : une annonce du soir pour « 18:01 UTC » vise le
+    // lendemain, pas une heure déjà passée.
     for (i, _) in m.match_indices("at ") {
         let rest = m[i + 3..].trim_start();
         let b = rest.as_bytes();
         if b.len() < 5 || !b[0].is_ascii_digit() {
             continue;
         }
-        let Some(colon) = rest.find(':') else { continue };
+        let Some(colon) = rest.find(':') else {
+            continue;
+        };
         let (Ok(hh), Ok(mm)) = (
             rest[..colon].parse::<u32>(),
             rest[colon + 1..].get(..2).unwrap_or("").parse::<u32>(),
@@ -193,14 +474,61 @@ pub(super) fn parse_reset_at(
         }
         use chrono::Datelike;
         let dt = chrono::DateTime::<chrono::Utc>::from(now);
-        let target_unix = chrono::NaiveDate::from_ymd_opt(dt.year(), dt.month(), dt.day())
-            .and_then(|d| d.and_hms_opt(hh, mm, 0))
-            .map(|n| n.and_utc().timestamp());
-        if let Some(t) = target_unix {
-            return sane(t);
+        let Some(day) = chrono::NaiveDate::from_ymd_opt(dt.year(), dt.month(), dt.day()) else {
+            continue;
+        };
+        for offset in [0i64, 1] {
+            let target_unix = day
+                .checked_add_signed(chrono::Duration::days(offset))
+                .and_then(|d| d.and_hms_opt(hh, mm, 0))
+                .map(|n| n.and_utc().timestamp());
+            if let Some(t) = target_unix {
+                if let Some(t) = sane(t) {
+                    return Some(t);
+                }
+            }
         }
     }
     None
+}
+
+/// Aperçus bornés (budgets en OCTETS SÉRISÉS, jsonutil — #429)
+/// partagés entre la file et les steers en vol : textes tronqués +
+/// drapeaux de troncature alignés. `used` est un budget CUMULÉ à
+/// travers les collections — file et steer_pending partagent la même
+/// enveloppe ~40 Kio sous MAX_FRAME_BYTES, deux budgets séparés
+/// laissaient les réponses dépasser le cap (#469 review).
+fn budgeted_previews<'a>(
+    texts: impl Iterator<Item = &'a String>,
+    used: &mut usize,
+) -> (Vec<String>, Vec<bool>) {
+    const TOTAL: usize = 40 * 1024;
+    const EACH: usize = 8 * 1024;
+    const MIN_ENTRY: usize = 16; // en dessous, même « … » ne tient pas
+    let mut out = Vec::new();
+    let mut flags = Vec::new();
+    for t in texts {
+        if *used >= TOTAL {
+            break;
+        }
+        let budget = EACH.min(TOTAL - *used);
+        if budget < MIN_ENTRY {
+            break;
+        }
+        let s = crate::jsonutil::json_budget_truncate(t, budget);
+        let truncated = s != *t;
+        *used += crate::jsonutil::json_str_cost(&s) + 1; // + virgule
+        out.push(s);
+        flags.push(truncated);
+    }
+    (out, flags)
+}
+
+/// Une entrée de file n'est une commande /compact que si son texte
+/// final peut l'être : un message pair brut (« /compact ») serait
+/// wrappé de provenance à la livraison — jamais une vraie commande.
+pub(super) fn item_is_compact(item: &QueuedPrompt) -> bool {
+    item.peer.is_none() && is_compact_cmd(&item.text)
 }
 
 impl Session {
@@ -214,9 +542,12 @@ impl Session {
     /// concurrent pendant le tour — l'agent l'injecte au prochain point
     /// d'arrêt s'il le supporte ; refus → fallback en file.
     /// Le `user_message` est journalisé à l'envoi effectif : au drain
-    /// pour la file, dès la remise à l'agent pour un steer — un message
-    /// en file peut être édité/retiré, le chat doit montrer la version
-    /// réellement reçue par l'agent.
+    /// pour la file, à la remise établie (Ok du session/prompt
+    /// concurrent) pour un steer — un message en file peut être
+    /// édité/retiré et un steer peut être refusé, le chat doit
+    /// montrer la version réellement reçue par l'agent (#469 :
+    /// pendant l'attente le texte vit dans `steer_pending`, affiché
+    /// « injection en cours » dans la zone de file, jamais en bulle).
     /// Retourne dès l'enfilement : la file est à jour pour le client.
     /// Vrai = prompt enfilé sur session endormie — le caller (serveur)
     /// devrait appeler spawn_wake ; consultatif : `waking` n'est armé
@@ -231,9 +562,11 @@ impl Session {
             if c.is_some() {
                 self.enqueue_prompt(text, false, PromptSrc::User);
                 drop(c);
-                self.emit(EventKind::System {
-                    text: "compact en cours — message en file".into(),
-                });
+                self.emit(EventKind::sys(
+                    "queued_compact",
+                    serde_json::json!({}),
+                    "compact in progress — message queued",
+                ));
                 return Ok(false);
             }
         }
@@ -251,10 +584,11 @@ impl Session {
                 .unwrap_or_default();
             if kind == "rate_limit" {
                 self.enqueue_prompt(text, false, PromptSrc::User);
-                self.emit(EventKind::System {
-                    text: "session en erreur (rate limit) — message en file, retry programmé"
-                        .into(),
-                });
+                self.emit(EventKind::sys(
+                    "queued_rate_limit",
+                    serde_json::json!({}),
+                    "session in error (rate limit) — message queued, retry scheduled",
+                ));
                 return Ok(false);
             }
             let _ = self.clear_error();
@@ -278,64 +612,114 @@ impl Session {
             self.enqueue_prompt(text, force, PromptSrc::User);
             return Ok(false);
         }
-        if steer && !force && self.busy.load(Ordering::SeqCst) {
-            // Le user_message est journalisé dès la remise à l'agent —
-            // le RPC session/prompt ne rend la main qu'à la fin du tour,
-            // attendre son retour cacherait le message jusqu'à idle.
-            // Refus → fallback en file en UserJournaled : le drain ne
-            // réémet pas le message déjà visible.
+        // /compact n'est JAMAIS steer-injecté : les agents ne peuvent
+        // pas compacter pendant un tour — le refus est textuel (jamais
+        // d'erreur RPC), la retenue armée deviendrait fantôme jusqu'au
+        // timeout (#461). Il tombe dans le chemin normal : en file,
+        // livré par le drain en fin de tour avec sysline explicite.
+        if steer && !force && !is_compact_cmd(text) && self.busy.load(Ordering::SeqCst) {
+            // Le user_message n'est journalisé qu'à la remise établie
+            // (Ok du session/prompt concurrent) : le RPC peut ne
+            // rendre la main qu'en fin de tour et un refus remet le
+            // message en file — journaliser avant produirait une bulle
+            // user pour un message qui ressert en file (#469). Pendant
+            // l'attente le texte vit dans steer_pending, affiché
+            // « injection en cours » dans la zone de file.
             let me = self.me.clone();
             let text = text.to_string();
             // Génération capturée AVANT le spawn : une tâche schedulée après
             // un clear est périmée d'emblée — elle n'arme ni compact ni
             // prompt pour le contexte disparu.
             let gen = self.spawn_gen.load(Ordering::SeqCst);
+            // « Injection en cours » posée AVANT le spawn : la réponse
+            // send porte steer_pending de façon déterministe (la tâche
+            // soldera l'entrée via resolve_superseded_steer si le gen
+            // est déjà périmé — flight_end y est toujours appelé).
+            self.steer_flight_begin(&text);
             tokio::spawn(async move {
                 let Some(s) = me.upgrade() else { return };
                 if s.spawn_gen.load(Ordering::SeqCst) != gen {
+                    // Kill entre l'enfilage et la tâche : jamais remis
+                    // à l'agent — resolve_superseded tranche clear
+                    // (abandon) vs respawn préservé (remise en file).
+                    s.resolve_superseded_steer(&text, None, gen, false).await;
                     return;
                 }
-                if is_compact_cmd(&text) {
-                    s.arm_compact(false);
+                // Reprise en main utilisateur — même levée du garde
+                // anti-boucle compact que le drain.
+                s.note_user_turn();
+                // L'ancre anti-doublon date du tour PRÉCÉDENT : le
+                // user_message steer n'est journalisé qu'à la remise
+                // — sans reset, un texte agent identifiant la fin du
+                // tour d'avant serait mangé comme doublon pendant
+                // toute la durée du RPC (#469 review).
+                s.reset_text_anchor();
+                // Le user_message steer est passé à prompt_rpc : il
+                // est journalisé sur Ok AVANT le flush du texte
+                // accumulé — la bulle précède la réponse du steer dans
+                // le journal (sinon la dédup côté client mangeait un
+                // texte identique au tour précédent, #469 review).
+                let delivered = std::sync::atomic::AtomicBool::new(false);
+                let res = s
+                    .prompt_rpc(
+                        &text,
+                        Some((
+                            EventKind::UserMessage {
+                                text: text.clone(),
+                                steer: true,
+                                origin: None,
+                                spawn_prompt: false,
+                            },
+                            &delivered,
+                        )),
+                    )
+                    .await;
+                // Kill pendant le RPC : Ok = remis à l'agent avant la
+                // mort (journalisable hors clear) ; Err = jamais livré.
+                if s.spawn_gen.load(Ordering::SeqCst) != gen {
+                    s.resolve_superseded_steer(
+                        &text,
+                        Some(res),
+                        gen,
+                        delivered.load(Ordering::SeqCst),
+                    )
+                    .await;
+                    return;
                 }
-                s.emit(EventKind::UserMessage {
-                    text: text.clone(),
-                    steer: true,
-                    origin: None,
-                    spawn_prompt: false,
-                });
-                match s.prompt_rpc(&text).await {
-                    Ok(_) => {}
+                match res {
+                    Ok(_) => {
+                        // La bulle a été journalisée par prompt_rpc
+                        // avant le flush ; ici on solde juste « en
+                        // cours » — le client ne voit jamais le
+                        // message ni dans la file ni hors du fil.
+                        s.steer_flight_end(&text);
+                    }
                     Err(e) => {
-                        if s.spawn_gen.load(Ordering::SeqCst) != gen {
+                        s.steer_flight_end(&text);
+                        // Reset de contexte sans bump de génération
+                        // (rebind sur agent déjà mort) : le message
+                        // appartient à l'ancienne conversation —
+                        // abandon, pas de remise en file dans le
+                        // nouveau contexte (#469 review).
+                        if s.context_reset_since(gen) {
                             return;
                         }
-                        // /compact armé ci-dessus puis refusé : désarmer —
-                        // sinon la retenue fantôme bloque la file jusqu'au
-                        // timeout (même fix que le drain sur commande en
-                        // échec). « compacting » posé par la sortie du
-                        // dernier prompt en vol doit être redressé : le
-                        // garde-fou vient d'être avorté, plus rien ne le
-                        // corrigerait (state != compacting → un autre
-                        // prompt vole encore, ne pas toucher).
-                        let disarmed = is_compact_cmd(&text) && s.take_compact_hold();
-                        if disarmed && s.meta_snapshot().state == "compacting" {
-                            s.set_state("idle");
-                        }
-                        s.emit(EventKind::System {
-                            text: format!("steer refusé ({e}) — message en file"),
-                        });
-                        // Remise en file inconditionnelle (la condition
-                        // de drain ne doit pas la sauter — un /compact
-                        // refusé désarmé perdrait le message). La
-                        // retenue laissait busy vrai sans runner (le
-                        // drain s'arrête sur compacting en conservant
-                        // busy) : après désarmement, le « runner déjà
-                        // là » supposé par enqueue_prompt est faux —
-                        // drain explicite pour ne pas orpheliner la file.
-                        let already =
-                            s.enqueue_prompt(&text, false, PromptSrc::UserJournaled);
-                        if disarmed || !already {
+                        s.emit(EventKind::sys(
+                            "steer_refused",
+                            serde_json::json!({ "err": format!("{e}") }),
+                            format!("steer refused ({e}) — message queued"),
+                        ));
+                        // Rien n'a été journalisé : src User — le
+                        // drain émettra le user_message à la livraison
+                        // effective. Remise en file inconditionnelle
+                        // (la condition de drain ne doit pas la
+                        // sauter). Un runner est supposé présent (busy
+                        // vrai = tour en vol ou steer concurrent) ; si
+                        // le pop du runner est déjà passé, son propre
+                        // relais livrera — drain explicite seulement
+                        // quand la file était vide.
+                        let already = s.enqueue_prompt(&text, false, PromptSrc::User);
+                        if !already {
                             s.drain_queue().await;
                         }
                     }
@@ -348,9 +732,11 @@ impl Session {
             // cas échéant, annule le tour courant, livre en priorité.
             let held = self.take_compact_hold();
             if held {
-                self.emit(EventKind::System {
-                    text: "compact interrompu — envoi forcé".into(),
-                });
+                self.emit(EventKind::sys(
+                    "compact_interrupted",
+                    serde_json::json!({}),
+                    "compact interrupted — forced send",
+                ));
             }
             // La retenue d'erreur tombe aussi — la trace last_error
             // survit jusqu'au prochain résultat de tour (un succès
@@ -369,30 +755,83 @@ impl Session {
         }
         let already = self.enqueue_prompt(text, false, PromptSrc::User);
         if already {
-            self.emit(EventKind::System {
-                text: "message en file — envoyé à la fin du tour".into(),
-            });
+            // /compact demandé pendant un tour (steer ou non) : sysline
+            // dédiée — le compact partira à la fin du tour, pas en
+            // steer (#461).
+            if is_compact_cmd(text) {
+                self.emit(EventKind::sys(
+                    "compact_deferred",
+                    serde_json::json!({}),
+                    "compact requested — queued for end of turn",
+                ));
+            } else {
+                self.emit(EventKind::sys(
+                    "queued_turn_end",
+                    serde_json::json!({}),
+                    "message queued — sent at end of turn",
+                ));
+            }
             return Ok(false); // un runner existe déjà
+        }
+        // /compact en file derrière un steer encore en vol : busy a
+        // déjà retombé (file vide côté runner) mais active_prompts > 0
+        // — le drain attend la fin de TOUS les prompts avant de
+        // l'armer (#461). Même information « fin de tour ».
+        if is_compact_cmd(text) && self.active_prompts.load(Ordering::SeqCst) > 0 {
+            self.emit(EventKind::sys(
+                "compact_deferred",
+                serde_json::json!({}),
+                "compact requested — queued for end of turn",
+            ));
         }
         self.spawn_drain();
         Ok(false)
     }
 
-    /// Livre un message agent→agent (texte déjà préfixé de provenance par
-    /// l'appelant). Même mécanique que send_prompt : `steer` tente un
-    /// session/prompt concurrent pendant le tour (fallback en file si
-    /// l'agent refuse), sinon enfile FIFO. L'event `PeerMessage` a déjà été
-    /// journalisé par l'appelant — ici on ne fait QUE livrer le prompt.
+    /// Livre un prompt agent→agent DÉJÀ wrappé et sans event
+    /// `PeerMessage` à réémettre (prompt de service : son user_message
+    /// badgé a été journalisé à la création). Même mécanique que
+    /// send_prompt : `steer` tente un session/prompt concurrent pendant
+    /// le tour (fallback en file si l'agent refuse), sinon enfile FIFO.
     /// Même convention que send_prompt : vrai = réveil à déclencher.
     pub async fn send_peer_prompt(&self, wrapped: &str, steer: bool) -> Result<bool> {
+        self.send_peer_inner(wrapped, steer, None).await
+    }
+
+    /// Message agent→agent réel : `peer` porte le texte brut et le
+    /// gabarit du prompt wrappé. Le `PeerMessage` cible n'est journalisé
+    /// qu'à la remise effective — au drain pour la file, à l'Ok du
+    /// session/prompt concurrent pour un steer — jamais pour une entrée
+    /// encore éditable/retirable en file.
+    pub async fn send_peer_message(&self, peer: PeerDelivery, steer: bool) -> Result<bool> {
+        let text = peer.raw_text().to_string();
+        self.send_peer_inner(&text, steer, Some(peer)).await
+    }
+
+    /// Chemin commun pair/service. `queue_text` = texte BRUT pour un
+    /// vrai message pair (wrappé à la livraison), prompt final pour un
+    /// service (`peer = None`, src Peer → pas de user_message au drain).
+    async fn send_peer_inner(
+        &self,
+        queue_text: &str,
+        steer: bool,
+        peer: Option<PeerDelivery>,
+    ) -> Result<bool> {
+        let queued = || QueuedPrompt {
+            text: queue_text.to_string(),
+            src: PromptSrc::Peer,
+            peer: peer.clone(),
+        };
         {
             let c = self.compacting.lock().unwrap();
             if c.is_some() {
-                self.enqueue_prompt(wrapped, false, PromptSrc::Peer);
+                self.enqueue_queued_prompt(queued(), false);
                 drop(c);
-                self.emit(EventKind::System {
-                    text: "compact en cours — message en file".into(),
-                });
+                self.emit(EventKind::sys(
+                    "queued_compact",
+                    serde_json::json!({}),
+                    "compact in progress — message queued",
+                ));
                 return Ok(false);
             }
         }
@@ -400,7 +839,7 @@ impl Session {
         // message attend la sortie du hold (retry rate_limit ou action
         // utilisateur), sans lever la retenue.
         if self.error_held() {
-            self.enqueue_prompt(wrapped, false, PromptSrc::Peer);
+            self.enqueue_queued_prompt(queued(), false);
             return Ok(false);
         }
         // Même garde que send_prompt : mort ou spawn en vol → enfiler,
@@ -408,38 +847,108 @@ impl Session {
         // handler et ici → enfiler ET signaler le réveil au caller.
         if !self.accepting_prompts() {
             if self.meta_snapshot().state == "asleep" {
-                self.enqueue_for_wake_peer(wrapped);
+                self.enqueue_queued_prompt(queued(), false);
                 return Ok(true);
             }
-            self.enqueue_prompt(wrapped, false, PromptSrc::Peer);
+            self.enqueue_queued_prompt(queued(), false);
             return Ok(false);
         }
         if steer && self.busy.load(Ordering::SeqCst) {
             // (retenue compact exclue ci-dessus : busy vrai ⇒ vrai tour)
-            self.emit(EventKind::System {
-                text: "steer → envoyé au tour en cours".into(),
-            });
+            self.emit(EventKind::sys(
+                "steer_sent",
+                serde_json::json!({}),
+                "steer → sent to the current turn",
+            ));
+            // « Injection en cours » dans la zone de file : le
+            // PeerMessage n'existe pas encore — sans cette entrée le
+            // message serait invisible jusqu'au verdict du RPC.
+            self.steer_flight_begin(queue_text);
             let gen = self.spawn_gen.load(Ordering::SeqCst);
-            if let Err(e) = self.prompt_rpc(wrapped).await {
-                // Clear pendant le RPC : pas de ré-enfilement d'un message
-                // d'un contexte disparu.
-                if self.spawn_gen.load(Ordering::SeqCst) != gen {
+            let prompt_text = peer
+                .as_ref()
+                .map(|p| p.wrap(queue_text))
+                .unwrap_or_else(|| queue_text.to_string());
+            // Pair non encore journalisé : l'event est émis par
+            // prompt_rpc sur Ok, avant le flush du texte accumulé.
+            // La trace « steer pair en vol » couvre la fenêtre où le
+            // message n'est ni en file ni dans le journal (#472).
+            let delivered = std::sync::atomic::AtomicBool::new(false);
+            let on_ok = peer
+                .as_ref()
+                .filter(|p| !p.journaled())
+                .map(|p| (p.event(queue_text), &delivered));
+            let peer_from = peer
+                .as_ref()
+                .map(|p| (p.sender_session().to_string(), p.sent_at()));
+            if let Some((f, t)) = &peer_from {
+                self.peer_steer_begin(f, *t);
+            }
+            // Un PeerMessage ouvre un nouveau cycle comme un
+            // UserMessage : l'ancre anti-doublon date du tour
+            // PRÉCÉDENT — sans reset, un texte agent identique à la
+            // fin du tour d'avant serait mangé comme doublon pendant
+            // le RPC (#472 review).
+            if peer.is_some() {
+                self.reset_text_anchor();
+            }
+            let res = self.prompt_rpc(&prompt_text, on_ok).await;
+            // Kill pendant le RPC : même arbitrage que le steer user —
+            // resolve_superseded_peer_steer tranche clear (abandon) vs
+            // respawn préservé (remise en file, métadonnées pair
+            // conservées) et journalise le PeerMessage si prompt_rpc
+            // ne l'a pas déjà fait (#472 review).
+            if self.spawn_gen.load(Ordering::SeqCst) != gen {
+                self.resolve_superseded_peer_steer(
+                    queue_text,
+                    peer.clone(),
+                    Some(res),
+                    gen,
+                    delivered.load(Ordering::SeqCst),
+                )
+                .await;
+                return Ok(false);
+            }
+            self.steer_flight_end(queue_text);
+            if let Err(e) = res {
+                // Reset de contexte sans bump de génération (rebind sur
+                // agent déjà mort) : le message appartient à l'ancienne
+                // conversation — abandon, pas de remise en file dans
+                // le nouveau contexte (#472 review).
+                if self.context_reset_since(gen) {
+                    if let Some((f, t)) = &peer_from {
+                        self.peer_steer_end(f, *t);
+                    }
                     return Ok(false);
                 }
-                self.emit(EventKind::System {
-                    text: format!("steer refusé ({e}) — message en file"),
-                });
-                if !self.enqueue_prompt(wrapped, false, PromptSrc::Peer) {
+                self.emit(EventKind::sys(
+                    "steer_refused",
+                    serde_json::json!({ "err": format!("{e}") }),
+                    format!("steer refused ({e}) — message queued"),
+                ));
+                let already = self.enqueue_queued_prompt(queued(), false);
+                if !already {
                     self.drain_queue().await;
                 }
+                // La remise en file couvre déjà « pair en attente » :
+                // solder la trace steer APRÈS — sinon une fenêtre où le
+                // message n'est ni en vol ni en file échapperait à
+                // has_pending_peer_from (#472 review).
+                if let Some((f, t)) = &peer_from {
+                    self.peer_steer_end(f, *t);
+                }
+            } else if let Some((f, t)) = &peer_from {
+                self.peer_steer_end(f, *t);
             }
             return Ok(false);
         }
-        let already = self.enqueue_prompt(wrapped, false, PromptSrc::Peer);
+        let already = self.enqueue_queued_prompt(queued(), false);
         if already {
-            self.emit(EventKind::System {
-                text: "message en file — envoyé à la fin du tour".into(),
-            });
+            self.emit(EventKind::sys(
+                "queued_turn_end",
+                serde_json::json!({}),
+                "message queued — sent at end of turn",
+            ));
             return Ok(false); // un runner existe déjà
         }
         self.spawn_drain();
@@ -455,12 +964,6 @@ impl Session {
     /// `front` honore la sémantique "force" (tête de file).
     pub fn enqueue_for_wake(&self, text: &str, front: bool) {
         self.enqueue_prompt(text, front, PromptSrc::User);
-    }
-
-    /// Variante pair : la provenance Peer empêche le drain de journaliser
-    /// un `user_message` (le PeerMessage est déjà dans le journal).
-    pub fn enqueue_for_wake_peer(&self, text: &str) {
-        self.enqueue_prompt(text, false, PromptSrc::Peer);
     }
 
     /// Débute un réveil (dédoublonné entre envoi user et message pair) —
@@ -508,6 +1011,54 @@ impl Session {
         !self.prompt_queue.lock().unwrap().is_empty()
     }
 
+    /// Un message pair de `from` est en file ou en steer en vol sans
+    /// que son PeerMessage soit encore journalisé (émission à la
+    /// remise effective, #472). L'orchestrateur compte ces messages
+    /// comme « relayés » : sans ça, un verdict pair en attente de
+    /// livraison (file, compact, erreur, injection en cours) serait
+    /// invisible pour `peer_relayed` et le relais d'appoint
+    /// doublerait l'envoi. `since` = marque d'envoi plancher (epoch s,
+    /// watermark du round posé au claim-review) : un message plus
+    /// ancien qu'un nouveau claim est un reliquat du round précédent
+    /// — il ne doit ni compter comme relayé ni bloquer le relais
+    /// d'appoint (#472 review).
+    pub(crate) fn has_pending_peer_from(&self, from: &str, since: f64) -> bool {
+        self.prompt_queue.lock().unwrap().iter().any(|i| {
+            i.peer
+                .as_ref()
+                .is_some_and(|p| p.sender_session() == from && p.sent_at() > since)
+        }) || self
+            .peer_steer_flight
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|(f, t)| f == from && *t > since)
+    }
+
+    /// Pose/solde la trace « steer pair en vol » — voir le champ.
+    /// `sent_at` = marque d'envoi du message (epoch s), comparée au
+    /// watermark par has_pending_peer_from.
+    fn peer_steer_begin(&self, from: &str, sent_at: f64) {
+        self.peer_steer_flight
+            .lock()
+            .unwrap()
+            .push((from.to_string(), sent_at));
+    }
+
+    /// Solde la trace d'un steer pair — match exact sur (from, sent_at)
+    /// : deux steers concurrents du même expéditeur soldent le bon
+    /// marqueur (repli sur `from` seul si la marque a sauté).
+    fn peer_steer_end(&self, from: &str, sent_at: f64) {
+        let mut f = self.peer_steer_flight.lock().unwrap();
+        let i = f
+            .iter()
+            .position(|(x, t)| x == from && *t == sent_at)
+            .or_else(|| f.iter().position(|(x, _)| x == from));
+        if let Some(i) = i {
+            f.remove(i);
+        }
+    }
+
     /// Spawn en vol (process + handshake session/load).
     pub fn is_spawning(&self) -> bool {
         self.spawning.load(Ordering::SeqCst)
@@ -519,9 +1070,7 @@ impl Session {
     /// state "asleep" précède le kill dans sleep() — sans ce check un
     /// envoi dans la fenêtre serait livré à un agent en train de mourir).
     pub fn accepting_prompts(&self) -> bool {
-        self.is_alive()
-            && !self.is_spawning()
-            && self.meta.lock().unwrap().state != "asleep"
+        self.is_alive() && !self.is_spawning() && self.meta.lock().unwrap().state != "asleep"
     }
 
     /// Enfile un prompt pendant un spawn déjà en vol (init, resume,
@@ -529,6 +1078,19 @@ impl Session {
     /// livrera. `front` honore la sémantique "force" (tête de file).
     pub fn enqueue_for_spawn(&self, text: &str, front: bool) {
         self.enqueue_prompt(text, front, PromptSrc::User);
+    }
+
+    /// Signal de mutation de la file pour les clients abonnés — émis à
+    /// CHAQUE mutation de `prompt_queue` (enqueue, pop de livraison,
+    /// ré-enfilement, edit/drop/promote/clear, steer). Les transitions
+    /// d'état ne suffisent pas : un pop suivi d'un nouveau tour peut ne
+    /// produire aucun `status_changed` visible (flicker working→idle→
+    /// working en microsecondes, ou steer en vol qui maintient
+    /// `active_prompts`) → le bandeau de file restait affiché pendant
+    /// la livraison du message (#403). Journalisé : rejoué au subscribe
+    /// → resync gratuit à la reconnexion.
+    fn emit_queue_changed(&self) {
+        self.emit(EventKind::QueueChanged {});
     }
 
     /// push + busy.swap sous le lock de la file : sérialisé avec le
@@ -542,16 +1104,26 @@ impl Session {
     /// orphelin. L'arm précède aussi le wake_begin raté de spawn_wake →
     /// le take du propriétaire voit forcément le flag.
     pub(super) fn enqueue_prompt(&self, text: &str, front: bool, src: PromptSrc) -> bool {
+        self.enqueue_queued_prompt(QueuedPrompt::new(text, src), front)
+    }
+
+    /// Même entonnoir pour une entrée déjà enrichie (pair avec ses
+    /// métadonnées de journalisation).
+    fn enqueue_queued_prompt(&self, item: QueuedPrompt, front: bool) -> bool {
         if self.is_waking() {
             self.arm_wake_pending();
         }
-        let mut q = self.prompt_queue.lock().unwrap();
-        if front {
-            q.push_front((text.to_string(), src));
-        } else {
-            q.push_back((text.to_string(), src));
-        }
-        self.busy.swap(true, Ordering::SeqCst)
+        let already = {
+            let mut q = self.prompt_queue.lock().unwrap();
+            if front {
+                q.push_front(item);
+            } else {
+                q.push_back(item);
+            }
+            self.busy.swap(true, Ordering::SeqCst)
+        };
+        self.emit_queue_changed();
+        already
     }
 
     /// Lance le drain en tâche de fond (le runner libère `busy` à file
@@ -562,13 +1134,62 @@ impl Session {
         }
     }
 
+    /// Re-enfile la livraison fautive conservée — appelée quand une
+    /// conversion quota → rate_limit survient APRÈS l'échec (snapshot
+    /// limited arrivé trop tard pour classifier le tour) : sans ça le
+    /// timer de reprise tirerait sur une file vide et la session
+    /// resterait en « error » sans rien rejouer. Retourne vrai si une
+    /// entrée a été remise en file.
+    pub(super) fn requeue_failed_prompt(&self) -> bool {
+        let Some(p) = self.last_failed_prompt.lock().unwrap().take() else {
+            return false;
+        };
+        self.prompt_queue.lock().unwrap().push_front(p);
+        self.emit_queue_changed();
+        true
+    }
+
+    /// Classification d'un échec de tour : le texte d'abord, puis
+    /// l'instantané rate_limit structuré — un `quota` texte alors
+    /// qu'une fenêtre limited avec `resetsAt` exact est déjà connue
+    /// (rate_limit_event arrivé AVANT le result, ordre normal claude)
+    /// est un throttle à échéance, pas un forfait bloqué.
+    pub(super) fn classify_turn_error(&self, msg: &str) -> &'static str {
+        let kind = classify_error(msg);
+        if kind == "quota"
+            && self
+                .rate_limit_reset_at(unix_secs(std::time::SystemTime::now()))
+                .is_some()
+        {
+            "rate_limit"
+        } else {
+            kind
+        }
+    }
+
+    /// /compact en tête de file en attente de la fin de TOUS les
+    /// prompts en vol — `busy` ne couvre que le runner de file : un
+    /// steer concurrent peut survivre à la fin du tour principal
+    /// (`active_prompts` > 0) et l'agent ne compacte pas pendant
+    /// qu'il travaille (#461). Le drain s'arrête dessus en conservant
+    /// busy ; le prompt_rpc du dernier vol le relance.
+    fn compact_delivery_wait(&self) -> bool {
+        self.prompt_queue
+            .lock()
+            .unwrap()
+            .front()
+            .is_some_and(item_is_compact)
+            && self.active_prompts.load(Ordering::SeqCst) > 0
+    }
+
     /// Le runner draine la file FIFO jusqu'à vide, puis libère `busy`
     /// (sous le lock de la file → un push concurrent reprendra le relais).
     /// Pendant une retenue compact il s'arrête sans libérer `busy` :
     /// `end_compact` relancera le drain pour livrer les retenus.
     /// Le `user_message` est journalisé ici, à l'envoi réel (texte final
-    /// après édits) ; les prompts peers et les user déjà journalisés
-    /// (steer) passent en silence.
+    /// après édits) ; le `PeerMessage` d'un vrai message pair l'est au
+    /// même endroit (#472) ; les prompts service (peer=None) et les
+    /// user déjà journalisés (steer) passent en silence.
     /// Runner singleton via CAS : les spawn_drain concurrents sont des
     /// no-ops — jamais deux livraisons parallèles de la file.
     pub(super) async fn drain_queue(&self) {
@@ -598,8 +1219,15 @@ impl Session {
             if self.error_hold.lock().unwrap().is_some() {
                 break;
             }
-            let (next, src) = {
+            let (next, src, mut peer) = {
                 let mut q = self.prompt_queue.lock().unwrap();
+                // /compact attend la fin de tous les prompts en vol
+                // (steers concurrents inclus — voir compact_delivery_wait).
+                if q.front().is_some_and(item_is_compact)
+                    && self.active_prompts.load(Ordering::SeqCst) > 0
+                {
+                    break;
+                }
                 match q.pop_front() {
                     Some(t) => {
                         // Un second /compact AUTO en file relancerait
@@ -607,12 +1235,11 @@ impl Session {
                         // compact manuels (/compact <args>) gardent
                         // leur intention : l'utilisateur sait ce qu'il
                         // demande, un drop silencieux l'effacerait.
-                        if is_compact_cmd(&t.0) {
-                            q.retain(|(t2, s2)| {
-                                !(is_compact_cmd(t2) && *s2 == PromptSrc::Auto)
-                            });
+                        if item_is_compact(&t) {
+                            q.retain(|t2| !(item_is_compact(t2) && t2.src == PromptSrc::Auto));
                         }
-                        t
+                        let QueuedPrompt { text, src, peer } = t;
+                        (text, src, peer)
                     }
                     None => {
                         self.busy.store(false, Ordering::SeqCst);
@@ -620,6 +1247,10 @@ impl Session {
                     }
                 }
             };
+            // Livraison = mutation (pop + purge auto éventuelle) : le
+            // bandeau de file doit se vider même si le tour suivant ne
+            // produit aucune transition d'état visible (#403).
+            self.emit_queue_changed();
             if src == PromptSrc::User {
                 self.emit(EventKind::UserMessage {
                     text: next.clone(),
@@ -628,38 +1259,88 @@ impl Session {
                     spawn_prompt: false,
                 });
             }
-            let armed = is_compact_cmd(&next);
+            // Message pair réellement livré : le PeerMessage est émis
+            // ICI (comme le user_message), avec le texte brut final —
+            // pas au enqueue, où l'entrée pouvait encore être éditée,
+            // retirée ou requeuée. `journaled` évite le doublon si le
+            // tour est requeué sur kind retentable.
+            if let Some(p) = peer.as_mut() {
+                if !p.journaled() {
+                    self.emit(p.event(&next));
+                    p.mark_journaled();
+                }
+            }
+            // Le prompt remis à l'agent : brut pour user/auto, wrappé de
+            // provenance pour un vrai message pair, final pour un service.
+            let prompt_text = peer
+                .as_ref()
+                .map(|p| p.wrap(&next))
+                .unwrap_or_else(|| next.clone());
+            // Message utilisateur réellement livré : l'humain reprend
+            // la main — le budget d'échecs de l'auto-compact repart
+            // (UserJournaled = même message, déjà journalé au steer).
+            if matches!(src, PromptSrc::User | PromptSrc::UserJournaled) {
+                self.note_user_turn();
+            }
+            let armed = is_compact_cmd(&prompt_text);
             if armed {
                 self.arm_compact(src == PromptSrc::Auto);
             }
-            match self.run_turn(&next).await {
+            match self.run_turn(&prompt_text).await {
                 TurnOutcome::Ok | TurnOutcome::Cancelled => {}
                 TurnOutcome::Failed { kind, msg } => {
                     if armed && self.take_compact_hold() {
                         // /compact refusé ou inconnu côté agent : aucune
                         // compaction ne tourne — désarmer plutôt que
                         // retenir les envois jusqu'au timeout.
-                        self.emit(EventKind::System {
-                            text: "compact terminé — échec de la commande".into(),
-                        });
+                        self.emit(EventKind::sys(
+                            "compact_failed",
+                            serde_json::json!({}),
+                            "compact done — command failed",
+                        ));
                     }
-                    // Le prompt fautif retourne en tête de file :
-                    // le retry rate_limit rejoue alors un vrai tour
-                    // qui solde l'erreur au succès (sinon la retenue
-                    // retomberait sur une file vide → « error » collant
-                    // sans issue). Le src User devient UserJournaled —
-                    // le user_message est déjà dans le journal, un
-                    // second emit au drain le dupliquerait.
-                    {
-                        let src2 = if src == PromptSrc::User {
-                            PromptSrc::UserJournaled
-                        } else {
-                            src
-                        };
-                        self.prompt_queue
-                            .lock()
-                            .unwrap()
-                            .push_front((next.clone(), src2));
+                    // Re-enfilement à la livraison ratée : SEULEMENT si
+                    // la file a une chance d'être retentée — kind
+                    // `rate_limit` (le timer de retry du hold rejoue un
+                    // vrai tour qui solde l'erreur au succès, sinon la
+                    // retenue retomberait sur une file vide → « error »
+                    // collant sans issue) ou agent mort (le respawn
+                    // drainera). Pour les kinds sans retry auto
+                    // (auth/model/quota/other) repousser le message en
+                    // tête le laissait affiché « en file » alors qu'il
+                    // était déjà journalisé comme envoyé — le
+                    // symptôme « envoyé mais reste dans la file »
+                    // (#403, sémantique (a) : le message reste
+                    // journalisé comme un envoi échoué, l'utilisateur
+                    // décide — forced send, set_model, resume). Quand
+                    // il est remis en file, son src User devient
+                    // UserJournaled : le user_message est déjà dans le
+                    // journal, un second emit au drain le dupliquerait.
+                    let src2 = if src == PromptSrc::User {
+                        PromptSrc::UserJournaled
+                    } else {
+                        src
+                    };
+                    // Livraison fautive conservée : une conversion
+                    // quota → rate_limit tardive (snapshot limited
+                    // arrivé après le result) la re-enfilera via
+                    // requeue_failed_prompt — sans elle la reprise
+                    // programmée tirerait sur une file vide.
+                    *self.last_failed_prompt.lock().unwrap() = Some(QueuedPrompt {
+                        text: next.clone(),
+                        src: src2,
+                        peer: peer.clone(),
+                    });
+                    if kind == "rate_limit" || !self.is_alive() {
+                        self.prompt_queue.lock().unwrap().push_front(QueuedPrompt {
+                            text: next.clone(),
+                            src: src2,
+                            // peer.journaled a déjà été posé à l'émission
+                            // ci-dessus : le retry ne doit pas dupliquer
+                            // le PeerMessage.
+                            peer: peer.clone(),
+                        });
+                        self.emit_queue_changed();
                     }
                     // Retenue d'erreur : suspendre la livraison (busy
                     // conservé comme pour compact) plutôt qu'enchaîner
@@ -685,23 +1366,31 @@ impl Session {
             // Entre deux tours : poser un rename ACP différé pendant
             // celui qui vient de finir — envoyé pendant le RPC il
             // pouvait avorter le tour en silence (#183). Idempotent
-            // (dernier titre seul est envoyé).
+            // (dernier titre seul est envoyé). Même fenêtre pour le
+            // rejeu d'options par-modèle armé par une dérive de
+            // modèle annoncée en cours de tour (#496) — en spawn
+            // détaché : l'await fermerait un cycle de futures Send
+            // via send_prompt (voir spawn_config_replay_flush).
             self.flush_pending_rename().await;
+            self.spawn_config_replay_flush();
         }
         // Fin de drain (file vide, break erreur, retenue) : dernier
         // point ordonné avant le prochain prompt — le RPC échoue en
         // silence si l'agent est mort (toléré).
         self.flush_pending_rename().await;
+        self.spawn_config_replay_flush();
         self.runner_active.store(false, Ordering::SeqCst);
         // Fenêtre de sortie : un push arrivé pendant qu'on rendait le flag
         // (son spawn_drain a pu heurter le CAS et repartir sans livrer) —
         // relancer si des items livrables attendent. Les sorties sur
-        // retenue (compact, spawn en vol, agent mort) n'entrent pas ici :
-        // busy resté vrai, le relais appartient à end_compact ou au hook
-        // post-spawn.
+        // retenue (compact, spawn en vol, agent mort, /compact en attente
+        // de fin de tous les prompts en vol) n'entrent pas ici : busy
+        // resté vrai, le relais appartient à end_compact, au hook
+        // post-spawn ou au dernier prompt_rpc.
         if self.accepting_prompts()
             && self.compacting.lock().unwrap().is_none()
             && self.error_hold.lock().unwrap().is_none()
+            && !self.compact_delivery_wait()
             && !self.prompt_queue.lock().unwrap().is_empty()
         {
             self.spawn_drain();
@@ -710,7 +1399,17 @@ impl Session {
 
     /// session/prompt + état working/idle partagé entre le runner et les
     /// prompts steer concurrents (idle seulement quand plus rien ne vole).
-    async fn prompt_rpc(&self, text: &str) -> Result<Value> {
+    /// `on_ok` = event à journaliser sur Ok AVANT le flush du texte
+    /// accumulé — le steer user y passe son user_message (#469) : sans
+    /// ça la réponse du steer précéderait sa bulle dans le journal et
+    /// la dédup côté client mangerait un texte identique au tour
+    /// précédent. Le flag passé en second est armé à l'émission pour
+    /// que l'appelant ne la reproduise pas en cas de gen mismatch.
+    async fn prompt_rpc(
+        &self,
+        text: &str,
+        on_ok: Option<(EventKind, &std::sync::atomic::AtomicBool)>,
+    ) -> Result<Value> {
         let sid = self
             .meta_snapshot()
             .native_session_id
@@ -735,6 +1434,21 @@ impl Session {
         // session coincée à vie (même impasse qu'un handshake raté).
         let binding_dead = matches!(&resp, Err(e) if session_binding_lost(&format!("{e:#}")));
         if self.spawn_gen.load(Ordering::SeqCst) == gen {
+            if resp.is_ok() {
+                if let Some((ev, emitted)) = &on_ok {
+                    // emit_pre_flush : emit() flusherait cur_text AVANT
+                    // de journaliser — la réponse du steer précéderait
+                    // sa bulle user dans le journal (#469 review).
+                    // Garde reset : un clear/rebind peut avoir stampé
+                    // son mark sans bumper la génération (agent déjà
+                    // mort) — la bulle appartient à l'ancienne
+                    // conversation, pas au journal frais.
+                    if !self.context_reset_since(gen) {
+                        self.emit_pre_flush(ev.clone());
+                        emitted.store(true, Ordering::SeqCst);
+                    }
+                }
+            }
             self.flush_text();
             if self.active_prompts.fetch_sub(1, Ordering::SeqCst) == 1 {
                 // Plus aucun tour en vol : les tool calls « en vol »
@@ -759,8 +1473,16 @@ impl Session {
                 // Dernier prompt en vol terminé — point sûr pour un
                 // rename différé (le drain pouvait être fini depuis
                 // longtemps : un steer peut être le dernier à rendre
-                // la main, #183).
+                // la main, #183) et pour le rejeu d'options
+                // par-modèle armé par une dérive de modèle (#496 —
+                // spawn détaché, voir spawn_config_replay_flush).
                 self.flush_pending_rename().await;
+                self.spawn_config_replay_flush();
+                // Relais file : un /compact en tête attendait
+                // active_prompts == 0 (#461) — si le runner était
+                // sorti entre-temps, c'est maintenant qu'il peut
+                // partir. no-op tant qu'un runner vit (CAS).
+                self.spawn_drain();
             }
         } else {
             self.active_prompts.fetch_sub(1, Ordering::SeqCst);
@@ -782,7 +1504,7 @@ impl Session {
         // Compteur de sorties au départ du tour — comparé à la réponse
         // pour détecter un end_turn qui n'a rien produit (#183).
         let out0 = self.turn_outputs.load(Ordering::SeqCst);
-        match self.prompt_rpc(text).await {
+        match self.prompt_rpc(text, None).await {
             Ok(v) => {
                 let sr = v.get("stopReason").and_then(Value::as_str);
                 if self.spawn_gen.load(Ordering::SeqCst) != gen {
@@ -802,19 +1524,23 @@ impl Session {
                         // (#183). Tracer pour que l'œil comprenne la
                         // soudaine inactivité.
                         if self.turn_outputs.load(Ordering::SeqCst) == out0 {
-                            self.emit(EventKind::System {
-                                text: format!(
-                                    "tour terminé sans sortie (stopReason: {})",
+                            self.emit(EventKind::sys(
+                                "turn_no_output",
+                                serde_json::json!({ "reason": sr.unwrap_or("?") }),
+                                format!(
+                                    "turn ended with no output (stopReason: {})",
                                     sr.unwrap_or("?")
                                 ),
-                            });
+                            ));
                         }
                         TurnOutcome::Ok
                     }
                     Some(sr) => {
-                        self.emit(EventKind::System {
-                            text: format!("turn ended: {sr}"),
-                        });
+                        self.emit(EventKind::sys(
+                            "turn_ended",
+                            serde_json::json!({ "reason": sr }),
+                            format!("turn ended: {sr}"),
+                        ));
                         TurnOutcome::Failed {
                             kind: "other",
                             msg: format!("stopReason: {sr}"),
@@ -831,7 +1557,7 @@ impl Session {
                     message: format!("prompt failed: {msg}"),
                 });
                 TurnOutcome::Failed {
-                    kind: classify_error(&msg),
+                    kind: self.classify_turn_error(&msg),
                     msg,
                 }
             }
@@ -839,55 +1565,416 @@ impl Session {
     }
 
     /// Vide la file (Stop : annule aussi le tour en cours).
-    pub fn clear_queue(&self) {
+    /// Renvoie le nombre d'entrées retirées — `queue_clear` l'expose
+    /// au client, `cancel` l'ignore. Le tour en cours n'est jamais
+    /// touché : seules les entrées en attente sont drainées.
+    pub fn clear_queue(&self) -> usize {
         let n = self.prompt_queue.lock().unwrap().drain(..).count();
         if n > 0 {
-            self.emit(EventKind::System {
-                text: format!("{n} message(s) en file annulé(s)"),
-            });
+            self.emit_queue_changed();
+            self.emit(EventKind::sys(
+                "queue_cancelled",
+                serde_json::json!({ "n": n }),
+                format!("{n} queued message(s) cancelled"),
+            ));
+        }
+        n
+    }
+
+    /// Contenu de la file dans l'ordre d'envoi (textes seuls) +
+    /// drapeau de troncature par entrée — affichage seul (réponses
+    /// RPC) : chaque texte plafonné et le total borné pour rester sous
+    /// le cap de frame (#429 — la file est sans limite et un prompt
+    /// peut approcher 64 Kio : deux messages massifs cassaient
+    /// queue_list/session_info). Budgets en OCTETS SÉRISÉS (jsonutil)
+    /// : l'échappement JSON des " / \ / contrôles peut gonfler ~6×.
+    /// Un snapshot tronqué reste index-aligné sur la tête de file —
+    /// queue_edit n'adresse que les index affichés. Le client se sert
+    /// des drapeaux pour savoir quelles entrées exigent un `queue_get`
+    /// avant édition/copie (l'aperçu tronqué détruirait la fin du
+    /// message s'il était renvoyé tel quel à queue_edit) ;
+    /// `queue_entry_page` relit le texte intégral pour ça.
+    #[cfg(test)]
+    pub fn queue_snapshot_flagged(&self) -> (Vec<String>, Vec<bool>) {
+        let q = self.prompt_queue.lock().unwrap();
+        budgeted_previews(q.iter().map(|i| &i.text), &mut 0)
+    }
+
+    /// Snapshot combiné file + steers en vol pour les réponses RPC :
+    /// UN SEUL budget ~40 Kio sérialisés partagé entre les deux
+    /// collections — steers D'ABORD (rares, transitoires :
+    /// « injection en cours » doit rester visible même sous une
+    /// grosse file), puis la file avec le reste — toujours un
+    /// préfixe index-aligné pour queue_edit. Deux budgets séparés
+    /// laissaient queue_list/session_info/send dépasser
+    /// MAX_FRAME_BYTES quand file et steers étaient tous deux
+    /// garnis (#469 review).
+    pub fn queue_snapshot_full(&self) -> (Vec<String>, Vec<bool>, Vec<String>) {
+        let q = self.prompt_queue.lock().unwrap();
+        let p = self.steer_pending.lock().unwrap();
+        let mut used = 0usize;
+        let (steer_pending, _) = budgeted_previews(p.iter(), &mut used);
+        let (queue, queue_trunc) = budgeted_previews(q.iter().map(|i| &i.text), &mut used);
+        (queue, queue_trunc, steer_pending)
+    }
+
+    /// Steer en vol : le texte entre dans la zone de file
+    /// (« injection en cours ») — jamais de bulle user tant que le
+    /// session/prompt concurrent n'a pas rendu son verdict (#469).
+    fn steer_flight_begin(&self, text: &str) {
+        self.steer_pending.lock().unwrap().push(text.to_string());
+        self.emit_queue_changed();
+    }
+
+    /// Résolution d'un steer en vol — un retrait par occurrence
+    /// (doublons stricts possibles : le compte doit rester juste).
+    fn steer_flight_end(&self, text: &str) {
+        let removed = {
+            let mut p = self.steer_pending.lock().unwrap();
+            p.iter().position(|t| t == text).map(|i| p.remove(i))
+        };
+        if removed.is_some() {
+            self.emit_queue_changed();
         }
     }
 
-    /// Contenu de la file dans l'ordre d'envoi (textes seuls).
-    pub fn queue_snapshot(&self) -> Vec<String> {
-        self.prompt_queue
-            .lock()
-            .unwrap()
-            .iter()
-            .map(|(t, _)| t.clone())
-            .collect()
+    /// Stampte la génération courante comme « contexte réinitialisé »
+    /// pour les steers en vol — appelé par clear_context (/clear) et
+    /// par le rebind vers une autre session native (journal reset) :
+    /// les steers capturés avant appartiennent à l'ancien contexte et
+    /// sont abandonnés plutôt que journalisés dans le journal frais ou
+    /// remis en file sans sémantique (#469 review).
+    pub fn note_context_reset(&self) {
+        self.context_reset_mark
+            .store(self.spawn_gen.load(Ordering::SeqCst), Ordering::SeqCst);
+    }
+
+    /// Un reset de contexte (clear ou rebind) a-t-il été initié
+    /// couvrant la génération `gen` ? Les steers capturés à
+    /// gen ≤ mark appartiennent à l'ancien contexte et sont abandonnés
+    /// (la file est de toute façon vidée par /clear ; pour un rebind
+    /// le journal repart à zéro — journaliser le steer y serait un
+    /// mensonge). Les respawns à contexte préservé — sleep, override
+    /// catalogue, kill — ne stampe pas le mark → remise en file
+    /// honnête, jamais de perte silencieuse (#469 review).
+    fn context_reset_since(&self, gen: u64) -> bool {
+        self.context_reset_mark.load(Ordering::SeqCst) >= gen
+    }
+
+    /// Issue d'un steer de `send_prompt` interrompu par un
+    /// kill_for_respawn : `res` = None si la tâche a été supplantée
+    /// avant même le session/prompt, Some(verdict) sinon ;
+    /// `journaled` = prompt_rpc a déjà émis le user_message sur Ok
+    /// (avant le flush) — ne pas le reproduire.
+    /// - reset de contexte (clear ou rebind) : abandon — le message
+    ///   appartenait à l'ancien contexte (file vidée par /clear,
+    ///   journal réinitialisé par rebind) ;
+    /// - Ok : remise établie juste avant la mort → user_message
+    ///   journalisé si prompt_rpc ne l'a pas déjà fait (sauf reset :
+    ///   journal déjà réinitialisé, le check ci-dessus a filtré) ;
+    /// - jamais parti ou Err : remise en file comme un refus —
+    ///   sysline honnête, jamais de perte.
+    async fn resolve_superseded_steer(
+        &self,
+        text: &str,
+        res: Option<Result<Value>>,
+        gen: u64,
+        journaled: bool,
+    ) {
+        self.steer_flight_end(text);
+        if self.context_reset_since(gen) {
+            return;
+        }
+        match res {
+            Some(Ok(_)) => {
+                if !journaled {
+                    self.emit(EventKind::UserMessage {
+                        text: text.to_string(),
+                        steer: true,
+                        origin: None,
+                        spawn_prompt: false,
+                    });
+                }
+            }
+            other => {
+                let why = match other {
+                    Some(Err(e)) => format!("{e}"),
+                    _ => "agent replaced".to_string(),
+                };
+                self.emit(EventKind::sys(
+                    "steer_refused",
+                    serde_json::json!({ "err": why }),
+                    format!("steer interrupted ({why}) — message queued"),
+                ));
+                let already = self.enqueue_prompt(text, false, PromptSrc::User);
+                if !already {
+                    self.drain_queue().await;
+                }
+            }
+        }
+    }
+
+    /// Même arbitrage que `resolve_superseded_steer` pour un steer de
+    /// `send_peer_message` interrompu par kill/respawn : reset de
+    /// contexte → abandon ; Ok → PeerMessage si prompt_rpc ne l'a pas
+    /// déjà émis (`delivered`) et que la métadonnées n'est pas déjà
+    /// journalisée ; jamais parti ou Err → remise en file avec ses
+    /// métadonnées pair (le drain journalisera à la remise effective,
+    /// #472 review).
+    async fn resolve_superseded_peer_steer(
+        &self,
+        text: &str,
+        peer: Option<PeerDelivery>,
+        res: Option<Result<Value>>,
+        gen: u64,
+        delivered: bool,
+    ) {
+        self.steer_flight_end(text);
+        let peer_from = peer
+            .as_ref()
+            .map(|p| (p.sender_session().to_string(), p.sent_at()));
+        if self.context_reset_since(gen) {
+            if let Some((f, t)) = &peer_from {
+                self.peer_steer_end(f, *t);
+            }
+            return;
+        }
+        match res {
+            Some(Ok(_)) => {
+                if let Some(p) = &peer {
+                    if !delivered && !p.journaled() {
+                        self.emit(p.event(text));
+                    }
+                }
+                if let Some((f, t)) = &peer_from {
+                    self.peer_steer_end(f, *t);
+                }
+            }
+            other => {
+                let why = match other {
+                    Some(Err(e)) => format!("{e}"),
+                    _ => "agent replaced".to_string(),
+                };
+                self.emit(EventKind::sys(
+                    "steer_refused",
+                    serde_json::json!({ "err": why }),
+                    format!("steer interrupted ({why}) — message queued"),
+                ));
+                if self.is_waking() {
+                    self.arm_wake_pending();
+                }
+                let already = self.enqueue_queued_prompt(
+                    QueuedPrompt {
+                        text: text.to_string(),
+                        src: PromptSrc::Peer,
+                        peer,
+                    },
+                    false,
+                );
+                if !already {
+                    self.drain_queue().await;
+                }
+                // Solder la trace steer APRÈS la remise en file : pas
+                // de fenêtre où le message n'est ni en vol ni en file
+                // pour has_pending_peer_from (#472 review).
+                if let Some((f, t)) = &peer_from {
+                    self.peer_steer_end(f, *t);
+                }
+            }
+        }
+    }
+
+    /// Même issue pour un steer de `steer_queued` interrompu : remise
+    /// à sa position initiale avec sa provenance (src + métadonnées
+    /// pair), ack « requeued » pour le RPC en vol — ou « context
+    /// reset » si clear/rebind a purgé le contexte. `journaled` =
+    /// prompt_rpc a déjà émis l'event d'envoi sur Ok (user_message ou
+    /// peer_message, avant le flush) — ne pas le reproduire.
+    /// Ok : user_message pour src User, PeerMessage pour une entrée
+    /// pair non journalisée ; Auto/service : rien (déjà tracés).
+    #[allow(clippy::too_many_arguments)]
+    async fn resolve_superseded_queued_steer(
+        &self,
+        text: &str,
+        src: PromptSrc,
+        peer: Option<PeerDelivery>,
+        idx: usize,
+        res: Option<Result<Value>>,
+        gen: u64,
+        journaled: bool,
+        ack_tx: oneshot::Sender<Option<String>>,
+    ) {
+        self.steer_flight_end(text);
+        if self.context_reset_since(gen) {
+            let _ = ack_tx.send(Some("context reset".into()));
+            return;
+        }
+        match res {
+            Some(Ok(_)) => {
+                if !journaled {
+                    if let Some(p) = &peer {
+                        // `p.journaled()` : une première livraison a
+                        // déjà émis ce PeerMessage (requeue
+                        // rate_limit/agent mort) — ne pas le
+                        // reproduire (#472 review).
+                        if !p.journaled() {
+                            self.emit(p.event(text));
+                        }
+                    } else if src == PromptSrc::User {
+                        self.emit(EventKind::UserMessage {
+                            text: text.to_string(),
+                            steer: true,
+                            origin: None,
+                            spawn_prompt: false,
+                        });
+                    }
+                }
+                let _ = ack_tx.send(None);
+            }
+            other => {
+                let why = match other {
+                    Some(Err(e)) => format!("{e}"),
+                    _ => "agent replaced".to_string(),
+                };
+                self.emit(EventKind::sys(
+                    "steer_requeued",
+                    serde_json::json!({ "err": why }),
+                    format!("steer interrupted ({why}) — message put back in queue"),
+                ));
+                // Même arm que enqueue_prompt : remise en file pendant
+                // un réveil en vol — l'entrée doit survivre à un
+                // réveil raté.
+                if self.is_waking() {
+                    self.arm_wake_pending();
+                }
+                let was_busy = {
+                    let mut q = self.prompt_queue.lock().unwrap();
+                    let at = idx.min(q.len());
+                    q.insert(
+                        at,
+                        QueuedPrompt {
+                            text: text.to_string(),
+                            src,
+                            peer,
+                        },
+                    );
+                    self.busy.swap(true, Ordering::SeqCst)
+                };
+                self.emit_queue_changed();
+                // ack APRÈS la réinsertion : la file renvoyée avec
+                // « requeued » contient déjà l'entrée restaurée.
+                let _ = ack_tx.send(Some(why));
+                if !was_busy {
+                    self.drain_queue().await;
+                }
+            }
+        }
+    }
+
+    /// Aperçus des steers en vol — même budget que la file ;
+    /// affichage seul (l'entrée n'existe pas dans prompt_queue : pas
+    /// d'édition, de drop ni de promote tant que le RPC n'est pas
+    /// résolu). Pour les réponses RPC préférer `queue_snapshot_full`
+    /// (budget partagé — ne pas recomposer deux budgets de 40 Kio).
+    #[cfg(test)]
+    pub fn steer_pending_snapshot(&self) -> Vec<String> {
+        let p = self.steer_pending.lock().unwrap();
+        budgeted_previews(p.iter(), &mut 0).0
+    }
+
+    /// Page d'une entrée de file pour `queue_get` (#429) : `queue_list`
+    /// sert des aperçus bornés mais `queue_edit` attend le texte
+    /// INTÉGRAL — le client pagine par `offset` (octet du texte source,
+    /// recalé sur frontière UTF-8) jusqu'à `next_offset = None`.
+    /// Réponse : (texte de la page, prochain offset, taille totale).
+    pub fn queue_entry_page(
+        &self,
+        index: usize,
+        offset: usize,
+    ) -> Option<(String, Option<usize>, usize)> {
+        const PAGE: usize = 32 * 1024; // octets sérialisés JSON
+        let q = self.prompt_queue.lock().unwrap();
+        let item = q.get(index)?;
+        let text = &item.text;
+        let total = text.len();
+        let mut start = offset.min(total);
+        while start < total && !text.is_char_boundary(start) {
+            start += 1;
+        }
+        // Coût = guillemets + chars échappés — jamais de débordement
+        // de frame même sur un texte rempli de caractères de contrôle.
+        let mut cost = 2;
+        let mut end = start;
+        for (i, c) in text[start..].char_indices() {
+            let w = crate::jsonutil::json_char_width(c);
+            if cost + w > PAGE {
+                break;
+            }
+            cost += w;
+            end = start + i + c.len_utf8();
+        }
+        if end == start {
+            // Un char seul ne peut pas dépasser PAGE (max 6 o) — garde
+            // anti-boucle infinie si l'appelant repasse le même offset.
+            if let Some(c) = text[start..].chars().next() {
+                end = start + c.len_utf8();
+            }
+        }
+        let next = (end < total).then_some(end);
+        Some((text[start..end].to_string(), next, total))
     }
 
     pub fn queue_edit(&self, idx: usize, text: &str) -> bool {
-        let mut q = self.prompt_queue.lock().unwrap();
-        if let Some(slot) = q.get_mut(idx) {
-            slot.0 = text.to_string();
-            // Le texte livré différera du user_message déjà journalisé
-            // (steer refusé) : le drain réémettra la version finale.
-            if slot.1 == PromptSrc::UserJournaled {
-                slot.1 = PromptSrc::User;
+        let ok = {
+            let mut q = self.prompt_queue.lock().unwrap();
+            if let Some(slot) = q.get_mut(idx) {
+                slot.text = text.to_string();
+                // Le texte livré différera du user_message déjà journalisé
+                // (steer refusé) : le drain réémettra la version finale.
+                if slot.src == PromptSrc::UserJournaled {
+                    slot.src = PromptSrc::User;
+                }
+                // Idem pour un pair requeué après une première
+                // livraison : l'event portera le texte édité.
+                if let Some(p) = slot.peer.as_mut() {
+                    p.journaled = false;
+                }
+                true
+            } else {
+                false
             }
-            true
-        } else {
-            false
+        };
+        if ok {
+            self.emit_queue_changed();
         }
+        ok
     }
 
     pub fn queue_remove(&self, idx: usize) -> bool {
-        self.prompt_queue.lock().unwrap().remove(idx).is_some()
+        let ok = self.prompt_queue.lock().unwrap().remove(idx).is_some();
+        if ok {
+            self.emit_queue_changed();
+        }
+        ok
     }
 
     /// Passe en tête de file — combiné au cancel serveur = envoi forcé
     /// (contrairement à clear_queue, le reste de la file est préservé).
     pub fn queue_promote(&self, idx: usize) -> bool {
-        let mut q = self.prompt_queue.lock().unwrap();
-        match q.remove(idx) {
-            Some(t) => {
-                q.push_front(t);
-                true
+        let ok = {
+            let mut q = self.prompt_queue.lock().unwrap();
+            match q.remove(idx) {
+                Some(t) => {
+                    q.push_front(t);
+                    true
+                }
+                None => false,
             }
-            None => false,
+        };
+        if ok {
+            self.emit_queue_changed();
         }
+        ok
     }
 
     /// Promotion « steer » d'une entrée de file : la retire puis tente
@@ -927,14 +2014,22 @@ impl Session {
         }
         // Pop sous le lock : une entrée retirée ici ne peut pas être
         // livrée en double par le runner (le drain repart d'un push ou
-        // du re-queue explicite ci-dessous).
-        let (text, src) = {
+        // du re-queue explicite ci-dessous). /compact occupé : Held AVANT
+        // le retrait — jamais steer-injecté (#461), file strictement
+        // inchangée (pas de trou FIFO ni d'orphelin si le runner sort
+        // entre la lecture et la réinsertion).
+        let item = {
             let mut q = self.prompt_queue.lock().unwrap();
+            if self.busy.load(Ordering::SeqCst) && q.get(idx).is_some_and(item_is_compact) {
+                return SteerOutcome::Held("busy");
+            }
             match q.remove(idx) {
                 Some(e) => e,
                 None => return SteerOutcome::Gone,
             }
         };
+        self.emit_queue_changed();
+        let QueuedPrompt { text, src, peer } = item;
         // Session libre (busy faux ⇒ file vide et aucun tour) : le steer
         // n'a pas d'objet — remise en file et drain relancé = livraison
         // immédiate par le chemin normal.
@@ -947,11 +2042,12 @@ impl Session {
             {
                 let mut q = self.prompt_queue.lock().unwrap();
                 let at = idx.min(q.len());
-                q.insert(at, (text, src));
+                q.insert(at, QueuedPrompt { text, src, peer });
                 // Même invariant que enqueue_prompt : file non vide ⇒
                 // busy posé sous le lock de la file.
                 self.busy.store(true, Ordering::SeqCst);
             }
+            self.emit_queue_changed();
             self.spawn_drain();
             return SteerOutcome::Sent;
         }
@@ -966,8 +2062,34 @@ impl Session {
             }
             let mut q = self.prompt_queue.lock().unwrap();
             let at = idx.min(q.len());
-            q.insert(at, (text, src));
+            q.insert(at, QueuedPrompt { text, src, peer });
+            drop(q);
+            self.emit_queue_changed();
             return SteerOutcome::Held("compact");
+        }
+        // /compact ne peut pas être steer-injecté : l'agent ne compacte
+        // pas pendant un tour — le refus serait textuel (jamais d'erreur
+        // RPC) et la retenue armée deviendrait fantôme (#461). File
+        // quasi toujours déjà filtrée AVANT le pop ci-dessus — cette
+        // branche ne couvre que la fenêtre où busy a basculé entre les
+        // deux lectures : remise à sa place avec l'invariant des
+        // branches voisines (busy.swap sous le lock + drain si le
+        // runner était déjà parti), puis Held.
+        if peer.is_none() && is_compact_cmd(&text) {
+            if self.is_waking() {
+                self.arm_wake_pending();
+            }
+            let was_busy = {
+                let mut q = self.prompt_queue.lock().unwrap();
+                let at = idx.min(q.len());
+                q.insert(at, QueuedPrompt { text, src, peer });
+                self.busy.swap(true, Ordering::SeqCst)
+            };
+            self.emit_queue_changed();
+            if !was_busy {
+                self.spawn_drain();
+            }
+            return SteerOutcome::Held("busy");
         }
         // Génération capturée AVANT le spawn : une tâche schedulée après
         // un clear est périmée d'emblée (comme le steer de send_prompt).
@@ -979,64 +2101,165 @@ impl Session {
         // au-delà d'un court budget la réponse reste « steer » optimiste
         // (un refus tardif retombe en file + event système).
         let (ack_tx, ack_rx) = oneshot::channel::<Option<String>>();
+        // « Injection en cours » posée AVANT le spawn : la réponse
+        // queue_steer porte steer_pending de façon déterministe — la
+        // tâche soldera l'entrée via resolve_superseded_queued_steer
+        // si le gen est déjà périmé. User → user_message steer
+        // journalisé à la remise établie (Ok du session/prompt),
+        // jamais pour un steer refusé qui retourne en file (#469) ;
+        // pair → PeerMessage à la remise effective (#472) ;
+        // Auto/service : déjà tracés par leur émetteur.
+        self.steer_flight_begin(&text);
         tokio::spawn(async move {
             let Some(s) = me.upgrade() else { return };
             if s.spawn_gen.load(Ordering::SeqCst) != gen {
+                // Kill entre la promotion et la tâche : jamais remis
+                // à l'agent — resolve_superseded_queued tranche clear
+                // (abandon) vs respawn préservé (remise en file) et
+                // répond à l'ack (sinon le RPC attendrait le timeout).
+                s.resolve_superseded_queued_steer(&text, src, peer, idx, None, gen, false, ack_tx)
+                    .await;
                 return;
             }
-            // Même arme que le drain : un /compact auto en file reste
-            // auto (relance « continue your task » à la fin).
-            if is_compact_cmd(&text) {
-                s.arm_compact(src == PromptSrc::Auto);
+            s.emit(EventKind::sys(
+                "promoted_steer",
+                serde_json::json!({}),
+                "queued message promoted to steer by the user",
+            ));
+            // Même levée du garde compact que le drain : un message
+            // utilisateur remis à l'agent est une reprise en main.
+            if matches!(src, PromptSrc::User | PromptSrc::UserJournaled) {
+                s.note_user_turn();
+                // Même raison que le steer de send_prompt : l'ancre
+                // anti-doublon ne doit pas dater du tour précédent
+                // pendant que le user_message attend sa remise
+                // (#469 review).
+                s.reset_text_anchor();
             }
-            s.emit(EventKind::System {
-                text: "message en file promu en steer par l'utilisateur".into(),
-            });
-            // User → user_message steer journalisé à la remise (comme
-            // send_prompt). Peer/Auto : déjà tracés par leur émetteur.
-            if src == PromptSrc::User {
-                s.emit(EventKind::UserMessage {
-                    text: text.clone(),
-                    steer: true,
-                    origin: None,
-                    spawn_prompt: false,
-                });
+            // Idem pour un PeerMessage promu en steer : il ouvre un
+            // nouveau cycle comme un user_message — le PeerMessage
+            // n'est pas encore journalisé quand le RPC part (#472).
+            if peer.is_some() {
+                s.reset_text_anchor();
             }
-            match s.prompt_rpc(&text).await {
-                Ok(_) => {
-                    let _ = ack_tx.send(None);
-                }
-                Err(e) => {
-                    // Clear pendant le RPC : pas de ré-enfilement d'un
-                    // message d'un contexte disparu.
+            // src User → user_message steer journalisé par prompt_rpc
+            // sur Ok AVANT le flush du texte accumulé (bulle avant la
+            // réponse du steer — dédup client alignée, #469 review) ;
+            // pair non journalisé → PeerMessage à la remise effective
+            // (#472) ; UserJournaled/Auto/service : déjà tracés.
+            // Le prompt wrappé n'est construit qu'ici — la file
+            // gardait le texte brut éditable.
+            let prompt_text = peer
+                .as_ref()
+                .map(|p| p.wrap(&text))
+                .unwrap_or_else(|| text.clone());
+            let delivered = std::sync::atomic::AtomicBool::new(false);
+            let on_ok = if src == PromptSrc::User {
+                Some((
+                    EventKind::UserMessage {
+                        text: text.clone(),
+                        steer: true,
+                        origin: None,
+                        spawn_prompt: false,
+                    },
+                    &delivered,
+                ))
+            } else {
+                peer.as_ref()
+                    .filter(|p| !p.journaled())
+                    .map(|p| (p.event(&text), &delivered))
+            };
+            // Même trace « steer pair en vol » que send_peer_inner :
+            // le PeerMessage n'existe pas encore dans le journal (#472).
+            let peer_from = peer
+                .as_ref()
+                .map(|p| (p.sender_session().to_string(), p.sent_at()));
+            if let Some((f, t)) = &peer_from {
+                s.peer_steer_begin(f, *t);
+            }
+            match s.prompt_rpc(&prompt_text, on_ok).await {
+                Ok(res) => {
+                    // Kill pendant le RPC : Ok = remis à l'agent avant
+                    // la mort — resolve_superseded_queued journalise
+                    // (hors clear, si prompt_rpc ne l'a pas fait) ou
+                    // remet en file, et répond à l'ack.
                     if s.spawn_gen.load(Ordering::SeqCst) != gen {
-                        let _ = ack_tx.send(Some(format!("{e}")));
+                        s.resolve_superseded_queued_steer(
+                            &text,
+                            src,
+                            peer,
+                            idx,
+                            Some(Ok(res)),
+                            gen,
+                            delivered.load(Ordering::SeqCst),
+                            ack_tx,
+                        )
+                        .await;
+                        if let Some(f) = &peer_from {
+                            s.peer_steer_end(&f.0, f.1);
+                        }
                         return;
                     }
-                    // /compact armé ci-dessus puis refusé : désarmer —
-                    // la retenue fantôme bloquerait la file jusqu'au
-                    // timeout et relancerait un « continue your task »
-                    // spurieux pour un auto jamais exécuté (même fix
-                    // que le drain : take_compact_hold sur commande
-                    // en échec). « compacting » posé par la sortie du
-                    // dernier prompt en vol doit être redressé : le
-                    // garde-fou vient d'être avorté, plus rien ne le
-                    // corrigerait (state != compacting → un autre
-                    // prompt vole encore, ne pas toucher).
-                    let disarmed = is_compact_cmd(&text) && s.take_compact_hold();
-                    if disarmed && s.meta_snapshot().state == "compacting" {
-                        s.set_state("idle");
+                    // Remise établie : la bulle a été journalisée par
+                    // prompt_rpc avant le flush — ici on solde « en
+                    // cours » et on accuse réception. Garde reset :
+                    // un clear/rebind sans bump de génération (agent
+                    // mort) a supprimé la bulle — le message appartient
+                    // à l'ancienne conversation, accuser « context
+                    // reset » plutôt que « livré » (#469 review).
+                    s.steer_flight_end(&text);
+                    if let Some(f) = &peer_from {
+                        s.peer_steer_end(&f.0, f.1);
                     }
-                    s.emit(EventKind::System {
-                        text: format!("steer refusé ({e}) — message remis en file"),
-                    });
-                    // User → UserJournaled : le user_message steer est
-                    // déjà visible, le drain ne doit pas le réémettre.
-                    let src2 = if src == PromptSrc::User {
-                        PromptSrc::UserJournaled
+                    if s.context_reset_since(gen) {
+                        let _ = ack_tx.send(Some("context reset".into()));
                     } else {
-                        src
-                    };
+                        let _ = ack_tx.send(None);
+                    }
+                }
+                Err(e) => {
+                    // Kill pendant le RPC : reset de contexte →
+                    // abandon ; respawn préservé → remise en file +
+                    // ack — jamais de perte silencieuse (#469 review).
+                    // resolve_superseded_queued_steer solde aussi
+                    // steer_pending.
+                    if s.spawn_gen.load(Ordering::SeqCst) != gen {
+                        s.resolve_superseded_queued_steer(
+                            &text,
+                            src,
+                            peer,
+                            idx,
+                            Some(Err(e)),
+                            gen,
+                            false,
+                            ack_tx,
+                        )
+                        .await;
+                        if let Some(f) = &peer_from {
+                            s.peer_steer_end(&f.0, f.1);
+                        }
+                        return;
+                    }
+                    s.steer_flight_end(&text);
+                    // Même garde que le steer de send_prompt : reset
+                    // de contexte sans bump de génération → abandon,
+                    // pas de remise en file dans le nouveau contexte.
+                    if s.context_reset_since(gen) {
+                        if let Some(f) = &peer_from {
+                            s.peer_steer_end(&f.0, f.1);
+                        }
+                        let _ = ack_tx.send(Some("context reset".into()));
+                        return;
+                    }
+                    s.emit(EventKind::sys(
+                        "steer_requeued",
+                        serde_json::json!({ "err": format!("{e}") }),
+                        format!("steer refused ({e}) — message put back in queue"),
+                    ));
+                    // Rien n'a été journalisé pour ce steer : src
+                    // inchangé — un User sera journalisé par le drain
+                    // à la livraison effective, un UserJournaled
+                    // reste tel quel (déjà dans le journal).
                     // Même arm que enqueue_prompt : remise en file
                     // pendant un réveil en vol — l'entrée doit survivre
                     // à un réveil raté.
@@ -1045,21 +2268,37 @@ impl Session {
                     }
                     // Remise à la position initiale — busy.swap sous le
                     // lock de la file, sérialisé avec le pop du runner.
+                    // Rien n'a été journalisé pour ce steer (le
+                    // PeerMessage pair n'existe qu'à la remise
+                    // effective) : peer.journaled reste faux.
                     let was_busy = {
                         let mut q = s.prompt_queue.lock().unwrap();
                         let at = idx.min(q.len());
-                        q.insert(at, (text.clone(), src2));
+                        q.insert(
+                            at,
+                            QueuedPrompt {
+                                text: text.clone(),
+                                src,
+                                peer: peer.clone(),
+                            },
+                        );
                         s.busy.swap(true, Ordering::SeqCst)
                     };
+                    s.emit_queue_changed();
+                    // La remise en file couvre déjà la détection
+                    // « pair en attente » — solder la trace steer.
+                    if let Some(f) = &peer_from {
+                        s.peer_steer_end(&f.0, f.1);
+                    }
                     // ack APRÈS la réinsertion : la file renvoyée avec
                     // « requeued » contient déjà l'entrée restaurée.
                     let _ = ack_tx.send(Some(format!("{e}")));
-                    // Retenue désarmée : busy vrai peut survivre sans
-                    // runner (le drain s'arrête sur compacting en
-                    // conservant busy) — le « runner déjà là » supposé
-                    // par was_busy est alors faux → drain explicite
-                    // pour ne pas orpheliner l'entrée remise.
-                    if disarmed || !was_busy {
+                    // busy vrai peut survivre sans runner (le drain
+                    // s'arrête sur une retenue en conservant busy) —
+                    // le « runner déjà là » supposé par was_busy est
+                    // alors faux → drain explicite pour ne pas
+                    // orpheliner l'entrée remise.
+                    if !was_busy {
                         s.drain_queue().await;
                     }
                 }
@@ -1087,10 +2326,9 @@ impl Session {
         // échoué (agent mort : la retenue ne survivrait qu'au timeout).
         // Le drain relancé livre les messages encore en file (le Stop
         // serveur les a vidés, le promote les garde).
-        self.end_compact("annulé", true);
+        self.end_compact("cancelled", true);
         res
     }
-
 
     /// Répond à une permission ou question pending.
     pub fn respond(
@@ -1129,7 +2367,6 @@ impl Session {
     pub fn pending_requests(&self) -> Vec<String> {
         self.pending_agent.lock().unwrap().keys().cloned().collect()
     }
-
 }
 
 /// L'agent répond que l'id de session native n'existe plus chez lui
@@ -1155,7 +2392,7 @@ pub(super) fn session_binding_lost(msg: &str) -> bool {
         "could not find session",
         "can not find session",
         "session introuvable",
-        "session est introuvable",
+        "session not found",
         "session inexistante",
     ]
     .iter()
@@ -1175,7 +2412,8 @@ pub enum SteerOutcome {
     /// L'agent a refusé rapidement — entrée remise à sa position.
     Requeued(String),
     /// Livraison impossible pour l'instant — file inchangée :
-    /// "compact" | "asleep" | "waking" | "spawning" | "not_ready".
+    /// "compact" | "busy" (/compact non steer-injectable, #461) |
+    /// "asleep" | "waking" | "spawning" | "not_ready".
     Held(&'static str),
     /// Index hors file — entrée déjà livrée ou retirée entre
     /// l'affichage et le clic.

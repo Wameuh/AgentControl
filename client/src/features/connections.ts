@@ -169,14 +169,46 @@ export class ConnectionManager {
       (k === "default" && this.caps.size === 1 ? [...this.caps.values()][0] : undefined);
   }
 
+  /** Capability par MÉTHODE RPC (#459) : `daemon_status.methods`
+   *  (proto::RPC_METHODS) énumère tout ce que le démon sait
+   *  désérialiser — le gate fiable pour les features récentes, au
+   *  lieu de découvrir « unknown variant » à l'appel.
+   *  `legacyFlag` = repli pour les démons postérieurs à la feature
+   *  mais antérieurs à l'annonce `methods` (flags booléens par
+   *  feature, ex. "usage_stats" pour les builds #448→#459) ; sans
+   *  flag ni liste → false = incapacité (feature récente). */
+  rpcCapable(k: string, method: string, legacyFlag?: string): boolean {
+    const c = this.cap(k);
+    const ms = c?.methods;
+    if (Array.isArray(ms)) return ms.includes(method);
+    return legacyFlag != null && c?.[legacyFlag] === true;
+  }
+
+  /** Signature des capabilities d'une conn — même empreinte que
+   *  capFlags() mais exposée : un panneau peut mémoriser « refusé
+   *  pour CETTE annonce » et purger le refus quand le statut change
+   *  (update du démon → nouvelle tentative licite, #459). */
+  capSig(k: string): string {
+    // Même résolution que cap() (fallback « default » mono-conn) +
+    // version : un upgrade/downgrade change l'empreinte même si les
+    // flags coïncident → le refus « unknown method » est purgé.
+    const c = this.cap(k) ?? {};
+    return `${this.capFlags(c)}|${String(c.version ?? "")}`;
+  }
+
   /** Flags de capability = les champs booléens du daemon_status. La
    *  comparaison évite de notifier capsChanged à chaque tick du watchdog
    *  (updateHeader = RPC queue_list + rebuild des selects, toutes les
    *  10 s sinon — y compris dropdown ouvert). */
   private capFlags(v: Record<string, unknown>): string {
-    return JSON.stringify(
-      Object.fromEntries(Object.entries(v).filter(([, x]) => typeof x === "boolean")),
+    const flags = Object.fromEntries(
+      Object.entries(v).filter(([, x]) => typeof x === "boolean"),
     );
+    // `methods` n'est pas booléen mais EST une capability (#459) :
+    // sans sa trace, un démon qui n'ajoute que la liste (mêmes flags)
+    // ne déclencherait pas capsChanged → gates methods restées figées.
+    if (Array.isArray(v.methods)) flags.__methods = v.methods.length;
+    return JSON.stringify(flags);
   }
   private setCaps(k: string, v: Record<string, unknown>) {
     if (this.capFlags(this.caps.get(k) ?? {}) === this.capFlags(v)) {
@@ -283,6 +315,19 @@ export class ConnectionManager {
     this.chromeForCurrent();
   }
 
+  /** Édition sans reconnexion (vue connexion « Enregistrer ») : remplace
+   *  la cfg stockée de la clé si elle est liée ici, puis ré-applique le
+   *  chrome — la couleur change sous les yeux, le transport n'est pas
+   *  touché. Faux si la clé n'est pas liée (host/port modifiés = autre
+   *  conn : rien à ré-appliquer, le prochain bind la prendra). */
+  updateBound(cfg: Record<string, unknown>): boolean {
+    const k = this.keyOf(cfg);
+    if (!this.cfg.has(k)) return false;
+    this.cfg.set(k, { ...this.cfg.get(k), ...cfg });
+    this.chromeForCurrent();
+    return true;
+  }
+
   /** Tooltip du badge selon l'état (avec prochain essai / nb de
    *  tentatives). `conn` "gone" (déconnectée à la demande) → libellé
    *  dédié : elle ne réessaiera jamais toute seule. */
@@ -318,7 +363,7 @@ export class ConnectionManager {
       // « de retour » n'a de sens que sur une vraie panne — au premier
       // connect (was undefined) le log serait du bruit.
       if (was !== undefined)
-        logUi("info", `conn ${key} de retour (était ${was})`);
+        logUi("info", `conn ${key} back (was ${was})`);
       this.renderState();
     }
   }
@@ -343,9 +388,12 @@ export class ConnectionManager {
     // la gen courante (silent/rtt « vieux » typiques de ce cas).
     if (!this.isFresh(key, v.gen)) {
       logUi("info",
-        `conn ${key}: sonde périmée (gen ${v.gen}≠${this.gens.get(key)}) — ignorée`);
+        `conn ${key}: stale probe (gen ${v.gen}≠${this.gens.get(key)}) — ignored`);
       return true; // transport considéré joignable : la gen fraîche l'est
     }
+    // rx_partial de la sonde PRÉCÉDENTE, lu avant l'écrasement par
+    // lastTransport.set — sert à détecter une ligne géante en vidange.
+    const prevRxPartial = this.lastTransport.get(key)?.rx_partial;
     if (v._ac_transport) this.lastTransport.set(key, v._ac_transport);
     const err = v.error ?? "?";
     // kind champ structuré (fusion ≥ cette version) ; repli sur le
@@ -362,13 +410,27 @@ export class ConnectionManager {
           : "socket silencieuse")
         : "transport incertain";
     if (isTimeout && (v.silent_ms ?? Infinity) < SILENT_KILL_MS) {
+      // rx_partial croissant entre deux sondes = une ligne NDJSON
+      // géante est en cours de réception : le démon écrit activement —
+      // preuve de vie plus forte que silent_ms, et le RPC bloqué est
+      // juste en file derrière cette frame (head-of-line). Ni excuse
+      // comptée ni strike : le drain aboutit, la conn reste « up ».
+      // rxpart figé/nul avec RPC bloqués → chemin normal ci-dessous.
+      const rxp = v._ac_transport?.rx_partial;
+      if (rxp != null && prevRxPartial != null && rxp > prevRxPartial) {
+        logUi("info",
+          `conn ${key}: giant line in flight (rxpart=${rxp}B, ` +
+          `was ${prevRxPartial}B) — transport alive, drain in progress` +
+          fmtAcTransport(v._ac_transport));
+        return true;
+      }
       const ni = (this.ignored.get(key) ?? 0) + 1;
       if (ni < IGNORED_STRIKE_MAX) {
         this.ignored.set(key, ni);
         logUi("warn",
-          `conn ${key}: sonde timeout mais transport vivant (${tstate}) ` +
+          `conn ${key}: probe timeout but transport alive (${tstate}) ` +
           `(silent ${v.silent_ms} ms, rtt ${v.rtt_ms ?? "?"} ms)` +
-          fmtAcTransport(v._ac_transport) + ` — ignoré ×${ni}`);
+          fmtAcTransport(v._ac_transport) + ` — ignored ×${ni}`);
         return true;
       }
       // Plafond : le RPC est durablement bloqué malgré un transport
@@ -376,8 +438,8 @@ export class ConnectionManager {
       // injouable à jamais sans être recyclée.
       this.ignored.delete(key);
       logUi("warn",
-        `conn ${key}: ${ni} timeouts d'affilée malgré un transport ` +
-        `vivant — RPC bloqué durablement → strike` +
+        `conn ${key}: ${ni} consecutive timeouts despite an alive ` +
+        `transport — RPC durably blocked → strike` +
         fmtAcTransport(v._ac_transport));
     }
     const n = (this.strikes.get(key) ?? 0) + 1;
@@ -389,6 +451,29 @@ export class ConnectionManager {
       fmtAcTransport(v._ac_transport));
     if (n >= 2) this.markDead(key, `sonde: ${err} ×${n}`, v._ac_transport);
     return false;
+  }
+
+  /** Marqueur `conn_error` de list_sessions (sidebar.refresh) : la sonde
+   * lourde paginée a son propre timeout (20 s) et peut expirer sur un
+   * démon lent SANS que le transport soit mort — avant, UN marker tuait
+   * la conn instantanément (markDead direct) → cycle down/reconnect en
+   * boucle, badge « déconnecté » persistant alors que les appels
+   * passaient. Même politique que les sondes : socket morte (dead) =
+   * strike franc ; socket vivante + trafic récent = lenteur excusée
+   * (bornée par IGNORED_STRIKE_MAX) ; sinon strikes → down au 2ᵉ. */
+  probeListError(key: string, gen: number | undefined, stats?: AcTransport) {
+    const dead = stats?.dead === true;
+    // Le marker ne porte ni kind ni silent_ms/rtt_ms de premier niveau
+    // (tout est dans _ac_transport) : dead explicite = échec de
+    // transport franc ; sinon on rejoue la logique « timeout » — une
+    // erreur démon sur un lien vivant n'est pas une mort non plus.
+    return this.probeFailed(key, {
+      error: "list_sessions: conn_error",
+      kind: dead ? "error" : "timeout",
+      silent_ms: stats?.silent_ms,
+      gen,
+      _ac_transport: stats,
+    });
   }
 
   markDead(key: string, why = "conn-dead (EOF transport)", stats?: AcTransport) {
@@ -440,8 +525,8 @@ export class ConnectionManager {
     const downMs = downSince != null ? Date.now() - downSince : null;
     const lastT = this.lastTransport.get(key);
     logUi("info",
-      `conn ${key}: reconnect #${attempt} début gen=${genBefore ?? "?"}` +
-      `${downMs != null ? ` transport-mort=${downMs}ms` : ""}` +
+      `conn ${key}: reconnect #${attempt} start gen=${genBefore ?? "?"}` +
+      `${downMs != null ? ` transport-dead=${downMs}ms` : ""}` +
       fmtAcTransport(lastT));
     this.renderState();
     const t0 = Date.now();
@@ -463,18 +548,31 @@ export class ConnectionManager {
       this.markAlive(key);
       logUi("info",
         `conn ${key}: reconnect #${attempt} ok gen=${genAfter ?? "?"}` +
-        `${deadMs != null ? ` transport-mort=${deadMs}ms` : ""} ` +
+        `${deadMs != null ? ` transport-dead=${deadMs}ms` : ""} ` +
         `(${Date.now() - t0} ms)` + fmtAcTransport(lastT));
       // connect retourne déjà daemon_status → capabilities à jour sans RTT.
       if (st && !st.error) this.setCaps(key, st);
       // Réouvrir la session affichée si elle vivait sur cette connexion.
       this.deps.reopenIfConn(key);
-      await this.deps.refresh();
+      // Un refresh en échec APRÈS markAlive n'est pas un échec de
+      // reconnexion : la conn est ok — ne pas la re-planifier ni la
+      // journaliser en « reconnect ko » (sinon cycle down/retry
+      // auto-entretenu alors que le transport est vivant).
+      await this.deps.refresh().catch((e) =>
+        logUi("warn", `conn ${key}: post-reconnect refresh failed — ${e}`));
     } catch (e) {
-      if (this.live.get(key) === "reconnecting") this.live.set(key, "down");
+      // Seul un échec du connect lui-même (ou un throw post-markAlive
+      // imprévu) arrive ici : si markAlive a déjà rendu la conn ok,
+      // le retry/log « ko » serait un faux négatif — journaliser pour
+      // le diagnostic sans re-planifier de retry fantôme.
+      if (this.live.get(key) !== "reconnecting") {
+        logUi("warn", `conn ${key}: post-ok throw on reconnect #${attempt} — ${e}`);
+        return;
+      }
+      this.live.set(key, "down");
       logUi("warn",
-        `conn ${key}: reconnect #${attempt} ko gen=${genBefore ?? "?"}` +
-        `${downMs != null ? ` transport-mort=${downMs}ms` : ""} ` +
+        `conn ${key}: reconnect #${attempt} failed gen=${genBefore ?? "?"}` +
+        `${downMs != null ? ` transport-dead=${downMs}ms` : ""} ` +
         `(${Date.now() - t0} ms) — ${e}` + fmtAcTransport(lastT));
       this.scheduleRetry(key);
       this.renderState();
@@ -649,7 +747,11 @@ export class ConnectionManager {
         `${icon(allRe ? "refresh" : "warn")} ` +
         esc(bad.length === 1 ? connLabel(bad[0][0])
           : allRe ? t("reconnecting") : t("conns_down", { n: bad.length }));
-      chip.className = "badge " + (allRe ? "warn" : "st-dead");
+      // st-error (rouge) et non st-dead : le chip signale une panne
+      // involontaire (gone est exclu de `bad`), même sémantique que
+      // .cv-st-down — st-dead est désormais le gris « éteint » des
+      // sessions terminées, pas une alerte.
+      chip.className = "badge " + (allRe ? "warn" : "st-error");
       // tip() suffixe déjà « — reconnecter » sur les conns down ; le chip
       // n'ajoute son propre rappel que si tout est « en essai » (cliquer
       // reste un retry immédiat).
@@ -697,7 +799,7 @@ export class ConnectionManager {
       if (typeof p === "string") return this.markDead(p);
       if (!this.isFresh(p.conn, p.gen)) {
         logUi("info",
-          `conn ${p.conn}: conn-dead périmé (gen ${p.gen}≠${this.gens.get(p.conn)}) — ignoré`);
+          `conn ${p.conn}: stale conn-dead (gen ${p.gen}≠${this.gens.get(p.conn)}) — ignored`);
         return;
       }
       this.markDead(p.conn, p.why ?? "conn-dead (EOF transport)", p._ac_transport);

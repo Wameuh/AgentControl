@@ -5,14 +5,18 @@
 //!   prompt.rs  — envois user/peer, file d'attente, réponses perm./questions
 //!   compact.rs — retenue des prompts pendant un /compact agent-side
 //!   config.rs  — mode/modèle/groupe/titre/options de config dynamiques
+//!   cwd.rs     — cwd « effectif » déclaré par l'agent (reported_cwd → term_open)
 //!   pins.rs    — messages épinglés persistés (pinned.json)
 //!   watch.rs   — watchdog « tour silencieux » (events agent, nudge)
 
 mod agent;
 mod compact;
 mod config;
+mod cwd;
 mod pins;
 mod prompt;
+mod ratelimit;
+mod steps;
 mod watch;
 
 /// Issue d'un steer_queued — le serveur la traduit en {delivered, reason}.
@@ -21,7 +25,7 @@ pub(crate) use prompt::SteerOutcome;
 use anyhow::{Context, Result};
 use proto::{Event, EventKind, SessionMeta};
 use serde_json::Value;
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, Weak};
@@ -29,10 +33,10 @@ use tokio::process::Child;
 use tokio::sync::{broadcast, mpsc, oneshot};
 use tracing::error;
 
+use self::compact::{compact_done_text, compact_reject_text, CompactGuard};
 use crate::caps::CapsRegistry;
 use crate::journal::{self, Journal};
 use crate::server::{CompactPartial, CompactPolicy, CompactSrc};
-use self::compact::compact_done_text;
 
 /// Requête émise par l'agent, en attente de réponse d'un client.
 enum PendingAgent {
@@ -41,13 +45,16 @@ enum PendingAgent {
 }
 
 /// Retenue active pendant un compact agent-side. `used_at_start` sert
-/// de référence au signal "contexte réduit", `timer` est le garde-fou,
+/// de référence au signal "context compacted", `timer` est le garde-fou,
 /// `auto` marque un compact déclenché par le démon sur seuil de
 /// contexte (→ « continue your task » relancé automatiquement à la fin).
 struct CompactHold {
     used_at_start: Option<u64>,
     timer: tokio::task::JoinHandle<()>,
     auto: bool,
+    /// Borne du garde-fou au moment de l'armement — reprise dans le
+    /// message de timeout pour que le client affiche la vraie valeur.
+    timeout_secs: u64,
 }
 
 /// Retenue active après un tour `session/prompt` en échec — miroir de
@@ -57,6 +64,18 @@ struct CompactHold {
 /// retry automatique (model/auth/other — seul l'utilisateur lève).
 struct ErrorHold {
     timer: Option<tokio::task::JoinHandle<()>>,
+}
+
+/// Vérification post-application d'une valeur de config (#471) :
+/// `want` = valeur demandée, `reported_gen` = génération des
+/// configOptions rapportées au moment de l'armement (un rapport
+/// postérieur seul peut juger la demande à l'échéance), `seq` =
+/// génération d'armement (un ré-armement sur la même clé invalide le
+/// timer de l'ancienne).
+struct ConfigVerify {
+    want: String,
+    reported_gen: u64,
+    seq: u64,
 }
 
 /// Mode/modèle à (ré-)affirmer via ACP après le handshake de spawn.
@@ -84,6 +103,10 @@ pub(crate) struct SpawnHints {
     /// spawn (une session créée avant l'ajout de la clé voit le
     /// sélecteur sans être recréée).
     pub advisor_models: Vec<String>,
+    /// Racines de skills à synchroniser avant le spawn (chemins absolus
+    /// `<cwd>/<dir-provider>` — calculés par le serveur depuis le profil
+    /// + `provision_skills`, skills.rs). Vide = pas de provisionnement.
+    pub skills_roots: Vec<PathBuf>,
 }
 
 pub struct Session {
@@ -114,9 +137,38 @@ pub struct Session {
     tool_calls: Mutex<HashMap<String, (String, String)>>,
     /// Messages épinglés (persistés pinned.json — pins.rs).
     pinned: Mutex<Vec<proto::PinEntry>>,
+    /// Étapes de tâche publiées par l'agent (persistées steps.json —
+    /// steps.rs), remplacées en entier à chaque session_set_steps.
+    steps: Mutex<Vec<proto::SessionStep>>,
+    /// Dernier instantané rate limit provider (rate_limit_update ACP,
+    /// ratelimit.rs) — mémoire vive : une session morte n'a plus de
+    /// quota à suivre, et le journal rejoué reconstruit l'historique.
+    rate_limit: Mutex<Option<proto::RateLimitInfo>>,
+    /// Signature du dernier état SIGNIFICATIF émis — la dedupe : les
+    /// events agent arrivent à chaque réponse API, on ne journalise
+    /// l'event `rate_limit` que sur changement réel.
+    rate_limit_sig: Mutex<Option<String>>,
     /// Vrai pendant session/load : les updates d'historique rejoué sont
     /// ignorés (le journal local est déjà la source de vérité).
     loading_replay: std::sync::atomic::AtomicBool,
+    /// Vrai pendant TOUT session/load (skip_replay ou non) — pilote le
+    /// compteur de progression « N events rejoués » et le debounce des
+    /// save_meta (les events méta rejoués ne doivent pas écrire
+    /// meta.json par event — I/O amplifiée sur un replay de ~85k
+    /// updates, #271).
+    load_active: std::sync::atomic::AtomicBool,
+    /// Updates session/update vus depuis le début du load courant.
+    replay_seen: AtomicU64,
+    /// Throttle du sysline de progression (un report toutes les ~10 s).
+    replay_report_at: Mutex<std::time::Instant>,
+    /// meta.json sale pendant load_active — persisté une seule fois à
+    /// la fin du load (end_load_replay → flush_meta_save).
+    meta_dirty: std::sync::atomic::AtomicBool,
+    /// « resume --fresh » / abandon du contexte natif : le prochain
+    /// spawn_agent repart en session/new quoi qu'il arrive — y compris
+    /// un spawn déjà en file derrière le spawn_lock qui aurait capturé
+    /// l'ancien native_session_id avant le clear.
+    force_new_context: std::sync::atomic::AtomicBool,
     /// Un tour session/prompt en cours (le runner draine la file).
     busy: std::sync::atomic::AtomicBool,
     /// Requêtes session/prompt en vol (runner + steer concurrents) —
@@ -127,11 +179,42 @@ pub struct Session {
     /// pendant session/prompt peut avorter le tour silencieusement
     /// (#183). Posé entre deux tours ou à la fin du drain.
     pending_rename: Mutex<Option<String>>,
+    /// Rejeu `replay_model_scoped_config` armé par une annonce
+    /// configOptions dont le modèle courant a CHANGÉ hors fenêtre de
+    /// spawn (re-résolution provider au premier tour, bascule côté
+    /// agent…) : les options par-modèle (thought_level…) ont pu
+    /// retomber à leur défaut — desired_config les ré-affirme au
+    /// prochain point sûr, même contrainte #183 que pending_rename
+    /// (#496). Soldé par flush_pending_config_replay entre deux tours,
+    /// fin de drain, ou spawn d'une tâche quand la session est idle.
+    pending_model_scoped_replay: std::sync::atomic::AtomicBool,
     /// `session/rename` déclaré supporté par l'agent : un premier refus
     /// « method not found » (-32601) le marque non supporté pour la
     /// durée de la session — l'appel est optionnel, pas la peine de
     /// retenter (et de risquer le stall) à chaque rename (#183).
     rename_supported: std::sync::atomic::AtomicBool,
+    /// `session/set_config_option` déclaré supporté : même logique que
+    /// rename_supported — les agents à modes/models ACP standard sans
+    /// configOptions (claude-code-acp) répondent « Method not found » ;
+    /// après le premier refus les appels sont soldés localement et les
+    /// valeurs model/mode passent par les setters dédiés
+    /// (session/set_model, session/set_mode) ou le repli prévu.
+    config_option_supported: std::sync::atomic::AtomicBool,
+    /// Le prochain exit du process agent est VOLONTAIRE (kill(),
+    /// delete, fork…) : on_agent_exit ne doit pas le comptabiliser
+    /// comme un crash (last_error). Posé par kill(), lu et soldé par
+    /// on_agent_exit, remis à zéro par chaque spawn_agent — les kills
+    /// supprimés par la génération (sleep/respawn) laissent le flag
+    /// jusqu'au prochain spawn, sans effet (pas de process entre-temps).
+    expected_exit: std::sync::atomic::AtomicBool,
+    /// Vrai si le process agent actuel a été spawné avec
+    /// `CLAUDE_CODE_OAUTH_TOKEN` dans son env (pose setup-token #480
+    /// ou env du démon) — le process n'utilise alors plus le fichier
+    /// `~/.claude/.credentials.json` : ni race de refresh, ni wipe.
+    /// Reflète l'env RÉEL du spawn, pas le profil courant : une
+    /// session lancée AVANT la pose du token garde `false` tant
+    /// qu'elle n'a pas respawné (auth_race_risk reste conservateur).
+    pub oauth_token_env: std::sync::atomic::AtomicBool,
     /// Sorties visibles du tour en vol (texte/pensée/tool call) —
     /// snapshot au départ du `session/prompt` puis comparé à la fin :
     /// inchangé = tour terminé sans rien produire → tracer (#183),
@@ -144,14 +227,35 @@ pub struct Session {
     /// pendant leur attente un silence d'events est normal : le
     /// watchdog journalise mais ne nudge pas (watch.rs).
     tool_inflight: Mutex<HashSet<String>>,
-    /// Messages en attente d'un tour libre (FIFO) — (texte, provenance) :
-    /// un prompt peer drainé ne doit PAS devenir un user_message dans le
-    /// journal (son PeerMessage est déjà journalisé côté appelant).
-    prompt_queue: Mutex<std::collections::VecDeque<(String, PromptSrc)>>,
+    /// Messages en attente d'un tour libre (FIFO) : la provenance
+    /// décide si le drain journalise un `user_message` (user) ou un
+    /// `peer_message` à la remise effective (pair). Un prompt pair
+    /// en file ne doit PAS apparaître dans la discussion du destinataire
+    /// avant livraison — il peut encore être édité, retiré ou requeué.
+    prompt_queue: Mutex<std::collections::VecDeque<QueuedPrompt>>,
+    /// Dernière livraison ayant échoué un tour (`next`/`src`/`peer`
+    /// au moment de l'échec) — voir l'init pour l'usage.
+    last_failed_prompt: Mutex<Option<QueuedPrompt>>,
+    /// Steers en vol : textes des session/prompt concurrents tentés et
+    /// pas encore résolus (accepté → `user_message` journalisé à la
+    /// remise établie, refusé → remis en file). Exposés à côté de la
+    /// file (« injection en cours ») : jamais de bulle user pour un
+    /// message qui peut resservir en file (#469).
+    steer_pending: Mutex<Vec<String>>,
+    /// Sessions sources des steers pair en vol (session/prompt
+    /// concurrent pas encore résolu) : le PeerMessage n'est journalisé
+    /// qu'à la remise effective (#472) — sans cette trace, un message
+    /// pair injecté en cours de tour serait invisible pour la
+    /// détection orchestrateur « le reviewer a-t-il été entendu ».
+    /// Chaque entrée porte la marque d'envoi du message : un steer
+    /// plus ancien que le watermark du round ne compte pas.
+    peer_steer_flight: Mutex<Vec<(String, f64)>>,
     /// Compact agent-side en cours : les prompts sont retenus en file
     /// jusqu'au signal de fin (contexte réduit, message, cancel,
     /// timeout) — un prompt livré pendant le compact l'annulerait.
     compacting: Mutex<Option<CompactHold>>,
+    /// Garde-fou anti-boucle de l'auto-compact (#412) — voir compact.rs.
+    compact_guard: Mutex<CompactGuard>,
     /// Dernier tour en échec : livraison suspendue — le runner a breaké
     /// en conservant `busy`. Levée par le timer de retry (`rate_limit`)
     /// ou une action explicite (send user, force, set_model, respawn,
@@ -183,6 +287,13 @@ pub struct Session {
     /// périmé (le replay pending_config n'y fait un drop définitif que
     /// sur frais).
     config_gen: AtomicU64,
+    /// Dernière valeur effective journalisée par clé de config
+    /// (timeline #447) — `note_config_timeline` n'émet un sysline
+    /// `config_changed` que pour les écarts entre l'état effectif
+    /// courant et ce qui a déjà été tracé. En mémoire seule : un
+    /// restart du démon réémet l'état courant une fois (précédent :
+    /// config_rejected).
+    config_timeline: Mutex<BTreeMap<String, String>>,
     /// `config_id` → valeur déjà signalée comme refus définitif au
     /// replay pending_config — déduplique l'event système (une valeur
     /// impossible ne réémet pas à chaque spawn) et empêche le
@@ -191,6 +302,37 @@ pub struct Session {
     /// clé est appliquée avec succès, et par revive_rejected_config
     /// quand une annonce fraîche la rend à nouveau résolvable.
     config_rejected: Mutex<HashMap<String, String>>,
+    /// Vérifications post-application en attente (#471) :
+    /// `config_id` → valeur demandée dont l'application a réussi mais
+    /// n'a produit aucune configOptions en retour (ni réponse
+    /// set_config_option ni session/set_model — canal sans read-back).
+    /// La prochaine annonce configOptions tranche via
+    /// `check_config_verify` ; à l'échéance `expire_config_verify`
+    /// signale l'incertitude au lieu de laisser croire à une
+    /// confirmation. En mémoire seule : un restart démon abandonne
+    /// les vérifications en vol (elles sont re-armées au prochain
+    /// apply).
+    config_verify: Mutex<HashMap<String, ConfigVerify>>,
+    /// Dernières configOptions RAPPORTÉES par l'agent (handshake,
+    /// config_option_update, configOptions jointes à une réponse RPC)
+    /// — #471. Distincte de `meta.config_options` : celle-ci reçoit
+    /// aussi des écritures optimistes (valeur demandée en l'absence de
+    /// read-back) qui feraient croire à une confirmation à l'échéance
+    /// de `expire_config_verify`.
+    config_reported: Mutex<Vec<proto::ConfigOption>>,
+    /// Génération des `config_reported` — incrémentée à chaque annonce
+    /// agent ingérée. `ConfigVerify` la capture à l'armement : à
+    /// l'échéance, seul un rapport postérieur peut produire un
+    /// `config_mismatch` (un rapport périmé reste `config_unverified`).
+    config_reported_gen: AtomicU64,
+    /// Séquence d'armement des vérifications — une ré-armement
+    /// (nouvelle tentative sur la même clé) invalide le timer de
+    /// l'ancienne.
+    config_verify_seq: AtomicU64,
+    /// Divergences demandée/rapportée déjà signalées — déduplique les
+    /// syslines `config_mismatch` quand le même écart est re-joué à
+    /// chaque spawn via desired_config/pending_config.
+    config_mismatch_seen: Mutex<HashSet<String>>,
     /// Baseline du seuil compact : vrai dès qu'un usage_update LIVE a
     /// été vu depuis le dernier spawn. Reset au spawn → le premier
     /// update live compte comme un franchissement quand il est déjà au
@@ -202,6 +344,13 @@ pub struct Session {
     /// : > départ = kill/rebind intervenu pendant SON spawn → la session
     /// appartient au nouveau cycle, l'erreur du spawn doit se taire.
     supplant_mark: AtomicU64,
+    /// Génération courante au moment du dernier reset de contexte
+    /// (clear_context ou rebind natif) — les steers en vol capturés à
+    /// gen ≤ mark appartiennent à l'ancien contexte : abandon pur.
+    /// Les respawns à contexte préservé (sleep, override, kill) ne
+    /// stampe pas ce mark → leurs steers interrompus sont remis en
+    /// file plutôt que perdus en silence (#469 review).
+    context_reset_mark: AtomicU64,
     /// Génération du process tué par kill_failed_spawn (handshake raté)
     /// — son on_agent_exit doit faire le ménage sans poser « dead » ni
     /// journaliser « agent process exited » : l'état final appartient à
@@ -233,6 +382,12 @@ pub struct Session {
     /// avant la fin du handshake : les envois doivent s'enfiler, un drain
     /// livrerait un "Session not found" sur l'agent pas encore prêt.
     spawning: std::sync::atomic::AtomicBool,
+    /// Clés « mode »/« model » pour lesquelles un appel EXTERNE a été
+    /// parqué pendant le spawn en cours (config_parked → pending_config)
+    /// — apply_spawn_config ne doit pas ré-imposer la config de
+    /// création par-dessus une intention utilisateur plus récente.
+    /// Purgé à chaque spawn.
+    spawn_user_cfg: Mutex<std::collections::BTreeSet<String>>,
     /// Un runner drain_queue actif — singleton via CAS : spawn_drain peut
     /// être appelé libéralement (hook post-spawn, wake_done, end_compact)
     /// sans risque de deux runners livrant la file en parallèle.
@@ -252,7 +407,6 @@ pub struct Session {
     spawn_lock: tokio::sync::Mutex<()>,
     child: Mutex<Option<Child>>,
 }
-
 
 /// Texte ramené à sa forme de comparaison anti-doublon : espaces
 /// collapsés — le rendu markdown est insensible à ces différences.
@@ -278,12 +432,14 @@ fn seed_text_anchor(journal: &Journal, dir: &std::path::Path) -> Option<(bool, S
 }
 
 /// Provenance d'un prompt en file — détermine si le drain journalise un
-/// `user_message` (user) ou passe en silence (peer, déjà journalisé).
+/// `user_message` (user), un `peer_message` (pair avec métadonnées) ou
+/// passe en silence (pair sans event / auto).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum PromptSrc {
     User,
-    /// Message user déjà journalisé (steer remis à l'agent puis refusé)
-    /// — le drain le livre sans réémettre un second `user_message`.
+    /// Message user déjà journalisé (première livraison tentée puis
+    /// échouée sur kind retentable — rate_limit, agent mort) — le
+    /// drain le livre sans réémettre un second `user_message`.
     /// Repasse à `User` si le texte est édité dans la file : le chat
     /// doit montrer la version réellement reçue par l'agent.
     UserJournaled,
@@ -293,6 +449,122 @@ enum PromptSrc {
     /// déclenchement garde la traçabilité, et `Auto` arme la retenue
     /// compact en mode auto (relance à la fin).
     Auto,
+}
+
+/// Entrée de file : texte à livrer + provenance. Pour un message pair
+/// (`peer = Some`), `text` est le message BRUT (éditable tel quel dans
+/// la file) — le prompt wrappé de provenance n'est construit qu'à la
+/// remise effective, et l'event `PeerMessage` n'est émis qu'à ce
+/// moment-là (drain ou steer accepté).
+#[derive(Debug, Clone)]
+struct QueuedPrompt {
+    text: String,
+    src: PromptSrc,
+    peer: Option<PeerDelivery>,
+}
+
+impl QueuedPrompt {
+    fn new(text: &str, src: PromptSrc) -> Self {
+        Self {
+            text: text.to_string(),
+            src,
+            peer: None,
+        }
+    }
+}
+
+/// Métadonnées d'un message agent→agent en attente ou en cours de
+/// livraison : le texte brut (pour l'event et l'édition en file), le
+/// gabarit du prompt wrappé (préfixe/suffixe autour du texte) et la
+/// trace « peer_message déjà émis » pour ne pas le dupliquer quand une
+/// première livraison a échoué sur un kind retentable.
+#[derive(Debug, Clone)]
+pub(crate) struct PeerDelivery {
+    text: String,
+    from_session: String,
+    from_title: String,
+    to_session: String,
+    to_title: String,
+    wrap_prefix: String,
+    wrap_suffix: String,
+    journaled: bool,
+    /// Marque d'envoi (epoch s) figée à la création : recopiée dans
+    /// l'event PeerMessage journalisé à la remise — l'orchestrateur
+    /// compare cette date au watermark du round (#472 review).
+    sent_at: f64,
+}
+
+impl PeerDelivery {
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn new(
+        text: String,
+        from_session: String,
+        from_title: String,
+        to_session: String,
+        to_title: String,
+        wrap_prefix: String,
+        wrap_suffix: String,
+    ) -> Self {
+        Self {
+            text,
+            from_session,
+            from_title,
+            to_session,
+            to_title,
+            wrap_prefix,
+            wrap_suffix,
+            journaled: false,
+            sent_at: crate::server::orch::now_secs(),
+        }
+    }
+
+    /// Texte brut du message pair (celui journalisé dans PeerMessage).
+    pub(crate) fn raw_text(&self) -> &str {
+        &self.text
+    }
+
+    /// Prompt effectivement remis à l'agent : le texte brut encapsulé
+    /// dans la provenance (`---` + consigne de réponse du caller).
+    pub(crate) fn wrap(&self, text: &str) -> String {
+        format!("{}{}{}", self.wrap_prefix, text, self.wrap_suffix)
+    }
+
+    /// Event `PeerMessage` à journaliser dans le journal de la CIBLE à
+    /// la remise effective — `text` = version livrée (post-édition en
+    /// file), jamais le prompt wrappé.
+    pub(crate) fn event(&self, text: &str) -> EventKind {
+        EventKind::PeerMessage {
+            from_session: self.from_session.clone(),
+            from_title: self.from_title.clone(),
+            to_session: self.to_session.clone(),
+            to_title: self.to_title.clone(),
+            text: text.to_string(),
+            sent_at: Some(self.sent_at),
+        }
+    }
+
+    /// Vrai si le `peer_message` correspondant a déjà été émis (première
+    /// livraison tentée puis requeuée sur kind retentable).
+    pub(crate) fn journaled(&self) -> bool {
+        self.journaled
+    }
+
+    pub(crate) fn mark_journaled(&mut self) {
+        self.journaled = true;
+    }
+
+    /// Une entrée de file pair « en attente » compte pour la détection
+    /// orchestrateur « le reviewer a-t-il été entendu » : tant qu'elle
+    /// n'est pas journalisée, elle n'apparaît pas encore dans le journal
+    /// mais sa livraison est déjà engagée.
+    pub(crate) fn sender_session(&self) -> &str {
+        &self.from_session
+    }
+
+    /// Marque d'envoi du message (epoch s) — voir le champ.
+    pub(crate) fn sent_at(&self) -> f64 {
+        self.sent_at
+    }
 }
 
 impl Session {
@@ -305,18 +577,55 @@ impl Session {
         compact_src: &CompactSrc,
         caps: Arc<CapsRegistry>,
     ) -> Result<Arc<Self>> {
-        let meta: SessionMeta = serde_json::from_str(
-            &std::fs::read_to_string(dir.join("meta.json")).context("meta.json illisible")?,
+        let mut meta: SessionMeta = serde_json::from_str(
+            &std::fs::read_to_string(dir.join("meta.json")).context("meta.json unreadable")?,
         )?;
         let journal = Journal::open(&dir)?;
+        // Backfill state_since pour les meta.json d'avant #383 : le
+        // dernier StatusChanged du journal date l'entrée dans l'état
+        // courant. Best-effort — événement compacté/absent ou état
+        // divergé (crash entre save_meta et emit) → None, le prochain
+        // set_state posera la valeur exacte.
+        let backfilled = if meta.state_since.is_none() {
+            let found = journal
+                .read_tail(&dir, 0, 500, 256 * 1024)
+                .ok()
+                .and_then(|(evs, ..)| {
+                    // Le DERNIER StatusChanged date la transition la
+                    // plus récente — accepté seulement s'il correspond
+                    // à l'état persisté (un écart = journal et meta
+                    // désynchronisés, ex. crash entre save_meta et
+                    // emit → on préfère None plutôt qu'un âge faux).
+                    let last = evs.iter().rev().find_map(|e| match &e.kind {
+                        EventKind::StatusChanged { state } => Some((state, e.ts.as_str())),
+                        _ => None,
+                    })?;
+                    if last.0 != &meta.state {
+                        return None;
+                    }
+                    chrono::DateTime::parse_from_rfc3339(last.1)
+                        .ok()
+                        .map(|t| t.timestamp())
+                });
+            if let Some(ts) = found {
+                meta.state_since = Some(ts);
+                true
+            } else {
+                false
+            }
+        } else {
+            false
+        };
         let last_text = seed_text_anchor(&journal, &dir);
-        // Chargé avant le struct literal : `dir` y est déplacé en premier
-        // champ — un open_pins(&dir) inline serait un borrow-after-move.
+        // Chargés avant le struct literal : `dir` y est déplacé en
+        // premier champ — un open_pins/open_steps(&dir) inline serait
+        // un borrow-after-move.
         let pinned = Self::open_pins(&dir);
+        let steps = Self::open_steps(&dir);
         let compact_base = compact_src.base_for(&meta.agent);
         let compact_override = Self::open_compact_override(&dir);
         let (events_tx, _) = broadcast::channel(1024);
-        Ok(Arc::new_cyclic(|me| Self {
+        let s = Arc::new_cyclic(|me| Self {
             dir,
             meta: Mutex::new(meta),
             journal,
@@ -329,16 +638,36 @@ impl Session {
             last_text: Mutex::new(last_text),
             tool_calls: Mutex::new(HashMap::new()),
             pinned,
+            steps,
+            rate_limit: Mutex::new(None),
+            rate_limit_sig: Mutex::new(None),
             loading_replay: std::sync::atomic::AtomicBool::new(false),
+            load_active: std::sync::atomic::AtomicBool::new(false),
+            replay_seen: AtomicU64::new(0),
+            replay_report_at: Mutex::new(std::time::Instant::now()),
+            meta_dirty: std::sync::atomic::AtomicBool::new(false),
+            force_new_context: std::sync::atomic::AtomicBool::new(false),
             busy: std::sync::atomic::AtomicBool::new(false),
             active_prompts: AtomicU64::new(0),
             pending_rename: Mutex::new(None),
+            pending_model_scoped_replay: std::sync::atomic::AtomicBool::new(false),
             rename_supported: std::sync::atomic::AtomicBool::new(true),
+            config_option_supported: std::sync::atomic::AtomicBool::new(true),
+            expected_exit: std::sync::atomic::AtomicBool::new(false),
+            oauth_token_env: std::sync::atomic::AtomicBool::new(false),
             turn_outputs: AtomicU64::new(0),
             watch: Mutex::new(watch::TurnWatch::new()),
             tool_inflight: Mutex::new(HashSet::new()),
             prompt_queue: Mutex::new(std::collections::VecDeque::new()),
+            // Dernière livraison ayant échoué un tour : conservée pour
+            // qu'une conversion quota → rate_limit tardive (snapshot
+            // limited arrivé après le result) puisse la re-enfiler —
+            // sinon la reprise programmée tirerait sur une file vide.
+            last_failed_prompt: Mutex::new(None),
+            steer_pending: Mutex::new(Vec::new()),
+            peer_steer_flight: Mutex::new(Vec::new()),
             compacting: Mutex::new(None),
+            compact_guard: Mutex::new(CompactGuard::default()),
             error_hold: Mutex::new(None),
             caps,
             compact_base,
@@ -347,8 +676,15 @@ impl Session {
             spawn_gen: AtomicU64::new(0),
             config_gen: AtomicU64::new(0),
             config_rejected: Mutex::new(HashMap::new()),
+            config_verify: Mutex::new(HashMap::new()),
+            config_reported: Mutex::new(Vec::new()),
+            config_reported_gen: AtomicU64::new(0),
+            config_verify_seq: AtomicU64::new(0),
+            config_mismatch_seen: Mutex::new(HashSet::new()),
+            config_timeline: Mutex::new(BTreeMap::new()),
             usage_seen: std::sync::atomic::AtomicBool::new(false),
             supplant_mark: AtomicU64::new(0),
+            context_reset_mark: AtomicU64::new(0),
             suppress_exit_gen: AtomicU64::new(0),
             waking: std::sync::atomic::AtomicBool::new(false),
             catalogue_reapply_streak: AtomicU64::new(0),
@@ -356,11 +692,18 @@ impl Session {
             catalogue_override_active: std::sync::atomic::AtomicBool::new(false),
             catalogue_apply_lock: tokio::sync::Mutex::new(()),
             spawning: std::sync::atomic::AtomicBool::new(false),
+            spawn_user_cfg: Mutex::new(std::collections::BTreeSet::new()),
             runner_active: std::sync::atomic::AtomicBool::new(false),
             wake_pending: std::sync::atomic::AtomicBool::new(false),
             spawn_lock: tokio::sync::Mutex::new(()),
             child: Mutex::new(None),
-        }))
+        });
+        // Persiste le backfill une fois — sinon il serait recalculé à
+        // chaque open tant que meta.json ne porte pas le champ.
+        if backfilled {
+            s.save_meta();
+        }
+        Ok(s)
     }
 
     /// Crée le répertoire d'une nouvelle session.
@@ -372,11 +715,37 @@ impl Session {
     }
 
     fn save_meta(&self) {
+        // Pendant un session/load, les events méta rejoués (mode,
+        // config, usage, commandes) arrivent en rafale — écrire
+        // meta.json à chaque event sur un replay de ~85k updates
+        // serait de l'I/O amplifiée (#271). On marque dirty et le
+        // flush unique a lieu en fin de load (end_load_replay).
+        if self.load_active.load(Ordering::SeqCst) {
+            self.meta_dirty.store(true, Ordering::SeqCst);
+            return;
+        }
+        self.write_meta();
+    }
+
+    fn write_meta(&self) {
         if let Ok(m) = self.meta.lock() {
             let _ = std::fs::write(
                 self.dir.join("meta.json"),
                 serde_json::to_string_pretty(&*m).unwrap_or_default(),
             );
+        }
+    }
+
+    /// Persiste meta.json si des écritures ont été différées pendant un
+    /// load — appelé en fin de session/load (agent.rs) et au reset des
+    /// flags de spawn. No-op tant qu'un load est encore en vol (sa fin
+    /// flushera) ou si rien n'est dirty.
+    pub(super) fn flush_meta_save(&self) {
+        if self.load_active.load(Ordering::SeqCst) {
+            return;
+        }
+        if self.meta_dirty.swap(false, Ordering::SeqCst) {
+            self.write_meta();
         }
     }
 
@@ -387,19 +756,65 @@ impl Session {
     /// Seuil compact effectif : base (global → agent) + override
     /// session (compact.json). Recalculé à chaque lecture — un setcfg
     /// `ac.compact_*` prend effet immédiatement.
-    fn compact_policy(&self) -> CompactPolicy {
+    pub(crate) fn compact_policy(&self) -> CompactPolicy {
         let mut p = self.compact_base.clone();
         self.compact_override.lock().unwrap().apply_to(&mut p);
         p
+    }
+
+    /// Override session brut (compact.json) — exposé à session_info
+    /// pour que le client distingue « réglé sur cette session »
+    /// d'« hérité » (agent/global) dans le sélecteur du header (#423).
+    pub(crate) fn compact_override_snapshot(&self) -> CompactPartial {
+        self.compact_override.lock().unwrap().clone()
     }
 
     // -----------------------------------------------------------------------
     // Journalisation
     // -----------------------------------------------------------------------
 
+    /// Vrai pendant un session/load « refill » (skip_replay=false —
+    /// fork, rebind : le journal est à reconstruire depuis l'historique
+    /// rejoué). Les events sont alors journalisés
+    /// normalement mais le push live aux abonnés est supprimé : un
+    /// replay de ~85k updates ne doit ni flooder le DOM client ni
+    /// saturer le lien — le client recharge sa queue au marqueur
+    /// `history_replayed` de fin de load (#300). Le resume normal
+    /// (skip_replay=true) n'est pas concerné : ses updates sont
+    /// droppés avant tout emit.
+    fn replay_journal_only(&self) -> bool {
+        self.load_active.load(Ordering::SeqCst) && !self.loading_replay.load(Ordering::SeqCst)
+    }
+
     pub fn emit(&self, kind: EventKind) {
+        self.emit_inner(kind, false);
+    }
+
+    /// emit() dont le broadcast est garanti même pendant un replay
+    /// « refill » — réservé aux syslines de progression et au marqueur
+    /// de fin (le contenu rejoué, lui, reste journal-only, #300).
+    fn emit_live(&self, kind: EventKind) {
+        self.emit_inner(kind, true);
+    }
+
+    /// emit() sans flush préalable de cur_text — réservé aux events
+    /// « bulle » d'un steer accepté (user_message #469, peer_message
+    /// #472) : la bulle doit précéder la réponse du steer dans le
+    /// journal même quand son texte est déjà accumulé. prompt_rpc
+    /// appelle flush_text() juste après. Tout autre event passerait
+    /// sinon APRÈS le flush d'emit_inner et inverserait l'ordre
+    /// bulle/agent_text.
+    pub(crate) fn emit_pre_flush(&self, kind: EventKind) {
+        self.emit_inner_no_flush(kind, false);
+    }
+
+    fn emit_inner(&self, kind: EventKind, live: bool) {
         // Flush un éventuel texte accumulé avant tout event non-chunk.
         self.flush_text();
+        self.emit_inner_no_flush(kind, live);
+    }
+
+    fn emit_inner_no_flush(&self, kind: EventKind, live: bool) {
         // Même anti-doublon que flush_text pour les textes émis en
         // direct (un update `plan` produit un AgentText).
         let dup = match &kind {
@@ -416,7 +831,9 @@ impl Session {
                 if Self::is_agent_output(&ev.kind) {
                     self.turn_outputs.fetch_add(1, Ordering::SeqCst);
                 }
-                let _ = self.events_tx.send(ev);
+                if live || !self.replay_journal_only() {
+                    let _ = self.events_tx.send(ev);
+                }
             }
             Err(e) => error!("[{}] journal append failed: {e}", self.meta_snapshot().id),
         }
@@ -488,8 +905,8 @@ impl Session {
         // part : accumulé sans séparateur, il peut fusionner un
         // mot-frontière («…done» + «compact…» → «donecompact») et
         // masquer le signal que le chunk seul portait.
-        let compact_done = kind == "agent"
-            && self.compacting.lock().unwrap().is_some()
+        let hold_armed = kind == "agent" && self.compacting.lock().unwrap().is_some();
+        let compact_done = hold_armed
             && (compact_done_text(text)
                 || self
                     .cur_text
@@ -497,8 +914,23 @@ impl Session {
                     .unwrap()
                     .as_ref()
                     .is_some_and(|(_, buf)| compact_done_text(buf)));
+        // Refus métier de démarrage (« Cannot compact while the agent
+        // is working. ») : l'agent « répond » le refus en texte, le RPC
+        // rend Ok — sans ça la retenue resterait fantôme jusqu'au
+        // timeout (#461). Soldée immédiatement, jamais de relance.
+        let compact_reject = hold_armed
+            && !compact_done
+            && (compact_reject_text(text)
+                || self
+                    .cur_text
+                    .lock()
+                    .unwrap()
+                    .as_ref()
+                    .is_some_and(|(_, buf)| compact_reject_text(buf)));
         if compact_done {
             self.end_compact("signal agent", false);
+        } else if compact_reject {
+            self.end_compact("command rejected", true);
         }
     }
 
@@ -508,7 +940,11 @@ impl Session {
             if buf.is_empty() {
                 return;
             }
-            let compact_done = kind == "agent" && compact_done_text(&buf);
+            let hold_armed = kind == "agent" && self.compacting.lock().unwrap().is_some();
+            let compact_done = hold_armed && compact_done_text(&buf);
+            // Même refus de démarrage que push_chunk (#461) — le message
+            // complet peut n'arriver qu'ici, flushé sans autre chunk.
+            let compact_reject = hold_armed && !compact_done && compact_reject_text(&buf);
             // Anti-doublon : le même texte émis en pensée ET en message
             // (observé en live : pensée reprise intégrale du message qui
             // précède), ou répété dans le même rôle, ne se journalise
@@ -522,6 +958,8 @@ impl Session {
                 // signal de fin de compact — le traiter avant de sortir.
                 if compact_done {
                     self.end_compact("signal agent", false);
+                } else if compact_reject {
+                    self.end_compact("command rejected", true);
                 }
                 return;
             }
@@ -541,14 +979,23 @@ impl Session {
                     if Self::is_agent_output(&ev.kind) {
                         self.turn_outputs.fetch_add(1, Ordering::SeqCst);
                     }
-                    let _ = self.events_tx.send(ev);
+                    // Replay « refill » : journalisé mais pas poussé
+                    // live — le client le récupère via la queue
+                    // rechargée au marqueur history_replayed (#300).
+                    if !self.replay_journal_only() {
+                        let _ = self.events_tx.send(ev);
+                    }
                 }
                 Err(e) => error!("journal append failed: {e}"),
             }
             // L'agent annonce la fin de sa compaction par un message —
-            // relâche les prompts retenus.
+            // relâche les prompts retenus. Un refus de démarrage est
+            // soldé pareil mais sans relance « continue your task »
+            // (rien n'a été compacté, le tour n'a jamais été interrompu).
             if compact_done {
                 self.end_compact("signal agent", false);
+            } else if compact_reject {
+                self.end_compact("command rejected", true);
             }
         }
     }
@@ -571,6 +1018,9 @@ impl Session {
                 return;
             }
             m.state = state.into();
+            // Âge d'état pour le client (« asleep depuis … », #383) —
+            // persisté avec le reste du meta, survit au restart.
+            m.state_since = Some(proto::now_unix());
         }
         // Transition = nouvel épisode watchdog : l'horloge repart
         // (un idle ancien ne doit pas faire tirer le premier tour) et
@@ -610,20 +1060,37 @@ impl Session {
     /// ré-armera si l'échec persiste. None = jamais de retry
     /// automatique (model/auth/other).
     pub(super) fn hold_error(&self, kind: &str, msg: &str) {
-        // Échéance annoncée par le provider (« reset in 15 minutes »,
-        // « at 13:56 UTC »…) : le retry se cale dessus (+ jitter) au
-        // lieu de l'exponentiel — et un échec tombé DANS la fenêtre
-        // annoncée (retry_at persisté > now) est attendu par
-        // construction : ni count incrémenté ni échéance repoussée
-        // (sinon chaque tentative pré-reset achetait un backoff
-        // doublé — cas réel : 7 échecs → 1 h de mort pour un reset à
-        // 15 min). Sans annonce : backoff inchangé.
+        // Un `quota` texte peut être reclassé `rate_limit` à
+        // l'installation du hold : le snapshot limited a pu arriver
+        // entre la classification du tour et ce point (course ACP —
+        // notifications session/update et réponse prompt traitées en
+        // parallèle). Sans réévaluation la session resterait « quota
+        // épuisé » sans reprise alors que le resetsAt exact est connu.
+        // Le prompt fautif conservé est re-enfilé pour que la reprise
+        // programmée rejoue réellement un tour.
+        let kind = if kind == "quota"
+            && self
+                .rate_limit_reset_at(prompt::unix_secs(std::time::SystemTime::now()))
+                .is_some()
+        {
+            self.requeue_failed_prompt();
+            "rate_limit"
+        } else {
+            kind
+        };
+        // Échéance annoncée par le provider : le `resetsAt` epoch de
+        // l'instantané rate_limit (machine-exact, fenêtre 5 h/7 j)
+        // prime sur le parsing du texte d'erreur (« resets 11:50am
+        // (UTC) », « reset in 15 minutes »…). Le texte reste le repli
+        // quand aucun event structuré n'est arrivé.
         let now = std::time::SystemTime::now();
         let now_unix = prompt::unix_secs(now);
         let announced = (kind == "rate_limit")
-            .then(|| prompt::parse_reset_at(msg, now))
-            .flatten()
-            .map(prompt::unix_secs);
+            .then(|| {
+                self.rate_limit_reset_at(now_unix)
+                    .or_else(|| prompt::parse_reset_at(msg, now).map(prompt::unix_secs))
+            })
+            .flatten();
         let prev = self.meta.lock().unwrap().last_error.clone();
         let prev_rl = prev.as_ref().filter(|le| le.kind == "rate_limit");
         let in_window = kind == "rate_limit"
@@ -651,28 +1118,34 @@ impl Session {
                 .map(|_| prompt::reset_jitter(msg, count) as i64)
                 .unwrap_or(0);
             let target = t + jittered;
-            // Annonce fraîche : borne [60 s, 1 h] (le parse a déjà
-            // rejeté l'absurde, le clamp couvre le reset tout juste
-            // passé). Fenêtre reprise : échéance déjà calibrée, on ne
-            // fait que ne pas la dépasser.
+            // Annonce fraîche : borne [60 s, horizon structuré] (le
+            // parse texte a déjà rejeté l'absurde à 24 h, le resetsAt
+            // structuré est borné à ~7 j — fenêtre de quota
+            // quotidienne/hebdomadaire : ne PAS réessayer avant le
+            // reset annoncé, même lointain). Fenêtre reprise :
+            // échéance déjà calibrée, on ne fait que ne pas la
+            // dépasser.
             let d = if fresh.is_some() {
-                (target - now_unix).clamp(60, 3600)
+                (target - now_unix).clamp(60, prompt::RESET_STRUCTURED_MAX_AHEAD + 300)
             } else {
                 (target - now_unix).max(0)
             };
-            (
-                std::time::Duration::from_secs(d as u64),
-                Some(now_unix + d),
-            )
+            (std::time::Duration::from_secs(d as u64), Some(now_unix + d))
         } else {
-            let d = prompt::backoff_for(count);
+            // Pas d'échéance annoncée : backoff exponentiel — long
+            // (plafond 8 h) pour une fenêtre de quota à horizon
+            // long (modèle gratuit / limite de plan) sans reset
+            // lisible, standard (1 h) pour le throttle passager.
+            let d = if kind == "rate_limit" && prompt::quota_window(msg) {
+                prompt::backoff_for_capped(count, prompt::QUOTA_WINDOW_BACKOFF_CAP)
+            } else {
+                prompt::backoff_for(count)
+            };
             (d, Some(now_unix + d.as_secs() as i64))
         };
         // retry_at n'a de sens que pour rate_limit — les autres kinds
         // n'ont jamais de retry automatique.
-        let retry_at = (kind == "rate_limit")
-            .then_some(retry_at)
-            .flatten();
+        let retry_at = (kind == "rate_limit").then_some(retry_at).flatten();
         self.set_last_error(kind, msg, count, retry_at);
         let mut h = self.error_hold.lock().unwrap();
         if let Some(old) = h.take() {
@@ -704,28 +1177,36 @@ impl Session {
             return;
         }
         self.set_state("error");
-        self.emit(EventKind::System {
-            text: match kind {
-                "rate_limit" => format!(
-                    "session en erreur : rate limit — retry automatique programmé ({msg})"
+        let (code, text) = match kind {
+            "rate_limit" => (
+                "err_rate_limit",
+                format!("session in error: rate limit — auto retry scheduled ({msg})"),
+            ),
+            "quota" => (
+                "err_quota",
+                format!(
+                    "session in error: quota exhausted — no auto retry \
+                     (plan/profile change or forced send to unblock) ({msg})"
                 ),
-                _ => format!(
-                    "session en erreur : {kind} — aucun retry automatique (envoi forcé, set_model ou resume pour débloquer) ({msg})"
+            ),
+            _ => (
+                "err_other",
+                format!(
+                    "session in error: {kind} — no auto retry (forced send, set_model or resume to unblock) ({msg})"
                 ),
-            },
-        });
+            ),
+        };
+        self.emit(EventKind::sys(
+            code,
+            serde_json::json!({ "kind": kind, "msg": msg }),
+            text,
+        ));
     }
 
     /// Enregistre l'échec dans meta.last_error — `count` et `retry_at`
     /// sont calculés par l'appelant (hold_error gère la fenêtre
     /// annoncée : un échec in-window ne doit pas incrémenter).
-    pub(super) fn set_last_error(
-        &self,
-        kind: &str,
-        msg: &str,
-        count: u32,
-        retry_at: Option<i64>,
-    ) {
+    pub(super) fn set_last_error(&self, kind: &str, msg: &str, count: u32, retry_at: Option<i64>) {
         let mut m = self.meta.lock().unwrap();
         let mut message = msg.to_string();
         if message.chars().count() > 300 {
@@ -752,6 +1233,10 @@ impl Session {
             }
             m.last_error = None;
         }
+        // Succès/clear explicite : la livraison fautive conservée pour
+        // une conversion rate_limit n'a plus lieu d'être — la garder
+        // re-enfilerait un prompt que l'utilisateur a déjà dépassé.
+        *self.last_failed_prompt.lock().unwrap() = None;
         self.save_meta();
     }
 
@@ -769,645 +1254,7 @@ impl Session {
         }
         held
     }
-
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-
-    /// CompactSrc de test : défauts globaux, aucun override agent.
-    pub(super) fn test_compact_src() -> CompactSrc {
-        CompactSrc {
-            global: crate::server::CompactCfg::default(),
-            by_agent: Default::default(),
-        }
-    }
-
-    pub(super) fn tmp_session(tag: &str) -> (Arc<Session>, PathBuf) {
-        let dir = std::env::temp_dir().join(format!(
-            "ac-dedup-test-{}-{}",
-            std::process::id(),
-            tag
-        ));
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).unwrap();
-        let meta = SessionMeta {
-            id: "s-test".into(),
-            agent: "test".into(),
-            title: "t".into(),
-            cwd: "/tmp".into(),
-            created_at: proto::now_iso(),
-            native_session_id: None,
-            mode: None,
-            model: None,
-            model_source: None,
-            model_override_sid: None,
-            supports_load: None,
-            available_modes: vec![],
-            available_commands: vec![],
-            available_models: vec![],
-            advisor: None,
-            advisor_models: vec![],
-            config_options: vec![],
-            pending_config: Default::default(),
-            desired_config: Default::default(),
-            state: "idle".into(),
-            group: None,
-            spawned_by: None,
-            origin: None,
-            context_used: None,
-            context_size: None,
-            last_error: None,
-            wait: None,
-        };
-        std::fs::write(
-            dir.join("meta.json"),
-            serde_json::to_string_pretty(&meta).unwrap(),
-        )
-        .unwrap();
-        (Session::open(dir.clone(), &test_compact_src(), CapsRegistry::in_memory()).unwrap(), dir)
-    }
-
-    pub(super) fn kinds(dir: &PathBuf) -> Vec<&'static str> {
-        let j = Journal::open(dir).unwrap();
-        j.read_page(dir, None, 100)
-            .unwrap()
-            .iter()
-            .map(|e| e.kind.type_tag())
-            .collect()
-    }
-
-    /// Anti-doublon pensée/message : la même charge textuelle n'est
-    /// journalisée qu'une fois, sauf le message canonique qui suit une
-    /// pensée identique ; un message user rouvre un tour légitime.
-    #[test]
-    fn text_dedup() {
-        let (s, dir) = tmp_session("dedup");
-        // Message puis pensée identique → la pensée n'est pas journalisée.
-        s.emit(EventKind::AgentText { text: "réponse finale".into() });
-        s.emit(EventKind::AgentThought { text: "réponse finale".into() });
-        // Message répété dans le même rôle → pas de copie non plus.
-        s.emit(EventKind::AgentText { text: "réponse finale".into() });
-        assert_eq!(kinds(&dir), ["agent_text"]);
-        // Pensée puis message identique → les DEUX : le message est
-        // canonique, la pensée est masquée au rendu.
-        s.emit(EventKind::AgentThought { text: "autre".into() });
-        s.emit(EventKind::AgentText { text: "autre".into() });
-        assert_eq!(kinds(&dir), ["agent_text", "agent_thought", "agent_text"]);
-        // Message user → nouveau tour : répéter le texte est légitime.
-        s.emit(EventKind::UserMessage {
-            text: "autre".into(),
-            steer: false,
-            origin: None,
-            spawn_prompt: false,
-        });
-        s.emit(EventKind::AgentText { text: "autre".into() });
-        assert_eq!(kinds(&dir).len(), 5);
-        // Comparaison insensible aux espaces/retours.
-        s.emit(EventKind::AgentThought { text: "espaces   multiples\n\nici".into() });
-        s.emit(EventKind::AgentThought { text: "espaces multiples ici".into() });
-        assert_eq!(
-            kinds(&dir).iter().filter(|k| **k == "agent_thought").count(),
-            2
-        );
-        // Réouverture : l'ancre est amorcée depuis la queue du journal,
-        // un écho post-restart reste dédupliqué.
-        let s2 = Session::open(dir.clone(), &test_compact_src(), CapsRegistry::in_memory()).unwrap();
-        s2.emit(EventKind::AgentThought { text: "espaces multiples ici".into() });
-        assert_eq!(
-            kinds(&dir).iter().filter(|k| **k == "agent_thought").count(),
-            2
-        );
-        // Reset du journal (/clear, rebind) : le même texte redevient
-        // journalisable — le nouveau cycle n'hérite d'aucune ancre.
-        s2.reset_text_anchor();
-        s2.emit(EventKind::AgentThought { text: "espaces multiples ici".into() });
-        assert_eq!(
-            kinds(&dir).iter().filter(|k| **k == "agent_thought").count(),
-            3
-        );
-        let _ = std::fs::remove_dir_all(&dir);
-    }
-
-    /// Épinglés : persistés dans pinned.json, ancrés (seq, ts) — un reset
-    /// de journal les conserve mais les passe `live:false`, et un event
-    /// du nouveau cycle au même seq ne les fait pas revivre (ts différent).
-    #[test]
-    fn pins() {
-        let (s, dir) = tmp_session("pins");
-        s.emit(EventKind::UserMessage {
-            text: "pin moi".into(),
-            steer: false,
-            origin: None,
-            spawn_prompt: false,
-        });
-        s.emit(EventKind::AgentText {
-            text: "réponse".into(),
-        });
-        // Pin valide + idempotent (même entrée, pas de doublon).
-        let e = s.pin(1).unwrap();
-        assert_eq!(e.kind, "user_message");
-        assert!(e.text.contains("pin moi"));
-        let e2 = s.pin(1).unwrap();
-        assert_eq!(e2.pinned_at, e.pinned_at);
-        // Hors journal / sans contenu → erreurs.
-        assert!(s.pin(99).is_err());
-        s.emit(EventKind::StatusChanged {
-            state: "working".into(),
-        });
-        assert!(s.pin(3).is_err()); // status_changed : pas de texte
-        let list = s.pins_snapshot();
-        assert_eq!(list.len(), 1);
-        assert_eq!(list[0]["live"], true);
-        // Persisté : la réouverture recharge pinned.json.
-        let s2 = Session::open(dir.clone(), &test_compact_src(), CapsRegistry::in_memory()).unwrap();
-        assert_eq!(s2.pins_snapshot().len(), 1);
-        // Journal vidé (/clear, rebind) : épinglé conservé mais mort.
-        s2.journal.reset(&dir).unwrap();
-        let dead = s2.pins_snapshot();
-        assert_eq!(dead.len(), 1);
-        assert_eq!(dead[0]["live"], false);
-        assert!(dead[0]["text"].as_str().unwrap().contains("pin moi"));
-        // Collision : un event du NOUVEAU cycle prend le seq 1 — le ts
-        // diffère → l'épinglé ne doit pas revenir « live ».
-        std::thread::sleep(std::time::Duration::from_millis(2));
-        s2.emit(EventKind::UserMessage {
-            text: "autre cycle".into(),
-            steer: false,
-            origin: None,
-            spawn_prompt: false,
-        });
-        assert_eq!(s2.pins_snapshot()[0]["live"], false);
-        // Re-pin du même seq = nouvel event : l'entrée morte est
-        // REMPLACÉE (pas de no-op silencieux, pas de doublon).
-        let e3 = s2.pin(1).unwrap();
-        assert!(e3.text.contains("autre cycle"));
-        assert_ne!(e3.ts, e.ts);
-        let relist = s2.pins_snapshot();
-        assert_eq!(relist.len(), 1);
-        assert_eq!(relist[0]["live"], true);
-        // Unpin : true puis false (déjà retiré), liste vidée et
-        // suppression persistée à la réouverture.
-        assert!(s2.unpin(1));
-        assert!(!s2.unpin(1));
-        let s3 = Session::open(dir.clone(), &test_compact_src(), CapsRegistry::in_memory()).unwrap();
-        assert!(s3.pins_snapshot().is_empty());
-        let _ = std::fs::remove_dir_all(&dir);
-    }
-
-    /// usage_update qui franchit le seuil (90 % de 100k) → « /compact »
-    /// en tête de file en provenance Auto + event système, sans
-    /// user_message ; un update qui RESTE au-dessus ne re-déclenche pas
-    /// (croisement, pas niveau), et la retenue armée bloque le doublon.
-    #[tokio::test]
-    async fn compact_auto_crossing() {
-        let (s, dir) = tmp_session("compact-auto");
-        let usage = |used: u64| {
-            serde_json::json!({"update": {"sessionUpdate": "usage_update", "used": used, "size": 100_000}})
-        };
-        s.handle_session_update(&usage(50_000)).await;
-        assert!(s.prompt_queue.lock().unwrap().is_empty());
-        s.handle_session_update(&usage(91_000)).await;
-        {
-            let q = s.prompt_queue.lock().unwrap();
-            let (txt, src) = q.front().unwrap();
-            assert_eq!(txt, "/compact");
-            assert_eq!(*src, PromptSrc::Auto);
-            assert_eq!(q.len(), 1);
-        }
-        // Toujours au-dessus (croissance 91k→95k) → pas de second /compact.
-        s.handle_session_update(&usage(95_000)).await;
-        assert_eq!(s.prompt_queue.lock().unwrap().len(), 1);
-        assert!(kinds(&dir).contains(&"system"));
-        assert!(!kinds(&dir).contains(&"user_message"));
-        let _ = std::fs::remove_dir_all(&dir);
-    }
-
-    /// Session « reprise à chaud » : pas de baseline live au premier
-    /// usage_update → déjà au-dessus du seuil = franchissement, le
-    /// compact part tout de suite (usage_seen reset à chaque spawn).
-    #[tokio::test]
-    async fn compact_auto_resumed_hot() {
-        let (s, dir) = tmp_session("compact-hot");
-        s.handle_session_update(&serde_json::json!({
-            "update": {"sessionUpdate": "usage_update", "used": 95_000, "size": 100_000}
-        }))
-        .await;
-        assert_eq!(s.prompt_queue.lock().unwrap().front().unwrap().0, "/compact");
-        // Le suivant au-dessus ne redéclenche pas (baseline posée).
-        s.handle_session_update(&serde_json::json!({
-            "update": {"sessionUpdate": "usage_update", "used": 96_000, "size": 100_000}
-        }))
-        .await;
-        assert_eq!(s.prompt_queue.lock().unwrap().len(), 1);
-        // Dédup : un second déclencheur direct ne double pas la file.
-        s.request_auto_compact(96_000, 100_000);
-        assert_eq!(s.prompt_queue.lock().unwrap().len(), 1);
-        let _ = std::fs::remove_dir_all(&dir);
-    }
-
-    /// Agent qui annonce des commandes SANS /compact : le déclencheur
-    /// court-circuite (rien en file) — un agent muet (liste vide) tente
-    /// quand même, le timeout borne l'échec.
-    #[tokio::test]
-    async fn compact_auto_unsupported() {
-        let (s, dir) = tmp_session("compact-nosup");
-        {
-            let mut m = s.meta.lock().unwrap();
-            m.available_commands = vec![proto::CmdInfo::Name("clear".into())];
-        }
-        s.handle_session_update(&serde_json::json!({
-            "update": {"sessionUpdate": "usage_update", "used": 91_000, "size": 100_000}
-        }))
-        .await;
-        assert!(s.prompt_queue.lock().unwrap().is_empty());
-        assert!(kinds(&dir).contains(&"system"));
-        // /compact déclaré → le déclencheur enfile bien.
-        {
-            let mut m = s.meta.lock().unwrap();
-            m.available_commands = vec![proto::CmdInfo::Name("compact".into())];
-            m.context_used = None; // re-simule un franchissement propre
-            m.context_size = None;
-        }
-        s.handle_session_update(&serde_json::json!({
-            "update": {"sessionUpdate": "usage_update", "used": 91_000, "size": 100_000}
-        }))
-        .await;
-        assert_eq!(s.prompt_queue.lock().unwrap().front().unwrap().0, "/compact");
-        let _ = std::fs::remove_dir_all(&dir);
-    }
-
-    /// La relance « continue your task » n'est posée que pour un hold
-    /// auto terminé normalement — ni pour un compact manuel, ni quand
-    /// l'utilisateur a annulé la retenue.
-    #[tokio::test]
-    async fn compact_auto_continue() {
-        let (s, dir) = tmp_session("compact-cont");
-        s.arm_compact(true);
-        s.end_compact("contexte réduit", false);
-        {
-            let q = s.prompt_queue.lock().unwrap();
-            assert_eq!(q.front().unwrap().0, "continue your task");
-            assert_eq!(q.front().unwrap().1, PromptSrc::Auto);
-        }
-        s.prompt_queue.lock().unwrap().clear();
-        // Hold manuel → pas de relance.
-        s.arm_compact(false);
-        s.end_compact("contexte réduit", false);
-        assert!(s.prompt_queue.lock().unwrap().is_empty());
-        // Hold auto + cancel utilisateur → pas de relance non plus.
-        s.arm_compact(true);
-        s.end_compact("annulé", true);
-        assert!(s.prompt_queue.lock().unwrap().is_empty());
-        let _ = std::fs::remove_dir_all(&dir);
-    }
-
-    /// Ordre « /compact forcé → brief en file » du verdict approved
-    /// (orch_plan::plan_apply_verdict) : le /compact envoyé en force
-    /// passe devant les prompts déjà en attente, le brief normal reste
-    /// derrière — miroir de plan_send sur session non prête (h_send →
-    /// enqueue_prompt(force) quand !accepting_prompts).
-    #[tokio::test]
-    async fn compact_force_front() {
-        let (s, dir) = tmp_session("compact-force");
-        s.send_prompt("m1", false, false).await.unwrap();
-        s.send_prompt("m2", false, false).await.unwrap();
-        s.send_prompt("/compact", true, false).await.unwrap();
-        s.send_prompt("brief", false, false).await.unwrap();
-        {
-            let q = s.prompt_queue.lock().unwrap();
-            let texts: Vec<&str> = q.iter().map(|(t, _)| t.as_str()).collect();
-            assert_eq!(texts, ["/compact", "m1", "m2", "brief"]);
-            // Le /compact forcé garde PromptSrc::User → arm_compact
-            // (auto=false) au drain → pas de « continue your task » en
-            // double du brief.
-            assert_eq!(q.front().unwrap().1, PromptSrc::User);
-        }
-        let _ = std::fs::remove_dir_all(&dir);
-    }
-
-    /// Retenue compact armée sur session non prête : le non forcé est
-    /// retenu en file, le forcé s'enfile en tête. Couvre l'ORDRE de
-    /// file seulement — la branche « pas prêt » ne consulte pas la
-    /// retenue (ni désarmement ni cancel : take_compact_hold n'est
-    /// atteint que si accepting_prompts).
-    #[tokio::test]
-    async fn compact_force_front_with_hold() {
-        let (s, dir) = tmp_session("compact-hold");
-        s.arm_compact(false);
-        s.send_prompt("retenu", false, false).await.unwrap();
-        s.send_prompt("/compact", true, false).await.unwrap();
-        {
-            let q = s.prompt_queue.lock().unwrap();
-            let texts: Vec<&str> = q.iter().map(|(t, _)| t.as_str()).collect();
-            assert_eq!(texts, ["/compact", "retenu"]);
-        }
-        let _ = std::fs::remove_dir_all(&dir);
-    }
-
-    /// setcfg `ac.compact_*` : override session effectif immédiatement
-    /// et persisté en compact.json (réouverture → toujours actif) ;
-    /// « off » sur un seuil = retour à la valeur héritée ; clés et
-    /// valeurs invalides rejetées.
-    #[tokio::test]
-    async fn compact_session_override() {
-        let (s, dir) = tmp_session("compact-cfg");
-        assert!(s.compact_policy().enabled); // défaut global
-        s.set_config_option("ac.compact_enabled", "off").await.unwrap();
-        assert!(!s.compact_policy().enabled);
-        s.set_config_option("ac.compact_at_tokens", "50000").await.unwrap();
-        assert_eq!(s.compact_policy().at_tokens, Some(50_000));
-        s.set_config_option("ac.compact_at_pct", "0.5").await.unwrap();
-        assert_eq!(s.compact_policy().at_pct, Some(0.5));
-        // off → retour à l'hérité global (0.9), pas « pas de règle ».
-        s.set_config_option("ac.compact_at_pct", "off").await.unwrap();
-        assert_eq!(s.compact_policy().at_pct, Some(0.9));
-        // Persisté : la réouverture relit compact.json.
-        let s2 = Session::open(dir.clone(), &test_compact_src(), CapsRegistry::in_memory()).unwrap();
-        let p = s2.compact_policy();
-        assert!(!p.enabled && p.at_tokens == Some(50_000) && p.at_pct == Some(0.9));
-        // Rejets : clé inconnue, booléen, borne %.
-        assert!(s2.set_config_option("ac.nope", "1").await.is_err());
-        assert!(s2.set_config_option("ac.compact_enabled", "maybe").await.is_err());
-        assert!(s2.set_config_option("ac.compact_at_pct", "1.5").await.is_err());
-        // « 0 » ≠ « off » : 0 décoche la règle héritée (at_tokens Some(0)
-        // → effectif None), off rend None = retour à l'hérité. Source
-        // globale à at_tokens posé pour distinguer les deux.
-        let src = CompactSrc {
-            global: crate::server::CompactCfg {
-                enabled: true,
-                at_tokens: Some(80_000),
-                at_pct: Some(0.9),
-            },
-            by_agent: Default::default(),
-        };
-        let s3 = Session::open(dir.clone(), &src, CapsRegistry::in_memory()).unwrap();
-        assert_eq!(s3.compact_policy().at_tokens, Some(50_000)); // override persistant
-        s3.set_config_option("ac.compact_at_tokens", "0").await.unwrap();
-        assert!(s3.compact_policy().at_tokens.is_none()); // règle décochée
-        s3.set_config_option("ac.compact_at_tokens", "off").await.unwrap();
-        assert_eq!(s3.compact_policy().at_tokens, Some(80_000)); // hérité global
-        let _ = std::fs::remove_dir_all(&dir);
-    }
-
-    /// Setcfg à chaud : le seuil durci/réarmé alors que l'usage est
-    /// déjà au-dessus déclenche au prochain update — le reset de la
-    /// baseline (usage_seen) empêche `was` de rester vrai indéfiniment.
-    #[tokio::test]
-    async fn compact_setcfg_hot() {
-        let (s, dir) = tmp_session("compact-hot-cfg");
-        let usage = |used: u64| {
-            serde_json::json!({"update": {"sessionUpdate": "usage_update", "used": used, "size": 100_000}})
-        };
-        // Compact coupé pendant le dépassement → rien, mais la baseline
-        // s'est posée sur cette valeur déjà haute.
-        s.set_config_option("ac.compact_enabled", "off").await.unwrap();
-        s.handle_session_update(&usage(95_000)).await;
-        assert!(s.prompt_queue.lock().unwrap().is_empty());
-        // Réarmé à chaud : sans le reset, was(exceeds(95k)) resterait
-        // vrai → le déclencheur serait muet indéfiniment.
-        s.set_config_option("ac.compact_enabled", "on").await.unwrap();
-        s.handle_session_update(&usage(95_500)).await;
-        assert_eq!(s.prompt_queue.lock().unwrap().front().unwrap().0, "/compact");
-        let _ = std::fs::remove_dir_all(&dir);
-    }
-
-    /// Classification des échecs session/prompt — pilote le retry :
-    /// auth > rate_limit > model > other.
-    #[test]
-    fn error_classify() {
-        use prompt::classify_error;
-        assert_eq!(
-            classify_error("Reached free model rate limit. Upgrade to a paid plan"),
-            "rate_limit"
-        );
-        assert_eq!(classify_error("HTTP 429 too many requests"), "rate_limit");
-        assert_eq!(classify_error("resource exhausted"), "rate_limit");
-        assert_eq!(classify_error("Invalid params: model foo"), "model");
-        assert_eq!(classify_error("model not found"), "model");
-        assert_eq!(classify_error("401 unauthorized"), "auth");
-        assert_eq!(classify_error("invalid api key"), "auth");
-        // auth prime sur les mots « quota »/« limit ».
-        assert_eq!(classify_error("403 quota exceeded"), "auth");
-        assert_eq!(classify_error("connection reset by peer"), "other");
-        // Forme snake_case des erreurs API.
-        assert_eq!(classify_error("error: rate_limit_error"), "rate_limit");
-        // Codes nus = mot entier : timestamps/ids/ports ne matchent pas.
-        assert_eq!(classify_error("ts=1704290000 port=4031"), "other");
-        // « upgrade » seul n'est pas une limite de débit.
-        assert_eq!(
-            classify_error("please upgrade your daemon to continue"),
-            "other"
-        );
-    }
-
-    /// Backoff rate_limit : 60 s puis exponentiel, plafonné à 1 h.
-    #[test]
-    fn error_backoff() {
-        assert_eq!(prompt::backoff_for(1), std::time::Duration::from_secs(60));
-        assert_eq!(prompt::backoff_for(2), std::time::Duration::from_secs(120));
-        assert_eq!(prompt::backoff_for(7), std::time::Duration::from_secs(3600));
-        assert_eq!(prompt::backoff_for(30), std::time::Duration::from_secs(3600));
-    }
-
-    /// parse_reset_at : durée relative, retry-after nu, heure UTC
-    /// absolue ; et les échéances absurdes rejetées (> 1 h, > 5 min
-    /// dans le passé) → backoff.
-    #[test]
-    fn reset_at_parsing() {
-        let now = std::time::SystemTime::now();
-        let at = |d: i64| {
-            prompt::unix_secs(now) + d
-        };
-        // « reset in 15 minutes » — le message réel du provider.
-        let t = prompt::parse_reset_at(
-            "Reached free model rate limit. Your limit will reset in 15 minutes (at 13:56 UTC)",
-            now,
-        )
-        .unwrap();
-        let d = prompt::unix_secs(t) - at(0);
-        assert!((890..=910).contains(&d), "reset in 15min → ~900s, got {d}");
-        // « try again in 2 hours » → > 1 h → absurde → None.
-        assert!(prompt::parse_reset_at("try again in 2 hours", now).is_none());
-        // « retry-after: 120 » → secondes nues (convention HTTP).
-        let t = prompt::parse_reset_at("HTTP 429 — retry-after: 120", now).unwrap();
-        assert_eq!(prompt::unix_secs(t) - at(0), 120);
-        // Heure absolue UTC : « at HH:MM UTC » — calcule l'écart réel.
-        // Garde minuit : +10 min peut basculer au jour suivant, cas non
-        // géré par le parse (same-day) — on saute le test dans cette
-        // fenêtre plutôt que de flaker.
-        let hhmm = {
-            let dt = chrono::DateTime::<chrono::Utc>::from(now);
-            use chrono::Timelike;
-            if dt.hour() >= 23 && dt.minute() >= 45 {
-                return;
-            }
-            let target = dt + chrono::Duration::minutes(10);
-            format!("{:02}:{:02}", target.hour(), target.minute())
-        };
-        let msg = format!("quota exceeded (at {hhmm} UTC)");
-        let t = prompt::parse_reset_at(&msg, now).unwrap();
-        let d = prompt::unix_secs(t) - at(0);
-        assert!((540..=600).contains(&d), "at HH:MM UTC → ~600s, got {d}");
-        // Sans fuseau → pas d'heure absolue (« meet at 5:30 » ignoré).
-        assert!(prompt::parse_reset_at("meet at 5:30", now).is_none());
-        // « reset in 3 days » → > 1 h → None.
-        assert!(prompt::parse_reset_at("reset in 3 days", now).is_none());
-        // Message sans échéance → None.
-        assert!(prompt::parse_reset_at("429 too many requests", now).is_none());
-    }
-
-    /// hold_error calé sur l'échéance annoncée : retry_at persisté
-    /// ≈ now + délai annoncé (+ jitter), et un second échec DANS la
-    /// fenêtre n'incrémente pas le count ni ne repousse l'échéance.
-    #[tokio::test]
-    async fn rate_limit_announced_window() {
-        let (s, dir) = tmp_session("rl-window");
-        s.hold_error(
-            "rate_limit",
-            "rate limit — your limit will reset in 15 minutes",
-        );
-        let le = s.meta_snapshot().last_error.unwrap();
-        assert_eq!(le.count, 1);
-        let retry1 = le.retry_at.expect("retry_at posé");
-        let now = prompt::unix_secs(std::time::SystemTime::now());
-        let d = retry1 - now;
-        assert!((870..=930).contains(&d), "retry ~15min+jitter, got {d}");
-        // Second échec immédiat (même fenêtre) : count figé, échéance
-        // recalée sur la même fenêtre — pas de backoff doublé.
-        s.hold_error(
-            "rate_limit",
-            "rate limit — your limit will reset in 15 minutes",
-        );
-        let le2 = s.meta_snapshot().last_error.unwrap();
-        assert_eq!(le2.count, 1, "échec in-window : count non incrémenté");
-        assert!(le2.retry_at.unwrap() > now, "échéance conservée");
-        // Un kind différent repart à 1.
-        s.hold_error("model", "model not found");
-        assert_eq!(s.meta_snapshot().last_error.unwrap().count, 1);
-        let _ = std::fs::remove_dir_all(&dir);
-    }
-
-    /// hold_error pose l'état « error », la trace persistée (count
-    /// incrémenté tant que le kind se répète) et la retenue ;
-    /// clear_error lève le tout. rate_limit → timer armé, autres kinds
-    /// → jamais de retry automatique.
-    #[tokio::test]
-    async fn error_hold_cycle() {
-        let (s, dir) = tmp_session("error-hold");
-        s.hold_error("model", "model not found");
-        let m = s.meta_snapshot();
-        assert_eq!(m.state, "error");
-        let le = m.last_error.unwrap();
-        assert_eq!(le.kind, "model");
-        assert_eq!(le.count, 1);
-        assert!(!le.message.is_empty());
-        assert!(s.error_held());
-        // Timer absent pour model (jamais de retry auto).
-        assert!(s.error_hold.lock().unwrap().as_ref().unwrap().timer.is_none());
-
-        // Re-échec même kind → count++, hold ré-armé.
-        s.hold_error("model", "still missing");
-        assert_eq!(s.meta_snapshot().last_error.unwrap().count, 2);
-        assert!(s.error_held());
-
-        // rate_limit → timer armé (retry programmé).
-        s.hold_error("rate_limit", "429");
-        assert!(s.error_hold.lock().unwrap().as_ref().unwrap().timer.is_some());
-        // count repart à 1 : kind différent = nouvelle série.
-        assert_eq!(s.meta_snapshot().last_error.unwrap().count, 1);
-
-        // Action explicite : tout tombe. L'état repasse « idle »
-        // seulement si l'agent vit — ici pas de process, « error »
-        // reste (un dead/on_agent_exit fera foi de l'état final).
-        s.clear_error();
-        assert!(!s.error_held());
-        let m = s.meta_snapshot();
-        assert!(m.last_error.is_none());
-        assert_eq!(m.state, "error");
-
-        // Persisté dans meta.json : la trace écrite est relue à l'open.
-        s.hold_error("auth", "401");
-        let s2 = Session::open(dir.clone(), &test_compact_src(), CapsRegistry::in_memory()).unwrap();
-        let le2 = s2.meta_snapshot().last_error.unwrap();
-        assert_eq!(le2.kind, "auth");
-        assert_eq!(s2.meta_snapshot().state, "error");
-        let _ = std::fs::remove_dir_all(&dir);
-    }
-
-    /// Succès de tour : la trace d'erreur s'efface (clear_last_error
-    /// est le no-op bon marché du chemin nominal).
-    #[test]
-    fn error_clear_on_success() {
-        let (s, dir) = tmp_session("error-clear");
-        s.set_last_error("other", "boom", 1, None);
-        assert!(s.meta_snapshot().last_error.is_some());
-        s.clear_last_error();
-        assert!(s.meta_snapshot().last_error.is_none());
-        // Appel répété : no-op, pas de réécriture.
-        s.clear_last_error();
-        let _ = std::fs::remove_dir_all(&dir);
-    }
-
-    /// #183 : rename pendant un tour — l'appel ACP est retenu jusqu'au
-    /// prochain point ordonné (un RPC pendant session/prompt pouvait
-    /// avorter le tour en silence) ; la meta locale est posée d'office.
-    #[tokio::test]
-    async fn rename_defere_pendant_tour() {
-        let (s, dir) = tmp_session("rename-defer");
-        // Idle : rien de retenu — l'envoi part directement (no-op ici
-        // sans native_session_id, le pending reste vide).
-        s.rename("idle-title").await;
-        assert_eq!(s.meta_snapshot().title, "idle-title");
-        assert!(s.pending_rename.lock().unwrap().is_none());
-        // Tour en vol : meta posée d'office, envoi ACP différé.
-        s.busy.store(true, Ordering::SeqCst);
-        s.rename("mid-turn").await;
-        assert_eq!(s.meta_snapshot().title, "mid-turn");
-        assert_eq!(
-            s.pending_rename.lock().unwrap().as_deref(),
-            Some("mid-turn")
-        );
-        // Rafale : seul le dernier titre est retenu.
-        s.rename("mid-turn-2").await;
-        assert_eq!(
-            s.pending_rename.lock().unwrap().as_deref(),
-            Some("mid-turn-2")
-        );
-        // Fin de tour : le pending est consommé (send no-op sans agent).
-        s.busy.store(false, Ordering::SeqCst);
-        s.flush_pending_rename().await;
-        assert!(s.pending_rename.lock().unwrap().is_none());
-        let _ = std::fs::remove_dir_all(&dir);
-    }
-
-    /// #183 : texte/pensée/tool call comptent comme sorties de tour —
-    /// la détection « end_turn sans rien produit » raisonne dessus.
-    #[test]
-    fn is_agent_output_kinds() {
-        assert!(Session::is_agent_output(&EventKind::AgentText {
-            text: "x".into()
-        }));
-        assert!(Session::is_agent_output(&EventKind::ToolCallUpdate {
-            call_id: "c".into(),
-            status: proto::ToolStatus::Running,
-            excerpt: None,
-            blob: None,
-            size: None,
-            diff: None,
-        }));
-        for k in [
-            EventKind::System { text: "s".into() },
-            EventKind::Error { message: "e".into() },
-            EventKind::UserMessage {
-                text: "u".into(),
-                steer: false,
-                origin: None,
-                spawn_prompt: false,
-            },
-        ] {
-            assert!(!Session::is_agent_output(&k));
-        }
-    }
-}
+mod tests;

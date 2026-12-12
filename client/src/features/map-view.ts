@@ -10,9 +10,9 @@
 // Layout déterministe = arbre radial sectorisé : chaque racine (composant
 // ou session sans parent) reçoit un secteur angulaire proportionnel à son
 // nombre de feuilles, subdivisé récursivement entre ses enfants — les
-// formes ne peuvent pas se chevaucher (secteurs disjoints ; les labels
-// texte sous les nœuds peuvent encore se chevaucher sur les arbres très
-// denses). Le rayon code la profondeur : démon au
+// formes ne peuvent pas se chevaucher (secteurs disjoints) et les
+// libellés sont placés par collision (map-svg.ts) — décalés avec un
+// leader quand la place nominale est prise. Le rayon code la profondeur : démon au
 // centre, programmes (chips) sur l'anneau interne, agents (cercles) à
 // RC + profondeur·STEP. Parent : `origin = component:<name>` (#24/§2.3.1),
 // la session `spawned_by`, le démon sinon.
@@ -24,11 +24,21 @@ import { isAndroid } from "../core/chrome";
 import { $, esc, q } from "../core/dom";
 import { call } from "../core/rpc";
 import type { CompItem, CompStatus, PrEntry, SessionMeta } from "../core/types";
-import { t } from "../i18n";
+import { t, type Key } from "../i18n";
 import { hydrateIcons, icon, type IconName } from "../ui/icons";
 import { nav } from "../ui/nav";
-import { dotCls, dotIcon } from "./status";
+import { dotCls, dotIcon, sessionDisplayTitle, sessionStateLabel } from "./status";
 import { gemSVG } from "../crystal";
+import { groupZones } from "./map-groups";
+import {
+  fitW,
+  nest,
+  rectHit,
+  textW,
+  trunc,
+  type Box,
+  type Pt,
+} from "./map-svg";
 
 const R_DAEMON = 27;
 const R_SESS = 15;
@@ -59,21 +69,12 @@ const compCls = (s?: string) => (s && COMP_STATES.has(s) ? s : "stopped");
 /** États de session « en vol » → arête parente animée (flux actif). */
 const ACTIVE = new Set(["working", "running", "starting"]);
 
-/** Niche un <svg> complet (icon()/gemSVG()) dans le SVG du diagramme. */
-const nest = (svg: string, x: number, y: number, s: number) =>
-  svg.replace("<svg ", `<svg x="${x}" y="${y}" width="${s}" height="${s}" `);
-
-const trunc = (s: string, n: number) =>
-  s.length > n ? `${s.slice(0, n - 1)}…` : s;
-
 const fmtUp = (s: number) =>
   s >= 3600
     ? `${Math.floor(s / 3600)}h${String(Math.floor((s % 3600) / 60)).padStart(2, "0")}`
     : s >= 60
       ? `${Math.floor(s / 60)}m${String(Math.floor(s % 60)).padStart(2, "0")}`
       : `${Math.floor(s)}s`;
-
-type Pt = [number, number];
 
 export interface MapDeps {
   /** Clé connKey de la connexion liée — "" tant que rien n'est bindé. */
@@ -113,6 +114,12 @@ export class MapView {
   /** Groupes repliés (clic sur le cadre/label) — état mémoire, survit
    *  au re-rendu par poll tant que la vue est ouverte. */
   private collapsed = new Set<string>();
+  /** La légende a été repliée/dépliée à la main — ne plus appliquer le
+   *  défaut « repliée sur étroit » aux ouvertures suivantes. */
+  private legendTouched = false;
+  /** Demi-tail du graphe en unités SVG (posée par render) — viewBox
+   *  recalculé par applyViewBox à chaque ouverture/resize. */
+  private graphM = 0;
 
   bind(d: MapDeps) {
     this.deps = d;
@@ -141,6 +148,8 @@ export class MapView {
     view.focus({ preventScroll: true });
     nav.push("map");
     this.deps.onToggle(true);
+    this.applyLegendDefault();
+    this.applyViewBox(); // viewBox à l'échelle actuelle dès la 1re frame
     void this.load();
     this.timer = setInterval(() => void this.load(), 3000);
   }
@@ -169,6 +178,31 @@ export class MapView {
   toggle() {
     if (this.isOpen()) this.close();
     else this.open();
+  }
+
+  /** Légende : repliée par défaut sur Android et quand la carte est
+   *  trop étroite pour qu'elle ne recouvre pas le graphe (m-11/c-10) —
+   *  un appui sur le chevron la déplie. */
+  private applyLegendDefault() {
+    const leg = $("map-legend");
+    if (this.legendTouched) return;
+    const narrow = isAndroid() || $("map-body").clientWidth < 950;
+    leg.classList.toggle("map-leg-min", narrow);
+  }
+
+  /** viewBox selon la place disponible dans #map-body — voir render.
+   *  Rejoué au resize pour que l'échelle suive la fenêtre (rotation
+   *  Android, redimensionnement) sans attendre un tick de données. */
+  private applyViewBox() {
+    const M = this.graphM;
+    if (!M) return;
+    const body = $("map-body");
+    const minDim = Math.min(body.clientWidth, body.clientHeight) || 2 * M;
+    let D = Math.max(M, minDim / 2.4); // échelle max ≈ 1.2
+    if (minDim / (2 * M) < 0.9)
+      // Trop petit pour tout montrer lisiblement → zoom avant, pan.
+      D = Math.min(D, Math.max(minDim / 1.8, M * 0.5));
+    $("map-svg").setAttribute("viewBox", `${-D} ${-D} ${2 * D} ${2 * D}`);
   }
 
   // --- Données -----------------------------------------------------------
@@ -429,183 +463,53 @@ export class MapView {
       cur += s;
     }
 
+    // Demi-tail du graphe en unités SVG : portée max des nœuds + marge
+    // pour les libellés sous les nœuds, les hulls de groupe et les
+    // bombés d'arêtes. Les libellés décalés sont CONTRAINTS dans cette
+    // borne (placement des sessions + glissement des libellés de
+    // groupe) — le viewBox contient donc tout ce qui est affiché.
+    const bound = RC + dmax * STEP + R_SESS + 58;
+
     // --- Zones de groupe (champ `group` des sessions) ----------------
-    // Cadre labellé = hull convexe paddé autour des membres placés :
-    // les racines portant le même groupe sont adjacentes (ordre ci-
-    // dessus) → la zone reste compacte ; un groupe couvrant plusieurs
-    // arbres les englobe où qu'ils tombent. Sessions sans groupe : pas
-    // de cadre (zone à part par exclusion). Clic sur le cadre ou le
-    // label → repli en chip « nom · N » (les nœuds et arêtes des
-    // membres sont masqués, l'espace angulaire reste réservé → pas de
-    // saut de layout au repli).
-    const GRP_PAD = 34; // R_SESS + label en dessous du nœud
-    const byGrp = new Map<string, Pt[]>();
-    const sessGrp = new Map<string, string>(); // session id → groupe
-    for (const s of sess) {
-      if (!s.group) continue;
-      const sp = pos.get(`s:${s.id}`);
-      if (!sp) continue;
-      sessGrp.set(s.id, s.group);
-      const a = byGrp.get(s.group) ?? [];
-      a.push(sp);
-      byGrp.set(s.group, a);
-    }
-    const centroid = (pts: Pt[]): Pt => {
-      let x = 0;
-      let y = 0;
-      for (const p of pts) {
-        x += p[0];
-        y += p[1];
-      }
-      return [x / pts.length, y / pts.length];
-    };
-    // Monotone chain — hull convexe des positions (≥3 points).
-    const hull = (pts: Pt[]): Pt[] => {
-      const p = [...pts].sort((a, b) => a[0] - b[0] || a[1] - b[1]);
-      const cross = (o: Pt, a: Pt, b: Pt) =>
-        (a[0] - o[0]) * (b[1] - o[1]) - (a[1] - o[1]) * (b[0] - o[0]);
-      const scan = (arr: Pt[]): Pt[] => {
-        const h: Pt[] = [];
-        for (const pt of arr) {
-          while (
-            h.length >= 2 &&
-            cross(h[h.length - 2], h[h.length - 1], pt) <= 0
-          )
-            h.pop();
-          h.push(pt);
-        }
-        return h;
-      };
-      const lo = scan(p);
-      const hi = scan([...p].reverse());
-      lo.pop();
-      hi.pop();
-      return [...lo, ...hi];
-    };
-    // Padding approché : chaque sommet est repoussé radialement depuis
-    // le centroïde — suffisant pour un cadre visuel (pas un offset).
-    const padded = (h: Pt[], c: Pt, pad: number): Pt[] =>
-      h.map(([x, y]) => {
-        const dx = x - c[0];
-        const dy = y - c[1];
-        const d = Math.hypot(dx, dy) || 1;
-        return [x + (dx / d) * pad, y + (dy / d) * pad];
+    // Cadres + libellés + chips de repli — voir map-groups.ts. Les
+    // obstacles de placement (nœuds, chips, libellés de groupes)
+    // sont remplis en passant : le placement des libellés de sessions
+    // ci-dessous les consomme.
+    const obstacles: Box[] = [];
+    // Démon + chips programmes = obstacles (les nœuds sessions sont
+    // ajoutés par groupZones, qui connaît les groupes repliés).
+    obstacles.push({
+      x: -R_DAEMON - 8,
+      y: -R_DAEMON - 8,
+      w: 2 * (R_DAEMON + 8),
+      h: 2 * (R_DAEMON + 8),
+    });
+    for (const c of cs) {
+      const cp = pos.get(`c:${c.name}`)!;
+      const w = chipW.get(c.name)!;
+      obstacles.push({
+        x: cp[0] - w / 2 - 6,
+        y: cp[1] - CHIP_H / 2 - 6,
+        w: w + 12,
+        h: CHIP_H + 12,
       });
-    const groups: string[] = [];
-    // Chips des groupes repliés — rendues dans la couche `nodes` (au-
-    // dessus des nœuds, contrairement aux cadres qui restent dessous).
-    const grpChips: string[] = [];
-    const hiddenIds = new Set<string>();
-    // Position de la chip de chaque groupe replié — les arêtes « spawned »
-    // vers un parent masqué en partent (au lieu du point fantôme).
-    const grpChipPos = new Map<string, Pt>();
-    // Cadre capsule commun : 2 membres, ou hull dégénéré (≥3 membres
-    // colinéaires — chaîne spawned_by linéaire = même angle, rayons
-    // croissants → hull réduit à ses 2 extrémités).
-    const capsule = (x1: number, y1: number, x2: number, y2: number, svg: string) =>
-      `<line class="grp-caps" x1="${x1.toFixed(1)}" y1="${y1.toFixed(1)}" ` +
-      `x2="${x2.toFixed(1)}" y2="${y2.toFixed(1)}" stroke-width="${2 * GRP_PAD}"/>` +
-      `<text class="grp-label" x="${((x1 + x2) / 2).toFixed(1)}" ` +
-      `y="${(Math.min(y1, y2) - GRP_PAD - 7).toFixed(1)}">${svg}</text>`;
-    for (const [g, pts] of [...byGrp].sort((a, b) =>
-      a[0].localeCompare(b[0]),
-    )) {
-      const [cx, cy] = centroid(pts);
-      if (this.collapsed.has(g)) {
-        for (const s of sess)
-          if (s.group === g) hiddenIds.add(s.id);
-        grpChipPos.set(g, [cx, cy]);
-        const w = Math.max(86, trunc(g, 16).length * 7.2 + 66);
-        grpChips.push(
-          `<g class="n n-grp" transform="translate(${cx.toFixed(1)} ${cy.toFixed(1)})" ` +
-            `data-group="${q(esc(g))}" role="button" tabindex="0">` +
-            `<title>${esc(pts.length === 1 ? t("map_grp_expand_1") : t("map_grp_expand", { n: String(pts.length) }))}</title>` +
-            `<rect class="nc" x="${(-w / 2).toFixed(1)}" y="${-CHIP_H / 2}" ` +
-            `width="${w.toFixed(1)}" height="${CHIP_H}" rx="9"/>` +
-            nest(icon("folder"), -w / 2 + 7, -8, 16) +
-            `<text class="nt" x="${(-w / 2 + 28).toFixed(1)}" y="4.5">` +
-            `${esc(trunc(g, 16))} · ${pts.length}</text></g>`,
-        );
-        continue;
-      }
-      const lbl = esc(trunc(g, 20));
-      const head = `<g class="grp" data-group="${q(esc(g))}" role="button" tabindex="0">` +
-        `<title>${esc(t("map_grp_collapse"))}</title>`;
-      if (pts.length === 1) {
-        // Membre unique : cadre circulaire autour du nœud.
-        const [x, y] = pts[0];
-        groups.push(
-          `${head}<circle class="grp-hull" cx="${x.toFixed(1)}" cy="${y.toFixed(1)}" r="${GRP_PAD}"/>` +
-            `<text class="grp-label" x="${x.toFixed(1)}" y="${(y - GRP_PAD - 7).toFixed(1)}">${lbl}</text></g>`,
-        );
-      } else {
-        const h = padded(hull(pts), [cx, cy], GRP_PAD);
-        if (h.length < 3) {
-          const [[x1, y1], [x2, y2]] = h;
-          // Tous les membres confondus → ligne nulle = rien de rendu :
-          // fallback cercle, même gabarit que le membre unique.
-          groups.push(
-            `${head}${x1 === x2 && y1 === y2
-              ? `<circle class="grp-hull" cx="${x1.toFixed(1)}" cy="${y1.toFixed(1)}" ` +
-                `r="${GRP_PAD}"/><text class="grp-label" x="${x1.toFixed(1)}" ` +
-                `y="${(y1 - GRP_PAD - 7).toFixed(1)}">${lbl}</text>`
-              : capsule(x1, y1, x2, y2, lbl)}</g>`,
-          );
-        } else {
-          // Cadre ovoïde : ellipse orientée sur l'axe principal de la
-          // covariance 2×2 des positions (direction propre de λmax —
-          // atan2(0,0)=0 → cas isotrope : axe arbitraire). Demi-axes =
-          // étendue projetée + GRP_PAD, puis scale uniforme jusqu'à
-          // containment de tous les membres (un fit naïf peut exclure
-          // un point excentrique).
-          let sxx = 0;
-          let sxy = 0;
-          let syy = 0;
-          for (const [x, y] of pts) {
-            const dx = x - cx;
-            const dy = y - cy;
-            sxx += dx * dx;
-            sxy += dx * dy;
-            syy += dy * dy;
-          }
-          const tr = (sxx + syy) / 2;
-          const rt = Math.sqrt(Math.max(0, tr * tr - (sxx * syy - sxy * sxy)));
-          const th = Math.atan2(tr + rt - sxx, sxy);
-          const ca = Math.cos(th);
-          const sa = Math.sin(th);
-          const prj: Pt[] = pts.map(([x, y]) => {
-            const dx = x - cx;
-            const dy = y - cy;
-            return [dx * ca + dy * sa, -dx * sa + dy * ca];
-          });
-          let ea = GRP_PAD;
-          let eb = GRP_PAD;
-          for (const [u, v] of prj) {
-            ea = Math.max(ea, Math.abs(u) + GRP_PAD);
-            eb = Math.max(eb, Math.abs(v) + GRP_PAD);
-          }
-          let k = 0;
-          for (const [u, v] of prj)
-            k = Math.max(k, (u * u) / (ea * ea) + (v * v) / (eb * eb));
-          if (k > 1) {
-            const f = Math.sqrt(k) + 1e-3;
-            ea *= f;
-            eb *= f;
-          }
-          // Label en haut de la bounding box de l'ellipse orientée :
-          // demi-hauteur = √((a·sinθ)² + (b·cosθ)²).
-          const hb = Math.hypot(ea * sa, eb * ca);
-          const deg = (th * 180) / Math.PI;
-          groups.push(
-            `${head}<ellipse class="grp-hull" cx="${cx.toFixed(1)}" ` +
-              `cy="${cy.toFixed(1)}" rx="${ea.toFixed(1)}" ry="${eb.toFixed(1)}" ` +
-              `transform="rotate(${deg.toFixed(1)} ${cx.toFixed(1)} ${cy.toFixed(1)})"/>` +
-              `<text class="grp-label" x="${cx.toFixed(1)}" ` +
-              `y="${(cy - hb - 7).toFixed(1)}">${lbl}</text></g>`,
-          );
-        }
-      }
     }
+    const {
+      groups,
+      top,
+      grpChips,
+      hiddenIds,
+      grpChipPos,
+      sessGrp,
+    } = groupZones({
+      sess,
+      pos,
+      collapsed: this.collapsed,
+      chipH: CHIP_H,
+      sessR: R_SESS,
+      bound,
+      obstacles,
+    });
 
     // --- Arêtes ---
     // daemon→programme : « supervises » (kind process, cycle de vie géré)
@@ -674,9 +578,19 @@ export class MapView {
       const k = c.kind in KIND_ICON ? c.kind : "tool";
       const w = chipW.get(c.name)!;
       const label = trunc(c.name, 17);
+      // État localisé (comp_st_*) plutôt que la valeur brute du
+      // proto — info-bulle identique au panneau Composants. Un état
+      // absent ou inconnu (compCls replie sur « stopped » pour la
+      // classe) n'est PAS traduit comme un état réel : on montre la
+      // valeur brute, ou « ? » si le démon n'en fournit pas.
+      const rawSt = c.status?.state;
+      const stLabel =
+        rawSt && COMP_STATES.has(rawSt)
+          ? t(`comp_st_${rawSt}` as Key)
+          : (rawSt ?? "?");
       const tip = [
         c.name,
-        `${c.kind} · ${c.status?.state ?? "?"}`,
+        `${c.kind} · ${stLabel}`,
         c.status?.version ?? "",
         c.status?.version_outdated
           ? `⚠ ${t("comp_outdated", { v: c.status.version_min ?? "?" })}`
@@ -703,36 +617,155 @@ export class MapView {
       // même filtre que l'onglet Repos.
       if (p.session && p.pr && p.status !== "merged" && p.status !== "closed")
         prOf.set(p.session, p.pr);
+
+    // --- Placement des libellés de sessions -------------------------
+    // Sous un graphe dense les libellés (2 lignes sous le nœud)
+    // chevauchaient nœuds et entre eux (M-6/m-10) : on mesure le texte
+    // réel et on glisse chaque libellé vers la première position libre
+    // — sous le nœud, puis décalages latéraux, puis au-dessus — avec
+    // un leader quand il quitte sa place nominale. Ordre déterministe
+    // = ordre de rendu des sessions.
+    const LABEL_H = 30; // titre 12px + sous-titre 10px + interligne
+    const LABEL_CY = R_SESS + 16; // centre de la boîte sous le nœud
+    // Candidats = centre de la boîte relatif au nœud, triés par
+    // distance à la place nominale (sous le nœud).
+    const CAND = [0, 40, -40, 80, -80, 120, -120, 160, -160, 200, -200]
+      .flatMap((dx) => [LABEL_CY, -R_SESS - 17].map((dy) => ({ dx, dy })))
+      .sort(
+        (a, b) =>
+          Math.hypot(a.dx, a.dy - LABEL_CY) - Math.hypot(b.dx, b.dy - LABEL_CY),
+      );
+    interface Placed {
+      dx: number;
+      dy: number;
+      w: number;
+      h: number;
+    }
+    // La boîte doit rester dans `PB` — borne de placement élargie :
+    // le viewBox (`ext` ci-dessous) s'adapte ensuite aux libellés
+    // réellement posés, donc un libellé peut déborder de `bound`
+    // (portée des nœuds) sans jamais être rogné. Sans cette marge,
+    // un nœud de bord n'avait aucune position libre et le repli
+    // chevauchait son voisin.
+    const PB = bound + 160;
+    const B = PB - 6;
+    const inside = (b: Box) =>
+      Math.abs(b.x) <= B &&
+      Math.abs(b.x + b.w) <= B &&
+      Math.abs(b.y) <= B &&
+      Math.abs(b.y + b.h) <= B;
+    const placed = new Map<string, Placed>();
+    // Étendue réelle du graphe : `bound` couvre nœuds/hulls/arêtes ;
+    // les libellés décalés peuvent aller jusqu'à PB — le viewBox
+    // prend le max pour ne rogner aucun libellé.
+    let ext = bound;
+    for (const s of sess) {
+      const sp = pos.get(`s:${s.id}`);
+      if (!sp || hiddenIds.has(s.id)) continue;
+      const pr = prOf.get(s.id);
+      const title = fitW(sessionDisplayTitle(s), 12, 180);
+      const sub = fitW(s.agent, 10, 150);
+      const w =
+        Math.max(
+          textW(title, 12) + (pr ? textW(`#${pr}`, 10) + 6 : 0),
+          textW(sub, 10),
+        ) + 10;
+      let pick = { dx: 0, dy: LABEL_CY };
+      for (const c of CAND) {
+        const b: Box = {
+          x: sp[0] + c.dx - w / 2,
+          y: sp[1] + c.dy - LABEL_H / 2,
+          w,
+          h: LABEL_H,
+        };
+        if (inside(b) && !rectHit(obstacles, b, 4, s.id)) {
+          pick = c;
+          break;
+        }
+      }
+      const lb = {
+        x: sp[0] + pick.dx - w / 2,
+        y: sp[1] + pick.dy - LABEL_H / 2,
+        w,
+        h: LABEL_H,
+      };
+      ext = Math.max(
+        ext,
+        Math.abs(lb.x),
+        Math.abs(lb.x + lb.w),
+        Math.abs(lb.y),
+        Math.abs(lb.y + lb.h),
+      );
+      placed.set(s.id, { ...pick, w, h: LABEL_H });
+      obstacles.push({
+        x: sp[0] + pick.dx - w / 2,
+        y: sp[1] + pick.dy - LABEL_H / 2,
+        w,
+        h: LABEL_H,
+        owner: s.id,
+      });
+    }
     // Agent = cercle (icône d'état), titre sous le nœud + nom de l'agent
-    // en sous-titre + badge PR éventuel.
+    // en sous-titre + badge PR éventuel. Le libellé est rendu dans un
+    // <g> décalé (placement ci-dessus) ; un leader relie le nœud à la
+    // boîte quand elle n'est plus sous lui.
     for (const s of sess) {
       const sp = pos.get(`s:${s.id}`);
       if (!sp || hiddenIds.has(s.id)) continue; // cycle / groupe replié
       const [x, y] = sp;
       const st = dotCls(s.state, s.last_error);
       const pr = prOf.get(s.id);
-      const via = s.origin ? `\n${t("via")} ${s.origin}` : "";
+      const pl = placed.get(s.id)!;
+      const title = fitW(sessionDisplayTitle(s), 12, 180);
+      const sub = fitW(s.agent, 10, 150);
+      // Leader : du bord du cercle au bord de la boîte de libellé.
+      let lead = "";
+      if (pl.dx !== 0 || pl.dy !== LABEL_CY) {
+        const dl = Math.hypot(pl.dx, pl.dy) || 1;
+        const ux = pl.dx / dl;
+        const uy = pl.dy / dl;
+        const tBox = Math.min(
+          Math.abs(ux) > 1e-6 ? pl.w / 2 / Math.abs(ux) : Infinity,
+          Math.abs(uy) > 1e-6 ? pl.h / 2 / Math.abs(uy) : Infinity,
+        );
+        lead =
+          `<line class="nl-lead" x1="${(ux * (R_SESS + 3)).toFixed(1)}" ` +
+          `y1="${(uy * (R_SESS + 3)).toFixed(1)}" ` +
+          `x2="${(pl.dx - ux * tBox).toFixed(1)}" ` +
+          `y2="${(pl.dy - uy * tBox).toFixed(1)}"/>`;
+      }
       nodes.push(
         `<g class="n n-sess st-${st}" transform="translate(${x.toFixed(1)} ${y.toFixed(1)})" ` +
           `data-session="${q(s.id)}" role="button" tabindex="0">` +
-          `<title>${esc(`${s.title}\n${s.state} · ${s.agent}${via}`)}</title>` +
+          `<title>${esc(`${sessionDisplayTitle(s)}\n${sessionStateLabel(s.state)} · ${s.agent}${s.origin ? `\n${t("via")} ${s.origin}` : ""}`)}</title>` +
           `<circle class="nc" r="${R_SESS}"/>` +
           nest(dotIcon(s.state, s.last_error), -10, -10, 20) +
-          `<text class="nl" y="${R_SESS + 14}">${esc(trunc(s.title, 18))}` +
-          (pr ? ` <tspan class="npr">#${pr}</tspan>` : "") +
-          `</text>` +
-          `<text class="nl nl-sub" y="${R_SESS + 26}">${esc(trunc(s.agent, 14))}</text></g>`,
+          lead +
+          `<g class="nlbl" transform="translate(${pl.dx.toFixed(1)} ` +
+            `${(pl.dy - LABEL_CY).toFixed(1)})">` +
+            `<text class="nl" y="${R_SESS + 14}">${esc(title)}` +
+            (pr ? ` <tspan class="npr">#${pr}</tspan>` : "") +
+            `</text>` +
+            `<text class="nl nl-sub" y="${R_SESS + 26}">${esc(sub)}</text></g></g>`,
       );
     }
     nodes.push(...grpChips);
 
-    const M = Math.ceil(Math.max(RC + dmax * STEP + R_SESS + 58, 220));
+    // viewBox : ni trop zoomé sur grand écran (nœuds et légende
+    // prennent des tailles démesurées — c-10), ni trop petit sur écran
+    // étroit (libellés ~7 px — m-44) : sous le seuil de lisibilité on
+    // croppe et la vue reste pannable/zoomable (map-gestures). Le
+    // calcul vit dans applyViewBox — rejoué au resize (observer dans
+    // init) sans attendre un changement de données. `ext` = max(bound,
+    // libellés décalés) : le viewBox couvre tout ce qui est affiché.
+    this.graphM = Math.max(220, Math.ceil(ext));
+    this.applyViewBox();
     const svg = $("map-svg");
-    svg.setAttribute("viewBox", `${-M} ${-M} ${2 * M} ${2 * M}`);
     svg.innerHTML =
       `<g class="map-groups">${groups.join("")}</g>` +
       `<g class="edges">${edges.join("")}</g>` +
       `<g class="nodes">${nodes.join("")}</g>` +
+      `<g class="map-top">${top.join("")}</g>` +
       (conn
         ? ""
         : `<text class="map-empty" x="0" y="${R_DAEMON + 44}">${esc(t("map_empty"))}</text>`);
@@ -836,12 +869,15 @@ export class MapView {
   init() {
     $("tb-map").onclick = () => this.toggle();
     // Entrée labellée du sélecteur de vues — l'endroit où l'on cherche
-    // les vues ; le drawer Android recouvrirait l'overlay (le fermer).
+    // les vues (barre basse mobile : le diagramme s'ouvre par-dessus).
     $("sv-map").onclick = () => {
-      nav.closeDrawer();
       this.toggle();
     };
     $("map-close").onclick = () => this.close();
+    $("map-leg-toggle").onclick = () => {
+      this.legendTouched = true;
+      $("map-legend").classList.toggle("map-leg-min");
+    };
     // Délégation : les nœuds sont réécrits à chaque poll — un handler par
     // nœud mourrait avec le DOM précédent.
     $("map-svg").addEventListener("click", (e) => {
@@ -864,5 +900,18 @@ export class MapView {
       if (e.key === "Escape" && this.isOpen() && !document.querySelector("dialog[open]"))
         this.close();
     });
+    // viewBox et repli de la légende dépendent de la taille de
+    // #map-body : redimensionnement/rotation → recalcul (le poll de
+    // données ne les recalcule pas, sa signature est inchangée).
+    let rz = 0;
+    new ResizeObserver(() => {
+      window.clearTimeout(rz);
+      rz = window.setTimeout(() => {
+        if (this.isOpen()) {
+          this.applyViewBox();
+          this.applyLegendDefault();
+        }
+      }, 120);
+    }).observe($("map-body"));
   }
 }

@@ -12,12 +12,12 @@ mod proc;
 mod render;
 mod version;
 
+use crate::server::{orch, rq, OrchProbe, RqProbe};
 use anyhow::{Context, Result};
 use proto::{
-    ComponentKind, ComponentSpec, ComponentState, ComponentStatus, ComponentsFile,
-    Healthcheck, RestartPolicy,
+    ComponentKind, ComponentSpec, ComponentState, ComponentStatus, ComponentsFile, Healthcheck,
+    RestartPolicy,
 };
-use crate::server::{orch, OrchProbe};
 use serde_json::{json, Value};
 use std::collections::{BTreeMap, HashMap};
 use std::path::{Path, PathBuf};
@@ -44,14 +44,18 @@ const START_GRACE: std::time::Duration = std::time::Duration::from_secs(60);
 /// `ComponentQuery` : timeout d'une requête déclarée et plafonds de
 /// sortie (stdout tronqué, stderr en queue).
 const QUERY_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(15);
+/// Plafond de stdout récupérable — au-delà, `truncated: true`.
 const QUERY_MAX: usize = 512 * 1024;
-const QUERY_ERR_MAX: usize = 8 * 1024;
+/// Tranche stdout par réponse (~40 Kio brut → ~55 Kio de base64) :
+/// sous `proto::MAX_FRAME_BYTES` avec l'enveloppe et le stderr du
+/// premier chunk (#415). Le client pagine via `offset`/`next_offset`.
+const QUERY_CHUNK: u64 = 40 * 1024;
+const QUERY_ERR_MAX: usize = 4 * 1024;
 
 /// Token de vue plugin (route `/plugin/<name>/` + bootstrap du bridge
 /// postMessage) : TTL court, scopé au composant — éphémère par
 /// construction, jamais persisté ni le `web.token` global.
-pub(crate) const VIEW_TOKEN_TTL: std::time::Duration =
-    std::time::Duration::from_secs(300);
+pub(crate) const VIEW_TOKEN_TTL: std::time::Duration = std::time::Duration::from_secs(300);
 
 /// Une feature interne exposée comme composant : état déduit de la
 /// config/runtime du démon, jamais de cycle de vie.
@@ -63,31 +67,38 @@ struct Internal {
 const INTERNALS: &[Internal] = &[
     Internal {
         name: "mcp-serve",
-        description: "Serveur MCP agent↔agent injecté dans les sessions (a2a)",
+        description: "Agent↔agent MCP server injected into sessions (a2a)",
     },
     Internal {
         name: "prs-registry",
-        description: "Registre PR ↔ session (prs.json, watchers des sorties outil)",
+        description: "PR ↔ session registry (prs.json, tool-output watchers, \
+                      [[forges]] editable hot — GitLab/Gerrit hosts)",
     },
     Internal {
         name: "web-ui",
-        description: "Interface web servie par le démon (bind_http)",
+        description: "Web UI served by the daemon (bind_http)",
     },
     Internal {
         name: "janitor",
-        description: "Maintenance périodique (compaction journaux, purge blobs/sessions)",
+        description: "Periodic maintenance (journal compaction, blob/session purge)",
     },
     Internal {
         name: "backlog-orchestrator",
-        description: "Orchestrateur backlog AgentBacklog — boucle interne \
-                      opt-in (workers, nudges, release orphelins, garde \
-                      release PR ; ex-script Python)",
+        description: "AgentBacklog backlog orchestrator — opt-in internal \
+                      loop (workers, nudges, orphan release, release-PR \
+                      guard; ex-Python script)",
     },
     Internal {
         name: "agents",
-        description: "Profils agents ACP — commande de chaque profil \
-                      [agents.*] éditable (persistée dans config.toml, \
-                      hot-reload)",
+        description: "ACP agent profiles — per-profile [agents.*] command \
+                      editable (persisted in config.toml, hot-reload)",
+    },
+    Internal {
+        name: "review-queue",
+        description: "Generic local review queue — reviewer sessions \
+                      reused per [repo,branch] thread, steer results \
+                      back to the requester, forge-configurable reaper \
+                      (opt-in, [review_queue] section)",
     },
 ];
 
@@ -121,12 +132,28 @@ pub struct Components {
     /// Orchestrateur backlog natif — l'état du composant interne
     /// `backlog-orchestrator` suit sa phase (server/orch.rs).
     orch: Arc<OrchProbe>,
-    /// Ids des profils `[agents.*]` déclarés — alimente les dropdowns
-    /// `*_agent` du schéma orchestrateur.
-    agent_ids: Vec<String>,
+    /// File de revue locale — l'état du composant interne
+    /// `review-queue` suit son activation (server/rq.rs).
+    rq: Arc<RqProbe>,
     /// Profils agents vivants (partagé avec `Daemon.agents`) — alimente
-    /// le schéma/valeurs du composant interne `agents`.
+    /// le schéma/valeurs du composant interne `agents` ET les dropdowns
+    /// `*_agent` du schéma orchestrateur (lus à live : un profil
+    /// `[agents.*]` ajouté à chaud y apparaît sans restart).
     agents: Arc<RwLock<HashMap<String, crate::server::AgentProfile>>>,
+    /// Forges de review vivantes (partagé avec `Daemon.forges`) —
+    /// schéma/valeurs du composant interne `prs-registry` (un `[[forges]]`
+    /// édité à chaud y apparaît sans restart). std::sync::RwLock : les
+    /// lectures sont brefs et la vérif forge (closure sync du
+    /// PrVerifier) a besoin du même verrou.
+    forges: Arc<std::sync::RwLock<crate::forges::ForgeLive>>,
+    /// Caps moissonnées des profils (partagé avec `Daemon.caps`) —
+    /// modèles/modes/config_options annoncés, unis aux listes
+    /// dynamiques des dropdowns orchestrateur.
+    caps: Arc<crate::caps::CapsRegistry>,
+    /// Catalogues modèles sondés `catalogue_cmd` (partagé avec
+    /// `Daemon.catalogues`) — variantes hors annonce ACP dans les
+    /// listes dynamiques orchestrateur.
+    catalogues: Arc<crate::catalogue::CatalogueCache>,
     /// Cache des sondes upstream du catalogue (tag+notes par repo,
     /// TTL ~5 min) — voir catalog.rs. Mutex std : sections courtes
     /// (get/insert), jamais tenue pendant un await.
@@ -135,26 +162,35 @@ pub struct Components {
     /// token → (composant, expiration). Mutex std : sections courtes
     /// (insert/get/retain), jamais tenue pendant un await.
     view_tokens: Mutex<HashMap<String, (String, std::time::Instant)>>,
+    /// Overrides `[catalog.<name>]` de config.toml — appliqués aux
+    /// entrées du catalogue dans `catalog()` et `install()`
+    /// (catalog.rs : repo/homepage + défauts de params).
+    catalog_patches: HashMap<String, crate::server::CatalogPatch>,
 }
 
 impl Components {
     /// Charge components.toml (absent = liste vide), prépare les specs
     /// et le runtime. Ne lance rien — `boot()` traite les orphelins,
     /// démarre les autostarts et la boucle de sondes.
+    #[allow(clippy::too_many_arguments)]
     pub fn open(
         root: &Path,
         bind_tcp: String,
         a2a_enabled: bool,
         web: Arc<RwLock<Option<Value>>>,
         orch: Arc<OrchProbe>,
-        agent_ids: Vec<String>,
+        rq: Arc<RqProbe>,
         agents: Arc<RwLock<HashMap<String, crate::server::AgentProfile>>>,
+        forges: Arc<std::sync::RwLock<crate::forges::ForgeLive>>,
+        caps: Arc<crate::caps::CapsRegistry>,
+        catalogues: Arc<crate::catalogue::CatalogueCache>,
+        catalog_patches: HashMap<String, crate::server::CatalogPatch>,
     ) -> Arc<Self> {
         let dir = root.join("components");
         let specs = match read_specs(&root.join("components.toml")) {
             Ok(s) => s,
             Err(e) => {
-                warn!("components.toml illisible ({e:#}) — aucune spec chargée");
+                warn!("unreadable components.toml ({e:#}) — no spec loaded");
                 Vec::new()
             }
         };
@@ -167,22 +203,52 @@ impl Components {
             // (params/autostart/description) préservés (catalog.rs).
             if let Some(entry) = catalog::entry_named(&spec.name) {
                 catalog::resync(&mut spec, entry);
+            } else if spec
+                .catalog
+                .as_deref()
+                .is_some_and(|c| catalog::entry_named(c).is_none())
+            {
+                // Entrée catalogue disparue du binaire (composant
+                // retiré) : la spec reste un composant ordinaire —
+                // aucun resync, aucun crash — mais l'origine catalogue
+                // est purgée (prochain save() l'efface du toml) et le
+                // warn garde la trace.
+                let cat = spec.catalog.take().unwrap_or_default();
+                warn!(
+                    "component « {} »: catalog entry « {cat} » no longer \
+                     exists — kept as a regular component",
+                    spec.name
+                );
             }
             expand_home_fields(&mut spec);
             if let Err(e) = check_usable(&spec) {
-                warn!("composant « {} » ignoré: {e}", spec.name);
+                warn!("component « {} » skipped: {e}", spec.name);
                 continue;
             }
             // Le backoff plafonne à 60 s — un restart_sec au-delà est
             // ramené à la borne plutôt que silencieusement ignoré.
             if spec.restart_sec > BACKOFF_CAP_SECS {
                 warn!(
-                    "composant « {} »: restart_sec {} > {BACKOFF_CAP_SECS} — ramené à {BACKOFF_CAP_SECS}",
+                    "component « {} »: restart_sec {} > {BACKOFF_CAP_SECS} — clamped to {BACKOFF_CAP_SECS}",
                     spec.name, spec.restart_sec
                 );
                 spec.restart_sec = BACKOFF_CAP_SECS;
             }
             map.insert(spec.name.clone(), spec);
+        }
+        for (name, patch) in &catalog_patches {
+            let Some(entry) = catalog::entry_named(name) else {
+                warn!("[catalog.{name}] ignored — no such catalog entry");
+                continue;
+            };
+            for key in patch.params.keys() {
+                if !entry.params.iter().any(|p| &p.key == key) {
+                    warn!(
+                        "[catalog.{name}] param « {key} » ignored — not \
+                         declared by the catalog entry"
+                    );
+                }
+            }
         }
         Arc::new(Self {
             root: root.to_path_buf(),
@@ -196,10 +262,14 @@ impl Components {
             web,
             down: Arc::new(AtomicBool::new(false)),
             orch,
-            agent_ids,
+            rq,
             agents,
+            forges,
+            caps,
+            catalogues,
             upstream: Mutex::new(HashMap::new()),
             view_tokens: Mutex::new(HashMap::new()),
+            catalog_patches,
         })
     }
 
@@ -207,22 +277,22 @@ impl Components {
     /// `.part` + rename (même pattern que `write_file`), utilisée par
     /// les RPC d'édition (upsert/remove/install).
     pub async fn save(&self) -> Result<()> {
-        let specs: Vec<ComponentSpec> =
-            self.specs.read().await.values().cloned().collect();
+        let specs: Vec<ComponentSpec> = self.specs.read().await.values().cloned().collect();
         let txt = toml::to_string_pretty(&ComponentsFile { components: specs })
-            .context("sérialisation specs")?;
+            .context("serializing specs")?;
         let tmp = self.root.join("components.toml.part");
         let dst = self.root.join("components.toml");
-        tokio::fs::write(&tmp, txt).await.context("écriture .part")?;
-        tokio::fs::rename(&tmp, &dst).await.context("rename atomique")?;
+        tokio::fs::write(&tmp, txt).await.context("writing .part")?;
+        tokio::fs::rename(&tmp, &dst)
+            .await
+            .context("atomic rename")?;
         Ok(())
     }
 
     /// Démarrage : orphelins d'un crash éventuel, autostarts, puis la
     /// boucle de sondes périodiques.
     pub async fn boot(self: &Arc<Self>) {
-        let specs: Vec<ComponentSpec> =
-            self.specs.read().await.values().cloned().collect();
+        let specs: Vec<ComponentSpec> = self.specs.read().await.values().cloned().collect();
         for spec in &specs {
             if spec.kind != ComponentKind::Process {
                 continue;
@@ -230,7 +300,7 @@ impl Components {
             self.reap_orphan(spec).await;
             if spec.autostart {
                 if let Err(e) = self.autostart(spec).await {
-                    warn!("composant « {} »: autostart impossible: {e:#}", spec.name);
+                    warn!("component « {} »: autostart failed: {e:#}", spec.name);
                 }
             }
         }
@@ -252,7 +322,10 @@ impl Components {
             return;
         };
         if proc::is_our_orphan(pid, spec) {
-            info!("composant « {} »: orphelin pid {pid} — arrêt avant respawn", spec.name);
+            info!(
+                "component « {} »: orphan pid {pid} — stopping before respawn",
+                spec.name
+            );
             proc::terminate_pid(pid).await;
         }
         let _ = std::fs::remove_file(&pidfile);
@@ -274,13 +347,17 @@ impl Components {
     // -------------------------------------------------------------------
 
     /// Item `ListComponents` pour une spec (toml) ou un internal.
-    async fn item_of(&self, name: &str) -> Option<Value> {
+    /// `shared` = proto ≥ CLIENT_PROTO_COMPONENTS : factorisation des
+    /// enums dupliqués en `choice_sets` (voir `item_json_opt`).
+    async fn item_of(&self, name: &str, shared: bool, lite: bool) -> Option<Value> {
         if let Some(spec) = self.specs.read().await.get(name).cloned() {
             let st = self.status_of(&spec).await;
-            let mut item = item_json(
+            let mut item = item_json_opt(
                 &render::masked_spec(&spec),
                 &st,
                 "components.toml",
+                shared,
+                lite,
             );
             // Vue plugin effective (spec.view_dir ou convention
             // components/<name>/web/) — le client n'affiche le bouton
@@ -299,9 +376,48 @@ impl Components {
             // Listes modèles/modes/thought_level annoncées par les
             // profils configurés — union sur tous les `*_agent`
             // effectifs (meta.json des sessions) → les dropdowns
-            // couvrent chaque profil routé par rôle.
-            let role_agents = cfg.role_agents();
-            let dyn_ = crate::server::orch_cfg::dyn_choices_multi(&self.root, &role_agents);
+            // couvrent chaque profil routé par rôle. `agent` vide est
+            // résolu pour les listes (premier profil disponible, même
+            // règle qu'au dispatch) — les *valeurs* affichées restent
+            // la config brute (« » = auto, jamais figé).
+            let role_agents: Vec<String> = {
+                let mut eff = cfg.clone();
+                if eff.agent.is_empty() {
+                    let agents = self.agents.read().await;
+                    let mut ids: Vec<&str> = agents.keys().map(String::as_str).collect();
+                    ids.sort_unstable();
+                    eff.agent = ids
+                        .into_iter()
+                        .find(|id| crate::server::misc::profile_available(&agents[*id]))
+                        .unwrap_or("")
+                        .to_string();
+                }
+                eff.role_agents().into_iter().map(str::to_string).collect()
+            };
+            let role_refs: Vec<&str> = role_agents.iter().map(String::as_str).collect();
+            // Sources par profil (caps + extras + catalogue) — les
+            // dropdowns couvrent les modèles annoncés ACP, les
+            // config_options (codex…), les extras statiques du profil
+            // et le catalogue CLI sondé (devin models list), pas
+            // seulement les meta.json des sessions passées.
+            let mut srcs: HashMap<String, crate::server::orch_cfg::DynSrc> = HashMap::new();
+            for a in &role_refs {
+                srcs.insert(
+                    (*a).to_string(),
+                    crate::server::orch_cfg::dyn_src(&self.agents, &self.caps, &self.catalogues, a)
+                        .await,
+                );
+            }
+            let dyn_ = crate::server::orch_cfg::dyn_choices_multi(&self.root, &role_refs, &srcs);
+            // Ids des profils vivants, triés — lus dans la map partagée
+            // (hot-reload des `[agents.*]` inclus) : un profil déclaré
+            // à chaud est proposable dans les dropdowns `*_agent`.
+            let agent_ids = {
+                let agents = self.agents.read().await;
+                let mut v: Vec<String> = agents.keys().cloned().collect();
+                v.sort();
+                v
+            };
             let spec = ComponentSpec {
                 name: name.to_string(),
                 kind: ComponentKind::Internal,
@@ -317,7 +433,7 @@ impl Components {
                 description: Some(i.description.to_string()),
                 queries: HashMap::new(),
                 catalog: None,
-                params_schema: crate::server::orch_cfg::params_schema(&dyn_, &self.agent_ids),
+                params_schema: crate::server::orch_cfg::params_schema(&dyn_, &agent_ids),
                 params: crate::server::orch_cfg::params_values(&cfg),
                 render: None,
                 view_dir: None,
@@ -326,8 +442,14 @@ impl Components {
                 state: self.orch.component_state(),
                 ..Default::default()
             };
-            let mut item = item_json(&spec, &st, "internal");
+            let mut item = item_json_opt(&spec, &st, "internal", shared, lite);
             item["orchestrator"] = self.orch.status_json();
+            // L'instantané orch (assignments, stalled_plans…) est
+            // variable et non borné — re-borne l'item FINAL (#465
+            // revue : il échappait à item_json_opt).
+            if lite {
+                bound_item_final(&mut item);
+            }
             return Some(item);
         }
         if name == crate::server::agents_cfg::COMPONENT_NAME {
@@ -362,7 +484,93 @@ impl Components {
                 state: ComponentState::Running,
                 ..Default::default()
             };
-            return Some(item_json(&spec, &st, "internal"));
+            return Some(item_json_opt(&spec, &st, "internal", shared, lite));
+        }
+        if name == rq::COMPONENT_NAME {
+            // File de revue locale : params_schema/params de la
+            // section `[review_queue]` — le formulaire « Configurer »
+            // envoie `component_set_params` (intercepté → rq_patch,
+            // persiste config.toml + hot-reload). État déduit de
+            // l'activation runtime ; file/threads dans `review_queue`.
+            let i = INTERNALS.iter().find(|i| i.name == name)?;
+            let agent_ids = {
+                let agents = self.agents.read().await;
+                let mut v: Vec<String> = agents.keys().cloned().collect();
+                v.sort();
+                v
+            };
+            let spec = ComponentSpec {
+                name: name.to_string(),
+                kind: ComponentKind::Internal,
+                command: Vec::new(),
+                version_argv: None,
+                min_version: None,
+                env: HashMap::new(),
+                cwd: None,
+                autostart: self.rq.is_enabled(),
+                restart: RestartPolicy::Never,
+                restart_sec: 0,
+                healthcheck: Healthcheck::None,
+                description: Some(i.description.to_string()),
+                queries: HashMap::new(),
+                catalog: None,
+                params_schema: crate::server::rq_cfg::params_schema(&agent_ids),
+                params: crate::server::rq_cfg::params_values(&self.rq.cfg.read().unwrap()),
+                render: None,
+                view_dir: None,
+            };
+            let st = ComponentStatus {
+                state: self.rq.component_state(),
+                ..Default::default()
+            };
+            let mut item = item_json_opt(&spec, &st, "internal", shared, lite);
+            item["review_queue"] = self.rq.status_json();
+            // Même borne finale que `orchestrator` (#465 revue).
+            if lite {
+                bound_item_final(&mut item);
+            }
+            return Some(item);
+        }
+        if name == crate::server::forges_cfg::COMPONENT_NAME {
+            // Forges `[[forges]]` : un param `json` `forges` (tableau
+            // des entrées déclarées) — le formulaire « Configurer »
+            // envoie `component_set_params` (intercepté → forges_cfg,
+            // persiste `[[forges]]` de config.toml + hot-reload du set
+            // — watchers PR, forge_list et pr_sync voient le nouveau
+            // set sans restart).
+            let i = INTERNALS.iter().find(|i| i.name == name)?;
+            let (schema, values) = {
+                let live = self.forges.read().unwrap();
+                (
+                    crate::server::forges_cfg::params_schema(&live),
+                    crate::server::forges_cfg::params_values(&live),
+                )
+            };
+            let spec = ComponentSpec {
+                name: name.to_string(),
+                kind: ComponentKind::Internal,
+                command: Vec::new(),
+                version_argv: None,
+                min_version: None,
+                env: HashMap::new(),
+                cwd: None,
+                autostart: true,
+                restart: RestartPolicy::Never,
+                restart_sec: 0,
+                healthcheck: Healthcheck::None,
+                description: Some(i.description.to_string()),
+                queries: HashMap::new(),
+                catalog: None,
+                params_schema: schema,
+                params: values,
+                render: None,
+                view_dir: None,
+            };
+            let st = ComponentStatus {
+                state: ComponentState::Running,
+                ..Default::default()
+            };
+            return Some(item_json_opt(&spec, &st, "internal", shared, lite));
         }
         if let Some(i) = INTERNALS.iter().find(|i| i.name == name) {
             let running = self.internal_active(name).await;
@@ -394,31 +602,179 @@ impl Components {
                 },
                 ..Default::default()
             };
-            return Some(item_json(&spec, &st, "internal"));
+            return Some(item_json_opt(&spec, &st, "internal", shared, lite));
         }
         None
     }
 
+    /// Item allégé pour `ListComponents` (proto ≥ COMPONENTS) :
+    /// nom/état/métadonnées seulement — `spec` (command, env, params,
+    /// schémas) et les instantanés détaillés passent par
+    /// `ComponentInfo`. `has_params` remplace la détection
+    /// `spec.params_schema` côté client ; `queries` = noms des requêtes
+    /// déclarées (découverte de la file backlog) ; les instantanés
+    /// internes légers (`orchestrator`, `review_queue`) sont conservés.
+    /// Ne construit JAMAIS params_schema : les enums dynamiques
+    /// (modèles/modes annoncés) sont le poste le plus cher — l'item
+    /// orch à lui seul pesait ~70 Ko (#429).
+    async fn summary_of(&self, name: &str) -> Option<Value> {
+        if let Some(spec) = self.specs.read().await.get(name).cloned() {
+            let st = self.status_of(&spec).await;
+            let mut queries: Vec<&str> = spec.queries.keys().map(String::as_str).collect();
+            queries.sort_unstable();
+            let mut item = json!({
+                "name": spec.name,
+                "kind": kind_name(spec.kind),
+                "autostart": spec.autostart,
+                "description": spec.description,
+                "source": "components.toml",
+                "catalog": catalog::entry_named(&spec.name).is_some(),
+                "status": st,
+                "has_params": !spec.params_schema.is_empty(),
+                "queries": queries,
+            });
+            item["view"] = json!(self.plugin_view_dir(&spec).await.is_some());
+            return Some(item);
+        }
+        let i = INTERNALS.iter().find(|i| i.name == name)?;
+        // (state, autostart, has_params, extras) par branche — mêmes
+        // règles qu'item_of, sans instancier de spec.
+        let (state, autostart, has_params, extras) = if name == orch::COMPONENT_NAME {
+            (
+                self.orch.component_state(),
+                self.orch.cfg.read().unwrap().enabled,
+                true,
+                vec![("orchestrator", self.orch.status_json())],
+            )
+        } else if name == crate::server::agents_cfg::COMPONENT_NAME {
+            let agents = self.agents.read().await;
+            (
+                ComponentState::Running,
+                true,
+                !agents.is_empty(),
+                Vec::new(),
+            )
+        } else if name == rq::COMPONENT_NAME {
+            (
+                self.rq.component_state(),
+                self.rq.is_enabled(),
+                true,
+                vec![("review_queue", self.rq.status_json())],
+            )
+        } else if name == crate::server::forges_cfg::COMPONENT_NAME {
+            (ComponentState::Running, true, true, Vec::new())
+        } else {
+            let running = self.internal_active(name).await;
+            (
+                if running {
+                    ComponentState::Running
+                } else {
+                    ComponentState::Stopped
+                },
+                true,
+                false,
+                Vec::new(),
+            )
+        };
+        let st = ComponentStatus {
+            state,
+            ..Default::default()
+        };
+        let mut item = json!({
+            "name": name,
+            "kind": "internal",
+            "autostart": autostart,
+            "description": i.description,
+            "source": "internal",
+            "catalog": false,
+            "status": st,
+            "has_params": has_params,
+            "queries": Vec::<String>::new(),
+        });
+        for (k, v) in extras {
+            item[k] = bound_list_extra(v);
+        }
+        Some(item)
+    }
+
     /// Tous les composants (specs toml + internal), triés par nom.
-    pub async fn list(&self) -> Vec<Value> {
+    /// `lean` = proto ≥ CLIENT_PROTO_COMPONENTS : items sans `spec`
+    /// (nom/état/métadonnées seulement — le détail passe par
+    /// `ComponentInfo`) ; la liste ne peut plus dépasser le cap de
+    /// frame quel que soit le nombre de composants (#429).
+    pub async fn list(&self, lean: bool) -> Vec<Value> {
         let mut names: Vec<String> = self.specs.read().await.keys().cloned().collect();
         names.extend(INTERNALS.iter().map(|i| i.name.to_string()));
         names.sort();
         names.dedup();
         let mut out = Vec::with_capacity(names.len());
         for n in names {
-            if let Some(v) = self.item_of(&n).await {
+            let v = if lean {
+                self.summary_of(&n).await
+            } else {
+                self.item_of(&n, false, false).await
+            };
+            if let Some(v) = v {
                 out.push(v);
             }
         }
         out
     }
 
-    /// Spec + état détaillé (`ComponentInfo`).
-    pub async fn info(&self, name: &str) -> Result<Value> {
-        self.item_of(name)
+    /// Spec + état détaillé (`ComponentInfo`). `shared` : factorisation
+    /// `choice_sets` des enums dupliqués (proto ≥ COMPONENTS).
+    /// `lite` = proto ≥ CLIENT_PROTO_COMPONENTS_LITE : item borné sous
+    /// le cap de frame — les `choice_sets` volumineuses sont
+    /// externalisées (`external`/`key`/`total`, servies par
+    /// `component_choices`) et les longues chaînes tronquées (#465).
+    pub async fn info(&self, name: &str, shared: bool, lite: bool) -> Result<Value> {
+        self.item_of(name, shared, lite)
             .await
-            .with_context(|| format!("composant inconnu: {name}"))
+            .with_context(|| format!("unknown component: {name}"))
+    }
+
+    /// Page des choix d'un param `enum` — résout la spec COMPLÈTE en
+    /// rejouant `item_of` non-lite (factorisation `choice_sets`
+    /// reconstruite, internes inclus) puis pagine `choices`/`choice_labels`
+    /// alignées. Un param dont le jeu est factorisé lit
+    /// `choice_sets[choice_set]` ; sinon ses `choices` inline.
+    /// Sert les `choice_sets` marqués `external` par `component_info`
+    /// proto ≥ CLIENT_PROTO_COMPONENTS_LITE (#465).
+    pub async fn choices_of(
+        &self,
+        name: &str,
+        key: &str,
+        offset: Option<u64>,
+        limit: Option<u32>,
+    ) -> Result<Value> {
+        let item = self
+            .item_of(name, true, false)
+            .await
+            .with_context(|| format!("unknown component: {name}"))?;
+        let schema = item
+            .pointer("/spec/params_schema")
+            .and_then(Value::as_array)
+            .context("component has no params_schema")?;
+        let p = schema
+            .iter()
+            .find(|p| p.get("key").and_then(Value::as_str) == Some(key))
+            .with_context(|| format!("unknown param key: {key}"))?;
+        let (choices, labels) = match p.get("choice_set").and_then(Value::as_str) {
+            Some(id) => {
+                let set = item
+                    .pointer(&format!("/choice_sets/{id}"))
+                    .with_context(|| format!("missing choice_set: {id}"))?;
+                (
+                    set.get("choices").cloned().unwrap_or(Value::Null),
+                    set.get("choice_labels").cloned().unwrap_or(Value::Null),
+                )
+            }
+            None => (
+                p.get("choices").cloned().unwrap_or(Value::Null),
+                p.get("choice_labels").cloned().unwrap_or(Value::Null),
+            ),
+        };
+        Ok(page_str_lists(&choices, &labels, offset, limit))
     }
 
     // -------------------------------------------------------------------
@@ -453,10 +809,10 @@ impl Components {
             .await
             .get(name)
             .cloned()
-            .with_context(|| format!("composant inconnu: {name}"))?;
+            .with_context(|| format!("unknown component: {name}"))?;
         anyhow::ensure!(
             spec.kind == ComponentKind::Process,
-            "« {name} » est kind={} — seul un `process` a un cycle de vie managé",
+            "« {name} » is kind={} — only a `process` has a managed lifecycle",
             kind_name(spec.kind),
         );
         Ok(spec)
@@ -481,7 +837,11 @@ impl Components {
     /// Chemin interne (recette `upsert_spec`, params à venir) — la
     /// garde « spec scellée » des entrées catalogue n'est appliquée
     /// que sur la surface d'édition utilisateur (`upsert_edit`).
-    pub async fn upsert(self: &Arc<Self>, name: &str, spec: ComponentSpec) -> Result<ComponentStatus> {
+    pub async fn upsert(
+        self: &Arc<Self>,
+        name: &str,
+        spec: ComponentSpec,
+    ) -> Result<ComponentStatus> {
         self.upsert_inner(name, spec, false).await
     }
 
@@ -492,18 +852,41 @@ impl Components {
     /// `description` (et demain les params déclarés) relèvent de
     /// l'utilisateur ; tout autre champ modifié est refusé avec la
     /// liste des champs scellés.
-    pub async fn upsert_edit(self: &Arc<Self>, name: &str, spec: ComponentSpec) -> Result<ComponentStatus> {
+    pub async fn upsert_edit(
+        self: &Arc<Self>,
+        name: &str,
+        spec: ComponentSpec,
+    ) -> Result<ComponentStatus> {
         self.upsert_inner(name, spec, true).await
     }
 
-    async fn upsert_inner(self: &Arc<Self>, name: &str, mut spec: ComponentSpec, edit_bound: bool) -> Result<ComponentStatus> {
+    async fn upsert_inner(
+        self: &Arc<Self>,
+        name: &str,
+        mut spec: ComponentSpec,
+        edit_bound: bool,
+    ) -> Result<ComponentStatus> {
         anyhow::ensure!(
             spec.name == name,
-            "spec.name « {} » ≠ name « {name} » — la clé d'édition est le nom déclaré",
+            "spec.name « {} » ≠ name « {name} » — the edit key is the declared name",
             spec.name
         );
         expand_home_fields(&mut spec);
+        // Valeur env masquée par `masked_spec` (« •••••• », #480) =
+        // « inchangée » : restaurée depuis la spec courante avant
+        // comparaison/persist — sinon un round-trip lecture → upsert
+        // graverait le masque ou serait refusé « env scellé ».
+        if let Some(prev) = self.specs.read().await.get(name).cloned() {
+            restore_masked_env(&mut spec, &prev);
+        }
         check_editable(&spec)?;
+        // `choice_set` est de la métadonnée RPC (factorisation des
+        // enums dupliqués, proto ≥ COMPONENTS) — jamais une entrée
+        // persistable : un client qui ré-émet la spec reçue ne doit
+        // pas graver la référence dans components.toml.
+        for p in &mut spec.params_schema {
+            p.choice_set = None;
+        }
         if edit_bound {
             self.check_edit_bound(&mut spec).await?;
         }
@@ -555,7 +938,7 @@ impl Components {
             self.shutdown_proc(name).await?;
         }
         if let Err(e) = self.save().await {
-            warn!("composant « {name} » upsert en mémoire mais save() a échoué — runtime diverge du toml jusqu'au prochain boot: {e:#}");
+            warn!("component « {name} » upserted in memory but save() failed — runtime diverges from toml until next boot: {e:#}");
             return Err(e);
         }
         Ok(self.status_of(&spec).await)
@@ -574,17 +957,17 @@ impl Components {
         let cur = self.specs.read().await.get(&spec.name).cloned();
         let Some(cur) = cur else {
             anyhow::bail!(
-                "« {} » est une entrée du catalogue — installer via \
-                 ComponentInstall ; la spec interne n'est pas éditable",
+                "« {} » is a catalog entry — install via \
+                 ComponentInstall; the internal spec is not editable",
                 spec.name
             );
         };
         let sealed = sealed_fields_changed(spec, &cur);
         anyhow::ensure!(
             sealed.is_empty(),
-            "« {} » : spec interne scellée par le catalogue — champs \
-             refusés : {} (seuls autostart/description et les params \
-             déclarés sont éditables)",
+            "« {} »: internal spec sealed by the catalog — rejected \
+             fields: {} (only autostart/description and declared \
+             params are editable)",
             spec.name,
             sealed.join(", ")
         );
@@ -604,7 +987,7 @@ impl Components {
             .await
             .get(name)
             .cloned()
-            .with_context(|| format!("composant inconnu: {name}"))?;
+            .with_context(|| format!("unknown component: {name}"))?;
         // Retrait de la spec AVANT le cycle de vie : tout start/stop/
         // respawn concurrent échoue alors « composant inconnu »
         // (require_process/spec_of) — pas de process démarré puis
@@ -618,7 +1001,7 @@ impl Components {
         self.observed.write().await.remove(name);
         self.versions.write().await.remove(name);
         if let Err(e) = self.save().await {
-            warn!("composant « {name} » retiré en mémoire mais save() a échoué — il ressuscitera au prochain boot: {e:#}");
+            warn!("component « {name} » removed in memory but save() failed — it will resurrect at next boot: {e:#}");
             return Err(e);
         }
         Ok(())
@@ -642,7 +1025,7 @@ impl Components {
             .await
             .get(name)
             .cloned()
-            .with_context(|| format!("composant inconnu: {name}"))?;
+            .with_context(|| format!("unknown component: {name}"))?;
         // Validation AVANT toute mutation — une valeur fautive ne doit
         // pas corrompre la moitié d'une fusion.
         let mut canon: Vec<(String, String)> = Vec::with_capacity(updates.len());
@@ -652,17 +1035,14 @@ impl Components {
                     if v.is_empty() {
                         canon.push((k.clone(), String::new()));
                     } else {
-                        canon.push((
-                            k.clone(),
-                            render::validate_value(ps, v)?,
-                        ));
+                        canon.push((k.clone(), render::validate_value(ps, v)?));
                     }
                 }
                 None if spec.params_schema.is_empty() => {
                     canon.push((k.clone(), v.clone()));
                 }
                 None => anyhow::bail!(
-                    "paramètre « {k} » non déclaré — connus : {}",
+                    "undeclared parameter « {k} » — known: {}",
                     spec.params_schema
                         .iter()
                         .map(|p| p.key.as_str())
@@ -683,7 +1063,7 @@ impl Components {
             .await
             .insert(name.to_string(), spec.clone());
         if let Err(e) = self.save().await {
-            warn!("composant « {name} » params en mémoire mais save() a échoué: {e:#}");
+            warn!("component « {name} » params set in memory but save() failed: {e:#}");
             return Err(e);
         }
         let rendered = render::render_if_ready(&spec).await?;
@@ -699,7 +1079,7 @@ impl Components {
             match self.restart(name).await {
                 Ok(_) => true,
                 Err(e) => {
-                    warn!("composant « {name} » : restart après set_params en échec: {e:#}");
+                    warn!("component « {name} »: restart after set_params failed: {e:#}");
                     false
                 }
             }
@@ -728,19 +1108,24 @@ impl Components {
             .await
             .get(name)
             .cloned()
-            .with_context(|| format!("composant inconnu: {name}"))?;
+            .with_context(|| format!("unknown component: {name}"))?;
         anyhow::ensure!(
             spec.kind == ComponentKind::Process,
-            "« {name} » (kind={}) n'a pas de log managé",
+            "« {name} » (kind={}) has no managed log",
             kind_name(spec.kind),
         );
-        let limit = limit.unwrap_or(64 * 1024).clamp(1, 256 * 1024);
+        // Tranche brute bornée : ~44 Kio → ~60 Kio de base64, sous le
+        // cap de frame protocole (#415 — l'ancienne borne 256 Kio
+        // produisait des frames de ~350 Kio).
+        let limit = limit.unwrap_or(64 * 1024).clamp(1, 44 * 1024);
         let path = self.dir.join(format!("{}.log", name));
         let data = tokio::fs::read(&path)
             .await
-            .with_context(|| format!("pas de log pour « {name} » ({})", path.display()))?;
+            .with_context(|| format!("no log for « {name} » ({})", path.display()))?;
         let size = data.len() as u64;
-        let offset = offset.unwrap_or_else(|| size.saturating_sub(limit)).min(size);
+        let offset = offset
+            .unwrap_or_else(|| size.saturating_sub(limit))
+            .min(size);
         let end = (offset + limit).min(size);
         let slice = &data[offset as usize..end as usize];
         use base64::Engine;
@@ -752,27 +1137,36 @@ impl Components {
         }))
     }
 
-    /// `ComponentQuery{name, query}` — exécute `spec.queries[query]`
-    /// en argv direct (jamais de shell) : le composant expose ainsi
-    /// des données auditées (file AgentBacklog, stats…) sans ouvrir
-    /// un canal de commande libre au client. Bornes : timeout
-    /// `QUERY_TIMEOUT`, stdout plafonné `QUERY_MAX`, stderr réduit à
-    /// `QUERY_ERR_MAX` (diagnostic, pas un flux). `code` vaut null si
-    /// le process est tué par signal.
-    pub async fn query(&self, name: &str, query: &str) -> Result<Value> {
+    /// `ComponentQuery{name, query, offset?, limit?}` — exécute
+    /// `spec.queries[query]` en argv direct (jamais de shell) : le
+    /// composant expose ainsi des données auditées (file AgentBacklog,
+    /// stats…) sans ouvrir un canal de commande libre au client.
+    /// Bornes : timeout `QUERY_TIMEOUT`, stdout plafonné `QUERY_MAX`,
+    /// stderr réduit à `QUERY_ERR_MAX` (diagnostic, premier chunk
+    /// seulement). La sortie est servie par tranches `QUERY_CHUNK`
+    /// (`offset`/`next_offset`) — une frame NDJSON unique ne dépasse
+    /// jamais `proto::MAX_FRAME_BYTES` (#415). `code` vaut null si le
+    /// process est tué par signal.
+    pub async fn query(
+        &self,
+        name: &str,
+        query: &str,
+        offset: Option<u64>,
+        limit: Option<u64>,
+    ) -> Result<Value> {
         let spec = self
             .specs
             .read()
             .await
             .get(name)
             .cloned()
-            .with_context(|| format!("composant inconnu: {name}"))?;
+            .with_context(|| format!("unknown component: {name}"))?;
         let argv = spec
             .queries
             .get(query)
-            .with_context(|| format!("pas de query « {query} » déclarée pour « {name} »"))?
+            .with_context(|| format!("no query « {query} » declared for « {name} »"))?
             .clone();
-        let argv0 = argv.first().context("query déclarée vide")?;
+        let argv0 = argv.first().context("declared query is empty")?;
         let mut cmd = tokio::process::Command::new(catalog::expand_home(argv0));
         cmd.args(argv[1..].iter().map(|a| catalog::expand_home(a)))
             .envs(&spec.env)
@@ -788,17 +1182,26 @@ impl Components {
         let out = tokio::time::timeout(QUERY_TIMEOUT, cmd.output())
             .await
             .with_context(|| format!("query `{argv0}` : timeout {}s", QUERY_TIMEOUT.as_secs()))?
-            .with_context(|| format!("query `{argv0}` : spawn impossible"))?;
+            .with_context(|| format!("query `{argv0}` : spawn failed"))?;
         let size = out.stdout.len() as u64;
-        let slice = &out.stdout[..(size as usize).min(QUERY_MAX)];
+        // Fenêtre de lecture bornée au chunk protocole (#415) — le
+        // client avance via `next_offset` jusqu'à `size`/`QUERY_MAX`.
+        let readable = (size as usize).min(QUERY_MAX);
+        let off = offset.unwrap_or(0).min(readable as u64) as usize;
+        let lim = limit.unwrap_or(QUERY_CHUNK).clamp(1, QUERY_CHUNK) as usize;
+        let end = (off + lim).min(readable);
         use base64::Engine;
         let mut resp = json!({
             "code": out.status.code(),
-            "data": base64::engine::general_purpose::STANDARD.encode(slice),
+            "data": base64::engine::general_purpose::STANDARD.encode(&out.stdout[off..end]),
+            "offset": off as u64,
             "size": size,
+            "next_offset": (end < readable).then_some(end as u64),
             "truncated": size as usize > QUERY_MAX,
         });
-        if !out.stderr.is_empty() {
+        // stderr = diagnostic de la 1re tranche seulement — il pèse
+        // ~5 Kio de base64 et ne changerait pas entre les chunks.
+        if off == 0 && !out.stderr.is_empty() {
             let tail = &out.stderr[out.stderr.len().saturating_sub(QUERY_ERR_MAX)..];
             resp["stderr"] = json!(base64::engine::general_purpose::STANDARD.encode(tail));
         }
@@ -844,11 +1247,11 @@ impl Components {
         let spec = self
             .spec_of(name)
             .await
-            .with_context(|| format!("composant inconnu: {name}"))?;
+            .with_context(|| format!("unknown component: {name}"))?;
         anyhow::ensure!(
             self.plugin_view_dir(&spec).await.is_some(),
-            "« {name} » n'a pas de vue plugin — déclarer spec.view_dir \
-             ou déposer les assets dans components/{name}/web/"
+            "« {name} » has no plugin view — declare spec.view_dir \
+             or drop assets in components/{name}/web/"
         );
         let token = rand_hex()?;
         let exp = std::time::Instant::now() + VIEW_TOKEN_TTL;
@@ -1017,9 +1420,9 @@ fn read_specs(path: &Path) -> Result<Vec<ComponentSpec>> {
     let txt = match std::fs::read_to_string(path) {
         Ok(t) => t,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
-        Err(e) => return Err(e).context("lecture components.toml"),
+        Err(e) => return Err(e).context("reading components.toml"),
     };
-    let file: ComponentsFile = toml::from_str(&txt).context("components.toml invalide")?;
+    let file: ComponentsFile = toml::from_str(&txt).context("invalid components.toml")?;
     Ok(file.components)
 }
 
@@ -1038,6 +1441,443 @@ fn item_json(spec: &ComponentSpec, st: &ComponentStatus, source: &str) -> Value 
         "spec": spec,
         "status": st,
     })
+}
+
+/// `item_json` + factorisation `choice_sets` (proto ≥ COMPONENTS,
+/// #429) : les enums `choices`/`choice_labels` strictement
+/// identiques portés par ≥2 params sont déplacés dans
+/// `item["choice_sets"]["csN"]` et remplacés par `choice_set` sur le
+/// param — le schéma orchestrateur dupliquait ~12 fois les mêmes
+/// listes de modèles/modes (~50 Ko → ~5 Ko). Le client réinjecte les
+/// listes à la lecture ; les vieux proto gardent la forme à plat.
+fn item_json_opt(
+    spec: &ComponentSpec,
+    st: &ComponentStatus,
+    source: &str,
+    shared: bool,
+    lite: bool,
+) -> Value {
+    if !shared {
+        return item_json(spec, st, source);
+    }
+    let mut s = spec.clone();
+    // `lite` (#465) : TOUT enum est factorisé, pas seulement les
+    // dupliqués — un jeu à usage unique mais volumineux doit pouvoir
+    // être externalisé (`external`/`key` → component_choices), sinon
+    // `params_schema` resterait non borné.
+    let sets = share_spec_choices(&mut s, lite);
+    let mut item = item_json(&s, st, source);
+    if !sets.as_object().is_some_and(|m| m.is_empty()) {
+        item["choice_sets"] = sets;
+    }
+    if lite {
+        bound_component_item(&mut item, &s);
+    }
+    item
+}
+
+/// Remplace les `choices`/`choice_labels` dupliqués (≥2 params à
+/// contenu identique) par des `choice_set` et retourne l'objet
+/// `choice_sets` (vide = rien à factoriser). `all` = proto LITE :
+/// chaque enum non vide est factorisé, même à usage unique — un jeu
+/// volumineux unique doit rester externalisable (#465).
+fn share_spec_choices(spec: &mut ComponentSpec, all: bool) -> Value {
+    let mut counts: HashMap<String, usize> = HashMap::new();
+    for p in &spec.params_schema {
+        if p.choices.is_empty() {
+            continue;
+        }
+        let key = serde_json::to_string(&(&p.choices, &p.choice_labels)).unwrap_or_default();
+        *counts.entry(key).or_default() += 1;
+    }
+    let mut ids: HashMap<String, String> = HashMap::new();
+    let mut sets = serde_json::Map::new();
+    for p in &mut spec.params_schema {
+        if p.choices.is_empty() {
+            continue;
+        }
+        let key = serde_json::to_string(&(&p.choices, &p.choice_labels)).unwrap_or_default();
+        if !all && counts.get(&key).copied().unwrap_or(0) < 2 {
+            continue;
+        }
+        let id = match ids.get(&key) {
+            Some(id) => id.clone(),
+            None => {
+                let id = format!("cs{}", sets.len());
+                let mut set = serde_json::Map::new();
+                set.insert(
+                    "choices".into(),
+                    serde_json::to_value(&p.choices).unwrap_or_default(),
+                );
+                if !p.choice_labels.is_empty() {
+                    set.insert(
+                        "choice_labels".into(),
+                        serde_json::to_value(&p.choice_labels).unwrap_or_default(),
+                    );
+                }
+                sets.insert(id.clone(), Value::Object(set));
+                ids.insert(key, id.clone());
+                id
+            }
+        };
+        p.choice_set = Some(id);
+        p.choices = Vec::new();
+        p.choice_labels = Vec::new();
+    }
+    Value::Object(sets)
+}
+
+// -------------------------------------------------------------------
+// Borne `component_info` proto ≥ CLIENT_PROTO_COMPONENTS_LITE (#465)
+// -------------------------------------------------------------------
+
+/// Budget OCTETS de la réponse `component_info` bornée — même marge
+/// que les pages events/catalogues (~44 Kio, enveloppe incluse sous
+/// `proto::MAX_FRAME_BYTES`).
+const INFO_BUDGET: usize = 44 * 1024;
+/// Un `choice_set` inline au-delà de cette taille est externalisé :
+/// ses choix sont resservis à la demande par `component_choices`.
+const SET_INLINE_BYTES: usize = 4 * 1024;
+
+/// Borne `component_info` par construction (#465) : la factorisation
+/// #429 déduplique mais n'empêche pas la croissance (catalogues
+/// dynamiques de modèles/workspaces, descriptions longues, params
+/// nombreux — 89 Ko observés). Étages :
+/// 1. externalisation des `choice_sets` > `SET_INLINE_BYTES` en
+///    `{external, key, total}` — `key` = clé du param déclarant le
+///    jeu (stable ; `component_choices` le résout) ;
+/// 2. `fit_json_budget` sur le reste (sauf `choice_sets`, dont les
+///    valeurs inline ne doivent jamais être tronquées — une valeur
+///    coupée ne matcherait plus le param) ;
+/// 3. si le budget ne tient toujours pas, TOUS les sets restants
+///    passent en marqueurs externes puis nouvelle tentative ;
+/// 4. dernier recours : `spec` retiré — la fiche garde nom/état et
+///    les marqueurs `external` restent résolubles via
+///    `component_choices` (qui reconstruit la spec complète).
+fn bound_component_item(item: &mut Value, spec: &ComponentSpec) {
+    // set_id → clé du premier param l'utilisant (les sets partagés
+    // ont des listes identiques : n'importe quelle clé résout).
+    let mut set_key: HashMap<String, String> = HashMap::new();
+    for p in &spec.params_schema {
+        if let Some(id) = &p.choice_set {
+            set_key.entry(id.clone()).or_insert_with(|| p.key.clone());
+        }
+    }
+    bound_item_with_set_key(item, &set_key);
+}
+
+/// Instantané interne variable (`orchestrator`, `review_queue`) dans
+/// un item de liste allégé : borné pour que la frame
+/// `list_components` ne saute pas sur un gros ledger — même classe de
+/// trou que `component_info` (#465 revue). La troncature pose
+/// `bounded_degraded` dans l'extra (lecture seule, jamais
+/// round-tripée).
+fn bound_list_extra(v: Value) -> Value {
+    const EXTRA_BUDGET: usize = 24 * 1024;
+    if serde_json::to_string(&v).map(|s| s.len()).unwrap_or(0) <= EXTRA_BUDGET {
+        return v;
+    }
+    match crate::jsonutil::fit_json_budget_ex(&v, EXTRA_BUDGET, &[]) {
+        Some((mut fit, tr)) => {
+            if tr && fit.is_object() {
+                fit["bounded_degraded"] = json!(true);
+            }
+            fit
+        }
+        None => json!({ "bounded_degraded": true }),
+    }
+}
+
+/// Re-borne un item APRÈS insertion d'extras internes (`orchestrator`,
+/// `review_queue` — instantanés variables non couverts par
+/// `item_json_opt`, #465 revue) : même pipeline, `set_key` relu depuis
+/// la spec déjà factorisée dans l'item (`choice_set` + `key` par
+/// param). Idempotent : relancer après le premier passage ne change
+/// rien tant que rien n'a été ajouté.
+fn bound_item_final(item: &mut Value) {
+    let mut set_key: HashMap<String, String> = HashMap::new();
+    if let Some(schema) = item
+        .pointer("/spec/params_schema")
+        .and_then(Value::as_array)
+    {
+        for p in schema {
+            if let (Some(id), Some(k)) = (
+                p.get("choice_set").and_then(Value::as_str),
+                p.get("key").and_then(Value::as_str),
+            ) {
+                set_key
+                    .entry(id.to_string())
+                    .or_insert_with(|| k.to_string());
+            }
+        }
+    }
+    bound_item_with_set_key(item, &set_key);
+}
+
+fn bound_item_with_set_key(item: &mut Value, set_key: &HashMap<String, String>) {
+    // `degraded` = la forme renvoyée n'est plus la spec fidèle —
+    // marquée `bounded_degraded` pour que acctl/l'UI refusent un
+    // round-trip d'édition sur une fiche amputée (#465 revue).
+    let mut degraded = false;
+    externalize_sets(item, set_key, SET_INLINE_BYTES);
+    if let Some((fit, tr)) =
+        crate::jsonutil::fit_json_budget_ex(item, INFO_BUDGET, &["choice_sets"])
+    {
+        degraded |= tr;
+        *item = fit;
+        if degraded {
+            mark_degraded(item);
+        }
+        return;
+    }
+    externalize_sets(item, set_key, 0);
+    if let Some((fit, tr)) =
+        crate::jsonutil::fit_json_budget_ex(item, INFO_BUDGET, &["choice_sets"])
+    {
+        degraded |= tr;
+        *item = fit;
+        if degraded {
+            mark_degraded(item);
+        }
+        return;
+    }
+    // Dernier recours : `spec` retiré — la fiche garde nom/état et
+    // les marqueurs `external` restent résolubles via
+    // `component_choices` (qui reconstruit la spec complète).
+    if let Some(o) = item.as_object_mut() {
+        if o.remove("spec").is_some() {
+            degraded = true;
+        }
+    }
+    match crate::jsonutil::fit_json_budget_ex(item, INFO_BUDGET, &["choice_sets"]) {
+        Some((mut fit, tr)) => {
+            degraded |= tr;
+            if degraded {
+                mark_degraded(&mut fit);
+            }
+            *item = fit;
+        }
+        // Forme terminale volontairement minimale : nom borné,
+        // `status` passé par `bound_status` (config_required est une
+        // liste non bornée — la conserver brute pouvait faire
+        // échouer ce repli, #465 revue), métadonnées courtes +
+        // marqueur.
+        None => {
+            let o = item.as_object().cloned().unwrap_or_default();
+            let mut m = serde_json::Map::new();
+            for k in ["name", "kind", "autostart", "status", "source", "catalog"] {
+                if let Some(v) = o.get(k) {
+                    let v = match (k, v) {
+                        ("name", Value::String(s)) => {
+                            json!(crate::jsonutil::json_budget_truncate(s, 256))
+                        }
+                        ("status", st) => bound_status(st),
+                        (_, v) => v.clone(),
+                    };
+                    m.insert(k.into(), v);
+                }
+            }
+            if let Some(Value::String(d)) = o.get("description") {
+                m.insert(
+                    "description".into(),
+                    json!(crate::jsonutil::json_budget_truncate(d, 512)),
+                );
+            }
+            m.insert("bounded_degraded".into(), json!(true));
+            let mut it = Value::Object(m);
+            // Garantie finale : une structure `status` inattendue ne
+            // doit jamais faire échouer ce dernier recours — on ne
+            // garde alors que nom + état.
+            if serde_json::to_string(&it)
+                .map(|s| s.len())
+                .unwrap_or(usize::MAX)
+                > INFO_BUDGET
+            {
+                let mut m2 = serde_json::Map::new();
+                if let Some(Value::String(n)) = o.get("name") {
+                    m2.insert(
+                        "name".into(),
+                        json!(crate::jsonutil::json_budget_truncate(n, 256)),
+                    );
+                }
+                if let Some(st) = o.get("status") {
+                    m2.insert(
+                        "status".into(),
+                        json!({ "state": st.get("state").cloned().unwrap_or(Value::Null) }),
+                    );
+                }
+                m2.insert("bounded_degraded".into(), json!(true));
+                it = Value::Object(m2);
+            }
+            *item = it;
+        }
+    }
+}
+
+/// Pose `"bounded_degraded": true` sur une fiche dont la forme a été
+/// tronquée/externalisée au-delà du nominal — signal pour les
+/// clients qui réutilisent `spec` (acctl `comp edit`, éditeur UI) :
+/// une spec amputée ne doit jamais être ré-upsertée.
+fn mark_degraded(item: &mut Value) {
+    if let Some(o) = item.as_object_mut() {
+        o.insert("bounded_degraded".into(), json!(true));
+    }
+}
+
+/// `status` borné pour la forme terminale de `component_info` :
+/// `config_required` est la seule liste non bornée (clés de params
+/// required, longueur et nombre libres) — on n'en garde que 32
+/// entrées de ≤128 o + le total, avec marqueur de troncature ; les
+/// autres champs passent par `cap_json_strings` (revue #465).
+fn bound_status(v: &Value) -> Value {
+    let Value::Object(o) = v else {
+        return match v {
+            Value::String(s) => json!(crate::jsonutil::json_budget_truncate(s, 64)),
+            other => other.clone(),
+        };
+    };
+    let mut m = serde_json::Map::new();
+    for (k, x) in o {
+        if k == "config_required" {
+            if let Some(a) = x.as_array() {
+                let kept: Vec<Value> = a
+                    .iter()
+                    .take(32)
+                    .map(|e| match e {
+                        Value::String(s) => {
+                            json!(crate::jsonutil::json_budget_truncate(s, 128))
+                        }
+                        other => other.clone(),
+                    })
+                    .collect();
+                m.insert("config_required".into(), Value::Array(kept));
+                m.insert("config_required_total".into(), json!(a.len()));
+                if a.len() > 32 {
+                    m.insert("config_required_truncated".into(), json!(true));
+                }
+            }
+            continue;
+        }
+        let mut x = x.clone();
+        let mut _tr = false;
+        crate::jsonutil::cap_json_strings(&mut x, 512, &[], &mut _tr);
+        m.insert(k.clone(), x);
+    }
+    Value::Object(m)
+}
+
+/// Remplace les `choice_sets` de plus de `threshold` octets
+/// sérialisés par `{external: true, key, total}` — `threshold` 0
+/// externalise tout (un set non vide dépasse toujours 0 octet). Les
+/// sets déjà externalisés (`{external:true}`) sont sautés : les
+/// retraiter perdrait leur `total` (#465 revue).
+fn externalize_sets(item: &mut Value, set_key: &HashMap<String, String>, threshold: usize) {
+    let Some(sets) = item.get_mut("choice_sets").and_then(Value::as_object_mut) else {
+        return;
+    };
+    for (id, set) in sets.iter_mut() {
+        if set.get("external").and_then(Value::as_bool) == Some(true) {
+            continue;
+        }
+        let size = serde_json::to_string(set).map(|s| s.len()).unwrap_or(0);
+        if size <= threshold {
+            continue;
+        }
+        let total = set
+            .get("choices")
+            .and_then(Value::as_array)
+            .map(|a| a.len() as u64)
+            .unwrap_or(0);
+        let key = set_key.get(id).cloned().unwrap_or_default();
+        *set = json!({ "external": true, "key": key, "total": total });
+    }
+}
+
+/// Pagination d'une paire `choices`/`choice_labels` (tables JSON de
+/// chaînes) — fenêtre `offset`/`limit` ET budget octets, même contrat
+/// que `catalogue::page_catalog` : {choices, choice_labels,
+/// next_offset, total}. Les labels sont paginés alignés (Null quand
+/// le param n'en déclare pas).
+fn page_str_lists(
+    choices: &Value,
+    labels: &Value,
+    offset: Option<u64>,
+    limit: Option<u32>,
+) -> Value {
+    const PAGE_BYTES: usize = 40 * 1024;
+    const DEFAULT_LIMIT: u64 = 500;
+    const MAX_LIMIT: u64 = 5000;
+    let arr = choices.as_array().cloned().unwrap_or_default();
+    let labs = labels.as_array().cloned().unwrap_or_default();
+    let total = arr.len() as u64;
+    let start = offset.unwrap_or(0).min(total) as usize;
+    let maxn = limit
+        .map(|l| l as u64)
+        .unwrap_or(DEFAULT_LIMIT)
+        .clamp(1, MAX_LIMIT);
+    let mut out_c = Vec::new();
+    let mut out_l = Vec::new();
+    let mut bytes = 0usize;
+    let mut end = start;
+    // Une entrée indivisible a été tronquée : le marqueur `truncated`
+    // de la page l'expose — les clients qui réinjectent ces choix
+    // dans une spec (acctl comp edit) refusent le round-trip plutôt
+    // que de persister une valeur amputée (#465 revue).
+    let mut truncated = false;
+    while end < arr.len() && (end - start) < maxn as usize {
+        let sz = str_list_cost(&arr[end]) + labs.get(end).map(str_list_cost).unwrap_or(0) + 8;
+        if end > start && bytes + sz > PAGE_BYTES {
+            break;
+        }
+        if sz > PAGE_BYTES {
+            // Entrée indivisible > budget : forme dégradée bornée —
+            // la/les chaînes sont tronquées plutôt que de laisser la
+            // frame exploser (revue #465).
+            let mut c = arr[end].clone();
+            shrink_str_value(&mut c, PAGE_BYTES.saturating_sub(64));
+            let mut l = labs.get(end).cloned().unwrap_or(Value::Null);
+            shrink_str_value(&mut l, 4 * 1024);
+            bytes += str_list_cost(&c) + str_list_cost(&l) + 8;
+            out_c.push(c);
+            out_l.push(l);
+            end += 1;
+            truncated = true;
+            continue;
+        }
+        bytes += sz;
+        out_c.push(arr[end].clone());
+        out_l.push(labs.get(end).cloned().unwrap_or(Value::Null));
+        end += 1;
+    }
+    let next = (end < arr.len()).then_some(end as u64);
+    let mut page = json!({
+        "choices": out_c,
+        "choice_labels": out_l,
+        "next_offset": next,
+        "total": total,
+    });
+    if truncated {
+        page["truncated"] = json!(true);
+    }
+    page
+}
+
+/// Coût sérialisé d'une entrée de liste de chaînes — mesure exacte
+/// (échappement JSON inclus) via `json_str_cost` ; les valeurs non
+/// chaîne sont mesurées par leur forme JSON complète.
+fn str_list_cost(v: &Value) -> usize {
+    match v.as_str() {
+        Some(s) => crate::jsonutil::json_str_cost(s),
+        None => serde_json::to_string(v).map(|s| s.len()).unwrap_or(0),
+    }
+}
+
+/// Tronque une `Value::String` à `budget` octets sérialisés (marqueur
+/// '…' inclus) ; les autres formes sont laissées telles quelles.
+fn shrink_str_value(v: &mut Value, budget: usize) {
+    if let Value::String(s) = v {
+        *s = crate::jsonutil::json_budget_truncate(s, budget);
+    }
 }
 
 pub(crate) fn kind_name(k: ComponentKind) -> &'static str {
@@ -1061,6 +1901,30 @@ fn rand_hex() -> Result<String> {
     Ok(b.iter().map(|x| format!("{x:02x}")).collect())
 }
 
+/// Remplace dans `spec.env` les valeurs masquées RPC
+/// (`PARAM_SECRET_MASK`) par celles de la spec courante — une clé
+/// absente de `prev` est retirée (le masque n'est jamais une valeur
+/// voulue). Sans ça, l'upsert d'une spec relue masquerait le secret
+/// ou divergerait du scellé `env`.
+fn restore_masked_env(spec: &mut ComponentSpec, prev: &ComponentSpec) {
+    let masked: Vec<String> = spec
+        .env
+        .iter()
+        .filter(|(_, v)| v.as_str() == proto::PARAM_SECRET_MASK)
+        .map(|(k, _)| k.clone())
+        .collect();
+    for k in masked {
+        match prev.env.get(&k) {
+            Some(v) => {
+                spec.env.insert(k, v.clone());
+            }
+            None => {
+                spec.env.remove(&k);
+            }
+        }
+    }
+}
+
 /// Normalise `~`/`~/…` en tête de champ → HOME du démon, partout où
 /// un chemin peut figurer (command, cwd, valeurs env, argv d'une
 /// sonde `command`). Appliquée au chargement ET à l'upsert : la spec
@@ -1079,16 +1943,10 @@ fn expand_home_fields(spec: &mut ComponentSpec) {
         .map(|(k, v)| (k.clone(), catalog::expand_home_str(v)))
         .collect();
     if let Healthcheck::Command { argv } = &mut spec.healthcheck {
-        *argv = argv
-            .iter()
-            .map(|a| catalog::expand_home_str(a))
-            .collect();
+        *argv = argv.iter().map(|a| catalog::expand_home_str(a)).collect();
     }
     if let Some(argv) = &mut spec.version_argv {
-        *argv = argv
-            .iter()
-            .map(|a| catalog::expand_home_str(a))
-            .collect();
+        *argv = argv.iter().map(|a| catalog::expand_home_str(a)).collect();
     }
     spec.queries = spec
         .queries
@@ -1119,23 +1977,23 @@ fn check_usable(spec: &ComponentSpec) -> Result<()> {
                 .name
                 .chars()
                 .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '-'),
-        "nom invalide « {} » ([a-z0-9-]+ attendu)",
+        "invalid name « {} » (expected [a-z0-9-]+)",
         spec.name
     );
     anyhow::ensure!(
         spec.kind != ComponentKind::Internal,
-        "kind=internal ne se déclare pas dans components.toml"
+        "kind=internal cannot be declared in components.toml"
     );
     anyhow::ensure!(
         !INTERNALS.iter().any(|i| i.name == spec.name),
-        "nom « {} » réservé à un composant interne",
+        "name « {} » reserved for an internal component",
         spec.name
     );
     if matches!(spec.kind, ComponentKind::Process | ComponentKind::Tool) {
         let argv0 = spec
             .command
             .first()
-            .with_context(|| format!("spec `{}` sans commande", kind_name(spec.kind)))?;
+            .with_context(|| format!("spec `{}` without a command", kind_name(spec.kind)))?;
         check_not_supervisor(argv0)?;
     }
     // Même garde sur la sonde `command` — elle tourne toutes les 30 s,
@@ -1149,7 +2007,7 @@ fn check_usable(spec: &ComponentSpec) -> Result<()> {
     if let Some(argv) = &spec.version_argv {
         let argv0 = argv
             .first()
-            .context("version_argv vide — déclarer l'argv de la sonde")?;
+            .context("empty version_argv — declare the probe argv")?;
         check_not_supervisor(argv0)?;
     }
     // Un seuil sans composante numérique ne pourrait jamais être
@@ -1158,11 +2016,11 @@ fn check_usable(spec: &ComponentSpec) -> Result<()> {
     if let Some(min) = &spec.min_version {
         anyhow::ensure!(
             version::nums(min).is_some(),
-            "min_version « {min} » sans composante numérique"
+            "min_version « {min} » has no numeric component"
         );
         anyhow::ensure!(
             version::version_argv(spec).is_some(),
-            "min_version sans sonde de version — déclarer version_argv"
+            "min_version without a version probe — declare version_argv"
         );
     }
     // Schéma de params : clés uniques et bien formées, enum exige ses
@@ -1172,39 +2030,37 @@ fn check_usable(spec: &ComponentSpec) -> Result<()> {
     for p in &spec.params_schema {
         anyhow::ensure!(
             !p.key.is_empty()
-                && p.key
-                    .chars()
-                    .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit()
-                        || matches!(c, '.' | '_' | '-')),
-            "param « {} » invalide ([a-z0-9_.-]+ attendu)",
+                && p.key.chars().all(|c| c.is_ascii_lowercase()
+                    || c.is_ascii_digit()
+                    || matches!(c, '.' | '_' | '-')),
+            "invalid param « {} » (expected [a-z0-9_.-]+)",
             p.key
         );
-        anyhow::ensure!(seen.insert(p.key.as_str()), "param « {} » dupliqué", p.key);
+        anyhow::ensure!(seen.insert(p.key.as_str()), "duplicate param « {} »", p.key);
         if p.kind == proto::ParamKind::Enum {
             anyhow::ensure!(
                 !p.choices.is_empty(),
-                "param « {} » : kind=enum exige `choices`",
+                "param « {} »: kind=enum requires `choices`",
                 p.key
             );
         }
         if let Some(re) = &p.validation {
             regex::Regex::new(re)
-                .with_context(|| format!("param « {} » : validation regex invalide", p.key))?;
+                .with_context(|| format!("param « {} »: invalid validation regex", p.key))?;
         }
         // Un défaut invalide se ferait refuser à chaque set/rendu —
         // valider à l'enregistrement plutôt.
         if let Some(d) = &p.default {
             if !d.is_empty() {
-                render::validate_value(p, d).with_context(|| {
-                    format!("param « {} » : défaut invalide", p.key)
-                })?;
+                render::validate_value(p, d)
+                    .with_context(|| format!("param « {} »: invalid default", p.key))?;
             }
         }
         // `secret` sans défaut : le schéma part en clair dans
         // `component_catalog`/`component_info` — un défaut y fuiterait.
         anyhow::ensure!(
             !(p.secret && p.default.as_deref().is_some_and(|d| !d.is_empty())),
-            "param « {} » : un secret ne déclare pas de défaut",
+            "param « {} »: a secret declares no default",
             p.key
         );
         // `secret` + `json` : le masque « •••••• » n'est pas du JSON —
@@ -1212,7 +2068,7 @@ fn check_usable(spec: &ComponentSpec) -> Result<()> {
         // kind, le combo est refusé tant qu'aucun besoin ne l'exige.
         anyhow::ensure!(
             !(p.secret && p.kind == proto::ParamKind::Json),
-            "param « {} » : secret+json non supporté",
+            "param « {} »: secret+json not supported",
             p.key
         );
     }
@@ -1226,11 +2082,11 @@ fn check_usable(spec: &ComponentSpec) -> Result<()> {
         }
         if let Some(ps) = spec.params_schema.iter().find(|p| &p.key == k) {
             render::validate_value(ps, v)
-                .with_context(|| format!("param « {k} » : valeur invalide"))?;
+                .with_context(|| format!("param « {k} »: invalid value"))?;
         }
     }
     if let Some(d) = &spec.view_dir {
-        anyhow::ensure!(!d.trim().is_empty(), "view_dir vide");
+        anyhow::ensure!(!d.trim().is_empty(), "empty view_dir");
     }
     // Queries déclarées : nom [a-z0-9-]+, argv non vide, argv0 jamais
     // superviseur — `ComponentQuery` les exécute sans audit au runtime.
@@ -1240,9 +2096,9 @@ fn check_usable(spec: &ComponentSpec) -> Result<()> {
                 && qname
                     .chars()
                     .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '-'),
-            "query « {qname} » invalide ([a-z0-9-]+ attendu)"
+            "invalid query « {qname} » (expected [a-z0-9-]+)"
         );
-        anyhow::ensure!(!qargv.is_empty(), "query « {qname} » : argv vide");
+        anyhow::ensure!(!qargv.is_empty(), "query « {qname} »: empty argv");
         check_not_supervisor(&qargv[0])?;
     }
     Ok(())
@@ -1257,8 +2113,11 @@ fn check_not_supervisor(argv0: &str) -> Result<()> {
         .map(|n| n.to_string_lossy().into_owned())
         .unwrap_or_else(|| argv0.to_string());
     anyhow::ensure!(
-        !matches!(base.as_str(), "agentcontrol-daemon" | "supervisord" | "systemctl"),
-        "commande interdite « {argv0} » — un composant ne gère ni le démon ni son superviseur"
+        !matches!(
+            base.as_str(),
+            "agentcontrol-daemon" | "supervisord" | "systemctl"
+        ),
+        "forbidden command « {argv0} » — a component manages neither the daemon nor its supervisor"
     );
     Ok(())
 }
@@ -1271,9 +2130,8 @@ fn check_not_supervisor(argv0: &str) -> Result<()> {
 fn check_editable(spec: &ComponentSpec) -> Result<()> {
     check_usable(spec)?;
     anyhow::ensure!(
-        spec.kind == ComponentKind::Process
-            || !matches!(spec.healthcheck, Healthcheck::Process),
-        "healthcheck kind=process sans pid managé — « {} » est kind={}",
+        spec.kind == ComponentKind::Process || !matches!(spec.healthcheck, Healthcheck::Process),
+        "healthcheck kind=process without a managed pid — « {} » is kind={}",
         spec.name,
         kind_name(spec.kind)
     );
@@ -1345,107 +2203,9 @@ fn preserve_catalog_meta(cur: &ComponentSpec, spec: &mut ComponentSpec) -> Resul
         };
     }
     *spec = serde_json::from_value(Value::Object(std::mem::take(new)))
-        .context("métadonnées catalogue incohérentes avec la spec")?;
+        .context("catalog metadata inconsistent with the spec")?;
     Ok(())
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-
-    fn base_spec() -> ComponentSpec {
-        ComponentSpec {
-            name: "agentreviewer".into(),
-            kind: ComponentKind::Process,
-            command: vec!["agent-reviewer".into(), "--watch".into()],
-            version_argv: Some(vec!["agent-reviewer".into(), "--version".into()]),
-            min_version: Some("0.3".into()),
-            env: HashMap::new(),
-            cwd: None,
-            autostart: false,
-            restart: RestartPolicy::OnFailure,
-            restart_sec: 5,
-            healthcheck: Healthcheck::None,
-            description: Some("desc".into()),
-            queries: HashMap::new(),
-            catalog: Some("agentreviewer".into()),
-            params_schema: Vec::new(),
-            params: HashMap::new(),
-            render: None,
-            view_dir: None,
-        }
-    }
-
-    /// La surface utilisateur ne peut toucher qu'autostart/description
-    /// — toute divergence de champ interne est rapportée scellée.
-    #[test]
-    fn champs_scelles_detectes() {
-        let cur = base_spec();
-        // Champs utilisateurs → jamais rapportés.
-        let mut user = cur.clone();
-        user.autostart = !cur.autostart;
-        user.description = Some("autre".into());
-        assert!(sealed_fields_changed(&user, &cur).is_empty());
-        // Chaque champ interne divergé est listé.
-        let mut cmd = cur.clone();
-        cmd.command = vec!["autre".into()];
-        assert_eq!(sealed_fields_changed(&cmd, &cur), ["command"]);
-        let mut k = cur.clone();
-        k.kind = ComponentKind::External;
-        assert_eq!(sealed_fields_changed(&k, &cur), ["kind"]);
-        let mut hc = cur.clone();
-        hc.healthcheck = Healthcheck::Tcp { addr: "127.0.0.1:1".into() };
-        assert_eq!(sealed_fields_changed(&hc, &cur), ["healthcheck"]);
-        let mut env = cur.clone();
-        env.env.insert("FOO".into(), "bar".into());
-        assert_eq!(sealed_fields_changed(&env, &cur), ["env"]);
-        let mut rs = cur.clone();
-        rs.restart = RestartPolicy::Always;
-        rs.restart_sec = 9;
-        assert_eq!(sealed_fields_changed(&rs, &cur), ["restart", "restart_sec"]);
-        let mut q = cur.clone();
-        q.queries.insert("state".into(), vec!["cat".into()]);
-        assert_eq!(sealed_fields_changed(&q, &cur), ["queries"]);
-        let mut va = cur.clone();
-        va.version_argv = Some(vec!["autre".into()]);
-        assert_eq!(sealed_fields_changed(&va, &cur), ["version_argv"]);
-        let mut mv = cur.clone();
-        mv.min_version = Some("9.9".into());
-        assert_eq!(sealed_fields_changed(&mv, &cur), ["min_version"]);
-        // Spec identique → rien.
-        assert!(sealed_fields_changed(&cur, &cur).is_empty());
-        // preserve_catalog_meta : les métas de la spec entrante (omises
-        // ou forgées) sont recopiées de la courante — ni effacées ni
-        // forgées par un upsert.
-        let mut cur = base_spec();
-        cur.params.insert("repo".into(), "Wameuh/AgentReviewer".into());
-        cur.params_schema.push(proto::ParamSpec {
-            key: "repo".into(),
-            label: "Repo".into(),
-            description: None,
-            required: true,
-            kind: proto::ParamKind::String,
-            default: None,
-            secret: false,
-            validation: None,
-            choices: Vec::new(),
-            choice_labels: Vec::new(),
-            open_enum: false,
-        });
-        cur.render = Some(proto::ConfigRender {
-            path: "~/x.toml".into(),
-            template: "repo={{repo}}".into(),
-        });
-        let mut forged = cur.clone();
-        forged.catalog = Some("autre".into());
-        forged.params.insert("repo".into(), "evil/x".into());
-        forged.render = None;
-        forged.params_schema = Vec::new();
-        preserve_catalog_meta(&cur, &mut forged).unwrap();
-        assert_eq!(forged.catalog.as_deref(), Some("agentreviewer"));
-        assert_eq!(forged.params["repo"], "Wameuh/AgentReviewer");
-        assert!(forged.render.is_some());
-        assert_eq!(forged.params_schema.len(), 1);
-        assert!(sealed_fields_changed(&forged, &cur).is_empty());
-    }
-}
+mod tests;
