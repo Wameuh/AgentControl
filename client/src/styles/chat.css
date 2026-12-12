@@ -1420,6 +1420,17 @@ html.nocv #events > .ev {
 #queue-open .ic { width: 12px; height: 12px; }
 #queue-open .n { font-variant-numeric: tabular-nums; }
 #queue-open.on { border-color: var(--accent); color: var(--accent-ink); }
+/* Puce résumé (panneau ouvert ou mobile) : le 1er message doit être
+   tronqué, sinon sa largeur intrinsèque déborde #queue-bar — hors
+   Android le bouton reste flex:none et ne se compresse pas (revue
+   #561). */
+#queue-open.q-chip {
+  flex: 0 1 auto; max-width: 100%; min-width: 0; overflow: hidden;
+}
+#queue-open.q-chip .q-ex {
+  min-width: 0; overflow: hidden; text-overflow: ellipsis;
+  white-space: nowrap;
+}
 .q-item {
   display: flex; align-items: center; gap: 5px; max-width: 340px;
   /* min-width:auto (min-content) : la chip ne se comprime pas sous ses
