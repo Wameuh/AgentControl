@@ -1728,7 +1728,7 @@ async fn wait_user_message(dir: &Path, text: &str, steer: bool) -> bool {
 /// user) : la remise effective a eu lieu, le RPC steer est en vol.
 async fn wait_journal_kind(dir: &Path, kind: &'static str) -> bool {
     for _ in 0..200 {
-        if journal_kinds(dir).iter().any(|k| *k == kind) {
+        if journal_kinds(dir).contains(&kind) {
             return true;
         }
         tokio::time::sleep(std::time::Duration::from_millis(20)).await;
