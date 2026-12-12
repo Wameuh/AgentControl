@@ -1644,7 +1644,10 @@ async fn error_series_at_preserved() {
     assert_eq!(le2.count, 1);
     assert_ne!(le2.at, at1);
     // Trace effacée (succès/clear) → la prochaine erreur repart à zéro.
+    // now_iso est à la milliseconde : dormir pour garantir un `at`
+    // distinct (assert_ne serait flaky sinon).
     s.clear_last_error();
+    tokio::time::sleep(std::time::Duration::from_millis(2)).await;
     s.hold_error("rate_limit", "429");
     assert_ne!(s.meta_snapshot().last_error.unwrap().at, le2.at);
     let _ = std::fs::remove_dir_all(&dir);
