@@ -741,7 +741,10 @@ export class ConnView {
       // tourne qu'au boot — un <li> créé après resterait vide.
       const act = (cls: string, ic: Parameters<typeof icon>[0],
         label: string, title: string) =>
-        `<button type="button" class="${cls}" title="${q(esc(title))}">` +
+        `<button type="button" class="${cls}" title="${q(esc(title))}"` +
+        // aria-label : le libellé .cv-bl passe en icône seule sous
+        // 620 px — le nom accessible doit survivre (revue #563).
+        ` aria-label="${q(esc(label))}">` +
         `${icon(ic)}<span class="cv-bl">${esc(label)}</span></button>`;
       li.innerHTML =
         `${dot}<span class="cv-name">${esc(c.kind)} ${esc(c.host ?? c.addr ?? c.path ?? "local")}</span>` +

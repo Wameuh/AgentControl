@@ -63,6 +63,10 @@ interface Tail {
   /** Échecs consécutifs de fetch — sans lui un flux jamais chargé
    *  affichait « … » indéfiniment (revue galerie m-27). */
   failed: number;
+  /** Texte du placeholder actuellement affiché ("" = lignes rendues,
+   *  null = pas encore rendu) — évite de reconstruire le <pre> à
+   *  chaque poll en échec sans changement visible (revue #563). */
+  note: string | null;
 }
 
 const freshTail = (): Tail => ({
@@ -72,6 +76,7 @@ const freshTail = (): Tail => ({
   rendered: 0,
   loaded: false,
   failed: 0,
+  note: null,
 });
 
 export class LogsPanel {
@@ -352,7 +357,7 @@ export class LogsPanel {
     } catch (e) {
       logUi("debug", `log_read client: ${e}`);
       st.failed += 1;
-      if (this.tails[this.tab] === st) this.renderAll();
+      this.renderNote(st);
     }
   }
 
@@ -367,7 +372,7 @@ export class LogsPanel {
       // Le flux est marqué en échec pour que le <pre> dise
       // « indisponible » plutôt que « … » sans fin (m-27).
       st.failed = 1;
-      if (this.tails[this.tab] === st) this.renderAll();
+      this.renderNote(st);
       return;
     }
     try {
@@ -393,8 +398,18 @@ export class LogsPanel {
     } catch (e) {
       logUi("debug", `daemon_log_tail ${conn}: ${e}`);
       st.failed += 1;
-      if (this.tails[this.tab] === st) this.renderAll();
+      this.renderNote(st);
     }
+  }
+
+  /** Re-rendu après un échec de fetch : seulement si le placeholder
+   *  affiché doit changer (« … »/« vide » → « indisponible ») — pas de
+   *  rebuild du <pre> à chaque poll quand des lignes sont visibles ou
+   *  que l'état est déjà « indisponible » (revue #563). */
+  private renderNote(st: Tail) {
+    if (this.tails[this.tab] !== st) return;
+    const unavail = t("logs_unavailable");
+    if (st.note !== "" && st.note !== unavail) this.renderAll();
   }
 
   /** Ajoute les lignes complètes de `data` au flux de l'onglet puis
@@ -451,13 +466,14 @@ export class LogsPanel {
       if (logRank(logLineLevel(line) ?? "info") < min) continue;
       rows.push(this.lineHtml(line));
     }
-    pre.innerHTML = rows.length
-      ? rows.join("\n")
-      : `<span class="ll ll-meta">${esc(
-          st.loaded ? t("logs_empty")
-          : st.failed ? t("logs_unavailable")
-          : "…",
-        )}</span>`;
+    // « indisponible » passe AVANT « vide » : loaded est sticky après
+    // le premier fetch — si la source devient illisible ensuite, il
+    // faut le dire (revue #563).
+    const note = st.failed ? t("logs_unavailable")
+      : st.loaded ? t("logs_empty")
+      : "…";
+    st.note = rows.length ? "" : note;
+    pre.innerHTML = rows.length ? rows.join("\n") : `<span class="ll ll-meta">${esc(note)}</span>`;
     st.rendered = st.lines.length;
     if (atBottom) pre.scrollTop = pre.scrollHeight;
   }
@@ -480,7 +496,10 @@ export class LogsPanel {
       frag.appendChild(span);
       frag.appendChild(document.createTextNode("\n"));
     }
-    if (frag.childNodes.length) pre.appendChild(frag);
+    if (frag.childNodes.length) {
+      pre.appendChild(frag);
+      st.note = ""; // le placeholder disparaît avec les lignes
+    }
     if (atBottom) pre.scrollTop = pre.scrollHeight;
   }
 

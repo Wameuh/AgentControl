@@ -1754,6 +1754,14 @@ body.android .ev.pinned .pin-tag { opacity: 1; }
 .cv-btns button.danger:hover, .cv-btns button.armed { color: var(--err); }
 .cv-btns .ic { width: 15px; height: 15px; display: inline-block; vertical-align: middle; }
 .cv-bl { line-height: 1; }
+/* Fenêtre/mobile étroit : les libellés des actions repassent en
+   icônes seules (title + aria-label conservés) — 5 boutons
+   libellés débordaient de la carte à ~360 px (revue #563) ;
+   cibles portées à 44 px. */
+@media (max-width: 620px) {
+  .cv-bl { display: none; }
+  .cv-btns button { min-width: 44px; min-height: 44px; padding: 6px; }
+}
 
 /* Progression install/update démon inline */
 #cv-progress {
