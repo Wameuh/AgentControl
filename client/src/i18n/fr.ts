@@ -22,6 +22,7 @@ export const fr: Record<Key, string> = {
   web_token_go: "Connexion",
   web_token_err: "token invalide",
   conn_off: "déconnectée — clic pour reconnecter",
+  conn_off_state: "déconnectée",
   new_session: "Nouvel agent", send: "Envoyer", cancel: "Annuler", stop: "Stop",
   resume: "Relancer", fresh_ctx: "Repartir d'un contexte vide", fresh_ctx_title: "Abandonner le contexte natif et repartir sur un contexte vide (journal conservé)", refresh_title: "Recharger l'affichage",
   input_ph: "Message… (Entrée = envoyer, Alt+Entrée = injecter, {mod}+Entrée = forcer, / = cmds)",

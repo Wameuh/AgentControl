@@ -484,6 +484,14 @@ export class BacklogView {
       // params_values est stable et inutile à sérialiser à chaque poll).
       `|${this.orchParams.max_workers}|${this.orchParams.pr_review_max_parallel}` +
       JSON.stringify([...this.orchCtlBusy]) +
+      // Armement des steppers : sans lui dans la signature, le premier
+      // tap n'afficherait jamais l'état « armé » (le rendu sortirait
+      // sur sig inchangée). Le timer est exclu volontairement.
+      JSON.stringify(
+        this.stepArm
+          ? [this.stepArm.param, this.stepArm.delta, this.stepArm.next]
+          : null,
+      ) +
       this.orchErr;
     if (sig === this.lastSig) return;
     this.lastSig = sig;

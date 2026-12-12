@@ -23,6 +23,7 @@ export const es: Record<Key, string> = {
   web_token_go: "Conectar",
   web_token_err: "token inválido",
   conn_off: "desconectado — clic para reconectar",
+  conn_off_state: "desconectado",
   new_session: "Nuevo agente", send: "Enviar", cancel: "Cancelar", stop: "Detener",
   resume: "Relanzar", fresh_ctx: "Reiniciar con contexto vacío", fresh_ctx_title: "Abandonar el contexto nativo y reiniciar con uno nuevo (diario conservado)", refresh_title: "Recargar la vista",
   input_ph: "Mensaje… (Intro = enviar, Alt+Intro = inyectar en el turno, {mod}+Intro = forzar, / = cmds)",

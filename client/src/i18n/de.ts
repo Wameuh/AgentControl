@@ -23,6 +23,7 @@ export const de: Record<Key, string> = {
   web_token_go: "Verbinden",
   web_token_err: "ungültiges Token",
   conn_off: "getrennt — klicken zum Neuverbinden",
+  conn_off_state: "getrennt",
   new_session: "Neuer Agent", send: "Senden", cancel: "Abbrechen", stop: "Stoppen",
   resume: "Neu starten", fresh_ctx: "Mit leerem Kontext neu starten", fresh_ctx_title: "Nativen Kontext aufgeben und mit einem frischen neu starten (Journal bleibt)", refresh_title: "Ansicht neu laden",
   input_ph: "Nachricht… (Eingabe = senden, Alt+Eingabe = mitten im Turn einfügen, {mod}+Eingabe = erzwingen, / = Befehle)",

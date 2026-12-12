@@ -20,6 +20,7 @@ export const en = {
   web_token_go: "Connect",
   web_token_err: "invalid token",
   conn_off: "disconnected — click to reconnect",
+  conn_off_state: "disconnected",
   new_session: "New agent", send: "Send", cancel: "Cancel", stop: "Stop",
   resume: "Restart", fresh_ctx: "Restart on a fresh context", fresh_ctx_title: "Abandon the native context and restart on a fresh one (journal kept)", refresh_title: "Reload the view",
   input_ph: "Message… (Enter = send, Alt+Enter = inject mid-turn, {mod}+Enter = force, / = cmds)",

@@ -39,13 +39,17 @@ function stateOf(k: string): { cls: string; label: string } {
   if (st === "ok") return { cls: "ok", label: t("conn_ok") };
   if (st === "reconnecting")
     return { cls: "warn", label: t("reconnecting") };
-  if (st === "off") return { cls: "off", label: t("conn_off") };
+  // « off » = déconnexion volontaire : libellé neutre (conn_off parle
+  // de clic, or cette ligne d'état n'est pas cliquable).
+  if (st === "off") return { cls: "off", label: t("conn_off_state") };
   return { cls: "bad", label: t("conn_offline") };
 }
 
-/** Bloc « état courant » : une ligne par démon connu — point d'état,
- *  libellé, état et version démon quand annoncée. La première conn liée
- *  est la courante (même convention que la puce #m-conn). */
+/** Bloc « état courant » : une ligne par connexion liée connue par
+ *  cette instance (les démons sauvegardés non liés vivent dans la vue
+ *  « Gérer les connexions ») — point d'état, libellé, état et version
+ *  démon quand annoncée. La première conn liée est la courante (même
+ *  convention que la puce #m-conn). */
 function statusBlock(): HTMLElement {
   const box = document.createElement("div");
   box.className = "cs-status";
