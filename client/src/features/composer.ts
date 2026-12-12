@@ -765,10 +765,11 @@ export class Composer {
    *  n'y est tronqué non plus). */
   private qTrunc: boolean[] = [];
   /** Steers en vol (`steer_pending` de queue_list, #469) : session/
-   *  prompt concurrents tentés non résolus — affichés « injection en
-   *  cours » dans la zone de file, JAMAIS en bulle user (un refus les
-   *  remet en file ; le user_message n'est journalisé qu'à la remise
-   *  établie). Sans actions : l'entrée n'existe pas dans prompt_queue. */
+   *  prompt concurrents pas encore écrits sur stdin — affichés
+   *  « injection en cours » dans la zone de file, JAMAIS en bulle user
+   *  (un refus les remet en file ; le user_message n'est journalisé
+   *  qu'à la remise — l'écriture de la requête, #498). Sans actions :
+   *  l'entrée n'existe pas dans prompt_queue. */
   private qSteers: string[] = [];
   /** Édition inline en cours : index dans la file + texte affiché au
    *  moment de l'ouverture (un écart = entrée déplacée/supprimée
@@ -910,7 +911,8 @@ export class Composer {
     });
     // Steers en vol : chip informatif « injection en cours » — pas
     // d'actions (l'entrée n'est pas dans prompt_queue, ni éditable ni
-    // retirable ; le verdict du RPC la fait basculer file ↔ fil).
+    // retirable ; l'écriture sur stdin la fait basculer file → fil,
+    // un refus la remet en file).
     this.qSteers.forEach((txt) => {
       const d = document.createElement("div");
       d.className = "q-item q-steer q-sum";

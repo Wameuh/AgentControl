@@ -6,7 +6,8 @@ use super::*;
 use anyhow::{bail, Context, Result};
 use proto::EventKind;
 use serde_json::Value;
-use std::sync::atomic::Ordering;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
 
 use crate::acp;
 
@@ -119,6 +120,26 @@ pub(super) fn classify_error(msg: &str) -> &'static str {
         return "model";
     }
     "other"
+}
+
+/// Livraison effective d'un steer : la requête `session/prompt`
+/// concurrent a été écrite sur le stdin de l'agent — la bulle
+/// (`user_message` steer / `peer_message`) est journalisée et
+/// l'entrée `steer_pending` (« injection en cours ») soldée EN PLEIN
+/// TOUR, sans attendre le verdict du RPC qui ne revient qu'en fin de
+/// tour pour un steer accepté (#498). `delivered` est armé à
+/// l'émission : les resolvers s'en servent pour ne pas reproduire la
+/// bulle et pour requeuer en « déjà journalisé » — un refus laisse
+/// la bulle + la sysline `steer_refused`/`steer_requeued`, jamais de
+/// doublon au drain.
+pub(super) struct SteerDelivery {
+    /// Bulle à émettre à la remise — `None` si déjà journalisée
+    /// (pair requeué, prompt de service, src UserJournaled).
+    pub event: Option<EventKind>,
+    /// Texte de l'entrée `steer_pending` à solder (brut, non wrappé).
+    pub flight_text: String,
+    /// Armé quand la bulle est émise.
+    pub delivered: Arc<AtomicBool>,
 }
 
 /// Backoff du retry `rate_limit` : 60 s au premier échec, doublé à
@@ -542,12 +563,15 @@ impl Session {
     /// concurrent pendant le tour — l'agent l'injecte au prochain point
     /// d'arrêt s'il le supporte ; refus → fallback en file.
     /// Le `user_message` est journalisé à l'envoi effectif : au drain
-    /// pour la file, à la remise établie (Ok du session/prompt
-    /// concurrent) pour un steer — un message en file peut être
-    /// édité/retiré et un steer peut être refusé, le chat doit
+    /// pour la file, à la remise (écriture du session/prompt
+    /// concurrent sur stdin) pour un steer — un message en file peut
+    /// être édité/retiré et un steer peut être refusé, le chat doit
     /// montrer la version réellement reçue par l'agent (#469 :
     /// pendant l'attente le texte vit dans `steer_pending`, affiché
-    /// « injection en cours » dans la zone de file, jamais en bulle).
+    /// « injection en cours » dans la zone de file, jamais en bulle ;
+    /// #498 : la bulle steer apparaît à la remise, pas à la fin du
+    /// tour — un refus la laisse accompagnée de la sysline
+    /// `steer_refused` et d'une remise en file « déjà journalisée »).
     /// Retourne dès l'enfilement : la file est à jour pour le client.
     /// Vrai = prompt enfilé sur session endormie — le caller (serveur)
     /// devrait appeler spawn_wake ; consultatif : `waking` n'est armé
@@ -618,13 +642,15 @@ impl Session {
         // timeout (#461). Il tombe dans le chemin normal : en file,
         // livré par le drain en fin de tour avec sysline explicite.
         if steer && !force && !is_compact_cmd(text) && self.busy.load(Ordering::SeqCst) {
-            // Le user_message n'est journalisé qu'à la remise établie
-            // (Ok du session/prompt concurrent) : le RPC peut ne
-            // rendre la main qu'en fin de tour et un refus remet le
-            // message en file — journaliser avant produirait une bulle
-            // user pour un message qui ressert en file (#469). Pendant
-            // l'attente le texte vit dans steer_pending, affiché
-            // « injection en cours » dans la zone de file.
+            // Le user_message n'est journalisé qu'à la remise
+            // (écriture du session/prompt sur stdin, #498) : le RPC
+            // peut ne rendre la main qu'en fin de tour et un refus
+            // remet le message en file — journaliser avant
+            // l'écriture produirait une bulle user pour un message
+            // jamais parti. Pendant l'attente le texte vit dans
+            // steer_pending, affiché « injection en cours » dans la
+            // zone de file ; bulle et retrait du chip partent dans la
+            // même fenêtre (bulle d'abord, queue_changed juste après).
             let me = self.me.clone();
             let text = text.to_string();
             // Génération capturée AVANT le spawn : une tâche schedulée après
@@ -654,24 +680,28 @@ impl Session {
                 // tour d'avant serait mangé comme doublon pendant
                 // toute la durée du RPC (#469 review).
                 s.reset_text_anchor();
-                // Le user_message steer est passé à prompt_rpc : il
-                // est journalisé sur Ok AVANT le flush du texte
-                // accumulé — la bulle précède la réponse du steer dans
-                // le journal (sinon la dédup côté client mangeait un
-                // texte identique au tour précédent, #469 review).
-                let delivered = std::sync::atomic::AtomicBool::new(false);
+                // Le user_message steer est remis à prompt_rpc : il
+                // est journalisé à la REMISE effective — l'écriture de
+                // la requête sur stdin (#498), en plein tour — avant le
+                // flush du texte accumulé (la bulle précède la réponse
+                // du steer dans le journal, #469 review). Un refus
+                // laisse la bulle + la sysline steer_refused ; le
+                // requeue se fait alors en UserJournaled pour ne pas
+                // la dupliquer au drain.
+                let delivered = Arc::new(AtomicBool::new(false));
                 let res = s
                     .prompt_rpc(
                         &text,
-                        Some((
-                            EventKind::UserMessage {
+                        Some(SteerDelivery {
+                            event: Some(EventKind::UserMessage {
                                 text: text.clone(),
                                 steer: true,
                                 origin: None,
                                 spawn_prompt: false,
-                            },
-                            &delivered,
-                        )),
+                            }),
+                            flight_text: text.clone(),
+                            delivered: delivered.clone(),
+                        }),
                     )
                     .await;
                 // Kill pendant le RPC : Ok = remis à l'agent avant la
@@ -688,10 +718,11 @@ impl Session {
                 }
                 match res {
                     Ok(_) => {
-                        // La bulle a été journalisée par prompt_rpc
-                        // avant le flush ; ici on solde juste « en
-                        // cours » — le client ne voit jamais le
-                        // message ni dans la file ni hors du fil.
+                        // La bulle a été journalisée à la remise
+                        // (écriture stdin) ; ici on solde « en cours »
+                        // si l'écriture ne l'a pas déjà fait — le
+                        // client ne voit jamais le message ni dans la
+                        // file ni hors du fil.
                         s.steer_flight_end(&text);
                     }
                     Err(e) => {
@@ -709,16 +740,24 @@ impl Session {
                             serde_json::json!({ "err": format!("{e}") }),
                             format!("steer refused ({e}) — message queued"),
                         ));
-                        // Rien n'a été journalisé : src User — le
-                        // drain émettra le user_message à la livraison
-                        // effective. Remise en file inconditionnelle
-                        // (la condition de drain ne doit pas la
-                        // sauter). Un runner est supposé présent (busy
-                        // vrai = tour en vol ou steer concurrent) ; si
-                        // le pop du runner est déjà passé, son propre
-                        // relais livrera — drain explicite seulement
-                        // quand la file était vide.
-                        let already = s.enqueue_prompt(&text, false, PromptSrc::User);
+                        // Remise en file inconditionnelle (la
+                        // condition de drain ne doit pas la sauter).
+                        // Si la requête a été écrite (refus ou mort en
+                        // vol), la bulle steer est déjà au journal →
+                        // UserJournaled : le drain livre sans la
+                        // réémettre (#498). Écriture impossible → src
+                        // User, le drain journalisera à la livraison.
+                        // Un runner est supposé présent (busy vrai =
+                        // tour en vol ou steer concurrent) ; si le pop
+                        // du runner est déjà passé, son propre relais
+                        // livrera — drain explicite seulement quand la
+                        // file était vide.
+                        let src = if delivered.load(Ordering::SeqCst) {
+                            PromptSrc::UserJournaled
+                        } else {
+                            PromptSrc::User
+                        };
+                        let already = s.enqueue_prompt(&text, false, src);
                         if !already {
                             s.drain_queue().await;
                         }
@@ -800,9 +839,9 @@ impl Session {
 
     /// Message agent→agent réel : `peer` porte le texte brut et le
     /// gabarit du prompt wrappé. Le `PeerMessage` cible n'est journalisé
-    /// qu'à la remise effective — au drain pour la file, à l'Ok du
-    /// session/prompt concurrent pour un steer — jamais pour une entrée
-    /// encore éditable/retirable en file.
+    /// qu'à la remise effective — au drain pour la file, à l'écriture
+    /// du session/prompt concurrent pour un steer (#498) — jamais pour
+    /// une entrée encore éditable/retirable en file.
     pub async fn send_peer_message(&self, peer: PeerDelivery, steer: bool) -> Result<bool> {
         let text = peer.raw_text().to_string();
         self.send_peer_inner(&text, steer, Some(peer)).await
@@ -869,15 +908,20 @@ impl Session {
                 .as_ref()
                 .map(|p| p.wrap(queue_text))
                 .unwrap_or_else(|| queue_text.to_string());
-            // Pair non encore journalisé : l'event est émis par
-            // prompt_rpc sur Ok, avant le flush du texte accumulé.
-            // La trace « steer pair en vol » couvre la fenêtre où le
-            // message n'est ni en file ni dans le journal (#472).
-            let delivered = std::sync::atomic::AtomicBool::new(false);
-            let on_ok = peer
-                .as_ref()
-                .filter(|p| !p.journaled())
-                .map(|p| (p.event(queue_text), &delivered));
+            // Pair non encore journalisé : le PeerMessage est émis à
+            // la remise effective — l'écriture du session/prompt sur
+            // stdin (#498), avant le flush du texte accumulé. La trace
+            // « steer pair en vol » couvre la fenêtre où le message
+            // n'est ni en file ni dans le journal (#472).
+            let delivered = Arc::new(AtomicBool::new(false));
+            let delivery = SteerDelivery {
+                event: peer
+                    .as_ref()
+                    .filter(|p| !p.journaled())
+                    .map(|p| p.event(queue_text)),
+                flight_text: queue_text.to_string(),
+                delivered: delivered.clone(),
+            };
             let peer_from = peer
                 .as_ref()
                 .map(|p| (p.sender_session().to_string(), p.sent_at()));
@@ -892,7 +936,7 @@ impl Session {
             if peer.is_some() {
                 self.reset_text_anchor();
             }
-            let res = self.prompt_rpc(&prompt_text, on_ok).await;
+            let res = self.prompt_rpc(&prompt_text, Some(delivery)).await;
             // Kill pendant le RPC : même arbitrage que le steer user —
             // resolve_superseded_peer_steer tranche clear (abandon) vs
             // respawn préservé (remise en file, métadonnées pair
@@ -926,7 +970,17 @@ impl Session {
                     serde_json::json!({ "err": format!("{e}") }),
                     format!("steer refused ({e}) — message queued"),
                 ));
-                let already = self.enqueue_queued_prompt(queued(), false);
+                // Si la requête a été écrite, le PeerMessage est déjà
+                // au journal (#498) : marquer la remise en file pour
+                // que le drain ne le réémette pas — la sysline
+                // steer_refused documente le refus.
+                let mut item = queued();
+                if delivered.load(Ordering::SeqCst) {
+                    if let Some(p) = item.peer.as_mut() {
+                        p.mark_journaled();
+                    }
+                }
+                let already = self.enqueue_queued_prompt(item, false);
                 if !already {
                     self.drain_queue().await;
                 }
@@ -1399,17 +1453,14 @@ impl Session {
 
     /// session/prompt + état working/idle partagé entre le runner et les
     /// prompts steer concurrents (idle seulement quand plus rien ne vole).
-    /// `on_ok` = event à journaliser sur Ok AVANT le flush du texte
-    /// accumulé — le steer user y passe son user_message (#469) : sans
-    /// ça la réponse du steer précéderait sa bulle dans le journal et
-    /// la dédup côté client mangerait un texte identique au tour
-    /// précédent. Le flag passé en second est armé à l'émission pour
-    /// que l'appelant ne la reproduise pas en cas de gen mismatch.
-    async fn prompt_rpc(
-        &self,
-        text: &str,
-        on_ok: Option<(EventKind, &std::sync::atomic::AtomicBool)>,
-    ) -> Result<Value> {
+    /// `steer` = livraison effective d'un steer (SteerDelivery) : la
+    /// bulle est journalisée et steer_pending soldé à l'ÉCRITURE de la
+    /// requête sur stdin (#498) — le RPC ne rend la main qu'en fin de
+    /// tour pour un steer accepté, la « remise » ne peut pas attendre
+    /// son Ok. `delivered` est armé à l'émission pour que l'appelant ne
+    /// la reproduise pas en cas de gen mismatch et requeue en « déjà
+    /// journalisé ».
+    async fn prompt_rpc(&self, text: &str, steer: Option<SteerDelivery>) -> Result<Value> {
         let sid = self
             .meta_snapshot()
             .native_session_id
@@ -1418,13 +1469,47 @@ impl Session {
         // pendant le RPC, ni le flush ni l'état de sortie ne doivent
         // toucher le nouveau cycle.
         let gen = self.spawn_gen.load(Ordering::SeqCst);
+        // Rappel « remise effective » pour acp_request_on_written :
+        // invoqué juste après l'écriture réussie sur stdin — en plein
+        // tour, pas à la réponse. Garde reset : un clear/rebind a pu
+        // stamper son mark sans bumper la génération — la bulle
+        // appartient à l'ancienne conversation. emit_pre_flush :
+        // emit() flusherait cur_text AVANT de journaliser — la bulle
+        // doit précéder la réponse du steer dans le journal (#469
+        // review). steer_flight_end soldé ici : le message a quitté la
+        // zone de file pour la discussion — plus rien « en cours ».
+        let on_written = steer.map(|d| {
+            let me = self.me.clone();
+            Box::new(move || {
+                let Some(s) = me.upgrade() else { return };
+                if s.context_reset_since(gen) {
+                    return;
+                }
+                if let Some(ev) = d.event {
+                    s.emit_pre_flush(ev);
+                    d.delivered.store(true, Ordering::SeqCst);
+                }
+                s.steer_flight_end(&d.flight_text);
+            }) as Box<dyn FnOnce() + Send>
+        });
         self.active_prompts.fetch_add(1, Ordering::SeqCst);
         if self.spawn_gen.load(Ordering::SeqCst) == gen {
             self.set_state("working");
         }
-        let resp = self
-            .acp_request("session/prompt", acp::session_prompt_params(&sid, text))
-            .await;
+        let resp = match on_written {
+            Some(f) => {
+                self.acp_request_on_written(
+                    "session/prompt",
+                    acp::session_prompt_params(&sid, text),
+                    f,
+                )
+                .await
+            }
+            None => {
+                self.acp_request("session/prompt", acp::session_prompt_params(&sid, text))
+                    .await
+            }
+        };
         // L'agent répond « Session not found » : sa session native a
         // disparu (store vidé, GC interne) — la liaison est morte pour
         // de bon et le process restant ne peut plus rien servir pour
@@ -1434,21 +1519,6 @@ impl Session {
         // session coincée à vie (même impasse qu'un handshake raté).
         let binding_dead = matches!(&resp, Err(e) if session_binding_lost(&format!("{e:#}")));
         if self.spawn_gen.load(Ordering::SeqCst) == gen {
-            if resp.is_ok() {
-                if let Some((ev, emitted)) = &on_ok {
-                    // emit_pre_flush : emit() flusherait cur_text AVANT
-                    // de journaliser — la réponse du steer précéderait
-                    // sa bulle user dans le journal (#469 review).
-                    // Garde reset : un clear/rebind peut avoir stampé
-                    // son mark sans bumper la génération (agent déjà
-                    // mort) — la bulle appartient à l'ancienne
-                    // conversation, pas au journal frais.
-                    if !self.context_reset_since(gen) {
-                        self.emit_pre_flush(ev.clone());
-                        emitted.store(true, Ordering::SeqCst);
-                    }
-                }
-            }
             self.flush_text();
             if self.active_prompts.fetch_sub(1, Ordering::SeqCst) == 1 {
                 // Plus aucun tour en vol : les tool calls « en vol »
@@ -1619,8 +1689,9 @@ impl Session {
     }
 
     /// Steer en vol : le texte entre dans la zone de file
-    /// (« injection en cours ») — jamais de bulle user tant que le
-    /// session/prompt concurrent n'a pas rendu son verdict (#469).
+    /// (« injection en cours ») — jamais de bulle user tant que la
+    /// requête session/prompt concurrent n'est pas écrite sur stdin
+    /// (remise effective, #498) ; le refus la remet en file.
     fn steer_flight_begin(&self, text: &str) {
         self.steer_pending.lock().unwrap().push(text.to_string());
         self.emit_queue_changed();
@@ -1664,16 +1735,17 @@ impl Session {
     /// Issue d'un steer de `send_prompt` interrompu par un
     /// kill_for_respawn : `res` = None si la tâche a été supplantée
     /// avant même le session/prompt, Some(verdict) sinon ;
-    /// `journaled` = prompt_rpc a déjà émis le user_message sur Ok
-    /// (avant le flush) — ne pas le reproduire.
+    /// `journaled` = prompt_rpc a déjà émis le user_message à la
+    /// remise (écriture stdin, #498) — ne pas le reproduire.
     /// - reset de contexte (clear ou rebind) : abandon — le message
     ///   appartenait à l'ancien contexte (file vidée par /clear,
     ///   journal réinitialisé par rebind) ;
-    /// - Ok : remise établie juste avant la mort → user_message
-    ///   journalisé si prompt_rpc ne l'a pas déjà fait (sauf reset :
-    ///   journal déjà réinitialisé, le check ci-dessus a filtré) ;
-    /// - jamais parti ou Err : remise en file comme un refus —
-    ///   sysline honnête, jamais de perte.
+    /// - Ok : remise établie → user_message déjà journalisé à
+    ///   l'écriture si le RPC est parti (sauf reset : journal déjà
+    ///   réinitialisé, le check ci-dessus a filtré) ;
+    /// - jamais parti ou Err : remise en file — UserJournaled si la
+    ///   bulle est déjà au journal (#498), User sinon ; sysline
+    ///   honnête, jamais de perte.
     async fn resolve_superseded_steer(
         &self,
         text: &str,
@@ -1706,7 +1778,15 @@ impl Session {
                     serde_json::json!({ "err": why }),
                     format!("steer interrupted ({why}) — message queued"),
                 ));
-                let already = self.enqueue_prompt(text, false, PromptSrc::User);
+                // Bulbe déjà journalisée à la remise (écriture sur
+                // stdin, #498) ? UserJournaled : le drain livre sans
+                // la réémettre — jamais de doublon.
+                let src = if journaled {
+                    PromptSrc::UserJournaled
+                } else {
+                    PromptSrc::User
+                };
+                let already = self.enqueue_prompt(text, false, src);
                 if !already {
                     self.drain_queue().await;
                 }
@@ -1717,10 +1797,11 @@ impl Session {
     /// Même arbitrage que `resolve_superseded_steer` pour un steer de
     /// `send_peer_message` interrompu par kill/respawn : reset de
     /// contexte → abandon ; Ok → PeerMessage si prompt_rpc ne l'a pas
-    /// déjà émis (`delivered`) et que la métadonnées n'est pas déjà
-    /// journalisée ; jamais parti ou Err → remise en file avec ses
-    /// métadonnées pair (le drain journalisera à la remise effective,
-    /// #472 review).
+    /// déjà émis (`delivered`, à l'écriture stdin #498) et que la
+    /// métadonnées n'est pas déjà journalisée ; jamais parti ou Err →
+    /// remise en file avec ses métadonnées pair (`journaled` posé si
+    /// la bulle est déjà au journal — le drain ne la réémet pas,
+    /// #472 review, #498).
     async fn resolve_superseded_peer_steer(
         &self,
         text: &str,
@@ -1763,6 +1844,15 @@ impl Session {
                 if self.is_waking() {
                     self.arm_wake_pending();
                 }
+                // Bulbe déjà journalisée à la remise (écriture sur
+                // stdin, #498) ? peer.journaled posé : le drain livre
+                // sans réémettre le PeerMessage — jamais de doublon.
+                let peer = peer.map(|mut p| {
+                    if delivered {
+                        p.mark_journaled();
+                    }
+                    p
+                });
                 let already = self.enqueue_queued_prompt(
                     QueuedPrompt {
                         text: text.to_string(),
@@ -1788,8 +1878,9 @@ impl Session {
     /// à sa position initiale avec sa provenance (src + métadonnées
     /// pair), ack « requeued » pour le RPC en vol — ou « context
     /// reset » si clear/rebind a purgé le contexte. `journaled` =
-    /// prompt_rpc a déjà émis l'event d'envoi sur Ok (user_message ou
-    /// peer_message, avant le flush) — ne pas le reproduire.
+    /// prompt_rpc a déjà émis l'event d'envoi à la remise (user_message
+    /// ou peer_message, à l'écriture stdin #498) — ne pas le reproduire
+    /// et requeuer en « déjà journalisé ».
     /// Ok : user_message pour src User, PeerMessage pour une entrée
     /// pair non journalisée ; Auto/service : rien (déjà tracés).
     #[allow(clippy::too_many_arguments)]
@@ -1847,6 +1938,25 @@ impl Session {
                 if self.is_waking() {
                     self.arm_wake_pending();
                 }
+                // Bulbe déjà journalisée à la remise (écriture sur
+                // stdin, #498) ? src User → UserJournaled et
+                // peer.journaled posé : le drain livre sans réémettre
+                // — jamais de doublon.
+                let (src, peer) = if journaled {
+                    (
+                        if src == PromptSrc::User {
+                            PromptSrc::UserJournaled
+                        } else {
+                            src
+                        },
+                        peer.map(|mut p| {
+                            p.mark_journaled();
+                            p
+                        }),
+                    )
+                } else {
+                    (src, peer)
+                };
                 let was_busy = {
                     let mut q = self.prompt_queue.lock().unwrap();
                     let at = idx.min(q.len());
@@ -2105,9 +2215,8 @@ impl Session {
         // queue_steer porte steer_pending de façon déterministe — la
         // tâche soldera l'entrée via resolve_superseded_queued_steer
         // si le gen est déjà périmé. User → user_message steer
-        // journalisé à la remise établie (Ok du session/prompt),
-        // jamais pour un steer refusé qui retourne en file (#469) ;
-        // pair → PeerMessage à la remise effective (#472) ;
+        // journalisé à la remise (écriture stdin, #498) ; pair →
+        // PeerMessage à la remise effective (#472/#498) ;
         // Auto/service : déjà tracés par leur émetteur.
         self.steer_flight_begin(&text);
         tokio::spawn(async move {
@@ -2142,32 +2251,35 @@ impl Session {
             if peer.is_some() {
                 s.reset_text_anchor();
             }
-            // src User → user_message steer journalisé par prompt_rpc
-            // sur Ok AVANT le flush du texte accumulé (bulle avant la
-            // réponse du steer — dédup client alignée, #469 review) ;
-            // pair non journalisé → PeerMessage à la remise effective
-            // (#472) ; UserJournaled/Auto/service : déjà tracés.
+            // src User → user_message steer journalisé à la remise
+            // (écriture sur stdin, #498) avant le flush du texte
+            // accumulé (bulle avant la réponse du steer — dédup client
+            // alignée, #469 review) ; pair non journalisé → PeerMessage
+            // à la remise effective (#472) ; UserJournaled/Auto/
+            // service : déjà tracés (event None — seule la sortie de
+            // steer_pending est due à l'écriture).
             // Le prompt wrappé n'est construit qu'ici — la file
             // gardait le texte brut éditable.
             let prompt_text = peer
                 .as_ref()
                 .map(|p| p.wrap(&text))
                 .unwrap_or_else(|| text.clone());
-            let delivered = std::sync::atomic::AtomicBool::new(false);
-            let on_ok = if src == PromptSrc::User {
-                Some((
-                    EventKind::UserMessage {
+            let delivered = Arc::new(AtomicBool::new(false));
+            let delivery = SteerDelivery {
+                event: if src == PromptSrc::User {
+                    Some(EventKind::UserMessage {
                         text: text.clone(),
                         steer: true,
                         origin: None,
                         spawn_prompt: false,
-                    },
-                    &delivered,
-                ))
-            } else {
-                peer.as_ref()
-                    .filter(|p| !p.journaled())
-                    .map(|p| (p.event(&text), &delivered))
+                    })
+                } else {
+                    peer.as_ref()
+                        .filter(|p| !p.journaled())
+                        .map(|p| p.event(&text))
+                },
+                flight_text: text.clone(),
+                delivered: delivered.clone(),
             };
             // Même trace « steer pair en vol » que send_peer_inner :
             // le PeerMessage n'existe pas encore dans le journal (#472).
@@ -2177,7 +2289,7 @@ impl Session {
             if let Some((f, t)) = &peer_from {
                 s.peer_steer_begin(f, *t);
             }
-            match s.prompt_rpc(&prompt_text, on_ok).await {
+            match s.prompt_rpc(&prompt_text, Some(delivery)).await {
                 Ok(res) => {
                     // Kill pendant le RPC : Ok = remis à l'agent avant
                     // la mort — resolve_superseded_queued journalise
@@ -2200,9 +2312,10 @@ impl Session {
                         }
                         return;
                     }
-                    // Remise établie : la bulle a été journalisée par
-                    // prompt_rpc avant le flush — ici on solde « en
-                    // cours » et on accuse réception. Garde reset :
+                    // Remise établie : la bulle a été journalisée à
+                    // l'écriture (stdin) — ici on solde « en cours »
+                    // si l'écriture ne l'a pas déjà fait et on accuse
+                    // réception. Garde reset :
                     // un clear/rebind sans bump de génération (agent
                     // mort) a supprimé la bulle — le message appartient
                     // à l'ancienne conversation, accuser « context
@@ -2231,7 +2344,7 @@ impl Session {
                             idx,
                             Some(Err(e)),
                             gen,
-                            false,
+                            delivered.load(Ordering::SeqCst),
                             ack_tx,
                         )
                         .await;
@@ -2256,21 +2369,35 @@ impl Session {
                         serde_json::json!({ "err": format!("{e}") }),
                         format!("steer refused ({e}) — message put back in queue"),
                     ));
-                    // Rien n'a été journalisé pour ce steer : src
-                    // inchangé — un User sera journalisé par le drain
-                    // à la livraison effective, un UserJournaled
-                    // reste tel quel (déjà dans le journal).
+                    // Bulbe déjà journalisée à la remise (écriture
+                    // sur stdin, #498) ? src User → UserJournaled et
+                    // peer.journaled posé : le drain livre sans
+                    // réémettre — la sysline steer_requeued documente
+                    // le refus. Sinon src inchangé : le drain
+                    // journalisera à la livraison effective.
                     // Même arm que enqueue_prompt : remise en file
                     // pendant un réveil en vol — l'entrée doit survivre
                     // à un réveil raté.
                     if s.is_waking() {
                         s.arm_wake_pending();
                     }
+                    let (src2, peer2) = if delivered.load(Ordering::SeqCst) {
+                        (
+                            if src == PromptSrc::User {
+                                PromptSrc::UserJournaled
+                            } else {
+                                src
+                            },
+                            peer.map(|mut p| {
+                                p.mark_journaled();
+                                p
+                            }),
+                        )
+                    } else {
+                        (src, peer)
+                    };
                     // Remise à la position initiale — busy.swap sous le
                     // lock de la file, sérialisé avec le pop du runner.
-                    // Rien n'a été journalisé pour ce steer (le
-                    // PeerMessage pair n'existe qu'à la remise
-                    // effective) : peer.journaled reste faux.
                     let was_busy = {
                         let mut q = s.prompt_queue.lock().unwrap();
                         let at = idx.min(q.len());
@@ -2278,8 +2405,8 @@ impl Session {
                             at,
                             QueuedPrompt {
                                 text: text.clone(),
-                                src,
-                                peer: peer.clone(),
+                                src: src2,
+                                peer: peer2,
                             },
                         );
                         s.busy.swap(true, Ordering::SeqCst)

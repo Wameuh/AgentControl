@@ -1319,7 +1319,22 @@ impl Session {
 
     /// Envoie une requête JSON-RPC à l'agent et attend la réponse.
     pub async fn acp_request(&self, method: &str, params: Value) -> Result<Value> {
-        self.acp_request_inner(method, params, None).await
+        self.acp_request_inner(method, params, None, None).await
+    }
+
+    /// acp_request + rappel invoqué juste après l'écriture réussie de la
+    /// requête sur le stdin de l'agent — la « remise effective » pour
+    /// les steers (#498) : la bulle est journalisée et `steer_pending`
+    /// soldé en plein tour, sans attendre le verdict du RPC qui ne
+    /// revient qu'en fin de tour pour un steer accepté.
+    pub async fn acp_request_on_written(
+        &self,
+        method: &str,
+        params: Value,
+        on_written: Box<dyn FnOnce() + Send>,
+    ) -> Result<Value> {
+        self.acp_request_inner(method, params, None, Some(on_written))
+            .await
     }
 
     /// acp_request bornée — réservée au handshake : `session/prompt`
@@ -1333,7 +1348,8 @@ impl Session {
         params: Value,
         timeout: std::time::Duration,
     ) -> Result<Value> {
-        self.acp_request_inner(method, params, Some(timeout)).await
+        self.acp_request_inner(method, params, Some(timeout), None)
+            .await
     }
 
     /// Requête ACP à attente GLISSANTE : le délai court (`idle`) est
@@ -1407,6 +1423,7 @@ impl Session {
         method: &str,
         params: Value,
         timeout: Option<std::time::Duration>,
+        on_written: Option<Box<dyn FnOnce() + Send>>,
     ) -> Result<Value> {
         let id = self.acp_next_id.fetch_add(1, Ordering::SeqCst);
         let (tx, rx) = oneshot::channel();
@@ -1415,6 +1432,12 @@ impl Session {
         if let Err(e) = self.write_line(&msg) {
             self.acp_pending.lock().unwrap().remove(&id);
             return Err(e);
+        }
+        // Remise effective : la requête est entre les mains de
+        // l'agent — le rappel du steer journalise sa bulle ici, pas à
+        // la réponse du RPC (#498).
+        if let Some(f) = on_written {
+            f();
         }
         let res = match timeout {
             Some(t) => match tokio::time::timeout(t, rx).await {
