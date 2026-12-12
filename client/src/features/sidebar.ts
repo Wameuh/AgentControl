@@ -57,9 +57,29 @@ function stateAgeSecs(s: SessionMeta): number | null {
 /** Segment « · depuis 3 h » de l'âge d'état — même formulation que
  *  waitTip (#189), calculé côté client depuis state_since. */
 function stateAgeTip(s: SessionMeta): string {
-  const age = stateAgeSecs(s);
+  return ageTip(stateAgeSecs(s));
+}
+
+/** Segment « · depuis X » pour un âge déjà calculé (état ou série
+ *  d'erreurs — voir errorAgeSecs). */
+function ageTip(age: number | null): string {
   if (age == null) return "";
   return ` · ${age < 1 ? t("just_now") : t("wait_for", { d: fmtDur(age) })}`;
+}
+
+/** Âge de la série d'erreurs en secondes : `last_error.at` porte le
+ *  premier échec de la série côté démon (#500) — il survit aux
+ *  retries auto rate_limit qui repassent working→error et
+ *  réinitialiseraient state_since à chaque tentative. Repli
+ *  state_since (vieux démon sans `at` exploitable, error sans
+ *  last_error). */
+function errorAgeSecs(s: SessionMeta): number | null {
+  const at = s.last_error?.at;
+  if (at) {
+    const ts = Date.parse(at) / 1000;
+    if (!Number.isNaN(ts)) return Math.max(0, Date.now() / 1000 - ts);
+  }
+  return stateAgeSecs(s);
 }
 
 /** Terme d'âge pour renderSig : le HTML des sessions endormies ou en
@@ -74,7 +94,7 @@ function stateAgeBucket(s: SessionMeta): number {
   // affichée dans le tooltip, #412), « error » affiche badge + durée
   // (#500) — même cadence qu'« asleep ».
   if (s.state !== "asleep" && s.state !== "compacting" && s.state !== "error") return 0;
-  const age = stateAgeSecs(s);
+  const age = s.state === "error" ? errorAgeSecs(s) : stateAgeSecs(s);
   if (age == null) return 0;
   return Math.floor(age / (age < 120 ? 5 : age < 3600 ? 30 : 60));
 }
@@ -1503,7 +1523,7 @@ export class Sidebar {
       : "";
     const dotTip =
       s.state === "error" && s.last_error
-        ? `${sessionStateLabel("error")}${stateAgeTip(s)}: ${s.last_error.kind} · ${s.last_error.message} · x${s.last_error.count}` +
+        ? `${sessionStateLabel("error")}${ageTip(errorAgeSecs(s))}: ${s.last_error.kind} · ${s.last_error.message} · x${s.last_error.count}` +
           (s.last_error.retry_at
             ? ` · retry ${new Date(s.last_error.retry_at * 1000).toLocaleTimeString()}`
             : "")
@@ -1520,7 +1540,9 @@ export class Sidebar {
     // erreur (#500 — « ça fait combien de temps qu'elle est plantée ? ») —
     // wait-asleep garde le rendu existant (l'âge du waiter fait déjà
     // foi dans le tooltip, pas de double comptage).
-    const rowAge = s.state === "asleep" || s.state === "error" ? stateAgeSecs(s) : null;
+    const rowAge = s.state === "asleep" ? stateAgeSecs(s)
+      : s.state === "error" ? errorAgeSecs(s)
+      : null;
     const ageHtml = rowAge != null
       ? `<span class="sess-age" title="${q(esc(dotTip))}">${this.hl(fmtDur(rowAge))}</span>`
       : "";

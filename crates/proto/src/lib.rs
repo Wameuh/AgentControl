@@ -750,7 +750,9 @@ pub struct LastError {
     pub message: String,
     /// Classification : rate_limit | quota | model | auth | other.
     pub kind: String,
-    /// Horodatage du premier échec de la série.
+    /// Horodatage du premier échec de la série — conservé tant que le
+    /// kind ne change pas (comme `count`) : base de l'âge « en erreur
+    /// depuis … » côté client, qui survit aux retries auto #500.
     pub at: String,
     /// Échecs consécutifs du même kind.
     pub count: u32,

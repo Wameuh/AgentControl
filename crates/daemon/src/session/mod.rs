@@ -1208,16 +1208,24 @@ impl Session {
     /// Enregistre l'échec dans meta.last_error — `count` et `retry_at`
     /// sont calculés par l'appelant (hold_error gère la fenêtre
     /// annoncée : un échec in-window ne doit pas incrémenter).
+    /// `at` = horodatage du PREMIER échec de la série : conservé tant
+    /// que le kind ne change pas (comme `count`), sinon l'âge « en
+    /// erreur depuis … » du client repartirait à zéro à chaque retry
+    /// automatique rate_limit qui repasse par working→error (#500).
     pub(super) fn set_last_error(&self, kind: &str, msg: &str, count: u32, retry_at: Option<i64>) {
         let mut m = self.meta.lock().unwrap();
         let mut message = msg.to_string();
         if message.chars().count() > 300 {
             message = message.chars().take(300).collect();
         }
+        let at = match &m.last_error {
+            Some(prev) if prev.kind == kind => prev.at.clone(),
+            _ => proto::now_iso(),
+        };
         m.last_error = Some(proto::LastError {
             message,
             kind: kind.to_string(),
-            at: proto::now_iso(),
+            at,
             count,
             retry_at,
         });
