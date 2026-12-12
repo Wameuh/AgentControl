@@ -1641,9 +1641,11 @@ fn user_messages(dir: &Path) -> Vec<(String, bool)> {
         .collect()
 }
 
-/// #469 : un steer n'est journalisé en `user_message` qu'à la remise
-/// établie — pendant le session/prompt concurrent il vit dans
-/// `steer_pending` (zone de file), jamais en bulle prématurée.
+/// #469/#498 : un steer n'est journalisé en `user_message` qu'à la
+/// remise — l'écriture du session/prompt sur stdin : pendant
+/// l'attente du verdict il vit dans `steer_pending` (zone de file),
+/// jamais en bulle prématurée ; la bulle et le retrait du chip
+/// partent à la remise, en plein tour.
 #[tokio::test]
 async fn steer_journaled_only_on_delivery() {
     let Some(py) = python() else {
@@ -1685,11 +1687,61 @@ async fn steer_journaled_only_on_delivery() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
-/// #469 : steer refusé → remise en file, AUCUN user_message steer au
-/// journal (la bulle n'apparaît qu'à la livraison effective par le
-/// drain, en `steer: false`).
+/// #498 : la bulle steer est journalisée à la REMISE (écriture du
+/// session/prompt sur stdin), pas à la réponse du RPC — pendant que
+/// l'agent n'a pas encore rendu son verdict, le user_message steer
+/// est déjà dans le journal et steer_pending est soldé.
 #[tokio::test]
-async fn steer_refused_requeues_without_bubble() {
+async fn steer_journaled_at_write_before_verdict() {
+    let Some(py) = python() else {
+        eprintln!("python missing — test skipped");
+        return;
+    };
+    let (s, dir) = tmp_session("steer-write", "native-steer-write");
+    // Steer à verdict CONDITIONNÉ : le RPC reste en vol jusqu'à ce
+    // que le fichier `go` soit créé — la fenêtre où l'ancienne
+    // implémentation n'avait encore rien journalisé.
+    let agent = fake_agent_steer_gated(&dir, false);
+    let cmd = vec![py, agent.display().to_string()];
+    let ok = s
+        .spawn_agent(
+            &cmd,
+            &Default::default(),
+            Some("native-steer-write".into()),
+            true,
+            json!([]),
+            None,
+            SpawnHints::default(),
+        )
+        .await
+        .unwrap();
+    assert!(ok && s.is_alive());
+    s.send_prompt("main turn", false, false).await.unwrap();
+    tokio::time::sleep(std::time::Duration::from_millis(400)).await;
+    s.send_prompt("steer this", false, true).await.unwrap();
+    tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+    // Le RPC steer est TOUJOURS en vol (go absent) : la bulle doit
+    // déjà être au journal et « injection en cours » soldée.
+    assert!(s.steer_pending_snapshot().is_empty());
+    let ums = user_messages(&dir);
+    assert_eq!(ums.len(), 2, "{ums:?}");
+    assert_eq!(ums[0], ("main turn".to_string(), false));
+    assert_eq!(ums[1], ("steer this".to_string(), true));
+    // Verdict tardif (fin de tour) : aucun doublon.
+    std::fs::write(dir.join("go"), "").unwrap();
+    tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+    let ums = user_messages(&dir);
+    assert_eq!(ums.len(), 2, "{ums:?}");
+    s.kill().await;
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// #498 : steer refusé → la bulle écrite à la remise RESTE au journal
+/// (accompagnée de la sysline steer_refused) et le message est remis
+/// en file « déjà journalisé » — le drain le livre sans réémettre de
+/// second user_message.
+#[tokio::test]
+async fn steer_refused_requeues_journaled_once() {
     let Some(py) = python() else {
         eprintln!("python missing — test skipped");
         return;
@@ -1713,17 +1765,17 @@ async fn steer_refused_requeues_without_bubble() {
     s.send_prompt("main turn", false, false).await.unwrap();
     tokio::time::sleep(std::time::Duration::from_millis(400)).await;
     s.send_prompt("steer this", false, true).await.unwrap();
-    // Refus → ré-enfilement puis drain : le drain retente la livraison
-    // (user_message normal à la remise effective) et l'échec classe
-    // « other » → retenue d'erreur. Le point vérifié : aucun
-    // user_message steer:true pour ce texte.
+    // Refus → ré-enfilement puis drain : la bulle steer écrite à la
+    // remise reste (une seule occurrence), la sysline steer_refused
+    // documente le refus, et la livraison par le drain n'ajoute PAS
+    // de second user_message (UserJournaled).
     tokio::time::sleep(std::time::Duration::from_millis(800)).await;
     assert!(s.steer_pending_snapshot().is_empty());
     let ums = user_messages(&dir);
-    assert!(
-        !ums.iter().any(|(t, st)| t == "steer this" && *st),
-        "{ums:?}"
-    );
+    assert_eq!(ums.len(), 2, "{ums:?}");
+    assert_eq!(ums[0], ("main turn".to_string(), false));
+    assert_eq!(ums[1], ("steer this".to_string(), true));
+    assert!(journal_kinds(&dir).contains(&"system"));
     s.kill().await;
     let _ = std::fs::remove_dir_all(&dir);
 }
@@ -1731,7 +1783,8 @@ async fn steer_refused_requeues_without_bubble() {
 /// #469 review : un steer en vol interrompu par un SLEEP (kill_for_
 /// respawn à contexte préservé) ne doit pas disparaître avec
 /// steer_pending — le RPC soldé « agent replaced » le remet en file,
-/// aucun user_message steer ne manque ni ne double.
+/// sans doublon de bulle (#498 : la bulle steer écrite à la remise
+/// RESTE — une seule occurrence malgrée la remise en file).
 #[tokio::test]
 async fn steer_interrupted_by_sleep_requeues() {
     let Some(py) = python() else {
@@ -1772,8 +1825,13 @@ async fn steer_interrupted_by_sleep_requeues() {
         "steer perdu au sleep — file: {q:?}"
     );
     let ums = user_messages(&dir);
-    assert!(
-        !ums.iter().any(|(t, st)| t == "steer this" && *st),
+    // La bulle steer a été écrite à la remise AVANT le kill : une
+    // seule occurrence, jamais réémise par le drain (UserJournaled).
+    assert_eq!(
+        ums.iter()
+            .filter(|(t, st)| t == "steer this" && *st)
+            .count(),
+        1,
         "{ums:?}"
     );
     let _ = std::fs::remove_dir_all(&dir);
@@ -3283,8 +3341,9 @@ fn test_peer() -> crate::session::PeerDelivery {
 
 /// #472 review : un steer PAIR en vol interrompu par un SLEEP
 /// (kill_for_respawn à contexte préservé) est remis en file avec ses
-/// métadonnées — jamais perdu, et aucun PeerMessage n'est journalisé
-/// pour un message pas encore livré.
+/// métadonnées — jamais perdu. #498 : le PeerMessage a été journalisé
+/// à la remise (écriture stdin) AVANT le kill — il reste au journal
+/// (une seule occurrence, peer.journaled empêche le doublon au drain).
 #[tokio::test]
 async fn peer_steer_interrupted_by_sleep_requeues() {
     let Some(py) = python() else {
@@ -3329,8 +3388,15 @@ async fn peer_steer_interrupted_by_sleep_requeues() {
         "steer pair perdu au sleep — file: {q:?}"
     );
     assert!(s.has_pending_peer_from("s-exp", 0.0));
-    // Aucun PeerMessage pour un message pas encore livré (#472).
-    assert!(!journal_kinds(&dir).contains(&"peer_message"));
+    // Le PeerMessage a été journalisé à la remise (écriture stdin)
+    // avant le kill (#498) — une seule occurrence, pas de doublon.
+    assert_eq!(
+        journal_kinds(&dir)
+            .iter()
+            .filter(|&&k| k == "peer_message")
+            .count(),
+        1
+    );
     let _ = std::fs::remove_dir_all(&dir);
 }
 

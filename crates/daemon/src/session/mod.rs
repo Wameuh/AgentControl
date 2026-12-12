@@ -237,10 +237,11 @@ pub struct Session {
     /// au moment de l'échec) — voir l'init pour l'usage.
     last_failed_prompt: Mutex<Option<QueuedPrompt>>,
     /// Steers en vol : textes des session/prompt concurrents tentés et
-    /// pas encore résolus (accepté → `user_message` journalisé à la
-    /// remise établie, refusé → remis en file). Exposés à côté de la
-    /// file (« injection en cours ») : jamais de bulle user pour un
-    /// message qui peut resservir en file (#469).
+    /// pas encore écrits sur stdin (remise effective, #498 — bulle
+    /// journalisée et entrée soldée dès l'écriture ; refusé avant
+    /// l'écriture ou réponse d'erreur → remis en file). Exposés à côté
+    /// de la file (« injection en cours ») : jamais de bulle user pour
+    /// un message qui peut resservir en file (#469).
     steer_pending: Mutex<Vec<String>>,
     /// Sessions sources des steers pair en vol (session/prompt
     /// concurrent pas encore résolu) : le PeerMessage n'est journalisé
