@@ -47,11 +47,13 @@ export function groupZones(opts: {
   chipH: number;
   /** Rayon des nœuds session — demi-taille des obstacles. */
   sessR: number;
+  /** Demi-tail du viewBox — les libellés de groupe restent dedans. */
+  bound: number;
   /** Obstacles partagés du placement : les nœuds sessions visibles et
    *  les libellés de groupes committés y sont ajoutés. */
   obstacles: Box[];
 }): GroupZones {
-  const { sess, pos, collapsed, chipH, sessR, obstacles } = opts;
+  const { sess, pos, collapsed, chipH, sessR, bound, obstacles } = opts;
   const byGrp = new Map<string, Pt[]>();
   const sessGrp = new Map<string, string>(); // session id → groupe
   for (const s of sess) {
@@ -139,10 +141,16 @@ export function groupZones(opts: {
     const w = Math.min(240, textW(lbl, 11) + 10);
     // Glissement horizontal le long du haut du cadre si le libellé
     // déborde sur un nœud voisin (le texte est plus large que le
-    // cadre pour les petits groupes).
+    // cadre pour les petits groupes) — sans sortir du viewBox.
+    const B = bound - 4;
     for (const dx of [0, 30, -30, 60, -60, 90, -90, 120, -120]) {
       const b: Box = { x: lx + dx - w / 2 - 2, y: ly - 13, w: w + 4, h: 17 };
-      if (rectHit(obstacles, b, 3)) continue;
+      const inside =
+        Math.abs(b.x) <= B &&
+        Math.abs(b.x + b.w) <= B &&
+        Math.abs(b.y) <= B &&
+        Math.abs(b.y + b.h) <= B;
+      if (!inside || rectHit(obstacles, b, 3)) continue;
       lx += dx;
       break;
     }

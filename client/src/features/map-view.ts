@@ -149,6 +149,7 @@ export class MapView {
     nav.push("map");
     this.deps.onToggle(true);
     this.applyLegendDefault();
+    this.applyViewBox(); // viewBox à l'échelle actuelle dès la 1re frame
     void this.load();
     this.timer = setInterval(() => void this.load(), 3000);
   }
@@ -462,6 +463,13 @@ export class MapView {
       cur += s;
     }
 
+    // Demi-tail du graphe en unités SVG : portée max des nœuds + marge
+    // pour les libellés sous les nœuds, les hulls de groupe et les
+    // bombés d'arêtes. Les libellés décalés sont CONTRAINTS dans cette
+    // borne (placement des sessions + glissement des libellés de
+    // groupe) — le viewBox contient donc tout ce qui est affiché.
+    const bound = RC + dmax * STEP + R_SESS + 58;
+
     // --- Zones de groupe (champ `group` des sessions) ----------------
     // Cadres + libellés + chips de repli — voir map-groups.ts. Les
     // obstacles de placement (nœuds, chips, libellés de groupes)
@@ -499,6 +507,7 @@ export class MapView {
       collapsed: this.collapsed,
       chipH: CHIP_H,
       sessR: R_SESS,
+      bound,
       obstacles,
     });
 
@@ -620,7 +629,7 @@ export class MapView {
     const LABEL_CY = R_SESS + 16; // centre de la boîte sous le nœud
     // Candidats = centre de la boîte relatif au nœud, triés par
     // distance à la place nominale (sous le nœud).
-    const CAND = [0, 40, -40, 80, -80, 120, -120]
+    const CAND = [0, 40, -40, 80, -80, 120, -120, 160, -160, 200, -200]
       .flatMap((dx) => [LABEL_CY, -R_SESS - 17].map((dy) => ({ dx, dy })))
       .sort(
         (a, b) =>
@@ -632,7 +641,24 @@ export class MapView {
       w: number;
       h: number;
     }
+    // La boîte doit rester dans `PB` — borne de placement élargie :
+    // le viewBox (`ext` ci-dessous) s'adapte ensuite aux libellés
+    // réellement posés, donc un libellé peut déborder de `bound`
+    // (portée des nœuds) sans jamais être rogné. Sans cette marge,
+    // un nœud de bord n'avait aucune position libre et le repli
+    // chevauchait son voisin.
+    const PB = bound + 160;
+    const B = PB - 6;
+    const inside = (b: Box) =>
+      Math.abs(b.x) <= B &&
+      Math.abs(b.x + b.w) <= B &&
+      Math.abs(b.y) <= B &&
+      Math.abs(b.y + b.h) <= B;
     const placed = new Map<string, Placed>();
+    // Étendue réelle du graphe : `bound` couvre nœuds/hulls/arêtes ;
+    // les libellés décalés peuvent aller jusqu'à PB — le viewBox
+    // prend le max pour ne rogner aucun libellé.
+    let ext = bound;
     for (const s of sess) {
       const sp = pos.get(`s:${s.id}`);
       if (!sp || hiddenIds.has(s.id)) continue;
@@ -652,11 +678,24 @@ export class MapView {
           w,
           h: LABEL_H,
         };
-        if (!rectHit(obstacles, b, 4, s.id)) {
+        if (inside(b) && !rectHit(obstacles, b, 4, s.id)) {
           pick = c;
           break;
         }
       }
+      const lb = {
+        x: sp[0] + pick.dx - w / 2,
+        y: sp[1] + pick.dy - LABEL_H / 2,
+        w,
+        h: LABEL_H,
+      };
+      ext = Math.max(
+        ext,
+        Math.abs(lb.x),
+        Math.abs(lb.x + lb.w),
+        Math.abs(lb.y),
+        Math.abs(lb.y + lb.h),
+      );
       placed.set(s.id, { ...pick, w, h: LABEL_H });
       obstacles.push({
         x: sp[0] + pick.dx - w / 2,
@@ -717,8 +756,9 @@ export class MapView {
     // étroit (libellés ~7 px — m-44) : sous le seuil de lisibilité on
     // croppe et la vue reste pannable/zoomable (map-gestures). Le
     // calcul vit dans applyViewBox — rejoué au resize (observer dans
-    // init) sans attendre un changement de données.
-    this.graphM = Math.ceil(Math.max(RC + dmax * STEP + R_SESS + 58, 220));
+    // init) sans attendre un changement de données. `ext` = max(bound,
+    // libellés décalés) : le viewBox couvre tout ce qui est affiché.
+    this.graphM = Math.max(220, Math.ceil(ext));
     this.applyViewBox();
     const svg = $("map-svg");
     svg.innerHTML =

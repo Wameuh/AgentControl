@@ -228,6 +228,8 @@
   width: 20px; height: 20px; padding: 0; border: 0; border-radius: 5px;
   background: transparent; color: var(--dim); cursor: pointer;
 }
+/* Cible tactile ≥44px sur Android — seul accès à la légende repliée. */
+body.android #map-leg-toggle { width: 44px; height: 44px; }
 #map-leg-toggle:hover { background: var(--line); color: var(--ink); }
 #map-leg-toggle .ic { width: 11px; height: 11px; display: block; transition: transform .15s; }
 #map-legend:not(.map-leg-min) #map-leg-toggle .ic { transform: rotate(180deg); }
