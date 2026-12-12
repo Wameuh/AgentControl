@@ -74,6 +74,17 @@ const TOOL_BOUNDARY_CODES = new Set([
   "native_lost_fresh",
 ]);
 
+/** En-tête d'une pensée dans le <summary> du <details> : première
+ *  ligne tronquée sur une frontière de mot + « … » quand elle
+ *  déborde (revue galerie M-14 — avant : coupe en plein mot, sans
+ *  ellipsis, impossible à distinguer d'un texte complet). */
+function thoughtHead(txt: string): string {
+  const line = txt.trim().split("\n")[0];
+  if (line.length <= 110) return line;
+  const cut = line.slice(0, 110).replace(/\s+\S*$/, "");
+  return `${cut || line.slice(0, 109)}…`;
+}
+
 /** Badge d'un tool call : le statut ACP (pending/running/done/failed)
  *  est traduit — un statut inconnu retombe sur la valeur brute. */
 function toolStatusLabel(status: string): string {
@@ -300,7 +311,7 @@ export class EventRenderer {
       case "agent_thought": {
         const d = mkEv("thought", ev.seq);
         const txt = ev.text as string;
-        const head = txt.trim().split("\n")[0].slice(0, 110);
+        const head = thoughtHead(txt);
         d.innerHTML = `<details class="th"><summary>${icon("chev-right", "ic-caret")} ${icon("thought")} ${esc(head)}</summary><div class="md th-body">${mdRender(txt)}</div></details>`;
         this.codeCopyButtons(d);
         return d;

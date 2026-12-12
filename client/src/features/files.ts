@@ -552,7 +552,10 @@ export class FileExplorer {
     if (this.dirty) {
       st.textContent = `● ${t("fv_dirty")}`;
     } else if (!cur.done && !cur.binary) {
-      st.textContent = `${fmtSize(cur.loaded)} / ${fmtSize(cur.size)}`;
+      // Chargement en cours : spinner + progression — « 0 B/0 B » nu
+      // laissait croire le viewer gelé (revue m-5).
+      st.innerHTML =
+        `${icon("loader")} ${esc(fmtSize(cur.loaded))} / ${esc(fmtSize(cur.size))}`;
     } else {
       st.textContent = fmtSize(cur.size);
     }
@@ -821,7 +824,9 @@ export class FileExplorer {
    *  préférence — ré-agrandissement = restauration (#485 review). */
   private fpWantedW(): number {
     const saved = Number(localStorage.getItem("ac-filepanel-w"));
-    return saved > 0 ? saved : 620;
+    // 700 px par défaut : à 620 l'explorateur + le viewer laissaient
+    // ~350 px de preview — trop étroit pour lire un fichier (revue m-9).
+    return saved > 0 ? saved : 700;
   }
 
   /** Applique le mode (dock ↔ overlay) et la largeur = préférence

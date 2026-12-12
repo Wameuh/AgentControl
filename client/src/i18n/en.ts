@@ -534,6 +534,7 @@ export const en = {
   sess_st_compacting: "compacting", sess_st_asleep: "asleep", sess_st_wait: "waiting",
   sess_st_wait_asleep: "asleep · waiting", sess_st_dead: "ended", sess_st_error: "error",
   sess_st_interrupted: "interrupted", sess_st_gone: "gone",
+  sess_st_steps_active: "step in progress",
   // Syslines daemon→client (code + params, voir features/syslines.ts) —
   // les codes « techniques » sont repliés dans une ligne « détails ».
   sys_usage_full: "{used} / {size} tokens", sys_usage_part: "{used} tokens",
@@ -741,7 +742,15 @@ export const en = {
   cv_restore_qr: "Restore access via QR",
   cv_connect_here: "Connect here",
   empty_no_sess: "No agent session on the connected server(s) yet.",
+  empty_pick_h: "Open a session",
+  empty_pick_txt: "Pick a session from the list, or create a new one.",
+  empty_open: "Open “{title}”",
   empty_connecting: "Connecting to {host}…",
+  life_starting: "Starting the agent…",
+  life_compacting: "Compacting the context…",
+  life_asleep: "Session asleep — the agent process is freed, it will resume where it left off.",
+  life_dead: "the agent process has stopped",
+  life_wake: "Wake up",
   resume_wait: "resuming agent…",
   resume_ok: "agent resumed",
   resume_fail: "resume failed: ",

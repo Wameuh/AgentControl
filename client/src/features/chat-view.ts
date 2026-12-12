@@ -36,7 +36,7 @@ import { sessionBypass } from "./bypass";
 import { costFor, ensureCosts } from "./modelcosts";
 import { notifications } from "./notifications";
 import { catalogFor, ensureCatalog } from "./modelcatalog";
-import { dotCls, sessionDisplayTitle, sessionStateLabel } from "./status";
+import { dotCls, sessionDisplayTitle, sessionNeedsAction, sessionStateLabel } from "./status";
 import type { EventRenderer, SysRun } from "./event-renderers";
 import { probeDomFlush, telemetryActive } from "./telemetry";
 import { TailCache } from "./tail-cache";
@@ -234,6 +234,10 @@ export class ChatView {
     /** agent_text live réellement rendu en queue (ni trou comblé ni
      *  replay) → candidat à la lecture auto TTS (#138). */
     onAgentText: (_ev: AcEvent) => {},
+    /** Une étape de tâche est « in_progress » (skill ac-steps) : le
+     *  badge d'état « au repos » d'une session idle serait contradictoire
+     *  — on affiche « étape en cours » à la place (revue galerie m-3). */
+    stepsActive: (): boolean => false,
   };
 
   bind(renderer: EventRenderer, d: Partial<typeof this.deps>) {
@@ -345,7 +349,27 @@ export class ChatView {
         $("btn-new-session").click();
       };
     } else {
-      el.hidden = true;
+      // Des sessions existent mais aucune n'est ouverte : le centre vide
+      // n'est pas une impasse — proposer d'ouvrir la plus urgente
+      // (action requise) ou la première de la liste (revue m-7).
+      el.hidden = false;
+      h.textContent = t("empty_pick_h");
+      txt.textContent = t("empty_pick_txt");
+      const pick =
+        app.lastSessions.find((s) => sessionNeedsAction(s.state, s.last_error)) ??
+        app.lastSessions[0];
+      if (pick) {
+        cta.hidden = false;
+        cta.textContent = t("empty_open", { title: sessionDisplayTitle(pick) });
+        const pid = pick.id;
+        const pconn = pick.conn ?? "";
+        cta.onclick = () => {
+          nav.closeDrawer();
+          void this.open(pid, false, pconn, true);
+        };
+      } else {
+        cta.hidden = true;
+      }
     }
   }
 
@@ -1079,21 +1103,33 @@ export class ChatView {
       $("chat-rl").hidden = true;
       $("chat-bypass").hidden = true;
       $("btn-fresh").hidden = true;
+      // Accueil sans session : l'en-tête ne doit pas rester un squelette
+      // « — » + pastille vide — il se masque entièrement (revue m-7).
+      const hdr = $("chat-header") as HTMLElement;
+      hdr.hidden = true;
+      const st0 = $("chat-state") as HTMLElement;
+      st0.textContent = "";
+      st0.hidden = true;
+      this.updateLife();
       this.deps.syncAltBtn(); // sans session → bouton alternatif caché
       this.deps.afterHeader();
       return;
     }
+    (($("chat-header") as HTMLElement).hidden = false);
+    const st = $("chat-state");
+    st.hidden = false;
     this.deps.refreshQueue();
     this.updateCtx();
     this.updateRateLimit();
-    const st = $("chat-state");
     // « compacting » porte sa durée en direct — la retenue peut
     // durer jusqu'au timeout démon (3 min) sans event, sans ça la
     // session paraît morte (#412).
     st.textContent =
       app.current.state === "compacting"
         ? `${sessionStateLabel("compacting")} · ${this.compactAge()}`
-        : sessionStateLabel(app.current.state);
+        : app.current.state === "idle" && this.deps.stepsActive()
+          ? t("sess_st_steps_active")
+          : sessionStateLabel(app.current.state);
     // dotCls (pas l'état brut) : error+kind=rate_limit et les états
     // endormis partagent la teinte « wait » sarcelle avec la sidebar,
     // la gemme et le diagramme — le badge suit la même clé effective.
@@ -1421,7 +1457,82 @@ export class ChatView {
     // #chat-opts vit dans #chat-opts-host (masqué) : plus de calcul de
     // visibilité du groupe — la feuille mobile et le panneau desktop
     // filtrent déjà les contrôles un à un via leur attribut `hidden`.
+    this.updateLife();
     this.deps.afterHeader();
+  }
+
+  /** Bandeau d'état de cycle de vie au-dessus du composer (#493) :
+   *  démarrage / morte / veille / compactage ont chacun leur indication
+   *  visuelle ET l'action adaptée — « Relancer » après un agent mort
+   *  (OOM, kill…), « Réveiller » pour une session endormie, spinner +
+   *  libellé pendant le spawn. Masqué sur Android (barre + feuille
+   *  Session ont leur propre rendu) et sans session. */
+  private updateLife() {
+    const bar = $("sess-life") as HTMLElement;
+    const s = app.current;
+    if (isAndroid() || !s) {
+      bar.hidden = true;
+      return;
+    }
+    const st = s.state ?? "";
+    const dead =
+      st === "dead" || st === "interrupted" || st === "failed" || st === "error";
+    const asleep = st === "asleep" || st === "wait-asleep";
+    const active = dead || asleep || st === "starting" || st === "compacting";
+    if (!active) {
+      bar.hidden = true;
+      return;
+    }
+    bar.hidden = false;
+    const kind = dead ? "dead" : asleep ? "asleep" : st;
+    const txt =
+      st === "starting" ? t("life_starting")
+      : st === "compacting" ? t("life_compacting")
+      : asleep ? t("life_asleep")
+      : `${sessionStateLabel(st)} — ${t("life_dead")}`;
+    let html =
+      `<div class="sl-row sl-${kind}">` +
+      `<span class="sl-ic">${icon(st === "starting" || st === "compacting" ? "loader" : dead ? "warn" : "sleep")}</span>` +
+      `<span class="sl-txt">${esc(txt)}</span>`;
+    if (dead || asleep) {
+      html += `<button type="button" class="sl-act" data-life="resume">${esc(dead ? t("resume") : t("life_wake"))}</button>`;
+      // Échec d'auth : le dialogue guidé (login + reprise) est plus
+      // efficace qu'un simple relancer — proposé quand le démon le connaît.
+      if (dead && s.last_error?.kind === "auth" &&
+          this.deps.authCapable(s.conn ?? "default")) {
+        html += `<button type="button" class="sl-act" data-life="auth">${esc(t("auth_btn"))}</button>`;
+      }
+    }
+    html += `</div>`;
+    bar.innerHTML = html;
+    bar.querySelectorAll<HTMLButtonElement>(".sl-act").forEach((b) => {
+      b.onclick = () => {
+        if (b.dataset.life === "auth") {
+          $("btn-auth").click();
+          return;
+        }
+        void this.lifeResume();
+      };
+    });
+  }
+
+  /** « Relancer » / « Réveiller » du bandeau lifecycle : même chemin que
+   *  #btn-resume — resume_session puis réouverture du journal (le spawn
+   *  peut durer : bouton désarmé pendant l'appel). */
+  private async lifeResume() {
+    const s = app.current;
+    if (!s) return;
+    const bar = $("sess-life") as HTMLElement;
+    const btns = [...bar.querySelectorAll<HTMLButtonElement>(".sl-act")];
+    for (const b of btns) b.disabled = true;
+    try {
+      await call("resume_session", { session: s.id });
+      await this.open(s.id, false, "", true);
+    } catch (e) {
+      showErr(String(e));
+    } finally {
+      for (const b of btns) b.disabled = false;
+    }
   }
 
   private nearBottom() {

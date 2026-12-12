@@ -843,7 +843,7 @@ export class Composer {
       if (this.qEditing && r.queue[this.qEditing.index] !== this.qEditing.orig) {
         this.qEditing = null;
       }
-      this.renderQueueBar(sid);
+      this.renderQueueBar();
       this.renderQueuePanel();
     } catch (e) {
       // Transitoire conn : garder le dernier état connu de la file — le
@@ -855,15 +855,14 @@ export class Composer {
   }
 
   /** Bande résumé : bouton d'ouverture (horloge + compteur) puis un chip
-   *  tronqué par message avec les actions rapides. */
-  private renderQueueBar(sid: string) {
+   *  tronqué par message. Les puces sont un RÉSUMÉ cliquable — toutes les
+   *  actions vivent dans #queue-panel : une seule représentation de la
+   *  file, plus d'actions divergentes entre puces et panneau (revue
+   *  galerie M-13). Panneau ouvert → les puces se replient (le panneau
+   *  EST la représentation). */
+  private renderQueueBar() {
     const bar = $("queue-bar");
     const queue = this.qSnapshot;
-    // conn RPC : la clé réelle de la session (absente → call() injecte
-    // currentConn ou laisse get_conn résoudre la conn par défaut) ;
-    // "default" n'est une clé valide que côté client (qEditBroken).
-    const conn = app.current?.conn;
-    const connKey = conn ?? "default";
     bar.innerHTML = "";
     const open = qIco("clock", t("queue_inspect"));
     open.id = "queue-open";
@@ -874,10 +873,11 @@ export class Composer {
     open.insertAdjacentHTML("beforeend", `<span class="n">${pending}</span>`);
     open.onclick = () => this.toggleQueuePanel();
     bar.appendChild(open);
-    if (isAndroid()) {
+    if (isAndroid() || this.qOpen) {
       // Sur mobile la barre se réduit à une puce (compteur + aperçu du
       // 1er message) : les entrées et leurs actions vivent dans la
       // feuille basse #queue-panel, pas dans une rangée de chips.
+      // Panneau ouvert (desktop) : idem — le panneau liste déjà tout.
       open.classList.add("q-chip");
       const first = queue[0] ?? this.qSteers[0];
       open.innerHTML =
@@ -885,48 +885,18 @@ export class Composer {
         `<span class="q-ex">${first ? `· ${esc(first)}` : ""}</span>`;
       return;
     }
-    const broken = this.qEditBroken.has(connKey);
-    queue.forEach((txt, i) => {
+    const showPanel = () => {
+      if (!this.qOpen) this.toggleQueuePanel();
+    };
+    queue.forEach((txt) => {
       const d = document.createElement("div");
       d.className = "q-item";
+      d.title = t("queue_inspect");
+      d.onclick = showPanel;
       const sp = document.createElement("span");
       sp.className = "q-txt";
       sp.textContent = txt;
-      sp.title = txt;
       d.appendChild(sp);
-      // ✏️ = ouvrir le panneau directement en édition sur cette entrée.
-      // Aperçu tronqué (#429) : l'édition exige queue_get pour
-      // relire le texte intégral — sinon la fin serait perdue au
-      // save ; sans la capability le bouton est grisé.
-      const trunc = this.qTrunc[i] === true;
-      const noGet = trunc && !this.qGetCapable(conn);
-      const e = qIco(
-        "edit",
-        broken
-          ? t("queue_edit_unsupported")
-          : noGet
-            ? t("queue_edit_truncated")
-            : t("queue_edit_title"),
-      );
-      e.disabled = broken || noGet;
-      e.onclick = () => void this.openQueueEditor(sid, i, txt, conn);
-      // Steer : injection dans le tour en cours SANS l'annuler (≠ ⤒
-      // qui annule) — refus → remise en file par le démon. Masqué sur
-      // les démons ne connaissant pas queue_steer.
-      if (this.qSteerCapable(conn)) {
-        const st = qIco("steer", t("queue_steer"));
-        st.onclick = () => void this.queueSteer(sid, i, conn);
-        d.appendChild(st);
-      }
-      // Envoi forcé (reste de file préservée) : icône ⚡ propre — le
-      // ⤒ « top » était partagé avec « Premier post » (deux sens).
-      // L'infobulle nomme l'avertissement d'interruption du tour.
-      const p = qIco("zap", t("queue_send_now"));
-      p.onclick = () => this.queueCall("queue_promote", { session: sid, index: i, conn });
-      // « Retirer » en texte — le ✕ était ambigu (fermer vs supprimer).
-      const x = queueDropBtn(t("queue_remove"));
-      x.onclick = () => this.queueCall("queue_drop", { session: sid, index: i, conn });
-      d.append(e, p, x);
       bar.appendChild(d);
     });
     // Steers en vol : chip informatif « injection en cours » — pas
@@ -1311,7 +1281,9 @@ export class Composer {
       nav.push("queue");
       if (isAndroid()) nav.showScrim("queue");
       this.renderQueuePanel();
-      $("queue-open")?.classList.add("on");
+      // Panneau ouvert → les puces de la barre se replient en une puce
+      // résumé (revue M-13 : une seule représentation à la fois).
+      this.renderQueueBar();
     }
   }
 
@@ -1325,7 +1297,8 @@ export class Composer {
     this.disarmQueueClear();
     const panel = $("queue-panel");
     if (panel) panel.hidden = true;
-    $("queue-open")?.classList.remove("on");
+    // Le panneau refermé → les puces résumées reviennent dans la barre.
+    this.renderQueueBar();
   }
 
   /** Désarme le « tout vider » : libellé de base + classe armed
@@ -1425,7 +1398,7 @@ export class Composer {
       this.qTrunc.push(false);
     }
     $("queue-bar").hidden = false;
-    this.renderQueueBar(sid);
+    this.renderQueueBar();
     this.renderQueuePanel();
     try {
       await call("send", {

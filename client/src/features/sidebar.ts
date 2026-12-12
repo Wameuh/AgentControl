@@ -1481,10 +1481,19 @@ export class Sidebar {
     // Provenance affichée : préfixe « scheme: » retiré (component:,
     // feature:…) et détail entre parenthèses coupé — la pilule est
     // tronquée à 9em, une parenthèse ouverte y restait jamais fermée
-    // (revue galerie m-31). Le nom complet reste dans le title.
-    const originShown = (s.origin ?? "")
-      .replace(/^[a-z-]+:/, "")
-      .replace(/\s*\(.*$/, "");
+    // (revue galerie m-31). Groupes « (…) » retirés où qu'ils soient ;
+    // parenthèse jamais fermée coupée aussi — sinon une origine comme
+    // « (suite) » ou « nom (détail » laissait la puce réduite à « ( »
+    // (revue m-6). Le nom complet reste dans le title.
+    const originBase = (s.origin ?? "").replace(/^[a-z-]+:/, "").trim();
+    const originShown =
+      originBase
+        .replace(/\s*\([^)]*\)/g, "")
+        .replace(/\s*\(.*$/, "")
+        .replace(/^\(+/, "")
+        .trim() ||
+      originBase.replace(/^\(+|\)+$/g, "").trim() ||
+      originBase;
     const originHtml = s.origin
       ? `<span class="sess-origin" title="${q(esc(t("origin_tip", { origin: s.origin })))}">${t("via")} ${this.hl(originShown || s.origin)}</span>`
       : "";
