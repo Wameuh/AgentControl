@@ -763,8 +763,9 @@ impl Session {
     }
 
     /// Tour ou activité agent en vol : ne pas émettre de RPC ACP
-    /// annexe (rename) pendant ce créneau (#183).
-    fn turn_in_flight(&self) -> bool {
+    /// annexe (rename, rejeu config par-modèle) pendant ce créneau
+    /// (#183).
+    pub(super) fn turn_in_flight(&self) -> bool {
         self.busy.load(Ordering::SeqCst)
             || self.active_prompts.load(Ordering::SeqCst) > 0
             || self.compacting.lock().unwrap().is_some()
@@ -817,6 +818,59 @@ impl Session {
         let title = self.pending_rename.lock().unwrap().take();
         if let Some(t) = title {
             self.send_rename(&t).await;
+        }
+    }
+
+    /// Annonce configOptions dont le modèle courant a changé hors
+    /// fenêtre de spawn : les options par-modèle (thought_level…) ont
+    /// pu retomber à leur défaut — desired_config est rejoué au
+    /// prochain point sûr (#496). Session idle → rejeu immédiat dans
+    /// une tâche dédiée (le handler session/update ne peut pas await
+    /// un acp_request : sa réponse arriverait sur la même boucle de
+    /// lecture) ; tour/drain en vol → armé pour le flush en fin de
+    /// tour, comme pending_rename.
+    pub(super) fn note_model_scoped_drift(&self) {
+        self.pending_model_scoped_replay
+            .store(true, Ordering::SeqCst);
+        if !self.is_spawning() && !self.turn_in_flight() {
+            self.spawn_config_replay_flush();
+        }
+    }
+
+    /// Solde le rejeu d'options par-modèle armé par
+    /// `note_model_scoped_drift` — mêmes gardes que flush_pending_rename
+    /// (jamais de RPC pendant un tour/compact, #183).
+    pub(super) async fn flush_pending_config_replay(&self) {
+        if self.active_prompts.load(Ordering::SeqCst) > 0
+            || self.compacting.lock().unwrap().is_some()
+        {
+            return;
+        }
+        if self
+            .pending_model_scoped_replay
+            .swap(false, Ordering::SeqCst)
+        {
+            self.replay_model_scoped_config().await;
+        }
+    }
+
+    /// Déclenche `flush_pending_config_replay` en tâche détachée depuis
+    /// un point sûr entre deux tours (fin de prompt_rpc / drain). Le
+    /// rejeu ne peut PAS être awaité ici : son arbre de futures atteint
+    /// send_prompt (repli « /model » de send_set_model via
+    /// set_config_option_live), dont le steer interne repasse par
+    /// prompt_rpc/drain_queue — l'await fermerait un cycle que le
+    /// check Send ne peut pas prouver. Les gardes sont revérifiées dans
+    /// la tâche : un prompt reparti entre-temps ré-armera au prochain
+    /// point sûr (le flag n'est soldé qu'après les gardes).
+    pub(super) fn spawn_config_replay_flush(&self) {
+        if !self.pending_model_scoped_replay.load(Ordering::SeqCst) {
+            return;
+        }
+        if let Some(s) = self.me.upgrade() {
+            tokio::spawn(async move {
+                s.flush_pending_config_replay().await;
+            });
         }
     }
 

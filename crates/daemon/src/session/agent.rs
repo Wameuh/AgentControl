@@ -170,6 +170,14 @@ impl Session {
             self.note_config_timeline();
         }
         self.spawning.store(false, Ordering::SeqCst);
+        // Dérive de modèle annoncée PENDANT la fenêtre de spawn (le
+        // settle ne couvre que les paires pending non tentées et un
+        // seul passage de replay par itération) : solder le rejeu
+        // d'options par-modèle armé — avant le drain, donc avant tout
+        // prompt (#496).
+        if matches!(r, Ok(true)) {
+            self.flush_pending_config_replay().await;
+        }
         // Drain post-spawn ici, flag retombé : lancé depuis
         // spawn_attempts (avant le store) la tâche pouvait casser sur
         // "spawn en vol" et les prompts en file n'étaient jamais livrés
@@ -1595,8 +1603,33 @@ impl Session {
                         self.save_meta();
                     }
                     EventKind::ConfigOptions { options } => {
-                        let agent = {
+                        let (agent, model_drift) = {
                             let mut m = self.meta.lock().unwrap();
+                            // Modèle rapporté différent de la dernière
+                            // annonce : bascule côté agent (re-résolution
+                            // au 1er tour, UI…) — les options
+                            // par-modèle ont pu retomber à leur défaut.
+                            // Même dualité id|category « model » que
+                            // is_model_config_id (codex/devin
+                            // n'annoncent le modèle que par catégorie).
+                            let is_model_opt =
+                                |o: &&proto::ConfigOption| o.id == "model" || o.category == "model";
+                            let prev_model = m
+                                .config_options
+                                .iter()
+                                .find(is_model_opt)
+                                .map(|o| o.current_value.clone());
+                            let new_model = options
+                                .iter()
+                                .find(is_model_opt)
+                                .map(|o| o.current_value.clone());
+                            let model_drift = prev_model.is_some()
+                                && new_model.is_some()
+                                && prev_model != new_model
+                                && (!m.desired_config.is_empty()
+                                    || m.pending_config
+                                        .keys()
+                                        .any(|k| k != "model" && k != "mode"));
                             m.config_options = options.clone();
                             // sync mode/model courants pour compat UI
                             for o in options {
@@ -1621,7 +1654,7 @@ impl Session {
                                     }
                                 }
                             }
-                            m.agent.clone()
+                            (m.agent.clone(), model_drift)
                         };
                         self.config_gen.fetch_add(1, Ordering::SeqCst);
                         // #471 — idem handshake : la liste live est un
@@ -1642,6 +1675,17 @@ impl Session {
                         // par-modèle) — seuls les écarts sont émis (#447).
                         if !replaying {
                             self.note_config_timeline();
+                        }
+                        // Bascule de modèle annoncée par l'agent : les
+                        // options par-modèle ont pu retomber à leur
+                        // défaut — desired_config est rejoué au prochain
+                        // point sûr (#496). Pendant le spawn le settle
+                        // couvre ; le flag reste armé pour le flush
+                        // post-spawn (agent.rs spawn_agent). Le replay
+                        // de load n'est pas une dérive : ses annonces
+                        // sont l'historique, pas un changement réel.
+                        if model_drift && !replaying {
+                            self.note_model_scoped_drift();
                         }
                     }
                     EventKind::UsageUpdate { used, size, .. } => {

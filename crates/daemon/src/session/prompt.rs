@@ -1366,13 +1366,19 @@ impl Session {
             // Entre deux tours : poser un rename ACP différé pendant
             // celui qui vient de finir — envoyé pendant le RPC il
             // pouvait avorter le tour en silence (#183). Idempotent
-            // (dernier titre seul est envoyé).
+            // (dernier titre seul est envoyé). Même fenêtre pour le
+            // rejeu d'options par-modèle armé par une dérive de
+            // modèle annoncée en cours de tour (#496) — en spawn
+            // détaché : l'await fermerait un cycle de futures Send
+            // via send_prompt (voir spawn_config_replay_flush).
             self.flush_pending_rename().await;
+            self.spawn_config_replay_flush();
         }
         // Fin de drain (file vide, break erreur, retenue) : dernier
         // point ordonné avant le prochain prompt — le RPC échoue en
         // silence si l'agent est mort (toléré).
         self.flush_pending_rename().await;
+        self.spawn_config_replay_flush();
         self.runner_active.store(false, Ordering::SeqCst);
         // Fenêtre de sortie : un push arrivé pendant qu'on rendait le flag
         // (son spawn_drain a pu heurter le CAS et repartir sans livrer) —
@@ -1467,8 +1473,11 @@ impl Session {
                 // Dernier prompt en vol terminé — point sûr pour un
                 // rename différé (le drain pouvait être fini depuis
                 // longtemps : un steer peut être le dernier à rendre
-                // la main, #183).
+                // la main, #183) et pour le rejeu d'options
+                // par-modèle armé par une dérive de modèle (#496 —
+                // spawn détaché, voir spawn_config_replay_flush).
                 self.flush_pending_rename().await;
+                self.spawn_config_replay_flush();
                 // Relais file : un /compact en tête attendait
                 // active_prompts == 0 (#461) — si le runner était
                 // sorti entre-temps, c'est maintenant qu'il peut

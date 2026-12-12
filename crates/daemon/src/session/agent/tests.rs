@@ -389,6 +389,82 @@ fn config_option_calls(dir: &Path) -> Vec<(usize, String, String)> {
         .collect()
 }
 
+/// Faux agent « dérive modèle au 1er tour » (#496) : handshake rapide,
+/// configOptions model (default|swe-2-high) + thought_level
+/// (low|medium|high, défaut medium) ; le set model fait retomber
+/// thought_level à « medium » (options par-modèle) ; le PREMIER
+/// session/prompt annonce un config_option_update où le modèle a
+/// rebasculé à « default » et l'effort à « medium » — la dérive
+/// observée chez claude. req.log comme les autres fakes.
+fn fake_agent_model_drift(dir: &Path) -> PathBuf {
+    let script = dir.join("fake-agent-model-drift.py");
+    let log = dir.join("req.log");
+    std::fs::write(
+        &script,
+        format!(
+            r#"import sys, json
+
+LOG = {log:?}
+CURRENT_MODEL = ["default"]
+
+def ok(mid, result):
+    print(json.dumps({{"jsonrpc": "2.0", "id": mid, "result": result}}), flush=True)
+
+def config_options(model, effort):
+    return [
+        {{"id": "model", "category": "model", "currentValue": model,
+          "options": [{{"value": "default"}}, {{"value": "swe-2-high"}}]}},
+        {{"id": "thought_level", "currentValue": effort,
+          "options": [{{"value": "low"}}, {{"value": "medium"}},
+                      {{"value": "high"}}]}}]
+
+for line in sys.stdin:
+    line = line.strip()
+    if not line:
+        continue
+    msg = json.loads(line)
+    mid = msg.get("id")
+    method = msg.get("method")
+    params = msg.get("params") or {{}}
+    if mid is None:
+        continue
+    with open(LOG, "a") as f:
+        f.write(json.dumps({{"method": method, "params": params}}) + "\n")
+    if method == "initialize":
+        ok(mid, {{"protocolVersion": 1,
+                 "agentCapabilities": {{"loadSession": True}}}})
+    elif method == "session/new":
+        ok(mid, {{"sessionId": "native-drift",
+                 "configOptions": config_options("default", "medium")}})
+    elif method == "session/set_config_option":
+        cid = params.get("configId")
+        val = params.get("value")
+        if cid == "model" and val == "swe-2-high":
+            CURRENT_MODEL[0] = "swe-2-high"
+            ok(mid, {{"configOptions": config_options("swe-2-high", "medium")}})
+        elif cid == "thought_level":
+            ok(mid, {{"configOptions": config_options(CURRENT_MODEL[0], val)}})
+        else:
+            ok(mid, {{}})
+    elif method in ("session/set_model", "session/set_mode"):
+        ok(mid, {{}})
+    elif method == "session/prompt":
+        # Dérive annoncée pendant le tour (#496) : le modèle rapporté
+        # change et les options par-modèle retombent à leur défaut.
+        print(json.dumps({{"jsonrpc": "2.0", "method": "session/update",
+            "params": {{"sessionId": "native-drift",
+                "update": {{"sessionUpdate": "config_option_update",
+                    "configOptions": config_options("default", "medium")}}}}}}),
+            flush=True)
+        ok(mid, {{"stopReason": "end_turn"}})
+"#,
+            log = log.display().to_string()
+        ),
+    )
+    .unwrap();
+    script
+}
+
 /// Faux agent pour #408 review : session/new annonce les configOptions
 /// « mode » (default|spawn-mode|user-mode) et « model »
 /// (default|spawn-model|user-model). Le set_config_option
@@ -2134,6 +2210,75 @@ async fn spawn_window_effort_applied_after_model() {
         "effort replayed before final model set — would be reset: {calls:?}"
     );
     // L'état rapporté final est bien l'effort demandé.
+    let effort_now = s
+        .meta_snapshot()
+        .config_options
+        .iter()
+        .find(|o| o.id == "thought_level")
+        .map(|o| o.current_value.clone());
+    assert_eq!(effort_now.as_deref(), Some("high"));
+    s.kill().await;
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// #496 : l'agent annonce une dérive de modèle PENDANT le tour (modèle
+/// rapporté changé, options par-modèle retombées à leur défaut) —
+/// desired_config doit être rejoué à la frontière sûre : le second
+/// set_config_option thought_level=high part après la dérive, comme
+/// le ferait le rejeu post-set-model du spawn.
+#[tokio::test]
+async fn model_drift_replays_desired_effort() {
+    let Some(py) = python() else {
+        eprintln!("python missing — test skipped");
+        return;
+    };
+    let (s, dir) = tmp_session_cfg("drift", "native-drift", None, None);
+    let agent = fake_agent_model_drift(&dir);
+    let cmd = vec![py, agent.display().to_string()];
+    let ok = s
+        .spawn_agent(
+            &cmd,
+            &Default::default(),
+            None,
+            true,
+            json!([]),
+            None,
+            SpawnHints::default(),
+        )
+        .await
+        .unwrap();
+    assert!(ok && s.is_alive());
+    // Chemin setcfg : modèle puis effort — thought_level=high devient
+    // une condition collante (desired_config, rejouée à chaque spawn
+    // et désormais à chaque dérive de modèle annoncée).
+    s.set_model("swe-2-high").await.unwrap();
+    s.set_config_option("thought_level", "high").await.unwrap();
+    // Premier tour : l'agent annonce model→default + effort→medium.
+    s.send_prompt("hi", false, false).await.unwrap();
+    // Le rejeu part en spawn détaché à la fin du tour : sonder req.log
+    // jusqu'au second set_config_option thought_level=high (le 1er
+    // vient du set live ci-dessus).
+    let effort_high_calls = |dir: &Path| {
+        config_option_calls(dir)
+            .iter()
+            .filter(|(_, c, v)| c == "thought_level" && v == "high")
+            .count()
+    };
+    let mut replayed = false;
+    for _ in 0..100 {
+        if effort_high_calls(&dir) >= 2 {
+            replayed = true;
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    }
+    assert!(
+        replayed,
+        "effort not replayed after model drift: {:?}",
+        config_option_calls(&dir)
+    );
+    // La réponse du rejeu rapporte thought_level=high : meta alignée.
+    tokio::time::sleep(std::time::Duration::from_millis(100)).await;
     let effort_now = s
         .meta_snapshot()
         .config_options

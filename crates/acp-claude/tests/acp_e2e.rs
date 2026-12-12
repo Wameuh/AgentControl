@@ -2260,3 +2260,71 @@ async fn silent_mid_turn_warns_then_cancel_kill_recovers() {
     }
     assert!(!alive, "process wedged toujours vivant: pid {pid}");
 }
+
+// ---------------------------------------------------------------------------
+// #496 : alias frères partageant un resolvedModel — le system/init du
+// premier tour ne doit pas faire rebasculer le modèle choisi.
+// ---------------------------------------------------------------------------
+
+/// « default » et « opus » résolvent vers le MÊME uid (claude-opus-9) :
+/// le system/init émis par claude à chaque (re)démarrage rapporte cet
+/// uid, et l'alignement sur le premier alias de la liste écrasait le
+/// choix « opus » → « default » au premier prompt.
+#[tokio::test]
+async fn first_turn_init_keeps_chosen_model_alias() {
+    let mut scen = effort_scenario();
+    scen["init"]["models"] = json!([
+        {"value":"default","displayName":"Default","resolvedModel":"claude-opus-9",
+         "supportsEffort":true,"supportedEffortLevels":["low","medium","high","xhigh","max"]},
+        {"value":"opus","displayName":"Opus","resolvedModel":"claude-opus-9",
+         "supportsEffort":true,"supportedEffortLevels":["low","medium","high","xhigh","max"]},
+        {"value":"haiku","displayName":"Haiku","resolvedModel":"claude-haiku-9",
+         "supportsEffort":true,"supportedEffortLevels":["low","medium","high"]}
+    ]);
+    // Le vrai claude émet system/init au premier tour avec l'uid résolu.
+    scen["turns"] = json!([[
+        {"type":"system","subtype":"init","session_id":"native-1",
+         "permissionMode":"default","model":"claude-opus-9"},
+        {"type":"result","subtype":"success","is_error":false,"stop_reason":"end_turn",
+         "usage":{"input_tokens":1,"output_tokens":1},
+         "total_cost_usd":0.0,"modelUsage":{}}
+    ]]);
+    let (mut c, _d) = start(scen).await;
+    let r = handshake(&mut c).await;
+    let sid = r["sessionId"].as_str().unwrap().to_string();
+
+    // Chemin création : modèle PUIS effort (ordre du dialog client).
+    c.call(
+        "session/set_config_option",
+        json!({"sessionId":sid,"configId":"model","value":"opus"}),
+    )
+    .await;
+    c.call(
+        "session/set_config_option",
+        json!({"sessionId":sid,"configId":"thought_level","value":"high"}),
+    )
+    .await;
+
+    let seen = c.notes.lock().unwrap().len();
+    c.call(
+        "session/prompt",
+        json!({"sessionId":sid,"prompt":[{"type":"text","text":"hi"}]}),
+    )
+    .await;
+
+    // La ré-annonce post-init doit conserver « opus » (pas de repli
+    // sur l'alias frère « default ») et l'effort « high ».
+    let u = c
+        .wait_update_scan("config_option_update", seen, |_| true)
+        .await;
+    let model = u["configOptions"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|o| o["id"] == "model")
+        .cloned()
+        .expect("model option missing");
+    assert_eq!(model["currentValue"], "opus", "{u}");
+    let opt = thought_level_opt(&u["configOptions"]).expect("thought_level perdu");
+    assert_eq!(opt["currentValue"], "high", "{u}");
+}
