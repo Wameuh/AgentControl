@@ -818,8 +818,9 @@ export class FileExplorer {
   }
 
   /** Largeur « voulue » du panneau : préférence persistée par le drag,
-   *  défaut 620 px (largeur d'ouverture historique — l'arbre + le
-   *  viewer ont besoin de place). Source unique du dimensionnement :
+   *  défaut 700 px (à 620 l'explorateur + le viewer laissaient ~350 px
+   *  de preview — trop étroit pour lire un fichier, revue m-9).
+   *  Source unique du dimensionnement :
    *  le plafond du mode courant borne l'AFFICHAGE, jamais la
    *  préférence — ré-agrandissement = restauration (#485 review). */
   private fpWantedW(): number {

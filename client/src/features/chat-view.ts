@@ -1477,13 +1477,17 @@ export class ChatView {
     const st = s.state ?? "";
     // « dead » = process réellement arrêté (dead/interrupted/failed).
     // « error » est à part : le process peut être encore vivant et le
-    // démon gère certains kinds tout seul (rate_limit/quota = attente
-    // avec retry auto) — ne jamais affirmer « arrêté » ni pousser un
-    // restart manuel dans ce cas (revue PR #561).
+    // démon gère certains kinds tout seul (rate_limit = attente avec
+    // retry auto) — ne jamais affirmer « arrêté » ni pousser un restart
+    // manuel dans ce cas (revue PR #561).
     const dead = st === "dead" || st === "interrupted" || st === "failed";
     const errored = st === "error";
     const errKind = s.last_error?.kind ?? "";
-    const rlWait = errored && (errKind === "rate_limit" || errKind === "quota");
+    // rate_limit SEUL a un retry automatique (error_hold du démon) ;
+    // quota est bloqué jusqu'à action humaine (changement de
+    // plan/profil ou envoi forcé) — pas d'attente passive (revue #561).
+    const rlWait = errored && errKind === "rate_limit";
+    const quota = errored && errKind === "quota";
     const asleep = st === "asleep" || st === "wait-asleep";
     const active = dead || errored || asleep || st === "starting" || st === "compacting";
     if (!active) {
@@ -1497,6 +1501,7 @@ export class ChatView {
       : st === "compacting" ? t("life_compacting")
       : asleep ? t("life_asleep")
       : rlWait ? t("life_rl")
+      : quota ? t("life_quota")
       : dead ? `${sessionStateLabel(st)} — ${t("life_dead")}`
       : errKind ? t("life_error_kind", { kind: errKind })
       : sessionStateLabel("error");
@@ -1510,9 +1515,10 @@ export class ChatView {
       `<span class="sl-ic">${icon(ic)}</span>` +
       `<span class="sl-txt">${esc(txt)}</span>`;
     // Actions : relancer un process mort ou débloquer une erreur
-    // (resume_session rejoue le spawn même si le process vivait),
-    // réveiller une session endormie — jamais sur une attente
-    // rate_limit/quota que le démon solde seul.
+    // (resume_session rejoue le spawn même si le process vivait —
+    // valable aussi pour quota : « forced send, set_model or resume
+    // to unblock »), réveiller une session endormie — jamais sur une
+    // attente rate_limit que le démon solde seul.
     if (dead || asleep || (errored && !rlWait)) {
       html += `<button type="button" class="sl-act" data-life="resume">${esc(asleep ? t("life_wake") : t("resume"))}</button>`;
       // Échec d'auth : le dialogue guidé (login + reprise) est plus

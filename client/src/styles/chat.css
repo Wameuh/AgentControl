@@ -1428,6 +1428,11 @@ html.nocv #events > .ev {
   background: var(--glass); border: 1px solid var(--line);
   border-radius: 8px; padding: 3px 8px; font-size: 11.5px;
 }
+/* Puces-résumé cliquables (M-13) : ouvrent #queue-panel — curseur,
+   survol et focus clavier explicites. */
+.q-item.q-sum { cursor: pointer; }
+.q-item.q-sum:hover { border-color: var(--accent); }
+.q-item.q-sum:focus-visible { outline: 2px solid var(--accent); outline-offset: 1px; }
 .q-item .q-txt {
   flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis;
   white-space: nowrap; color: var(--muted);

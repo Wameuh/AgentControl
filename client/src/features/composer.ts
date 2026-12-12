@@ -890,9 +890,18 @@ export class Composer {
     };
     queue.forEach((txt) => {
       const d = document.createElement("div");
-      d.className = "q-item";
+      d.className = "q-item q-sum";
       d.title = t("queue_inspect");
-      d.onclick = showPanel;
+      d.setAttribute("role", "button");
+      d.tabIndex = 0;
+      const open = () => showPanel();
+      d.onclick = open;
+      d.onkeydown = (e) => {
+        if (e.key === "Enter" || e.key === " ") {
+          e.preventDefault();
+          open();
+        }
+      };
       const sp = document.createElement("span");
       sp.className = "q-txt";
       sp.textContent = txt;
@@ -904,8 +913,18 @@ export class Composer {
     // retirable ; le verdict du RPC la fait basculer file ↔ fil).
     this.qSteers.forEach((txt) => {
       const d = document.createElement("div");
-      d.className = "q-item q-steer";
+      d.className = "q-item q-steer q-sum";
       d.title = `${t("queue_steer_pending")}: ${txt}`;
+      d.setAttribute("role", "button");
+      d.tabIndex = 0;
+      const openSteer = () => showPanel();
+      d.onclick = openSteer;
+      d.onkeydown = (e) => {
+        if (e.key === "Enter" || e.key === " ") {
+          e.preventDefault();
+          openSteer();
+        }
+      };
       const ic = document.createElement("span");
       ic.className = "q-steer-ic";
       ic.innerHTML = icon("steer");
