@@ -156,13 +156,14 @@ body:not(.android) #settings-view.s-searching .s-sec > summary { font-size: 15px
 .s-row.chk > input[type="checkbox"] { order: 2; }
 body:not(.android) .s-row.chk > input[type="checkbox"], body:not(.android) input.s-sw {
   appearance: none; -webkit-appearance: none; flex: none; margin: 0;
-  width: 34px; height: 20px; border-radius: 999px; position: relative;
+  /* 24 px de haut = cible minimale desktop (revue galerie m-17). */
+  width: 38px; height: 24px; border-radius: 999px; position: relative;
   background: rgba(var(--tint-rgb), .22); cursor: pointer;
   transition: background .18s cubic-bezier(.2, .8, .2, 1);
 }
 body:not(.android) .s-row.chk > input[type="checkbox"]::after, body:not(.android) input.s-sw::after {
   content: ""; position: absolute; top: 3px; left: 3px;
-  width: 14px; height: 14px; border-radius: 50%; background: var(--ink);
+  width: 18px; height: 18px; border-radius: 50%; background: var(--ink);
   transition: transform .18s cubic-bezier(.2, .8, .2, 1);
 }
 body:not(.android) .s-row.chk > input[type="checkbox"]:checked, body:not(.android) input.s-sw:checked { background: var(--accent); }
@@ -264,7 +265,7 @@ body:not(.android) .s-row.chk > input[type="checkbox"]:focus-visible, body:not(.
 .s-mx td.mx-ev .s-desc { display: block; margin-top: 1px; }
 .mx-head { display: flex; align-items: center; gap: 10px; cursor: pointer; }
 .mx-sub { display: flex; align-items: center; gap: 8px; margin-top: 8px; font-weight: 400; font-size: 12px; color: var(--dim); }
-#s-snd-vol { accent-color: var(--accent); width: 110px; flex: none; }
+#s-snd-vol { accent-color: var(--accent); width: 110px; flex: none; height: 26px; }
 #s-snd-volv { min-width: 34px; font-variant-numeric: tabular-nums; color: var(--muted); }
 .mx-cell { display: flex; align-items: center; gap: 8px; }
 .mx-cell .s-preset {
@@ -272,15 +273,32 @@ body:not(.android) .s-row.chk > input[type="checkbox"]:focus-visible, body:not(.
   background: rgba(var(--tint-rgb), .07); border: 1px solid var(--line);
   border-radius: 8px; color: var(--ink); font-family: inherit;
 }
-.s-play { padding: 4px 7px; }
+.s-play { padding: 6px 10px; min-width: 30px; min-height: 30px; }
 .s-play .ic { width: 12px; height: 12px; display: block; }
-.s-mx tr.mx-foot td { background: rgba(var(--tint-rgb), .025); }
+.s-mx tr.mx-foot td { background: rgba(var(--tint-rgb), .025); border-top: 1px dashed var(--line); }
 .s-mx tr.mx-foot td:first-child { border-bottom-left-radius: 10px; }
 .s-mx tr.mx-foot td:last-child { border-bottom-right-radius: 10px; }
 /* Canal coupé : cases grisées sauf « Tester » (aperçu + déblocage autoplay). */
 .mx-cell.off > input, .mx-cell.off > select, .mx-sub.off > input,
 .mx-sub.off > span, .mx-sub.off > output { opacity: .45; }
 .s-mx.no-os .mx-os-col { display: none; }
+
+/* Permission OS des notifications bloquée (M-18) : la colonne
+   « notifications système » est grisée — les interrupteurs restent
+   visibles mais inertes, le bandeau .s-banner au-dessus du tableau
+   porte le message et l'action « Réessayer ». */
+.s-banner {
+  display: flex; align-items: center; gap: 10px; flex-wrap: wrap;
+  margin: 0 0 8px; padding: 8px 12px;
+  border: 1px solid color-mix(in srgb, var(--warn) 45%, transparent);
+  border-radius: 10px; background: color-mix(in srgb, var(--warn) 8%, transparent);
+  color: var(--warn); font-size: 12.5px;
+}
+.s-banner[hidden] { display: none; }
+.s-banner .s-test { margin-left: auto; }
+/* .mx-os-col est porté par le th/td lui-même, pas par un wrapper. */
+.s-mx.perm-blocked th.mx-os-col { color: var(--dim); }
+.s-mx.perm-blocked td.mx-os-col { opacity: .55; }
 
 /* ---- Barre d'enregistrement ---- */
 #s-savebar {

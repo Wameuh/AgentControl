@@ -46,7 +46,7 @@
             <button id="sv-agents" class="sv on" role="tab" data-i18n-title="view_agents_title" title="Agent sessions"><span class="sv-ic" data-icon="bot"></span><span data-i18n="view_agents">Agents</span></button>
             <button id="sv-repos" class="sv" role="tab" data-i18n-title="view_repos_title" title="Pull requests"><span class="sv-ic" data-icon="pr"></span><span data-i18n="view_repos">Repos</span><span id="sv-count" hidden></span></button>
             <button id="sv-backlog" class="sv" role="tab" data-i18n-title="view_backlog_title" title="Backlog"><span class="sv-ic" data-icon="backlog"></span><span data-i18n="view_backlog">Backlog</span><span id="sv-bcount" hidden></span></button>
-            <button id="sv-map" class="sv" role="tab" data-i18n-title="map_title" title="Diagram"><span class="sv-ic" data-icon="map"></span><span data-i18n="map_title">Diagram</span></button>
+            <button id="sv-map" class="sv" role="tab" data-i18n-title="map_title" title="Diagram"><span class="sv-ic" data-icon="graph"></span><span data-i18n="map_title">Diagram</span></button>
           </div>
           <div id="sess-filter">
             <div id="sess-filter-box">
@@ -396,6 +396,11 @@
                   <!-- Matrice événements × canaux : les ids historiques
                        (s-snd*, s-notif*) sont conservés — staging et tests
                        inchangés. Colonne OS masquée en web (.no-os). -->
+                  <div class="s-banner s-warn" id="s-snd-blocked" hidden><span data-i18n="sounds_blocked">Audio blocked until you interact — click anywhere or press Test</span></div>
+                  <div class="s-banner s-warn" id="s-notif-denied" hidden>
+                    <span data-i18n="notif_denied">Notifications are blocked — allow AgentControl in the OS notification settings</span>
+                    <button type="button" class="s-test" id="s-notif-retry" data-i18n="notif_retry">Retry</button>
+                  </div>
                   <div class="s-mx-wrap">
                   <table id="s-alerts" class="s-mx">
                     <thead>
@@ -437,8 +442,6 @@
                     </tbody>
                   </table>
                   </div>
-                  <p class="s-desc s-warn" id="s-snd-blocked" hidden><span data-i18n="sounds_blocked">Audio blocked until you interact — click anywhere or press Test</span></p>
-                  <p class="s-desc s-warn" id="s-notif-denied" hidden><span data-i18n="notif_denied">Notifications are blocked — allow AgentControl in the OS notification settings</span></p>
                 </div>
               </details>
               <details class="s-sec" id="s-sec-files" data-scope="app" data-rail-icon="folder">
@@ -667,8 +670,8 @@
                 <div class="cv-actions">
                   <button type="button" id="cv-form-reset" data-i18n="cancel" hidden>Cancel</button>
                   <button type="button" id="c-scan" data-i18n="qr_scan">Scan QR</button>
-                  <button type="button" id="cv-save" data-i18n="save" hidden>Save</button>
-                  <button id="c-go" data-i18n="connect">Connect</button>
+                  <button type="button" id="cv-save" class="primary" data-i18n="save" hidden>Save</button>
+                  <button id="c-go" class="primary" data-i18n="connect">Connect</button>
                 </div>
                 <div id="cv-pacc" hidden>
                   <h4 data-i18n="pair_acc_h">Paired access</h4>
@@ -787,7 +790,7 @@
                   <div class="cv-actions">
                     <button type="button" id="ce-del" class="danger" hidden data-i18n="delete">Delete</button>
                     <button type="button" id="ce-cancel" data-i18n="cancel">Cancel</button>
-                    <button type="button" id="ce-save" data-i18n="comp_save">Save</button>
+                    <button type="button" id="ce-save" class="primary" data-i18n="comp_save">Save</button>
                   </div>
                 </div>
               </div>
@@ -1043,6 +1046,7 @@
     <dialog id="dlg-new">
       <form method="dialog" id="form-new">
         <h3 data-i18n="new_session_h">New session</h3>
+        <p id="f-target" class="f-target" hidden></p>
         <label id="f-conn-wrap" hidden><span data-i18n="server_label">Server</span> <select id="f-conn"></select></label>
         <label><span data-i18n="agent">Agent</span> <select id="f-agent"></select><span id="f-agent-spin" class="spin-ico" data-icon="loader" hidden></span></label>
         <label><span data-i18n="workdir">Working directory</span> <input id="f-cwd" placeholder="/home/agent/projet" required /></label>
@@ -1057,7 +1061,7 @@
         <div id="f-err" class="dlg-err" role="alert" hidden></div>
         <menu>
           <button type="button" id="f-cancel" data-i18n="cancel">Cancel</button>
-          <button id="f-create" value="default" data-i18n="create">Create</button>
+          <button id="f-create" class="primary" value="default" data-i18n="create">Create</button>
         </menu>
       </form>
     </dialog>
@@ -1073,7 +1077,7 @@
         <div id="fu-err" class="dlg-err" role="alert" hidden></div>
         <menu>
           <button type="button" id="fu-cancel" data-i18n="cancel">Cancel</button>
-          <button id="fu-ok" value="default" data-i18n="apply">Apply</button>
+          <button id="fu-ok" value="default" class="primary" data-i18n="apply">Apply</button>
         </menu>
       </form>
     </dialog>
@@ -1110,7 +1114,7 @@
         <menu>
           <button type="button" id="fd-stay" data-i18n="dirty_stay">Keep editing</button>
           <button type="button" id="fd-discard" data-i18n="dirty_discard">Discard</button>
-          <button type="button" id="fd-save" data-i18n="dirty_save">Save</button>
+          <button type="button" id="fd-save" class="primary" data-i18n="dirty_save">Save</button>
         </menu>
       </form>
     </dialog>
@@ -1150,7 +1154,7 @@
         <menu>
           <button type="button" id="g-none" data-i18n="group_none">No group</button>
           <button type="button" id="g-cancel" data-i18n="cancel">Cancel</button>
-          <button id="g-ok" value="ok" data-i18n="ok">OK</button>
+          <button id="g-ok" value="ok" class="primary" data-i18n="ok">OK</button>
         </menu>
       </form>
     </dialog>
@@ -1186,7 +1190,7 @@
         <div id="cp-err" class="dlg-err" role="alert" hidden></div>
         <menu>
           <button type="button" id="cp-cancel" data-i18n="cancel">Cancel</button>
-          <button id="cp-ok" value="default" data-i18n="apply">Apply</button>
+          <button id="cp-ok" value="default" class="primary" data-i18n="apply">Apply</button>
         </menu>
       </form>
     </dialog>
@@ -1201,10 +1205,16 @@
       <form method="dialog">
         <h3 data-i18n="qr_share_h">Pair a device</h3>
         <div class="qr-ep">
-          <input id="qr-user" autocomplete="off" spellcheck="false" data-i18n-ph="qr_user_ph" placeholder="user" />
-          <input id="qr-host" autocomplete="off" spellcheck="false" data-i18n-ph="host_ph" placeholder="server" />
-          <input id="qr-port" type="number" min="1" max="65535" value="22" />
-          <button type="button" id="qr-gen" data-i18n="qr_gen">Generate</button>
+          <label class="qr-f"><span data-i18n="user_label">User</span>
+            <input id="qr-user" autocomplete="off" spellcheck="false" data-i18n-ph="qr_user_ph" placeholder="user" /></label>
+          <label class="qr-f"><span data-i18n="host_label">Host</span>
+            <input id="qr-host" autocomplete="off" spellcheck="false" data-i18n-ph="host_ph" placeholder="server" /></label>
+          <label class="qr-f qr-f-port"><span data-i18n="ssh_port_label">SSH port</span>
+            <input id="qr-port" type="number" min="1" max="65535" value="22" /></label>
+        </div>
+        <p class="qr-hint" data-i18n="qr_port_hint">SSH port of the server — the daemon port comes from the saved connection.</p>
+        <div class="qr-gen-row">
+          <button type="button" id="qr-gen" class="primary" data-i18n="qr_gen">Generate</button>
         </div>
         <canvas id="qr-canvas" hidden></canvas>
         <p id="qr-ttl" class="qr-ttl"></p>
@@ -1243,7 +1253,7 @@
         <p id="pair-msg"></p>
         <menu>
           <button value="cancel" data-i18n="cancel">Cancel</button>
-          <button id="pair-go" type="button" data-i18n="pair_go">Save &amp; connect</button>
+          <button id="pair-go" type="button" class="primary" data-i18n="pair_go">Save &amp; connect</button>
         </menu>
       </form>
     </dialog>
@@ -1254,7 +1264,7 @@
         <p id="dupdate-msg"></p>
         <menu>
           <button value="later" data-i18n="later">Later</button>
-          <button id="dupdate-go" type="button" data-i18n="update_now">Update now</button>
+          <button id="dupdate-go" type="button" class="primary" data-i18n="update_now">Update now</button>
         </menu>
       </form>
     </dialog>
@@ -1265,7 +1275,7 @@
         <p id="outdated-msg"></p>
         <menu>
           <button value="later" data-i18n="later">Later</button>
-          <button id="outdated-update" type="button" data-i18n="update_now">Update now</button>
+          <button id="outdated-update" type="button" class="primary" data-i18n="update_now">Update now</button>
         </menu>
       </form>
     </dialog>
@@ -1294,7 +1304,7 @@
               <span><span data-i18n="about_release">Latest release</span> : <b id="about-remote-ver" class="about-ver"></b></span>
             </div>
             <div><a id="about-gh" href="https://github.com/Wameuh/AgentControl">github.com/Wameuh/AgentControl</a></div>
-            <div class="about-eng" id="about-engine"></div>
+            <details class="about-diag"><summary data-i18n="about_diag">Diagnostics</summary><div class="about-eng" id="about-engine"></div></details>
             <div><span data-i18n="license_label">License</span> : MIT</div>
           </div>
         </div>

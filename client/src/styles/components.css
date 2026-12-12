@@ -37,7 +37,7 @@
 
 /* --- Onglet Installés ------------------------------------------------ */
 
-#comp-list { display: flex; flex-direction: column; gap: 6px; max-width: 720px; }
+#comp-list { display: flex; flex-direction: column; gap: 6px; max-width: 880px; }
 .comp-none { color: var(--dim); font-size: 13px; padding: 20px 4px; }
 .comp {
   display: flex; align-items: center; gap: 10px;
@@ -77,15 +77,18 @@
   overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .comp-acts { display: flex; gap: 2px; flex: none; }
 .comp-acts button {
-  background: none; border: none; color: var(--dim); cursor: pointer;
+  /* Fond discret mais présent : les icônes nues se perdaient sur fond
+     sombre (revue galerie M-15). */
+  background: rgba(var(--tint-rgb), .07); border: 1px solid var(--line);
+  color: var(--dim); cursor: pointer;
   padding: 6px; border-radius: 6px; min-width: 30px; min-height: 30px;
 }
-.comp-acts button:hover { color: var(--ink); background: rgba(var(--tint-rgb), .08); }
+.comp-acts button:hover { color: var(--ink); background: rgba(var(--tint-rgb), .14); border-color: var(--line-strong); }
 .comp-acts .ic { width: 14px; height: 14px; display: inline-block; vertical-align: middle; }
 
 /* --- Onglet Catalogue ------------------------------------------------ */
 
-#comp-catalog { display: flex; flex-direction: column; gap: 8px; max-width: 720px; }
+#comp-catalog { display: flex; flex-direction: column; gap: 8px; max-width: 880px; }
 .cat-card {
   border: 1px solid var(--line); border-radius: 10px; padding: 10px 12px;
   display: flex; flex-direction: column; gap: 6px;

@@ -17,6 +17,9 @@ interface MenuItem {
   icon: IconName;
   /** Raccourci affiché (« Ctrl , ») ou précision (nom d'hôte). */
   hint?: string;
+  /** Précision accolée au libellé (nom d'hôte) — PAS dans la colonne
+   *  des raccourcis où elle se lisait comme un raccourci (revue c-5). */
+  hintInline?: boolean;
   kbd?: boolean;
   fn: () => void;
   sep?: boolean;
@@ -93,7 +96,7 @@ export class OptionsMenu {
       const ck = d.connKey();
       const host = ck && ck !== "web" ? connLabel(ck) : "";
       out.push(
-        { label: t("comp_h"), icon: "tool", hint: host, fn: () => void this.run(d.openComponents) },
+        { label: t("comp_h"), icon: "tool", hint: host, hintInline: true, fn: () => void this.run(d.openComponents) },
         { label: t("orch_h"), icon: "users", fn: () => void this.run(d.openOrchestrator) },
       );
     }
@@ -122,8 +125,12 @@ export class OptionsMenu {
       b.type = "button";
       b.setAttribute("role", "menuitem");
       b.innerHTML =
-        `${icon(it.icon)}<span class="tbm-l">${esc(it.label)}</span>` +
-        (it.hint ? `<span class="${it.kbd ? "tbm-kbd" : "tbm-hint"}">${esc(it.hint)}</span>` : "");
+        `${icon(it.icon)}<span class="tbm-l">${esc(it.label)}` +
+        (it.hintInline && it.hint ? ` <span class="tbm-sub">${esc(it.hint)}</span>` : "") +
+        `</span>` +
+        (it.hint && !it.hintInline
+          ? `<span class="${it.kbd ? "tbm-kbd" : "tbm-hint"}">${esc(it.hint)}</span>`
+          : "");
       b.onclick = () => {
         this.close();
         it.fn();

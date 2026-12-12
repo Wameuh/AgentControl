@@ -735,21 +735,35 @@ export class ConnView {
         ? `<span class="cv-st cv-st-${st ?? "down"}">${esc(
             this.conns.tip(st ?? "down", key).split(" — ")[0])}</span>`
         : "";
+      // Icônes + libellé court (revue galerie m-23) : cinq glyphes nus
+      // étaient indiscernables — le texte lève l'ambiguïté, l'icône
+      // reste le repère visuel. Icônes inline : hydrateIcons() ne
+      // tourne qu'au boot — un <li> créé après resterait vide.
+      const act = (cls: string, ic: Parameters<typeof icon>[0],
+        label: string, title: string) =>
+        `<button type="button" class="${cls}" title="${q(esc(title))}"` +
+        // aria-label : le libellé .cv-bl passe en icône seule sous
+        // 620 px — le nom accessible doit survivre (revue #563).
+        ` aria-label="${q(esc(label))}">` +
+        `${icon(ic)}<span class="cv-bl">${esc(label)}</span></button>`;
       li.innerHTML =
         `${dot}<span class="cv-name">${esc(c.kind)} ${esc(c.host ?? c.addr ?? c.path ?? "local")}</span>` +
         status +
         `<span class="cv-btns">` +
-        // Icônes inline : hydrateIcons() ne tourne qu'au boot — un
-        // <li> créé après resterait avec des boutons vides.
-        `<button type="button" class="cv-go" title="${q(esc(t("cv_connect_here")))}">${icon("play")}</button>` +
+        // Déjà connectée → « Reconnecter » plutôt que « Connecter » :
+        // le ▷ nu sur une conn active se lisait comme un doublon
+        // (revue galerie m-23).
+        act("cv-go", "play",
+          bound && st === "ok" ? t("ctx_reconnect") : t("connect"),
+          t("cv_connect_here")) +
         (isAndroid() || isWeb
           ? ""
-          : `<button type="button" class="cv-new" title="${q(esc(t("conn_spawn")))}">${icon("external")}</button>`) +
+          : act("cv-new", "external", t("conn_spawn_short"), t("conn_spawn"))) +
         (c.kind === "ssh" && !isWeb
-          ? `<button type="button" class="cv-qr" title="${q(esc(t("qr_share")))}">${icon("qr")}</button>`
+          ? act("cv-qr", "qr", t("qr_share_short"), t("qr_share"))
           : "") +
-        `<button type="button" class="cv-edit" title="${q(esc(t("edit_conn")))}">${icon("edit")}</button>` +
-        `<button type="button" class="cv-del danger" title="${q(esc(t("ctx_delete_conn")))}">${icon("trash")}</button>` +
+        act("cv-edit", "edit", t("edit_conn_short"), t("edit_conn")) +
+        act("cv-del danger", "trash", t("delete"), t("ctx_delete_conn")) +
         `</span>`;
       (li.querySelector(".cv-go") as HTMLButtonElement).onclick = () =>
         void this.go({ ...c });

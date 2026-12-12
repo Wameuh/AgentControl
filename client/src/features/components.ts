@@ -379,7 +379,9 @@ export class ComponentsPanel {
     const alive = state === "running" || state === "starting" || state === "degraded";
     act("play", t("comp_start"), () => void this.lifecycle(it.name, "start"),
       managed && !alive);
-    act("close", t("comp_stop"), () => void this.lifecycle(it.name, "stop"),
+    // « power » et non « close » : le × se lisait comme une fermeture
+    // de panneau (revue galerie M-15).
+    act("power", t("comp_stop"), () => void this.lifecycle(it.name, "stop"),
       managed && alive);
     act("refresh", t("comp_restart"), () => void this.lifecycle(it.name, "restart"),
       managed && alive);
@@ -915,6 +917,21 @@ export class ComponentsPanel {
     wrap.className = "wp";
     const rows = document.createElement("div");
     rows.className = "wp-rows";
+    // En-têtes de colonnes (revue galerie M-17) : 5 champs par ligne
+    // sans repères étaient illisibles — la grille du header épouse
+    // celle des .wp-row (dialogs.css / params.css).
+    const head = document.createElement("div");
+    head.className = "wp-head";
+    for (const k of [
+      "wp_col_profile", "wp_col_slots", "wp_col_model",
+      "wp_col_effort", "wp_col_mode",
+    ] as const) {
+      const h = document.createElement("span");
+      h.textContent = t(k);
+      head.appendChild(h);
+    }
+    head.appendChild(document.createElement("span"));
+    rows.appendChild(head);
     const hidden = document.createElement("input");
     hidden.type = "hidden";
     const profiles = ps.choices ?? [];
@@ -983,6 +1000,7 @@ export class ComponentsPanel {
       };
       const profile = document.createElement("select");
       profile.className = "wp-profile";
+      profile.setAttribute("aria-label", t("wp_col_profile"));
       const cur0 = e?.profile ?? "";
       const known = profiles.length ? profiles : [cur0].filter(Boolean);
       for (const p of known) {
@@ -1003,6 +1021,7 @@ export class ComponentsPanel {
       count.min = "0";
       count.step = "1";
       count.value = String(e?.count ?? 1);
+      count.setAttribute("aria-label", t("wp_col_slots"));
       const dlIds = ["model", "effort", "mode"].map((f) => `wp-dl-${uid++}-${f}`);
       const dls = dlIds.map((id) => {
         const dl = document.createElement("datalist");
@@ -1015,6 +1034,10 @@ export class ComponentsPanel {
         inp.placeholder = f === "model" ? t("wp_ph_model")
           : f === "effort" ? t("wp_ph_effort") : t("wp_ph_mode");
         inp.setAttribute("list", dlIds[i]);
+        inp.setAttribute("aria-label", t(`wp_col_${f}`));
+        // « mode » n'était expliqué nulle part : le titre dit que c'est
+        // un forçage du mode agent, vide = défaut du profil (M-17).
+        if (f === "mode") inp.title = t("wp_mode_tip");
         inp.value = (e?.[f] as string | undefined) ?? "";
         inp.addEventListener("input", sync);
         return inp;

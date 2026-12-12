@@ -35,6 +35,12 @@ body.android #tb-options { display: none; }
 }
 #tb-menu-pop button .ic, #ch-more-pop button .ic { width: 15px; height: 15px; color: var(--dim); flex: none; }
 #tb-menu-pop .tbm-l, #ch-more-pop .tbm-l { flex: 1; min-width: 0; }
+/* Précision accolée au libellé (ex. hôte de la connexion liée) —
+   distincte des raccourcis de la colonne de droite (revue c-5). */
+#tb-menu-pop .tbm-sub, #ch-more-pop .tbm-sub {
+  color: var(--dim); font-size: 11.5px; font-weight: 400;
+  overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
+}
 #tb-menu-pop .tbm-hint, #ch-more-pop .tbm-hint { color: var(--dim); font-size: 11.5px; max-width: 120px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 #tb-menu-pop .tbm-kbd, #ch-more-pop .tbm-kbd {
   font-family: Mono, ui-monospace, monospace; font-size: 10.5px; color: var(--dim);
