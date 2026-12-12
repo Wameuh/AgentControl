@@ -113,7 +113,7 @@ export const de: Record<Key, string> = {
   qr_paired: "gekoppelt ({label}) — Einmalschlüssel vernichtet",
   qr_expired: "Code abgelaufen — neuen generieren",
   qr_gone: "Kopplung abgebrochen oder widerrufen",
-  qr_ttl: "läuft ab in {s} s",
+  qr_ttl: "läuft ab in {d}",
   qr_alt_h: "Andere Methoden",
   qr_alt_creds: "Permanente Zugangsdaten (Vollzugriff)",
   qr_alt_ep: "Nur Endpunkt (manuelle Schlüsselinstallation)",

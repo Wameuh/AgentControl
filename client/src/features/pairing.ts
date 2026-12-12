@@ -22,6 +22,7 @@ import { invoke } from "../core/bridge";
 import { $, esc } from "../core/dom";
 import { accentOf, isAndroid } from "../core/chrome";
 import { t } from "../i18n";
+import { fmtDur } from "../core/format";
 import { codeLabel, codedErrorMsg } from "../core/errcode";
 import { parsePair } from "./pair-payload";
 import type { SavedConn } from "../core/types";
@@ -79,7 +80,7 @@ async function drawQr(payload: string) {
  *  vérité reste pair_poll → "expired", l'affichage est indicatif). */
 function startCountdown(s: PairSession) {
   const tick = () => {
-    $("qr-ttl").textContent = s.left > 0 ? t("qr_ttl", { s: s.left }) : "";
+    $("qr-ttl").textContent = s.left > 0 ? t("qr_ttl", { d: fmtDur(s.left) }) : "";
   };
   tick();
   clearInterval(qrTimer);

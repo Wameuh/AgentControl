@@ -111,7 +111,7 @@ export const fr: Record<Key, string> = {
   qr_paired: "appairé ({label}) — clé jetable détruite",
   qr_expired: "code expiré — régénérez-en un",
   qr_gone: "appairage annulé ou révoqué",
-  qr_ttl: "expire dans {s} s",
+  qr_ttl: "expire dans {d}",
   qr_alt_h: "Autres méthodes",
   qr_alt_creds: "Identifiants permanents (accès complet)",
   qr_alt_ep: "Endpoint seul (pose manuelle de la clé)",
