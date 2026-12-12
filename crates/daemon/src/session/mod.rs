@@ -179,6 +179,15 @@ pub struct Session {
     /// pendant session/prompt peut avorter le tour silencieusement
     /// (#183). Posé entre deux tours ou à la fin du drain.
     pending_rename: Mutex<Option<String>>,
+    /// Rejeu `replay_model_scoped_config` armé par une annonce
+    /// configOptions dont le modèle courant a CHANGÉ hors fenêtre de
+    /// spawn (re-résolution provider au premier tour, bascule côté
+    /// agent…) : les options par-modèle (thought_level…) ont pu
+    /// retomber à leur défaut — desired_config les ré-affirme au
+    /// prochain point sûr, même contrainte #183 que pending_rename
+    /// (#496). Soldé par flush_pending_config_replay entre deux tours,
+    /// fin de drain, ou spawn d'une tâche quand la session est idle.
+    pending_model_scoped_replay: std::sync::atomic::AtomicBool,
     /// `session/rename` déclaré supporté par l'agent : un premier refus
     /// « method not found » (-32601) le marque non supporté pour la
     /// durée de la session — l'appel est optionnel, pas la peine de
@@ -641,6 +650,7 @@ impl Session {
             busy: std::sync::atomic::AtomicBool::new(false),
             active_prompts: AtomicU64::new(0),
             pending_rename: Mutex::new(None),
+            pending_model_scoped_replay: std::sync::atomic::AtomicBool::new(false),
             rename_supported: std::sync::atomic::AtomicBool::new(true),
             config_option_supported: std::sync::atomic::AtomicBool::new(true),
             expected_exit: std::sync::atomic::AtomicBool::new(false),

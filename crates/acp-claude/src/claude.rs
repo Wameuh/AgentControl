@@ -828,10 +828,20 @@ async fn handle_system(shared: &Arc<Shared>, v: &Value) {
                 i.mode = pm.to_string();
             }
             // model = id résolu (ex. claude-haiku-5-5) : si un alias
-            // connu le résout, on aligne currentModelId dessus.
+            // connu le résout, on aligne currentModelId dessus — SAUF
+            // si le modèle courant résout déjà vers ce même uid :
+            // plusieurs alias partagent un resolvedModel (« default »
+            // et « opus » → claude-opus-5-5), réaligner écraserait le
+            // choix explicite à chaque system/init (#496).
             if let Some(resolved) = v.get("model").and_then(Value::as_str) {
-                if let Some(m) = i.models.iter().find(|m| m.resolved == resolved) {
-                    i.model = m.value.clone();
+                let cur_ok = i
+                    .models
+                    .iter()
+                    .any(|m| m.value == i.model && m.resolved == resolved);
+                if !cur_ok {
+                    if let Some(m) = i.models.iter().find(|m| m.resolved == resolved) {
+                        i.model = m.value.clone();
+                    }
                 }
             }
             drop(i);
