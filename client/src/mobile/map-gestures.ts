@@ -4,7 +4,6 @@
 // par-dessus — le geste survit aux re-rendus.
 
 import { $ } from "../core/dom";
-import { isAndroid } from "../core/chrome";
 
 interface Vb {
   x: number;
@@ -122,7 +121,6 @@ function swallowClick(svg: SVGSVGElement) {
 }
 
 export function initMapGestures() {
-  if (!isAndroid()) return;
   const svg = document.getElementById("map-svg") as SVGSVGElement | null;
   if (!svg) return;
 
@@ -150,20 +148,29 @@ export function initMapGestures() {
   }).observe(svg, { attributes: true, attributeFilter: ["viewBox"] });
 
   svg.addEventListener("pointerdown", (e) => {
+    // Souris : seul le bouton principal engage un geste (le clic
+    // droit reste à la page).
+    if (e.pointerType === "mouse" && e.button !== 0) return;
     svg.removeEventListener("click", eat, { capture: true });
-    svg.setPointerCapture(e.pointerId);
+    // Pas de capture immédiate : pendant la capture, le click conclus
+    // est redispatché sur #map-svg et la délégation e.target.closest()
+    // ne trouverait plus le nœud. On ne capture qu'une fois le drag
+    // avéré (> 8 px, même seuil que swallowClick).
     pts.set(e.pointerId, { x0: e.clientX, y0: e.clientY, x: e.clientX, y: e.clientY });
     if (pts.size === 1) moved = 0;
     if (pts.size === 2) armPinch();
   });
   svg.addEventListener("pointermove", (e) => {
     const p = pts.get(e.pointerId);
-    if (!p) return;
+    // Survol souris/stylet sans bouton enfoncé : pas de pan.
+    if (!p || e.buttons === 0) return;
     const dx = e.clientX - p.x;
     const dy = e.clientY - p.y;
     p.x = e.clientX;
     p.y = e.clientY;
     moved = Math.max(moved, Math.hypot(p.x - p.x0, p.y - p.y0));
+    if (!svg.hasPointerCapture(e.pointerId) && moved > 8)
+      svg.setPointerCapture(e.pointerId);
     if (pts.size === 1) {
       const s = scale(svg);
       cx -= dx * s;
@@ -197,4 +204,30 @@ export function initMapGestures() {
   };
   svg.addEventListener("pointerup", up);
   svg.addEventListener("pointercancel", up);
+
+  // Molette : zoom avant/arrévié vers le curseur (utile partout où la
+  // vue déborde — petits écrans, desktop étroit).
+  svg.addEventListener(
+    "wheel",
+    (e) => {
+      e.preventDefault();
+      if (!ref) return;
+      const z1 = zoom;
+      const z2 = clamp(z1 * Math.exp(-e.deltaY * 0.0015), 0.5, 4);
+      if (z2 === z1) return;
+      const v = view();
+      if (!v) return;
+      const r = svg.getBoundingClientRect();
+      const u = Math.max(v.w / r.width, v.h / r.height); // unités SVG / px
+      // Point SVG sous le curseur — il reste fixe pendant le zoom.
+      const ax = cx + (e.clientX - (r.left + r.width / 2)) * u;
+      const ay = cy + (e.clientY - (r.top + r.height / 2)) * u;
+      const k = z1 / z2;
+      cx = ax - (ax - cx) * k;
+      cy = ay - (ay - cy) * k;
+      zoom = z2;
+      apply(svg);
+    },
+    { passive: false },
+  );
 }

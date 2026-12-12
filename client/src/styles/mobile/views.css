@@ -4,30 +4,32 @@ body.android #s-bganim-row { display: none; }
 /* Écran d'accueil */
 body.android #empty-cta { min-height: 44px; }
 
-/* ── Chrome de l'accueil (m-home) : titre de vue, puce connexion,
-   loupe → filtre. #chat couvre la titlebar hors accueil — ces éléments
-   n'existent visuellement qu'en m-home. ─────────────────────────────── */
+/* ── Chrome de l'accueil (m-home) et du diagramme (m-map) : titre de
+   vue, puce connexion. #chat couvre la titlebar hors de ces deux
+   écrans — ces éléments n'existent visuellement qu'en m-home/m-map.
+   Le diagramme garde la même barre que l'accueil (m-37) ; la loupe
+   de filtre reste propre à l'accueil. ────────────────────────────── */
 #m-home-title, #m-conn, #m-search { display: none; }
-body.android.m-home #titlebar-title { display: none; }
-body.android.m-home #m-home-title {
+body.android:is(.m-home, .m-map) #titlebar-title { display: none; }
+body.android:is(.m-home, .m-map) #m-home-title {
   display: block; flex: 1; min-width: 0;
   font-size: 17px; font-weight: 600; color: var(--ink);
   overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
 }
-body.android.m-home #m-conn:not([hidden]) {
+body.android:is(.m-home, .m-map) #m-conn:not([hidden]) {
   display: inline-flex; align-items: center; gap: 6px; flex: none;
   min-height: 44px; max-width: 40%; padding: 0 12px;
   border: 1px solid var(--line); border-radius: 999px;
   background: rgba(var(--tint-rgb), .06); color: var(--ink);
   font: inherit; font-size: 13px; cursor: pointer;
 }
-body.android.m-home #m-conn .m-conn-l {
+body.android:is(.m-home, .m-map) #m-conn .m-conn-l {
   overflow: hidden; text-overflow: ellipsis; white-space: nowrap; min-width: 0;
 }
-body.android.m-home #m-conn .conn-st { display: inline-flex; flex: none; }
-body.android.m-home #m-conn .conn-st .ic { width: 9px; height: 9px; display: block; }
-body.android.m-home #m-conn .conn-st.warn .ic { width: 11px; height: 11px; }
-body.android.m-home #m-conn > .ic {
+body.android:is(.m-home, .m-map) #m-conn .conn-st { display: inline-flex; flex: none; }
+body.android:is(.m-home, .m-map) #m-conn .conn-st .ic { width: 9px; height: 9px; display: block; }
+body.android:is(.m-home, .m-map) #m-conn .conn-st.warn .ic { width: 11px; height: 11px; }
+body.android:is(.m-home, .m-map) #m-conn > .ic {
   width: 13px; height: 13px; display: block; flex: none; color: var(--dim);
 }
 body.android.m-home #m-search {

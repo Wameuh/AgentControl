@@ -22,9 +22,9 @@
 #map-stats { flex: 1; color: var(--dim); font-size: 12px; }
 #map-body { position: relative; flex: 1; overflow: hidden; }
 #map-svg { width: 100%; height: 100%; display: block; }
-/* Pan/pincement gérés en Pointer Events par mobile/map-gestures.ts —
+/* Pan/pincement molette gérés en Pointer Events par map-gestures.ts —
    empêche le navigateur de les convertir en scroll/zoom de page. */
-body.android #map-svg { touch-action: none; }
+#map-svg { touch-action: none; }
 #map-svg .map-empty { fill: var(--dim); font-size: 15px; text-anchor: middle; }
 
 /* --- Arêtes --- */
@@ -80,7 +80,13 @@ body.android #map-svg { touch-action: none; }
   text-anchor: middle; paint-order: stroke; stroke: var(--bg);
   stroke-width: 3;
 }
-#map-svg .grp:hover .grp-label { fill: var(--ink); }
+/* Le libellé vit dans la couche map-top (au-dessus des nœuds) — il
+   n'est plus enfant du <g class="grp"> du cadre : curseur et survol
+   gérés sur son propre groupe. */
+#map-svg .grp-lbl { cursor: pointer; }
+#map-svg .grp-lbl:hover .grp-label, #map-svg .grp-lbl:focus .grp-label {
+  fill: var(--ink);
+}
 #map-svg .n-grp .nc { stroke: var(--accent); }
 #map-svg .n-grp { color: var(--accent-ink); }
 
@@ -105,6 +111,11 @@ body.android #map-svg { touch-action: none; }
 /* Sous-titre agent sous le titre de session. */
 #map-svg .nl-sub { fill: var(--dim); font-size: 10px; }
 #map-svg .npr { fill: var(--violet); font-size: 10px; }
+/* Leader : relie le nœud à son libellé quand le placement l'a décalé
+   (libellé passé à côté ou au-dessus au lieu de sous le nœud). */
+#map-svg .nl-lead {
+  stroke: var(--line-strong); stroke-width: 1; opacity: .55;
+}
 #map-svg .n-comp { color: var(--muted); }
 #map-svg .n-daemon .nc { stroke: var(--accent); stroke-width: 2; }
 #map-svg .n-daemon .nl { fill: var(--ink); font-weight: 500; }
@@ -154,11 +165,15 @@ body.android #map-svg { touch-action: none; }
   position: absolute; left: 12px; bottom: 10px;
   display: flex; flex-wrap: wrap; gap: 4px 13px; align-items: center;
   max-width: min(560px, calc(100% - 24px));
-  font-size: 11px; color: var(--dim);
+  font-size: 12px; color: var(--dim);
   background: var(--glass); backdrop-filter: blur(10px);
   border: 1px solid var(--line); border-radius: 8px; padding: 5px 10px;
 }
-#map-legend span { display: inline-flex; align-items: center; gap: 5px; flex: none; }
+/* Repliée : ne reste que le chevron — la légende ne masque plus le
+   graphe sur les écrans étroits (m-11). */
+#map-legend.map-leg-min { gap: 0; padding: 2px; }
+#map-legend.map-leg-min > span { display: none; }
+#map-legend > span { display: inline-flex; align-items: center; gap: 5px; flex: none; }
 #map-legend b { font-weight: 400; }
 .lg-dot { width: 9px; height: 9px; border-radius: 50%; }
 /* Pastilles d'état = palette --st-* (base.css) — une teinte par état,
@@ -174,10 +189,30 @@ body.android #map-svg { touch-action: none; }
 .lg-flow { width: 16px; height: 0; border-top: 2px dashed var(--accent); }
 /* Échantillons de nœuds — mêmes formes que dans le graphe :
    démon = cercle accentué, programme = chip, agent = cercle. */
-.lg-n { width: 12px; height: 12px; flex: none; background: var(--glass); border: 1.6px solid var(--line-strong); }
+.lg-n { width: 12px; height: 12px; flex: none; position: relative; background: var(--glass); border: 1.6px solid var(--line-strong); }
 .lg-daemon { border-radius: 50%; border-color: var(--accent); }
+/* Démon = anneau accentué + gemme pleine — distinct de l'agent (anneau
+   sauge vide), qui était identique à l'œil (m-11). */
+.lg-daemon::after {
+  content: ""; position: absolute; inset: 3px; border-radius: 50%;
+  background: var(--accent);
+}
 .lg-prog { border-radius: 4px; }
 .lg-agent { border-radius: 50%; border-color: var(--sage); }
+/* Zone de groupe : cadre en pointillés comme les hulls du graphe. */
+.lg-zone {
+  width: 14px; height: 11px; flex: none; border-radius: 3px;
+  border: 1.2px dashed var(--dim); background: rgba(var(--tint-rgb), .05);
+}
+/* Badge PR : même violet que .npr dans le graphe. */
+.lg-pr {
+  font-style: normal; font-size: 10px; color: var(--violet);
+  font-family: var(--mono, monospace); flex: none;
+}
+/* tool absent : contour pointillé estompé ; session éteinte : nœud
+   atténué — les deux rendus du graphe explicités (m-11). */
+.lg-n.lg-absent { border-style: dashed; opacity: .6; }
+.lg-n.lg-dim { opacity: .45; border-color: var(--st-dead); }
 /* Échantillons d'arêtes — supervises pleine, observes en tirets,
    spawned teintée par l'état de l'enfant. */
 .lg-e { width: 16px; height: 0; flex: none; border-top: 2px solid var(--line-strong); }
@@ -186,6 +221,18 @@ body.android #map-svg { touch-action: none; }
 /* « aucun composant » : explicité dans la légende (rien de configuré
    ou démon trop ancien) plutôt qu'un anneau vide silencieux. */
 #map-legend #map-nocomps { font-style: italic; }
+/* Chevron de repli/dépli de la légende — reste visible en mode
+   map-leg-min ; tourne quand la légende est dépliée. */
+#map-leg-toggle {
+  flex: none; display: inline-flex; align-items: center; justify-content: center;
+  width: 20px; height: 20px; padding: 0; border: 0; border-radius: 5px;
+  background: transparent; color: var(--dim); cursor: pointer;
+}
+/* Cible tactile ≥44px sur Android — seul accès à la légende repliée. */
+body.android #map-leg-toggle { width: 44px; height: 44px; }
+#map-leg-toggle:hover { background: var(--line); color: var(--ink); }
+#map-leg-toggle .ic { width: 11px; height: 11px; display: block; transition: transform .15s; }
+#map-legend:not(.map-leg-min) #map-leg-toggle .ic { transform: rotate(180deg); }
 
 /* --- Carte info composant (clic) --- */
 #map-info {
@@ -202,6 +249,14 @@ body.android #map-svg { touch-action: none; }
 .mi-row { display: flex; justify-content: space-between; gap: 10px; padding: 1.5px 0; }
 .mi-row b { color: var(--ink); font-weight: 400; font-family: Mono, ui-monospace, monospace; }
 
+/* Diagramme = vue d'accueil (m-map, m-37) : la titlebar reste visible
+   au-dessus — #chat descend sous elle et le diagramme ne double plus
+   l'inset de status bar en padding. */
+body.android.m-map #chat { top: var(--tb-h); }
+body.android.m-map #map-view { padding-top: 0; }
+/* Le titre de la carte du bas doublonne celui de la titlebar
+   (« Diagramme ») — stats et ✕ suffisent. */
+body.android #map-h { display: none; }
 /* La barre basse reste visible par-dessus le diagramme (m-map) : la vue
    dégage son bas de sa hauteur, et son haut de la status bar (#chat
    couvre désormais tout le viewport). */
