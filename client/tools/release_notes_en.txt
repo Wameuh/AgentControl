@@ -355,3 +355,4 @@ sha:71fcbdf871390152ae3de8661e3fc1da87e2e3f7: ACP-only session modes (plan/smart
 564: [skip] internal UI-gallery harness fixes (capture validation, strict helpers, version-aligned mock) — no user-visible change.
 565: Claude sessions keep the model and effort picked at creation — the first turn no longer flips the chosen model back to "default" when aliases resolve to the same model id, and per-model options (effort) are re-asserted if the agent reports a model drift.
 567: [skip] internal UI-gallery coverage extension (new screens, scenario env) — no user-visible change.
+568: Usage stats tab rebuilt as a real dashboard — period summary cards (totals, daily average, top agent/model, per-currency costs), a hand-drawn daily activity chart (active time bars + message curve), proportional breakdowns by agent and model, and a properly headed table with split user/agent message columns and per-row composition bars; mobile layout fixed (wrapping header, 44px targets).
