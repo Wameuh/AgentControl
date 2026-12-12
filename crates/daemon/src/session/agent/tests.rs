@@ -1950,13 +1950,15 @@ async fn steer_twins_same_text_verdict_keeps_pending() {
     // encore bloquée en écriture. On attend que le hook d'A ait soldé
     // SA propre entrée (deux occurrences « big » → une) — la bulle
     // d'A est émise dans le même callback, juste avant le solde.
+    // NB : steer_pending_snapshot sert des APERÇUS bornés (~8 Kio
+    // chacun, « … ») — on asserte le COMPTE, pas le texte.
     for _ in 0..200 {
-        if s.steer_pending_snapshot() == vec![big.clone()] {
+        if s.steer_pending_snapshot().len() == 1 {
             break;
         }
         tokio::time::sleep(std::time::Duration::from_millis(20)).await;
     }
-    assert_eq!(s.steer_pending_snapshot(), vec![big.clone()]);
+    assert_eq!(s.steer_pending_snapshot().len(), 1);
     assert!(wait_user_message(&dir, &big, true).await);
     // Verdict de A : refus → sysline steer_refused ; le message A est
     // remis en file « déjà journalisé ».
@@ -1965,7 +1967,7 @@ async fn steer_twins_same_text_verdict_keeps_pending() {
     // L'agent est désormais suspendu sur go2 : l'écriture de B ne
     // peut pas aboutir — son entrée doit être toujours là. Avant le
     // fix, le verdict d'A l'avait retirée par correspondance de texte.
-    assert_eq!(s.steer_pending_snapshot(), vec![big.clone()]);
+    assert_eq!(s.steer_pending_snapshot().len(), 1);
     // go2 : l'agent lit B → écriture effective → bulle + solde par
     // le hook ; le verdict Ok ne doit rien retirer de plus.
     std::fs::write(dir.join("go2"), "").unwrap();
