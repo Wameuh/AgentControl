@@ -107,9 +107,14 @@ function startPolling(s: PairSession) {
       .then((st) => {
         if (st.startsWith("paired:")) {
           qrStatus(t("qr_paired", { label: st.slice(7) || "?" }));
+          $("qr-ttl").textContent = "";
           stopTimers();
         } else if (st === "expired" || st === "gone") {
           qrStatus(t(st === "expired" ? "qr_expired" : "qr_gone"), true);
+          // Le compte à rebours indicatif s'arrête avec le poll — sans
+          // ça « expire dans 288 s » restait affiché sous « annulé ou
+          // révoqué » (revue galerie m-26).
+          $("qr-ttl").textContent = "";
           stopTimers();
           ($("qr-canvas") as HTMLCanvasElement).hidden = true;
         }

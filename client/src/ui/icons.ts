@@ -107,6 +107,8 @@ const SHAPES: Record<string, string> = {
     '<rect x="9" y="2.5" width="6" height="11" rx="3"/>' +
     '<path d="M5.5 11.5a6.5 6.5 0 0 0 13 0"/><path d="M12 18v3.5"/>',
   stop: '<rect x="7" y="7" width="10" height="10" rx="1.5" fill="currentColor" stroke="none"/>',
+  // Pause follow des journaux — deux barres, distinctes du carré « stop ».
+  pause: '<rect x="7" y="5.5" width="3.4" height="13" rx="1" fill="currentColor" stroke="none"/><rect x="13.6" y="5.5" width="3.4" height="13" rx="1" fill="currentColor" stroke="none"/>',
   // Capture média (action-sheet « + » du composer Android)
   camera:
     '<path d="M4 8.5h3l1.8-2.5h6.4L17 8.5h3a1.5 1.5 0 0 1 1.5 1.5v9A1.5 1.5 0 0 1 17 20.5H7A1.5 1.5 0 0 1 4 19V10A1.5 1.5 0 0 1 4 8.5Z"/>' +
@@ -131,6 +133,13 @@ const SHAPES: Record<string, string> = {
     '<circle cx="4.6" cy="5.6" r="2"/><circle cx="19.4" cy="5.6" r="2"/>' +
     '<circle cx="12" cy="19.4" r="2"/>' +
     '<path d="M10.3 10.2 6.2 7.2M13.7 10.2l4.1-3M12 14.7v2.6"/>',
+  // Graphe de nœuds (vue diagramme) — trois boîtes reliées, à
+  // distinguer du hub-and-spoke « map » et des merges « pr » à 13 px.
+  graph:
+    '<rect x="3" y="3" width="7" height="7" rx="1.5"/>' +
+    '<rect x="14" y="3" width="7" height="7" rx="1.5"/>' +
+    '<rect x="8.5" y="14" width="7" height="7" rx="1.5"/>' +
+    '<path d="M10 6.5h4"/><path d="M6.5 10v4h3.5"/><path d="M17.5 10v4h-2"/>',
   // Vue sidebar
   bot:
     '<rect x="4.5" y="9" width="15" height="10.5" rx="2.5"/>' +

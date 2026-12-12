@@ -268,12 +268,7 @@ export class SettingsPanel {
     }
     ($("s-notif-unfocused") as HTMLInputElement).checked = notifOnlyUnfocused();
     this.syncNotifOpts();
-    void notifications
-      .permBlocked()
-      .then((blocked) => {
-        $("s-notif-denied").hidden = !blocked || !notifEnabled();
-      })
-      .catch(() => {});
+    void this.syncNotifPerm();
     // Web : pas de reconnexion optionnelle (la conn unique est vitale) ni
     // de canal client (la SPA suit le binaire démon) → lignes masquées ;
     // « Vérifier » reste (fenêtre Mises à jour = update du démon).
@@ -868,6 +863,13 @@ export class SettingsPanel {
     });
     ($("s-notif-test") as HTMLButtonElement).onclick = () =>
       notifications.test();
+    // Permission OS refusée : « Réessayer » refait la demande (geste
+    // explicite → requestPermission retentée) puis re-sonde l'état.
+    ($("s-notif-retry") as HTMLButtonElement).onclick = () =>
+      void notifications
+        .ensurePermission(true)
+        .then(() => this.syncNotifPerm())
+        .catch(() => {});
     this.stage("s-snd-vol", {
       event: "oninput",
       apply: () => {
@@ -952,14 +954,32 @@ export class SettingsPanel {
     $("s-snd-volv").textContent = `${($("s-snd-vol") as HTMLInputElement).value} %`;
   }
 
+  /** Permission OS des notifications refusée : la colonne « notifications
+   *  système » est grisée (interrupteurs inertes) et le bandeau au-dessus
+   *  du tableau propose « Réessayer » — avant, l'état bloqué tenait en une
+   *  ligne ambre de 12 px sous le tableau pendant que tout restait ON
+   *  (revue galerie M-18). */
+  private notifPermBlocked = false;
+
+  private async syncNotifPerm() {
+    const blocked =
+      notifEnabled() && (await notifications.permBlocked().catch(() => false));
+    this.notifPermBlocked = blocked;
+    $("s-notif-denied").hidden = !blocked;
+    $("s-alerts").classList.toggle("perm-blocked", blocked);
+    this.syncNotifOpts();
+  }
+
   /** Même grisage pour la colonne notifications système — le bouton
    *  « Envoyer un test » (en-tête) reste cliquable même canal coupé. */
   private syncNotifOpts() {
     const off = !($("s-notif") as HTMLInputElement).checked;
     for (const cell of document.querySelectorAll<HTMLElement>("#s-alerts .mx-os")) {
-      cell.classList.toggle("off", off);
+      // Canal coupé OU permission OS bloquée : cases grisées/inertes.
+      const dead = off || this.notifPermBlocked;
+      cell.classList.toggle("off", dead);
       for (const el of cell.querySelectorAll<HTMLInputElement>("input")) {
-        el.disabled = off;
+        el.disabled = dead;
       }
     }
   }

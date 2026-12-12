@@ -1559,7 +1559,9 @@ html.nocv #events > .ev {
   opacity: 1; pointer-events: auto;
   color: var(--accent-ink); border-color: var(--accent);
 }
-.ev.pinned { outline: 1px solid rgba(var(--accent-rgb), .35); outline-offset: -1px; }
+/* Rayon assorti à la bulle (.msg 14 px) : le contour épinglé épousait
+   les angles vifs du bloc (revue c-2). */
+.ev.pinned { outline: 1px solid rgba(var(--accent-rgb), .35); outline-offset: -1px; border-radius: 14px; }
 /* Pas de survol au tactile : l'épingle est toujours à demi visible. */
 body.android .msg .pin-tag { opacity: .45; pointer-events: auto; }
 body.android .ev.pinned .pin-tag { opacity: 1; }
@@ -1710,7 +1712,7 @@ body.android .ev.pinned .pin-tag { opacity: 1; }
 }
 #connview-body h4 { margin: 0 0 4px; font-size: 12px; text-transform: uppercase;
   letter-spacing: .06em; color: var(--dim); font-weight: 600; }
-#connview-body section { max-width: 560px; }
+#connview-body section { max-width: 640px; }
 
 /* Liste des connexions enregistrées */
 #cv-saved { list-style: none; margin: 0; padding: 0; display: flex; flex-direction: column; gap: 6px; }
@@ -1744,11 +1746,14 @@ body.android .ev.pinned .pin-tag { opacity: 1; }
 .cv-btns { display: flex; gap: 2px; flex: none; }
 .cv-btns button {
   background: none; border: none; color: var(--dim); cursor: pointer;
-  padding: 6px; border-radius: 6px; min-width: 34px; min-height: 34px;
+  padding: 6px 8px; border-radius: 6px; min-width: 34px; min-height: 34px;
+  display: inline-flex; align-items: center; gap: 5px;
+  font-size: 11.5px; white-space: nowrap;
 }
 .cv-btns button:hover { color: var(--ink); background: rgba(var(--tint-rgb), .08); }
 .cv-btns button.danger:hover, .cv-btns button.armed { color: var(--err); }
 .cv-btns .ic { width: 15px; height: 15px; display: inline-block; vertical-align: middle; }
+.cv-bl { line-height: 1; }
 
 /* Progression install/update démon inline */
 #cv-progress {
@@ -1793,7 +1798,7 @@ body.android .ev.pinned .pin-tag { opacity: 1; }
 
 /* Logs repliables en bas de vue (détails techniques, pas en travers) —
    .log-details partagé : vue connexion + section Updates des paramètres. */
-.log-details { max-width: 560px; }
+.log-details { max-width: 640px; }
 .log-details summary { cursor: pointer; color: var(--dim); font-size: 12.5px; }
 .log-details[open] summary { margin-bottom: 8px; }
 body.android #connview-body { padding-bottom: calc(20px + env(safe-area-inset-bottom)); }

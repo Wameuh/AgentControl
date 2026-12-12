@@ -5,6 +5,7 @@
 
 import { $, dlgErr, notify, showErr } from "../core/dom";
 import { call } from "../core/rpc";
+import { connLabel } from "../core/conn";
 import { app } from "../core/state";
 import type { AgentCaps, AgentOpt, SessionMeta } from "../core/types";
 import { t } from "../i18n";
@@ -38,6 +39,24 @@ export class NewSessionDialog {
   private pendingGroup: { conn?: string; name: string } | null = null;
   setPendingGroup(g: { conn?: string; name: string } | null) {
     this.pendingGroup = g;
+  }
+
+  /** Ligne « cible » du dialogue : serveur (libellé lisible) + groupe
+   *  d'affectation quand la création vient du « + » d'un groupe —
+   *  sans elle la connexion choisie restait invisible (revue m-14). */
+  private syncTarget() {
+    const el = $("f-target");
+    const conn = ($("f-conn") as HTMLSelectElement).value;
+    const grp = this.pendingGroup;
+    if (!conn && !grp) {
+      el.hidden = true;
+      return;
+    }
+    el.textContent = t("new_target", {
+      conn: conn ? connLabel(conn) : "",
+      grp: grp ? ` · ${grp.name}` : "",
+    });
+    el.hidden = false;
   }
 
   /** Agents disponibles sur une connexion (`conn` vide = défaut côté Rust). */
@@ -314,13 +333,14 @@ export class NewSessionDialog {
     for (const k of conns) {
       const o = document.createElement("option");
       o.value = k;
-      o.textContent = k;
+      o.textContent = connLabel(k);
       cs.appendChild(o);
     }
     const want = conn ?? app.current?.conn ?? conns[0] ?? "";
     cs.value = conns.includes(want) ? want : (conns[0] ?? "");
     cs.disabled = conn !== undefined;
     ($("f-conn-wrap") as HTMLElement).hidden = conns.length < 2;
+    this.syncTarget();
     dlgErr("f-err", null); // chaque ouverture repart d'une zone propre
     $("f-status").hidden = true; // bandeau d'attente d'un appel encore en vol
     if (ref) ($("f-cwd") as HTMLInputElement).value = ref.cwd;
@@ -442,6 +462,7 @@ export class NewSessionDialog {
   init() {
     $("f-conn").addEventListener("change", () => {
       this.loadAgents(($("f-conn") as HTMLSelectElement).value);
+      this.syncTarget();
     });
 
     $("f-agent").addEventListener("change", () => this.applyAgentCaps());

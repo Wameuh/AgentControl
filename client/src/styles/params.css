@@ -67,6 +67,12 @@
 .pv-info:hover, .pv-info:focus-visible { color: var(--ink); outline: none; }
 .pv-ctl { display: flex; align-items: center; gap: 8px; justify-content: flex-end; min-width: 0; }
 .pv-wide .pv-ctl { justify-content: flex-start; align-items: flex-start; }
+/* ↺ « retour au défaut » du widget worker_pool : accroché en haut à
+   droite du contrôle — posé après le widget il se lisait comme une
+   action de la dernière ligne (revue galerie M-17). Limité au widget
+   (.wp) : sur un textarea le ↺ recouvrirait le coin de saisie. */
+.pv-ctl:has(> .wp) { position: relative; }
+.pv-ctl:has(> .wp) > .pv-rst { position: absolute; top: 0; right: 0; }
 .pv-ctl input[type="text"], .pv-ctl input[type="password"], .pv-ctl input[type="number"],
 .pv-ctl select, .pv-ctl textarea {
   background: rgba(var(--tint-rgb), .07); border: 1px solid var(--line);
@@ -84,6 +90,14 @@
 
 /* Widget équipe (worker_pool) dans la vue : lignes en grille lisible. */
 .pv-ctl .wp { width: 100%; display: flex; flex-direction: column; gap: 8px; }
+/* En-têtes de colonnes (M-17) — même grille que .pv-ctl .wp-row. */
+.pv-ctl .wp-head {
+  display: grid; grid-template-columns: 150px 84px repeat(3, minmax(0, 1fr)) auto;
+  gap: 8px; align-items: end;
+  font-size: 10px; font-weight: 600; letter-spacing: .05em;
+  text-transform: uppercase; color: var(--dim);
+}
+.pv-ctl .wp-head span { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .pv-ctl .wp-row { display: grid; grid-template-columns: 150px 84px repeat(3, minmax(0, 1fr)) auto; gap: 8px; align-items: center; }
 .pv-ctl .wp-row > * { min-width: 0; width: 100%; }
 .pv-ctl .wp-row input, .pv-ctl .wp-row select {
@@ -123,11 +137,13 @@
   .pv-body { grid-template-columns: minmax(0, 1fr); grid-template-rows: minmax(0, 1fr) auto; }
   .pv-form { border-right: 0; }
   .pv-diff { border-top: 1px solid var(--line); max-height: 40vh; }
+  .pv-ctl .wp-head { display: none; }
   .pv-ctl .wp-row { grid-template-columns: 1fr 64px; }
 }
 body.android .pv-body { grid-template-columns: minmax(0, 1fr); grid-template-rows: minmax(0, 1fr) auto; }
 body.android .pv-form { border-right: 0; }
 body.android .pv-row { grid-template-columns: minmax(0, 1fr); }
+body.android .pv-ctl .wp-head { display: none; }
 body.android .pv-ctl { justify-content: flex-start; }
 
 /* Thème clair : voir la note en fin de settings.css. */

@@ -60,6 +60,9 @@ interface Tail {
   /** Vrai après le 1er fetch réussi de CE flux — distingue « (vide) »
    *  de « pas encore chargé » (par onglet, pas global). */
   loaded: boolean;
+  /** Échecs consécutifs de fetch — sans lui un flux jamais chargé
+   *  affichait « … » indéfiniment (revue galerie m-27). */
+  failed: number;
 }
 
 const freshTail = (): Tail => ({
@@ -68,6 +71,7 @@ const freshTail = (): Tail => ({
   lines: [],
   rendered: 0,
   loaded: false,
+  failed: 0,
 });
 
 export class LogsPanel {
@@ -298,7 +302,9 @@ export class LogsPanel {
 
   private syncPauseBtn() {
     const b = $("logs-pause") as HTMLButtonElement;
-    b.innerHTML = icon(this.paused ? "play" : "stop");
+    // Pause = deux barres (« pause »), pas le carré plein « stop » qui
+    // se lisait comme un stop définitif (revue galerie m-28).
+    b.innerHTML = icon(this.paused ? "play" : "pause");
     b.title = t(this.paused ? "logs_resume" : "logs_pause");
     $("logs-out").classList.toggle("paused", this.paused);
   }
@@ -336,9 +342,12 @@ export class LogsPanel {
       });
       st.offset = r.offset;
       this.appendData(st, r.data);
+      st.failed = 0;
       if (this.tails[this.tab] === st) st.loaded = true;
     } catch (e) {
       logUi("debug", `log_read client: ${e}`);
+      st.failed += 1;
+      if (this.tails[this.tab] === st) this.renderAll();
     }
   }
 
@@ -350,6 +359,10 @@ export class LogsPanel {
     const conn = this.selectedConn();
     if (!this.daemonCapable(conn)) {
       // Vieux démon : pas de RPC — note affichée, pas de spam d'erreur.
+      // Le flux est marqué en échec pour que le <pre> dise
+      // « indisponible » plutôt que « … » sans fin (m-27).
+      st.failed = 1;
+      if (this.tails[this.tab] === st) this.renderAll();
       return;
     }
     try {
@@ -367,9 +380,12 @@ export class LogsPanel {
       st.file = r.file;
       st.offset = r.offset;
       this.appendData(st, r.data);
+      st.failed = 0;
       if (this.tails[this.tab] === st) st.loaded = true;
     } catch (e) {
       logUi("debug", `daemon_log_tail ${conn}: ${e}`);
+      st.failed += 1;
+      if (this.tails[this.tab] === st) this.renderAll();
     }
   }
 
@@ -429,7 +445,11 @@ export class LogsPanel {
     }
     pre.innerHTML = rows.length
       ? rows.join("\n")
-      : `<span class="ll ll-meta">${esc(st.loaded ? t("logs_empty") : "…")}</span>`;
+      : `<span class="ll ll-meta">${esc(
+          st.loaded ? t("logs_empty")
+          : st.failed ? t("logs_unavailable")
+          : "…",
+        )}</span>`;
     st.rendered = st.lines.length;
     if (atBottom) pre.scrollTop = pre.scrollHeight;
   }

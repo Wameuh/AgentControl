@@ -1015,9 +1015,11 @@ export class Sidebar {
         ? `<span class="conn-st ${st === "ok" ? "ok" : st === "reconnecting" ? "warn" : "bad"}"` +
           ` title="${q(esc(this.conns.tip(st, conn)))}">${st === "reconnecting" ? icon("refresh") : icon("dot")}</span> `
         : "";
-      // Mobile : le libellé humain de la connexion (cfg.label) plutôt que
-      // la clé brute — l'en-tête garde sa casse (CSS text-transform:none).
-      const connName = isAndroid() ? connLabel(conn) : conn;
+      // Libellé lisible partout (revue galerie m-12) : la clé brute
+      // « ssh:user@hôte:22 » s'affichait en majuscules via le CSS du
+      // header — connLabel retire le préfixe transport et le port ssh
+      // par défaut. Le header garde sa casse (text-transform:none).
+      const connName = connLabel(conn);
       ch.innerHTML = `<span class="grp-arrow">${icon(connClosed ? "chev-right" : "chev-down")}</span> ${badge}<span class="grp-name">${this.hl(connName)}</span>` +
         `<button class="grp-add" title="${esc(t("new_group"))}">${icon("folder-plus")}` +
         `<span class="grp-add-lbl">${esc(t("new_group_lbl"))}</span></button>`;
