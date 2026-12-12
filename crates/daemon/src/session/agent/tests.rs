@@ -1536,6 +1536,72 @@ for line in sys.stdin:
     script
 }
 
+/// Faux agent « steer refusé puis tour principal terminé » (#498
+/// review) : le 1er prompt attend le fichier `go` puis répond
+/// end_turn ; le steer (2e prompt, lu après) est REFUSÉ ; tout
+/// prompt suivant (la remise en file drainée) est accepté. Chaque
+/// session/prompt reçu est loggé (texte) dans `prompts.log` — permet
+/// de vérifier que le message refusé est réellement relivré.
+fn fake_agent_steer_refused_then_drain(dir: &Path) -> PathBuf {
+    let script = dir.join("fake-agent-steer-drain.py");
+    let go = dir.join("go");
+    let log = dir.join("prompts.log");
+    std::fs::write(
+        &script,
+        format!(
+            r#"import sys, json, os, time
+
+prompts = 0
+GO = r"{go}"
+LOG = r"{log}"
+
+def ok(mid, result):
+    print(json.dumps({{"jsonrpc": "2.0", "id": mid, "result": result}}), flush=True)
+
+def err(mid, message):
+    print(json.dumps({{"jsonrpc": "2.0", "id": mid,
+        "error": {{"code": -32000, "message": message}}}}), flush=True)
+
+for line in sys.stdin:
+    line = line.strip()
+    if not line:
+        continue
+    msg = json.loads(line)
+    mid = msg.get("id")
+    method = msg.get("method")
+    params = msg.get("params") or {{}}
+    if mid is None:
+        continue
+    if method == "initialize":
+        ok(mid, {{"protocolVersion": 1,
+                 "agentCapabilities": {{"loadSession": True}}}})
+    elif method == "session/load":
+        ok(mid, {{"sessionId": params.get("sessionId")}})
+    elif method == "session/new":
+        ok(mid, {{"sessionId": "new-native-1"}})
+    elif method == "session/prompt":
+        prompts += 1
+        pr = params.get("prompt") or []
+        text = pr[0].get("text", "") if pr else ""
+        with open(LOG, "a") as f:
+            f.write(text + "\n")
+        if prompts == 1:
+            while not os.path.exists(GO):
+                time.sleep(0.02)  # tour principal : fin sur `go`
+            ok(mid, {{"stopReason": "end_turn"}})
+        elif prompts == 2:
+            err(mid, "cannot inject into running turn")
+        else:
+            ok(mid, {{"stopReason": "end_turn"}})
+"#,
+            go = go.display(),
+            log = log.display()
+        ),
+    )
+    .unwrap();
+    script
+}
+
 /// Faux agent « steer + texte agent répété » (#469 review) : le
 /// PREMIER prompt émet un chunk « Done » puis un tool_call (flush →
 /// AgentText « Done » journalisé, ancre anti-doublon armée) et reste
@@ -1641,6 +1707,35 @@ fn user_messages(dir: &Path) -> Vec<(String, bool)> {
         .collect()
 }
 
+/// Poll le journal jusqu'à la bulle `text`/`steer` — la remise
+/// effective (écriture stdin, #498) a eu lieu alors que le RPC steer
+/// est encore en vol : steer_pending est déjà soldé, seule la bulle
+/// marque « le message est parti ». False si le délai est dépassé.
+async fn wait_user_message(dir: &Path, text: &str, steer: bool) -> bool {
+    for _ in 0..200 {
+        if user_messages(dir)
+            .iter()
+            .any(|(t, st)| t == text && *st == steer)
+        {
+            return true;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    }
+    false
+}
+
+/// Même attente pour un event de `kind` (PeerMessage — pas de bulle
+/// user) : la remise effective a eu lieu, le RPC steer est en vol.
+async fn wait_journal_kind(dir: &Path, kind: &'static str) -> bool {
+    for _ in 0..200 {
+        if journal_kinds(dir).iter().any(|k| *k == kind) {
+            return true;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    }
+    false
+}
+
 /// #469/#498 : un steer n'est journalisé en `user_message` qu'à la
 /// remise — l'écriture du session/prompt sur stdin : pendant
 /// l'attente du verdict il vit dans `steer_pending` (zone de file),
@@ -1738,8 +1833,8 @@ async fn steer_journaled_at_write_before_verdict() {
 
 /// #498 : steer refusé → la bulle écrite à la remise RESTE au journal
 /// (accompagnée de la sysline steer_refused) et le message est remis
-/// en file « déjà journalisé » — le drain le livre sans réémettre de
-/// second user_message.
+/// en file « déjà journalisé » — le drain le RELIVRE réellement à
+/// l'agent sans réémettre de second user_message (UserJournaled).
 #[tokio::test]
 async fn steer_refused_requeues_journaled_once() {
     let Some(py) = python() else {
@@ -1747,7 +1842,10 @@ async fn steer_refused_requeues_journaled_once() {
         return;
     };
     let (s, dir) = tmp_session("steer-no", "native-steer-no");
-    let agent = fake_agent_steer(&dir, true);
+    // Le tour principal ne finit qu'au `go` ; le steer est refusé et
+    // la remise en file drainée est acceptée — prompts.log prouve la
+    // redelivery réelle.
+    let agent = fake_agent_steer_refused_then_drain(&dir);
     let cmd = vec![py, agent.display().to_string()];
     let ok = s
         .spawn_agent(
@@ -1765,17 +1863,37 @@ async fn steer_refused_requeues_journaled_once() {
     s.send_prompt("main turn", false, false).await.unwrap();
     tokio::time::sleep(std::time::Duration::from_millis(400)).await;
     s.send_prompt("steer this", false, true).await.unwrap();
-    // Refus → ré-enfilement puis drain : la bulle steer écrite à la
-    // remise reste (une seule occurrence), la sysline steer_refused
-    // documente le refus, et la livraison par le drain n'ajoute PAS
-    // de second user_message (UserJournaled).
-    tokio::time::sleep(std::time::Duration::from_millis(800)).await;
+    // Remise effective : la bulle steer est déjà au journal.
+    assert!(wait_user_message(&dir, "steer this", true).await);
+    // Fin du tour principal → l'agent lit le steer et le refuse ;
+    // remise en file UserJournaled puis drain → 3e prompt accepté.
+    std::fs::write(dir.join("go"), "").unwrap();
+    let log_path = dir.join("prompts.log");
+    for _ in 0..300 {
+        let n = std::fs::read_to_string(&log_path)
+            .map(|c| c.lines().count())
+            .unwrap_or(0);
+        if n >= 3 {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    }
+    tokio::time::sleep(std::time::Duration::from_millis(300)).await;
     assert!(s.steer_pending_snapshot().is_empty());
+    // Bulles : main + steer (une seule occurrence du steer — la
+    // redelivery drainée ne réémet pas de user_message).
     let ums = user_messages(&dir);
     assert_eq!(ums.len(), 2, "{ums:?}");
     assert_eq!(ums[0], ("main turn".to_string(), false));
     assert_eq!(ums[1], ("steer this".to_string(), true));
     assert!(journal_kinds(&dir).contains(&"system"));
+    // Côté agent : steer reçu 2× (refusé puis relivré par le drain).
+    let log = std::fs::read_to_string(&log_path).unwrap_or_default();
+    assert_eq!(
+        log.lines().filter(|l| *l == "steer this").count(),
+        2,
+        "steer non relivré par le drain: {log:?}"
+    );
     s.kill().await;
     let _ = std::fs::remove_dir_all(&dir);
 }
@@ -1812,8 +1930,11 @@ async fn steer_interrupted_by_sleep_requeues() {
     s.send_prompt("main turn", false, false).await.unwrap();
     tokio::time::sleep(std::time::Duration::from_millis(400)).await;
     s.send_prompt("steer this", false, true).await.unwrap();
-    tokio::time::sleep(std::time::Duration::from_millis(400)).await;
-    assert!(!s.steer_pending_snapshot().is_empty());
+    // Remise effective : la bulle steer est déjà au journal et
+    // steer_pending soldé (#498) — le RPC reste en vol (le fake
+    // agent ne répond jamais au 2e prompt).
+    assert!(wait_user_message(&dir, "steer this", true).await);
+    assert!(s.steer_pending_snapshot().is_empty());
     // Sleep : kill_for_respawn solde le RPC steer en erreur —
     // gen mismatch SANS clear → remise en file, pas d'abandon.
     s.sleep().await;
@@ -1865,8 +1986,9 @@ async fn steer_interrupted_by_clear_is_dropped() {
     s.send_prompt("main turn", false, false).await.unwrap();
     tokio::time::sleep(std::time::Duration::from_millis(400)).await;
     s.send_prompt("steer this", false, true).await.unwrap();
-    tokio::time::sleep(std::time::Duration::from_millis(400)).await;
-    assert!(!s.steer_pending_snapshot().is_empty());
+    // Remise effective : bulle steer au journal, steer_pending soldé
+    // (#498) — le RPC reste en vol.
+    assert!(wait_user_message(&dir, "steer this", true).await);
     // Séquence de h_clear_session : kill → clear_context (stamp le
     // mark) → clear_queue. Le steer ne doit survivre nulle part.
     s.kill_for_respawn().await;
@@ -1967,8 +2089,9 @@ async fn steer_interrupted_by_rebind_is_dropped() {
     s.send_prompt("main turn", false, false).await.unwrap();
     tokio::time::sleep(std::time::Duration::from_millis(400)).await;
     s.send_prompt("steer this", false, true).await.unwrap();
-    tokio::time::sleep(std::time::Duration::from_millis(400)).await;
-    assert!(!s.steer_pending_snapshot().is_empty());
+    // Remise effective : bulle steer au journal, steer_pending soldé
+    // (#498) — le RPC reste en vol.
+    assert!(wait_user_message(&dir, "steer this", true).await);
     // Séquence de la branche rebind de h_resume_session : stamp du
     // mark AVANT le kill (sinon la remise en file gagnerait la course
     // — pas de clear_queue pour rattraper), puis journal.reset. Le
@@ -2019,8 +2142,9 @@ async fn steer_reset_without_gen_bump_ok_is_dropped() {
     s.send_prompt("main turn", false, false).await.unwrap();
     tokio::time::sleep(std::time::Duration::from_millis(400)).await;
     s.send_prompt("steer this", false, true).await.unwrap();
-    tokio::time::sleep(std::time::Duration::from_millis(400)).await;
-    assert!(!s.steer_pending_snapshot().is_empty());
+    // Remise effective : bulle steer au journal, steer_pending soldé
+    // (#498) — le RPC reste en vol (verdict conditionné à `go`).
+    assert!(wait_user_message(&dir, "steer this", true).await);
     // Fenêtre fatale : reset stampé + journal vidé, gen INCHANGÉE —
     // exactement ce que faisait l'ancienne garde `is_alive ||
     // is_spawning` sur un agent mort (kill_for_respawn sauté).
@@ -2070,8 +2194,9 @@ async fn steer_reset_without_gen_bump_err_is_dropped() {
     s.send_prompt("main turn", false, false).await.unwrap();
     tokio::time::sleep(std::time::Duration::from_millis(400)).await;
     s.send_prompt("steer this", false, true).await.unwrap();
-    tokio::time::sleep(std::time::Duration::from_millis(400)).await;
-    assert!(!s.steer_pending_snapshot().is_empty());
+    // Remise effective : bulle steer au journal, steer_pending soldé
+    // (#498) — le RPC reste en vol (verdict conditionné à `go`).
+    assert!(wait_user_message(&dir, "steer this", true).await);
     s.note_context_reset();
     s.journal.reset(&dir).unwrap();
     std::fs::write(dir.join("go"), "").unwrap();
@@ -3374,8 +3499,10 @@ async fn peer_steer_interrupted_by_sleep_requeues() {
     // callers daemon spawnent toujours) — spawn comme eux.
     let s2 = s.clone();
     tokio::spawn(async move { s2.send_peer_message(test_peer(), true).await });
-    tokio::time::sleep(std::time::Duration::from_millis(400)).await;
-    assert!(!s.steer_pending_snapshot().is_empty());
+    // Remise effective : PeerMessage au journal, steer_pending soldé
+    // (#498) — le RPC reste en vol (le fake agent ne répond jamais).
+    assert!(wait_journal_kind(&dir, "peer_message").await);
+    assert!(s.steer_pending_snapshot().is_empty());
     // Sleep : kill_for_respawn solde le RPC steer en erreur — gen
     // mismatch SANS clear → remise en file (métadonnées pair), pas
     // d'abandon silencieux.
@@ -3429,8 +3556,9 @@ async fn peer_steer_interrupted_by_clear_is_dropped() {
     tokio::time::sleep(std::time::Duration::from_millis(400)).await;
     let s2 = s.clone();
     tokio::spawn(async move { s2.send_peer_message(test_peer(), true).await });
-    tokio::time::sleep(std::time::Duration::from_millis(400)).await;
-    assert!(!s.steer_pending_snapshot().is_empty());
+    // Remise effective : PeerMessage au journal, steer_pending soldé
+    // (#498) — le RPC reste en vol.
+    assert!(wait_journal_kind(&dir, "peer_message").await);
     // Séquence de h_clear_session : kill → clear_context (stamp le
     // mark) → clear_queue. Le steer pair ne doit survivre nulle part.
     s.kill_for_respawn().await;
