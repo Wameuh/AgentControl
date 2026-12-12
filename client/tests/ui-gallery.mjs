@@ -594,7 +594,11 @@ const SCREENS = [
   // daemonVersion 0.12 > client 0.11 ; un démon plus vieux ouvrirait
   // dlg-dupdate à la place (autre dialogue, autre état).
   { id: "dlg-demo-obsolete", title: "Démon obsolète (dlg-outdated)", views: ["desktop"], scen: ["real"],
-    env: { daemonVersion: "0.12.0" }, waitSel: "#dlg-outdated[open]", settle: 3500,
+    // remoteVersion fixé : showOutdated() sonde les releases avant
+    // d'ouvrir — sans stub fetch le réseau réel rend la cellule non
+    // hermétique (et installe le stub une fois pour la page).
+    env: { daemonVersion: "0.12.0", remoteVersion: "0.12.0" },
+    waitSel: "#dlg-outdated[open]", settle: 3500,
     run: async () => {} },
   // ══ Android — états additionnels ══════════════════════════════════
   // Vue Groupes de l'accueil (ac-home-mode=group + seg #m-home-seg).

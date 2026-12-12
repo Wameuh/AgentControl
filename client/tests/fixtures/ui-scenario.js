@@ -840,7 +840,6 @@
           // Jours demandés = nombres (1, 7, 15, 30, 365) — cf.
           // usage-stats.ts ; fenêtre en secondes.
           const win = Math.max(1, Number(a.days) || 7) * 86400;
-          const cutoff = now - win / 86400;
           const filtered = days.filter((d) =>
             new Date(d.date + "T00:00:00Z").getTime() / 1000 >=
             now - win);
