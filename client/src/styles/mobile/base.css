@@ -93,3 +93,30 @@ body.android input[type="checkbox"]:focus-visible {
   outline: 2px solid var(--accent); outline-offset: 1px;
 }
 body.android #statusbar { display: none; }
+
+/* ── Indice de débordement des bandes horizontales (M-23) : fondu de
+   bord droit tant que bindHScroll mesure du contenu restant — la
+   coupe nettes ressemblait à un rognage (« 6 » sans « Au repos »). */
+.hscroll.hs-more {
+  -webkit-mask-image: linear-gradient(to right, #000 calc(100% - 30px), transparent);
+  mask-image: linear-gradient(to right, #000 calc(100% - 30px), transparent);
+}
+
+/* Fonds d'icônes homogènes entre thèmes (c-11) : `:root.light button`
+   (base.css) pose un fond teinté sur TOUS les boutons — les icônes
+   des barres Android affichaient un carré gris en light et rien en
+   dark. Transparence forcée ; le feedback reste via :active/.ic. */
+body.android #file-head button,
+body.android #fv-bar button,
+body.android #m-sbar button,
+body.android .tb-btns button {
+  background: transparent;
+}
+/* Boutons primaires/toasts des mêmes barres gardent leur fond. */
+body.android #fv-bar #fv-save { background: var(--panel-solid); }
+body.android #m-sbar #m-sbar-stop { background: transparent; }
+
+/* Cibles tactiles — reliquats de l'audit <48dp (m-32) : résumé des
+   pensées se déplie sur une ligne plus haute (les boutons code sont
+   traités dans session.css, après la règle md-wrap de base). */
+body.android details.th > summary { padding: 12px 2px; }

@@ -230,7 +230,9 @@ export class OverlayNav {
   /** No-op si le voile appartient à un autre overlay. */
   hideScrim(owner: ScrimOwner) { this.scrimOff(owner); }
 
-  sheet(items: SheetItem[], title?: string) {
+  /** `pre` : contenu libre inséré entre l'en-tête et les items (bloc
+   *  d'état de la feuille connexion, M-24) — stylé par l'appelant. */
+  sheet(items: SheetItem[], title?: string, pre?: HTMLElement) {
     this.omenu.innerHTML = "";
     // En-tête commun aux feuilles (m-36) : poignée en CSS (::before),
     // titre optionnel et ✕ — la feuille Session (dialog) a déjà les siens.
@@ -248,6 +250,7 @@ export class OverlayNav {
     x.onclick = () => this.closeSheet();
     head.appendChild(x);
     this.omenu.appendChild(head);
+    if (pre) this.omenu.appendChild(pre);
     for (const it of items) {
       const b = document.createElement("button");
       b.className = "om-item" + (it.danger ? " danger" : "");

@@ -29,6 +29,7 @@ import { componentQueryAll } from "../core/filefetch";
 import { themeRgb } from "../core/chrome";
 import { icon } from "../ui/icons";
 import { nav } from "../ui/nav";
+import { bindHScroll } from "../mobile/hscroll";
 import { t, type Key } from "../i18n";
 import type { CompItem, ComponentItem } from "../core/types";
 
@@ -794,6 +795,13 @@ export class BacklogView {
     );
   }
 
+  /** Armement d'un stepper (revue galerie M-22) : un tap isolé ne doit
+   *  pas pouvoir changer le nombre de workers du parc — le premier tap
+   *  arme la direction (valeur suivante affichée), le second dans les
+   *  3 s applique ; un tap ailleurs ou l'expiration désarme. */
+  private stepArm: { param: string; delta: number; next: number; timer: number } | null =
+    null;
+
   /** Rangée de steppers orchestrateur — un par param de ORCH_STEPS
    *  présent dans spec.params (démon exposant les params éditables ;
    *  absent → rien, comme les autres gardes capability). La valeur
@@ -807,18 +815,55 @@ export class BacklogView {
       if (!Number.isFinite(cur)) continue;
       const hi = Math.max(cfg.max, cur); // valeur hors borne : seul − agit
       const busy = this.orchCtlBusy.has(param);
+      const arm = this.stepArm?.param === param ? this.stepArm : null;
+      // Armé : la cellule de valeur montre la cible « cur → next » pour
+      // que le second tap soit une confirmation éclairée, pas un saut.
+      const val = arm
+        ? `${cur} → ${arm.next}`
+        : String(cur);
+      const armedCls = (d: number) =>
+        arm && arm.delta === d ? " armed" : "";
       rows +=
-        `<div class="bl-m-ctl" title="${q(esc(t("bl_m_hint")))}">` +
+        `<div class="bl-m-ctl${arm ? " armed" : ""}" title="${q(esc(t("bl_m_hint")))}">` +
         `<span class="bl-m-ctl-l">${esc(t(cfg.key))}</span>` +
-        `<button class="bl-m-step" data-orch-step="${param}:-1"${busy || cur <= 0 ? " disabled" : ""}>−</button>` +
-        `<span class="bl-m-step-v">${cur}</span>` +
-        `<button class="bl-m-step" data-orch-step="${param}:+1"${busy || cur >= hi ? " disabled" : ""}>+</button>` +
+        `<button class="bl-m-step${armedCls(-1)}" data-orch-step="${param}:-1"${busy || cur <= 0 ? " disabled" : ""}>−</button>` +
+        `<span class="bl-m-step-v">${esc(val)}</span>` +
+        `<button class="bl-m-step${armedCls(1)}" data-orch-step="${param}:+1"${busy || cur >= hi ? " disabled" : ""}>+</button>` +
         `</div>`;
     }
     if (this.orchErr) {
       rows += `<div class="bl-m-err">${icon("warn")} ${esc(this.orchErr)}</div>`;
     }
     return rows;
+  }
+
+  /** Tap stepper : même direction armée → applique ; sinon (ré)arme.
+   *  L'armement est par (param, direction) — un tap sur l'autre sens
+   *  réarme dans ce sens (le « → » affiché reste la cible réelle). */
+  private stepOrch(param: string, delta: number) {
+    const cur = parseInt(this.orchParams[param] ?? "", 10);
+    const bound = ORCH_STEPS[param]?.max ?? 20;
+    if (!Number.isFinite(cur)) return;
+    const next = Math.min(Math.max(cur + delta, 0), Math.max(bound, cur));
+    if (next === cur) return;
+    const a = this.stepArm;
+    if (a && a.param === param && a.delta === delta) {
+      this.clearStepArm();
+      void this.setOrchParam(param, delta);
+      return;
+    }
+    this.clearStepArm();
+    const timer = window.setTimeout(() => {
+      this.stepArm = null;
+      this.render();
+    }, 3000);
+    this.stepArm = { param, delta, next, timer };
+    this.render();
+  }
+
+  private clearStepArm() {
+    if (this.stepArm) window.clearTimeout(this.stepArm.timer);
+    this.stepArm = null;
   }
 
   /** Stepper → `component_set_params` (patch partiel — le démon merge
@@ -885,9 +930,16 @@ export class BacklogView {
     el.querySelectorAll<HTMLElement>("[data-orch-step]").forEach((b) => {
       b.onclick = () => {
         const [param, d] = (b.dataset.orchStep ?? "").split(":");
-        void this.setOrchParam(param, d === "-1" ? -1 : 1);
+        this.stepOrch(param, d === "-1" ? -1 : 1);
       };
     });
+    // Bande KPI à défilement horizontal (Android) : fondu de bord tant
+    // que des cartes restent à droite (revue galerie M-23).
+    const cards = el.querySelector<HTMLElement>(".bl-m-cards");
+    if (cards) {
+      cards.classList.add("hscroll");
+      bindHScroll(cards);
+    }
   }
 
   /** Redessine quand le canvas change de taille (panneau plein #chat,
@@ -1073,7 +1125,7 @@ export class BacklogView {
           : "") +
         `<span class="bl-title">${this.deps.hl(i.title ?? "")}</span>` +
         (blocked
-          ? `<span class="bl-blocked" title="${q(esc(t("bl_blocked", { id: String(i.depends_on) })))}">${icon("lock")}</span>`
+          ? `<span class="bl-blocked" data-dep="${esc(String(i.depends_on))}" title="${q(esc(t("bl_blocked", { id: String(i.depends_on) })))}">${icon("lock")}<span class="bl-dep">#${esc(String(i.depends_on))}</span></span>`
           : "") +
         this.agentHtml(i) +
         (when

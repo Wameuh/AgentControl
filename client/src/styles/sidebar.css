@@ -138,6 +138,10 @@
   display: block; min-width: 0; overflow: hidden;
   text-overflow: ellipsis; white-space: nowrap;
   font-size: 11px; color: var(--dim); line-height: 1.35;
+  /* Une seule famille : les mentions de la ligne (« état · agent ·
+     #PR · via · âge ») restaient en mélange sans/mono selon le span
+     (revue galerie m-31). */
+  font-family: var(--sans);
 }
 #session-list .sess .sess-l2 .sess-st,
 #m-home-state .sess .sess-l2 .sess-st {
@@ -449,8 +453,9 @@ button:disabled { opacity: .5; cursor: default; }
 .bl-item:hover { background: rgba(var(--tint-rgb), .05); }
 .bl-item .bl-id { color: var(--dim); font-family: Mono, ui-monospace, monospace; flex: none; }
 .bl-item .bl-title { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-.bl-item .bl-blocked { color: var(--gold); flex: none; display: inline-flex; }
+.bl-item .bl-blocked { color: var(--gold); flex: none; display: inline-flex; align-items: center; gap: 3px; }
 .bl-item .bl-blocked .ic { width: 12px; height: 12px; }
+.bl-item .bl-blocked .bl-dep { font-size: 10px; }
 .bl-item .bl-agent {
   display: inline-flex; align-items: center; gap: 4px; flex: none; max-width: 42%;
   padding: 1px 8px; font-size: 11px; border-radius: 10px; cursor: pointer;
@@ -522,12 +527,19 @@ button:disabled { opacity: .5; cursor: default; }
 }
 .bl-m-ctl .bl-m-ctl-l { flex: 1; min-width: 0; }
 .bl-m-step {
-  width: 18px; height: 18px; padding: 0; font-size: 12px; line-height: 1;
-  border: 1px solid var(--line); border-radius: 5px;
+  min-width: 26px; height: 26px; padding: 0 6px; font-size: 13px; line-height: 1;
+  border: 1px solid var(--line); border-radius: 6px;
   background: none; color: var(--ink); cursor: pointer;
 }
 .bl-m-step:hover { border-color: var(--accent); color: var(--accent-ink); }
 .bl-m-step[disabled] { opacity: .4; cursor: default; }
+/* Stepper armé (double-tap de confirmation, M-22) : la direction
+   choisie et la cible « cur → next » se signalent avant application. */
+.bl-m-ctl.armed .bl-m-step.armed {
+  border-color: var(--accent); color: var(--accent-ink);
+  background: rgba(var(--accent-rgb), .14);
+}
+.bl-m-ctl.armed .bl-m-step-v { color: var(--accent-ink); }
 .bl-m-step-v {
   min-width: 14px; text-align: center;
   font-family: Mono, ui-monospace, monospace; color: var(--ink);

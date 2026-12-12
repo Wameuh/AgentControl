@@ -21,6 +21,7 @@ import {
   sortPermOptions,
 } from "../features/perm";
 import { hintOnce } from "./hints";
+import { bindHScroll } from "./hscroll";
 
 const PENDING_TTL = 30_000;
 
@@ -149,10 +150,11 @@ function render(list: SessionMeta[]) {
       // sessions « attention » bleues — le rouge y est le signal
       // d'agrégat « action requise », pas la teinte d'une session
       // précise (les puces d'état, elles, restent bleues).
-      // « À traiter » : le libellé embarque déjà le compte ({n} waiting) ;
-      // les autres puces = compte + libellé de section.
+      // Même formulation que la section (« À traiter ») et compte en
+      // gras comme les autres puces — « 1 attend »/« À traiter »/« réponse
+      // attendue » ne doivent plus nommer le même état de 3 façons (m-31).
       chip.innerHTML = x.id === "todo"
-        ? `${gemSVG(x.roles[0])} ${esc(t("home_fleet_todo", { n: String(x.list.length) }))}`
+        ? `${gemSVG(x.roles[0])}<b>${x.list.length}</b> ${esc(t("home_todo"))}`
         : `${gemSVG(x.roles[0])}<b>${x.list.length}</b> ${esc(t(x.label))}`;
       chip.onclick = () => box
         .querySelector(`#mh-sec-${x.id}`)
@@ -160,6 +162,8 @@ function render(list: SessionMeta[]) {
       fleet.appendChild(chip);
     }
     box.appendChild(fleet);
+    fleet.classList.add("hscroll");
+    bindHScroll(fleet);
   }
   for (const x of secs) {
     const sec = document.createElement("section");

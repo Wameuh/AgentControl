@@ -197,6 +197,8 @@ const SHAPES: Record<string, string> = {
     '<rect x="2" y="3" width="20" height="8" rx="2"/><rect x="2" y="13" width="20" height="8" rx="2"/>' +
     '<path d="M6 7h.01"/><path d="M6 17h.01"/>',
   undo: '<path d="M3 12a9 9 0 1 0 3-6.7L3 8"/><path d="M3 3v5h5"/>',
+  power:
+    '<path d="M12 3v8"/><path d="M6.3 6.5a8 8 0 1 0 11.4 0"/>',
   // Retour à la ligne (bloc de code mobile)
   wrap:
     '<path d="M3.5 6h17"/><path d="M3.5 12h14a3 3 0 0 1 0 6H13"/>' +

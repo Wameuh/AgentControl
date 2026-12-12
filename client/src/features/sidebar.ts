@@ -1478,8 +1478,15 @@ export class Sidebar {
     const prHtml = prs.length
       ? `<span class="sess-pr" title="${q(esc(prs.map((p) => `${repoLabel(p)} ${prBadge(p)}${p.title ? ` — ${p.title}` : ""}${p.status ? ` (${p.status})` : ""}`).join("\n")))}">${prs.map((p) => prBadge(p)).join(" ")}</span>`
       : "";
+    // Provenance affichée : préfixe « scheme: » retiré (component:,
+    // feature:…) et détail entre parenthèses coupé — la pilule est
+    // tronquée à 9em, une parenthèse ouverte y restait jamais fermée
+    // (revue galerie m-31). Le nom complet reste dans le title.
+    const originShown = (s.origin ?? "")
+      .replace(/^[a-z-]+:/, "")
+      .replace(/\s*\(.*$/, "");
     const originHtml = s.origin
-      ? `<span class="sess-origin" title="${q(esc(t("origin_tip", { origin: s.origin })))}">${t("via")} ${this.hl(s.origin.replace(/^component:/, "") || s.origin)}</span>`
+      ? `<span class="sess-origin" title="${q(esc(t("origin_tip", { origin: s.origin })))}">${t("via")} ${this.hl(originShown || s.origin)}</span>`
       : "";
     const dotTip =
       s.state === "error" && s.last_error

@@ -718,7 +718,9 @@ initSessionBar(openSessionSheet);
 // titre de vue, loupe → filtre, re-rendu de la barre session à chaque
 // bascule de pile. No-ops hors Android.
 initConnSheet({
+  conns,
   openPairSettings: () => settings.openSection("s-sec-conn"),
+  openConnView: () => void connView.open(),
 });
 initHomeShell(conns);
 // Accueil « par état » + glisser des lignes (N3/N4) — no-ops hors Android.
