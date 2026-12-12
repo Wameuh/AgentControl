@@ -296,8 +296,9 @@ body:not(.android) .s-row.chk > input[type="checkbox"]:focus-visible, body:not(.
 }
 .s-banner[hidden] { display: none; }
 .s-banner .s-test { margin-left: auto; }
-.s-mx.perm-blocked .mx-os-col th { color: var(--dim); }
-.s-mx.perm-blocked .mx-os-col td { opacity: .55; }
+/* .mx-os-col est porté par le th/td lui-même, pas par un wrapper. */
+.s-mx.perm-blocked th.mx-os-col { color: var(--dim); }
+.s-mx.perm-blocked td.mx-os-col { opacity: .55; }
 
 /* ---- Barre d'enregistrement ---- */
 #s-savebar {

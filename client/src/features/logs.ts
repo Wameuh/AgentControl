@@ -341,9 +341,14 @@ export class LogsPanel {
         scope: this.clientScope,
       });
       st.offset = r.offset;
-      this.appendData(st, r.data);
       st.failed = 0;
+      // `loaded` AVANT appendData : un premier fetch sans ligne (vide
+      // ou tout filtré par le niveau) doit rendre « vide », pas « … ».
       if (this.tails[this.tab] === st) st.loaded = true;
+      this.appendData(st, r.data);
+      if (this.tails[this.tab] === st && st.lines.length === 0) {
+        this.renderAll();
+      }
     } catch (e) {
       logUi("debug", `log_read client: ${e}`);
       st.failed += 1;
@@ -379,9 +384,12 @@ export class LogsPanel {
       });
       st.file = r.file;
       st.offset = r.offset;
-      this.appendData(st, r.data);
       st.failed = 0;
       if (this.tails[this.tab] === st) st.loaded = true;
+      this.appendData(st, r.data);
+      if (this.tails[this.tab] === st && st.lines.length === 0) {
+        this.renderAll();
+      }
     } catch (e) {
       logUi("debug", `daemon_log_tail ${conn}: ${e}`);
       st.failed += 1;

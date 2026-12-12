@@ -824,13 +824,14 @@ export class SettingsPanel {
         const on = ($("s-notif") as HTMLInputElement).checked;
         localStorage.setItem("ac-notif", on ? "1" : "0");
         if (on) {
-          void notifications.ensurePermission(true).then((ok) => {
-            $("s-notif-denied").hidden = ok;
-          });
+          // Demande OS (geste utilisateur) PUIS resync complète :
+          // bandeau, classe perm-blocked et cases grises (revue #563).
+          void notifications.ensurePermission(true).then(() =>
+            this.syncNotifPerm(),
+          );
         } else {
-          $("s-notif-denied").hidden = true;
+          void this.syncNotifPerm();
         }
-        this.syncNotifOpts();
         this.syncSecStates();
       },
       reset: () => {
