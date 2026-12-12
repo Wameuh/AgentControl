@@ -65,7 +65,7 @@
     // find_files : query → matches (null = réponse générique).
     findFiles: ENV.findFiles ?? null,
     firstPost: ENV.firstPost ?? {
-      post: { seq: 1, ts: "09:12", steer: false,
+      post: { seq: 1, ts: "2026-12-11T09:12:00Z", steer: false,
         text: "Nouvel item : pour Devin on ne voit plus les coûts des modèles." },
     },
     // Entrées du catalogue composants (component_catalog).
@@ -837,8 +837,9 @@
             }
             return out;
           })();
-          const win = { "24h": 86400, "7d": 7 * 86400, "30d": 30 * 86400 }[
-            a.days] ?? 7 * 86400;
+          // Jours demandés = nombres (1, 7, 15, 30, 365) — cf.
+          // usage-stats.ts ; fenêtre en secondes.
+          const win = Math.max(1, Number(a.days) || 7) * 86400;
           const cutoff = now - win / 86400;
           const filtered = days.filter((d) =>
             new Date(d.date + "T00:00:00Z").getTime() / 1000 >=
@@ -853,35 +854,54 @@
           const p = String(a.path ?? "");
           const norm = p.replace(/^\/+|\/+$/g, "");
           const CWDN = "home/dev/projets/agentcontrol";
-          if (norm !== "" && norm !== CWDN && !norm.startsWith(CWDN + "/"))
-            return inv(cmd, args, opts);
-          const rel = norm === CWDN ? "" : norm.slice(CWDN.length + 1);
+          // Chemins relatifs (« docs », « crates/daemon ») = relatifs
+          // au cwd ; les absolus hors cwd retombent sur tauri-mock.
+          const rel = norm === ""
+            ? ""
+            : norm === CWDN ? ""
+            : norm.startsWith(CWDN + "/") ? norm.slice(CWDN.length + 1)
+            : norm.startsWith("home/") ? null
+            : norm;
+          if (rel === null) return inv(cmd, args, opts);
           const hit = GAL.fsTree[rel];
           if (hit) return Promise.resolve(hit);
           const parent = Object.entries(GAL.fsTree)
-            .find(([k]) => rel.startsWith(k ? k + "/" : ""));
+            .find(([k]) => k !== "" && rel.startsWith(k + "/"));
           return Promise.resolve(parent?.[1] ??
             { dir: `/home/dev/projets/agentcontrol/${rel}`, entries: [] });
         }
         case "read_file": {
+          // Protocole réel (files.ts / daemon files.rs) : lecture par
+          // tranches {offset, limit} → {path, offset, size,
+          // data(base64), mtime_ms} — offset de la réponse doit égaler
+          // celui demandé, sinon la tranche est jetée côté client.
+          // Les chemins arrivent RELATIFS au cwd (« AGENTS.md »,
+          // « docs/x ») ou absolus — on normalise vers le cwd.
           const p = String(a.path ?? "");
-          if (!p.includes("agentcontrol")) return inv(cmd, args, opts);
-          const base = p.split("/").pop();
-          const f = GAL.fsFiles[p] ?? GAL.fsFiles[base] ?? {
+          const CWD = "/home/dev/projets/agentcontrol";
+          const abs = p.startsWith("/") ? p : `${CWD}/${p}`;
+          if (!abs.includes("agentcontrol")) return inv(cmd, args, opts);
+          const base = abs.split("/").pop();
+          const f = GAL.fsFiles[abs] ?? GAL.fsFiles[p] ?? GAL.fsFiles[base] ?? {
             size: 0, content: `// ${base}\n// (contenu fixture galerie)\n` };
-          if (a.binary && base === "rapport.pdf") {
-            // PDF minimal — même fixture que tauri-mock.
-            return Promise.resolve({ path: p, size: f.size ?? 51234,
-              truncated: false, data:
-              "JVBERi0xLjQKMSAwIG9iago8PC9UeXBlL0NhdGFsb2cvUGFnZXMgMiAwIFI+PgplbmRvYmoKMiAwIG9iago8PC9UeXBlL1BhZ2VzL0tpZHNbMyAwIFIgNCAwIFJdL0NvdW50IDI+PgplbmRvYmoKMyAwIG9iago8PC9UeXBlL1BhZ2UvUGFyZW50IDIgMCBSL01lZGlhQm94WzAgMCA2MTIgNzkyXS9SZXNvdXJjZXM8PC9Gb250PDwvRjEgNSAwIFI+Pj4+L0NvbnRlbnRzIDYgMCBSPj4KZW5kb2JqCjQgMCBvYmoKPDwvVHlwZS9QYWdlL1BhcmVudCAyIDAgUi9NZWRpYUJveFswIDAgNjEyIDc5Ml0vUmVzb3VyY2VzPDwvRm9udDw8L0YxIDUgMCBSPj4+Pi9Db250ZW50cyA3IDAgUj4+CmVuZG9iago1IDAgb2JqCjw8L1R5cGUvRm9udC9TdWJ0eXBlL1R5cGUxL0Jhc2VGb250L0hlbHZldGljYT4+CmVuZG9iago2IDAgb2JqCjw8L0xlbmd0aCA0Mz4+CnN0cmVhbQpCVCAvRjEgMjQgVGYgNzIgNzIwIFRkIChIZWxsbyBwYWdlIDEpIFRqIEVUCmVuZHN0cmVhbQplbmRvYmoKNyAwIG9iago8PC9MZW5ndGggNDA+PgpzdHJlYW0KQlQgL0YxIDI0IFRmIDcyIDYyMCBUZCAoUGFnZSAyKSBUaiBFVAplbmRzdHJlYW0KZW5kb2JqCnhyZWYKMCA4CjAwMDAwMDAwMDAgNjU1MzUgZiAKMDAwMDAwMDAwOSAwMDAwMCBuIAowMDAwMDAwMDU0IDAwMDAwIG4gCjAwMDAwMDAxMTEgMDAwMDAgbiAKMDAwMDAwMDIyMyAwMDAwMCBuIAowMDAwMDAwMzM1IDAwMDAwIG4gCjAwMDAwMDAzOTggMDAwMDAgbiAKMDAwMDAwMDQ4OSAwMDAwMCBuIAp0cmFpbGVyCjw8L1NpemUgOC9Sb290IDEgMCBSPj4Kc3RhcnR4cmVmCjU3NwolJUVPRgo=" });
+          // Octets bruts : texte UTF-8 ou base64 déjà fourni (binaires).
+          let bytes;
+          if (a.binary && (base === "rapport.pdf" || base === "diagramme.png")) {
+            const bin = base === "rapport.pdf"
+              ? "JVBERi0xLjQKMSAwIG9iago8PC9UeXBlL0NhdGFsb2cvUGFnZXMgMiAwIFI+PgplbmRvYmoKMiAwIG9iago8PC9UeXBlL1BhZ2VzL0tpZHNbMyAwIFIgNCAwIFJdL0NvdW50IDI+PgplbmRvYmoKMyAwIG9iago8PC9UeXBlL1BhZ2UvUGFyZW50IDIgMCBSL01lZGlhQm94WzAgMCA2MTIgNzkyXS9SZXNvdXJjZXM8PC9Gb250PDwvRjEgNSAwIFI+Pj4+L0NvbnRlbnRzIDYgMCBSPj4KZW5kb2JqCjQgMCBvYmoKPDwvVHlwZS9QYWdlL1BhcmVudCAyIDAgUi9NZWRpYUJveFswIDAgNjEyIDc5Ml0vUmVzb3VyY2VzPDwvRm9udDw8L0YxIDUgMCBSPj4+Pi9Db250ZW50cyA3IDAgUj4+CmVuZG9iago1IDAgb2JqCjw8L1R5cGUvRm9udC9TdWJ0eXBlL1R5cGUxL0Jhc2VGb250L0hlbHZldGljYT4+CmVuZG9iago2IDAgb2JqCjw8L0xlbmd0aCA0Mz4+CnN0cmVhbQpCVCAvRjEgMjQgVGYgNzIgNzIwIFRkIChIZWxsbyBwYWdlIDEpIFRqIEVUCmVuZHN0cmVhbQplbmRvYmoKNyAwIG9iago8PC9MZW5ndGggNDA+PgpzdHJlYW0KQlQgL0YxIDI0IFRmIDcyIDYyMCBUZCAoUGFnZSAyKSBUaiBFVAplbmRzdHJlYW0KZW5kb2JqCnhyZWYKMCA4CjAwMDAwMDAwMDAgNjU1MzUgZiAKMDAwMDAwMDAwOSAwMDAwMCBuIAowMDAwMDAwMDU0IDAwMDAwIG4gCjAwMDAwMDAxMTEgMDAwMDAgbiAKMDAwMDAwMDIyMyAwMDAwMCBuIAowMDAwMDAwMzM1IDAwMDAwIG4gCjAwMDAwMDAzOTggMDAwMDAgbiAKMDAwMDAwMDQ4OSAwMDAwMCBuIAp0cmFpbGVyCjw8L1NpemUgOC9Sb290IDEgMCBSPj4Kc3RhcnR4cmVmCjU3NwolJUVPRgo="
+              : "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg==";
+            bytes = Uint8Array.from(atob(bin), (ch) => ch.charCodeAt(0));
+          } else {
+            bytes = new TextEncoder().encode(f.content ?? "");
           }
-          if (a.binary && base === "diagramme.png") {
-            return Promise.resolve({ path: p, size: f.size ?? 184320,
-              truncated: false, data:
-              "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg==" });
-          }
-          return Promise.resolve({ path: p, size: f.size ?? 0,
-            content: f.content ?? "", truncated: false });
+          const total = bytes.length;
+          const off = Math.max(0, a.offset ?? 0);
+          const lim = a.limit != null ? Math.max(0, a.limit) : total;
+          const slice = bytes.slice(off, Math.min(off + lim, total));
+          let bin = "";
+          for (const b of slice) bin += String.fromCharCode(b);
+          return Promise.resolve({ path: abs, offset: off, size: total,
+            data: btoa(bin), mtime_ms: 1765000000000 });
         }
         case "component_catalog": return Promise.resolve(GAL.catalog);
         case "plugin_view_token": return Promise.resolve({ token: "gal-demo-token" });

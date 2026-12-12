@@ -372,10 +372,17 @@ const SCREENS = [
   // — Reprise d'une session native (dlg-resume, list_native_sessions) —
   // Le picker s'ouvre via la commande compositeur `/resume`.
   { id: "reprise-native", title: "Reprendre une session native", views: ["desktop"], scen: ["real"], run: async (c) => {
+    // r17 (claude, morte) : /resume n'est pas proposé par les agents
+    // vivants du mock — sur session morte le composer l'accepte et le
+    // picker s'ouvre (list_native_sessions mocké → contenu identique).
     await c.open("r17"); await c.scroll("bottom");
     await c.p.click("#input");
     await c.p.keyboard.type("/resume");
-    await c.p.keyboard.press("Enter");
+    await sleep(400);
+    // sendInput intercepte les builtins (« /resume » → picker natif)
+    // — clic #btn-send déterministe (Enter peut être capté par la
+    // palette d'autocomplétion #cmd-ac).
+    await c.p.evaluate(() => document.getElementById("btn-send")?.click());
     await c.p.waitForSelector("#dlg-resume[open]", { timeout: 8000 });
     await sleep(900); // list_native_sessions mocké → liste rendue
   } },
@@ -456,7 +463,13 @@ const SCREENS = [
       if (!node) throw new Error("visionneuse-md: fichier introuvable");
       node.click();
     });
-    await sleep(900);
+    // Le contenu doit être réellement rendu (rendu Markdown), pas un
+    // viewer vide — sinon la capture ne couvre rien.
+    await c.p.waitForFunction(() => {
+      const v = document.querySelector("#file-view, .fv-view, #viewer, .md-view");
+      return v && (v.textContent ?? "").trim().length > 60;
+    }, { timeout: 10000 });
+    await sleep(400);
   } },
   // — Suppression de session (dlg-sessdel via menu contextuel) —
   { id: "suppression-session", title: "Suppression de session (dlg-sessdel)", views: ["desktop"], scen: ["real"], run: async (c) => {
@@ -577,22 +590,12 @@ const SCREENS = [
       await c.p.click("#upd-check").catch(() => {});
       await sleep(1500);
     } },
+  // dlg-outdated = démon PLUS RÉCENT que le client (conn-view.ts) —
+  // daemonVersion 0.12 > client 0.11 ; un démon plus vieux ouvrirait
+  // dlg-dupdate à la place (autre dialogue, autre état).
   { id: "dlg-demo-obsolete", title: "Démon obsolète (dlg-outdated)", views: ["desktop"], scen: ["real"],
-    env: { daemonVersion: "0.2.0" }, waitSel: "#dlg-outdated[open], .sess", settle: 3500,
-    run: async (c) => {
-      const open = await c.p.evaluate(() =>
-        !!document.querySelector("#dlg-outdated[open], #dlg-dupdate[open]"));
-      if (!open) {
-        // Pas de dialogue auto : ouvrir via la bannière/bouton update.
-        const b = await c.p.evaluate(() => {
-          const el = document.querySelector(".tb-update, #upd-pop button, .upd-banner button");
-          if (!el) return false;
-          el.click(); return true;
-        });
-        if (!b) throw new Error("dlg-demo-obsolete: aucun déclencheur update");
-        await sleep(800);
-      }
-    } },
+    env: { daemonVersion: "0.12.0" }, waitSel: "#dlg-outdated[open]", settle: 3500,
+    run: async () => {} },
   // ══ Android — états additionnels ══════════════════════════════════
   // Vue Groupes de l'accueil (ac-home-mode=group + seg #m-home-seg).
   { id: "m-groupes", title: "Accueil — vue Groupes", views: A, scen: ["real"],
