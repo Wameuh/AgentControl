@@ -7,7 +7,10 @@
 //
 //   --out DIR          dossier de sortie (défaut ../ui-gallery)
 //   --scenarios a,b    demo (mock des tests) · real (tests/fixtures/
-//                      ui-scenario.js : parc réaliste) — défaut: real,demo
+//                      ui-scenario.js : parc réaliste) · old (parc
+//                      real + démon sans frame_cap : bannière « démon
+//                      obsolète » — écrans dédiés seulement) —
+//                      défaut: real,demo,old
 //   --agents a,b       agents de la dimension agent (scénario real
 //                      uniquement — les écrans de session sont capturés
 //                      une fois par agent avec ses caps réalistes) —
@@ -45,7 +48,7 @@ const list = (k, d) => arg(k, d).split(",").map((s) => s.trim()).filter(Boolean)
 const HERE = new URL(".", import.meta.url).pathname;
 const CLIENT = resolve(HERE, "..");
 const OUT = resolve(CLIENT, arg("out", "../ui-gallery"));
-const SCENARIOS = list("scenarios", "real,demo");
+const SCENARIOS = list("scenarios", "real,demo,old");
 // Agents de la dimension « agent » — must mirror AGENT_DEFS in
 // fixtures/ui-scenario.js (labels d'affichage dans l'index).
 const AGENT_LABELS = {
@@ -90,16 +93,41 @@ const SCEN = {
   real: { label: "Réaliste", main: "r5", wait: "r6", dead: "r8", asleep: "r4", starting: "r12", queue: "r3", plan: "r15", compact: "r7", error: "r16" },
   demo: { label: "Démo (mock des tests)", main: "s1", wait: "s4", dead: "s3", asleep: null, starting: null, queue: "s1", plan: null, compact: null, error: null },
 };
+// « old » = même parc que real, mais SANS le patch de capabilities :
+// le mock annonce un démon 0.10.0 sans frame_cap → bannière « démon
+// obsolète » + dialogues de mise à jour. Réservé aux écrans qui la
+// capturent exprès (scen: ["old"]) — jamais mélangé à la matrice
+// nominale, où la bannière fausserait toutes les mesures.
+SCEN.old = { ...SCEN.real, label: "Réaliste — démon obsolète" };
 const MOCK = readFileSync(join(HERE, "tauri-mock.js"), "utf8");
 const SCENARIO_JS = readFileSync(join(HERE, "fixtures/ui-scenario.js"), "utf8");
+// Version réelle du client en build (package.json) : le mock fige
+// app_version et CAPS.version à 0.10.0 — sans patch, « À propos »
+// affiche une version qui n'existe pas et le flux mineur
+// client/démon n'est pas celui du build testé.
+const VERSION = JSON.parse(
+  readFileSync(join(CLIENT, "package.json"), "utf8")).version;
+// app_version = identité du client — vraie quelle que soit la version
+// du démon simulé (y compris le scénario « old » : client récent +
+// démon ancien, exactement le cas que la bannière couvre).
+const VERSION_PATCH = `(() => {
+  const V = ${JSON.stringify(VERSION)};
+  const ti = window.__TAURI_INTERNALS__; if (!ti) return;
+  const inv = ti.invoke.bind(ti);
+  ti.invoke = (cmd, args, opts) =>
+    cmd === "app_version" ? Promise.resolve(V) : inv(cmd, args, opts);
+})();`;
 // Capacités d'un démon COURANT, posées sur toutes les captures (demo
 // comme real) : le mock partagé date d'avant frame_cap (#415/#421) —
 // sans ce patch le client affiche la bannière « démon obsolète » et
 // masque les fonctions récentes (steps, agent_caps, model_costs…).
+// `version` est aussi alignée sur le client : daemon == client est la
+// configuration nominale (le scénario « old » saute ce patch exprès).
 // Volontairement dans la galerie, pas dans tauri-mock.js : les tests
 // legacy gardent leur baseline. Les RPC correspondantes retombent
 // sur le mock (null) si jamais sollicitées.
 const CAPS_PATCH = `(() => {
+  const V = ${JSON.stringify(VERSION)};
   const ti = window.__TAURI_INTERNALS__;
   if (!ti) return;
   const CUR = {
@@ -108,11 +136,20 @@ const CAPS_PATCH = `(() => {
     daemon_logs: true, agent_install: true, model_catalog: true,
     steps: true, rollback: true, auth_agents: true,
   };
+  // Deux formes de daemon_status : avec conn → objet status direct ;
+  // sans conn → fusion {local: status, servers, sessions} itérée clé
+  // par clé par le watchdog — y greffer des flags au premier niveau
+  // créerait des « conns » fantômes (frame_cap, supervised…). On ne
+  // patche donc que les objets qui SONT un status (version:string) ou
+  // la sous-entrée .local.
+  const patchStatus = (s) =>
+    s && typeof s === "object" && typeof s.version === "string"
+      ? { ...s, ...CUR, version: V } : s;
   const patch = (r) => {
     if (!r || typeof r !== "object") return r;
-    const o = { ...r, ...CUR };
-    if (o.local && typeof o.local === "object") o.local = { ...o.local, ...CUR };
-    return o;
+    if (r.local && typeof r.local === "object")
+      return { ...r, local: patchStatus(r.local) };
+    return patchStatus(r);
   };
   const inv = ti.invoke.bind(ti);
   ti.invoke = (cmd, args, opts) => {
@@ -171,6 +208,10 @@ const A = ["android"];
 const SCREENS = [
   // — desktop —
   { id: "accueil", title: "Accueil (aucune session ouverte)", views: D, run: async () => {} },
+  // Scénario « old » : démon sans frame_cap ni version courante — la
+  // bannière « démon obsolète » de la sidebar est le sujet de la
+  // capture (régression layout dédiée, hors matrice nominale).
+  { id: "vieux-demon", title: "Bannière « démon obsolète »", views: D, scen: ["old"], run: async () => {} },
   { id: "session", title: "Session — bas du fil", views: D, agents: true, run: async (c) => { await c.open(c.s.main); await c.scroll("bottom"); } },
   { id: "session-debut", title: "Session — début du fil", views: ["desktop"], agents: true, run: async (c) => { await c.open(c.s.main); await c.scroll("top"); } },
   { id: "permission", title: "Demande de permission", views: D, agents: true, run: async (c) => { await c.open(c.s.wait); await c.scroll("bottom"); } },
@@ -182,7 +223,12 @@ const SCREENS = [
   { id: "session-veille", title: "Session en veille", views: ["desktop"], scen: ["real"], agents: true, run: async (c) => { await c.open(c.s.asleep); } },
   { id: "file-attente", title: "File d'attente (panneau)", views: ["desktop"], agents: true, run: async (c) => {
     await c.open(c.s.queue); await c.scroll("bottom");
-    await c.p.evaluate(() => document.querySelector("#queue-bar button")?.click()); await sleep(400); } },
+    await c.p.evaluate(() => {
+      const b = document.querySelector("#queue-bar button");
+      if (!b) throw new Error("file-attente: #queue-bar button absent");
+      b.click();
+    });
+    await sleep(400); } },
   { id: "menu-options", title: "Menu Options", views: ["desktop"], agents: true, run: async (c) => { await c.open(c.s.main); await c.hclick("tb-options"); } },
   { id: "menu-session", title: "Clic droit sur une session", views: ["desktop"], run: async (c) => { await c.ctx(`.sess[data-sid="${c.s.main}"]`); } },
   // .grp-conn requis : .grp-head seul matche aussi l'en-tête « À
@@ -201,23 +247,35 @@ const SCREENS = [
   { id: "diagramme", title: "Diagramme", views: D, run: async (c) => { await c.hclick("sv-map"); await sleep(600); } },
   { id: "parametres", title: "Paramètres — Général", views: ["desktop"], run: async (c) => { await c.hclick("tb-settings"); } },
   { id: "parametres-alertes", title: "Paramètres — Notifications", views: ["desktop"], run: async (c) => {
-    await c.hclick("tb-settings"); await c.p.evaluate(() => document.querySelector('.s-rail-item[data-sec="s-sec-notif"]')?.click()); } },
+    await c.hclick("tb-settings");
+    const nav = await c.p.evaluate(() => {
+      const el = document.querySelector('.s-rail-item[data-sec="s-sec-notif"]');
+      if (!el) return false;
+      el.click();
+      return true;
+    });
+    if (!nav) throw new Error("parametres-alertes: entrée Notifications absente");
+    await sleep(400); } },
   { id: "composants", title: "Composants", views: ["desktop"], run: async (c) => { await c.hclick("tb-components"); } },
   { id: "composant-parametres", title: "Composants — Configurer review-queue", views: ["desktop", "narrow"], run: async (c) => {
     await c.hclick("tb-components"); await sleep(500);
     // review-queue (internal, running, params) n'a qu'une action :
     // « Configurer » — la ligne .comp la contient par son nom.
-    await c.p.evaluate(() => {
+    const clicked = await c.p.evaluate(() => {
       const row = [...document.querySelectorAll(".comp")]
         .find((e) => e.querySelector(".comp-name")?.textContent === "review-queue");
-      row?.querySelector(".comp-acts button")?.click();
+      const b = row?.querySelector(".comp-acts button");
+      if (!b) return false;
+      b.click();
+      return true;
     });
-    await c.p.waitForSelector("#comp-params .pv-row", { visible: true, timeout: 6000 }).catch(() => {});
+    if (!clicked) throw new Error("composant-parametres: action « Configurer » de review-queue absente");
+    await c.p.waitForSelector("#comp-params .pv-row", { visible: true, timeout: 6000 });
     await sleep(400);
   } },
   { id: "orchestrateur", title: "Orchestrateur (Configurer)", views: ["desktop"], run: async (c) => {
     await c.hclick("tb-options"); await c.clickText("#tb-menu-pop button", "orchestrat");
-    await c.p.waitForSelector("#comp-params .pv-row", { visible: true, timeout: 6000 }).catch(() => {}); } },
+    await c.p.waitForSelector("#comp-params .pv-row", { visible: true, timeout: 6000 }); } },
   { id: "connexion", title: "Connexion au démon", views: ["desktop"], run: async (c) => { await c.hclick("btn-connect"); } },
   { id: "appairage", title: "Appairer un appareil (QR)", views: ["desktop"], run: async (c) => {
     await c.hclick("btn-connect"); await c.p.waitForSelector(".cv-qr", { visible: true, timeout: 6000 });
@@ -386,15 +444,40 @@ function lintOverflow() {
   }));
 }
 
+// Sanity de capture : le thème réellement appliqué (classe .light sur
+// <html> — ce que l'utilisateur voit, pas la valeur demandée) et la
+// quantité de contenu texte. Utilisé pour refuser les pages blanches
+// et les captures au mauvais thème (race localStorage entre pages
+// parallèles — régression possible même avec contextes isolés).
+function sanity() {
+  return {
+    themeLight: document.documentElement.classList.contains("light"),
+    textLen: (document.body?.innerText ?? "").trim().length,
+  };
+}
+
 // ---------- exécution ----------
 // Port éphémère via le helper partagé (même infra que les smokes/e2e) —
 // pas de collision avec un autre worktree ou un process local.
 process.chdir(CLIENT); // vite preview résout node_modules depuis cwd
-const { base } = await startVitePreview();
-const browser = await puppeteer.launch({
+const { server, base } = await startVitePreview();
+const launchBrowser = () => puppeteer.launch({
   executablePath: CHROME, headless: "new",
   args: ["--no-sandbox", "--disable-dev-shm-usage", "--font-render-hinting=none"],
 });
+let browser = await launchBrowser();
+// Chrome peut mourir en cours de fournée (OOM, crash GPU under load) :
+// sans relance, chaque cellule restante échoue en « Connection
+// closed » — bruit sans valeur. Un seul relaunch partagé entre les
+// workers ; s'il échoue, les cellules rapportent l'erreur normalement.
+let relaunching = null;
+const ensureBrowser = async () => {
+  if (browser.isConnected()) return;
+  relaunching ??= launchBrowser()
+    .then((b) => { browser = b; })
+    .finally(() => { relaunching = null; });
+  await relaunching;
+};
 
 const jobs = [];
 for (const scen of SCENARIOS) for (const view of VIEWS) for (const theme of THEMES) {
@@ -403,6 +486,9 @@ for (const scen of SCENARIOS) for (const view of VIEWS) for (const theme of THEM
   if ((view === "wide" || view === "narrow") && theme === "light" && THEMES.length > 1) continue;
   for (const sc of SCREENS) {
     if (!sc.views.includes(view) || (sc.scen && !sc.scen.includes(scen))) continue;
+    // « old » est opt-in par écran : sans garde, tout écran sans `scen`
+    // tournerait aussi sous le vieux démon et doublerait la matrice.
+    if (scen === "old" && !(sc.scen ?? []).includes("old")) continue;
     if (ONLY.length && !ONLY.some((o) => sc.id.includes(o))) continue;
     // Dimension agent : écrans de session × agents connus (scénario
     // real seul — le mock demo a des agents fixes). Un agent inconnu
@@ -445,17 +531,24 @@ async function shoot({ scen, view, theme, sc, agent }) {
     await p.setUserAgent("Mozilla/5.0 (Linux; Android 15; SM-S931B) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Mobile Safari/537.36");
   }
   await p.setViewport({ width: v.w, height: v.h, deviceScaleFactor: v.dpr, isMobile: !!v.mobile, hasTouch: !!v.mobile });
-  await p.evaluateOnNewDocument((theme, lang) => {
+  await p.evaluateOnNewDocument((theme, lang, freeze) => {
     try {
       localStorage.clear();
       localStorage.setItem("ac-theme", theme);
       localStorage.setItem("ac-lang", lang);
       localStorage.setItem("ac-hint-longpress", "1");
+      // Scénario « old » : gèle les mises à jour pour que le dialogue
+      // « mettre à jour le démon » ne recouvre pas la bannière que la
+      // capture veut montrer (la bannière reste, elle ne dépend pas
+      // du freeze).
+      if (freeze) localStorage.setItem("ac-updfreeze", "1");
     } catch { /* iframes sandboxées */ }
-  }, theme, LANG);
+  }, theme, LANG, scen === "old");
   await p.evaluateOnNewDocument(MOCK);
-  await p.evaluateOnNewDocument(CAPS_PATCH);
-  if (scen === "real") {
+  await p.evaluateOnNewDocument(VERSION_PATCH);
+  // « old » garde le mock tel quel : démon 0.10.0 sans frame_cap.
+  if (scen !== "old") await p.evaluateOnNewDocument(CAPS_PATCH);
+  if (scen === "real" || scen === "old") {
     // L'agent demandé est posé AVANT le scénario : il choisit les caps
     // des sessions ouvertes (AGENT_DEFS de ui-scenario.js).
     await p.evaluateOnNewDocument(
@@ -464,24 +557,81 @@ async function shoot({ scen, view, theme, sc, agent }) {
   await p.evaluateOnNewDocument(ORCH_OVERLAY);
   const c = {
     p, s: SCEN[scen],
-    hclick: (id) => p.evaluate((i) => document.getElementById(i)?.click(), id).then(() => sleep(500)),
-    tap: async (sel) => { await p.waitForSelector(sel, { visible: true, timeout: 6000 }); await p.tap(sel); await sleep(450); },
-    clickText: (sel, re) => p.evaluate((s, r) => {
-      const el = [...document.querySelectorAll(s)].find((e) => new RegExp(r, "i").test(e.textContent));
-      el?.click(); return !!el;
-    }, sel, re).then(() => sleep(400)),
-    open: async (sid) => {
-      await p.evaluate((id) => document.querySelector(`.sess[data-sid="${id}"]`)?.click(), sid);
-      await sleep(1200);
+    // Helpers stricts : un clic sans effet ne doit plus passer pour
+    // un ✓ — l'élément absent ou l'écran attendu manquant = échec de
+    // la capture (revue retentée une fois par la boucle, puis ✗).
+    hclick: async (id) => {
+      const found = await p.evaluate((i) => {
+        const e = document.getElementById(i);
+        if (!e) return false;
+        e.click();
+        return true;
+      }, id);
+      if (!found) throw new Error(`hclick: #${id} absent du DOM`);
+      await sleep(500);
     },
-    scroll: async (where) => {
-      await p.evaluate((w) => { const e = document.getElementById("events"); if (e) e.scrollTop = w === "top" ? 0 : 1e9; }, where);
+    tap: async (sel) => { await p.waitForSelector(sel, { visible: true, timeout: 6000 }); await p.tap(sel); await sleep(450); },
+    clickText: async (sel, re) => {
+      const found = await p.evaluate((s, r) => {
+        const el = [...document.querySelectorAll(s)].find((e) => new RegExp(r, "i").test(e.textContent));
+        if (!el) return false;
+        el.click();
+        return true;
+      }, sel, re);
+      if (!found) throw new Error(`clickText: «${re}» introuvable dans ${sel}`);
       await sleep(400);
     },
-    ctx: async (sel) => {
+    open: async (sid) => {
+      const found = await p.evaluate((id) => {
+        const el = document.querySelector(`.sess[data-sid="${id}"]`);
+        if (!el) return false;
+        el.click();
+        return true;
+      }, sid);
+      if (!found) throw new Error(`open: session ${sid} absente de la sidebar`);
+      await sleep(1200);
+      // L'ouverture pose .active sur la ligne cliquée (setActiveRow,
+      // chat-view.openInner) — son absence = la session ne s'est pas
+      // ouverte, pas un état à capturer.
+      const active = await p.evaluate((id) =>
+        !!document.querySelector(`.sess[data-sid="${id}"].active`), sid);
+      if (!active) throw new Error(`open: ${sid} n'est pas devenue active`);
+    },
+    scroll: async (where) => {
+      const has = await p.evaluate((w) => {
+        const e = document.getElementById("events");
+        if (!e) return false;
+        e.scrollTop = w === "top" ? 0 : 1e9;
+        return true;
+      }, where);
+      if (!has) throw new Error("scroll: #events absent (aucune session ouverte ?)");
+      await sleep(400);
+    },
+    // Clic droit contextuel : le vrai mouse.right, puis vérification
+    // que le menu attendu est bien apparu — sinon repli sur un
+    // contextmenu synthétique aux mêmes coordonnées, puis échec franc
+    // si le menu ne s'ouvre toujours pas (les actions derrière les
+    // menus contextuels ne doivent plus échapper à la revue en silence).
+    ctx: async (sel, menu = "#sctx") => {
       const el = await p.waitForSelector(sel, { visible: true, timeout: 6000 });
       const b = await el.boundingBox();
-      await p.mouse.click(b.x + Math.min(60, b.width / 2), b.y + b.height / 2, { button: "right" });
+      if (!b) throw new Error(`ctx: ${sel} sans bounding box`);
+      const x = b.x + Math.min(60, b.width / 2);
+      const y = b.y + b.height / 2;
+      const shown = `${menu}:not([hidden])`;
+      const opened = async (ms) =>
+        p.waitForSelector(shown, { visible: true, timeout: ms })
+          .then(() => true).catch(() => false);
+      await p.mouse.click(x, y, { button: "right" });
+      if (!(await opened(1200))) {
+        await p.evaluate((x, y) => {
+          const t = document.elementFromPoint(x, y) ?? document.body;
+          t.dispatchEvent(new MouseEvent("contextmenu",
+            { bubbles: true, cancelable: true, clientX: x, clientY: y }));
+        }, x, y);
+        if (!(await opened(1500)))
+          throw new Error(`ctx: menu ${menu} ne s'est pas ouvert (${sel})`);
+      }
       await sleep(350);
     },
   };
@@ -489,7 +639,12 @@ async function shoot({ scen, view, theme, sc, agent }) {
   mkdirSync(join(OUT, agent ? `${scen}/${agent}/${view}-${theme}` : `${scen}/${view}-${theme}`), { recursive: true });
   let ok = true, err = "";
   try {
-    await p.goto(`${base}/${v.hash}`, { waitUntil: "networkidle0", timeout: 20000 });
+    const resp = await p.goto(`${base}/${v.hash}`, { waitUntil: "networkidle0", timeout: 20000 });
+    // Page d'erreur servie (preview mort, mauvais build, 404) : ne pas
+    // capturer — c'est exactement le faux vert « page blanche ✓ » de
+    // la revue (port squatté par un preview orphelin).
+    if (resp && resp.status() >= 400)
+      throw new Error(`HTTP ${resp.status()} sur ${base}`);
     // Connexion auto (saved_connections du mock) ; repli formulaire
     // seulement si le formulaire est réellement affiché.
     await p.waitForSelector(".sess", { visible: true, timeout: 15000 }).catch(async () => {
@@ -504,21 +659,46 @@ async function shoot({ scen, view, theme, sc, agent }) {
   } catch (e) {
     ok = false; err = String(e.message).split("\n")[0];
   }
-  let m = null, lint = [];
+  let m = null, lint = [], sn = null;
   try {
-    // Une seule injection : measure + lintOverflow sont sérialisées
-    // dans la page (fonctions pures, aucun accès node).
+    // Une seule injection : measure + lintOverflow + sanity sont
+    // sérialisées dans la page (fonctions pures, aucun accès node).
     const audit = await p.evaluate(`(() => {
       ${measure.toString()}
       ${lintOverflow.toString()}
-      return { m: measure(), lint: lintOverflow() };
+      ${sanity.toString()}
+      return { m: measure(), lint: lintOverflow(), sanity: sanity() };
     })()`);
     m = audit.m;
     lint = audit.lint;
+    sn = audit.sanity;
   } catch { /* page cassée */ }
+  // Validation de la capture : une page blanche/quasi-vide ou un
+  // thème différent de celui demandé ne peut pas être marquée ✓ —
+  // c'est un échec de cellule, pas une entrée de galerie.
+  if (ok && sn) {
+    const wantLight = theme === "light";
+    if (sn.themeLight !== wantLight)
+      { ok = false; err = `thème appliqué ≠ demandé (light=${sn.themeLight}, demandé=${wantLight})`; }
+    else if (sn.textLen < 40 || (m && m.controls < 3))
+      { ok = false; err = `page quasi vide (${sn.textLen} car., ${m?.controls ?? 0} contrôles)`; }
+  } else if (ok && !sn) {
+    ok = false; err = "audit impossible (page cassée)";
+  }
   // Mode --lint : le parcours du DOM est le test — pas de capture.
-  if (!LINT)
-    await p.screenshot({ path: join(OUT, file), type: "webp", quality: 82 }).catch((e) => { ok = false; err ||= e.message; });
+  if (!LINT) {
+    const shot = await p.screenshot({ type: "webp", quality: 82 })
+      .catch((e) => { ok = false; err ||= e.message; return null; });
+    if (shot) {
+      // Garde-fou « page blanche » : une vraie écran rend des dizaines
+      // de Ko de webp ; les pages blanches de la revue faisaient ~2,9 Ko.
+      if (ok && shot.length < 5000) {
+        ok = false;
+        err = `image quasi uniforme (${shot.length} o)`;
+      }
+      writeFileSync(join(OUT, file), shot);
+    }
+  }
   // ctx.close() ferme aussi la page — libère le storage isolé.
   await ctx.close().catch(() => {});
   const rec = { scen, view, theme, agent: agent ?? null, id: sc.id, title: sc.title, file, ok, err, errors: errors.slice(0, 5), m, lint };
@@ -531,6 +711,7 @@ let next = 0;
 await Promise.all(Array.from({ length: Math.max(1, JOBS) }, async () => {
   while (next < jobs.length) {
     const j = jobs[next++];
+    try { await ensureBrowser(); } catch { /* relance impossible : shoot rapporte */ }
     // Une relance : sous charge parallèle, la connexion simulée peut
     // dépasser le délai d'attente des sessions (échec sans rapport
     // avec l'écran capturé). shoot() ne rejette jamais — une cellule
@@ -562,18 +743,22 @@ if (LINT) {
 const key = (r) => `${r.scen}/${r.agent ?? "-"}/${r.view}-${r.theme}/${r.id}`;
 const prev = existsSync(join(OUT, "manifest.json"))
   ? JSON.parse(readFileSync(join(OUT, "manifest.json"), "utf8")) : null;
-if (prev && (ONLY.length || SCENARIOS.length < 2 || AGENTS.length < Object.keys(AGENT_LABELS).length ||
+if (prev && (ONLY.length || SCENARIOS.length < 3 || AGENTS.length < Object.keys(AGENT_LABELS).length ||
     VIEWS.length < 4 || THEMES.length < 2)) {
   const fresh = new Set(results.map(key));
   for (const r of prev.shots ?? []) if (!fresh.has(key(r))) results.push(r);
 }
-const allScen = [...new Set(results.map((r) => r.scen))];
-const allAgents = [...new Set(results.map((r) => r.agent).filter(Boolean))];
-const allViews = Object.keys(VIEW).filter((v) => results.some((r) => r.view === v));
-const allThemes = ["dark", "light"].filter((t) => results.some((r) => r.theme === t));
+// Les cellules en échec (page blanche, mauvais thème, interaction
+// sans effet, timeout) ne sont PAS des entrées de galerie — sinon la
+// revue mesurerait des écrans qui ne montrent pas l'état voulu.
+const shots = results.filter((r) => r.ok);
+const allScen = [...new Set(shots.map((r) => r.scen))];
+const allAgents = [...new Set(shots.map((r) => r.agent).filter(Boolean))];
+const allViews = Object.keys(VIEW).filter((v) => shots.some((r) => r.view === v));
+const allThemes = ["dark", "light"].filter((t) => shots.some((r) => r.theme === t));
 const order = (r) => SCREENS.findIndex((s) => s.id === r.id);
 const agentIdx = (a) => allAgents.indexOf(a);
-results.sort((a, b) => allScen.indexOf(a.scen) - allScen.indexOf(b.scen) || order(a) - order(b) ||
+shots.sort((a, b) => allScen.indexOf(a.scen) - allScen.indexOf(b.scen) || order(a) - order(b) ||
   agentIdx(a.agent) - agentIdx(b.agent) ||
   allViews.indexOf(a.view) - allViews.indexOf(b.view) || allThemes.indexOf(a.theme) - allThemes.indexOf(b.theme));
 const manifest = {
@@ -581,7 +766,7 @@ const manifest = {
   scenarios: Object.fromEntries(allScen.map((s) => [s, SCEN[s].label])),
   agents: Object.fromEntries(allAgents.map((a) => [a, AGENT_LABELS[a] ?? a])),
   views: Object.fromEntries(allViews.map((v) => [v, VIEW[v].label])),
-  themes: allThemes, shots: results,
+  themes: allThemes, shots,
 };
 writeFileSync(join(OUT, "manifest.json"), JSON.stringify(manifest, null, 1));
 writeFileSync(join(OUT, "index.html"), readFileSync(join(HERE, "fixtures/ui-gallery.html"), "utf8")
@@ -591,3 +776,10 @@ writeFileSync(join(OUT, "index.html"), readFileSync(join(HERE, "fixtures/ui-gall
 const failed = results.filter((r) => !r.ok);
 console.log(`Terminé : ${results.length - failed.length}/${results.length} captures · ${join(OUT, "index.html")}`);
 for (const f of failed) console.log(`  ✗ ${key(f)} — ${f.err}`);
+// Sortie explicite : le child vite preview (detached, stdio pipé)
+// garderait la boucle d'events vivante — sans exit la commande
+// « réussie » ne rend jamais la main. Code ≠ 0 si des cellules ont
+// échoué : un run avec pages blanches ou écrans manqués est un
+// échec visible, pas un succès silencieux.
+try { process.kill(-server.pid, "SIGKILL"); } catch {}
+process.exit(failed.length ? 1 : 0);
