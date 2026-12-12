@@ -152,7 +152,10 @@ export function initMapGestures() {
     // droit reste à la page).
     if (e.pointerType === "mouse" && e.button !== 0) return;
     svg.removeEventListener("click", eat, { capture: true });
-    svg.setPointerCapture(e.pointerId);
+    // Pas de capture immédiate : pendant la capture, le click conclus
+    // est redispatché sur #map-svg et la délégation e.target.closest()
+    // ne trouverait plus le nœud. On ne capture qu'une fois le drag
+    // avéré (> 8 px, même seuil que swallowClick).
     pts.set(e.pointerId, { x0: e.clientX, y0: e.clientY, x: e.clientX, y: e.clientY });
     if (pts.size === 1) moved = 0;
     if (pts.size === 2) armPinch();
@@ -166,6 +169,8 @@ export function initMapGestures() {
     p.x = e.clientX;
     p.y = e.clientY;
     moved = Math.max(moved, Math.hypot(p.x - p.x0, p.y - p.y0));
+    if (!svg.hasPointerCapture(e.pointerId) && moved > 8)
+      svg.setPointerCapture(e.pointerId);
     if (pts.size === 1) {
       const s = scale(svg);
       cx -= dx * s;
