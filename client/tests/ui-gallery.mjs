@@ -295,6 +295,10 @@ const SCREENS = [
     await c.p.click(".cv-qr"); await c.p.waitForSelector("#dlg-qr[open]", { timeout: 6000 });
     await c.p.click("#qr-gen").catch(() => {}); await sleep(800); } },
   { id: "logs", title: "Logs", views: ["desktop"], run: async (c) => { await c.hclick("tb-logs"); } },
+  { id: "stats", title: "Stats d'usage", views: D, run: async (c) => {
+    await c.hclick("tb-stats"); await sleep(700);
+    // Déplie le premier jour pour montrer agents/modèles.
+    await c.p.evaluate(() => document.querySelector(".stats-day")?.click()); await sleep(300); } },
   { id: "a-propos", title: "À propos", views: ["desktop"], run: async (c) => { await c.hclick("tb-about"); } },
   // — Android —
   { id: "m-accueil", title: "Accueil Agents", views: A, run: async () => {} },
@@ -311,6 +315,8 @@ const SCREENS = [
     await c.clickText("#dlg-session .ss-act", "fichier|files|datei|archiv"); await sleep(700); } },
   { id: "m-parametres", title: "Paramètres", views: A, run: async (c) => {
     await c.tap("#tb-more"); await c.clickText("#omenu .om-item", "param|settings|einstell|ajustes|régl"); } },
+  { id: "m-stats", title: "Stats d'usage", views: A, run: async (c) => {
+    await c.tap("#tb-more"); await c.clickText("#omenu .om-item", "stats|usage|nutzung|estad"); await sleep(700); } },
   // ══ Couverture #497 — vues, dialogues et états manquants ══════════
   // — Paramètres : sections au-delà de Général/Notifications —
   { id: "parametres-apparence", title: "Paramètres — Apparence", views: ["desktop"], run: goSec("s-sec-appearance") },
@@ -342,12 +348,9 @@ const SCREENS = [
     await c.hclick("btn-pins");
     await c.waitSel("#pins-panel:not([hidden])");
   } },
-  // — Stats d'usage (usage_stats mockée, série 14 j) —
-  { id: "stats-usage", title: "Stats d'usage", views: ["desktop"], scen: ["real"], run: async (c) => {
-    await c.hclick("tb-stats");
-    await c.waitSel("#stats-view:not([hidden])");
-    await sleep(1400); // usage_stats + rendu du tableau
-  } },
+  // — Stats d'usage : couverte par « stats » / « m-stats » (#499 —
+  //     la refonte a remplacé la série 14 j de #497 par le mock
+  //     tauri-mock + scénario real, avec jour déplié) —
   // — Mémoire du client (clic sur #sb-stats → dlg-mem) —
   { id: "memoire", title: "Mémoire client (dlg-mem)", views: ["desktop"], scen: ["real"], run: async (c) => {
     await c.open(c.s.main);

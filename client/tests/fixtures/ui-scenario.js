@@ -798,7 +798,9 @@
           // agents et modèles avec coûts par devise (jamais additionnés).
           const days = GAL.usageDays ?? (() => {
             const out = [];
-            for (let i = 13; i >= 0; i--) {
+            // i=0 → aujourd'hui : la RPC rend les jours en DESCENDANT
+            // (aujourd'hui d'abord) — l'ordre compte pour le client.
+            for (let i = 0; i <= 13; i++) {
               const d = new Date(now * 1000 - i * 86400e3);
               const date = d.toISOString().slice(0, 10);
               const wk = d.getUTCDay() === 0 || d.getUTCDay() === 6;
