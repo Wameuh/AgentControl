@@ -728,15 +728,25 @@ impl Daemon {
     ) -> Result<Value> {
         let s = self.get_session(&session).await?;
         if !s.accepting_prompts() {
-            if s.meta_snapshot().state != "asleep" && !s.is_waking() && !s.is_spawning() {
+            // Non relançable (dead = kill volontaire) et pas déjà en
+            // train de se réveiller : refus explicite. Tout autre état
+            // non acceptant (asleep, interrupted, error…) enfile puis
+            // déclenche le réveil — l'utilisateur peut écrire pendant
+            // le session/load, qui peut durer ~45 s (#507).
+            if !s.resumable_by_send() && !s.is_waking() && !s.is_spawning() {
                 anyhow::bail!("agent not running — resume_session first");
             }
-            // Session endormie, réveil en cours, ou spawn en vol
+            // Session relançable, réveil en cours, ou spawn en vol
             // (init/resume//clear) : le prompt s'enfile sans drain —
             // le spawn en cours livrera la file à son succès
             // (user_message journalisé à la livraison).
             if s.is_spawning() && !s.is_waking() && s.meta_snapshot().state != "asleep" {
                 s.enqueue_for_spawn(&text, force);
+                s.emit(EventKind::sys(
+                    "queued_starting",
+                    serde_json::json!({}),
+                    "agent resuming — message queued, delivered when ready",
+                ));
             } else {
                 // Endormie ou réveil en vol : enfiler puis
                 // déclencher le réveil — spawn_wake dédoublonne

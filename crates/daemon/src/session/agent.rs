@@ -1177,10 +1177,16 @@ impl Session {
             self.end_load_replay();
             match r {
                 Ok(v) => {
+                    // replay_seen = updates session/update reçues pendant
+                    // le load ; last_seq = taille du journal local —
+                    // le couple documente la corrélation coût/taille
+                    // pour le diagnostic session/load (#507).
                     info!(
-                        "[{}] handshake: session/load ok in {} ms",
+                        "[{}] handshake: session/load ok in {} ms ({} updates rejouées, journal {} events)",
                         meta.id,
-                        t0.elapsed().as_millis()
+                        t0.elapsed().as_millis(),
+                        self.replay_seen.load(Ordering::SeqCst),
+                        self.journal.last_seq()
                     );
                     Ok((v, supports_load, false))
                 }

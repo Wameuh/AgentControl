@@ -330,6 +330,7 @@ const NOTABLE = new Set([
   "session_asleep_override",
   "queued_turn_end",
   "queued_compact",
+  "queued_starting",
   "compact_deferred",
   "queued_rate_limit",
   "steer_sent",

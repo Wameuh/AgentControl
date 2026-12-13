@@ -617,6 +617,7 @@ export const de: Record<Key, string> = {
   sys_session_asleep_override: "Sitzung pausiert — Katalogmodell wird angewendet…",
   sys_queued_turn_end: "Nachricht in der Warteschlange — wird am Ende des Durchlaufs gesendet",
   sys_queued_compact: "Compact läuft — Nachricht in der Warteschlange",
+  sys_queued_starting: "Sitzung wird fortgesetzt — Nachricht in der Warteschlange, wird gesendet sobald bereit",
   sys_compact_deferred: "Compact angefordert — am Ende des Durchlaufs eingereiht",
   sys_queued_rate_limit: "Sitzung in Fehler (Rate-Limit) — Nachricht in der Warteschlange, Wiederholung geplant",
   sys_steer_sent: "Steer → an den laufenden Durchlauf gesendet",
