@@ -616,42 +616,50 @@ fn pool_next_entry_for_spec_agent() {
 #[test]
 fn err_recover_verdict_bounded_ladder() {
     let now = 10_000.0;
+    let empty = json!({});
+    let v = |kind, retry, age, rec: &Value| err_recover_verdict(kind, retry, age, rec, now);
+    // Kinds non éligibles (quota/auth/model/inconnu) → jamais de
+    // reprise ni d'escalade auto : politique intervention humaine /
+    // failover profil.
+    for kind in [Some("quota"), Some("auth"), Some("model"), None, Some("?")] {
+        assert_eq!(
+            ErrRecover::Skip,
+            v(kind, false, 10_000.0, &empty),
+            "kind {kind:?} must stay untouched"
+        );
+    }
     // Retry auto programmé → la session gère sa sortie, ne pas couper.
-    assert_eq!(
-        ErrRecover::Skip,
-        err_recover_verdict(true, 10_000.0, &json!({}), now)
-    );
+    assert_eq!(ErrRecover::Skip, v(Some("other"), true, 10_000.0, &empty));
     // Erreur trop jeune → Skip.
     assert_eq!(
         ErrRecover::Skip,
-        err_recover_verdict(false, ERROR_STALE_S - 1.0, &json!({}), now)
+        v(Some("other"), false, ERROR_STALE_S - 1.0, &empty)
     );
     // Âge dépassé, aucun ledger → première reprise.
     assert_eq!(
         ErrRecover::Recover(1),
-        err_recover_verdict(false, ERROR_STALE_S + 1.0, &json!({}), now)
+        v(Some("other"), false, ERROR_STALE_S + 1.0, &empty)
+    );
+    // rate_limit sans retry programmé (timer perdu) → éligible aussi.
+    assert_eq!(
+        ErrRecover::Recover(1),
+        v(Some("rate_limit"), false, ERROR_STALE_S + 1.0, &empty)
     );
     // Gap inter-tentatives non écoulé → Skip.
     let rec = json!({ "n": 1, "at": now - ERROR_RETRY_GAP_S + 1.0 });
-    assert_eq!(
-        ErrRecover::Skip,
-        err_recover_verdict(false, 10_000.0, &rec, now)
-    );
+    assert_eq!(ErrRecover::Skip, v(Some("other"), false, 10_000.0, &rec));
     // Gap écoulé → tentative suivante.
     let rec = json!({ "n": 1, "at": now - ERROR_RETRY_GAP_S });
     assert_eq!(
         ErrRecover::Recover(2),
-        err_recover_verdict(false, 10_000.0, &rec, now)
+        v(Some("other"), false, 10_000.0, &rec)
     );
     // Budget épuisé → escalade unique, puis Skip grâce à `esc`.
     let rec = json!({ "n": ERROR_MAX_RECOVERIES, "at": now - ERROR_RETRY_GAP_S });
     assert_eq!(
         ErrRecover::Escalate,
-        err_recover_verdict(false, 10_000.0, &rec, now)
+        v(Some("other"), false, 10_000.0, &rec)
     );
     let rec = json!({ "n": ERROR_MAX_RECOVERIES, "at": now - ERROR_RETRY_GAP_S, "esc": true });
-    assert_eq!(
-        ErrRecover::Skip,
-        err_recover_verdict(false, 10_000.0, &rec, now)
-    );
+    assert_eq!(ErrRecover::Skip, v(Some("other"), false, 10_000.0, &rec));
 }

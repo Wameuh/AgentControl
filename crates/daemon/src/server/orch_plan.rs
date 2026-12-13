@@ -2207,10 +2207,11 @@ impl Daemon {
         if acwait_pending(sid) {
             return true;
         }
-        // Session « error » : la reprise auto bornée de la session a
-        // pu se clore sans succès — au-delà d'ERROR_STALE_S sans retry
-        // programmé, l'orchestrateur prend le relais (resume,
-        // escalade release des seuls items « wip » : un item
+        // Session « error » kind éligible (rate_limit/other) sans
+        // retry programmé : la reprise auto bornée de la session a
+        // pu se clore sans succès — au-delà d'ERROR_STALE_S,
+        // l'orchestrateur prend le relais (resume, escalade release
+        // des seuls items « wip » : un item
         // plan_review/reviewing relève du pipeline, pas d'un release).
         if state == "error" {
             let release_ids: Vec<&String> = my_open

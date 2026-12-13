@@ -92,18 +92,31 @@ pub(crate) enum ErrRecover {
     Escalate,
 }
 
-/// Décision de `orch_error_recover` : reprise auto de session déjà
-/// programmée (retry_at futur) ou erreur trop jeune → Skip ; âge
-/// dépassé mais gap inter-tentatives non écoulé → Skip ; budget
-/// d'escalade atteint → Escalate une fois (`esc` bloque la boucle) ;
-/// sinon Recover(n+1).
+/// Kinds d'erreur pour lesquels l'orchestrateur peut reprendre la
+/// main : pannes côté provider transitoires (`rate_limit` — le timer
+/// de retry de la session a pu échouer — et `other`, famille
+/// « ended its turn »/timeouts/5xx). `quota`/`auth`/`model` et un
+/// kind inconnu sont EXCLUS : leur politique est l'intervention
+/// humaine ou le failover sur changement de profil (orch_failover),
+/// jamais un respawn automatique sur le même profil — sinon le
+/// worker neuf retomberait sur la même panne en boucle.
+pub(crate) fn err_recover_kind_eligible(kind: Option<&str>) -> bool {
+    matches!(kind, Some("rate_limit") | Some("other"))
+}
+
+/// Décision de `orch_error_recover` : kind non éligible (quota/auth/
+/// model/inconnu) ou reprise auto déjà programmée (retry_at futur) ou
+/// erreur trop jeune → Skip ; âge dépassé mais gap inter-tentatives
+/// non écoulé → Skip ; budget d'escalade atteint → Escalate une fois
+/// (`esc` bloque la boucle) ; sinon Recover(n+1).
 pub(crate) fn err_recover_verdict(
+    kind: Option<&str>,
     retry_pending: bool,
     age_s: f64,
     err_rec: &Value,
     now: f64,
 ) -> ErrRecover {
-    if retry_pending || age_s < ERROR_STALE_S {
+    if !err_recover_kind_eligible(kind) || retry_pending || age_s < ERROR_STALE_S {
         return ErrRecover::Skip;
     }
     let n = err_rec.get("n").and_then(Value::as_u64).unwrap_or(0);
@@ -2115,10 +2128,10 @@ impl Daemon {
                 if acwait_pending(sid) {
                     continue;
                 }
-                // Session « error » : la reprise auto bornée de la
-                // session (rate_limit, other transitoire) a pu se
-                // clore sans succès — au-delà d'ERROR_STALE_S sans
-                // retry programmé, l'orchestrateur prend le relais
+                // Session « error » kind éligible (rate_limit/other)
+                // sans retry programmé : la reprise auto bornée de la
+                // session a pu se clore sans succès — au-delà
+                // d'ERROR_STALE_S, l'orchestrateur prend le relais
                 // (resume, escalade release). Le nudge n'a de
                 // toute façon aucun effet tant que la retenue tient.
                 if state == "error" {
@@ -2760,9 +2773,11 @@ impl Daemon {
         Some(id)
     }
 
-    /// Surveillance d'un worker « error » sans retry programmé : au-delà
-    /// d'ERROR_STALE_S dans l'état, resume — le kill+respawn sur le
-    /// MÊME contexte natif que la reprise manuelle (transcript et file
+    /// Surveillance d'un worker « error » sans retry programmé et de
+    /// kind éligible (`rate_limit`/`other` — quota/auth/model relèvent
+    /// de l'humain ou du failover, cf. err_recover_kind_eligible) :
+    /// au-delà d'ERROR_STALE_S dans l'état, resume — le kill+respawn
+    /// sur le MÊME contexte natif que la reprise manuelle (transcript et file
     /// préservés, hold d'erreur soldé) ; c'est le déblocage que le
     /// message d'erreur annonce lui-même (« resume to unblock »).
     /// Bornée : ERROR_MAX_RECOVERIES tentatives espacées de
@@ -2791,7 +2806,12 @@ impl Daemon {
         // Âge dans l'état error : state_since (epoch s, posé par
         // set_state et persisté dans meta.json).
         let age = w.state_since.map(|t| now - t as f64).unwrap_or(0.0);
-        let attempt = match err_recover_verdict(retry_pending, age, &err_rec, now) {
+        // Kind-aware : seuls rate_limit/other relèvent d'une reprise
+        // automatique — quota/auth/model attendent l'humain ou le
+        // failover profil, un respawn sur le même profil ne changerait
+        // rien (politique documentée dans err_recover_kind_eligible).
+        let kind = w.last_error.as_ref().map(|le| le.kind.as_str());
+        let attempt = match err_recover_verdict(kind, retry_pending, age, &err_rec, now) {
             ErrRecover::Skip => return err_rec,
             ErrRecover::Escalate => {
                 // Reprise(s) infructueuse(s) — l'item repart pending,
