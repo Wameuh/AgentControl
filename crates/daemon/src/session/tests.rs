@@ -1617,6 +1617,42 @@ async fn error_hold_cycle() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// #500 : `at` = premier échec de la série — conservé tant que le
+/// kind ne change pas. Les retries auto rate_limit repassent par
+/// working→error (state_since repart à zéro à chaque tentative) :
+/// sans cette sémantique l'âge « en erreur depuis … » du client
+/// ne dirait que le temps depuis le dernier essai.
+#[tokio::test]
+async fn error_series_at_preserved() {
+    let (s, dir) = tmp_session("error-series-at");
+    s.hold_error("rate_limit", "429");
+    let at1 = s.meta_snapshot().last_error.unwrap().at.clone();
+    // Cycle de retry : working entre deux holds — la série continue.
+    s.set_state("working");
+    s.set_state("error");
+    s.hold_error("rate_limit", "429 again");
+    let le = s.meta_snapshot().last_error.unwrap();
+    assert_eq!(le.at, at1);
+    // Dans la fenêtre de retry (retry_at pas échu) le count ne
+    // s'incrémente pas — seule la série compte pour `at`.
+    assert_eq!(le.count, 1);
+    // Kind différent = nouvelle série → nouvel horodatage.
+    tokio::time::sleep(std::time::Duration::from_millis(2)).await;
+    s.hold_error("quota", "quota exhausted");
+    let le2 = s.meta_snapshot().last_error.unwrap();
+    assert_eq!(le2.kind, "quota");
+    assert_eq!(le2.count, 1);
+    assert_ne!(le2.at, at1);
+    // Trace effacée (succès/clear) → la prochaine erreur repart à zéro.
+    // now_iso est à la milliseconde : dormir pour garantir un `at`
+    // distinct (assert_ne serait flaky sinon).
+    s.clear_last_error();
+    tokio::time::sleep(std::time::Duration::from_millis(2)).await;
+    s.hold_error("rate_limit", "429");
+    assert_ne!(s.meta_snapshot().last_error.unwrap().at, le2.at);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 /// Succès de tour : la trace d'erreur s'efface (clear_last_error
 /// est le no-op bon marché du chemin nominal).
 #[test]
