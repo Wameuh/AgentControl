@@ -52,12 +52,37 @@ pub struct Info {
     /// `applied.effort`, puis suivi des apply_flag_settings).
     pub effort: String,
     pub usage_size: u64,
+    /// Dernier id de modèle vu sur le stream principal (`message.model`
+    /// d'un assistant hors sidechain) — candidat privilégié pour
+    /// choisir l'entrée `modelUsage` du modèle principal (#508).
+    pub stream_model: String,
+    /// Tier long-contexte actif : beta `context-1m*` vue dans
+    /// `betas` de system/init — conditionne le repli de fenêtre tant
+    /// que modelUsage n'a pas parlé (#508).
+    pub has_1m_beta: bool,
     /// Dernière occupation contexte émise (snapshot par appel API ou
     /// post-compaction) — JAMAIS dérivée de result.usage, qui est un
     /// agrégat du tour et multi-compterait le préfixe partagé (#410).
     pub context_used: u64,
     pub cost_total: f64,
     pub dead: bool,
+}
+
+impl Info {
+    /// Meilleur id « modèle principal » connu pour la fenêtre de
+    /// contexte : le dernier vu sur le stream principal, sinon le
+    /// résolu du modèle courant, sinon la valeur courante.
+    fn window_model(&self) -> &str {
+        if !self.stream_model.is_empty() {
+            return &self.stream_model;
+        }
+        if let Some(m) = self.models.iter().find(|m| m.value == self.model) {
+            if !m.resolved.is_empty() {
+                return m.resolved.as_str();
+            }
+        }
+        &self.model
+    }
 }
 
 /// État partagé session : accessible aux handlers ACP et à l'acteur
@@ -208,6 +233,16 @@ impl Shared {
         let mut c = self.child.lock().await;
         let _ = c.start_kill();
         let _ = c.wait().await;
+    }
+
+    /// Fenêtre de contexte pour la jauge : `usage_size` appris via
+    /// modelUsage (> 0), sinon repli par modèle + tier 1M (#508).
+    pub fn context_size(&self) -> u64 {
+        let i = self.info.lock().unwrap();
+        if i.usage_size > 0 {
+            return i.usage_size;
+        }
+        fallback_context_window(i.window_model(), i.has_1m_beta)
     }
 
     /// session/update typé.
@@ -600,6 +635,8 @@ pub async fn spawn(
             commands: Vec::new(),
             effort: String::new(),
             usage_size: 0,
+            stream_model: String::new(),
+            has_1m_beta: false,
             context_used: 0,
             cost_total: 0.0,
             dead: false,
@@ -844,6 +881,16 @@ async fn handle_system(shared: &Arc<Shared>, v: &Value) {
                     }
                 }
             }
+            // betas : le tier long-contexte 1M (beta `context-1m-*`)
+            // conditionne le repli de fenêtre avant le premier
+            // modelUsage (#508). Recalculé à chaque init qui porte le
+            // champ ; absent → on garde la valeur précédente.
+            if let Some(betas) = v.get("betas").and_then(Value::as_array) {
+                i.has_1m_beta = betas
+                    .iter()
+                    .filter_map(Value::as_str)
+                    .any(|b| b.starts_with("context-1m"));
+            }
             drop(i);
             // Annonces post-init : mode réel + configOptions.
             let mode = shared.info.lock().unwrap().mode.clone();
@@ -867,15 +914,8 @@ async fn handle_system(shared: &Arc<Shared>, v: &Value) {
             }));
             if post > 0 {
                 // usage_size peut être 0 avant le premier result →
-                // même fallback 200k que context_usage.
-                let size = {
-                    let s = shared.info.lock().unwrap().usage_size;
-                    if s > 0 {
-                        s
-                    } else {
-                        200_000
-                    }
-                };
+                // même repli que context_usage.
+                let size = shared.context_size();
                 shared.info.lock().unwrap().context_used = post;
                 shared.emit_usage(post, size, shared.info.lock().unwrap().cost_total);
             }
@@ -1014,6 +1054,14 @@ async fn handle_assistant(shared: &Arc<Shared>, v: &Value) {
     // autres sous-agents, parent_tool_use_id renseigné) ne font pas
     // partie du contexte principal : exclus.
     if !sidechain {
+        // Modèle du stream principal : candidat privilégié pour
+        // choisir l'entrée modelUsage principale à la fin du tour
+        // (#508) — les sous-agents ont leur propre entrée.
+        if let Some(m) = msg.get("model").and_then(Value::as_str) {
+            if !m.is_empty() {
+                shared.info.lock().unwrap().stream_model = m.to_string();
+            }
+        }
         if let Some(u) = usage_of(msg.get("usage")) {
             let (used, size) = context_usage(shared, &u);
             shared.info.lock().unwrap().context_used = used;
@@ -1104,13 +1152,14 @@ async fn handle_user(shared: &Arc<Shared>, v: &Value) {
 
 /// `result` : résout le plus vieux prompt en attente (FIFO) + usage/cost.
 async fn handle_result(shared: &Arc<Shared>, v: &Value) {
-    // modelUsage → contextWindow pour size : AVANT l'emit, sinon le
-    // premier usage_update du process rapporte le défaut 200k.
+    // modelUsage → contextWindow du SEUL modèle principal : AVANT
+    // l'emit, sinon le premier usage_update du process rapporte le
+    // repli. La map est indexée par modèle (principal + sous-agents +
+    // appels secondaires) — itérer et écraser faisait osciller size
+    // 200k↔1M dans une même session (#508).
     if let Some(mu) = v.get("modelUsage").and_then(Value::as_object) {
-        for (_, m) in mu {
-            if let Some(cw) = m.get("contextWindow").and_then(Value::as_u64) {
-                shared.info.lock().unwrap().usage_size = cw;
-            }
+        if let Some(cw) = main_model_context_window(shared, mu) {
+            shared.info.lock().unwrap().usage_size = cw;
         }
     }
     // result.usage est un AGRÉGAT du tour (somme des appels API,
@@ -1122,18 +1171,11 @@ async fn handle_result(shared: &Arc<Shared>, v: &Value) {
     if let Some(c) = v.get("total_cost_usd").and_then(Value::as_f64) {
         shared.info.lock().unwrap().cost_total = c;
     }
-    let (used, size, cost) = {
+    let (used, cost) = {
         let i = shared.info.lock().unwrap();
-        (
-            i.context_used,
-            if i.usage_size > 0 {
-                i.usage_size
-            } else {
-                200_000
-            },
-            i.cost_total,
-        )
+        (i.context_used, i.cost_total)
     };
+    let size = shared.context_size();
     if used > 0 {
         shared.emit_usage(used, size, cost);
     }
@@ -1380,19 +1422,76 @@ struct Usage {
     output: u64,
 }
 
+/// Choisit dans `result.modelUsage` l'entrée du modèle PRINCIPAL —
+/// sa `contextWindow` seule devient `usage_size` ; les sous-agents
+/// (Task) et appels secondaires ont leur propre fenêtre et ne doivent
+/// pas l'écraser (#508). Candidates dans l'ordre : dernier modèle du
+/// stream principal (`message.model` hors sidechain), résolu du
+/// modèle courant, valeur courante ; pour chacune, clé exacte puis
+/// `canonicalModel` de l'entrée (les clés peuvent être des alias ou
+/// des ids provider). Repli : plus grande contextWindow de la map —
+/// le principal domine en pratique, et quand toutes les entrées
+/// valent 200k le choix est indifférent.
+fn main_model_context_window(shared: &Shared, mu: &serde_json::Map<String, Value>) -> Option<u64> {
+    let candidates: Vec<String> = {
+        let i = shared.info.lock().unwrap();
+        let resolved = i
+            .models
+            .iter()
+            .find(|m| m.value == i.model)
+            .map(|m| m.resolved.clone())
+            .unwrap_or_default();
+        [i.stream_model.clone(), resolved, i.model.clone()]
+            .into_iter()
+            .filter(|c| !c.is_empty())
+            .collect()
+    };
+    for cand in &candidates {
+        if let Some(cw) = mu
+            .get(cand.as_str())
+            .and_then(|m| m.get("contextWindow"))
+            .and_then(Value::as_u64)
+        {
+            return Some(cw);
+        }
+    }
+    for cand in &candidates {
+        for m in mu.values() {
+            if m.get("canonicalModel").and_then(Value::as_str) == Some(cand.as_str()) {
+                if let Some(cw) = m.get("contextWindow").and_then(Value::as_u64) {
+                    return Some(cw);
+                }
+            }
+        }
+    }
+    mu.values()
+        .filter_map(|m| m.get("contextWindow").and_then(Value::as_u64))
+        .max()
+}
+
+/// Fenêtre de contexte de repli quand modelUsage n'a pas encore
+/// parlé (début de session, result sans modelUsage). Volontairement
+/// prudente : le tier long-contexte 1M dépend du COMPTE (beta
+/// `context-1m`, grille tarifaire différente au-delà de 200k) — on
+/// ne l'affiche que si system/init l'a annoncé dans `betas`, jamais
+/// par défaut : un compte sans tier ne doit pas voir 1M (#508).
+/// Haiku n'a pas de tier 1M.
+fn fallback_context_window(model_id: &str, has_1m_beta: bool) -> u64 {
+    let id = model_id.to_ascii_lowercase();
+    if id.contains("haiku") {
+        return 200_000;
+    }
+    if has_1m_beta && (id.contains("sonnet") || id.contains("opus")) {
+        return 1_000_000;
+    }
+    200_000
+}
+
 /// Contexte occupé ≈ input + caches (les tokens du tour courant) ;
-/// size = contextWindow du modèle (200k par défaut).
+/// size = fenêtre du modèle principal (modelUsage, sinon repli).
 fn context_usage(shared: &Shared, u: &Usage) -> (u64, u64) {
     let used = u.input + u.cache_read + u.cache_create;
-    let size = {
-        let i = shared.info.lock().unwrap();
-        if i.usage_size > 0 {
-            i.usage_size
-        } else {
-            200_000
-        }
-    };
-    (used, size)
+    (used, shared.context_size())
 }
 
 /// Clé de corrélation d'un request_id JSON-RPC/contrôle : string →
