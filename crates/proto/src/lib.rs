@@ -907,6 +907,17 @@ pub const CLIENT_PROTO_CATALOGS: u32 = 2;
 /// le plafond legacy s'applique aux clients sans proto).
 pub const CLIENT_PROTO_COMPONENTS: u32 = 3;
 
+/// Niveau 5 : en plus des niveaux 1-4, `list_agents` ne porte plus
+/// `caps` par entrée — les capacités détaillées d'un profil
+/// (modes/models/config_options moissonnés, quasi statiques mais à la
+/// taille explosive : le catalogue modèles a fait passer la frame
+/// unique au-delà du cap, #505) sont servies par `agent_caps` à la
+/// demande, un profil par appel. En dessous, le démon garde `caps`
+/// dans list_agents ; pour proto ≥ FRAME_CAP la frame trop grosse est
+/// dégradée en retirant `caps` (saisie libre côté client — la création
+/// de session reste possible) plutôt que de renvoyer une erreur sèche.
+pub const CLIENT_PROTO_AGENT_CAPS: u32 = 5;
+
 /// Niveau 4 : en plus des niveaux 1-3, les RPC « gros catalogues »
 /// sont bornés par construction (#465 — frames > MAX_FRAME_BYTES) :
 /// - `component_info` externalise les jeux de choix trop gros en
@@ -1099,6 +1110,16 @@ pub enum ReqKind {
         offset: Option<u64>,
     },
     ListAgents,
+    /// Capacités détaillées d'UN profil agent ({"agent", "caps"} —
+    /// `caps` null quand rien n'a été annoncé/moissonné). Complète
+    /// `list_agents` pour les clients proto ≥ CLIENT_PROTO_AGENT_CAPS
+    /// (#505) : la frame unique de list_agents dépassait le cap de
+    /// frame à cause des catalogues modèles par profil. Requête
+    /// inconnue des vieux démons (`parse: unknown variant`) → le
+    /// client retombe sur les `caps` inline de list_agents.
+    AgentCaps {
+        agent: String,
+    },
     /// Coûts catalogue des modèles d'un profil agent (sonde provider
     /// type `devin models`, cache côté démon) — {"models": {id: {label,
     /// detail}}}. Map vide quand le provider n'expose pas de coût.
@@ -2110,6 +2131,7 @@ impl ReqKind {
             Self::ListSessions => "list_sessions",
             Self::ListSessionsPage { .. } => "list_sessions_page",
             Self::ListAgents => "list_agents",
+            Self::AgentCaps { .. } => "agent_caps",
             Self::ModelCosts { .. } => "model_costs",
             Self::ModelCatalog { .. } => "model_catalog",
             Self::Send { .. } => "send",
@@ -2224,6 +2246,7 @@ pub const RPC_METHODS: &[&str] = &[
     "list_sessions",
     "list_sessions_page",
     "list_agents",
+    "agent_caps",
     "model_costs",
     "model_catalog",
     "send",

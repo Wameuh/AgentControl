@@ -1143,7 +1143,8 @@ impl Daemon {
             ReqKind::RollbackDaemon { version } => self.h_rollback_daemon(version).await,
             ReqKind::RestartDaemon => self.h_restart_daemon().await,
             ReqKind::TokenRotate => self.h_token_rotate().await,
-            ReqKind::ListAgents => self.h_list_agents().await,
+            ReqKind::ListAgents => self.h_list_agents(proto).await,
+            ReqKind::AgentCaps { agent } => self.h_agent_caps(agent).await,
             // Auth guidée (item #402) : `auth_agent_login` est routé
             // inline dans serve_conn (outbox requis pour pousser
             // `auth_event`) ; ce bras couvre les autres chemins

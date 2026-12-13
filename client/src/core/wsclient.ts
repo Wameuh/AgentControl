@@ -33,7 +33,8 @@ export const WEB_CONN = "web";
  *  list_sessions parallèles = 1 réponse sérialisée, pas 4. Les
  *  méthodes à effet de bord en sont exclues. */
 const DEDUP_METHODS = new Set([
-  "daemon_status", "list_sessions", "list_agents", "model_costs",
+  "daemon_status", "list_sessions", "list_agents", "agent_caps",
+  "model_costs",
   "model_catalog", "session_info", "events", "search_events",
   "first_post", "list_pinned", "queue_list", "list_dir", "find_files",
   "list_native_sessions", "get_blob", "read_file", "download_path",

@@ -535,6 +535,9 @@ fn req_from(method: &str, p: Value) -> Result<ReqKind, String> {
         // répond « unknown variant » → l'UI affiche la marche manuelle.
         "restart_daemon" => ReqKind::RestartDaemon,
         "list_agents" => ReqKind::ListAgents,
+        // Capacités détaillées d'un profil (#505) — complète la liste
+        // allégée proto ≥ AGENT_CAPS (caps hors list_agents).
+        "agent_caps" => ReqKind::AgentCaps { agent: s("agent") },
         "model_costs" => ReqKind::ModelCosts {
             agent: s("agent"),
             offset: p.get("offset").and_then(Value::as_u64),

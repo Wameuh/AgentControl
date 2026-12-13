@@ -1993,3 +1993,109 @@ async fn persist_token_vs_params_set_no_lost_update() {
         vec![vec!["claude".to_string(), "--flag9".to_string()]]
     );
 }
+
+/// #505 : `caps` (catalogue modèles par profil) fait exploser la frame
+/// unique de list_agents au-delà du cap. proto ≥ AGENT_CAPS → caps
+/// hors liste, servis par `agent_caps` ; proto ≥ FRAME_CAP en dessous
+/// → caps conservés si la frame tient, retirés sinon (saisie libre,
+/// jamais d'erreur sèche) ; proto legacy → forme complète.
+#[tokio::test]
+#[allow(unused_assignments)] // le compteur `next_id` déborde après le dernier appel!
+async fn list_agents_caps_split_and_degrade() {
+    let d = daemon_test("agentcaps").await;
+    // Deux profils dont les caps moissonnés totalisent > 60 Kio —
+    // assez pour déborder le budget proto ≥ FRAME_CAP.
+    std::fs::write(
+        d.root.join("config.toml"),
+        "[agents.t1]\nname = \"T1\"\ncommand = [\"sh\"]\n\n\
+         [agents.t2]\nname = \"T2\"\ncommand = [\"sh\"]\n",
+    )
+    .unwrap();
+    d.reload_agent_profiles().await;
+    let big_caps = || proto::AgentCaps {
+        updated_at: "2026-12-13T00:00:00Z".into(),
+        models: (0..150)
+            .map(|i| proto::ConfigOpt {
+                value: format!("model-{i}-{}", "x".repeat(20)),
+                name: format!("Model {i}"),
+                description: "d".repeat(300),
+            })
+            .collect(),
+        ..Default::default()
+    };
+    d.caps.set("t1", big_caps());
+    d.caps.set("t2", big_caps());
+
+    let (client, server) = tokio::io::duplex(4 * 1024 * 1024);
+    let mut serve = {
+        let d = Arc::clone(&d);
+        tokio::spawn(async move {
+            d.serve_conn(server, "unix#ac505", None, super::conn_meta())
+                .await
+        })
+    };
+    let (rd, mut wr) = tokio::io::split(client);
+    let mut rd = BufReader::new(rd);
+    let mut next_id = 1u64;
+    macro_rules! call {
+        ($body:expr) => {{
+            let id = next_id;
+            next_id += 1;
+            rpc_call(&mut rd, &mut wr, &mut serve, id, $body).await
+        }};
+    }
+    let entry = |v: &Value, id: &str| {
+        v["result"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|e| e["id"] == id)
+            .unwrap_or_else(|| panic!("agent {id} absent: {v}"))
+            .clone()
+    };
+
+    // proto ≥ AGENT_CAPS : `caps` retiré d'office — la frame tient
+    // toujours, le client les cherche via agent_caps.
+    let (len5, p5) = call!(r#""req":"list_agents","client":{"kind":"t","proto":5}"#);
+    assert_eq!(p5["ok"], true, "{p5}");
+    assert!(len5 <= proto::MAX_FRAME_BYTES, "frame proto5 = {len5} o");
+    let e1 = entry(&p5, "t1");
+    assert!(e1.get("caps").is_none(), "caps doit être absent: {e1}");
+    assert!(e1.get("extra_models").is_some(), "{e1}");
+
+    // agent_caps : le détail revient par profil, borné par agent.
+    let (lenc, pc) = call!(r#""req":"agent_caps","agent":"t1""#);
+    assert_eq!(pc["ok"], true, "{pc}");
+    assert_eq!(pc["result"]["agent"], "t1");
+    assert_eq!(pc["result"]["caps"]["models"].as_array().unwrap().len(), 150);
+    assert!(lenc <= proto::MAX_FRAME_BYTES + 64, "agent_caps = {lenc} o");
+    // Profil inconnu → erreur franche.
+    let (_, pn) = call!(r#""req":"agent_caps","agent":"nope""#);
+    assert_eq!(pn["ok"], false, "{pn}");
+    assert!(pn["error"].as_str().unwrap_or("").contains("unknown agent"), "{pn}");
+
+    // proto ≥ FRAME_CAP < AGENT_CAPS : caps inline tant que la frame
+    // tient… ici elle déborde (~100 Kio de caps) → dégradé : caps
+    // retirés, ok:true — plus jamais l'erreur « response too large »
+    // qui vidait le sélecteur d'agents (#505).
+    let (len1, p1) = call!(r#""req":"list_agents","client":{"kind":"t","proto":3}"#);
+    assert_eq!(p1["ok"], true, "{p1}");
+    assert!(len1 <= proto::MAX_FRAME_BYTES + 64, "frame proto3 = {len1} o");
+    let e1 = entry(&p1, "t1");
+    assert!(e1.get("caps").is_none(), "caps dégradé attendu: {e1}");
+    assert_eq!(e1["name"], "T1");
+
+    // proto legacy (absent) : plafond 8 Mio — forme complète avec caps.
+    let (_, pl) = call!(r#""req":"list_agents""#);
+    assert_eq!(pl["ok"], true, "{pl}");
+    let e1 = entry(&pl, "t1");
+    assert_eq!(e1["caps"]["models"].as_array().unwrap().len(), 150, "{e1}");
+
+    drop(wr);
+    drop(rd);
+    tokio::time::timeout(std::time::Duration::from_secs(5), serve)
+        .await
+        .expect("serve_conn stuck")
+        .expect("serve_conn task")
+        .unwrap();
+}

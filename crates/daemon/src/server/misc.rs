@@ -231,11 +231,16 @@ impl Daemon {
         });
         Ok(json!({ "rotated": true }))
     }
-    pub(super) async fn h_list_agents(self: &Arc<Self>) -> Result<Value> {
+    /// Budget octets de la liste pour les clients proto ≥ FRAME_CAP :
+    /// sous MAX_FRAME_BYTES avec l'enveloppe de réponse (même marge
+    /// que h_list_sessions, #429).
+    const AGENTS_BUDGET: usize = 60 * 1024;
+
+    pub(super) async fn h_list_agents(self: &Arc<Self>, proto: Option<u32>) -> Result<Value> {
         // Hot-reload : les profils ajoutés à config.toml après
         // le boot sont listés (et spawnables) sans restart.
         self.reload_agent_profiles().await;
-        let list: Vec<Value> = self
+        let mut list: Vec<Value> = self
             .agents
             .read()
             .await
@@ -290,10 +295,57 @@ impl Daemon {
                 })
             })
             .collect();
+        // `caps` = la partie variable et explosive de la réponse
+        // (catalogue modèles par profil — #505 : la frame unique a
+        // dépassé le cap et cassé le chargement des agents).
+        // proto ≥ CLIENT_PROTO_AGENT_CAPS : retiré d'office, le client
+        // le récupère via `agent_caps` par profil. proto ≥ FRAME_CAP
+        // en dessous : conservé tant que la frame tient ; au-delà,
+        // retiré — le client retombe sur la saisie libre (création de
+        // session possible) plutôt que sur l'erreur « response too
+        // large » qui vidait le sélecteur d'agents. proto legacy
+        // (< FRAME_CAP, plafond 8 Mio) : forme complète inchangée.
+        let level = proto.unwrap_or(0);
+        let strip_caps = |list: &mut Vec<Value>| {
+            for v in list.iter_mut() {
+                if let Some(o) = v.as_object_mut() {
+                    o.remove("caps");
+                }
+            }
+        };
+        let fits = |list: &[Value]| {
+            serde_json::to_string(list)
+                .map(|s| s.len() <= Self::AGENTS_BUDGET)
+                .unwrap_or(false)
+        };
+        if level >= proto::CLIENT_PROTO_AGENT_CAPS {
+            strip_caps(&mut list);
+        } else if level >= proto::CLIENT_PROTO_FRAME_CAP && !fits(&list) {
+            strip_caps(&mut list);
+            anyhow::ensure!(
+                fits(&list),
+                "list_agents too large even without caps — update the client"
+            );
+        }
         // Sonde les statuts auth périmés en tâche de fond — la
         // prochaine lecture de list_agents verra le badge.
         self.auth_status_refresh();
         Ok(json!(list))
+    }
+
+    /// `AgentCaps` : {"agent", "caps"} — capacités détaillées d'UN
+    /// profil (modes/models/config_options moissonnés, agent_caps.json),
+    /// servies à la demande pour les clients proto ≥
+    /// CLIENT_PROTO_AGENT_CAPS (#505). `caps` null = rien d'annoncé —
+    /// le client garde la saisie libre. Profil inconnu → erreur franche
+    /// (un agent retiré de la config ne doit pas répondre ses caps
+    /// fantômes), comme model_catalog.
+    pub(super) async fn h_agent_caps(self: &Arc<Self>, agent: String) -> Result<Value> {
+        self.agent_profile(&agent)
+            .await
+            .ok_or_else(|| anyhow::anyhow!("unknown agent: {agent}"))?;
+        let caps = self.caps.get(&agent);
+        Ok(json!({ "agent": agent, "caps": caps }))
     }
 
     /// `ModelCosts` : {"models": {<id>: {label, detail}}} — map vide

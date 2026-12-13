@@ -90,8 +90,9 @@ pub async fn upgrade_and_serve(
         // Les assets web sont embarqués dans CE binaire — même version
         // que le démon : protocole courant (cap strict + catalogues
         // élidés fusionnés par wsclient + components allégés #429 +
-        // réponses bornées component_info/model_catalog #465).
-        proto: Some(proto::CLIENT_PROTO_COMPONENTS_LITE),
+        // réponses bornées component_info/model_catalog #465 +
+        // list_agents sans caps / agent_caps #505).
+        proto: Some(proto::CLIENT_PROTO_AGENT_CAPS),
     }
     .sanitized();
     tracing::info!("conn ws {peer} auth ok {}", identity.describe());
