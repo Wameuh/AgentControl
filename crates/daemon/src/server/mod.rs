@@ -2545,9 +2545,10 @@ pub async fn janitor(daemon: Arc<Daemon>) {
 /// Watchdog « tour silencieux » ([watchdog] de config.toml) : à chaque
 /// `check_secs`, chaque session en tour ouvert (working/compacting)
 /// est mesurée sur son silence d'events agent — `Session::watchdog_tick`
-/// journalise et nudge « continue your task » au-delà de
-/// `silence_secs` (session/watch.rs). Purement consultatif : la boucle
-/// n'écrit rien d'autre que via les méthodes de Session.
+/// journalise, nudge « continue your task » et escalade
+/// (`session/cancel` puis respawn backstop) au-delà des seuils
+/// (session/watch.rs). Le tick reste consultatif ; le respawn est
+/// délégué en tâche détachée pour ne pas bloquer la boucle.
 pub async fn watchdog(daemon: Arc<Daemon>) {
     let cfg = daemon.watchdog.clone();
     let check = std::time::Duration::from_secs(cfg.check_secs.max(5));
@@ -2558,7 +2559,26 @@ pub async fn watchdog(daemon: Arc<Daemon>) {
         }
         let sessions: Vec<Arc<Session>> = daemon.sessions.read().await.values().cloned().collect();
         for s in &sessions {
-            s.watchdog_tick(&cfg);
+            // Deux sources de respawn : le backstop timer du tick
+            // (interrupt ignoré, agent trop wedged pour même
+            // répondre) et la demande posée par le chemin d'erreur
+            // du tour quand le cancel→kill de l'adaptateur a soldé
+            // le prompt en « process killed » (#501) — revalidée
+            // dans watchdog_respawn (état error + last_error kill-ish
+            // encore en place, ou silence frais pour le timer).
+            let timer = s.watchdog_tick(&cfg);
+            // respawn_secs = 0 désactive AUSSI le respawn piloté
+            // par l'erreur de tour — la demande est toujours
+            // consommée (pas de résidu pour un réarmement futur)
+            // mais ignorée.
+            let turn_error = s.take_respawn_request() && cfg.respawn_secs > 0;
+            if timer || turn_error {
+                let d = Arc::clone(&daemon);
+                let t = Arc::clone(s);
+                tokio::spawn(async move {
+                    d.watchdog_respawn(&t, turn_error).await;
+                });
+            }
         }
     }
 }

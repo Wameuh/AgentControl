@@ -675,6 +675,15 @@ img.md-img {
 }
 .th-body { margin: 6px 0; font-family: Instrument, sans-serif; }
 .sysline { color: var(--dim); font-size: 12px; padding: 1px 8px; }
+/* Action inline d'une sysline (watchdog silence → Interrompre, #501) :
+   discrète, même gabarit que les petits boutons du fil. */
+.sysline-act {
+  font: inherit; font-size: 11px; color: var(--dim);
+  background: rgba(var(--tint-rgb), .07);
+  border: 1px solid var(--line); border-radius: 6px;
+  padding: 0 7px; margin-left: 4px; cursor: pointer;
+}
+.sysline-act:hover { color: var(--ink); border-color: var(--accent); }
 /* Run de syslines techniques replié (#435) : une ligne « détails »
    pour tout le bloc — le détail complet se déplie en dessous. */
 .sysrun-list { padding: 2px 8px 6px 26px; font-size: 12px; color: var(--muted); }

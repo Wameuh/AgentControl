@@ -1435,6 +1435,32 @@ pub struct WatchdogCfg {
     /// injecté).
     #[serde(default = "dtrue")]
     pub nudge: bool,
+    /// Escalade automatique : `session/cancel` envoyé à l'agent après
+    /// `escalate_secs` de silence SANS aucun tool call en vol ni
+    /// permission/question en attente — un tour « working » sans
+    /// attente légitime est très probablement wedged (stream coupée,
+    /// process muet) et sans ça la session reste bloquée des heures
+    /// (cas #501). L'adaptateur applique ensuite sa propre mécanique
+    /// cancel→kill→resume ; la file est préservée. `0` = désactivé.
+    /// Défaut 600 s (> silence_secs : le warn/nudge a le temps de
+    /// tirer d'abord, l'escalade n'intervient que sur silence
+    /// vraiment prolongé).
+    #[serde(default = "d600")]
+    pub escalate_secs: u64,
+    /// Backstop de l'escalade : `respawn_secs` de silence persistants
+    /// APRÈS le `session/cancel` automatique → kill + respawn de
+    /// l'agent à contexte préservé (session/load → --resume côté
+    /// adaptateur) : le process wedged est recyclé et la file
+    /// reprend. Couvre le cas où l'adaptateur est trop wedged pour
+    /// même appliquer son cancel→kill ; quand le kill a lieu, le
+    /// respawn part plus tôt, piloté par l'échec « process killed »
+    /// du tour (prompt.rs → respawn_req). `0` = désactivé —
+    /// l'alerte `watchdog_stuck` reste alors le seul signal. Sans
+    /// objet si `escalate_secs = 0` (jamais d'escalade → jamais de
+    /// respawn). Défaut 120 s (> cancel_grace adaptateur ~30 s :
+    /// laisse le cancel→kill→erreur se produire avant de recycler).
+    #[serde(default = "d120")]
+    pub respawn_secs: u64,
     /// Période de la boucle de surveillance, en secondes (défaut 20,
     /// min 5 côté boucle).
     #[serde(default = "d20u64")]
@@ -1443,6 +1469,9 @@ pub struct WatchdogCfg {
 
 fn d240() -> u64 {
     240
+}
+fn d120() -> u64 {
+    120
 }
 fn d20u64() -> u64 {
     20
@@ -1454,6 +1483,8 @@ impl Default for WatchdogCfg {
             enabled: true,
             silence_secs: 240,
             nudge: true,
+            escalate_secs: 600,
+            respawn_secs: 120,
             check_secs: 20,
         }
     }

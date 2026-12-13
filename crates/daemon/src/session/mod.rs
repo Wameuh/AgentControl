@@ -225,8 +225,11 @@ pub struct Session {
     watch: Mutex<watch::TurnWatch>,
     /// Tool calls en vol (statut Pending/Running, non terminés) —
     /// pendant leur attente un silence d'events est normal : le
-    /// watchdog journalise mais ne nudge pas (watch.rs).
-    tool_inflight: Mutex<HashSet<String>>,
+    /// watchdog journalise mais ne nudge pas (watch.rs). L'instant
+    /// d'entrée borne l'attente : un tool « en vol » depuis plus du
+    /// plafond est évincé pour ne pas masquer un wedge né entre le
+    /// tool_use et son exécution (#501).
+    tool_inflight: Mutex<HashMap<String, std::time::Instant>>,
     /// Messages en attente d'un tour libre (FIFO) : la provenance
     /// décide si le drain journalise un `user_message` (user) ou un
     /// `peer_message` à la remise effective (pair). Un prompt pair
@@ -658,7 +661,7 @@ impl Session {
             oauth_token_env: std::sync::atomic::AtomicBool::new(false),
             turn_outputs: AtomicU64::new(0),
             watch: Mutex::new(watch::TurnWatch::new()),
-            tool_inflight: Mutex::new(HashSet::new()),
+            tool_inflight: Mutex::new(HashMap::new()),
             prompt_queue: Mutex::new(std::collections::VecDeque::new()),
             // Dernière livraison ayant échoué un tour : conservée pour
             // qu'une conversion quota → rate_limit tardive (snapshot

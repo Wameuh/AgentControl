@@ -977,6 +977,17 @@ async fn handle_assistant(shared: &Arc<Shared>, v: &Value) {
             .and_then(Value::as_str)
             .unwrap_or("")
             .to_string();
+        // Outil en vol : silence stdout légitime pendant l'exécution
+        // (long build, bash lent) — le watchdog n'avertit que quand
+        // plus rien ne tourne (#501).
+        if !id.is_empty() {
+            shared
+                .prompts
+                .lock()
+                .unwrap()
+                .tools_in_flight
+                .insert(id.clone(), std::time::Instant::now());
+        }
         let name = block.get("name").and_then(Value::as_str).unwrap_or("");
         let input = block.get("input").cloned().unwrap_or(json!({}));
         let (title, kind, locations, blocks_content) = tools::tool_call_info(name, &input);
@@ -1059,6 +1070,9 @@ async fn handle_user(shared: &Arc<Shared>, v: &Value) {
         if id.is_empty() {
             continue;
         }
+        // L'outil a rendu son résultat — plus d'attente légitime à
+        // suivre pour lui (watchdog « silence »).
+        shared.prompts.lock().unwrap().tools_in_flight.remove(&id);
         let is_error = block
             .get("is_error")
             .and_then(Value::as_bool)

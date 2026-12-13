@@ -2163,14 +2163,14 @@ async fn stop_hook_allow_then_missing_result_still_falls_back() {
 
 #[tokio::test]
 async fn silent_mid_turn_warns_then_cancel_kill_recovers() {
-    // Hang SANS end_turn ni result : tool_use puis silence total
-    // (#39700). Le fallback ne peut rien deviner — le watchdog doit
-    // (a) émettre un diagnostic visible, (b) transformer un cancel
-    // sans réponse en kill du process wedged (session reprenable).
+    // Hang SANS end_turn ni result : génération figée en milieu de
+    // tour, aucun outil en vol (#39700, cas #501). Le fallback ne peut
+    // rien deviner — le watchdog doit (a) émettre un diagnostic
+    // visible, (b) transformer un cancel sans réponse en kill du
+    // process wedged (session reprenable).
     let turn = json!([
         {"type":"assistant","message":{"role":"assistant","content":[
-            {"type":"tool_use","id":"toolu_h","name":"Bash","input":{"command":"sleep 999"}}],
-            "stop_reason":"tool_use"}},
+            {"type":"text","text":"demi-phrase coupée"}]}},
         // rien d'autre — pas de result, pas d'end_turn.
     ]);
     let mut scen = init_scenario(json!([turn]));
@@ -2259,6 +2259,107 @@ async fn silent_mid_turn_warns_then_cancel_kill_recovers() {
         }
     }
     assert!(!alive, "process wedged toujours vivant: pid {pid}");
+}
+
+/// #501 : un tool_use sans tool_result = long tool call légitime —
+/// le silence stdout qui suit ne doit produire AUCUNE notice watchdog
+/// (avant : « possible hang » toutes les silence_warn, bruit certain
+/// pendant un build de plusieurs minutes).
+#[tokio::test]
+async fn tool_in_flight_silence_emits_no_notice() {
+    let turn = json!([
+        {"type":"assistant","message":{"role":"assistant","content":[
+            {"type":"tool_use","id":"toolu_long","name":"Bash",
+             "input":{"command":"sleep 60"}}],
+            "stop_reason":"tool_use"}},
+        // L'outil « tourne » : 2 s de silence total, > silence_warn
+        // (400 ms) — sans le suivi tool-in-flight, ~4 notices
+        // « claude silent » auraient été émises.
+        {"_sleep":2.0},
+    ]);
+    let mut scen = init_scenario(json!([turn]));
+    scen["default_turn"] = json!([]);
+    scen["_env"] = fast_env();
+    let (mut c, _d) = start(scen).await;
+    let r = handshake(&mut c).await;
+    let sid = r["sessionId"].as_str().unwrap().to_string();
+
+    let id = c.next_id;
+    c.next_id += 1;
+    c.send(
+        json!({"jsonrpc":"2.0","id":id,"method":"session/prompt","params":{
+        "sessionId":sid,"prompt":[{"type":"text","text":"build"}]}}),
+    )
+    .await;
+
+    // Laisse le watchdog tourner large au-delà de silence_warn puis
+    // draine tout ce qui est arrivé — aucune notice « claude silent ».
+    tokio::time::sleep(Duration::from_millis(2600)).await;
+    let mut silence_notices = 0;
+    while let Ok(v) = c.rx.try_recv() {
+        if v.get("method").is_some() {
+            c.notes.lock().unwrap().push(v.clone());
+        }
+        if let Some(u) = v.pointer("/params/update") {
+            if u["sessionUpdate"] == "notice"
+                && u["message"]
+                    .as_str()
+                    .unwrap_or("")
+                    .contains("claude silent")
+            {
+                silence_notices += 1;
+            }
+        }
+    }
+    assert_eq!(silence_notices, 0, "notice pendant un outil en vol");
+}
+
+/// #501 (suite) : le tool_result lève l'outil de l'ensemble en vol —
+/// le silence postérieur redevient suspect et le watchdog reprend
+/// ses notices (le suivi ne doit pas supprimer le watchdog à jamais).
+#[tokio::test]
+async fn tool_result_rearms_silence_watchdog() {
+    let turn = json!([
+        {"type":"assistant","message":{"role":"assistant","content":[
+            {"type":"tool_use","id":"toolu_done","name":"Bash",
+             "input":{"command":"ls"}}],
+            "stop_reason":"tool_use"}},
+        {"_sleep":0.3},
+        {"type":"user","message":{"role":"user","content":[
+            {"type":"tool_result","tool_use_id":"toolu_done",
+             "content":[{"type":"text","text":"ok"}]}]}},
+        // Outil terminé puis silence : le watchdog doit tirer.
+        {"_sleep":1.5},
+    ]);
+    let mut scen = init_scenario(json!([turn]));
+    scen["default_turn"] = json!([]);
+    scen["_env"] = fast_env();
+    let (mut c, _d) = start(scen).await;
+    let r = handshake(&mut c).await;
+    let sid = r["sessionId"].as_str().unwrap().to_string();
+
+    let id = c.next_id;
+    c.next_id += 1;
+    c.send(
+        json!({"jsonrpc":"2.0","id":id,"method":"session/prompt","params":{
+        "sessionId":sid,"prompt":[{"type":"text","text":"hi"}]}}),
+    )
+    .await;
+
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(15);
+    loop {
+        let v = c.recv(deadline).await;
+        if let Some(u) = v.pointer("/params/update") {
+            if u["sessionUpdate"] == "notice"
+                && u["message"]
+                    .as_str()
+                    .unwrap_or("")
+                    .contains("claude silent")
+            {
+                break;
+            }
+        }
+    }
 }
 
 // ---------------------------------------------------------------------------

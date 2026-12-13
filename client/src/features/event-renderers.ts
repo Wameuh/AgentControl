@@ -449,6 +449,30 @@ export class EventRenderer {
         // Code i18n connu → phrase traduite ; sinon texte de repli
         // (vieux démon, notice ACP texte libre).
         d.innerHTML = `${icon("sys")} ${esc(sysDisplayText(ev))}`;
+        // Syslines watchdog « tour silencieux » : l'action de
+        // déblocage est visible ICI, pas en injonction protocole
+        // (« send session/cancel ») — même RPC que le bouton
+        // ■ Interrompre du header (#501). Live seulement : un bouton
+        // sur un event rejoué viserait une file qui n'existe plus.
+        const wcode = typeof ev.code === "string" ? ev.code : "";
+        if (
+          live && app.current &&
+          (wcode === "watchdog_silence" || wcode === "watchdog_escalate" ||
+            wcode === "watchdog_stuck")
+        ) {
+          const b = document.createElement("button");
+          b.type = "button";
+          b.className = "sysline-act";
+          b.textContent = t("hdr_interrupt");
+          b.onclick = () => {
+            const cur = app.current;
+            if (cur)
+              void call("cancel", { session: cur.id })
+                .catch((e) => showErr(String(e)));
+          };
+          d.appendChild(document.createTextNode(" "));
+          d.appendChild(b);
+        }
         // err_rate_limit/err_quota/err_other/err_transient portent
         // {kind,msg,retry_at} — la contrepartie live de
         // meta.last_error : le status_changed vers "error" ne le porte

@@ -69,7 +69,8 @@ struct Config {
     #[serde(default)]
     compact: server::CompactCfg,
     /// Watchdog « tour silencieux » : session working/compacting sans
-    /// event agent depuis silence_secs → log + nudge « continue »
+    /// event agent depuis silence_secs → log + nudge « continue », puis
+    /// session/cancel automatique à escalate_secs sans rien en vol
     /// (session/watch.rs, server::watchdog).
     #[serde(default)]
     watchdog: server::WatchdogCfg,
