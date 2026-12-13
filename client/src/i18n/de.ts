@@ -305,6 +305,7 @@ export const de: Record<Key, string> = {
   colw_custom: "Benutzerdefiniert ({px} px)",
   colw_grip: "Ziehen, um die Lesespalte zu ändern",
   history_loading: "Verlauf wird geladen…",
+  history_end: "Anfang des Verlaufs",
   check_update: "Nach Updates suchen", update_checking: "prüfe…",
   update_uptodate: "aktuell — v{v}", update_available: "v{v} verfügbar",
   update_failed: "Update-Prüfung fehlgeschlagen",

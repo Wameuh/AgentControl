@@ -302,6 +302,7 @@ export const en = {
   colw_custom: "Custom ({px} px)",
   colw_grip: "Drag to resize the reading column",
   history_loading: "loading history…",
+  history_end: "beginning of history",
   check_update: "Check for updates", update_checking: "checking…",
   update_uptodate: "up to date — v{v}", update_available: "v{v} available",
   update_failed: "update check failed",

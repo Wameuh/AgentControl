@@ -681,6 +681,10 @@ img.md-img {
 .sysrun-list > div { padding: 1px 0; }
 .sysline .ic { width: 11px; height: 11px; }
 .sysline .ic-loader { animation: spin 1s linear infinite; }
+/* Indicateurs de bord du fil (#503) : pas de .ev — même protection
+   flex que les events, et marqueur de début centré. */
+#events > .sysline.hist-loading, #events > .sysline.hist-end { flex-shrink: 0; }
+.hist-end { text-align: center; }
 .errline { color: var(--err); font-size: 13px; }
 .errline .ic { width: 12px; height: 12px; }
 .resolved .ic { width: 11px; height: 11px; }

@@ -305,6 +305,7 @@ export const es: Record<Key, string> = {
   colw_custom: "Personalizada ({px} px)",
   colw_grip: "Arrastrar para redimensionar la columna de lectura",
   history_loading: "cargando historial…",
+  history_end: "inicio del historial",
   check_update: "Buscar actualizaciones", update_checking: "comprobando…",
   update_uptodate: "al día — v{v}", update_available: "v{v} disponible",
   update_failed: "falló la comprobación",
