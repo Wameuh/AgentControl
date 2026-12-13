@@ -132,6 +132,21 @@ fn compact_bounds() {
     assert_eq!(p.at_pct, Some(0.4));
 }
 
+/// Défaut #504 : l'auto-compact est OPT-IN — `enabled` absent ou
+/// `[compact]` absent désérialise à false ; seul `enabled = true`
+/// explicite l'arme. Les overrides agent/session restent le chemin
+/// de réarmement.
+#[test]
+fn compact_default_off() {
+    assert!(!CompactCfg::default().enabled);
+    let c: CompactCfg = toml::from_str("").unwrap();
+    assert!(!c.enabled);
+    let c: CompactCfg = toml::from_str("enabled = true").unwrap();
+    assert!(c.enabled);
+    let c: CompactCfg = toml::from_str("at_pct = 0.8").unwrap();
+    assert!(!c.enabled && c.at_pct == Some(0.8));
+}
+
 /// Défauts neutres (#320) : aucune valeur calibrée pour
 /// l'environnement d'origine — workspace dérivé de la machine
 /// (non vide, jamais « /workspace » en dur), routage vide,

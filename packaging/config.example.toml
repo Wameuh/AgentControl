@@ -105,6 +105,30 @@ spawn_per_min = 10
 spawn_max_sessions = 20
 
 # ---------------------------------------------------------------------------
+# Auto-compact — OPT-IN (#504): OFF by default. When the context gauge
+# crosses the threshold, the daemon enqueues `/compact` at the head of
+# the prompt queue and holds the session until it completes. With
+# `enabled` unset/false the crossing is only reported once in the feed
+# ("auto compact disabled — run /compact manually if needed") so you
+# stay in control of the context mutation. Thresholds (either rule
+# triggers): absolute tokens, or percent of the reported context
+# window. `0` disables a rule; unset at_pct defaults to 0.9.
+# Per-profile and per-session overrides exist: `[agents.<id>.compact]`
+# in this file and `ac.compact_enabled` / `ac.compact_at_tokens` /
+# `ac.compact_at_pct` via `acctl setcfg` (persisted per session in
+# compact.json).
+#
+# Sessions spawned by the backlog orchestrator / review pipeline opt in
+# explicitly (they run unattended — a full context would kill them
+# mid-task). To keep auto-compact OFF for them, set
+# `[agents.<id>.compact] enabled = false` on their profile.
+# ---------------------------------------------------------------------------
+# [compact]
+# enabled = true
+# at_tokens = 0
+# at_pct = 0.9
+
+# ---------------------------------------------------------------------------
 # ACP agents. The {model} and {mode} placeholders are substituted at
 # session creation (omitted when empty).
 #

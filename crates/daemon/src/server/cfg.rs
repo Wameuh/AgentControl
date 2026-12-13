@@ -1251,9 +1251,15 @@ const COMPACT_TIMEOUT_DEFAULT_SECS: u64 = 600;
 /// le drain comme les autres.
 #[derive(Debug, Clone, serde::Deserialize)]
 pub struct CompactCfg {
-    /// Auto-compact actif (défaut true). `enabled = false` coupe le
-    /// déclencheur — les overrides agent/session peuvent le réarmer.
-    #[serde(default = "dtrue")]
+    /// Auto-compact actif — OPT-IN : défaut false (#504). Le compact
+    /// détruit de l'information (le résumé n'est jamais le contexte) :
+    /// une session qui compacte en pleine tâche subit une mutation de
+    /// son contexte sans l'avoir demandée. `enabled = true` (ici,
+    /// `[agents.<id>.compact]` ou `ac.compact_enabled` par session)
+    /// réarme le déclencheur ; `enabled = false` le coupe — les
+    /// overrides agent/session peuvent dans les deux sens le
+    /// réarmer/couper.
+    #[serde(default)]
     pub enabled: bool,
     /// Seuil absolu en tokens utilisés (défaut : aucun — le % fait foi).
     /// `0` = règle désactivée (même convention que les overrides).
@@ -1280,7 +1286,7 @@ fn dpct09() -> Option<f64> {
 impl Default for CompactCfg {
     fn default() -> Self {
         Self {
-            enabled: true,
+            enabled: false,
             at_tokens: None,
             at_pct: Some(0.9),
             timeout_secs: None,

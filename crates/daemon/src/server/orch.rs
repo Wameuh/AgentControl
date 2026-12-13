@@ -3038,8 +3038,9 @@ impl Daemon {
         }
     }
 
-    /// Queue commune des spawns orchestrés (workers + Managers) :
-    /// `thought_level` de la config — best-effort, les échecs sont
+    /// Queue commune des spawns orchestrés (workers, Managers,
+    /// reviewers pipeline et review-queue) : `thought_level` de la
+    /// config + opt-in auto-compact — best-effort, les échecs sont
     /// loggés sans faire échouer le spawn. (Le groupe sidebar est posé
     /// à la création via le param `group` de `h_new_session`.)
     /// `effort` = `thought_level` à poser — l'appelant a déjà résolu
@@ -3057,6 +3058,41 @@ impl Daemon {
                 .await
             {
                 warn!("orchestrator: thought_level {sid}: {e:#}");
+            }
+        }
+        // Auto-compact : opt-in conscient des sessions orchestrées
+        // (#504). Le défaut global est désormais OFF — le compact
+        // détruit de l'information en pleine tâche, choix qui appartient
+        // à l'utilisateur. Mais une session sans surveillance (worker
+        // backlog, review PR, manager) qui meurt d'un contexte plein
+        // est un échec pire : l'automatisation réarme donc
+        // explicitement via l'override session `ac.compact_enabled=on`
+        // (persisté en compact.json, ajustable ensuite par l'utilisateur
+        // comme tout override session). Exception : un
+        // `[agents.<id>.compact] enabled=false` explicite sur le profil
+        // du spawn est respecté — c'est LE levier d'opt-out pour couper
+        // l'auto-compact des sessions orchestrées (le `enabled=false`
+        // global est indistinguable du défaut et ne bloque pas
+        // l'opt-in).
+        let agent = self
+            .get_session(sid)
+            .await
+            .ok()
+            .map(|s| s.meta_snapshot().agent);
+        let agent_off = agent
+            .as_deref()
+            .and_then(|a| self.compact.by_agent.get(a))
+            .is_some_and(|p| p.enabled == Some(false));
+        if !agent_off {
+            if let Err(e) = self
+                .h_set_config_option(
+                    sid.to_string(),
+                    "ac.compact_enabled".to_string(),
+                    "on".to_string(),
+                )
+                .await
+            {
+                warn!("orchestrator: compact_enabled {sid}: {e:#}");
             }
         }
     }
