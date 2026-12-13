@@ -551,10 +551,7 @@ async fn main() -> Result<()> {
                             if agent.is_empty() {
                                 continue;
                             }
-                            if let Ok(d) = c
-                                .call(proto::ReqKind::AgentCaps { agent })
-                                .await
-                            {
+                            if let Ok(d) = c.call(proto::ReqKind::AgentCaps { agent }).await {
                                 e["caps"] = d.get("caps").cloned().unwrap_or(Value::Null);
                             }
                         }

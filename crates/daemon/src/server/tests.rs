@@ -2067,12 +2067,18 @@ async fn list_agents_caps_split_and_degrade() {
     let (lenc, pc) = call!(r#""req":"agent_caps","agent":"t1""#);
     assert_eq!(pc["ok"], true, "{pc}");
     assert_eq!(pc["result"]["agent"], "t1");
-    assert_eq!(pc["result"]["caps"]["models"].as_array().unwrap().len(), 150);
+    assert_eq!(
+        pc["result"]["caps"]["models"].as_array().unwrap().len(),
+        150
+    );
     assert!(lenc <= proto::MAX_FRAME_BYTES + 64, "agent_caps = {lenc} o");
     // Profil inconnu → erreur franche.
     let (_, pn) = call!(r#""req":"agent_caps","agent":"nope""#);
     assert_eq!(pn["ok"], false, "{pn}");
-    assert!(pn["error"].as_str().unwrap_or("").contains("unknown agent"), "{pn}");
+    assert!(
+        pn["error"].as_str().unwrap_or("").contains("unknown agent"),
+        "{pn}"
+    );
 
     // proto ≥ FRAME_CAP < AGENT_CAPS : caps inline tant que la frame
     // tient… ici elle déborde (~100 Kio de caps) → dégradé : caps
@@ -2080,7 +2086,10 @@ async fn list_agents_caps_split_and_degrade() {
     // qui vidait le sélecteur d'agents (#505).
     let (len1, p1) = call!(r#""req":"list_agents","client":{"kind":"t","proto":3}"#);
     assert_eq!(p1["ok"], true, "{p1}");
-    assert!(len1 <= proto::MAX_FRAME_BYTES + 64, "frame proto3 = {len1} o");
+    assert!(
+        len1 <= proto::MAX_FRAME_BYTES + 64,
+        "frame proto3 = {len1} o"
+    );
     let e1 = entry(&p1, "t1");
     assert!(e1.get("caps").is_none(), "caps dégradé attendu: {e1}");
     assert_eq!(e1["name"], "T1");
@@ -2163,7 +2172,11 @@ async fn agent_caps_bounded_single_profile() {
         .expect("models doit rester un tableau");
     // Préfixe préservé (on dépile en queue), descriptions retirées,
     // valeurs intactes — jamais de troncature d'id.
-    assert!(!models.is_empty() && models.len() < 1500, "{}", models.len());
+    assert!(
+        !models.is_empty() && models.len() < 1500,
+        "{}",
+        models.len()
+    );
     assert!(models[0]["value"].as_str().unwrap().starts_with("model-0-"));
     assert!(models[0].get("description").is_none(), "{:?}", models[0]);
 

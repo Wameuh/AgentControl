@@ -589,11 +589,7 @@ fn bound_agent_caps(mut resp: Value) -> Value {
             .and_then(|c| {
                 ["modes", "models", "config_options"]
                     .iter()
-                    .filter_map(|k| {
-                        c.get(*k)
-                            .and_then(Value::as_array)
-                            .map(|a| (*k, a.len()))
-                    })
+                    .filter_map(|k| c.get(*k).and_then(Value::as_array).map(|a| (*k, a.len())))
                     .filter(|(_, n)| *n > 0)
                     .max_by_key(|(_, n)| *n)
             })
