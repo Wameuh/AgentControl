@@ -231,11 +231,16 @@ impl Daemon {
         });
         Ok(json!({ "rotated": true }))
     }
-    pub(super) async fn h_list_agents(self: &Arc<Self>) -> Result<Value> {
+    /// Budget octets de la liste pour les clients proto ≥ FRAME_CAP :
+    /// sous MAX_FRAME_BYTES avec l'enveloppe de réponse (même marge
+    /// que h_list_sessions, #429).
+    const AGENTS_BUDGET: usize = 60 * 1024;
+
+    pub(super) async fn h_list_agents(self: &Arc<Self>, proto: Option<u32>) -> Result<Value> {
         // Hot-reload : les profils ajoutés à config.toml après
         // le boot sont listés (et spawnables) sans restart.
         self.reload_agent_profiles().await;
-        let list: Vec<Value> = self
+        let mut list: Vec<Value> = self
             .agents
             .read()
             .await
@@ -290,10 +295,57 @@ impl Daemon {
                 })
             })
             .collect();
+        // `caps` = la partie variable et explosive de la réponse
+        // (catalogue modèles par profil — #505 : la frame unique a
+        // dépassé le cap et cassé le chargement des agents).
+        // proto ≥ CLIENT_PROTO_AGENT_CAPS : retiré d'office, le client
+        // le récupère via `agent_caps` par profil. proto ≥ FRAME_CAP
+        // en dessous : conservé tant que la frame tient ; au-delà,
+        // retiré — le client retombe sur la saisie libre (création de
+        // session possible) plutôt que sur l'erreur « response too
+        // large » qui vidait le sélecteur d'agents. proto legacy
+        // (< FRAME_CAP, plafond 8 Mio) : forme complète inchangée.
+        let level = proto.unwrap_or(0);
+        let strip_caps = |list: &mut Vec<Value>| {
+            for v in list.iter_mut() {
+                if let Some(o) = v.as_object_mut() {
+                    o.remove("caps");
+                }
+            }
+        };
+        let fits = |list: &[Value]| {
+            serde_json::to_string(list)
+                .map(|s| s.len() <= Self::AGENTS_BUDGET)
+                .unwrap_or(false)
+        };
+        if level >= proto::CLIENT_PROTO_AGENT_CAPS {
+            strip_caps(&mut list);
+        } else if level >= proto::CLIENT_PROTO_FRAME_CAP && !fits(&list) {
+            strip_caps(&mut list);
+            anyhow::ensure!(
+                fits(&list),
+                "list_agents too large even without caps — update the client"
+            );
+        }
         // Sonde les statuts auth périmés en tâche de fond — la
         // prochaine lecture de list_agents verra le badge.
         self.auth_status_refresh();
         Ok(json!(list))
+    }
+
+    /// `AgentCaps` : {"agent", "caps"} — capacités détaillées d'UN
+    /// profil (modes/models/config_options moissonnés, agent_caps.json),
+    /// servies à la demande pour les clients proto ≥
+    /// CLIENT_PROTO_AGENT_CAPS (#505). `caps` null = rien d'annoncé —
+    /// le client garde la saisie libre. Profil inconnu → erreur franche
+    /// (un agent retiré de la config ne doit pas répondre ses caps
+    /// fantômes), comme model_catalog.
+    pub(super) async fn h_agent_caps(self: &Arc<Self>, agent: String) -> Result<Value> {
+        self.agent_profile(&agent)
+            .await
+            .ok_or_else(|| anyhow::anyhow!("unknown agent: {agent}"))?;
+        let caps = self.caps.get(&agent);
+        Ok(bound_agent_caps(json!({ "agent": agent, "caps": caps })))
     }
 
     /// `ModelCosts` : {"models": {<id>: {label, detail}}} — map vide
@@ -331,11 +383,14 @@ impl Daemon {
     /// sérialisé par `probe_lock`, réservé à une action explicite.
     pub(super) async fn h_refresh_agent_caps(self: &Arc<Self>, agent: String) -> Result<Value> {
         let (caps, touched) = self.probe_agent_caps(&agent).await?;
-        Ok(json!({
+        // Même borne qu'agent_caps (#505 revue) : `caps` est aussi
+        // non borné ici — un profil géant produirait la même frame
+        // > cap, et le client raterait son reload() sur l'erreur.
+        Ok(bound_agent_caps(json!({
             "agent": agent,
             "caps": caps,
             "sessions": touched,
-        }))
+        })))
     }
 
     /// Sonde les capacités d'un profil et les applique : spawn jetable
@@ -476,6 +531,94 @@ impl Daemon {
         }
         Ok(json!({ "models": models }))
     }
+}
+
+/// Retire récursivement les clés `description` — texte d'affichage
+/// seul, le plus volumineux d'un `AgentCaps` (catalogue modèles).
+fn strip_caps_descriptions(v: &mut Value) {
+    match v {
+        Value::Object(o) => {
+            o.remove("description");
+            for x in o.values_mut() {
+                strip_caps_descriptions(x);
+            }
+        }
+        Value::Array(a) => {
+            for x in a.iter_mut() {
+                strip_caps_descriptions(x);
+            }
+        }
+        _ => {}
+    }
+}
+
+/// Borne OCTETS de la réponse `agent_caps` (#505 revue) : `caps` est
+/// variable et non borné à la source — un seul profil (catalogue
+/// modèles + descriptions longues) peut dépasser le cap de frame et
+/// reproduire la panne #505 sur la RPC unitaire. Dégradation explicite
+/// en retraits successifs, marqueur `caps_bounded` : descriptions
+/// (affichage seul) → entrées des plus gros tableaux
+/// modes/models/config_options (les `value`/ids restent intacts) →
+/// `fit_json_budget` en dernier recours ; `caps` null si même le
+/// plancher déborde — une frame rejetée par le cap serait pire qu'un
+/// caps dégradé signalé.
+fn bound_agent_caps(mut resp: Value) -> Value {
+    const BUDGET: usize = 60 * 1024;
+    let fits = |v: &Value| {
+        serde_json::to_string(v)
+            .map(|s| s.len() <= BUDGET)
+            .unwrap_or(false)
+    };
+    if fits(&resp) {
+        return resp;
+    }
+    resp["caps_bounded"] = json!(true);
+    if let Some(caps) = resp.get_mut("caps") {
+        if caps.is_object() {
+            strip_caps_descriptions(caps);
+        }
+    }
+    if fits(&resp) {
+        return resp;
+    }
+    // Retraits successifs : on dépile l'entrée de queue du plus gros
+    // des trois catalogues tant que la frame déborde.
+    loop {
+        let biggest = resp
+            .get("caps")
+            .and_then(|c| {
+                ["modes", "models", "config_options"]
+                    .iter()
+                    .filter_map(|k| c.get(*k).and_then(Value::as_array).map(|a| (*k, a.len())))
+                    .filter(|(_, n)| *n > 0)
+                    .max_by_key(|(_, n)| *n)
+            })
+            .map(|(k, _)| k);
+        let Some(key) = biggest else { break };
+        if let Some(a) = resp
+            .get_mut("caps")
+            .and_then(|c| c.get_mut(key))
+            .and_then(Value::as_array_mut)
+        {
+            // Par paquets (~1/16 du catalogue) : chaque itération
+            // re-sérialise la réponse — une entrée à la fois serait
+            // quadratique sur un caps géant (#505 revue).
+            let batch = (a.len() / 16).max(1);
+            for _ in 0..batch.min(a.len()) {
+                a.pop();
+            }
+        }
+        if fits(&resp) {
+            return resp;
+        }
+    }
+    // Dernier recours : troncature de chaînes par budgets décroissants
+    // (peut rogner des valeurs — niveau plancher), caps null sinon.
+    let fitted = resp
+        .get("caps")
+        .and_then(|c| crate::jsonutil::fit_json_budget(c, BUDGET, &[]));
+    resp["caps"] = fitted.unwrap_or(Value::Null);
+    resp
 }
 
 /// `argv[0]` des commandes candidates d'un profil, dans l'ordre

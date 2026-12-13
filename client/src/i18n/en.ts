@@ -923,6 +923,7 @@ export const en = {
   caps_current: "current", caps_none: "none announced", caps_never: "never probed",
   caps_reprobe: "Re-probe", caps_probing: "Probing…", caps_extra: "extra",
   caps_updated: "last probe",
+  caps_bounded: "truncated (frame cap)",
   auth_h: "Agent sign-in",
   auth_btn: "Sign in", auth_btn_title: "Re-authenticate this agent",
   auth_state_expired: "Sign-in expired",

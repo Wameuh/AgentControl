@@ -16,6 +16,7 @@ import { t, type Key } from "../i18n";
 import { icon } from "../ui/icons";
 import { nav } from "../ui/nav";
 import { catalogFor, ensureCatalog } from "./modelcatalog";
+import { listAgentOpts } from "./agentlist";
 import type {
   AgentOpt,
   CatalogEntry,
@@ -740,10 +741,7 @@ export class ComponentsPanel {
     if (this.poolAgentsConn === conn && this.poolAgents.size) return;
     try {
       const c = apiConn(conn);
-      const list = await call<AgentOpt[]>(
-        "list_agents",
-        c ? { conn: c } : {},
-      );
+      const list = await listAgentOpts(c || undefined);
       this.poolAgents = new Map(list.map((a) => [a.id, a]));
       this.poolAgentsConn = conn;
     } catch {

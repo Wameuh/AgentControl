@@ -27,7 +27,10 @@ course de taupe #302/#367/#415/#421/#429.
   proto ≥ `CLIENT_PROTO_COMPONENTS_LITE` (4) : `component_info` borne
   par construction (sets externalisés `component_choices`, marqueur
   `bounded_degraded` si tronqué), `model_catalog`/`component_choices`
-  paginés, `events` borne chaque event (~32 Kio, diff >8 Kio → blob).
+  paginés, `events` borne chaque event (~32 Kio, diff >8 Kio → blob) ;
+  proto ≥ `CLIENT_PROTO_AGENT_CAPS` (5) : `list_agents` sans `caps`
+  (détail via `agent_caps`), et pour proto ≥ FRAME_CAP < 5 une liste
+  trop grosse est dégradée en retirant `caps` (#505).
 - **Troncatures internes** : `queue_snapshot_full` (40 Kio total
   **partagés** entre `queue` et `steer_pending` / 8 Kio par entrée,
   budgets en octets SÉRISÉS via `jsonutil` — l'échappement JSON gonfle
@@ -62,10 +65,12 @@ course de taupe #302/#367/#415/#421/#429.
 | `read_file`, `write_file`, `download_path`, `get_blob` | Tranches offset/limit (`DL_CHUNK`/`BLOB_CHUNK`/`WRITE_CAP` 16 Mio), texte sans limit cappé 24 Kio brut puis 40 Kio sérialisés |
 | `list_dir`, `find_files` | ~44 Kio sérialisés + `truncated` (#415) |
 | `delete_path`, `create_path`, `watch_dir`, `unwatch_dir` | Accusés courts |
-| `list_agents` | Profils de config — petit par construction |
+| `list_agents` | `caps` par profil sorti de la liste : absent proto ≥ 5 (`agent_caps` à la demande) ; pour proto ≥ FRAME_CAP < 5, conservé si la frame tient sous ~60 Kio sinon retiré (saisie libre — plus d'erreur sèche, #505) ; legacy complet (plafond 8 Mio) |
+| `agent_caps` | `{agent, caps}` d'UN profil borné par dégradations successives (#505 revue) : descriptions retirées → entrées des plus gros tableaux `modes`/`models`/`config_options` dépilées → `fit_json_budget` en dernier recours, `caps` null au plancher — marqueur `caps_bounded`, jamais de frame > cap |
 | `model_costs` | Paginé `offset`/`limit` + budget ~44 Kio/page (proto ≥ 3) ; forme legacy complète sinon (plafond 8 Mio) (#429) |
 | `model_catalog` | Paginé `offset`/`limit` → `next_offset`/`total`, budget ~44 Kio/page mesuré en octets sérialisés (proto ≥ 4, #465) ; entrée unique > budget → value/label tronqués ; forme legacy complète sinon (plafond 8 Mio) |
-| `refresh_agent_caps`, `install_agent_adapter`, `update_daemon`, `rollback_daemon`, `token_rotate`, `daemon_status`, `daemon_log_tail`, `forge_list`, `pr_sync`, `pr_track`, `pr_untrack` | Accusés/statuts courts (log_tail cappé 24 Kio) |
+| `refresh_agent_caps` | `{agent, caps, sessions}` — même borne `bound_agent_caps` qu'`agent_caps` (caps non borné à la source, #505 revue) : `caps_bounded` si dégradé |
+| `install_agent_adapter`, `update_daemon`, `rollback_daemon`, `token_rotate`, `daemon_status`, `daemon_log_tail`, `forge_list`, `pr_sync`, `pr_track`, `pr_untrack` | Accusés/statuts courts (log_tail cappé 24 Kio) |
 | `pr_list` | Garde proto-aware : erreur « use pr_list_page » (#429) |
 | `pr_list_page` | Page bornée en octets (#367) |
 | `list_components` | Items allégés sans `spec` (`has_params`/`queries`) proto ≥ 3 — plus de params_schema dans la liste (#429) |
@@ -107,3 +112,7 @@ course de taupe #302/#367/#415/#421/#429.
   préservé, forme terminale minimale, entrée géante bornée (#465).
 - `journal::tests::write_blob_once_concurrent_idempotent` —
   externalisation concurrente : pas de doublon ni de partiel (#465).
+- `server::tests::list_agents_caps_split_and_degrade` — `caps` hors
+  liste proto ≥ 5 + `agent_caps` par profil, dégradé sans caps pour
+  proto ≥ FRAME_CAP < 5 quand la frame déborde, forme complète legacy
+  (#505).

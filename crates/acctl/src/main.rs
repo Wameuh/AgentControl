@@ -102,11 +102,13 @@ fn client_identity() -> proto::ClientIdentity {
         platform: Some(std::env::consts::OS.into()),
         // acctl route list_sessions/pr_list sur les variantes paginées
         // et son lecteur tolère les frames bornées (#415/#421) ;
-        // proto ≥ COMPONENTS_LITE pour list_components allégée,
+        // proto ≥ AGENT_CAPS pour list_agents sans `caps` + agent_caps
+        // par profil (`agents` re-marge, #505) ; au moins
+        // COMPONENTS_LITE pour list_components allégée,
         // model_costs/model_catalog paginés et component_info bornée
         // (comp.rs réinjecte choice_sets, externalisés résolus via
         // component_choices — #429/#465).
-        proto: Some(proto::CLIENT_PROTO_COMPONENTS_LITE),
+        proto: Some(proto::CLIENT_PROTO_AGENT_CAPS),
     }
 }
 
@@ -530,7 +532,32 @@ async fn main() -> Result<()> {
                         .await?
                 );
             } else {
-                println!("{}", c.call(proto::ReqKind::ListAgents).await?);
+                let mut v = c.call(proto::ReqKind::ListAgents).await?;
+                // proto ≥ AGENT_CAPS : `caps` hors de la liste (#505) —
+                // re-marge par profil via agent_caps pour garder la
+                // forme historique de la sortie. Un démon ancien les
+                // a déjà inline (ou répond « unknown variant » →
+                // l'entrée reste sans caps, dégradé).
+                if v.as_array().is_some_and(|a| {
+                    a.iter()
+                        .any(|e| e.get("caps").is_none() && e["id"].as_str().is_some())
+                }) {
+                    if let Some(arr) = v.as_array_mut() {
+                        for e in arr.iter_mut() {
+                            if e.get("caps").is_some() {
+                                continue;
+                            }
+                            let agent = e["id"].as_str().unwrap_or("").to_string();
+                            if agent.is_empty() {
+                                continue;
+                            }
+                            if let Ok(d) = c.call(proto::ReqKind::AgentCaps { agent }).await {
+                                e["caps"] = d.get("caps").cloned().unwrap_or(Value::Null);
+                            }
+                        }
+                    }
+                }
+                println!("{v}");
             }
         }
         "list" => {

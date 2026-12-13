@@ -14,6 +14,7 @@ import { connLabel } from "../core/conn";
 import { call } from "../core/rpc";
 import { t } from "../i18n";
 import type { AgentCaps, AgentOpt, ConfigOption, ConfigOpt } from "../core/types";
+import { listAgentOpts } from "./agentlist";
 
 /** Modèles fusionnés pour l'affichage : annonce ACP (caps.models)
  *  + extras du profil non déjà présents. */
@@ -112,10 +113,7 @@ export class AgentCapsDialog {
     const list = $("ac-list");
     list.innerHTML = `<p class="ac-loading">${esc(t("agents_loading"))}</p>`;
     try {
-      this.agents = await call<AgentOpt[]>(
-        "list_agents",
-        this.conn ? { conn: this.conn } : {},
-      );
+      this.agents = await listAgentOpts(this.conn || undefined);
       this.render();
     } catch (e) {
       list.innerHTML = `<p class="ac-err">${esc(String(e))}</p>`;
@@ -139,6 +137,10 @@ export class AgentCapsDialog {
       if (a.available === false)
         badges.push(`<span class="badge warn">${esc(t("agent_missing"))}</span>`);
       if (a.via) badges.push(`<span class="badge">${esc(a.via)}</span>`);
+      // agent_caps a dû dégrader pour tenir le cap de frame (#505) :
+      // l'inventaire affiché est un préfixe, pas le catalogue complet.
+      if (a.caps_bounded)
+        badges.push(`<span class="badge warn">${esc(t("caps_bounded"))}</span>`);
       // Santé auth sondée par le démon (item #402) : badge « auth
       // expirée » avant que le prochain prompt ne meure en error:auth.
       // Compat (#480) : list_agents rapporte le wipe en additif —

@@ -922,6 +922,7 @@ export const fr: Record<Key, string> = {
   caps_current: "courant", caps_none: "rien d'annoncé", caps_never: "jamais sondé",
   caps_reprobe: "Re-sonder", caps_probing: "Sonde…", caps_extra: "extra",
   caps_updated: "dernier probe",
+  caps_bounded: "tronqué (cap de frame)",
   auth_h: "Connexion de l'agent",
   auth_btn: "Se connecter", auth_btn_title: "Ré-authentifier cet agent",
   auth_state_expired: "Connexion expirée",

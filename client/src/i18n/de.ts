@@ -925,6 +925,7 @@ export const de: Record<Key, string> = {
   caps_current: "aktuell", caps_none: "nichts gemeldet", caps_never: "nie sondiert",
   caps_reprobe: "Neu sondieren", caps_probing: "Sondiere…", caps_extra: "extra",
   caps_updated: "letzte Sonde",
+  caps_bounded: "gekürzt (Frame-Limit)",
   auth_h: "Agent-Anmeldung",
   auth_btn: "Anmelden", auth_btn_title: "Diesen Agenten neu authentifizieren",
   auth_state_expired: "Anmeldung abgelaufen",

@@ -1272,10 +1272,11 @@ fn wire_identity(identity: &ClientIdentity) -> Option<ClientIdentity> {
     // Niveau max de CE code : catalogues élidés + session_catalogs +
     // list_components allégée / model_costs paginé (#429) +
     // component_info bornée (choice_sets externalisés →
-    // component_choices) / model_catalog paginé (#465).
+    // component_choices) / model_catalog paginé (#465) + list_agents
+    // sans caps / agent_caps à la demande (#505).
     // Un appelant qui déclare explicitement un niveau moindre (acctl,
     // pont MCP — pas de fusion des catalogues) le conserve.
-    i.proto = Some(i.proto.unwrap_or(proto::CLIENT_PROTO_COMPONENTS_LITE));
+    i.proto = Some(i.proto.unwrap_or(proto::CLIENT_PROTO_AGENT_CAPS));
     Some(i)
 }
 
@@ -1558,6 +1559,7 @@ fn req_heavy(name: &str) -> bool {
             | "daemon_log_tail"
             | "backlog_metrics"
             | "usage_stats"
+            | "agent_caps"
     )
 }
 
@@ -1575,6 +1577,7 @@ fn req_dedupable(name: &str) -> bool {
             | "list_sessions_page"
             | "session_catalogs"
             | "list_agents"
+            | "agent_caps"
             | "model_costs"
             | "model_catalog"
             | "session_info"

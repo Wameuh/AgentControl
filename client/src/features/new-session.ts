@@ -10,6 +10,7 @@ import { app } from "../core/state";
 import type { AgentCaps, AgentOpt, SessionMeta } from "../core/types";
 import { t } from "../i18n";
 import { confirmBypass, isBypassMode } from "./bypass";
+import { listAgentOpts } from "./agentlist";
 import { costFor, ensureCosts } from "./modelcosts";
 import { catalogFor, ensureCatalog } from "./modelcatalog";
 import { groupModelOpts, modelLabel, splitModel } from "./modelbar";
@@ -61,7 +62,7 @@ export class NewSessionDialog {
 
   /** Agents disponibles sur une connexion (`conn` vide = défaut côté Rust). */
   private async listAgents(conn: string) {
-    return call<AgentOpt[]>("list_agents", conn ? { conn } : {});
+    return listAgentOpts(conn || undefined);
   }
 
   /** Agents du dernier chargement — `caps` alimente les selects par profil. */

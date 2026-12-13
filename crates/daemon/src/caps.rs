@@ -3,7 +3,8 @@
 //! notifications `config_option_update`, persistés dans
 //! `<root>/agent_caps.json` (un profil peut précéder toute session).
 //! Sert le dialogue « nouvelle session » (selects par agent via
-//! `list_agents`) et le refresh explicite `refresh_agent_caps` — un
+//! `agent_caps`, ex-`caps` de `list_agents` — #505) et le refresh
+//! explicite `refresh_agent_caps` — un
 //! spawn jetable du profil (session/new dans un cwd scratch, drain bref
 //! des notifications, kill) qui remplace l'instantané et le ré-applique
 //! aux sessions du profil.
@@ -284,7 +285,8 @@ pub(crate) fn caps_from_new_resp(resp: &Value) -> proto::AgentCaps {
 /// dans la liste dédiée (`models`/`modes`) : un agent qui n'annonce ses
 /// modèles que par configOption (codex : `category: "model"`, jamais
 /// `availableModels` ; devin : `id: "model"`) voit `models` rempli des
-/// mêmes valeurs — les points d'usage (list_agents, dyn_choices,
+/// mêmes valeurs — les points d'usage (agent_caps/list_agents,
+/// dyn_choices,
 /// poolOpts) n'ont plus à lire config_options séparément. Dédup par
 /// `value`, l'annonce `availableModels` garde priorité (libellé souvent
 /// plus riche).

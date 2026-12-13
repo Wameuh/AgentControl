@@ -243,6 +243,11 @@ export type AgentOpt = {
   name: string;
   available?: boolean;
   caps?: AgentCaps;
+  /** Présent quand agent_caps a dû dégrader la réponse pour tenir le
+   *  budget de frame (#505) : descriptions retirées et/ou queues des
+   *  catalogues modes/models/config_options dépilées — la liste
+   *  affichée est un préfixe, pas l'inventaire complet. */
+  caps_bounded?: boolean;
   /** Provenance du profil : builtin | config ([agents.*]) | auto (adaptateur ACP découvert sur le PATH). */
   via?: string;
   /** Commande effective (premier candidat résolu) + toutes les

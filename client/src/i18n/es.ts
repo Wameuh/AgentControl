@@ -925,6 +925,7 @@ export const es: Record<Key, string> = {
   caps_current: "actual", caps_none: "nada anunciado", caps_never: "nunca sondeado",
   caps_reprobe: "Ressondear", caps_probing: "Sondeando…", caps_extra: "extra",
   caps_updated: "última sonda",
+  caps_bounded: "truncado (límite de trama)",
   auth_h: "Inicio de sesión del agente",
   auth_btn: "Iniciar sesión", auth_btn_title: "Reautenticar este agente",
   auth_state_expired: "Sesión expirada",
