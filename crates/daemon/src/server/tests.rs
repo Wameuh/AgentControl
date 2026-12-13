@@ -2054,6 +2054,15 @@ async fn list_agents_caps_split_and_degrade() {
             .clone()
     };
 
+    // proto legacy (absent) EN PREMIER : la 1re requête portant
+    // `client` verrouille l'identité de la connexion — un appel sans
+    // proto après un proto 5 hériterait du niveau conn (vrai legacy =
+    // sa propre connexion). Plafond 8 Mio → forme complète avec caps.
+    let (_, pl) = call!(r#""req":"list_agents""#);
+    assert_eq!(pl["ok"], true, "{pl}");
+    let e1 = entry(&pl, "t1");
+    assert_eq!(e1["caps"]["models"].as_array().unwrap().len(), 150, "{e1}");
+
     // proto ≥ AGENT_CAPS : `caps` retiré d'office — la frame tient
     // toujours, le client les cherche via agent_caps.
     let (len5, p5) = call!(r#""req":"list_agents","client":{"kind":"t","proto":5}"#);
@@ -2093,12 +2102,6 @@ async fn list_agents_caps_split_and_degrade() {
     let e1 = entry(&p1, "t1");
     assert!(e1.get("caps").is_none(), "caps dégradé attendu: {e1}");
     assert_eq!(e1["name"], "T1");
-
-    // proto legacy (absent) : plafond 8 Mio — forme complète avec caps.
-    let (_, pl) = call!(r#""req":"list_agents""#);
-    assert_eq!(pl["ok"], true, "{pl}");
-    let e1 = entry(&pl, "t1");
-    assert_eq!(e1["caps"]["models"].as_array().unwrap().len(), 150, "{e1}");
 
     drop(wr);
     drop(rd);
