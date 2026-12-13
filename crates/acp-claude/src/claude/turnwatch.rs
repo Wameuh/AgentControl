@@ -392,6 +392,10 @@ async fn watchdog_tick(shared: &Shared) {
             tracing::warn!("claude ignored interrupt for {grace:?} — killing wedged process");
             shared.update(json!({
                 "sessionUpdate": "notice",
+                // Synthétique comme la notice de silence : émise par
+                // le watchdog, pas par l'agent — ne doit pas compter
+                // comme activité (watchdog démon, #501).
+                "watchdog": true,
                 "message": format!(
                     "claude did not answer interrupt within {}s — process killed; the session can be resumed (session/load)",
                     grace.as_secs()
@@ -447,6 +451,11 @@ async fn watchdog_tick(shared: &Shared) {
         tracing::warn!("claude stdout silent for {silent_for:?} with prompt pending");
         shared.update(json!({
             "sessionUpdate": "notice",
+            // Marqueur « synthétique » : cette notice est émise PAR
+            // le silence qu'elle dénonce — le démon ne doit PAS la
+            // compter comme activité agent (sinon elle réarme
+            // last_event et l'escalade ne part jamais, #501).
+            "watchdog": true,
             "message": format!(
                 "claude silent for {}s with a prompt in flight and no tool running — possible hang; interrupt the session to recover",
                 silent_for.as_secs()

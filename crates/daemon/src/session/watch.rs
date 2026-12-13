@@ -41,6 +41,9 @@ pub(super) struct TurnWatch {
     /// Alerte « toujours silencieux après interrupt » déjà émise pour
     /// l'épisode.
     pub(super) stuck: bool,
+    /// Respawn backstop déjà demandé pour l'épisode (kill +
+    /// session/load à contexte préservé — watchdog_respawn).
+    pub(super) respawned: bool,
 }
 
 impl TurnWatch {
@@ -51,6 +54,7 @@ impl TurnWatch {
             nudged: false,
             escalated: None,
             stuck: false,
+            respawned: false,
         }
     }
 }
@@ -81,6 +85,7 @@ impl Session {
         w.nudged = false;
         w.escalated = None;
         w.stuck = false;
+        w.respawned = false;
     }
 
     /// Un passage de la boucle watchdog. Tour ouvert
@@ -95,18 +100,25 @@ impl Session {
     /// call en vol NI permission/question en attente, le tour est
     /// très probablement wedged (stream API coupée, process muet —
     /// le SDK officiel n'a aucune détection de fin dans ce cas) →
-    /// `session/cancel` est envoyé à l'agent une fois par épisode ;
-    /// l'adaptateur applique sa grâce cancel→kill→resume et la file
-    /// reprend. Si le silence survit à un second `escalate_secs`,
-    /// une alerte « toujours silencieux » est émise une fois —
-    /// l'action manuelle (Interrompre / Forcer l'arrêt) reste possible.
-    pub fn watchdog_tick(&self, cfg: &WatchdogCfg) {
+    /// `session/cancel` est envoyé à l'agent une fois par épisode.
+    /// Si le silence survit `respawn_secs` après cet interrupt
+    /// (l'adaptateur a eu sa grâce cancel→kill pour rien), la
+    /// fonction retourne `true` : l'appelant (boucle watchdog)
+    /// déclenche `watchdog_respawn` — kill + session/load à
+    /// contexte préservé, la file reprend. À `escalate_secs`
+    /// d'escalade supplémentaire, une alerte « toujours silencieux »
+    /// est émise une fois — l'action manuelle (Interrompre /
+    /// Forcer l'arrêt) reste possible.
+    ///
+    /// Retour : `true` = un respawn backstop est dû CE passage
+    /// (au plus une fois par épisode).
+    pub fn watchdog_tick(&self, cfg: &WatchdogCfg) -> bool {
         if !cfg.enabled || cfg.silence_secs == 0 {
-            return;
+            return false;
         }
         let state = self.meta_snapshot().state;
         if state != "working" && state != "compacting" {
-            return;
+            return false;
         }
         // Seuil d'entrée = le plus petit des deux watchdogs : une
         // escalate_secs < silence_secs reste effective.
@@ -117,7 +129,7 @@ impl Session {
         };
         let age = self.watch.lock().unwrap().last_event.elapsed();
         if age < Duration::from_secs(watch_secs) {
-            return;
+            return false;
         }
         // Plafond d'attente « outil en vol » : un tool_use jamais
         // suivi de son résultat (wedge entre émission et exécution)
@@ -138,11 +150,12 @@ impl Session {
         // au même titre qu'un tool call en vol.
         let pending = !self.pending_agent.lock().unwrap().is_empty();
         let esc_dur = Duration::from_secs(cfg.escalate_secs);
+        let respawn_dur = Duration::from_secs(cfg.respawn_secs);
         let sid = self.meta_snapshot().id;
         // Marquage sous le lock : un seul log, un seul nudge, une seule
-        // escalade et une seule alerte « stuck » par épisode (les flags
-        // survivent aux events — voir TurnWatch).
-        let (log, nudge, escalate, stuck) = {
+        // escalade, un seul respawn et une seule alerte « stuck » par
+        // épisode (les flags survivent aux events — voir TurnWatch).
+        let (log, nudge, escalate, stuck, respawn, since_int) = {
             let mut w = self.watch.lock().unwrap();
             let log = !w.logged;
             w.logged = true;
@@ -156,10 +169,21 @@ impl Session {
             if escalate {
                 w.escalated = Some(Instant::now());
             }
+            // Interrupt ignoré : l'escalade de l'adaptateur
+            // (cancel→kill) a eu `respawn_secs` pour rien → le tour
+            // est mort avec le process wedged, on demande au caller
+            // de recycler l'agent (session/load, file préservée).
+            let respawn = cfg.respawn_secs > 0
+                && quiet
+                && !w.respawned
+                && w.escalated.is_some_and(|t| t.elapsed() >= respawn_dur);
+            if respawn {
+                w.respawned = true;
+            }
             // Interrupt parti mais silence toujours complet un
-            // escalate_secs plus tard → l'agent l'a ignoré (aucune
-            // mécanique cancel→kill côté adaptateur) : le dire une
-            // fois, l'escalade ne se répète pas à l'infini.
+            // escalate_secs plus tard → l'agent l'a ignoré et le
+            // backstop n'a pas (encore) suffi : le dire une fois,
+            // l'escalade ne se répète pas à l'infini.
             let stuck = !escalate
                 && quiet
                 && cfg.escalate_secs > 0
@@ -168,7 +192,11 @@ impl Session {
             if stuck {
                 w.stuck = true;
             }
-            (log, nudge, escalate, stuck)
+            let since_int = w
+                .escalated
+                .map(|t| t.elapsed().as_secs())
+                .unwrap_or(age.as_secs());
+            (log, nudge, escalate, stuck, respawn, since_int)
         };
         if log {
             let text = if tools > 0 {
@@ -224,17 +252,18 @@ impl Session {
         if stuck {
             self.emit(EventKind::sys(
                 "watchdog_stuck",
-                serde_json::json!({ "secs": age.as_secs() }),
+                serde_json::json!({ "secs": since_int }),
                 format!(
                     "watchdog: still silent {} s after auto-interrupt — manual action needed (Interrupt / Kill)",
-                    age.as_secs()
+                    since_int
                 ),
             ));
             warn!(
                 "[{sid}] watchdog: still silent {} s after interrupt",
-                age.as_secs()
+                since_int
             );
         }
+        respawn
     }
 
     /// Interrupt au niveau agent (`session/cancel` ACP) SANS vider la
@@ -242,8 +271,10 @@ impl Session {
     /// un tour wedged en préservant les messages en file (≠ `cancel`
     /// du handler qui purge via clear_queue, et ≠ end_compact qui
     /// relancerait « continue your task » derrière le dos d'un arrêt
-    /// voulu). L'adaptateur traduit le cancel en interrupt + grâce
-    /// cancel→kill→resume quand le process ignore l'interrupt.
+    /// voulu). Si l'agent ignore l'interrupt, l'adaptateur tue le
+    /// process claude après sa grâce cancel→kill ; le backstop
+    /// `respawn_secs` (watchdog_respawn côté serveur) recycle alors
+    /// l'agent à contexte préservé — la file reprend.
     pub(super) fn interrupt_agent(&self) -> anyhow::Result<()> {
         match self.meta_snapshot().native_session_id {
             Some(sid) => self.write_line(&crate::acp::notification(
@@ -270,6 +301,7 @@ mod tests {
             silence_secs: 60,
             nudge: true,
             escalate_secs: 0,
+            respawn_secs: 0,
             check_secs: 20,
         }
     }
@@ -372,6 +404,7 @@ mod tests {
             silence_secs: 60,
             nudge: true,
             escalate_secs: 120,
+            respawn_secs: 0,
             check_secs: 20,
         };
         s.set_state("working");
@@ -429,6 +462,7 @@ mod tests {
             silence_secs: 60,
             nudge: true,
             escalate_secs: 120,
+            respawn_secs: 0,
             check_secs: 20,
         };
         s.set_state("working");
@@ -458,6 +492,83 @@ mod tests {
             sys.iter().filter(|c| *c == "watchdog_stuck").count(),
             1,
             "{sys:?}"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Backstop respawn (#501) : escalade partie il y a > respawn_secs
+    /// et silence toujours complet → watchdog_tick retourne true UNE
+    /// fois (la boucle watchdog déclenche watchdog_respawn). Un
+    /// tool en vol ou une permission pendante bloquent le respawn au
+    /// même titre que l'escalade.
+    #[tokio::test]
+    async fn watchdog_respawn_backstop_once() {
+        let (s, dir) = tmp_session("watch-respawn");
+        let c = WatchdogCfg {
+            enabled: true,
+            silence_secs: 60,
+            nudge: true,
+            escalate_secs: 120,
+            respawn_secs: 90,
+            check_secs: 20,
+        };
+        s.set_state("working");
+        s.watch.lock().unwrap().escalated = Some(Instant::now() - Duration::from_secs(100));
+        s.watch.lock().unwrap().last_event = Instant::now() - Duration::from_secs(300);
+        assert!(s.watchdog_tick(&c), "respawn dû après interrupt ignoré");
+        // Une seule fois par épisode.
+        assert!(!s.watchdog_tick(&c));
+        // … et un tool en vol bloque le respawn (nouvel épisode —
+        // flags réarmés à la main, le cycle réel les remet à zéro
+        // sur activity).
+        s.set_state("idle");
+        s.set_state("working");
+        {
+            let mut w = s.watch.lock().unwrap();
+            w.respawned = false;
+            w.escalated = Some(Instant::now() - Duration::from_secs(200));
+            w.last_event = Instant::now() - Duration::from_secs(600);
+        }
+        s.tool_inflight
+            .lock()
+            .unwrap()
+            .insert("call-1".into(), Instant::now());
+        assert!(!s.watchdog_tick(&c), "tool en vol = attente légitime");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// #501 review : une notice watchdog SYNTHÉTIQUE de l'adaptateur
+    /// (`update.watchdog == true` — émise par le silence qu'elle
+    /// dénonce) ne doit PAS réarmer last_event, sinon l'escalade
+    /// n'arrive jamais à échéance. Toute autre ligne agent compte.
+    #[tokio::test]
+    async fn synthetic_watchdog_notice_keeps_silence_clock() {
+        let (s, dir) = tmp_session("watch-synth");
+        s.set_state("working");
+        let gen = s.spawn_gen.load(std::sync::atomic::Ordering::SeqCst);
+        s.watch.lock().unwrap().last_event = Instant::now() - Duration::from_secs(700);
+        // Notice marquée synthétique → ignorée par note_agent_event.
+        let line = serde_json::json!({
+            "jsonrpc": "2.0", "method": "session/update",
+            "params": {"sessionId": "n1", "update": {
+                "sessionUpdate": "notice", "watchdog": true,
+                "message": "claude silent for 700s"}}})
+        .to_string();
+        s.handle_agent_line(&line, gen).await;
+        assert!(
+            s.watch.lock().unwrap().last_event.elapsed() >= Duration::from_secs(690),
+            "notice synthétique ne doit pas réarmer l'horloge"
+        );
+        // Une vraie ligne agent (notice non marquée) réarme.
+        let line = serde_json::json!({
+            "jsonrpc": "2.0", "method": "session/update",
+            "params": {"sessionId": "n1", "update": {
+                "sessionUpdate": "notice", "message": "api retry #1"}}})
+        .to_string();
+        s.handle_agent_line(&line, gen).await;
+        assert!(
+            s.watch.lock().unwrap().last_event.elapsed() < Duration::from_secs(10),
+            "ligne agent réelle = signe de vie"
         );
         let _ = std::fs::remove_dir_all(&dir);
     }

@@ -2545,9 +2545,10 @@ pub async fn janitor(daemon: Arc<Daemon>) {
 /// Watchdog « tour silencieux » ([watchdog] de config.toml) : à chaque
 /// `check_secs`, chaque session en tour ouvert (working/compacting)
 /// est mesurée sur son silence d'events agent — `Session::watchdog_tick`
-/// journalise et nudge « continue your task » au-delà de
-/// `silence_secs` (session/watch.rs). Purement consultatif : la boucle
-/// n'écrit rien d'autre que via les méthodes de Session.
+/// journalise, nudge « continue your task » et escalade
+/// (`session/cancel` puis respawn backstop) au-delà des seuils
+/// (session/watch.rs). Le tick reste consultatif ; le respawn est
+/// délégué en tâche détachée pour ne pas bloquer la boucle.
 pub async fn watchdog(daemon: Arc<Daemon>) {
     let cfg = daemon.watchdog.clone();
     let check = std::time::Duration::from_secs(cfg.check_secs.max(5));
@@ -2558,7 +2559,13 @@ pub async fn watchdog(daemon: Arc<Daemon>) {
         }
         let sessions: Vec<Arc<Session>> = daemon.sessions.read().await.values().cloned().collect();
         for s in &sessions {
-            s.watchdog_tick(&cfg);
+            if s.watchdog_tick(&cfg) {
+                let d = Arc::clone(&daemon);
+                let t = Arc::clone(s);
+                tokio::spawn(async move {
+                    d.watchdog_respawn(&t).await;
+                });
+            }
         }
     }
 }

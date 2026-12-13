@@ -584,6 +584,7 @@ export const de: Record<Key, string> = {
   sys_watchdog_nudge: "Watchdog: anhaltendes Schweigen — « continue your task » wird gesendet",
   sys_watchdog_escalate: "Watchdog: {d} Schweigen ohne laufende Vorgänge — Durchlauf wird unterbrochen",
   sys_watchdog_stuck: "Watchdog: nach {d} weiterhin still — manuelles Eingreifen nötig",
+  sys_watchdog_respawn: "Watchdog: nach Auto-Unterbrechung weiterhin still — Agent wird neu gestartet (Kontext bleibt erhalten)",
   sys_turn_no_output: "Durchlauf ohne Ausgabe beendet (stopReason: {reason})",
   sys_turn_ended: "Durchlauf beendet: {reason}",
   sys_promoted_steer: "Wartende Nachricht von dir zum Steer befördert",

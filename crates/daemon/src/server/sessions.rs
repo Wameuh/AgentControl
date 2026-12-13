@@ -851,6 +851,67 @@ impl Daemon {
         });
     }
 
+    /// Backstop watchdog « tour silencieux » (#501) : le
+    /// `session/cancel` automatique est parti il y a `respawn_secs`
+    /// et le silence complet persiste — le tour est mort avec le
+    /// process wedged (l'adaptateur a déjà appliqué sa grâce
+    /// cancel→kill). Kill + respawn à contexte préservé
+    /// (`session/load` → `--resume` côté adaptateur) : la file et la
+    /// compaction reprennent là où le wedge les a laissées. Déclenché
+    /// par la boucle watchdog (watch.rs) au plus une fois par
+    /// épisode de silence.
+    pub(super) async fn watchdog_respawn(self: &Arc<Self>, s: &Arc<Session>) {
+        let sid = s.meta_snapshot().id;
+        // Override catalogue en vol : un spawn ACP concurrent
+        // violerait le side-channel — le prochain tick ne redemande
+        // pas (flag consommé), l'alerte stuck reste le signal.
+        if s.catalogue_override_active() {
+            return;
+        }
+        s.emit(EventKind::sys(
+            "watchdog_respawn",
+            serde_json::json!({}),
+            "watchdog: turn still silent after auto-interrupt — respawning the agent (context preserved)",
+        ));
+        warn!("[{sid}] watchdog: respawn after ignored interrupt");
+        // Solde les RPC en vol et invalide la génération — le
+        // on_agent_exit du vieux reader se tait, la retenue d'erreur
+        // (« claude process killed ») tombe avec le cycle.
+        s.kill_for_respawn().await;
+        let meta = s.meta_snapshot();
+        let profile = match self.agents.read().await.get(&meta.agent).cloned() {
+            Some(p) => p,
+            None => {
+                s.mark_dead();
+                return;
+            }
+        };
+        let (cmd, envs) =
+            self.agent_parts(&profile, meta.model.as_deref(), meta.mode.as_deref(), &sid);
+        // native_session_id → session/load : le contexte natif est
+        // repris (≠ /clear qui repart en session/new). skip_replay
+        // comme aux autres respawns.
+        if let Err(e) = s
+            .spawn_agent(
+                &cmd,
+                &envs,
+                meta.native_session_id.clone(),
+                true,
+                self.mcp_servers(&sid),
+                Some(crate::session::SpawnCfg {
+                    model: meta.model.clone(),
+                    quiet: true,
+                    ..Default::default()
+                }),
+                self.spawn_hints(&profile, &meta),
+            )
+            .await
+        {
+            warn!("[{sid}] watchdog respawn failed: {e:#}");
+            s.mark_dead();
+        }
+    }
+
     /// Vrai si `value` est une variante catalogue-only pour la session :
     /// présente dans le catalogue du profil (`catalogue_cmd` ou
     /// `extra_models` — catalogue de secours déclaré) ET absente des

@@ -1540,7 +1540,7 @@ impl Session {
     // Dispatch des lignes sortantes de l'agent
     // -----------------------------------------------------------------------
 
-    async fn handle_agent_line(self: &Arc<Self>, line: &str, gen: u64) {
+    pub(super) async fn handle_agent_line(self: &Arc<Self>, line: &str, gen: u64) {
         // Ligne d'un process remplacé (clear/rebind) : ses updates et
         // requêtes n'ont plus de sens — et ses réponses n'ont plus
         // d'attendant (acp_pending soldé au kill).
@@ -1551,10 +1551,24 @@ impl Session {
             Ok(v) => v,
             Err(_) => return,
         };
-        // Toute ligne valide = signe de vie pour le watchdog « tour
-        // silencieux » (watch.rs) — réponses, notifications et
+        let method = v.get("method").and_then(Value::as_str).unwrap_or("");
+        let has_id = v.get("id").is_some();
+        // Notices watchdog synthétiques de l'adaptateur (silence
+        // stdout avec prompt en vol) : émises PAR l'absence
+        // d'activité qu'elles dénonce — les compter comme signe de
+        // vie réarmerait last_event et l'escalade [watchdog]
+        // n'arriverait jamais à échéance (#501).
+        let synthetic_notice = !has_id
+            && method == "session/update"
+            && v.pointer("/params/update/watchdog")
+                .and_then(Value::as_bool)
+                == Some(true);
+        // Toute autre ligne valide = signe de vie pour le watchdog
+        // « tour silencieux » (watch.rs) — réponses, notifications et
         // requêtes agent→client comptent pareil.
-        self.note_agent_event();
+        if !synthetic_notice {
+            self.note_agent_event();
+        }
         // Réponse à une de nos requêtes ?
         if v.get("method").is_none() && v.get("id").is_some() {
             let id = v["id"].as_u64().unwrap_or(0);
@@ -1568,8 +1582,6 @@ impl Session {
             }
             return;
         }
-        let method = v.get("method").and_then(Value::as_str).unwrap_or("");
-        let has_id = v.get("id").is_some();
         if !has_id {
             // Notification agent -> client
             if method == "session/update" {

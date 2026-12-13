@@ -584,6 +584,7 @@ export const es: Record<Key, string> = {
   sys_watchdog_nudge: "Watchdog: silencio prolongado — enviando « continue your task »",
   sys_watchdog_escalate: "Watchdog: {d} de silencio sin nada en curso — interrumpiendo el turno",
   sys_watchdog_stuck: "Watchdog: sigue en silencio tras {d} — se necesita acción manual",
+  sys_watchdog_respawn: "Watchdog: sigue en silencio tras la interrupción automática — reiniciando el agente (contexto preservado)",
   sys_turn_no_output: "Turno terminado sin salida (stopReason: {reason})",
   sys_turn_ended: "Turno terminado: {reason}",
   sys_promoted_steer: "Mensaje en cola promovido a steer por ti",

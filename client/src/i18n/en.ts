@@ -582,6 +582,7 @@ export const en = {
   sys_watchdog_nudge: "Watchdog: prolonged silence — sending « continue your task »",
   sys_watchdog_escalate: "Watchdog: {d} of silence with nothing in flight — interrupting the turn",
   sys_watchdog_stuck: "Watchdog: still silent {d} after auto-interrupt — manual action needed",
+  sys_watchdog_respawn: "Watchdog: still silent after auto-interrupt — respawning the agent (context preserved)",
   sys_turn_no_output: "Turn ended with no output (stopReason: {reason})",
   sys_turn_ended: "Turn ended: {reason}",
   sys_promoted_steer: "Queued message promoted to steer by you",
