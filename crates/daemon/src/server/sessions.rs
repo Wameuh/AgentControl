@@ -851,11 +851,18 @@ impl Daemon {
                 }
             }
             // Missed wakeup : un envoi dedoublonné pendant le réveil a
-            // armé wake_pending ; si la session est retournée endormie
-            // avec une file non vide, enchaîner un réveil (le flag est
-            // libre — chaque chaîne consomme pending une fois, donc un
-            // échec persistant ne boucle pas sans nouvel envoi).
-            if t.take_wake_pending() && t.meta_snapshot().state == "asleep" && t.has_queued() {
+            // armé wake_pending ; si la session est retombée sans
+            // agent vivant (asleep, ou interrupted/error après un
+            // respawn en échec — #507) avec une file non vide, enchaîner
+            // un réveil (le flag est libre — chaque chaîne consomme
+            // pending une fois, donc un échec persistant ne boucle pas
+            // sans nouvel envoi ; un agent vivant drainera la file
+            // lui-même, is_alive l'exclut).
+            if t.take_wake_pending()
+                && !t.is_alive()
+                && t.resumable_by_send()
+                && t.has_queued()
+            {
                 d.spawn_wake(&t, &sid);
             }
         });

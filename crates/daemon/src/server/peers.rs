@@ -420,9 +420,10 @@ impl Daemon {
             // perdre le PeerDelivery.
             s.send_peer_message(peer, steer).await?;
             self.respawn(&s, true).await?;
-            // Vrai = cible retombée endormie avec la file non vide :
+            // Vrai = cible retombée sans agent vivant (endormie ou
+            // interrupted après échec — #507) avec la file non vide :
             // le drain post-spawn a pu manquer la fenêtre.
-            Ok(s.meta_snapshot().state == "asleep" && s.has_queued())
+            Ok(!s.is_alive() && s.resumable_by_send() && s.has_queued())
         }
         .await;
         s.wake_done();
@@ -433,7 +434,10 @@ impl Daemon {
         // wake_pending armé + session retournée endormie + file non
         // vide = missed wakeup à combler par une nouvelle chaîne.
         let needs = matches!(r, Ok(true))
-            || (s.take_wake_pending() && s.meta_snapshot().state == "asleep" && s.has_queued());
+            || (s.take_wake_pending()
+                && !s.is_alive()
+                && s.resumable_by_send()
+                && s.has_queued());
         if needs {
             self.spawn_wake(&s, session);
         }

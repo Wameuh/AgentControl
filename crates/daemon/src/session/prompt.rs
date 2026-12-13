@@ -674,8 +674,10 @@ impl Session {
             // handler et ici : enfiler et le signaler — le caller
             // (serveur) déclenche spawn_wake. Le booléen reste
             // consultatif : `waking` n'est armé que par le réveil
-            // effectif, l'ignorer ne latche rien.
-            if self.resumable_by_send() {
+            // effectif, l'ignorer ne latche rien. Un spawn déjà en
+            // vol n'a PAS besoin d'un second wake : son drain
+            // post-spawn livrera la file — enfilage simple.
+            if self.resumable_by_send() && !self.is_spawning() && !self.is_waking() {
                 self.enqueue_for_wake(text, force);
                 return Ok(true);
             }
@@ -943,9 +945,11 @@ impl Session {
         }
         // Même garde que send_prompt : mort ou spawn en vol → enfiler,
         // le drain post-spawn livrera. Endormie ou relançable entre le
-        // check du handler et ici → enfiler ET signaler le réveil.
+        // check du handler et ici → enfiler ET signaler le réveil —
+        // sauf si un spawn/réveil est déjà en vol (pas de second wake,
+        // le drain post-spawn livrera).
         if !self.accepting_prompts() {
-            if self.resumable_by_send() {
+            if self.resumable_by_send() && !self.is_spawning() && !self.is_waking() {
                 self.enqueue_queued_prompt(queued(), false);
                 return Ok(true);
             }
