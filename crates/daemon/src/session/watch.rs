@@ -317,10 +317,30 @@ impl Session {
         std::mem::take(&mut self.watch.lock().unwrap().respawn_req)
     }
 
-    /// Âge du silence courant en secondes (dernier event agent) —
-    /// revalidation pré-kill du respawn watchdog.
-    pub fn silence_age_secs(&self) -> u64 {
-        self.watch.lock().unwrap().last_event.elapsed().as_secs()
+    /// Le respawn watchdog est-il encore justifié ? Revalidation
+    /// juste avant `kill_for_respawn` : entre la pose de la demande
+    /// et le tick suivant (check_secs), une action utilisateur
+    /// explicite (Kill/Sleep/Resume/Clear) a pu changer l'état —
+    /// la session en « error » au moment de l'échec ne le prouve
+    /// plus (#501 review).
+    ///
+    /// - `from_turn_error` : la session doit être TOUJOURS dans
+    ///   l'erreur produite par le tour tué (kill-ish dans
+    ///   last_error) — tout autre état (dead/asleep/starting/idle)
+    ///   invalide la demande.
+    /// - backstop timer : tour toujours ouvert ET silence frais
+    ///   d'au moins `silence_secs`.
+    pub fn respawn_warranted(&self, silence_secs: u64, from_turn_error: bool) -> bool {
+        let m = self.meta_snapshot();
+        if from_turn_error {
+            return m.state == "error"
+                && m.last_error.as_ref().is_some_and(|le| {
+                    le.message.contains("killed") || le.message.contains("not running")
+                });
+        }
+        (m.state == "working" || m.state == "compacting")
+            && self.watch.lock().unwrap().last_event.elapsed()
+                >= Duration::from_secs(silence_secs.max(30))
     }
 }
 
@@ -577,6 +597,39 @@ mod tests {
             .unwrap()
             .insert("call-1".into(), Instant::now());
         assert!(!s.watchdog_tick(&c), "tool en vol = attente légitime");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// respawn_warranted (#501 review) : le respawn piloté par
+    /// l'erreur de tour n'est plus justifié dès que l'utilisateur a
+    /// agi entre la pose de la demande et le tick (kill/sleep/
+    /// resume changent l'état) ou que last_error n'est plus
+    /// kill-ish ; le chemin timer exige toujours un tour ouvert +
+    /// silence frais.
+    #[tokio::test]
+    async fn respawn_warranted_revalidation() {
+        let (s, dir) = tmp_session("watch-warrant");
+        s.set_state("working");
+        s.hold_error("other", "claude process killed");
+        assert_eq!(s.meta_snapshot().state, "error");
+        assert!(s.respawn_warranted(240, true));
+        // Kill utilisateur entre la pose et le tick → dead.
+        s.set_state("dead");
+        assert!(!s.respawn_warranted(240, true));
+        // … ou une toute autre erreur en place.
+        s.set_state("error");
+        s.hold_error("auth", "bad credentials");
+        assert!(!s.respawn_warranted(240, true));
+        // Chemin timer : working + silence ≥ silence_secs.
+        s.set_state("working");
+        s.watch.lock().unwrap().last_event = Instant::now() - Duration::from_secs(300);
+        assert!(s.respawn_warranted(240, false));
+        s.watch.lock().unwrap().last_event = Instant::now();
+        assert!(!s.respawn_warranted(240, false));
+        // … et un état error ne passe jamais par le chemin timer.
+        s.set_state("error");
+        s.watch.lock().unwrap().last_event = Instant::now() - Duration::from_secs(9999);
+        assert!(!s.respawn_warranted(240, false));
         let _ = std::fs::remove_dir_all(&dir);
     }
 

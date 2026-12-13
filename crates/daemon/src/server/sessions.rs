@@ -862,9 +862,9 @@ impl Daemon {
     /// épisode de silence.
     /// `from_turn_error` = la demande vient du chemin d'erreur du
     /// tour (kill cancel→kill de l'adaptateur déjà soldé) : la
-    /// session est alors en « error », pas « working » — les
-    /// revalidations silence/état du backstop timer ne s'appliquent
-    /// pas, l'échec EST la preuve.
+    /// session est alors en « error » — `respawn_warranted`
+    /// revalide que cet état est TOUJOURS en place (une action
+    /// utilisateur entre la pose et ce tick invalide la demande).
     pub(super) async fn watchdog_respawn(
         self: &Arc<Self>,
         s: &Arc<Session>,
@@ -877,17 +877,12 @@ impl Daemon {
         if s.catalogue_override_active() {
             return;
         }
-        if !from_turn_error {
-            // Revalidation (backstop timer) : une reprise a pu
-            // arriver entre le tick et cette tâche — ne pas tuer un
-            // agent qui parle à nouveau.
-            let st = s.meta_snapshot().state;
-            if st != "working" && st != "compacting" {
-                return;
-            }
-            if s.silence_age_secs() < self.watchdog.silence_secs.max(30) {
-                return;
-            }
+        // Revalidation : entre la pose de la demande et cette
+        // tâche, une action utilisateur explicite (Kill/Sleep/
+        // Resume/Clear) a pu changer l'état — ne pas tuer un agent
+        // qu'il vient de reprendre ou d'endormir (#501 review).
+        if !s.respawn_warranted(self.watchdog.silence_secs, from_turn_error) {
+            return;
         }
         s.emit(EventKind::sys(
             "watchdog_respawn",

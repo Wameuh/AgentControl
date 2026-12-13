@@ -2563,11 +2563,15 @@ pub async fn watchdog(daemon: Arc<Daemon>) {
             // (interrupt ignoré, agent trop wedged pour même
             // répondre) et la demande posée par le chemin d'erreur
             // du tour quand le cancel→kill de l'adaptateur a soldé
-            // le prompt en « process killed » (#501) — cette
-            // dernière saute les revalidations silence/état (la
-            // session est en « error », l'échec est la preuve).
+            // le prompt en « process killed » (#501) — revalidée
+            // dans watchdog_respawn (état error + last_error kill-ish
+            // encore en place, ou silence frais pour le timer).
             let timer = s.watchdog_tick(&cfg);
-            let turn_error = s.take_respawn_request();
+            // respawn_secs = 0 désactive AUSSI le respawn piloté
+            // par l'erreur de tour — la demande est toujours
+            // consommée (pas de résidu pour un réarmement futur)
+            // mais ignorée.
+            let turn_error = s.take_respawn_request() && cfg.respawn_secs > 0;
             if timer || turn_error {
                 let d = Arc::clone(&daemon);
                 let t = Arc::clone(s);
