@@ -900,9 +900,7 @@ async fn compact_default_disabled() {
             .unwrap()
             .iter()
             .filter_map(|e| match &e.kind {
-                EventKind::System { text, .. }
-                    if text.contains("auto compact disabled") =>
-                {
+                EventKind::System { text, .. } if text.contains("auto compact disabled") => {
                     Some(())
                 }
                 _ => None,
