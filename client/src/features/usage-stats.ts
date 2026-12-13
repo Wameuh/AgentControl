@@ -965,13 +965,21 @@ export class StatsPanel {
       ctx.arc(cx, cy, 1.8, 0, Math.PI * 2);
       ctx.fill();
     }
-    // Étiquettes d'axe : ~8 dates max, aux jours pleins.
+    // Étiquettes d'axe : ~8 dates max, espacées d'au moins ~34 px
+    // (un « MM-DD » 9px mesure ~28 px) — sinon elles se chevauchent
+    // quand la fenêtre est dense (30 j sur mobile).
     ctx.font = "9px ui-monospace, SFMono-Regular, monospace";
     ctx.fillStyle = dim;
     ctx.textAlign = "center";
-    const step = Math.max(1, Math.ceil(n / 8));
-    for (let i = 0; i < n; i++) {
-      if (i % step !== 0 && i !== n - 1) continue;
+    const maxTicks = Math.max(2, Math.floor(iw / 36));
+    const step = Math.max(1, Math.ceil(n / maxTicks));
+    const ticks: number[] = [];
+    for (let i = 0; i < n; i += step) ticks.push(i);
+    const lastTick = ticks[ticks.length - 1];
+    // Le dernier jour n'est ajouté que s'il reste assez de place
+    // après le tick précédent.
+    if ((n - 1 - lastTick) * slot >= 30) ticks.push(n - 1);
+    for (const i of ticks) {
       ctx.fillText(days[i].date.slice(5), padL + i * slot + slot / 2, h - 5);
     }
   }

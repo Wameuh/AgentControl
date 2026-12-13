@@ -114,20 +114,21 @@
    3 niveaux (jour / agent / modèle). */
 .stats-table-wrap { overflow-x: auto; margin-top: 10px; }
 .stats-table {
-  width: 100%; min-width: 640px; border-collapse: collapse; font-size: 13px;
+  width: 100%; min-width: 780px; border-collapse: collapse; font-size: 13px;
   table-layout: fixed;
 }
 /* Colgroup : date / répartition / durée / sessions / msgs user /
-   msgs agent / coûts — largeurs déterministes toutes lignes confondues. */
-.stats-table col.c-date { width: 108px; }
-.stats-table col.c-share { width: 115px; }
-.stats-table col.c-num { width: 78px; }
+   msgs agent / coûts — largeurs déterministes toutes lignes confondues.
+   Assez larges pour les plus longs libellés i18n (« UTILISATEUR »,
+   « TIEMPO ACTIVO ») et les identifiants de modèles. */
+.stats-table col.c-date { width: 150px; }
+.stats-table col.c-share { width: 120px; }
+.stats-table col.c-num { width: 100px; }
 .stats-table col.c-costs { width: auto; }
 .stats-table thead th {
-  padding: 4px 8px; text-align: left; font-size: 11px; font-weight: 600;
-  text-transform: uppercase; letter-spacing: .4px; color: var(--dim);
+  padding: 4px 6px; text-align: left; font-size: 11px; font-weight: 600;
+  text-transform: uppercase; letter-spacing: .3px; color: var(--dim);
   border-bottom: 1px solid var(--line-strong);
-  white-space: nowrap;
 }
 .stats-table thead th.num, .stats-table td.num { text-align: right; }
 .stats-table td { padding: 5px 8px; border-bottom: 1px solid var(--line); }
@@ -150,9 +151,16 @@
 .stats-nr { color: var(--dim); }
 .stats-na { color: var(--dim); }
 .stats-agent td { color: var(--ink); }
-.stats-agent-name { padding-left: 28px; font-weight: 500; white-space: nowrap; }
+/* Noms agent/modèle : indentation hiérarchique réduite + troncature
+   ellipsis — en table-layout:fixed le contenu ne peut plus déborder
+   sur la colonne « Répartition ». */
+.stats-agent-name, .stats-model-name {
+  font-weight: 500; white-space: nowrap;
+  overflow: hidden; text-overflow: ellipsis;
+}
+.stats-agent-name { padding-left: 20px; }
 .stats-model td { color: var(--dim); font-size: 12px; }
-.stats-model-name { padding-left: 48px; white-space: nowrap; }
+.stats-model-name { padding-left: 36px; }
 
 /* Mobile : cibles ≥ 44 px sur les contrôles d'en-tête ; les rangées de
    répartition se resserrent (nom + % + durée, le reste tronqué). */
