@@ -2201,3 +2201,44 @@ fn rate_limit_overage_covered_is_warn() {
     assert_eq!(rl_events, 3, "{rl_events}");
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+/// #507 : un envoi sur session interrompue/en erreur est relançable —
+/// il enfile ET signale le wake (Ok(true)) ; pendant un spawn déjà en
+/// vol il enfile seul (Ok(false) — pas de second respawn, le drain
+/// post-spawn livrera) ; « dead » (kill volontaire) n'est jamais
+/// relancé par un envoi.
+#[tokio::test]
+async fn send_resumable_states() {
+    let (s, dir) = tmp_session("send-resumable");
+    s.set_state("interrupted");
+    // Pas de stdin en test → !accepting_prompts : la branche
+    // « pas prêt » de send_prompt est exercée.
+    assert!(s.send_prompt("reprends", false, false).await.unwrap());
+    assert_eq!(
+        s.prompt_queue.lock().unwrap().front().unwrap().text,
+        "reprends"
+    );
+    // Spawn déjà en vol (init/resume/clear) : enfile sans signaler de
+    // second wake — sinon h_send/peer appellerait spawn_wake en double.
+    s.spawning.store(true, std::sync::atomic::Ordering::SeqCst);
+    assert!(!s.send_prompt("encore", false, false).await.unwrap());
+    {
+        let q = s.prompt_queue.lock().unwrap();
+        let texts: Vec<&str> = q.iter().map(|i| i.text.as_str()).collect();
+        assert_eq!(texts, ["reprends", "encore"]);
+    }
+    s.spawning.store(false, std::sync::atomic::Ordering::SeqCst);
+    // Réveil pair déjà en cours : idem, pas de second wake.
+    s.wake_begin();
+    assert!(!s.send_prompt("pair", false, false).await.unwrap());
+    s.wake_done();
+    // dead = kill volontaire : jamais relancé par un envoi.
+    s.set_state("dead");
+    assert!(!s.send_prompt("non", false, false).await.unwrap());
+    {
+        let q = s.prompt_queue.lock().unwrap();
+        let texts: Vec<&str> = q.iter().map(|i| i.text.as_str()).collect();
+        assert_eq!(texts, ["reprends", "encore", "pair", "non"]);
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}

@@ -617,6 +617,7 @@ export const es: Record<Key, string> = {
   sys_session_asleep_override: "Sesión suspendida — aplicando modelo de catálogo…",
   sys_queued_turn_end: "Mensaje en cola — se envía al final del turno",
   sys_queued_compact: "Compactación en curso — mensaje en cola",
+  sys_queued_starting: "Sesión en reanudación — mensaje en cola, se envía cuando esté lista",
   sys_compact_deferred: "Compactación solicitada — en cola para el final del turno",
   sys_queued_rate_limit: "Sesión en error (rate limit) — mensaje en cola, reintento programado",
   sys_steer_sent: "Steer → enviado al turno en curso",

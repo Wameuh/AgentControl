@@ -670,11 +670,14 @@ impl Session {
         // session/prompt écrit maintenant répondrait "Session not found".
         // Le hook post-spawn relance le drain.
         if !self.accepting_prompts() {
-            // Endormie entre le check du handler et ici : enfiler et le
-            // signaler — le caller (serveur) déclenche spawn_wake. Le
-            // booléen reste consultatif : `waking` n'est armé que par le
-            // réveil effectif, l'ignorer ne latche rien.
-            if self.meta_snapshot().state == "asleep" {
+            // Endormie ou relançable par envoi entre le check du
+            // handler et ici : enfiler et le signaler — le caller
+            // (serveur) déclenche spawn_wake. Le booléen reste
+            // consultatif : `waking` n'est armé que par le réveil
+            // effectif, l'ignorer ne latche rien. Un spawn déjà en
+            // vol n'a PAS besoin d'un second wake : son drain
+            // post-spawn livrera la file — enfilage simple.
+            if self.resumable_by_send() && !self.is_spawning() && !self.is_waking() {
                 self.enqueue_for_wake(text, force);
                 return Ok(true);
             }
@@ -941,10 +944,12 @@ impl Session {
             return Ok(false);
         }
         // Même garde que send_prompt : mort ou spawn en vol → enfiler,
-        // le drain post-spawn livrera. Endormie entre le check du
-        // handler et ici → enfiler ET signaler le réveil au caller.
+        // le drain post-spawn livrera. Endormie ou relançable entre le
+        // check du handler et ici → enfiler ET signaler le réveil —
+        // sauf si un spawn/réveil est déjà en vol (pas de second wake,
+        // le drain post-spawn livrera).
         if !self.accepting_prompts() {
-            if self.meta_snapshot().state == "asleep" {
+            if self.resumable_by_send() && !self.is_spawning() && !self.is_waking() {
                 self.enqueue_queued_prompt(queued(), false);
                 return Ok(true);
             }
@@ -1193,6 +1198,17 @@ impl Session {
     /// envoi dans la fenêtre serait livré à un agent en train de mourir).
     pub fn accepting_prompts(&self) -> bool {
         self.is_alive() && !self.is_spawning() && self.meta.lock().unwrap().state != "asleep"
+    }
+
+    /// Session non acceptante mais relançable par un simple envoi :
+    /// endormie, interrompue (daemon reparti) ou en erreur — tout état
+    /// sauf « dead » (kill volontaire : la reprise reste une action
+    /// explicite via resume_session). Un envoi y est enfilé puis
+    /// déclenche le même réveil que pour "asleep" — livré à la fin du
+    /// handshake, qui peut durer ~45 s sur les grosses sessions
+    /// natives (#507). À n'appeler que sous `!accepting_prompts()`.
+    pub fn resumable_by_send(&self) -> bool {
+        self.meta.lock().unwrap().state != "dead"
     }
 
     /// Enfile un prompt pendant un spawn déjà en vol (init, resume,

@@ -615,6 +615,7 @@ export const en = {
   sys_session_asleep_override: "Session suspended — applying catalogue model…",
   sys_queued_turn_end: "Message queued — sent at end of turn",
   sys_queued_compact: "Compact in progress — message queued",
+  sys_queued_starting: "Session resuming — message queued, sent when ready",
   sys_compact_deferred: "Compact requested — queued for end of turn",
   sys_queued_rate_limit: "Session in error (rate limit) — message queued, retry scheduled",
   sys_steer_sent: "Steer → sent to the current turn",

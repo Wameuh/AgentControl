@@ -728,15 +728,25 @@ impl Daemon {
     ) -> Result<Value> {
         let s = self.get_session(&session).await?;
         if !s.accepting_prompts() {
-            if s.meta_snapshot().state != "asleep" && !s.is_waking() && !s.is_spawning() {
+            // Non relançable (dead = kill volontaire) et pas déjà en
+            // train de se réveiller : refus explicite. Tout autre état
+            // non acceptant (asleep, interrupted, error…) enfile puis
+            // déclenche le réveil — l'utilisateur peut écrire pendant
+            // le session/load, qui peut durer ~45 s (#507).
+            if !s.resumable_by_send() && !s.is_waking() && !s.is_spawning() {
                 anyhow::bail!("agent not running — resume_session first");
             }
-            // Session endormie, réveil en cours, ou spawn en vol
+            // Session relançable, réveil en cours, ou spawn en vol
             // (init/resume//clear) : le prompt s'enfile sans drain —
             // le spawn en cours livrera la file à son succès
             // (user_message journalisé à la livraison).
             if s.is_spawning() && !s.is_waking() && s.meta_snapshot().state != "asleep" {
                 s.enqueue_for_spawn(&text, force);
+                s.emit(EventKind::sys(
+                    "queued_starting",
+                    serde_json::json!({}),
+                    "agent resuming — message queued, delivered when ready",
+                ));
             } else {
                 // Endormie ou réveil en vol : enfiler puis
                 // déclencher le réveil — spawn_wake dédoublonne
@@ -841,11 +851,14 @@ impl Daemon {
                 }
             }
             // Missed wakeup : un envoi dedoublonné pendant le réveil a
-            // armé wake_pending ; si la session est retournée endormie
-            // avec une file non vide, enchaîner un réveil (le flag est
-            // libre — chaque chaîne consomme pending une fois, donc un
-            // échec persistant ne boucle pas sans nouvel envoi).
-            if t.take_wake_pending() && t.meta_snapshot().state == "asleep" && t.has_queued() {
+            // armé wake_pending ; si la session est retombée sans
+            // agent vivant (asleep, ou interrupted/error après un
+            // respawn en échec — #507) avec une file non vide, enchaîner
+            // un réveil (le flag est libre — chaque chaîne consomme
+            // pending une fois, donc un échec persistant ne boucle pas
+            // sans nouvel envoi ; un agent vivant drainera la file
+            // lui-même, is_alive l'exclut).
+            if t.take_wake_pending() && !t.is_alive() && t.resumable_by_send() && t.has_queued() {
                 d.spawn_wake(&t, &sid);
             }
         });
