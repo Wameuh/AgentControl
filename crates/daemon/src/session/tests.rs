@@ -1,15 +1,26 @@
 use super::*;
 use std::path::Path;
 
-/// CompactSrc de test : défauts globaux, aucun override agent.
+/// CompactSrc de test : auto-compact armé, aucun override agent —
+/// les tests du mécanisme optent explicitement pour `enabled`
+/// (#504 : le défaut global `CompactCfg::default()` est OFF).
 pub(super) fn test_compact_src() -> CompactSrc {
     CompactSrc {
-        global: crate::server::CompactCfg::default(),
+        global: crate::server::CompactCfg {
+            enabled: true,
+            ..crate::server::CompactCfg::default()
+        },
         by_agent: Default::default(),
     }
 }
 
 pub(super) fn tmp_session(tag: &str) -> (Arc<Session>, PathBuf) {
+    tmp_session_src(tag, &test_compact_src())
+}
+
+/// `tmp_session` avec une source de politique explicite — pour les
+/// tests qui vérifient le DÉFAUT (`CompactCfg::default()` = off).
+pub(super) fn tmp_session_src(tag: &str, src: &CompactSrc) -> (Arc<Session>, PathBuf) {
     let dir = std::env::temp_dir().join(format!("ac-dedup-test-{}-{}", std::process::id(), tag));
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(&dir).unwrap();
@@ -50,7 +61,7 @@ pub(super) fn tmp_session(tag: &str) -> (Arc<Session>, PathBuf) {
     )
     .unwrap();
     (
-        Session::open(dir.clone(), &test_compact_src(), CapsRegistry::in_memory()).unwrap(),
+        Session::open(dir.clone(), src, CapsRegistry::in_memory()).unwrap(),
         dir,
     )
 }
@@ -777,7 +788,7 @@ async fn compact_timeout_override() {
 #[tokio::test]
 async fn compact_session_override() {
     let (s, dir) = tmp_session("compact-cfg");
-    assert!(s.compact_policy().enabled); // défaut global
+    assert!(s.compact_policy().enabled); // hérité : src de test armée
     s.set_config_option("ac.compact_enabled", "off")
         .await
         .unwrap();
@@ -860,6 +871,55 @@ async fn compact_setcfg_hot() {
         .await
         .unwrap();
     s.handle_session_update(&usage(95_500)).await;
+    assert_eq!(
+        s.prompt_queue.lock().unwrap().front().unwrap().text,
+        "/compact"
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Défaut #504 : `CompactCfg::default()` a `enabled = false` — une
+/// session sans aucun override ne se fait JAMAIS compacter
+/// automatiquement ; le franchissement du seuil émet le sysline
+/// « zone à risque » une fois (#423) et l'utilisateur garde la main.
+/// L'opt-in explicite (`ac.compact_enabled=on`, `[compact] enabled =
+/// true`, override agent) réarme le déclencheur.
+#[tokio::test]
+async fn compact_default_disabled() {
+    let src = CompactSrc {
+        global: crate::server::CompactCfg::default(),
+        by_agent: Default::default(),
+    };
+    let (s, dir) = tmp_session_src("compact-def-off", &src);
+    assert!(!s.compact_policy().enabled);
+    let usage = |used: u64| serde_json::json!({"update": {"sessionUpdate": "usage_update", "used": used, "size": 100_000}});
+    let sys_count = || -> usize {
+        Journal::open(&dir)
+            .unwrap()
+            .read_page(&dir, None, 200)
+            .unwrap()
+            .iter()
+            .filter_map(|e| match &e.kind {
+                EventKind::System { text, .. }
+                    if text.contains("auto compact disabled") =>
+                {
+                    Some(())
+                }
+                _ => None,
+            })
+            .count()
+    };
+    // Franchissement à 95 % : rien en file, un seul avertissement.
+    s.handle_session_update(&usage(95_000)).await;
+    assert!(s.prompt_queue.lock().unwrap().is_empty());
+    assert_eq!(sys_count(), 1);
+    s.handle_session_update(&usage(96_000)).await;
+    assert_eq!(sys_count(), 1);
+    // Opt-in session → le prochain update au-dessus enrôle /compact.
+    s.set_config_option("ac.compact_enabled", "on")
+        .await
+        .unwrap();
+    s.handle_session_update(&usage(97_000)).await;
     assert_eq!(
         s.prompt_queue.lock().unwrap().front().unwrap().text,
         "/compact"
