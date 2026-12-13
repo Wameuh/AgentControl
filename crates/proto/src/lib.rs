@@ -907,17 +907,6 @@ pub const CLIENT_PROTO_CATALOGS: u32 = 2;
 /// le plafond legacy s'applique aux clients sans proto).
 pub const CLIENT_PROTO_COMPONENTS: u32 = 3;
 
-/// Niveau 5 : en plus des niveaux 1-4, `list_agents` ne porte plus
-/// `caps` par entrée — les capacités détaillées d'un profil
-/// (modes/models/config_options moissonnés, quasi statiques mais à la
-/// taille explosive : le catalogue modèles a fait passer la frame
-/// unique au-delà du cap, #505) sont servies par `agent_caps` à la
-/// demande, un profil par appel. En dessous, le démon garde `caps`
-/// dans list_agents ; pour proto ≥ FRAME_CAP la frame trop grosse est
-/// dégradée en retirant `caps` (saisie libre côté client — la création
-/// de session reste possible) plutôt que de renvoyer une erreur sèche.
-pub const CLIENT_PROTO_AGENT_CAPS: u32 = 5;
-
 /// Niveau 4 : en plus des niveaux 1-3, les RPC « gros catalogues »
 /// sont bornés par construction (#465 — frames > MAX_FRAME_BYTES) :
 /// - `component_info` externalise les jeux de choix trop gros en
@@ -937,6 +926,18 @@ pub const CLIENT_PROTO_AGENT_CAPS: u32 = 5;
 /// En dessous, le démon garde les formes proto-3 (listes complètes —
 /// le plafond legacy couvre les clients sans proto).
 pub const CLIENT_PROTO_COMPONENTS_LITE: u32 = 4;
+
+/// Niveau 5 : en plus des niveaux 1-4, `list_agents` ne porte plus
+/// `caps` par entrée — les capacités détaillées d'un profil
+/// (modes/models/config_options moissonnés, quasi statiques mais à la
+/// taille explosive : le catalogue modèles a fait passer la frame
+/// unique au-delà du cap, #505) sont servies par `agent_caps` à la
+/// demande, un profil par appel, borné par dégradations successives
+/// (`caps_bounded`). En dessous, le démon garde `caps` dans
+/// list_agents ; pour proto ≥ FRAME_CAP la frame trop grosse est
+/// dégradée en retirant `caps` (saisie libre côté client — la création
+/// de session reste possible) plutôt que de renvoyer une erreur sèche.
+pub const CLIENT_PROTO_AGENT_CAPS: u32 = 5;
 
 /// Identité non sensible du client, transportée dans l'enveloppe
 /// `Request.client` : kind (`desktop`/`android`/`web`/`acctl`/…),

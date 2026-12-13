@@ -25,11 +25,18 @@ export async function listAgentOpts(conn?: string): Promise<AgentOpt[]> {
   return Promise.all(
     list.map(async (a) => {
       try {
-        const d = await call<{ caps?: AgentCaps | null }>("agent_caps", {
+        const d = await call<{
+          caps?: AgentCaps | null;
+          caps_bounded?: boolean;
+        }>("agent_caps", {
           agent: a.id,
           ...params,
         });
-        return { ...a, caps: d?.caps ?? undefined };
+        return {
+          ...a,
+          caps: d?.caps ?? undefined,
+          caps_bounded: d?.caps_bounded || undefined,
+        };
       } catch {
         // agent_caps indisponible ou profil disparu entre les deux
         // appels : saisie libre, pas de blocage du dialogue.

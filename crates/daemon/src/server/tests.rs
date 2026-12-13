@@ -2099,3 +2099,79 @@ async fn list_agents_caps_split_and_degrade() {
         .expect("serve_conn task")
         .unwrap();
 }
+
+/// #505 revue : un SEUL `caps` peut dépasser le cap (catalogue
+/// modèles + descriptions longues) — `agent_caps` borne à la source
+/// par dégradations successives et marque `caps_bounded`, jamais
+/// d'erreur « response too large » sur la RPC unitaire.
+#[tokio::test]
+#[allow(unused_assignments)] // le compteur `next_id` déborde après le dernier appel!
+async fn agent_caps_bounded_single_profile() {
+    let d = daemon_test("agentcapsbig").await;
+    std::fs::write(
+        d.root.join("config.toml"),
+        "[agents.big]\nname = \"Big\"\ncommand = [\"sh\"]\n",
+    )
+    .unwrap();
+    d.reload_agent_profiles().await;
+    // ~800 Kio pour UN profil : descriptions de 500 car. × 1500
+    // modèles — très au-delà du budget même après retrait des
+    // descriptions, pour exercer le dépilement des catalogues.
+    d.caps.set(
+        "big",
+        proto::AgentCaps {
+            updated_at: "2026-12-13T00:00:00Z".into(),
+            models: (0..1500)
+                .map(|i| proto::ConfigOpt {
+                    value: format!("model-{i}-{}", "x".repeat(30)),
+                    name: format!("Model {i}"),
+                    description: "d".repeat(500),
+                })
+                .collect(),
+            ..Default::default()
+        },
+    );
+
+    let (client, server) = tokio::io::duplex(4 * 1024 * 1024);
+    let mut serve = {
+        let d = Arc::clone(&d);
+        tokio::spawn(async move {
+            d.serve_conn(server, "unix#ac505big", None, super::conn_meta())
+                .await
+        })
+    };
+    let (rd, mut wr) = tokio::io::split(client);
+    let mut rd = BufReader::new(rd);
+    let mut next_id = 1u64;
+    macro_rules! call {
+        ($body:expr) => {{
+            let id = next_id;
+            next_id += 1;
+            rpc_call(&mut rd, &mut wr, &mut serve, id, $body).await
+        }};
+    }
+
+    let (len, p) = call!(r#""req":"agent_caps","agent":"big""#);
+    assert_eq!(p["ok"], true, "{p}");
+    assert!(
+        len <= proto::MAX_FRAME_BYTES + 64,
+        "agent_caps = {len} o dépasse le cap"
+    );
+    assert_eq!(p["result"]["caps_bounded"], true, "{p}");
+    let models = p["result"]["caps"]["models"]
+        .as_array()
+        .expect("models doit rester un tableau");
+    // Préfixe préservé (on dépile en queue), descriptions retirées,
+    // valeurs intactes — jamais de troncature d'id.
+    assert!(!models.is_empty() && models.len() < 1500, "{}", models.len());
+    assert!(models[0]["value"].as_str().unwrap().starts_with("model-0-"));
+    assert!(models[0].get("description").is_none(), "{:?}", models[0]);
+
+    drop(wr);
+    drop(rd);
+    tokio::time::timeout(std::time::Duration::from_secs(5), serve)
+        .await
+        .expect("serve_conn stuck")
+        .expect("serve_conn task")
+        .unwrap();
+}

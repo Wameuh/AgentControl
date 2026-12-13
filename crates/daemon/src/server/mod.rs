@@ -164,10 +164,13 @@ const LEGACY_FRAME_BYTES: usize = WRITE_QUEUE_BYTES;
 //   catalogues élagués ou pagination curseur (#421/#429) ;
 // - `component_query`/`component_logs`/`daemon_log_tail`/`get_blob` :
 //   tranches octets/curseur (#415/#302) ;
-// - `list_agents`/`usage_stats`/`backlog_metrics`/`review_queue*`/
-//   `orchestrator_config`/`daemon_status`/`forge_list` : structures
-//   bornées par construction (profs/agrégats/fenêtres fixes — pas de
-//   liste utilisateur non bornée) ;
+// - `list_agents` : `caps` par profil sorti de la liste (proto ≥
+//   AGENT_CAPS → `agent_caps` par profil, borné par dégradations
+//   `caps_bounded` ; proto ≥ FRAME_CAP < AGENT_CAPS → caps retirés si
+//   la frame déborde — #505) ; `usage_stats`/`backlog_metrics`/
+//   `review_queue*`/`orchestrator_config`/`daemon_status`/
+//   `forge_list` : structures bornées par construction (profs/
+//   agrégats/fenêtres fixes — pas de liste utilisateur non bornée) ;
 // - `search_events` : matches bornés en octets + curseur (#429) ;
 // - `read_file`/`list_dir`/`find_files`/`download_path` : chunks
 //   bornés / listing borné (#415).

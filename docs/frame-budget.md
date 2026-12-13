@@ -66,7 +66,7 @@ course de taupe #302/#367/#415/#421/#429.
 | `list_dir`, `find_files` | ~44 Kio sérialisés + `truncated` (#415) |
 | `delete_path`, `create_path`, `watch_dir`, `unwatch_dir` | Accusés courts |
 | `list_agents` | `caps` par profil sorti de la liste : absent proto ≥ 5 (`agent_caps` à la demande) ; pour proto ≥ FRAME_CAP < 5, conservé si la frame tient sous ~60 Kio sinon retiré (saisie libre — plus d'erreur sèche, #505) ; legacy complet (plafond 8 Mio) |
-| `agent_caps` | `{agent, caps}` d'UN profil — borné par construction à un seul catalogue (#505) ; un caps unique > cap resterait couvert par le cap générique (filet) |
+| `agent_caps` | `{agent, caps}` d'UN profil borné par dégradations successives (#505 revue) : descriptions retirées → entrées des plus gros tableaux `modes`/`models`/`config_options` dépilées → `fit_json_budget` en dernier recours, `caps` null au plancher — marqueur `caps_bounded`, jamais de frame > cap |
 | `model_costs` | Paginé `offset`/`limit` + budget ~44 Kio/page (proto ≥ 3) ; forme legacy complète sinon (plafond 8 Mio) (#429) |
 | `model_catalog` | Paginé `offset`/`limit` → `next_offset`/`total`, budget ~44 Kio/page mesuré en octets sérialisés (proto ≥ 4, #465) ; entrée unique > budget → value/label tronqués ; forme legacy complète sinon (plafond 8 Mio) |
 | `refresh_agent_caps`, `install_agent_adapter`, `update_daemon`, `rollback_daemon`, `token_rotate`, `daemon_status`, `daemon_log_tail`, `forge_list`, `pr_sync`, `pr_track`, `pr_untrack` | Accusés/statuts courts (log_tail cappé 24 Kio) |

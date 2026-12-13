@@ -345,7 +345,7 @@ impl Daemon {
             .await
             .ok_or_else(|| anyhow::anyhow!("unknown agent: {agent}"))?;
         let caps = self.caps.get(&agent);
-        Ok(json!({ "agent": agent, "caps": caps }))
+        Ok(bound_agent_caps(json!({ "agent": agent, "caps": caps })))
     }
 
     /// `ModelCosts` : {"models": {<id>: {label, detail}}} — map vide
@@ -528,6 +528,92 @@ impl Daemon {
         }
         Ok(json!({ "models": models }))
     }
+}
+
+/// Retire récursivement les clés `description` — texte d'affichage
+/// seul, le plus volumineux d'un `AgentCaps` (catalogue modèles).
+fn strip_caps_descriptions(v: &mut Value) {
+    match v {
+        Value::Object(o) => {
+            o.remove("description");
+            for x in o.values_mut() {
+                strip_caps_descriptions(x);
+            }
+        }
+        Value::Array(a) => {
+            for x in a.iter_mut() {
+                strip_caps_descriptions(x);
+            }
+        }
+        _ => {}
+    }
+}
+
+/// Borne OCTETS de la réponse `agent_caps` (#505 revue) : `caps` est
+/// variable et non borné à la source — un seul profil (catalogue
+/// modèles + descriptions longues) peut dépasser le cap de frame et
+/// reproduire la panne #505 sur la RPC unitaire. Dégradation explicite
+/// en retraits successifs, marqueur `caps_bounded` : descriptions
+/// (affichage seul) → entrées des plus gros tableaux
+/// modes/models/config_options (les `value`/ids restent intacts) →
+/// `fit_json_budget` en dernier recours ; `caps` null si même le
+/// plancher déborde — une frame rejetée par le cap serait pire qu'un
+/// caps dégradé signalé.
+fn bound_agent_caps(mut resp: Value) -> Value {
+    const BUDGET: usize = 60 * 1024;
+    let fits = |v: &Value| {
+        serde_json::to_string(v)
+            .map(|s| s.len() <= BUDGET)
+            .unwrap_or(false)
+    };
+    if fits(&resp) {
+        return resp;
+    }
+    resp["caps_bounded"] = json!(true);
+    if let Some(caps) = resp.get_mut("caps") {
+        if caps.is_object() {
+            strip_caps_descriptions(caps);
+        }
+    }
+    if fits(&resp) {
+        return resp;
+    }
+    // Retraits successifs : on dépile l'entrée de queue du plus gros
+    // des trois catalogues tant que la frame déborde.
+    loop {
+        let biggest = resp
+            .get("caps")
+            .and_then(|c| {
+                ["modes", "models", "config_options"]
+                    .iter()
+                    .filter_map(|k| {
+                        c.get(*k)
+                            .and_then(Value::as_array)
+                            .map(|a| (*k, a.len()))
+                    })
+                    .filter(|(_, n)| *n > 0)
+                    .max_by_key(|(_, n)| *n)
+            })
+            .map(|(k, _)| k);
+        let Some(key) = biggest else { break };
+        if let Some(a) = resp
+            .get_mut("caps")
+            .and_then(|c| c.get_mut(key))
+            .and_then(Value::as_array_mut)
+        {
+            a.pop();
+        }
+        if fits(&resp) {
+            return resp;
+        }
+    }
+    // Dernier recours : troncature de chaînes par budgets décroissants
+    // (peut rogner des valeurs — niveau plancher), caps null sinon.
+    let fitted = resp
+        .get("caps")
+        .and_then(|c| crate::jsonutil::fit_json_budget(c, BUDGET, &[]));
+    resp["caps"] = fitted.unwrap_or(Value::Null);
+    resp
 }
 
 /// `argv[0]` des commandes candidates d'un profil, dans l'ordre
