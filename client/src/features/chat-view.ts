@@ -161,10 +161,17 @@ export class ChatView {
   private opening = false;
   private unseenBelow = 0;
   private convLoadingEl: HTMLElement | null = null;
-  /** Indicateur « historique en cours » sous une queue préfetchée —
-   *  distinct de la gemme plein écran : la queue est déjà rendue, la
-   *  fenêtre d'historique se complète en arrière-plan (#419). */
+  /** Indicateur « chargement de l'historique… » — un seul élément
+   *  repositionné : en BAS du fil pendant le remplissage de fenêtre à
+   *  l'ouverture derrière une queue préfetchée (#419), en TÊTE du fil
+   *  pendant la pagination scroll-up (#503). Sans .ev : hors comptage
+   *  rendu/trim, et jamais confondu avec un event par les requêtes
+   *  « premier .ev » (minRendered…). */
   private histLoadingEl: HTMLElement | null = null;
+  /** Marqueur « début de l'historique » en tête du fil — posé quand la
+   *  tête du journal est atteinte (plus rien à paginer, #503). Vit dans
+   *  le fragment stashé comme le reste du contenu, retiré par clearConv. */
+  private histEndEl: HTMLElement | null = null;
   /** Hôtes en cours d'auto-connexion (écran vide "connexion à…"). */
   private connectingHosts: string[] = [];
   /** Callback stable pour ensureCosts — dédupliqué côté modelcosts. */
@@ -273,19 +280,87 @@ export class ChatView {
     }
   }
 
-  /** Ligne « chargement de l'historique… » visible tant qu'une fenêtre
-   *  d'historique se complète derrière une queue déjà rendue. */
-  private showHistLoading(v: boolean) {
+  /** Élément « chargement de l'historique… » — créé à la demande,
+   *  repositionné par showHistLoading (bas) / showTopHistLoading (tête). */
+  private histLoading(): HTMLElement {
     if (!this.histLoadingEl) {
       this.histLoadingEl = document.createElement("div");
-      this.histLoadingEl.className = "ev sysline hist-loading";
+      this.histLoadingEl.className = "sysline hist-loading";
       this.histLoadingEl.innerHTML = `${icon("loader")} ${esc(t("history_loading"))}`;
     }
+    return this.histLoadingEl;
+  }
+
+  /** Ligne « chargement de l'historique… » en BAS du fil, visible tant
+   *  qu'une fenêtre d'historique se complète derrière une queue déjà
+   *  rendue (prefetch #419). */
+  private showHistLoading(v: boolean) {
+    // appendChild repositionne aussi un élément connecté ailleurs (ex.
+    // tête du fil) — la garantie « en bas » ne dépend pas de l'état.
+    if (v) this.eventsEl.appendChild(this.histLoading());
+    else this.histLoadingEl?.remove();
+  }
+
+  /** Vrai si `el` est entièrement au-dessus du scrollport — même test
+   *  que dropRendered : la compensation ne s'applique qu'alors. */
+  private aboveViewport(el: Element) {
+    return el.getBoundingClientRect().bottom < this.eventsEl.getBoundingClientRect().top;
+  }
+
+  /** Même indicateur en TÊTE du fil — là où la pagination scroll-up fait
+   *  apparaître le contenu et où se trouve le regard (#503). PAS de
+   *  compensation à l'insertion dans le cas courant : la sentinelle
+   *  n'est visible qu'en tout début de scrollport, donc compenser
+   *  pousserait l'indicateur hors du viewport — le léger décalage vers
+   *  le bas EST le feedback. On ne compense que s'il était déjà au-dessus
+   *  du viewport ; symétriquement au retrait. */
+  private showTopHistLoading(v: boolean) {
+    const el = this.histLoading();
     if (v) {
-      if (!this.histLoadingEl.isConnected) this.eventsEl.appendChild(this.histLoadingEl);
+      if (el.isConnected && el.previousElementSibling === this.sentinel) return;
+      const sh = this.eventsEl.scrollHeight;
+      this.eventsEl.insertBefore(el, this.sentinel.nextSibling);
+      if (this.aboveViewport(el)) {
+        this.eventsEl.scrollTop += this.eventsEl.scrollHeight - sh;
+      }
     } else {
-      this.histLoadingEl.remove();
+      if (!el.isConnected) return;
+      const above = this.aboveViewport(el);
+      const sh = this.eventsEl.scrollHeight;
+      el.remove();
+      if (above) this.eventsEl.scrollTop -= sh - this.eventsEl.scrollHeight;
     }
+  }
+
+  /** Marqueur « début de l'historique » en tête du fil : l'utilisateur
+   *  qui remonte sait qu'il n'y a plus rien à charger (#503). Posé une
+   *  fois ; compensation seulement s'il atterrit au-dessus du viewport
+   *  (scroll lointain) — visible en tête sinon. */
+  private showHistEnd() {
+    // Le marqueur vit dans le fragment stashé : après une restauration il
+    // peut être dans le DOM sans que histEndEl le référence (singleton
+    // écrasé par une autre conversation) — le DOM fait foi.
+    const existing =
+      this.histEndEl?.isConnected
+        ? this.histEndEl
+        : this.eventsEl.querySelector<HTMLElement>(".sysline.hist-end");
+    if (existing || !this.eventsEl.querySelector(".ev")) {
+      if (existing) this.histEndEl = existing;
+      return;
+    }
+    const d = document.createElement("div");
+    d.className = "sysline hist-end";
+    d.innerHTML = `${icon("dot")} ${esc(t("history_end"))}`;
+    const anchor =
+      Array.from(this.eventsEl.children).find(
+        (n) => n !== this.sentinel && n !== this.histLoadingEl,
+      ) ?? null;
+    const sh = this.eventsEl.scrollHeight;
+    this.eventsEl.insertBefore(d, anchor);
+    if (this.aboveViewport(d)) {
+      this.eventsEl.scrollTop += this.eventsEl.scrollHeight - sh;
+    }
+    this.histEndEl = d;
   }
 
   /** Échec de chargement sans cache : message centré + bouton Réessayer. */
@@ -775,8 +850,9 @@ export class ChatView {
         this.scrollBottom();
       } else {
         let chunks: AcEvent[][] = [];
+        let histHead = false;
         try {
-          ({ chunks } = await this.historyChunks(id, connHint));
+          ({ chunks, head: histHead } = await this.historyChunks(id, connHint));
         } catch (e) {
           // Transitoire → silence : la page vide rabat afterSeq sur la
           // fenêtre de fin et le subscribe rejoue le trou.
@@ -795,6 +871,12 @@ export class ChatView {
         afterSeq = head.length
           ? head[head.length - 1].seq
           : Math.max(0, info.last_seq - REPLAY_WINDOW);
+        // Tête du journal déjà dans la fenêtre initiale : la pagination
+        // scroll-up n'a plus rien à chercher — marqueur de début (#503).
+        if (histHead) {
+          this.hasMoreHistory = false;
+          this.showHistEnd();
+        }
         this.scrollBottom();
       }
     }
@@ -1864,10 +1946,16 @@ export class ChatView {
       return;
     }
     const oldHeight = this.eventsEl.scrollHeight;
-    // Ancre fixe = #empty-state (décor, toujours en position 1 entre la
-    // sentinelle et le 1er .ev) : insérer avant elle à chaque tour
-    // préserve l'ordre croissant de la page (children[1] bougerait).
-    const anchor = this.eventsEl.children[1] ?? null;
+    // Ancre fixe = premier enfant « contenu » après la sentinelle (aujourd'hui
+    // #empty-state, décor toujours en position 1 entre la sentinelle et le
+    // 1er .ev) : insérer avant elle à chaque tour préserve l'ordre croissant
+    // de la page. Les indicateurs de tête (#503 — chargement, début
+    // d'historique) sont exclus : ce ne sont pas du contenu, et l'un
+    // deviendrait sinon l'ancre et ne cesserait de couler.
+    const anchor =
+      Array.from(this.eventsEl.children).find(
+        (n) => n !== this.sentinel && n !== this.histLoadingEl && n !== this.histEndEl,
+      ) ?? null;
     const pageCalls: string[] = [];
     // Le run de syslines replié de la vue live ne doit pas absorber les
     // events de la page (seqs plus anciennes, insérés en tête) — on le
@@ -2228,11 +2316,13 @@ export class ChatView {
       if (ls !== this.loadSeq) return;
       this.loadingPage = false;
       this.showHistLoading(false);
-      // La sentinelle est restée visible pendant le remplissage
-      // (scroll-up anticipé) — ou le fill est devenu périmé au profit
-      // d'une autre session : reprendre la pagination là où elle
-      // s'était arrêtée sur le flag loadingPage.
-      if (this.hasMoreHistory && this.sentinelVisible()) void this.loadOlderPages();
+      // Tête du journal atteinte pendant le remplissage → marqueur de
+      // début, plus rien à paginer. Sinon la sentinelle restée visible
+      // (scroll-up anticipé) — ou le fill périmé au profit d'une autre
+      // session : reprendre la pagination là où elle s'était arrêtée
+      // sur le flag loadingPage.
+      if (!this.hasMoreHistory) this.showHistEnd();
+      else if (this.sentinelVisible()) void this.loadOlderPages();
     }
   }
 
@@ -2249,6 +2339,10 @@ export class ChatView {
     const js = this.jumpSeq;
     const ls = ++this.loadSeq;
     this.loadingPage = true;
+    // Indicateur en tête du fil pendant toute la rafale de pages —
+    // chaque aller-retour events peut prendre un moment (surtout via
+    // tunnel) et le scroll-up était totalement muet (#503).
+    this.showTopHistLoading(true);
     try {
       while (this.hasMoreHistory && this.sentinelVisible()) {
         const prevMin = this.minRendered;
@@ -2274,7 +2368,14 @@ export class ChatView {
     } catch (e) {
       bgErr("events", e, app.current?.conn ?? "");
     } finally {
-      if (ls === this.loadSeq) this.loadingPage = false;
+      if (ls === this.loadSeq) {
+        this.loadingPage = false;
+        this.showTopHistLoading(false);
+        // Tête du journal atteinte → le marqueur de début remplace
+        // l'indicateur : l'utilisateur sait qu'il n'y a plus rien à
+        // charger plutôt que de douter d'un scroll muet.
+        if (!this.hasMoreHistory) this.showHistEnd();
+      }
     }
   }
 
