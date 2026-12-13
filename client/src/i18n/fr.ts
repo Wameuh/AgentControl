@@ -579,6 +579,8 @@ export const fr: Record<Key, string> = {
   sys_watchdog_silence: "Watchdog : tour ouvert sans événement depuis {d}",
   sys_watchdog_silence_tools: "Watchdog : tour ouvert sans événement depuis {d} — {tools} appel(s) outil en cours, attente normale",
   sys_watchdog_nudge: "Watchdog : silence prolongé — envoi de « continue your task »",
+  sys_watchdog_escalate: "Watchdog : {d} de silence sans rien en cours — interruption du tour",
+  sys_watchdog_stuck: "Watchdog : toujours silencieux après {d} — action manuelle nécessaire",
   sys_turn_no_output: "Tour terminé sans sortie (stopReason : {reason})",
   sys_turn_ended: "Tour terminé : {reason}",
   sys_promoted_steer: "Message en file promu en injection par vous",

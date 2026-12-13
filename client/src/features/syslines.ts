@@ -102,6 +102,10 @@ export function sysLineText(ev: AcEvent): string {
         ? T("sys_watchdog_silence_tools", { d, tools: fmt(num(p, "tools")) })
         : T("sys_watchdog_silence", { d });
     }
+    case "watchdog_escalate":
+      return T("sys_watchdog_escalate", { d: fmtDur(num(p, "secs")) });
+    case "watchdog_stuck":
+      return T("sys_watchdog_stuck", { d: fmtDur(num(p, "secs")) });
     case "compact_agent": {
       const k = COMPACT_OUTCOME[str(p, "outcome")] ?? "sys_compact_agent_done";
       return T(k);
@@ -330,6 +334,12 @@ const NOTABLE = new Set([
   "steer_refused",
   "steer_requeued",
   "queue_cancelled",
+  // Watchdog « tour silencieux » : visible + actionnable (bouton
+  // Interrompre sur la sysline) — un silence prolongé ne doit plus
+  // passer inaperçu dans le run replié (#501).
+  "watchdog_silence",
+  "watchdog_escalate",
+  "watchdog_stuck",
 ]);
 
 /** Vrai si l'event est une sysline technique à replier dans le run. */

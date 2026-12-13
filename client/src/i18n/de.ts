@@ -582,6 +582,8 @@ export const de: Record<Key, string> = {
   sys_watchdog_silence: "Watchdog: offener Durchlauf ohne Events seit {d}",
   sys_watchdog_silence_tools: "Watchdog: offener Durchlauf ohne Events seit {d} — {tools} Tool-Aufruf/Aufrufe laufen, normales Warten",
   sys_watchdog_nudge: "Watchdog: anhaltendes Schweigen — « continue your task » wird gesendet",
+  sys_watchdog_escalate: "Watchdog: {d} Schweigen ohne laufende Vorgänge — Durchlauf wird unterbrochen",
+  sys_watchdog_stuck: "Watchdog: nach {d} weiterhin still — manuelles Eingreifen nötig",
   sys_turn_no_output: "Durchlauf ohne Ausgabe beendet (stopReason: {reason})",
   sys_turn_ended: "Durchlauf beendet: {reason}",
   sys_promoted_steer: "Wartende Nachricht von dir zum Steer befördert",

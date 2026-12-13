@@ -1435,6 +1435,18 @@ pub struct WatchdogCfg {
     /// injecté).
     #[serde(default = "dtrue")]
     pub nudge: bool,
+    /// Escalade automatique : `session/cancel` envoyé à l'agent après
+    /// `escalate_secs` de silence SANS aucun tool call en vol ni
+    /// permission/question en attente — un tour « working » sans
+    /// attente légitime est très probablement wedged (stream coupée,
+    /// process muet) et sans ça la session reste bloquée des heures
+    /// (cas #501). L'adaptateur applique ensuite sa propre mécanique
+    /// cancel→kill→resume ; la file est préservée. `0` = désactivé.
+    /// Défaut 600 s (> silence_secs : le warn/nudge a le temps de
+    /// tirer d'abord, l'escalade n'intervient que sur silence
+    /// vraiment prolongé).
+    #[serde(default = "d600")]
+    pub escalate_secs: u64,
     /// Période de la boucle de surveillance, en secondes (défaut 20,
     /// min 5 côté boucle).
     #[serde(default = "d20u64")]
@@ -1454,6 +1466,7 @@ impl Default for WatchdogCfg {
             enabled: true,
             silence_secs: 240,
             nudge: true,
+            escalate_secs: 600,
             check_secs: 20,
         }
     }

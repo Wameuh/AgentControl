@@ -1937,7 +1937,7 @@ impl Session {
                     ti.remove(call_id.as_str());
                 }
                 _ => {
-                    ti.insert(call_id.clone());
+                    ti.insert(call_id.clone(), std::time::Instant::now());
                 }
             }
         }

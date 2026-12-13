@@ -11,7 +11,7 @@
 use super::Shared;
 use acp_core::RpcError;
 use serde_json::{json, Value};
-use std::collections::VecDeque;
+use std::collections::{HashMap, VecDeque};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 use tokio::sync::oneshot;
@@ -43,6 +43,11 @@ pub struct Timings {
     /// cette grâce (hook lui-même wedged) on laisse le fallback
     /// tirer plutôt que de recréer un hang éternel.
     pub stop_hook_grace: Duration,
+    /// Plafond « outil en vol » pour le silence watchdog : un
+    /// tool_use jamais suivi de tool_result (wedge entre émission
+    /// et exécution) est évincé au-delà — sinon un orphelin
+    /// masquerait le silence à vie (#501). 1 h par défaut.
+    pub tool_inflight_max: Duration,
 }
 
 impl Timings {
@@ -61,6 +66,7 @@ impl Timings {
             cancel_grace: ms("ACPD_CANCEL_GRACE_MS", 30_000),
             watchdog_tick: ms("ACPD_WATCHDOG_TICK_MS", 10_000),
             stop_hook_grace: ms("ACPD_STOP_HOOK_GRACE_MS", 120_000),
+            tool_inflight_max: ms("ACPD_TOOL_INFLIGHT_MAX_MS", 3_600_000),
         }
     }
 }
@@ -122,6 +128,16 @@ pub struct PromptQueue {
     /// du plus ancien hook en vol (borne stop_hook_grace).
     pub(crate) stop_hooks: u32,
     pub(crate) stop_hook_since: Option<Instant>,
+    /// Outils en vol : `tool_use` vus (assistant, toute chaîne) sans
+    /// `tool_result` correspondant (user). Un long outil (build de
+    /// plusieurs minutes, bash lent) ne produit RIEN sur stdout
+    /// pendant son exécution — ce silence est légitime, pas un
+    /// figeage de génération : le watchdog ne doit émettre AUCUNE
+    /// notice tant que l'ensemble n'est pas vide (#501). L'instant
+    /// d'entrée borne l'attente : au-delà de
+    /// `Timings::tool_inflight_max` l'entrée est évincée (tool_use
+    /// orphelin = wedge entre émission et exécution).
+    pub(crate) tools_in_flight: HashMap<String, Instant>,
 }
 
 // ---------------------------------------------------------------------------
@@ -386,10 +402,23 @@ async fn watchdog_tick(shared: &Shared) {
         return;
     }
     // Silence stdout avec prompt en vol ? (permission ou control en
-    // attente = attente LÉGITIME côté claude — pas de diagnostic.)
-    let (waiting, silent_for, last_notice) = {
-        let q = shared.prompts.lock().unwrap();
+    // attente = attente LÉGITIME côté claude — pas de diagnostic ;
+    // outil en vol = long tool call, silence attendu — idem, #501.)
+    let (waiting, silent_for, last_notice, tools) = {
+        let mut q = shared.prompts.lock().unwrap();
         let waiting = !q.waiters.is_empty() || !q.pending_ends.is_empty();
+        if !waiting {
+            // Ménage : des tool_use orphelins (tour avorté sans
+            // tool_result) ne doivent pas masquer un futur silence.
+            q.tools_in_flight.clear();
+        } else {
+            // Plafond d'attente : un tool_use jamais suivi de son
+            // tool_result (wedge entre émission et exécution) est
+            // évincé — sinon l'entrée orpheline masquerait le
+            // silence à vie (#501).
+            let max = shared.timings.tool_inflight_max;
+            q.tools_in_flight.retain(|_, since| since.elapsed() < max);
+        }
         let blocked = !shared.perm_cancel.lock().unwrap().is_empty()
             || !shared.ctrl_pending.lock().unwrap().is_empty();
         let last = *shared.last_activity.lock().unwrap();
@@ -397,10 +426,13 @@ async fn watchdog_tick(shared: &Shared) {
             waiting && !blocked,
             now.duration_since(last),
             q.silence_notice_at,
+            q.tools_in_flight.len(),
         )
     };
-    if !waiting {
-        shared.prompts.lock().unwrap().silence_notice_at = None;
+    if !waiting || tools > 0 {
+        if !waiting {
+            shared.prompts.lock().unwrap().silence_notice_at = None;
+        }
         return;
     }
     let warn = shared.timings.silence_warn;
@@ -416,7 +448,7 @@ async fn watchdog_tick(shared: &Shared) {
         shared.update(json!({
             "sessionUpdate": "notice",
             "message": format!(
-                "claude silent for {}s with a prompt in flight — possible hang; send session/cancel to interrupt",
+                "claude silent for {}s with a prompt in flight and no tool running — possible hang; interrupt the session to recover",
                 silent_for.as_secs()
             ),
         }));
