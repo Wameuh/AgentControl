@@ -137,6 +137,10 @@ export class AgentCapsDialog {
       if (a.available === false)
         badges.push(`<span class="badge warn">${esc(t("agent_missing"))}</span>`);
       if (a.via) badges.push(`<span class="badge">${esc(a.via)}</span>`);
+      // agent_caps a dû dégrader pour tenir le cap de frame (#505) :
+      // l'inventaire affiché est un préfixe, pas le catalogue complet.
+      if (a.caps_bounded)
+        badges.push(`<span class="badge warn">${esc(t("caps_bounded"))}</span>`);
       // Santé auth sondée par le démon (item #402) : badge « auth
       // expirée » avant que le prochain prompt ne meure en error:auth.
       // Compat (#480) : list_agents rapporte le wipe en additif —

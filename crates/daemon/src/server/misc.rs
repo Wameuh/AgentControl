@@ -383,11 +383,14 @@ impl Daemon {
     /// sérialisé par `probe_lock`, réservé à une action explicite.
     pub(super) async fn h_refresh_agent_caps(self: &Arc<Self>, agent: String) -> Result<Value> {
         let (caps, touched) = self.probe_agent_caps(&agent).await?;
-        Ok(json!({
+        // Même borne qu'agent_caps (#505 revue) : `caps` est aussi
+        // non borné ici — un profil géant produirait la même frame
+        // > cap, et le client raterait son reload() sur l'erreur.
+        Ok(bound_agent_caps(json!({
             "agent": agent,
             "caps": caps,
             "sessions": touched,
-        }))
+        })))
     }
 
     /// Sonde les capacités d'un profil et les applique : spawn jetable
@@ -601,7 +604,13 @@ fn bound_agent_caps(mut resp: Value) -> Value {
             .and_then(|c| c.get_mut(key))
             .and_then(Value::as_array_mut)
         {
-            a.pop();
+            // Par paquets (~1/16 du catalogue) : chaque itération
+            // re-sérialise la réponse — une entrée à la fois serait
+            // quadratique sur un caps géant (#505 revue).
+            let batch = (a.len() / 16).max(1);
+            for _ in 0..batch.min(a.len()) {
+                a.pop();
+            }
         }
         if fits(&resp) {
             return resp;

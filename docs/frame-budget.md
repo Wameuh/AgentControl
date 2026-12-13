@@ -69,7 +69,8 @@ course de taupe #302/#367/#415/#421/#429.
 | `agent_caps` | `{agent, caps}` d'UN profil borné par dégradations successives (#505 revue) : descriptions retirées → entrées des plus gros tableaux `modes`/`models`/`config_options` dépilées → `fit_json_budget` en dernier recours, `caps` null au plancher — marqueur `caps_bounded`, jamais de frame > cap |
 | `model_costs` | Paginé `offset`/`limit` + budget ~44 Kio/page (proto ≥ 3) ; forme legacy complète sinon (plafond 8 Mio) (#429) |
 | `model_catalog` | Paginé `offset`/`limit` → `next_offset`/`total`, budget ~44 Kio/page mesuré en octets sérialisés (proto ≥ 4, #465) ; entrée unique > budget → value/label tronqués ; forme legacy complète sinon (plafond 8 Mio) |
-| `refresh_agent_caps`, `install_agent_adapter`, `update_daemon`, `rollback_daemon`, `token_rotate`, `daemon_status`, `daemon_log_tail`, `forge_list`, `pr_sync`, `pr_track`, `pr_untrack` | Accusés/statuts courts (log_tail cappé 24 Kio) |
+| `refresh_agent_caps` | `{agent, caps, sessions}` — même borne `bound_agent_caps` qu'`agent_caps` (caps non borné à la source, #505 revue) : `caps_bounded` si dégradé |
+| `install_agent_adapter`, `update_daemon`, `rollback_daemon`, `token_rotate`, `daemon_status`, `daemon_log_tail`, `forge_list`, `pr_sync`, `pr_track`, `pr_untrack` | Accusés/statuts courts (log_tail cappé 24 Kio) |
 | `pr_list` | Garde proto-aware : erreur « use pr_list_page » (#429) |
 | `pr_list_page` | Page bornée en octets (#367) |
 | `list_components` | Items allégés sans `spec` (`has_params`/`queries`) proto ≥ 3 — plus de params_schema dans la liste (#429) |

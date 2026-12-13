@@ -457,7 +457,8 @@ pub struct ConfigOption {
 /// (handshake session/new|load → `modes`/`models`/`configOptions`,
 /// notifications `config_option_update`, ou probe `refresh_agent_caps`).
 /// Alimente le dialogue « nouvelle session » (selects par agent via
-/// `list_agents`) et la ré-application aux sessions du profil après un
+/// `agent_caps` — `caps` retiré de `list_agents` proto ≥ 5, #505) et
+/// la ré-application aux sessions du profil après un
 /// refresh. Tous les champs sont additifs — absent/vide = l'agent n'a
 /// rien annoncé (le client retombe sur la saisie libre).
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]

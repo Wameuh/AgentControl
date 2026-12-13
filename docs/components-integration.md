@@ -539,7 +539,7 @@ mode    = "agent"   # empty = global `mode`
   (`ParamSpec.group`): Worker team / Planning & plan reviews / PR
   reviews / General. `worker_pool` renders as an editable table —
   profile dropdown + slots + model/effort/mode inputs whose datalists
-  come from that row's profile caps (`list_agents`), plus a live
+  come from that row's profile caps (`agent_caps`), plus a live
   « N slots · max M active » total.
 
 ---
