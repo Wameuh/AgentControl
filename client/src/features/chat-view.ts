@@ -301,30 +301,53 @@ export class ChatView {
     else this.histLoadingEl?.remove();
   }
 
+  /** Vrai si `el` est entièrement au-dessus du scrollport — même test
+   *  que dropRendered : la compensation ne s'applique qu'alors. */
+  private aboveViewport(el: Element) {
+    return el.getBoundingClientRect().bottom < this.eventsEl.getBoundingClientRect().top;
+  }
+
   /** Même indicateur en TÊTE du fil — là où la pagination scroll-up fait
-   *  apparaître le contenu et où se trouve le regard (#503). La hauteur
-   *  ajoutée/retirée en haut est compensée (scrollTop) pour ne pas
-   *  sauter la vue, comme prependEvents. */
+   *  apparaître le contenu et où se trouve le regard (#503). PAS de
+   *  compensation à l'insertion dans le cas courant : la sentinelle
+   *  n'est visible qu'en tout début de scrollport, donc compenser
+   *  pousserait l'indicateur hors du viewport — le léger décalage vers
+   *  le bas EST le feedback. On ne compense que s'il était déjà au-dessus
+   *  du viewport ; symétriquement au retrait. */
   private showTopHistLoading(v: boolean) {
     const el = this.histLoading();
     if (v) {
       if (el.isConnected && el.previousElementSibling === this.sentinel) return;
       const sh = this.eventsEl.scrollHeight;
       this.eventsEl.insertBefore(el, this.sentinel.nextSibling);
-      this.eventsEl.scrollTop += this.eventsEl.scrollHeight - sh;
+      if (this.aboveViewport(el)) {
+        this.eventsEl.scrollTop += this.eventsEl.scrollHeight - sh;
+      }
     } else {
       if (!el.isConnected) return;
+      const above = this.aboveViewport(el);
       const sh = this.eventsEl.scrollHeight;
       el.remove();
-      this.eventsEl.scrollTop -= sh - this.eventsEl.scrollHeight;
+      if (above) this.eventsEl.scrollTop -= sh - this.eventsEl.scrollHeight;
     }
   }
 
   /** Marqueur « début de l'historique » en tête du fil : l'utilisateur
    *  qui remonte sait qu'il n'y a plus rien à charger (#503). Posé une
-   *  fois (garde isConnected), compensé comme les insertions de tête. */
+   *  fois ; compensation seulement s'il atterrit au-dessus du viewport
+   *  (scroll lointain) — visible en tête sinon. */
   private showHistEnd() {
-    if (this.histEndEl?.isConnected || !this.eventsEl.querySelector(".ev")) return;
+    // Le marqueur vit dans le fragment stashé : après une restauration il
+    // peut être dans le DOM sans que histEndEl le référence (singleton
+    // écrasé par une autre conversation) — le DOM fait foi.
+    const existing =
+      this.histEndEl?.isConnected
+        ? this.histEndEl
+        : this.eventsEl.querySelector<HTMLElement>(".sysline.hist-end");
+    if (existing || !this.eventsEl.querySelector(".ev")) {
+      if (existing) this.histEndEl = existing;
+      return;
+    }
     const d = document.createElement("div");
     d.className = "sysline hist-end";
     d.innerHTML = `${icon("dot")} ${esc(t("history_end"))}`;
@@ -334,7 +357,9 @@ export class ChatView {
       ) ?? null;
     const sh = this.eventsEl.scrollHeight;
     this.eventsEl.insertBefore(d, anchor);
-    this.eventsEl.scrollTop += this.eventsEl.scrollHeight - sh;
+    if (this.aboveViewport(d)) {
+      this.eventsEl.scrollTop += this.eventsEl.scrollHeight - sh;
+    }
     this.histEndEl = d;
   }
 
