@@ -858,11 +858,7 @@ impl Daemon {
             // pending une fois, donc un échec persistant ne boucle pas
             // sans nouvel envoi ; un agent vivant drainera la file
             // lui-même, is_alive l'exclut).
-            if t.take_wake_pending()
-                && !t.is_alive()
-                && t.resumable_by_send()
-                && t.has_queued()
-            {
+            if t.take_wake_pending() && !t.is_alive() && t.resumable_by_send() && t.has_queued() {
                 d.spawn_wake(&t, &sid);
             }
         });

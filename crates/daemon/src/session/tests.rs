@@ -2220,16 +2220,14 @@ async fn send_resumable_states() {
     );
     // Spawn déjà en vol (init/resume/clear) : enfile sans signaler de
     // second wake — sinon h_send/peer appellerait spawn_wake en double.
-    s.spawning
-        .store(true, std::sync::atomic::Ordering::SeqCst);
+    s.spawning.store(true, std::sync::atomic::Ordering::SeqCst);
     assert!(!s.send_prompt("encore", false, false).await.unwrap());
     {
         let q = s.prompt_queue.lock().unwrap();
         let texts: Vec<&str> = q.iter().map(|i| i.text.as_str()).collect();
         assert_eq!(texts, ["reprends", "encore"]);
     }
-    s.spawning
-        .store(false, std::sync::atomic::Ordering::SeqCst);
+    s.spawning.store(false, std::sync::atomic::Ordering::SeqCst);
     // Réveil pair déjà en cours : idem, pas de second wake.
     s.wake_begin();
     assert!(!s.send_prompt("pair", false, false).await.unwrap());

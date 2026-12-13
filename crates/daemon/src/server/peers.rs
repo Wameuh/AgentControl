@@ -434,10 +434,7 @@ impl Daemon {
         // wake_pending armé + session retournée endormie + file non
         // vide = missed wakeup à combler par une nouvelle chaîne.
         let needs = matches!(r, Ok(true))
-            || (s.take_wake_pending()
-                && !s.is_alive()
-                && s.resumable_by_send()
-                && s.has_queued());
+            || (s.take_wake_pending() && !s.is_alive() && s.resumable_by_send() && s.has_queued());
         if needs {
             self.spawn_wake(&s, session);
         }
