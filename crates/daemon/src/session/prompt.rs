@@ -1411,6 +1411,21 @@ impl Session {
             match self.run_turn(&prompt_text).await {
                 TurnOutcome::Ok | TurnOutcome::Cancelled => {}
                 TurnOutcome::Failed { kind, msg } => {
+                    // Kill attendu : le watchdog a envoyé
+                    // session/cancel et l'adaptateur a traduit
+                    // l'absence de réponse en kill du process wedged
+                    // (« process killed » / « not running ») — le tour
+                    // est mort, la session est à recycler à contexte
+                    // préservé (watchdog_respawn via la boucle
+                    // watchdog), pas à retenir en erreur (#501). Un
+                    // autre kind d'échec n'est pas concerné.
+                    {
+                        let mut w = self.watch.lock().unwrap();
+                        if w.cancel_sent && (msg.contains("killed") || msg.contains("not running"))
+                        {
+                            w.respawn_req = true;
+                        }
+                    }
                     if armed && self.take_compact_hold() {
                         // /compact refusé ou inconnu côté agent : aucune
                         // compaction ne tourne — désarmer plutôt que
@@ -1677,6 +1692,10 @@ impl Session {
                         // Succès : la trace d'erreur d'un éventuel retry
                         // rate_limit s'efface (no-op sinon).
                         self.clear_last_error();
+                        // Tour soldé : un cancel watchdog éventuel a
+                        // été honoré — son marque ne doit pas faire
+                        // respawner un échec ultérieur sans rapport.
+                        self.watch.lock().unwrap().cancel_sent = false;
                         // Aucune sortie pendant le tour : un RPC annexe
                         // en plein vol (session/rename) pouvait avorter
                         // la réponse sans bruit — end_turn propre et

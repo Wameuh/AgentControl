@@ -2559,11 +2559,20 @@ pub async fn watchdog(daemon: Arc<Daemon>) {
         }
         let sessions: Vec<Arc<Session>> = daemon.sessions.read().await.values().cloned().collect();
         for s in &sessions {
-            if s.watchdog_tick(&cfg) {
+            // Deux sources de respawn : le backstop timer du tick
+            // (interrupt ignoré, agent trop wedged pour même
+            // répondre) et la demande posée par le chemin d'erreur
+            // du tour quand le cancel→kill de l'adaptateur a soldé
+            // le prompt en « process killed » (#501) — cette
+            // dernière saute les revalidations silence/état (la
+            // session est en « error », l'échec est la preuve).
+            let timer = s.watchdog_tick(&cfg);
+            let turn_error = s.take_respawn_request();
+            if timer || turn_error {
                 let d = Arc::clone(&daemon);
                 let t = Arc::clone(s);
                 tokio::spawn(async move {
-                    d.watchdog_respawn(&t).await;
+                    d.watchdog_respawn(&t, turn_error).await;
                 });
             }
         }

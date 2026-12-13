@@ -142,6 +142,13 @@ impl Session {
         // d'un ancien cycle — le watchdog ne doit pas lire une
         // attente fantôme.
         self.tool_inflight.lock().unwrap().clear();
+        // Idem pour les marques watchdog : un cancel/respawn d'un
+        // cycle mort ne doit pas armer le suivant (#501).
+        {
+            let mut w = self.watch.lock().unwrap();
+            w.cancel_sent = false;
+            w.respawn_req = false;
+        }
         // Fenêtre "pas encore prêt" : stdin posé tôt mais session/load pas
         // terminé — drain_queue/envois directs doivent rester en file.
         self.spawning.store(true, Ordering::SeqCst);

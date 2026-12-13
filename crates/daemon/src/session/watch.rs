@@ -44,6 +44,18 @@ pub(super) struct TurnWatch {
     /// Respawn backstop déjà demandé pour l'épisode (kill +
     /// session/load à contexte préservé — watchdog_respawn).
     pub(super) respawned: bool,
+    /// `session/cancel` watchdog écrit vers l'agent et pas encore
+    /// soldé — volonTAIREMENT épargné par note_agent_event : la
+    /// réponse d'erreur du kill cancel→kill de l'adaptateur est une
+    /// ligne agent comme une autre, et si elle remettait ce flag à
+    /// zéro le respawn piloté par l'échec (« claude process
+    /// killed ») ne partirait jamais (#501 review). Soldé sur fin
+    /// de tour Ok ou nouveau spawn.
+    pub(super) cancel_sent: bool,
+    /// Demande de respawn posée par le chemin d'erreur du tour
+    /// (kill attendu après cancel watchdog) — consommée par la
+    /// boucle watchdog via take_respawn_request.
+    pub(super) respawn_req: bool,
 }
 
 impl TurnWatch {
@@ -55,6 +67,8 @@ impl TurnWatch {
             escalated: None,
             stuck: false,
             respawned: false,
+            cancel_sent: false,
+            respawn_req: false,
         }
     }
 }
@@ -134,10 +148,12 @@ impl Session {
         // Plafond d'attente « outil en vol » : un tool_use jamais
         // suivi de son résultat (wedge entre émission et exécution)
         // ne doit pas masquer le silence à vie — au-delà, l'entrée
-        // est évincée et le watchdog normal reprend. 6× escalate
-        // (défaut 1 h) ou 15× silence quand l'escalade est off.
+        // est évincée et le watchdog normal reprend. Plancher 1 h
+        // (les builds légitimes sont longs ; un escalate_secs bas
+        // ne doit pas l'écourter — #501 review), 15× silence quand
+        // l'escalade est off.
         let tool_cap = Duration::from_secs(if cfg.escalate_secs > 0 {
-            cfg.escalate_secs.saturating_mul(6)
+            cfg.escalate_secs.saturating_mul(6).max(3_600)
         } else {
             cfg.silence_secs.saturating_mul(15)
         });
@@ -277,12 +293,34 @@ impl Session {
     /// l'agent à contexte préservé — la file reprend.
     pub(super) fn interrupt_agent(&self) -> anyhow::Result<()> {
         match self.meta_snapshot().native_session_id {
-            Some(sid) => self.write_line(&crate::acp::notification(
-                "session/cancel",
-                crate::acp::session_cancel_params(&sid),
-            )),
+            Some(sid) => {
+                self.write_line(&crate::acp::notification(
+                    "session/cancel",
+                    crate::acp::session_cancel_params(&sid),
+                ))?;
+                // L'adaptateur peut traduire ce cancel en kill du
+                // process wedged : l'échec « process killed » du
+                // tour en vol déclenchera alors le respawn
+                // (respawn_req — prompt.rs), indépendamment du
+                // backstop timer `respawn_secs`.
+                self.watch.lock().unwrap().cancel_sent = true;
+                Ok(())
+            }
             None => Err(anyhow::anyhow!("no native session id")),
         }
+    }
+
+    /// Vrai si le chemin d'erreur d'un tour a demandé un respawn
+    /// watchdog (kill attendu après cancel auto) — consommé par la
+    /// boucle watchdog qui appelle `watchdog_respawn`.
+    pub fn take_respawn_request(&self) -> bool {
+        std::mem::take(&mut self.watch.lock().unwrap().respawn_req)
+    }
+
+    /// Âge du silence courant en secondes (dernier event agent) —
+    /// revalidation pré-kill du respawn watchdog.
+    pub fn silence_age_secs(&self) -> u64 {
+        self.watch.lock().unwrap().last_event.elapsed().as_secs()
     }
 }
 
@@ -422,6 +460,11 @@ mod tests {
         let line = rx.try_recv().expect("session/cancel written");
         let v: serde_json::Value = serde_json::from_str(&line.line).unwrap();
         assert_eq!(v["method"], "session/cancel");
+        // Le cancel arme la marque « kill attendu » : l'échec
+        // « process killed » du tour en vol demandera le respawn
+        // (et survivra à la ligne d'erreur, contrairement aux flags
+        // d'épisode — voir TurnWatch::cancel_sent).
+        assert!(s.watch.lock().unwrap().cancel_sent);
         // Second passage : pas de second cancel (une escalade/épisode).
         s.watchdog_tick(&c);
         assert!(rx.try_recv().is_err());
@@ -534,6 +577,19 @@ mod tests {
             .unwrap()
             .insert("call-1".into(), Instant::now());
         assert!(!s.watchdog_tick(&c), "tool en vol = attente légitime");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// take_respawn_request : la demande posée par le chemin
+    /// d'erreur du tour est consommée une fois par la boucle
+    /// watchdog.
+    #[test]
+    fn respawn_request_taken_once() {
+        let (s, dir) = tmp_session("watch-req");
+        assert!(!s.take_respawn_request());
+        s.watch.lock().unwrap().respawn_req = true;
+        assert!(s.take_respawn_request());
+        assert!(!s.take_respawn_request());
         let _ = std::fs::remove_dir_all(&dir);
     }
 

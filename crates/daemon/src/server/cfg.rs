@@ -1451,11 +1451,14 @@ pub struct WatchdogCfg {
     /// APRÈS le `session/cancel` automatique → kill + respawn de
     /// l'agent à contexte préservé (session/load → --resume côté
     /// adaptateur) : le process wedged est recyclé et la file
-    /// reprend. `0` = désactivé — l'alerte `watchdog_stuck` reste
-    /// alors le seul signal. Sans objet si `escalate_secs = 0`
-    /// (jamais d'escalade → jamais de respawn). Défaut 120 s
-    /// (> cancel_grace adaptateur ~30 s : laisse le
-    /// cancel→kill→erreur se produire avant de recycler).
+    /// reprend. Couvre le cas où l'adaptateur est trop wedged pour
+    /// même appliquer son cancel→kill ; quand le kill a lieu, le
+    /// respawn part plus tôt, piloté par l'échec « process killed »
+    /// du tour (prompt.rs → respawn_req). `0` = désactivé —
+    /// l'alerte `watchdog_stuck` reste alors le seul signal. Sans
+    /// objet si `escalate_secs = 0` (jamais d'escalade → jamais de
+    /// respawn). Défaut 120 s (> cancel_grace adaptateur ~30 s :
+    /// laisse le cancel→kill→erreur se produire avant de recycler).
     #[serde(default = "d120")]
     pub respawn_secs: u64,
     /// Période de la boucle de surveillance, en secondes (défaut 20,

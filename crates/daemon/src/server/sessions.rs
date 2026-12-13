@@ -860,13 +860,34 @@ impl Daemon {
     /// compaction reprennent là où le wedge les a laissées. Déclenché
     /// par la boucle watchdog (watch.rs) au plus une fois par
     /// épisode de silence.
-    pub(super) async fn watchdog_respawn(self: &Arc<Self>, s: &Arc<Session>) {
+    /// `from_turn_error` = la demande vient du chemin d'erreur du
+    /// tour (kill cancel→kill de l'adaptateur déjà soldé) : la
+    /// session est alors en « error », pas « working » — les
+    /// revalidations silence/état du backstop timer ne s'appliquent
+    /// pas, l'échec EST la preuve.
+    pub(super) async fn watchdog_respawn(
+        self: &Arc<Self>,
+        s: &Arc<Session>,
+        from_turn_error: bool,
+    ) {
         let sid = s.meta_snapshot().id;
         // Override catalogue en vol : un spawn ACP concurrent
         // violerait le side-channel — le prochain tick ne redemande
         // pas (flag consommé), l'alerte stuck reste le signal.
         if s.catalogue_override_active() {
             return;
+        }
+        if !from_turn_error {
+            // Revalidation (backstop timer) : une reprise a pu
+            // arriver entre le tick et cette tâche — ne pas tuer un
+            // agent qui parle à nouveau.
+            let st = s.meta_snapshot().state;
+            if st != "working" && st != "compacting" {
+                return;
+            }
+            if s.silence_age_secs() < self.watchdog.silence_secs.max(30) {
+                return;
+            }
         }
         s.emit(EventKind::sys(
             "watchdog_respawn",
