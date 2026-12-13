@@ -26,17 +26,23 @@ const DOT_ROLE: Record<string, string> = {
 
 interface LastError {
   kind?: string;
+  retry_at?: number | null;
 }
 
-/** Clé effective de l'indicateur : `error` + `kind=rate_limit` (backoff,
- *  reprise auto — pas une panne) et `asleep` (endormie, réveillable — pas
- *  morte) basculent sur la teinte `wait` ; `waiting_input` passe au
- *  rôle chromatique `attention` (bleu — demande d'input utilisateur,
- *  sémantique différente du wait passif) et `error`+`kind=quota` reste
- *  en `inference` (forfait épuisé — bloqué jusqu'à action humaine,
- *  pas une attente qui se résout seule). */
+/** Clé effective de l'indicateur : `error` avec reprise automatique
+ *  programmée — `kind=rate_limit` (backoff) ou tout kind porteur d'un
+ *  `retry_at` (other transitoire borné, #502) — et `asleep`
+ *  (endormie, réveillable — pas morte) basculent sur la teinte `wait` ;
+ *  `waiting_input` passe au rôle chromatique `attention` (bleu —
+ *  demande d'input utilisateur, sémantique différente du wait passif)
+ *  et `error`+`kind=quota` / `other` sans retry reste en `inference`
+ *  (bloqué jusqu'à action humaine, pas une attente qui se résout
+ *  seule). */
 function dotKey(state: string, lastError?: LastError | null): string {
-  if (state === "error" && lastError?.kind === "rate_limit") return "wait";
+  if (
+    state === "error" &&
+    (lastError?.kind === "rate_limit" || lastError?.retry_at != null)
+  ) return "wait";
   if (state === "asleep" || state === "wait-asleep") return "wait";
   return state;
 }

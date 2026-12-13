@@ -1057,10 +1057,12 @@ impl Session {
 
     /// Pose la retenue d'erreur + état « error » + trace persistée —
     /// appelé par le drain après un tour en échec, juste avant de
-    /// breaker en conservant `busy`. `retry` = backoff `rate_limit` :
-    /// à l'échéance le hold tombe et le drain relance UN tour, qui
-    /// ré-armera si l'échec persiste. None = jamais de retry
-    /// automatique (model/auth/other).
+    /// breaker en conservant `busy`. Reprise automatique : `rate_limit`
+    /// (backoff borné, échéance provider quand annoncée) et `other`
+    /// transitoire (TRANSIENT_MAX_RETRIES tentatives) — à l'échéance
+    /// le hold tombe et le drain relance UN tour, qui ré-armera si
+    /// l'échec persiste. model/auth/quota et `other` non transitoire :
+    /// jamais de retry sans action explicite.
     pub(super) fn hold_error(&self, kind: &str, msg: &str) {
         // Un `quota` texte peut être reclassé `rate_limit` à
         // l'installation du hold : le snapshot limited a pu arriver
@@ -1102,11 +1104,33 @@ impl Session {
         let count = if in_window {
             prev_rl.map(|le| le.count).unwrap_or(1)
         } else {
+            // Série `other` : seules les erreurs transitoires (dont le
+            // hold portait un retry_at) alimentent le budget borné —
+            // un « other » permanent ne doit ni le consommer ni le
+            // voir remis à zéro par une panne transitoire isolée.
+            let same_series = match (&prev, kind) {
+                (Some(le), "other") => le.kind == "other" && le.retry_at.is_some(),
+                (Some(le), k) => le.kind == k,
+                _ => false,
+            };
             match &prev {
-                Some(le) if le.kind == kind => le.count + 1,
+                Some(le) if same_series => le.count + 1,
                 _ => 1,
             }
         };
+        // `other` transitoire (provider/transport sans diagnostic —
+        // « ended its turn without output », coupure…) : même mécanique
+        // de reprise que rate_limit (timer + retry_at + drain) mais
+        // bornée à TRANSIENT_MAX_RETRIES — au-delà la retenue devient
+        // définitive. Le prompt fautif est re-enfilé pour que la
+        // reprise rejoue réellement un tour (comme la conversion
+        // quota → rate_limit ci-dessus).
+        let transient_retry = kind == "other"
+            && prompt::transient_failure(msg)
+            && count <= prompt::TRANSIENT_MAX_RETRIES;
+        if transient_retry {
+            self.requeue_failed_prompt();
+        }
         // Échéance : annonce fraîche > fenêtre précédente (recalage sur
         // le reset connu, pas de double) > backoff exponentiel.
         let fresh = announced;
@@ -1143,11 +1167,22 @@ impl Session {
             } else {
                 prompt::backoff_for(count)
             };
+            // `other` transitoire : jitter déterministe (5-15 s) pour
+            // désynchroniser les sessions qui butent toutes sur la
+            // même panne provider passagère.
+            let d = if transient_retry {
+                d + std::time::Duration::from_secs(prompt::reset_jitter(msg, count))
+            } else {
+                d
+            };
             (d, Some(now_unix + d.as_secs() as i64))
         };
-        // retry_at n'a de sens que pour rate_limit — les autres kinds
-        // n'ont jamais de retry automatique.
-        let retry_at = (kind == "rate_limit").then_some(retry_at).flatten();
+        // retry_at n'a de sens que pour les kinds à reprise automatique
+        // (rate_limit, other transitoire borné) — les autres n'en ont
+        // jamais.
+        let retry_at = (kind == "rate_limit" || transient_retry)
+            .then_some(retry_at)
+            .flatten();
         self.set_last_error(kind, msg, count, retry_at);
         let mut h = self.error_hold.lock().unwrap();
         if let Some(old) = h.take() {
@@ -1155,7 +1190,7 @@ impl Session {
                 t.abort();
             }
         }
-        let timer = (kind == "rate_limit").then(|| {
+        let timer = (kind == "rate_limit" || transient_retry).then(|| {
             let me = self.me.clone();
             tokio::spawn(async move {
                 tokio::time::sleep(delay).await;
@@ -1179,30 +1214,49 @@ impl Session {
             return;
         }
         self.set_state("error");
-        let (code, text) = match kind {
-            "rate_limit" => (
-                "err_rate_limit",
-                format!("session in error: rate limit — auto retry scheduled ({msg})"),
-            ),
-            "quota" => (
-                "err_quota",
+        let (code, text) = if transient_retry {
+            (
+                "err_transient",
                 format!(
-                    "session in error: quota exhausted — no auto retry \
-                     (plan/profile change or forced send to unblock) ({msg})"
+                    "session in error: transient failure — auto retry \
+                     {count}/{max} scheduled ({msg})",
+                    max = prompt::TRANSIENT_MAX_RETRIES,
                 ),
-            ),
-            _ => (
-                "err_other",
-                format!(
-                    "session in error: {kind} — no auto retry (forced send, set_model or resume to unblock) ({msg})"
+            )
+        } else {
+            match kind {
+                "rate_limit" => (
+                    "err_rate_limit",
+                    format!("session in error: rate limit — auto retry scheduled ({msg})"),
                 ),
-            ),
+                "quota" => (
+                    "err_quota",
+                    format!(
+                        "session in error: quota exhausted — no auto retry \
+                         (plan/profile change or forced send to unblock) ({msg})"
+                    ),
+                ),
+                _ => (
+                    "err_other",
+                    format!(
+                        "session in error: {kind} — no auto retry (forced send, set_model or resume to unblock) ({msg})"
+                    ),
+                ),
+            }
         };
-        self.emit(EventKind::sys(
-            code,
-            serde_json::json!({ "kind": kind, "msg": msg }),
-            text,
-        ));
+        // `retry_at` est exposé au client : la pastille live reflète la
+        // méta (kind=other + retry programmé = « wait », pas « error »)
+        // sans attendre le prochain session_info. count/max ne sont
+        // pertinents que pour la reprise transitoire bornée.
+        let params = if transient_retry {
+            serde_json::json!({
+                "kind": kind, "msg": msg, "count": count,
+                "max": prompt::TRANSIENT_MAX_RETRIES, "retry_at": retry_at,
+            })
+        } else {
+            serde_json::json!({ "kind": kind, "msg": msg, "retry_at": retry_at })
+        };
+        self.emit(EventKind::sys(code, params, text));
     }
 
     /// Enregistre l'échec dans meta.last_error — `count` et `retry_at`

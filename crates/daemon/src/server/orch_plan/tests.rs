@@ -233,14 +233,14 @@ fn reviewer_choice_reuse_ou_spawn() {
     // Mappé + vivant (idle/asleep/working/waiting_input) → Reuse.
     for st in ["idle", "asleep", "working", "waiting_input"] {
         assert_eq!(
-            reviewer_choice(Some(&sid), Some(st), None, true, true),
+            reviewer_choice(Some(&sid), Some(st), None, false, true, true),
             ReviewerChoice::Reuse(sid.clone()),
             "state={st}"
         );
     }
     // Mappé mais mort / absent des sessions / sans meta → Spawn.
     assert_eq!(
-        reviewer_choice(Some(&sid), Some("dead"), None, true, true),
+        reviewer_choice(Some(&sid), Some("dead"), None, false, true, true),
         ReviewerChoice::Spawn
     );
     // « error » rate_limit : backoff en cours → Wait (on attend la
@@ -250,32 +250,51 @@ fn reviewer_choice_reuse_ou_spawn() {
     // profil reste la sortie). Autre « error » = en panne —
     // réveiller ne sert à rien, session neuve.
     assert_eq!(
-        reviewer_choice(Some(&sid), Some("error"), Some("rate_limit"), true, true),
+        reviewer_choice(
+            Some(&sid),
+            Some("error"),
+            Some("rate_limit"),
+            false,
+            true,
+            true
+        ),
         ReviewerChoice::Wait
     );
     assert_eq!(
-        reviewer_choice(Some(&sid), Some("error"), Some("quota"), true, true),
+        reviewer_choice(Some(&sid), Some("error"), Some("quota"), false, true, true),
         ReviewerChoice::Wait
     );
     assert_eq!(
-        reviewer_choice(Some(&sid), Some("error"), Some("auth"), true, true),
+        reviewer_choice(Some(&sid), Some("error"), Some("auth"), false, true, true),
         ReviewerChoice::Spawn
     );
     assert_eq!(
-        reviewer_choice(Some(&sid), Some("error"), None, true, true),
+        reviewer_choice(Some(&sid), Some("error"), None, false, true, true),
+        ReviewerChoice::Spawn
+    );
+    // « error » + reprise auto programmée (other transitoire borné,
+    // #502 — retry_at futur quelques soit le kind) : la session
+    // s'auto-guérit, on attend comme un backoff au lieu de spawner
+    // un reviewer doublon — même verdict que rate_limit.
+    assert_eq!(
+        reviewer_choice(Some(&sid), Some("error"), Some("other"), true, true, true),
+        ReviewerChoice::Wait
+    );
+    assert_eq!(
+        reviewer_choice(Some(&sid), Some("error"), Some("other"), true, true, false),
+        ReviewerChoice::Wait
+    );
+    assert_eq!(
+        reviewer_choice(Some(&sid), Some("idle"), None, false, false, true),
         ReviewerChoice::Spawn
     );
     assert_eq!(
-        reviewer_choice(Some(&sid), Some("idle"), None, false, true),
-        ReviewerChoice::Spawn
-    );
-    assert_eq!(
-        reviewer_choice(Some(&sid), None, None, true, true),
+        reviewer_choice(Some(&sid), None, None, false, true, true),
         ReviewerChoice::Spawn
     );
     // Jamais mappé → Spawn.
     assert_eq!(
-        reviewer_choice(None, None, None, false, true),
+        reviewer_choice(None, None, None, false, false, true),
         ReviewerChoice::Spawn
     );
 }
@@ -421,27 +440,52 @@ fn sweep_decisions() {
 #[test]
 fn reviewer_alive_sweep_miroir_choice() {
     // Présent et sain → vivant.
-    assert!(reviewer_alive_for_sweep(true, Some("idle"), None));
-    assert!(reviewer_alive_for_sweep(true, Some("asleep"), None));
-    assert!(reviewer_alive_for_sweep(true, Some("interrupted"), None));
+    assert!(reviewer_alive_for_sweep(true, Some("idle"), None, false));
+    assert!(reviewer_alive_for_sweep(true, Some("asleep"), None, false));
+    assert!(reviewer_alive_for_sweep(
+        true,
+        Some("interrupted"),
+        None,
+        false
+    ));
     // Session disparue → pas vivante quel que soit l'état.
-    assert!(!reviewer_alive_for_sweep(false, Some("idle"), None));
+    assert!(!reviewer_alive_for_sweep(false, Some("idle"), None, false));
     // dead → irrécupérable.
-    assert!(!reviewer_alive_for_sweep(true, Some("dead"), None));
-    // error hors rate_limit/quota (model/auth/other) → irrécupérable.
+    assert!(!reviewer_alive_for_sweep(true, Some("dead"), None, false));
+    // error hors rate_limit/quota SANS retry programmé (model/auth/
+    // other — panne ou budget transitoire épuisé) → irrécupérable.
     for kind in ["model", "auth", "other"] {
-        assert!(!reviewer_alive_for_sweep(true, Some("error"), Some(kind)));
+        assert!(!reviewer_alive_for_sweep(
+            true,
+            Some("error"),
+            Some(kind),
+            false
+        ));
     }
-    assert!(!reviewer_alive_for_sweep(true, Some("error"), None));
+    assert!(!reviewer_alive_for_sweep(true, Some("error"), None, false));
     // error + rate_limit → backoff transitoire, conservé (Wait).
     assert!(reviewer_alive_for_sweep(
         true,
         Some("error"),
-        Some("rate_limit")
+        Some("rate_limit"),
+        false
     ));
     // error + quota → forfait épuisé en attente d'action humaine,
     // conservé aussi (Wait — le rm+respawn bouclerait sur la panne).
-    assert!(reviewer_alive_for_sweep(true, Some("error"), Some("quota")));
+    assert!(reviewer_alive_for_sweep(
+        true,
+        Some("error"),
+        Some("quota"),
+        false
+    ));
+    // error + retry_at futur (reprise auto transitoire en cours,
+    // #502) → conservé : la session gère sa sortie d'erreur.
+    assert!(reviewer_alive_for_sweep(
+        true,
+        Some("error"),
+        Some("other"),
+        true
+    ));
 }
 
 #[test]
@@ -451,11 +495,18 @@ fn flags_rereview_reuse() {
     // (un spawn repartirait sur la limite partagée).
     let sid = "s-r1".to_string();
     assert_eq!(
-        reviewer_choice(Some(&sid), Some("idle"), None, true, false),
+        reviewer_choice(Some(&sid), Some("idle"), None, false, true, false),
         ReviewerChoice::Spawn
     );
     assert_eq!(
-        reviewer_choice(Some(&sid), Some("error"), Some("rate_limit"), true, false),
+        reviewer_choice(
+            Some(&sid),
+            Some("error"),
+            Some("rate_limit"),
+            false,
+            true,
+            false
+        ),
         ReviewerChoice::Wait
     );
     // Et la sweep le supprime au lieu de l'endormir (Sleep→Rm).

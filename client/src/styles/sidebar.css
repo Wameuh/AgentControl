@@ -76,6 +76,13 @@
 #m-home-state .sess .sess-age {
   flex: none; color: var(--dim); font-size: 10px;
 }
+/* Erreur prolongée (#502) : l'âge dépasse ERR_HOT_S — le badge passe
+   en rouge plein pulsé pour sauter aux yeux dans la liste. */
+#session-list .sess .sess-age.hot,
+#m-home-state .sess .sess-age.hot {
+  color: var(--st-err); font-weight: 700;
+  animation: pulse 1.6s ease-in-out infinite;
+}
 #session-list .sess .sess-pr,
 #m-home-state .sess .sess-pr {
   flex: none; font-size: 10px;

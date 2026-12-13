@@ -244,6 +244,19 @@ export function sysLineText(ev: AcEvent): string {
     case "err_quota":
     case "err_other":
       return T(`sys_${code}` as Key, { kind: str(p, "kind"), msg: str(p, "msg") });
+    case "err_transient":
+      return T("sys_err_transient", {
+        kind: str(p, "kind"), msg: str(p, "msg"),
+        count: fmt(num(p, "count")), max: fmt(num(p, "max")),
+      });
+    case "orch_error_recover":
+      return T("sys_orch_error_recover", {
+        age: fmtDur(num(p, "age_s")),
+        n: fmt(num(p, "attempt")),
+        max: fmt(num(p, "max")),
+      });
+    case "orch_error_escalate":
+      return T("sys_orch_error_escalate", { item: str(p, "item") });
     case "rate_limited": {
       // Transition quota provider (#460) — `secs` = secondes avant le
       // prochain reset (absent/null = pas de fenêtre datée).

@@ -449,17 +449,18 @@ export class EventRenderer {
         // Code i18n connu → phrase traduite ; sinon texte de repli
         // (vieux démon, notice ACP texte libre).
         d.innerHTML = `${icon("sys")} ${esc(sysDisplayText(ev))}`;
-        // err_rate_limit/err_quota/err_other portent {kind,msg} — la
-        // contrepartie live de meta.last_error : le status_changed vers
-        // "error" ne le porte pas et session_info ne se re-sonde pas à
-        // chaque transition, donc sans ça le bandeau lifecycle lit un
-        // last_error périmé (mauvaise action, rate-limit raté, pas de
-        // « Se connecter » — revue PR #561).
+        // err_rate_limit/err_quota/err_other/err_transient portent
+        // {kind,msg,retry_at} — la contrepartie live de
+        // meta.last_error : le status_changed vers "error" ne le porte
+        // pas et session_info ne se re-sonde pas à chaque transition,
+        // donc sans ça le bandeau lifecycle lit un last_error périmé
+        // (mauvaise action, rate-limit raté, pas de « Se connecter » —
+        // revue PR #561).
         if (live && app.current) {
           const code = ev.code;
           if (
             code === "err_rate_limit" || code === "err_quota" ||
-            code === "err_other"
+            code === "err_other" || code === "err_transient"
           ) {
             const p =
               ev.params && typeof ev.params === "object" && !Array.isArray(ev.params)
@@ -472,8 +473,12 @@ export class EventRenderer {
               message: msg || prev?.message || "",
               kind,
               at: typeof ev.ts === "string" ? ev.ts : prev?.at ?? "",
-              count: (prev?.count ?? 0) + 1,
-              retry_at: kind === "rate_limit" ? prev?.retry_at ?? null : null,
+              count: typeof p.count === "number" ? p.count : (prev?.count ?? 0) + 1,
+              // retry_at vient du démon (null = hold définitif) ; repli
+              // sur la valeur précédente pour un vieux démon qui ne
+              // l'expose pas encore (rate_limit seul programmé alors).
+              retry_at: typeof p.retry_at === "number" ? p.retry_at
+                : kind === "rate_limit" ? prev?.retry_at ?? null : null,
             };
             this.deps.metaChanged();
           }
