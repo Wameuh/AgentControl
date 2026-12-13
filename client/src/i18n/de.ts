@@ -761,6 +761,7 @@ export const de: Record<Key, string> = {
   life_asleep: "Sitzung im Standby — der Agentprozess wurde freigegeben, sie wird dort fortgesetzt, wo sie aufgehört hat.",
   life_dead: "der Agentprozess wurde beendet",
   life_rl: "Ratenlimit — der Daemon versucht es automatisch erneut, keine Aktion nötig.",
+  life_retry: "Vorübergehender Fehler — der Daemon versucht es automatisch erneut, keine Aktion nötig.",
   life_quota: "Kontingent erschöpft — manuelle Aktion nötig: neu starten, Modell wechseln oder erzwungen senden.",
   life_error_kind: "Fehler — {kind}",
   life_wake: "Aufwecken",

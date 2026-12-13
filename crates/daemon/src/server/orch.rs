@@ -78,6 +78,49 @@ pub(crate) const ERROR_MAX_RECOVERIES: u64 = 2;
 /// le temps au réveillé de re-tomber en erreur avant de re-trancher.
 pub(crate) const ERROR_RETRY_GAP_S: f64 = 900.0;
 
+/// Verdict de la surveillance d'une session « error » — fonction
+/// pure factorisée pour les tests (orch/tests.rs). `err_rec` =
+/// état persisté {n, at, esc?} de l'assignment.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ErrRecover {
+    /// Rien à faire ce tick (retry programmé, trop jeune, gap
+    /// entre tentatives, escalade déjà faite).
+    Skip,
+    /// Tentative de reprise — porte le numéro de tentative (n+1).
+    Recover(u64),
+    /// Escalade : les items sont relâchés pour un worker neuf.
+    Escalate,
+}
+
+/// Décision de `orch_error_recover` : reprise auto de session déjà
+/// programmée (retry_at futur) ou erreur trop jeune → Skip ; âge
+/// dépassé mais gap inter-tentatives non écoulé → Skip ; budget
+/// d'escalade atteint → Escalate une fois (`esc` bloque la boucle) ;
+/// sinon Recover(n+1).
+pub(crate) fn err_recover_verdict(
+    retry_pending: bool,
+    age_s: f64,
+    err_rec: &Value,
+    now: f64,
+) -> ErrRecover {
+    if retry_pending || age_s < ERROR_STALE_S {
+        return ErrRecover::Skip;
+    }
+    let n = err_rec.get("n").and_then(Value::as_u64).unwrap_or(0);
+    let at = err_rec.get("at").and_then(Value::as_f64).unwrap_or(0.0);
+    if now - at < ERROR_RETRY_GAP_S {
+        return ErrRecover::Skip;
+    }
+    if n >= ERROR_MAX_RECOVERIES {
+        return if err_rec.get("esc").and_then(Value::as_bool).unwrap_or(false) {
+            ErrRecover::Skip
+        } else {
+            ErrRecover::Escalate
+        };
+    }
+    ErrRecover::Recover(n + 1)
+}
+
 /// Borne (caractères) de la description reprise dans le post « sorti
 /// du backlog » — le post est un résumé de présentation, pas un dump
 /// du cahier des charges.
@@ -2745,57 +2788,45 @@ impl Daemon {
             .as_ref()
             .and_then(|le| le.retry_at)
             .is_some_and(|t| t as f64 > now);
-        if retry_pending {
-            return err_rec;
-        }
         // Âge dans l'état error : state_since (epoch s, posé par
         // set_state et persisté dans meta.json).
         let age = w.state_since.map(|t| now - t as f64).unwrap_or(0.0);
-        if age < ERROR_STALE_S {
-            return err_rec;
-        }
-        let n = err_rec.get("n").and_then(Value::as_u64).unwrap_or(0);
-        let at = err_rec.get("at").and_then(Value::as_f64).unwrap_or(0.0);
-        if now - at < ERROR_RETRY_GAP_S {
-            return err_rec;
-        }
-        if n >= ERROR_MAX_RECOVERIES {
-            // Escalade : reprise(s) infructueuse(s) — l'item repart
-            // pending, un worker neuf le prendra. `esc` évite de
-            // relâcher en boucle si le release échoue à chaque tick.
-            if err_rec.get("esc").and_then(Value::as_bool).unwrap_or(false) {
-                return err_rec;
-            }
-            for id in my_open {
-                info!(
-                    "orchestrator: {sid} error unrecovered after {n} \
-                     tries — release #{id}"
-                );
-                let _ = run_out(&[bin, "--release", id.as_str(), "--agent-id", sid], ws).await;
-                if let Ok(s) = self.get_session(sid).await {
-                    s.emit(EventKind::sys(
-                        "orch_error_escalate",
-                        serde_json::json!({ "item": id.as_str() }),
-                        format!(
-                            "orchestrator gave up on this session — \
-                             item #{id} released for a fresh worker"
-                        ),
-                    ));
+        let attempt = match err_recover_verdict(retry_pending, age, &err_rec, now) {
+            ErrRecover::Skip => return err_rec,
+            ErrRecover::Escalate => {
+                // Reprise(s) infructueuse(s) — l'item repart pending,
+                // un worker neuf le prendra. `esc` évite de relâcher
+                // en boucle si le release échoue à chaque tick.
+                let n = err_rec.get("n").and_then(Value::as_u64).unwrap_or(0);
+                for id in my_open {
+                    info!(
+                        "orchestrator: {sid} error unrecovered after {n} \
+                         tries — release #{id}"
+                    );
+                    let _ = run_out(&[bin, "--release", id.as_str(), "--agent-id", sid], ws).await;
+                    if let Ok(s) = self.get_session(sid).await {
+                        s.emit(EventKind::sys(
+                            "orch_error_escalate",
+                            serde_json::json!({ "item": id.as_str() }),
+                            format!(
+                                "orchestrator gave up on this session — \
+                                 item #{id} released for a fresh worker"
+                            ),
+                        ));
+                    }
                 }
+                return json!({ "n": n, "at": now, "esc": true });
             }
-            return json!({ "n": n, "at": now, "esc": true });
-        }
+            ErrRecover::Recover(a) => a,
+        };
         info!(
             "orchestrator: {sid} in error for {}s — auto resume \
              attempt {}/{}",
-            age as i64,
-            n + 1,
-            ERROR_MAX_RECOVERIES
+            age as i64, attempt, ERROR_MAX_RECOVERIES
         );
         // La tentative compte même si le resume échoue (spawn en vol,
         // agent non respawnable) : sinon une session irrécupérable
         // retenterait à chaque gap indéfiniment.
-        let attempt = n + 1;
         match self.h_resume_session(sid.to_string(), None, false).await {
             Ok(_) => {
                 if let Ok(s) = self.get_session(sid).await {

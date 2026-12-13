@@ -759,6 +759,7 @@ export const en = {
   life_asleep: "Session asleep — the agent process is freed, it will resume where it left off.",
   life_dead: "the agent process has stopped",
   life_rl: "Rate limit — the daemon retries automatically, no action needed.",
+  life_retry: "Transient error — the daemon retries automatically, no action needed.",
   life_quota: "Quota exhausted — manual action required: restart, change model or force-send.",
   life_error_kind: "Error — {kind}",
   life_wake: "Wake up",
