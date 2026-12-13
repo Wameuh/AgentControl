@@ -28,8 +28,10 @@ pub(super) enum TurnOutcome {
 /// `rate_limit` = throttle transitoire, backoff automatique borné ;
 /// `quota` = forfait/compte épuisé (quota mensuel, crédits) — état
 /// bloqué SANS retry automatique, la réparation est humaine (plan,
-/// profil agent) ; `model`/`auth`/`other` = jamais de retry sans
-/// action explicite non plus.
+/// profil agent) ; `model`/`auth` = jamais de retry sans action
+/// explicite ; `other` = idem SAUF la famille transitoire
+/// (`transient_failure` — « ended its turn without output », coupure
+/// provider/transport) qui a sa reprise bornée dans hold_error.
 /// Ordre des tests : auth > quota > rate_limit > model — un « 403 »
 /// est auth même avec « quota » dans le texte, et les marqueurs de
 /// forfait (« usage limit », « upgrade your plan », « insufficient
@@ -169,6 +171,42 @@ pub(super) fn backoff_for(count: u32) -> std::time::Duration {
 /// tentatives et maintiendrait le mode sériel orchestrateur en
 /// vie artificiellement.
 pub(super) const QUOTA_WINDOW_BACKOFF_CAP: u64 = 8 * 3600;
+
+/// Reprises max d'un `other` transitoire (provider/transport sans
+/// diagnostic — « ended its turn without output », coupure…) : au-delà
+/// la retenue devient définitive, les échecs qui se répètent ne sont
+/// pas du bruit. Chaque reprise rejoue le prompt fautif conservé.
+pub(super) const TRANSIENT_MAX_RETRIES: u32 = 3;
+
+/// `other` transitoire : la famille « ended its turn without output »
+/// et les erreurs provider/transport sans diagnostic exploitable — le
+/// tour est mort sans rien produire pour une cause qui ne se répare
+/// ni par set_model ni par un changement de plan (contrairement aux
+/// kinds auth/model/quota). Le coût d'une reprise est faible (le
+/// transcript est préservé), celui d'un worker orchestrateur mort
+/// toute une nuit est énorme — quelques tentatives espacées avant le
+/// hold définitif, puis l'escalade orchestrateur prend le relais.
+pub(super) fn transient_failure(msg: &str) -> bool {
+    let m = msg.to_lowercase();
+    [
+        "ended its turn",
+        "producing any output",
+        "connection reset",
+        "broken pipe",
+        "unexpected eof",
+        "timed out",
+        "timeout",
+        "try again",
+        "temporarily unavailable",
+        "service unavailable",
+        "bad gateway",
+        "gateway timeout",
+        "internal error",
+        "internal_error",
+    ]
+    .iter()
+    .any(|p| m.contains(p))
+}
 
 /// Vrai si le message décrit une fenêtre de quota à horizon long
 /// (modèle gratuit Devin, limite de plan) plutôt qu'un throttle

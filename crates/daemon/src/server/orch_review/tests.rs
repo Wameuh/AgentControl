@@ -684,6 +684,24 @@ fn err_verdict_backoff_attend() {
     }
 }
 
+/// Tout kind porteur d'un `retry_at` futur = reprise auto de session
+/// en cours (other transitoire borné, #502 — ou rate_limit) : la
+/// session gère sa sortie d'erreur, la review attend comme un
+/// backoff au lieu de doubler d'un retry `error:<kind>`.
+#[test]
+fn err_verdict_retry_programme_attend() {
+    let mut m = rev_meta("error", Some("other"));
+    m.last_error.as_mut().unwrap().retry_at = Some(2000);
+    assert_eq!(review_err_verdict(&m, None, 1000.0), ReviewErrVerdict::Wait);
+    // retry_at passé = budget épuisé ou hold levé → retour au flux
+    // normal (grâce puis retry borné).
+    m.last_error.as_mut().unwrap().retry_at = Some(500);
+    assert_eq!(
+        review_err_verdict(&m, None, 1000.0),
+        ReviewErrVerdict::Grace
+    );
+}
+
 /// model/auth/other : aucune reprise automatique (pas de timer, pas
 /// de failover) — la passe arme `err_since` à la première vue puis
 /// produit `Retry("error:<kind>")` une fois la grâce écoulée → la

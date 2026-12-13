@@ -1497,10 +1497,16 @@ export class ChatView {
     const dead = st === "dead" || st === "interrupted" || st === "failed";
     const errored = st === "error";
     const errKind = s.last_error?.kind ?? "";
-    // rate_limit SEUL a un retry automatique (error_hold du démon) ;
+    // Reprise automatique : rate_limit (backoff provider) ET tout
+    // kind porteur d'un retry_at futur (other transitoire borné,
+    // #502 — même sémantique que dotKey) — le démon solde l'erreur
+    // seul, pas de « Relancer » qui tuerait le retry en vol.
     // quota est bloqué jusqu'à action humaine (changement de
     // plan/profil ou envoi forcé) — pas d'attente passive (revue #561).
-    const rlWait = errored && errKind === "rate_limit";
+    const retryAt = s.last_error?.retry_at;
+    const retryPending =
+      typeof retryAt === "number" && retryAt * 1000 > Date.now();
+    const rlWait = errored && (errKind === "rate_limit" || retryPending);
     const quota = errored && errKind === "quota";
     const asleep = st === "asleep" || st === "wait-asleep";
     const active = dead || errored || asleep || st === "starting" || st === "compacting";
@@ -1514,7 +1520,8 @@ export class ChatView {
       st === "starting" ? t("life_starting")
       : st === "compacting" ? t("life_compacting")
       : asleep ? t("life_asleep")
-      : rlWait ? t("life_rl")
+      : rlWait
+        ? errKind === "rate_limit" ? t("life_rl") : t("life_retry")
       : quota ? t("life_quota")
       : dead ? `${sessionStateLabel(st)} — ${t("life_dead")}`
       : errKind ? t("life_error_kind", { kind: errKind })

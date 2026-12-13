@@ -551,16 +551,21 @@ pub(crate) fn err_kind_backoff(kind: &str) -> bool {
 }
 
 /// Verdict de la passe running sur l'état `error` de la session
-/// reviewer — kind-aware (item #381). Seuls `rate_limit`/`quota`
-/// ont une sémantique de backoff (attente ou échec quota dédié) et
-/// suspendent le timeout ; tout autre kind ne repart JAMAIS seul :
-/// grâce `err_since` puis retry borné `error:<kind>`.
+/// reviewer — kind-aware (item #381). `rate_limit`/`quota` ont une
+/// sémantique de backoff (attente ou échec quota dédié) et suspendent
+/// le timeout ; de même TOUT kind porteur d'un `retry_at` futur — la
+/// reprise auto bornée de la session (other transitoire, #502) gère
+/// sa propre sortie d'erreur, la review ne doit pas la doubler d'un
+/// retry `error:<kind>`. Sans retry programmé, un kind non backoff ne
+/// repart JAMAIS seul : grâce `err_since` puis retry borné
+/// `error:<kind>`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum ReviewErrVerdict {
     /// Pas d'erreur à traiter (session vivante, ou `error` sans
     /// `last_error` — le timeout seul borne ce cas).
     None,
-    /// Backoff provider : attendre — timeout suspendu.
+    /// Backoff provider ou reprise auto en cours : attendre —
+    /// timeout suspendu.
     Wait,
     /// Erreur sans reprise dans sa grâce : armer `err_since` au
     /// premier tick, rien d'autre.
@@ -573,15 +578,15 @@ fn review_err_verdict(meta: &SessionMeta, err_since: Option<f64>, now: f64) -> R
     if meta.state != "error" {
         return ReviewErrVerdict::None;
     }
-    let Some(kind) = meta.last_error.as_ref().map(|le| le.kind.as_str()) else {
+    let Some(le) = meta.last_error.as_ref() else {
         return ReviewErrVerdict::None;
     };
-    if err_kind_backoff(kind) {
+    if err_kind_backoff(&le.kind) || le.retry_at.is_some_and(|t| t as f64 > now) {
         return ReviewErrVerdict::Wait;
     }
     match err_since {
         Some(s) if now - s >= REVIEW_ERR_GRACE_SECS => {
-            ReviewErrVerdict::Retry(format!("error:{kind}"))
+            ReviewErrVerdict::Retry(format!("error:{}", le.kind))
         }
         _ => ReviewErrVerdict::Grace,
     }
@@ -948,10 +953,10 @@ impl Daemon {
                 }
             }
             // Timeout → kill + retry borné (un reviewer trop lent est
-            // souvent un symptôme de rate limit ambiant). Seules les
-            // erreurs à backoff provider (rate_limit/quota) suspendent
-            // le timeout : leur attente est calée sur la reprise
-            // provider, pas sur la review (item #381).
+            // souvent un symptôme de rate limit ambiant). Suspendu
+            // par les erreurs à backoff provider (rate_limit/quota)
+            // ET par toute session porteuse d'un `retry_at` futur —
+            // sa reprise auto gère sa sortie d'erreur (items #381/#502).
             if !matches!(verdict, ReviewErrVerdict::Wait)
                 && now - started > cfg.pr_review_timeout as f64
             {

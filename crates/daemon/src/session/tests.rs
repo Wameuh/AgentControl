@@ -1617,6 +1617,66 @@ async fn error_hold_cycle() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// #502 : `other` transitoire (« ended its turn without output »,
+/// coupure provider/transport) a sa reprise bornée — même mécanique
+/// que rate_limit (timer + retry_at + drain) mais plafonnée à
+/// TRANSIENT_MAX_RETRIES ; au-delà la retenue devient définitive.
+/// Un `other` non transitoire reste sans retry.
+#[tokio::test]
+async fn transient_other_bounded_retry() {
+    let (s, dir) = tmp_session("transient-other");
+    let msg = "acp session/prompt: The model ended its turn without \
+               producing any output";
+    s.hold_error("other", msg);
+    let le = s.meta_snapshot().last_error.unwrap();
+    assert_eq!(le.kind, "other");
+    assert_eq!(le.count, 1);
+    assert!(le.retry_at.is_some(), "transient: retry scheduled");
+    assert!(s
+        .error_hold
+        .lock()
+        .unwrap()
+        .as_ref()
+        .unwrap()
+        .timer
+        .is_some());
+    // Échecs répétés du même transitoire : le count avance, le retry
+    // reste armé jusqu'au budget.
+    for want in 2..=prompt::TRANSIENT_MAX_RETRIES {
+        s.hold_error("other", msg);
+        let le = s.meta_snapshot().last_error.unwrap();
+        assert_eq!(le.count, want);
+        assert!(le.retry_at.is_some(), "attempt {want}: still retrying");
+    }
+    // Budget épuisé : hold définitif, plus de timer ni d'échéance.
+    s.hold_error("other", msg);
+    let le = s.meta_snapshot().last_error.unwrap();
+    assert_eq!(le.count, prompt::TRANSIENT_MAX_RETRIES + 1);
+    assert!(le.retry_at.is_none(), "budget exhausted: permanent hold");
+    assert!(s
+        .error_hold
+        .lock()
+        .unwrap()
+        .as_ref()
+        .unwrap()
+        .timer
+        .is_none());
+    // Un `other` sans marqueur transitoire : jamais de retry.
+    s.clear_error();
+    s.hold_error("other", "internal compiler panic in agent runtime");
+    let le = s.meta_snapshot().last_error.unwrap();
+    assert!(le.retry_at.is_none());
+    assert!(s
+        .error_hold
+        .lock()
+        .unwrap()
+        .as_ref()
+        .unwrap()
+        .timer
+        .is_none());
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 /// #500 : `at` = premier échec de la série — conservé tant que le
 /// kind ne change pas. Les retries auto rate_limit repassent par
 /// working→error (state_since repart à zéro à chaque tentative) :

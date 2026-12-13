@@ -82,6 +82,13 @@ function errorAgeSecs(s: SessionMeta): number | null {
   return stateAgeSecs(s);
 }
 
+/** Seuil « erreur chaude » pour le badge d'âge (#502) : 30 min —
+ *  large au-delà de la reprise transitoire bornée (3 essais en
+ *  ~quelques minutes) et du premier resume orchestrateur
+ *  (ERROR_STALE_S = 20 min côté démon) : une session encore en
+ *  erreur à cet âge est un vrai blocage qui mérite l'œil. */
+const ERR_HOT_S = 30 * 60;
+
 /** Terme d'âge pour renderSig : le HTML des sessions endormies ou en
  *  erreur dépend de l'âge écoulé (badge + tooltip), pas de
  *  state_since figé — sans un terme variant la durée n'avancerait
@@ -1539,12 +1546,16 @@ export class Sidebar {
     // Badge visible « 3 h » pour une session endormie (#383) ou en
     // erreur (#500 — « ça fait combien de temps qu'elle est plantée ? ») —
     // wait-asleep garde le rendu existant (l'âge du waiter fait déjà
-    // foi dans le tooltip, pas de double comptage).
+    // foi dans le tooltip, pas de double comptage). Erreur prolongée
+    // au-delà d'ERR_HOT_S : badge « hot » (rouge plein, pulsé) — le
+    // seuil où la reprise auto bornée est épuisée ou l'escalade
+    // orchestrateur doit déjà avoir parlé (#502).
     const rowAge = s.state === "asleep" ? stateAgeSecs(s)
       : s.state === "error" ? errorAgeSecs(s)
       : null;
+    const ageHot = s.state === "error" && rowAge != null && rowAge >= ERR_HOT_S;
     const ageHtml = rowAge != null
-      ? `<span class="sess-age" title="${q(esc(dotTip))}">${this.hl(fmtDur(rowAge))}</span>`
+      ? `<span class="sess-age${ageHot ? " hot" : ""}" title="${q(esc(dotTip))}">${this.hl(fmtDur(rowAge))}</span>`
       : "";
     // Ligne session sur DEUX niveaux (#437) : titre pleine largeur
     // (jamais tronqué au profit des métadonnées), puis une ligne

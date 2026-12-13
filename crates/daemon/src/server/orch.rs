@@ -61,6 +61,79 @@ pub(crate) const CLEAN_GRACE_S: f64 = 240.0;
 /// survivait indéfiniment).
 pub(crate) const DEAD_WORKER_S: f64 = 1800.0;
 
+/// Âge d'une session worker « error » SANS retry programmé
+/// (`last_error.retry_at` absent ou passé) au-delà duquel
+/// l'orchestrateur tente une reprise : resume — le kill+respawn sur
+/// le même contexte natif, la manipulation manuelle documentée,
+/// par le système. En dessous, la session peut encore être dans une
+/// reprise auto bornée (rate_limit, other transitoire) qui gère sa
+/// propre sortie d'erreur.
+pub(crate) const ERROR_STALE_S: f64 = 1200.0;
+/// Reprises max d'un worker en erreur persistante avant escalade :
+/// les items wip sont relâchés et repartent pending pour un worker
+/// neuf (remplacement — le coût d'un faux positif est faible, celui
+/// d'une nuit perdue est énorme).
+pub(crate) const ERROR_MAX_RECOVERIES: u64 = 2;
+/// Intervalle min entre deux tentatives de reprise d'erreur — laisse
+/// le temps au réveillé de re-tomber en erreur avant de re-trancher.
+pub(crate) const ERROR_RETRY_GAP_S: f64 = 900.0;
+
+/// Verdict de la surveillance d'une session « error » — fonction
+/// pure factorisée pour les tests (orch/tests.rs). `err_rec` =
+/// état persisté {n, at, esc?} de l'assignment.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ErrRecover {
+    /// Rien à faire ce tick (retry programmé, trop jeune, gap
+    /// entre tentatives, escalade déjà faite).
+    Skip,
+    /// Tentative de reprise — porte le numéro de tentative (n+1).
+    Recover(u64),
+    /// Escalade : les items sont relâchés pour un worker neuf.
+    Escalate,
+}
+
+/// Kinds d'erreur pour lesquels l'orchestrateur peut reprendre la
+/// main : pannes côté provider transitoires (`rate_limit` — le timer
+/// de retry de la session a pu échouer — et `other`, famille
+/// « ended its turn »/timeouts/5xx). `quota`/`auth`/`model` et un
+/// kind inconnu sont EXCLUS : leur politique est l'intervention
+/// humaine ou le failover sur changement de profil (orch_failover),
+/// jamais un respawn automatique sur le même profil — sinon le
+/// worker neuf retomberait sur la même panne en boucle.
+pub(crate) fn err_recover_kind_eligible(kind: Option<&str>) -> bool {
+    matches!(kind, Some("rate_limit") | Some("other"))
+}
+
+/// Décision de `orch_error_recover` : kind non éligible (quota/auth/
+/// model/inconnu) ou reprise auto déjà programmée (retry_at futur) ou
+/// erreur trop jeune → Skip ; âge dépassé mais gap inter-tentatives
+/// non écoulé → Skip ; budget d'escalade atteint → Escalate une fois
+/// (`esc` bloque la boucle) ; sinon Recover(n+1).
+pub(crate) fn err_recover_verdict(
+    kind: Option<&str>,
+    retry_pending: bool,
+    age_s: f64,
+    err_rec: &Value,
+    now: f64,
+) -> ErrRecover {
+    if !err_recover_kind_eligible(kind) || retry_pending || age_s < ERROR_STALE_S {
+        return ErrRecover::Skip;
+    }
+    let n = err_rec.get("n").and_then(Value::as_u64).unwrap_or(0);
+    let at = err_rec.get("at").and_then(Value::as_f64).unwrap_or(0.0);
+    if now - at < ERROR_RETRY_GAP_S {
+        return ErrRecover::Skip;
+    }
+    if n >= ERROR_MAX_RECOVERIES {
+        return if err_rec.get("esc").and_then(Value::as_bool).unwrap_or(false) {
+            ErrRecover::Skip
+        } else {
+            ErrRecover::Escalate
+        };
+    }
+    ErrRecover::Recover(n + 1)
+}
+
 /// Borne (caractères) de la description reprise dans le post « sorti
 /// du backlog » — le post est un résumé de présentation, pas un dump
 /// du cahier des charges.
@@ -1945,11 +2018,30 @@ impl Daemon {
                 } else {
                     0.0
                 };
+                // `err_rec` : compteur de reprises auto d'une session
+                // « error » sans retry programmé (resume borné,
+                // escalade release au-delà — cf. orch_error_recover).
+                // Persisté dans l'assignment comme dead_since et
+                // CONSERVÉ hors « error » : un resume réussi repasse
+                // par starting/working — remettre le compteur à zéro
+                // à chaque épisode rendrait l'escalade inatteignable
+                // sur un worker qui replante après chaque reprise
+                // (le scénario exact de l'incident #502). Le budget
+                // est cumulatif sur la vie du worker — un worker
+                // mono-item qui a déjà brûlé ses reprises est
+                // remplacé plutôt que soigné indéfiniment.
+                let err_rec = st
+                    .assignments
+                    .get(sid)
+                    .and_then(|a| a.get("err_rec"))
+                    .cloned()
+                    .unwrap_or_else(|| json!({ "n": 0, "at": 0.0 }));
                 let assignment = json!({
                     "title": title, "state": state,
                     "tasks": my_items, "prs": my_prs,
                     "posted_wip": posted_wip,
                     "dead_since": dead_since,
+                    "err_rec": err_rec.clone(),
                 });
                 if just_posted {
                     // Le UserMessage est déjà commité au journal, mais `st`
@@ -2036,12 +2128,25 @@ impl Daemon {
                 if acwait_pending(sid) {
                     continue;
                 }
+                // Session « error » kind éligible (rate_limit/other)
+                // sans retry programmé : la reprise auto bornée de la
+                // session a pu se clore sans succès — au-delà
+                // d'ERROR_STALE_S, l'orchestrateur prend le relais
+                // (resume, escalade release). Le nudge n'a de
+                // toute façon aucun effet tant que la retenue tient.
+                if state == "error" {
+                    let rec = self
+                        .orch_error_recover(sid, &w, &my_open, bin, ws, now, err_rec)
+                        .await;
+                    if let Some(a) = st.assignments.get_mut(sid) {
+                        a["err_rec"] = rec;
+                    }
+                    continue;
+                }
                 // Mode sériel quota : un nudge réveillerait la session
                 // pour repartir sur la même limite — on laisse la
-                // session en vol (ou en backoff) finir seule. Idem une
-                // session « error » (rate_limit en reprise auto ou
-                // panne) : le nudge n'accélère rien.
-                if rl > 0 || state == "error" {
+                // session en vol (ou en backoff) finir seule.
+                if rl > 0 {
                     continue;
                 }
                 if now - st.nudges.get(sid).copied().unwrap_or(0.0)
@@ -2666,6 +2771,121 @@ impl Daemon {
                 0
             });
         Some(id)
+    }
+
+    /// Surveillance d'un worker « error » sans retry programmé et de
+    /// kind éligible (`rate_limit`/`other` — quota/auth/model relèvent
+    /// de l'humain ou du failover, cf. err_recover_kind_eligible) :
+    /// au-delà d'ERROR_STALE_S dans l'état, resume — le kill+respawn
+    /// sur le MÊME contexte natif que la reprise manuelle (transcript et file
+    /// préservés, hold d'erreur soldé) ; c'est le déblocage que le
+    /// message d'erreur annonce lui-même (« resume to unblock »).
+    /// Bornée : ERROR_MAX_RECOVERIES tentatives espacées de
+    /// ERROR_RETRY_GAP_S, puis escalade — les items wip sont relâchés
+    /// et repartent pending pour un worker neuf. `err_rec` = état
+    /// persisté {n, at, esc?} de l'assignment, retourné mis à jour.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) async fn orch_error_recover(
+        self: &Arc<Self>,
+        sid: &str,
+        w: &SessionMeta,
+        my_open: &[&String],
+        bin: &str,
+        ws: &Path,
+        now: f64,
+        err_rec: Value,
+    ) -> Value {
+        // Une reprise automatique est déjà programmée (rate_limit à
+        // l'échéance, other transitoire dans son budget) : la session
+        // gère sa propre sortie d'erreur — ne pas la couper.
+        let retry_pending = w
+            .last_error
+            .as_ref()
+            .and_then(|le| le.retry_at)
+            .is_some_and(|t| t as f64 > now);
+        // Âge dans l'état error : state_since (epoch s, posé par
+        // set_state et persisté dans meta.json).
+        let age = w.state_since.map(|t| now - t as f64).unwrap_or(0.0);
+        // Kind-aware : seuls rate_limit/other relèvent d'une reprise
+        // automatique — quota/auth/model attendent l'humain ou le
+        // failover profil, un respawn sur le même profil ne changerait
+        // rien (politique documentée dans err_recover_kind_eligible).
+        let kind = w.last_error.as_ref().map(|le| le.kind.as_str());
+        let attempt = match err_recover_verdict(kind, retry_pending, age, &err_rec, now) {
+            ErrRecover::Skip => return err_rec,
+            ErrRecover::Escalate => {
+                // Reprise(s) infructueuse(s) — l'item repart pending,
+                // un worker neuf le prendra. Chaque release est
+                // vérifié (rc 0) : un échec transitoire de la CLI ne
+                // doit ni journaliser un succès ni verrouiller
+                // l'escalade — `esc` n'est posé que quand tout est
+                // soldé, sinon la tentative reprendra après le gap.
+                let n = err_rec.get("n").and_then(Value::as_u64).unwrap_or(0);
+                let mut pending = Vec::new();
+                for id in my_open {
+                    match run_out(&[bin, "--release", id.as_str(), "--agent-id", sid], ws).await {
+                        Ok((0, _, _)) => {
+                            if let Ok(s) = self.get_session(sid).await {
+                                s.emit(EventKind::sys(
+                                    "orch_error_escalate",
+                                    serde_json::json!({ "item": id.as_str() }),
+                                    format!(
+                                        "orchestrator gave up on this session — \
+                                         item #{id} released for a fresh worker"
+                                    ),
+                                ));
+                            }
+                        }
+                        res => {
+                            let why = match res {
+                                Ok((rc, _, err)) => format!("rc={rc} {}", err.trim()),
+                                Err(e) => format!("{e:#}"),
+                            };
+                            warn!("orchestrator: release #{id} for {sid}: {why}");
+                            pending.push(id.as_str());
+                        }
+                    }
+                }
+                if !pending.is_empty() {
+                    info!(
+                        "orchestrator: {sid} error unrecovered after {n} tries \
+                         — {} item(s) still held, retry after gap",
+                        pending.len()
+                    );
+                    return json!({ "n": n, "at": now });
+                }
+                return json!({ "n": n, "at": now, "esc": true });
+            }
+            ErrRecover::Recover(a) => a,
+        };
+        info!(
+            "orchestrator: {sid} in error for {}s — auto resume \
+             attempt {}/{}",
+            age as i64, attempt, ERROR_MAX_RECOVERIES
+        );
+        // La tentative compte même si le resume échoue (spawn en vol,
+        // agent non respawnable) : sinon une session irrécupérable
+        // retenterait à chaque gap indéfiniment.
+        match self.h_resume_session(sid.to_string(), None, false).await {
+            Ok(_) => {
+                if let Ok(s) = self.get_session(sid).await {
+                    s.emit(EventKind::sys(
+                        "orch_error_recover",
+                        serde_json::json!({
+                            "age_s": age as i64,
+                            "attempt": attempt,
+                            "max": ERROR_MAX_RECOVERIES,
+                        }),
+                        format!(
+                            "orchestrator: session stuck in error — \
+                             auto resume attempt {attempt}/{ERROR_MAX_RECOVERIES}"
+                        ),
+                    ));
+                }
+            }
+            Err(e) => warn!("orchestrator: error-recover resume {sid}: {e:#}"),
+        }
+        json!({ "n": attempt, "at": now })
     }
 
     /// Nudge ACP du script : send, puis resume + send si la session ne

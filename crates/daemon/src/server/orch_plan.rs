@@ -362,22 +362,28 @@ enum ReviewerChoice {
 /// → Wait (quota partagé en backoff — le tuer ou spawner derrière
 /// rebrûlerait la limite à sa levée), `quota` → Wait aussi (forfait
 /// épuisé : aucune reprise automatique n'existe, un spawn sur le même
-/// agent bouclerait sur la même panne).
+/// agent bouclerait sur la même panne). `meta_err_retry` = un
+/// `retry_at` futur est programmé (reprise auto bornée `other`
+/// transitoire, #502 — ou rate_limit) : la session gère sa sortie
+/// d'erreur, on l'attend comme un backoff au lieu de spawner un
+/// doublon.
 fn reviewer_choice(
     mapped: Option<&String>,
     meta_state: Option<&str>,
     meta_err_kind: Option<&str>,
+    meta_err_retry: bool,
     in_session_ids: bool,
     reuse: bool,
 ) -> ReviewerChoice {
     // Attente quota avant `reuse` : backoff/forfait partagé — un
-    // reviewer mappé en rate_limit ou quota est attendu même quand
-    // `reviewer_reuse` est coupé (un spawn de remplacement
-    // repartirait sur la même limite).
+    // reviewer mappé en rate_limit ou quota, ou portant une reprise
+    // auto programmée, est attendu même quand `reviewer_reuse` est
+    // coupé (un spawn de remplacement repartirait sur la même limite
+    // ou doublerait la session en pleine auto-guérison).
     if matches!(
         (mapped, in_session_ids, meta_state),
         (Some(_), true, Some("error"))
-    ) && matches!(meta_err_kind, Some("rate_limit") | Some("quota"))
+    ) && (meta_err_retry || matches!(meta_err_kind, Some("rate_limit") | Some("quota")))
     {
         return ReviewerChoice::Wait;
     }
@@ -461,23 +467,27 @@ fn reviewer_sleep_ok(state: &str) -> bool {
 }
 
 /// Le reviewer mappé compte-t-il comme « vivant » pour la sweep ?
-/// `dead` et `error` hors rate_limit/quota (model/auth — jamais de
-/// retry auto, `reviewer_choice` ne les réutilise pas non plus) sont
-/// irrécupérables → balayés ; `error`+`rate_limit` est un backoff
-/// transitoire repris par le retry session et `error`+`quota` un
-/// forfait épuisé en attente d'action humaine — conservés dans les
-/// deux cas, à l'image du `Wait` de `reviewer_choice` (le tuer puis
-/// respawner rebrûlerait la limite partagée et perdrait le contexte
-/// du reviewer persistant ; pour quota, le failover au changement de
-/// profil reste la sortie).
+/// `dead` et `error` sans issue automatique (model/auth, `other`
+/// non transitoire ou transitoire dont le budget de reprises est
+/// épuisé — `reviewer_choice` ne les réutilise pas non plus) sont
+/// irrécupérables → balayés ; `error`+`rate_limit`/`quota` est un
+/// backoff en attente d'action et `error`+`retry_at` futur une
+/// reprise auto en cours (transitoire borné, #502) — conservés dans
+/// les trois cas, à l'image du `Wait` de `reviewer_choice` (le tuer
+/// puis respawner rebrûlerait la limite partagée, doublerait la
+/// session en auto-guérison ou perdrait le contexte du reviewer
+/// persistant ; pour quota, le failover au changement de profil
+/// reste la sortie).
 fn reviewer_alive_for_sweep(
     in_session_ids: bool,
     state: Option<&str>,
     err_kind: Option<&str>,
+    err_retry: bool,
 ) -> bool {
     in_session_ids
         && state != Some("dead")
-        && !(state == Some("error") && !matches!(err_kind, Some("rate_limit") | Some("quota")))
+        && !(state == Some("error")
+            && !(err_retry || matches!(err_kind, Some("rate_limit") | Some("quota"))))
 }
 
 /// Décision de la sweep de fin de tick pour un reviewer mémorisé.
@@ -1153,6 +1163,10 @@ impl Daemon {
                 mapped_meta
                     .and_then(|m| m.last_error.as_ref())
                     .map(|le| le.kind.as_str()),
+                mapped_meta
+                    .and_then(|m| m.last_error.as_ref())
+                    .and_then(|le| le.retry_at)
+                    .is_some_and(|t| t as f64 > now),
                 mapped.is_some_and(|s| session_ids.contains(s)),
                 cfg.reviewer_reuse,
             );
@@ -1645,6 +1659,10 @@ impl Daemon {
                 rmeta
                     .and_then(|m| m.last_error.as_ref())
                     .map(|le| le.kind.as_str()),
+                rmeta
+                    .and_then(|m| m.last_error.as_ref())
+                    .and_then(|le| le.retry_at)
+                    .is_some_and(|t| t as f64 > now),
             );
             match reviewer_sweep(
                 status,
@@ -2094,11 +2112,27 @@ impl Daemon {
         } else {
             0.0
         };
+        // `err_rec` : compteur de reprises auto d'une session « error »
+        // sans retry programmé (resume borné, escalade release
+        // au-delà — cf. orch_error_recover). Persisté dans
+        // l'assignment comme dead_since et CONSERVÉ hors « error » :
+        // un resume réussi repasse par starting/working — remettre le
+        // compteur à zéro à chaque épisode rendrait l'escalade
+        // inatteignable sur une session qui replante après chaque
+        // reprise (le scénario exact de l'incident #502). Le budget
+        // est cumulatif sur la vie du worker.
+        let err_rec = st
+            .assignments
+            .get(sid)
+            .and_then(|a| a.get("err_rec"))
+            .cloned()
+            .unwrap_or_else(|| json!({ "n": 0, "at": 0.0 }));
         let assignment = json!({
             "title": title, "state": state,
             "tasks": my_items, "prs": my_prs,
             "posted_wip": posted_wip,
             "dead_since": dead_since,
+            "err_rec": err_rec.clone(),
         });
         if just_posted {
             self.orch.state_assign_now(sid, assignment.clone());
@@ -2173,14 +2207,32 @@ impl Daemon {
         if acwait_pending(sid) {
             return true;
         }
+        // Session « error » kind éligible (rate_limit/other) sans
+        // retry programmé : la reprise auto bornée de la session a
+        // pu se clore sans succès — au-delà d'ERROR_STALE_S,
+        // l'orchestrateur prend le relais (resume, escalade release
+        // des seuls items « wip » : un item
+        // plan_review/reviewing relève du pipeline, pas d'un release).
+        if state == "error" {
+            let release_ids: Vec<&String> = my_open
+                .iter()
+                .filter(|i| my_items.get(i.as_str()).map(String::as_str) == Some("wip"))
+                .copied()
+                .collect();
+            let rec = self
+                .orch_error_recover(sid, w, &release_ids, bin, ws, now, err_rec)
+                .await;
+            if let Some(a) = st.assignments.get_mut(sid) {
+                a["err_rec"] = rec;
+            }
+            return true;
+        }
         // Mode sériel quota : aucun nudge tant qu'une session du
         // composant patiente en backoff rate_limit — la session en vol
         // (ou en attente de reprise) doit finir seule, tout envoi
         // derrière repartirait sur la même limite. Le nudge reviewer
-        // reste autorisé : c'est la session prioritaire. Idem une
-        // session « error » (reprise auto ou panne) : sans retenue
-        // active le nudge partirait sur le même échec.
-        if quota_serial || state == "error" {
+        // reste autorisé : c'est la session prioritaire.
+        if quota_serial {
             return true;
         }
         let idle_long =
