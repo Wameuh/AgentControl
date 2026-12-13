@@ -768,6 +768,152 @@ async fn usage_never_uses_turn_aggregate() {
     assert_eq!(*useds.last().unwrap(), 9000, "useds: {useds:?}");
 }
 
+// ---------------------------------------------------------------------------
+// #508 : modelUsage est indexé PAR MODÈLE (principal + sous-agents +
+// appels secondaires) — size doit suivre le modèle principal, pas la
+// dernière entrée itérée (oscillation 200k↔1M en prod).
+// ---------------------------------------------------------------------------
+
+#[tokio::test]
+async fn usage_size_follows_main_model_not_last_modelusage_entry() {
+    // Reproduit l'oscillation réelle : le modèle principal (opus,
+    // fenêtre 1M) cohabite dans modelUsage avec des sous-agents
+    // 200k dont une clé trie APRÈS la sienne — l'ancienne boucle
+    // « dernier gagne » retenait 200k au tour 1 et 1M au tour 2.
+    // Le message sidechain (parent_tool_use_id) ne doit ni fixer
+    // stream_model ni entrer dans `used`.
+    let asst = |model: &str, sidechain: bool, input: u64, cache_read: u64, text: &str| {
+        // parent_tool_use_id vit sur l'enveloppe, pas sur message.
+        let mut e = json!({"type":"assistant","message":{"role":"assistant","model":model,
+            "content":[{"type":"text","text":text}],
+            "usage":{"input_tokens":input,"output_tokens":5,
+                "cache_read_input_tokens":cache_read,
+                "cache_creation_input_tokens":0}}});
+        if sidechain {
+            e["parent_tool_use_id"] = json!("toolu_sub");
+        }
+        e
+    };
+    let result = |cost: f64, mu: Value| {
+        json!({"type":"result","subtype":"success","is_error":false,
+            "stop_reason":"end_turn",
+            "usage":{"input_tokens":1,"output_tokens":1},
+            "total_cost_usd":cost,"modelUsage":mu})
+    };
+    // system/init annonce le tier 1M : le repli pré-modelUsage est
+    // déjà correct, et modelUsage confirme ensuite.
+    let init_evt = json!({"type":"system","subtype":"init","session_id":"native-1",
+        "permissionMode":"default","model":"claude-opus-9",
+        "betas":["context-1m-2025-08-07"]});
+    let turn1 = json!([
+        init_evt,
+        asst("claude-opus-9", false, 1000, 50000, "a"),
+        asst("claude-haiku-9", true, 10, 1000, "sub"),
+        result(
+            0.1,
+            json!({
+            "claude-haiku-9":{"contextWindow":200000,"costUSD":0.01},
+            "claude-opus-9":{"contextWindow":1000000,"costUSD":0.09},
+            "claude-sonnet-9":{"contextWindow":200000,"costUSD":0.001}})
+        )
+    ]);
+    let turn2 = json!([
+        asst("claude-opus-9", false, 2000, 51000, "b"),
+        result(
+            0.2,
+            json!({
+            "claude-haiku-9":{"contextWindow":200000,"costUSD":0.01},
+            "claude-opus-9":{"contextWindow":1000000,"costUSD":0.19}})
+        )
+    ]);
+    let (mut c, _d) = start(init_scenario(json!([turn1, turn2]))).await;
+    let r = handshake(&mut c).await;
+    let sid = r["sessionId"].as_str().unwrap().to_string();
+
+    send_prompt(&mut c, &sid, "one").await;
+    send_prompt(&mut c, &sid, "two").await;
+
+    let updates: Vec<Value> = c
+        .notes
+        .lock()
+        .unwrap()
+        .iter()
+        .filter_map(|n| update_of(n, "usage_update").cloned())
+        .collect();
+    assert!(!updates.is_empty(), "aucune usage_update");
+    // size stable à 1M sur les deux tours — jamais 200k.
+    for u in &updates {
+        assert_eq!(u["size"], 1000000, "size instable: {u}");
+    }
+    // used = snapshot du stream principal uniquement (51k puis 53k) ;
+    // le sidechain (10+1000) n'apparaît nulle part.
+    let useds: Vec<u64> = updates.iter().filter_map(|u| u["used"].as_u64()).collect();
+    assert!(
+        useds.iter().all(|&u| u == 51000 || u == 53000),
+        "used contaminé par le sidechain: {useds:?}"
+    );
+}
+
+#[tokio::test]
+async fn usage_size_fallback_respects_1m_beta() {
+    // Avant le premier modelUsage : system/init `betas` annonce le
+    // tier long-contexte → le repli suit le modèle du stream
+    // (opus/sonnet = 1M, haiku = 200k même avec le tier). Sans beta
+    // ou modèle inconnu, jamais 1M.
+    let asst = |model: &str, input: u64, cache_read: u64| {
+        json!({"type":"assistant","message":{"role":"assistant","model":model,
+            "content":[{"type":"text","text":"x"}],
+            "usage":{"input_tokens":input,"output_tokens":5,
+                "cache_read_input_tokens":cache_read,
+                "cache_creation_input_tokens":0}}})
+    };
+    let init_evt = |betas: Value, model: &str| {
+        json!({"type":"system","subtype":"init","session_id":"native-1",
+            "permissionMode":"default","model":model,"betas":betas})
+    };
+    let result = json!({"type":"result","subtype":"success","is_error":false,
+        "stop_reason":"end_turn",
+        "usage":{"input_tokens":1,"output_tokens":1},
+        "total_cost_usd":0.0,"modelUsage":{}});
+    let turn1 = json!([
+        init_evt(json!(["context-1m-2025-08-07"]), "claude-opus-9"),
+        asst("claude-opus-9", 100, 1000),
+        result.clone()
+    ]);
+    // Même session, modèle haiku : le tier ne s'applique pas.
+    let turn2 = json!([
+        init_evt(json!([]), "claude-haiku-9"),
+        asst("claude-haiku-9", 50, 500),
+        result.clone()
+    ]);
+    let (mut c, _d) = start(init_scenario(json!([turn1, turn2]))).await;
+    let r = handshake(&mut c).await;
+    let sid = r["sessionId"].as_str().unwrap().to_string();
+
+    send_prompt(&mut c, &sid, "one").await;
+    send_prompt(&mut c, &sid, "two").await;
+
+    let sizes: Vec<u64> = c
+        .notes
+        .lock()
+        .unwrap()
+        .iter()
+        .filter_map(|n| update_of(n, "usage_update"))
+        .filter_map(|u| u["size"].as_u64())
+        .collect();
+    // Tour 1 (opus + tier) : 1M sur les deux émissions (snapshot +
+    // result). Tour 2 (haiku) : 200k — le tier ne s'y applique pas.
+    assert_eq!(sizes.len(), 4, "sizes: {sizes:?}");
+    assert!(
+        sizes[..2].iter().all(|&s| s == 1_000_000),
+        "repli 1M attendu avec beta context-1m: {sizes:?}"
+    );
+    assert!(
+        sizes[2..].iter().all(|&s| s == 200_000),
+        "haiku ne doit jamais afficher 1M: {sizes:?}"
+    );
+}
+
 #[tokio::test]
 async fn load_replays_transcript_in_order() {
     let (mut c, dir) = start(init_scenario(json!([]))).await;
