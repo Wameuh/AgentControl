@@ -953,10 +953,10 @@ impl Daemon {
                 }
             }
             // Timeout → kill + retry borné (un reviewer trop lent est
-            // souvent un symptôme de rate limit ambiant). Seules les
-            // erreurs à backoff provider (rate_limit/quota) suspendent
-            // le timeout : leur attente est calée sur la reprise
-            // provider, pas sur la review (item #381).
+            // souvent un symptôme de rate limit ambiant). Suspendu
+            // par les erreurs à backoff provider (rate_limit/quota)
+            // ET par toute session porteuse d'un `retry_at` futur —
+            // sa reprise auto gère sa sortie d'erreur (items #381/#502).
             if !matches!(verdict, ReviewErrVerdict::Wait)
                 && now - started > cfg.pr_review_timeout as f64
             {

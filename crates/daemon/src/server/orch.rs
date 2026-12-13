@@ -2795,25 +2795,44 @@ impl Daemon {
             ErrRecover::Skip => return err_rec,
             ErrRecover::Escalate => {
                 // Reprise(s) infructueuse(s) — l'item repart pending,
-                // un worker neuf le prendra. `esc` évite de relâcher
-                // en boucle si le release échoue à chaque tick.
+                // un worker neuf le prendra. Chaque release est
+                // vérifié (rc 0) : un échec transitoire de la CLI ne
+                // doit ni journaliser un succès ni verrouiller
+                // l'escalade — `esc` n'est posé que quand tout est
+                // soldé, sinon la tentative reprendra après le gap.
                 let n = err_rec.get("n").and_then(Value::as_u64).unwrap_or(0);
+                let mut pending = Vec::new();
                 for id in my_open {
-                    info!(
-                        "orchestrator: {sid} error unrecovered after {n} \
-                         tries — release #{id}"
-                    );
-                    let _ = run_out(&[bin, "--release", id.as_str(), "--agent-id", sid], ws).await;
-                    if let Ok(s) = self.get_session(sid).await {
-                        s.emit(EventKind::sys(
-                            "orch_error_escalate",
-                            serde_json::json!({ "item": id.as_str() }),
-                            format!(
-                                "orchestrator gave up on this session — \
-                                 item #{id} released for a fresh worker"
-                            ),
-                        ));
+                    match run_out(&[bin, "--release", id.as_str(), "--agent-id", sid], ws).await {
+                        Ok((0, _, _)) => {
+                            if let Ok(s) = self.get_session(sid).await {
+                                s.emit(EventKind::sys(
+                                    "orch_error_escalate",
+                                    serde_json::json!({ "item": id.as_str() }),
+                                    format!(
+                                        "orchestrator gave up on this session — \
+                                         item #{id} released for a fresh worker"
+                                    ),
+                                ));
+                            }
+                        }
+                        res => {
+                            let why = match res {
+                                Ok((rc, _, err)) => format!("rc={rc} {}", err.trim()),
+                                Err(e) => format!("{e:#}"),
+                            };
+                            warn!("orchestrator: release #{id} for {sid}: {why}");
+                            pending.push(id.as_str());
+                        }
                     }
+                }
+                if !pending.is_empty() {
+                    info!(
+                        "orchestrator: {sid} error unrecovered after {n} tries \
+                         — {} item(s) still held, retry after gap",
+                        pending.len()
+                    );
+                    return json!({ "n": n, "at": now });
                 }
                 return json!({ "n": n, "at": now, "esc": true });
             }
