@@ -240,7 +240,7 @@ export const es: Record<Key, string> = {
   bganim_desc: "Degradado animado tras la app — desactivarlo ahorra batería",
   lang_desc: "Se aplica a toda la interfaz al guardar",
   // generated
-  loading: "cargando…", load_full: "cargar la salida completa…", load_diff: "cargar el diff completo…", cmd_full: "mostrar el comando completo…",
+  loading: "cargando…", load_full: "cargar la salida completa…", load_diff: "cargar el diff completo…", load_payload: "cargar el mensaje completo…", cmd_full: "mostrar el comando completo…",
   thought: "pensamiento", resolved: "resuelto — ", mode_arrow: "modo → ",
   cmds_avail: "{n} comandos disponibles", state_arrow: "estado → ",
   history_replayed: "contexto cargado — {n} eventos reproducidos",

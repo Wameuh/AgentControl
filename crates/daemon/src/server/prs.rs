@@ -1019,6 +1019,7 @@ mod tests {
         proto::Event {
             seq: 1,
             ts: proto::now_iso(),
+            externalized: None,
             kind: EventKind::ToolCall {
                 call_id: "c1".into(),
                 title: "gh pr create".into(),

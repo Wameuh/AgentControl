@@ -27,7 +27,9 @@ course de taupe #302/#367/#415/#421/#429.
   proto ≥ `CLIENT_PROTO_COMPONENTS_LITE` (4) : `component_info` borne
   par construction (sets externalisés `component_choices`, marqueur
   `bounded_degraded` si tronqué), `model_catalog`/`component_choices`
-  paginés, `events` borne chaque event (~32 Kio, diff >8 Kio → blob) ;
+  paginés, `events` borne chaque event (~32 Kio, diff >8 Kio → blob,
+  plus gros champ texte >¼ budget → blob `ev{seq}-<champ>.txt` +
+  marqueur `externalized`, #512) ;
   proto ≥ `CLIENT_PROTO_AGENT_CAPS` (5) : `list_agents` sans `caps`
   (détail via `agent_caps`), et pour proto ≥ FRAME_CAP < 5 une liste
   trop grosse est dégradée en retirant `caps` (#505).
@@ -56,7 +58,7 @@ course de taupe #302/#367/#415/#421/#429.
 | `list_native_sessions` | `bound_native_list` : troncature du plus grand tableau sous ~44 Kio (#429) |
 | `session_info` | Catalogues élidés proto ≥ 2 + `bound_catalogs` (#421) |
 | `session_catalogs` | `bound_catalogs` (#421) |
-| `events` | Page bornée `bound_events_page` (#415) + borne individuelle ~32 Kio par event pour proto ≥ 4 (#465) : diff >8 Kio externalisé en blob `ev{seq}-{call}.diff` à la lecture (`write_blob_once` atomique), filet `fit_json_budget`, dernier recours event marqueur `error` — un journal historique à diff inline >100 Kio reste sous le cap. Proto < 4 : formes historiques (plafond legacy 8 Mio) |
+| `events` | Page bornée `bound_events_page` (#415) + borne individuelle ~32 Kio par event pour proto ≥ 4 (#465) : diff >8 Kio externalisé en blob `ev{seq}-{call}.diff` à la lecture (`write_blob_once` atomique), puis (#512) le plus gros champ texte (`text`/`message`/`detail`/`input`/`title`/`answer`) >¼ budget externalisé en `ev{seq}-<champ>.txt` — l'event garde un extrait ≤8 Kio et porte `externalized:{blob,field,size}`, le client relit l'intégral via `get_blob` ; filet `fit_json_budget`, dernier recours event marqueur `error` — un journal historique à diff inline >100 Kio ou un `user_message` de 500 ko reste sous le cap. Le push `subscribe` passe par le même `cap_event` (~56 Kio) : `event_omitted` n'est plus qu'un dernier recours. Proto < 4 : formes historiques (plafond legacy 8 Mio) |
 | `search_events` | `limit` clampé ≤200 + budget ~40 Kio de matches, curseur `next_before` (#429) |
 | `first_post` | Texte cappé 40 Kio sérialisés (#429) |
 | `pin/unpin/list_pinned` | `PINS_MAX` borné |

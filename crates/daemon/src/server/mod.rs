@@ -1673,7 +1673,13 @@ impl Daemon {
 
         // État de subscription : (session_id, broadcast rx, last_sent,
         // journal_gen) — la gen trahit un reset quand les seqs coïncident.
-        let mut sub: Option<(String, broadcast::Receiver<proto::Event>, u64, u64)> = None;
+        let mut sub: Option<(
+            String,
+            broadcast::Receiver<proto::Event>,
+            u64,
+            u64,
+            std::path::PathBuf,
+        )> = None;
         // Terminaux ouverts par CETTE connexion — bornés à sa durée de vie :
         // déconnexion → la map est droppée → master fermé → shells SIGHUP.
         let mut terms = term::Terms::new();
@@ -1784,6 +1790,7 @@ impl Daemon {
                                     .then(|| proto::Event {
                                         seq: s.journal.last_seq(),
                                         ts: proto::now_iso(),
+                                        externalized: None,
                                         kind: proto::EventKind::SessionCleared {},
                                     });
                                 let after = if cleared.is_some() { 0 } else { after_seq };
@@ -1816,15 +1823,21 @@ impl Daemon {
                                 // Le signal de reset part avant le
                                 // rattrapage du journal.
                                 if let Some(ev) = cleared {
-                                    Self::send_push(&outbox, session, &ev)?;
+                                    Self::send_push(&outbox, session, &s.dir, &ev)?;
                                 }
                                 // Rattrapage du journal avant de passer en live
                                 let mut last = after;
                                 for ev in backlog {
                                     last = ev.seq;
-                                    Self::send_push(&outbox, session, &ev)?;
+                                    Self::send_push(&outbox, session, &s.dir, &ev)?;
                                 }
-                                sub = Some((session.clone(), rx, last, gen));
+                                sub = Some((
+                                    session.clone(),
+                                    rx,
+                                    last,
+                                    gen,
+                                    s.dir.clone(),
+                                ));
                             }
                             Err(e) => {
                                 Self::send_resp(&outbox, &Response::err(req.id, format!("{e:#}")), "subscribe")?;
@@ -1921,13 +1934,13 @@ impl Daemon {
                 }
                 ev = async {
                     match sub.as_mut() {
-                        Some((_, rx, _, _)) => rx.recv().await,
+                        Some((_, rx, _, _, _)) => rx.recv().await,
                         None => std::future::pending().await,
                     }
                 }, if sub.is_some() => {
                     match ev {
                         Ok(event) => {
-                            let (sid, _, last, gen) = sub.as_mut().unwrap();
+                            let (sid, _, last, gen, sdir) = sub.as_mut().unwrap();
                             // Journal reset (clear/rebind) : les seqs
                             // repartent à 1 — l'event de contrôle est
                             // émis dans l'ANCIENNE numérotation → il
@@ -1944,7 +1957,7 @@ impl Daemon {
                                 if cleared {
                                     *gen = self.get_session(sid).await?.journal.gen();
                                 }
-                                Self::send_push(&outbox, sid, &event)?;
+                                Self::send_push(&outbox, sid, sdir, &event)?;
                             }
                         }
                         Err(broadcast::error::RecvError::Lagged(_)) => {
@@ -1952,7 +1965,7 @@ impl Daemon {
                             // fenêtre laisse un trou de seq — comblable
                             // via Events mais non signalé au client, on le
                             // logge au moins.
-                            let (sid, _, last, gen) = sub.as_mut().unwrap();
+                            let (sid, _, last, gen, _) = sub.as_mut().unwrap();
                             let s = self.get_session(sid).await?;
                             // Journal reset pendant le lag : la gen (et
                             // non les seqs — le nouveau journal peut
@@ -1968,9 +1981,10 @@ impl Daemon {
                                 let ev = proto::Event {
                                     seq: s.journal.last_seq(),
                                     ts: proto::now_iso(),
+                                    externalized: None,
                                     kind: proto::EventKind::SessionCleared {},
                                 };
-                                Self::send_push(&outbox, sid, &ev)?;
+                                Self::send_push(&outbox, sid, &s.dir, &ev)?;
                             }
                             let (backlog, skipped, replay_bytes) =
                                 Self::replay_tail(&s, *last).await;
@@ -1979,7 +1993,7 @@ impl Daemon {
                             }
                             for event in backlog {
                                 *last = event.seq;
-                                Self::send_push(&outbox, sid, &event)?;
+                                Self::send_push(&outbox, sid, &s.dir, &event)?;
                             }
                         }
                         Err(_) => { sub = None; }
@@ -2099,11 +2113,20 @@ impl Daemon {
     }
 
     /// Push `event` d'une session. Un event historique non borné
-    /// (journaux d'avant l'externalisation des grosses charges, #302)
-    /// produirait une frame > cap : plutôt que de la dropper et de
-    /// trouer la numérotation `seq` côté client, on la remplace par un
-    /// event `System` de MÊME seq signalant l'omission.
-    fn send_push(w: &Outbox, session: &str, ev: &proto::Event) -> Result<()> {
+    /// (journaux d'avant l'externalisation des grosses charges, #302,
+    /// user_message de 500 ko collés #512) est D'ABORD passé par le
+    /// même traitement que la page `events` (`cap_event` :
+    /// externalisation lazy en blob + troncature budgétée) — le client
+    /// reçoit l'event avec son extrait et la référence `externalized`,
+    /// jamais un trou de numérotation `seq`. Le marqueur
+    /// `event_omitted` n'est plus que le dernier recours d'une
+    /// structure infaisable à borner.
+    fn send_push(
+        w: &Outbox,
+        session: &str,
+        dir: &std::path::Path,
+        ev: &proto::Event,
+    ) -> Result<()> {
         let push = Push {
             push: "event",
             session: session.into(),
@@ -2111,9 +2134,21 @@ impl Daemon {
         };
         let mut s = serde_json::to_string(&push)?;
         if s.len() + 1 > proto::MAX_FRAME_BYTES {
+            // Budget ~56 Kio : sous le cap frame 64 Kio avec
+            // l'enveloppe Push, sans dégrader les events 32-64 Kio
+            // qui tenaient déjà entiers.
+            let ev2 = sessions::cap_event(dir, ev.clone(), 56 * 1024);
+            s = serde_json::to_string(&Push {
+                push: "event",
+                session: session.into(),
+                event: ev2,
+            })?;
+        }
+        if s.len() + 1 > proto::MAX_FRAME_BYTES {
             let marker = proto::Event {
                 seq: ev.seq,
                 ts: ev.ts.clone(),
+                externalized: None,
                 kind: proto::EventKind::sys(
                     "event_omitted",
                     serde_json::json!({ "size": s.len(), "budget": proto::MAX_FRAME_BYTES }),

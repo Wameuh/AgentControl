@@ -1386,6 +1386,116 @@ async fn events_giant_inline_diff_bounded() {
         .unwrap();
 }
 
+/// #512 (acceptance) : un `user_message` géant (collage ~200 Kio —
+/// cas réel 499 Kio en JDR) ne doit plus être remplacé par le marqueur
+/// `event_omitted` dans la page `events` ni dans le push. Le texte
+/// part en blob à la LECTURE (`externalized:{blob,field,size}` +
+/// extrait borné), `get_blob` ressert l'intégral, et le journal garde
+/// le texte complet (recherche/orchestrateur intacts).
+#[tokio::test]
+#[allow(unused_assignments)]
+async fn events_giant_user_message_externalized() {
+    let d = daemon_test("evmsg").await;
+    let dir = crate::session::Session::create_dir(&d.root, &test_meta("s-msg")).unwrap();
+    let s = crate::session::Session::open(dir, &d.compact, std::sync::Arc::clone(&d.caps)).unwrap();
+    // Fixture : collage >200 Kio journalisé tel quel (l'utilisateur
+    // colle un document entier — rien ne borne la saisie).
+    let giant = format!("{}{}", "l".repeat(120 * 1024), "é".repeat(120 * 1024));
+    assert!(
+        giant.len() > 200 * 1024,
+        "fixture >200 Kio : {}",
+        giant.len()
+    );
+    s.journal
+        .append(proto::EventKind::UserMessage {
+            text: giant.clone(),
+            steer: false,
+            origin: None,
+            spawn_prompt: false,
+        })
+        .unwrap();
+    s.journal
+        .append(proto::EventKind::AgentText {
+            text: "reçu".into(),
+        })
+        .unwrap();
+    d.sessions.write().await.insert("s-msg".into(), s);
+
+    let (client, server) = tokio::io::duplex(4 * 1024 * 1024);
+    let mut serve = {
+        let d = Arc::clone(&d);
+        tokio::spawn(async move {
+            d.serve_conn(server, "unix#evmsg", None, super::conn_meta())
+                .await
+        })
+    };
+    let (rd, mut wr) = tokio::io::split(client);
+    let mut rd = BufReader::new(rd);
+    let mut next_id = 1u64;
+    macro_rules! call {
+        ($body:expr) => {{
+            let id = next_id;
+            next_id += 1;
+            rpc_call(&mut rd, &mut wr, &mut serve, id, $body).await
+        }};
+    }
+
+    let (elen, ev) = call!(r#""req":"events","session":"s-msg","client":{"kind":"t","proto":4}"#);
+    assert_eq!(ev["ok"], true, "{ev}");
+    assert!(
+        elen <= proto::MAX_FRAME_BYTES + 64,
+        "events avec un user_message >200 Kio = {elen} o"
+    );
+    let events = ev["result"]["events"].as_array().unwrap();
+    assert_eq!(events.len(), 2, "{events:?}");
+    let e0 = &events[0];
+    assert_eq!(e0["type"], "user_message", "{e0}");
+    // Externalisation lazy : extrait borné + pointeur blob.
+    let ext = &e0["externalized"];
+    let blob = ext["blob"].as_str().expect("externalized.blob");
+    assert!(blob.starts_with("blobs/ev1-text"), "{blob}");
+    assert_eq!(ext["field"].as_str().unwrap(), "text");
+    assert_eq!(ext["size"].as_u64().unwrap() as usize, giant.len());
+    let excerpt = e0["text"].as_str().unwrap();
+    assert!(excerpt.len() < 8 * 1024, "extrait = {} o", excerpt.len());
+    assert!(excerpt.starts_with("lll"), "{excerpt:.40}");
+    assert!(excerpt.ends_with('…'), "{excerpt:.40}");
+    // Le second event passe intact.
+    assert_eq!(events[1]["type"], "agent_text", "{events:?}");
+
+    // Récupération à la demande : get_blob pagine le texte intégral.
+    let mut got = String::new();
+    let mut boff = 0u64;
+    let mut total = 0u64;
+    for _ in 0..16 {
+        let body = format!(
+            r#""req":"get_blob","session":"s-msg","blob":"{blob}","offset":{boff},"limit":65536"#
+        );
+        let (blen, b) = call!(&body);
+        assert_eq!(b["ok"], true, "{b}");
+        assert!(blen <= proto::MAX_FRAME_BYTES + 64, "get_blob = {blen} o");
+        let r = &b["result"];
+        total = r["total"].as_u64().unwrap();
+        let chunk = r["data"].as_str().unwrap();
+        let n = r["size"].as_u64().unwrap() as usize;
+        got.push_str(chunk);
+        if n == 0 || (boff as usize) + n >= total as usize {
+            break;
+        }
+        boff += n as u64;
+    }
+    assert_eq!(total as usize, giant.len(), "taille blob ≠ texte");
+    assert_eq!(got, giant, "blob ≠ texte journalisé");
+
+    drop(wr);
+    drop(rd);
+    tokio::time::timeout(std::time::Duration::from_secs(5), serve)
+        .await
+        .expect("serve_conn stuck")
+        .expect("serve_conn task")
+        .unwrap();
+}
+
 /// #465 (acceptance) : `component_info` proto ≥ COMPONENTS_LITE est
 /// borné par construction même avec un catalogue de choix large +
 /// enums à usage unique + descriptions longues — les `choice_sets`

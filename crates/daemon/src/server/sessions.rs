@@ -2533,42 +2533,59 @@ fn session_meta_json(m: &SessionMeta, s: &Arc<Session>) -> Result<Value> {
 /// Borne individuelle par event (#465) : `bound_events_page` garantit
 /// au moins un event par page — sans borne propre, UN event
 /// historique (diff inline ~107 Ko des journaux d'avant
-/// l'externalisation #302) faisait sauter `MAX_FRAME_BYTES`. Deux
-/// étages :
+/// l'externalisation #302, user_message de 500 ko collés #512)
+/// faisait sauter `MAX_FRAME_BYTES`. Trois étages :
 /// 1. externalisation lazy des gros `diff` des tool calls vers un
 ///    blob — même contrat qu'à l'écriture (`diff` = extrait,
 ///    `diff_blob`/`diff_size` renseignés, le client sait déjà les
 ///    rendre et `get_blob` les ressert) ;
-/// 2. filet générique `fit_json_budget` : toute chaîne restante est
+/// 2. externalisation lazy du plus gros champ texte de l'event
+///    (`externalized` : blob + extrait — user_message/agent_text/
+///    peer_message… jamais plus d'omission définitive) ;
+/// 3. filet générique `fit_json_budget` : toute chaîne restante est
 ///    tronquée avec marqueur '…' ; si même le plancher ne tient pas,
 ///    l'event est remplacé par un marqueur `error` borné.
 ///
-/// `SINGLE_EVENT_BYTES` < budget page (48 Kio) pour qu'un event seul
-/// tienne toujours dans la frame avec l'enveloppe.
+/// `budget` = taille sérielle max de l'event seul : 32 Kio pour une
+/// page `events` (plusieurs events + enveloppe sous ~48 Kio), ~56 Kio
+/// pour un push (frame 64 Kio — ne pas dégrader les events 32-64 Kio
+/// qui tenaient déjà). `send_push` réutilise ce traitement : un event
+/// historique/payload ne doit JAMAIS devenir un `event_omitted` —
+/// l'omission n'est plus que le dernier recours d'une structure
+/// infaisable.
+pub(super) fn cap_event(dir: &std::path::Path, mut ev: proto::Event, budget: usize) -> proto::Event {
+    if serde_json::to_string(&ev).map(|s| s.len()).unwrap_or(0) <= budget {
+        return ev;
+    }
+    externalize_event_diff(dir, &mut ev);
+    // Le diff externalisé peut déjà suffire — ne pas externaliser un
+    // second champ pour rien.
+    if serde_json::to_string(&ev).map(|s| s.len()).unwrap_or(0) > budget {
+        externalize_event_payload(dir, &mut ev, budget);
+    }
+    if let Ok(v) = serde_json::to_value(&ev) {
+        if let Some(fit) = crate::jsonutil::fit_json_budget(&v, budget, &[]) {
+            if let Ok(e2) = serde_json::from_value::<proto::Event>(fit) {
+                return e2;
+            }
+        }
+    }
+    // Dernier recours : event marqueur borné — jamais de frame
+    // > cap à cause d'un seul event.
+    ev.kind = proto::EventKind::Error {
+        message: format!("event seq {} omitted: payload exceeds frame budget", ev.seq),
+    };
+    ev.externalized = None;
+    ev
+}
+
 fn cap_events(dir: &std::path::Path, events: Vec<proto::Event>) -> Vec<proto::Event> {
+    // Budget page : un event seul doit laisser la place aux autres
+    // dans la frame (~48 Kio de JSON pour toute la page).
     const SINGLE_EVENT_BYTES: usize = 32 * 1024;
     events
         .into_iter()
-        .map(|mut ev| {
-            if serde_json::to_string(&ev).map(|s| s.len()).unwrap_or(0) <= SINGLE_EVENT_BYTES {
-                return ev;
-            }
-            externalize_event_diff(dir, &mut ev);
-            if let Ok(v) = serde_json::to_value(&ev) {
-                if let Some(fit) = crate::jsonutil::fit_json_budget(&v, SINGLE_EVENT_BYTES, &[]) {
-                    if let Ok(e2) = serde_json::from_value::<proto::Event>(fit) {
-                        ev = e2;
-                        return ev;
-                    }
-                }
-            }
-            // Dernier recours : event marqueur borné — jamais de frame
-            // > cap à cause d'un seul event.
-            ev.kind = proto::EventKind::Error {
-                message: format!("event seq {} omitted: payload exceeds frame budget", ev.seq),
-            };
-            ev
-        })
+        .map(|ev| cap_event(dir, ev, SINGLE_EVENT_BYTES))
         .collect()
 }
 
@@ -2632,6 +2649,99 @@ fn externalize_event_diff(dir: &std::path::Path, ev: &mut proto::Event) {
             *diff = Some(excerpt);
             *diff_size = Some(size);
         }
+    }
+}
+
+/// Étape 2 de `cap_event` (#512) : externalisation générique du plus
+/// gros champ texte de l'event — `user_message` de 500 ko collés
+/// (lore/document en roleplay), `agent_text` accumulé, `peer_message`,
+/// `input` d'un tool_call… Le contenu part dans
+/// `blobs/ev<seq>-<champ>.txt` ; le champ ne garde qu'un extrait
+/// borné et `ev.externalized` pointe le blob — le client le relit
+/// par tranches via `get_blob`, plus jamais d'`event_omitted`.
+/// Le journal n'est PAS réécrit : l'event stocké garde son texte
+/// intégral (recherche, first_post, orchestrateur intacts) — seule
+/// la forme servie est bornée, ce qui couvre aussi les journaux
+/// d'avant le correctif sans migration.
+fn externalize_event_payload(dir: &std::path::Path, ev: &mut proto::Event, budget: usize) {
+    /// Coût sérialisé max de l'extrait conservé dans le champ —
+    /// borné pour que l'event tout entier tienne sous `budget`.
+    const EXCERPT_BUDGET: usize = 8 * 1024;
+    const EXCERPT_CHARS: usize = 4 * 1024;
+    /// Champs porteurs d'un contenu lisible jugé « message ». Les
+    /// métadonnées (call_id, status, origin…) sont trop petites pour
+    /// compter ; `diff`/`diff_blob`/`excerpt`/`blob` ont déjà leur
+    /// mécanisme (étape 1 / ToolCall.blob) et `answer`/`schema`/
+    /// `params` sont des Value non-string pour l'essentiel — le
+    /// filet `fit_json_budget` couvre leurs formes exotiques.
+    const FIELDS: &[&str] = &["text", "message", "detail", "input", "title", "answer"];
+    // Plancher : un champ qui tient déjà dans le quart du budget ne
+    // gagne rien à être externalisé (l'extrait coûte presque aussi
+    // cher) — le filet `fit_json_budget` suffit.
+    let floor = budget / 4;
+    // Un SEUL champ est externalisé : `externalized` ne porte qu'un
+    // pointeur — un second champ hors budget retombe sur le filet
+    // `fit_json_budget` (extrait seul, jamais d'omission).
+    let Ok(mut v) = serde_json::to_value(&*ev) else {
+        return;
+    };
+    let Some(obj) = v.as_object_mut() else {
+        return;
+    };
+    // Le plus gros champ candidat par coût SÉRISÉ (l'échappement JSON
+    // peut gonfler ~6× — même piège que #465).
+    let mut best: Option<(String, usize)> = None;
+    for f in FIELDS {
+        // Un event déjà externalisé ne re-externalise pas son champ.
+        if ev
+            .externalized
+            .as_ref()
+            .is_some_and(|x| x.field == *f)
+        {
+            continue;
+        }
+        let Some(s) = obj.get(*f).and_then(|x| x.as_str()) else {
+            continue;
+        };
+        let cost = crate::jsonutil::json_str_cost(s);
+        if cost <= floor {
+            continue;
+        }
+        if best.as_ref().map(|(_, c)| cost > *c).unwrap_or(true) {
+            best = Some((f.to_string(), cost));
+        }
+    }
+    let Some((field, _)) = best else { return };
+    let Some(s) = obj
+        .get(&field)
+        .and_then(|x| x.as_str())
+        .map(str::to_string)
+    else {
+        return;
+    };
+    let size = s.len() as u64;
+    let name = format!("ev{}-{}.txt", ev.seq, field);
+    let Ok(rel) = journal::write_blob_once(dir, &name, s.as_bytes()) else {
+        // Blob impossible : on laisse le filet fit_json_budget
+        // tronquer — la borne de frame prime.
+        return;
+    };
+    let mut excerpt: String = s.chars().take(EXCERPT_CHARS).collect();
+    excerpt.push('…');
+    if crate::jsonutil::json_str_cost(&excerpt) > EXCERPT_BUDGET {
+        excerpt = crate::jsonutil::json_budget_truncate(&excerpt, EXCERPT_BUDGET);
+    }
+    obj.insert(field.clone(), serde_json::Value::String(excerpt));
+    obj.insert(
+        "externalized".to_string(),
+        serde_json::json!({
+            "blob": rel,
+            "field": field,
+            "size": size,
+        }),
+    );
+    if let Ok(e2) = serde_json::from_value::<proto::Event>(v) {
+        *ev = e2;
     }
 }
 
