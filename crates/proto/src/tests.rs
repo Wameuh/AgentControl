@@ -183,3 +183,76 @@ fn rpc_methods_wire() {
     // Pas de doublon dans la liste annoncée.
     assert_eq!(RPC_METHODS.len(), listed.len());
 }
+
+/// `set_session_parent` : null → None (repli spawned_by), "" →
+/// Some("") (détachée explicite), id → Some(id) — les trois états de
+/// la surcharge display_parent traversent le fil sans ambiguïté.
+#[test]
+fn set_session_parent_wire() {
+    for (parent_json, expected) in [
+        ("null", None),
+        (r#""""#, Some("".to_string())),
+        (r#""s-9""#, Some("s-9".to_string())),
+    ] {
+        let txt = format!(
+            r#"{{"id":1,"req":"set_session_parent","session":"s-1","parent":{parent_json}}}"#
+        );
+        let back: Request = serde_json::from_str(&txt).unwrap();
+        let ReqKind::SetSessionParent { session, parent } = back.req else {
+            panic!("variant inattendue");
+        };
+        assert_eq!(session, "s-1");
+        assert_eq!(parent, expected);
+    }
+}
+
+/// `tree_parent` : display_parent prime sur spawned_by — absent/null
+/// = repli spawned_by, "" = détachée (repli NON consulté), id =
+/// parent explicite. None = racine du compartiment.
+#[test]
+fn tree_parent_override() {
+    let base = |display_parent: Option<String>, spawned_by: Option<String>| SessionMeta {
+        id: "s-1".into(),
+        agent: "devin".into(),
+        title: "t".into(),
+        cwd: "/w".into(),
+        reported_cwd: None,
+        created_at: "2026-01-01T00:00:00Z".into(),
+        native_session_id: None,
+        mode: None,
+        model: None,
+        model_source: None,
+        model_override_sid: None,
+        supports_load: None,
+        available_modes: vec![],
+        available_commands: vec![],
+        available_models: vec![],
+        advisor: None,
+        advisor_models: vec![],
+        config_options: vec![],
+        pending_config: Default::default(),
+        desired_config: Default::default(),
+        state: "idle".into(),
+        group: None,
+        spawned_by,
+        display_parent,
+        origin: None,
+        context_used: None,
+        context_size: None,
+        last_error: None,
+        wait: None,
+        state_since: None,
+    };
+    // Repli spawned_by quand pas de surcharge.
+    let m = base(None, Some("s-0".into()));
+    assert_eq!(m.tree_parent(), Some("s-0"));
+    // "" = détachée : spawned_by ignoré, racine.
+    let m = base(Some(String::new()), Some("s-0".into()));
+    assert_eq!(m.tree_parent(), None);
+    // id explicite prime sur spawned_by.
+    let m = base(Some("s-2".into()), Some("s-0".into()));
+    assert_eq!(m.tree_parent(), Some("s-2"));
+    // Ni l'un ni l'autre → racine.
+    let m = base(None, None);
+    assert_eq!(m.tree_parent(), None);
+}

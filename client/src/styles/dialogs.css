@@ -230,6 +230,26 @@ dialog input[type="checkbox"]:focus-visible {
 #g-name { width:100%; box-sizing:border-box; background:rgba(var(--tint-rgb),.05); color:var(--ink);
   border:1px solid var(--line); border-radius:8px; padding:8px 10px; font:inherit; margin:8px 0 }
 
+/* Dialogue « Déplacer… » (display_parent) : liste de cibles —
+   auto/détachée puis sessions candidates, triées par titre. */
+#dlg-move { max-width: 420px; }
+#mv-summary { margin: 0; font-size: 13px; color: var(--muted); }
+#mv-list { display: flex; flex-direction: column; gap: 2px; max-height: 50vh; overflow-y: auto; }
+.mv-item {
+  display: flex; align-items: baseline; gap: 8px; width: 100%;
+  padding: 7px 10px; border: 0; border-radius: 8px; background: none;
+  color: var(--ink); font: inherit; font-size: 13px; text-align: left;
+  cursor: pointer;
+}
+.mv-item:hover { background: rgba(var(--tint-rgb), .08); }
+.mv-item.cur { color: var(--accent-ink); }
+.mv-t { flex: none; max-width: 55%; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.mv-s { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
+  color: var(--dim); font-size: 11.5px; }
+.mv-cur { flex: none; font-size: 10.5px; color: var(--accent-ink); }
+.mv-pick { padding: 8px 10px 2px; font-size: 10.5px; font-weight: 600;
+  letter-spacing: .4px; text-transform: uppercase; color: var(--dim); }
+
 /* Dissolve+delete d'un groupe : résumé + avertissements (états
    actifs, sessions d'orchestrateur, waiters ac-wait). */
 #gd-summary { margin: 0; font-size: 13px; }

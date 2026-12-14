@@ -745,6 +745,16 @@ impl Session {
         self.save_meta();
     }
 
+    /// Surcharge d'organisation `display_parent` (arbre sidebar) —
+    /// voir le champ proto : null = suivi spawned_by, "" = détachée,
+    /// id = enfant. Trimée ; une valeur blanche devient "" (détachée).
+    /// Cosmétique : `spawned_by` n'est jamais touché.
+    pub fn set_display_parent(&self, parent: Option<String>) {
+        self.meta.lock().unwrap().display_parent =
+            parent.map(|p| p.trim().to_string());
+        self.save_meta();
+    }
+
     /// Renomme : meta local posée immédiatement + tentative
     /// session/rename chez l'agent (optionnelle). L'appel ACP est
     /// DIFFÉRÉ quand un tour vole (busy / active_prompts / compact) —

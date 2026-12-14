@@ -89,6 +89,7 @@ Useful requests outside acctl:
 | req | effect |
 |---|---|
 | `set_session_group {session, group\|null}` | group/ungroup |
+| `set_session_parent {session, parent}` | display_parent override: `parent:null` = follow spawned_by, `""` = detached (compartment root), `"s-x"` = child of s-x — cosmetic, spawned_by untouched |
 | `rename_session {session, title}` | rename |
 | `session_info {session}` | full metadata (available modes/models/commands) |
 | `list_sessions` | full JSON metadata (group, spawned_by, context_used…) |

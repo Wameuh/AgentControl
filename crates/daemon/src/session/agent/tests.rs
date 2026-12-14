@@ -49,6 +49,7 @@ fn tmp_session_cfg(
         state: "interrupted".into(),
         group: None,
         spawned_by: None,
+        display_parent: None,
         origin: None,
         context_used: None,
         context_size: None,

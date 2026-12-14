@@ -573,6 +573,7 @@ fn meta(agent: &str) -> proto::SessionMeta {
         state: "idle".into(),
         group: None,
         spawned_by: None,
+        display_parent: None,
         origin: None,
         context_used: None,
         context_size: None,

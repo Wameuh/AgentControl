@@ -656,6 +656,7 @@ fn rev_meta(state: &str, kind: Option<&str>) -> SessionMeta {
         state: state.into(),
         group: None,
         spawned_by: None,
+        display_parent: None,
         origin: Some(PR_REVIEW_ORIGIN.into()),
         context_used: None,
         context_size: None,
