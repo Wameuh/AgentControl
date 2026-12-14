@@ -859,6 +859,10 @@ export class Sidebar {
     const sess = app.lastSessions.map((s) => [
       s.conn ?? "", s.id, s.title, s.agent, s.group ?? "", s.state,
       s.offline ? 1 : 0, s.origin ?? "", s.spawned_by ?? "",
+      // Parent d'affichage effectif : sans lui, un reparent/détache
+      // sans autre changement de meta ne rebuildait pas l'arbre
+      // (renderSig inchangée → renderList sortait tôt).
+      treeParent(s) ?? "",
       s.last_error ?? null, s.wait ?? null, stateAgeBucket(s),
     ]);
     const connKeys = [

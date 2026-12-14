@@ -2136,6 +2136,14 @@ impl Daemon {
         parent: Option<String>,
     ) -> Result<Value> {
         let s = self.get_session(&session).await?;
+        // Validation + écriture sous le MÊME write-lock : deux
+        // reparentages croisés concurrents (A→B pendant que B→A) ne
+        // peuvent plus se valider mutuellement sur des metas
+        // pré-écriture puis refermer un cycle — le second attend le
+        // premier et voit sa valeur déjà posée via meta_snapshot.
+        // `set_display_parent` est synchrone (meta + meta.json) : pas
+        // d'`.await` sous le guard.
+        let sessions = self.sessions.write().await;
         if let Some(pid) = parent
             .as_deref()
             .map(str::trim)
@@ -2144,7 +2152,6 @@ impl Daemon {
             if pid == session {
                 anyhow::bail!("a session cannot be its own display parent");
             }
-            let sessions = self.sessions.read().await;
             if !sessions.contains_key(pid) {
                 anyhow::bail!("unknown parent session: {pid}");
             }
@@ -2167,6 +2174,7 @@ impl Daemon {
             }
         }
         s.set_display_parent(parent);
+        drop(sessions);
         Ok(json!({"parent": s.meta_snapshot().display_parent}))
     }
 

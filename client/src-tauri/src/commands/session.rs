@@ -608,6 +608,7 @@ fn req_from(method: &str, p: Value) -> Result<ReqKind, String> {
         "delete_session" => ReqKind::DeleteSession { session: s("session") },
         "rename_session" => ReqKind::RenameSession { session: s("session"), title: s("title") },
         "set_session_group" => ReqKind::SetSessionGroup { session: s("session"), group: so("group") },
+        "set_session_parent" => ReqKind::SetSessionParent { session: s("session"), parent: so("parent") },
         "events" => ReqKind::Events {
             session: s("session"),
             before_seq: p.get("before_seq").and_then(Value::as_u64),
@@ -924,6 +925,44 @@ mod tests {
             if window.as_deref() == Some("7d")));
         let req = req_from("backlog_metrics", json!({})).unwrap();
         assert!(matches!(req, ReqKind::BacklogMetrics { window: None }));
+    }
+
+    /// `set_session_parent` : parent Option — absent/null → None
+    /// (repli spawned_by), "" → Some("") (détachée), id → Some(id).
+    /// La distinction ""/absent est portée par le fil, pas par le
+    /// typage Rust (Option ne distingue pas "" de valeur absente —
+    /// c'est bien le sérialisé qui compte).
+    #[test]
+    fn req_from_set_session_parent() {
+        let req = req_from(
+            "set_session_parent",
+            json!({"session": "s1", "parent": "s2"}),
+        )
+        .unwrap();
+        assert!(matches!(req, ReqKind::SetSessionParent { ref session, ref parent }
+            if session.as_str() == "s1" && parent.as_deref() == Some("s2")));
+        let wire = serde_json::to_value(&req).unwrap();
+        assert_eq!(wire["req"], "set_session_parent");
+        assert_eq!(wire["parent"], "s2");
+
+        // "" = détachée explicite : MUST rester Some("") sur le fil —
+        // l'aplatissement en None suivrait spawned_by à la place.
+        let req = req_from(
+            "set_session_parent",
+            json!({"session": "s1", "parent": ""}),
+        )
+        .unwrap();
+        assert!(matches!(req, ReqKind::SetSessionParent { ref parent, .. }
+            if parent.as_deref() == Some("")));
+        assert_eq!(serde_json::to_value(&req).unwrap()["parent"], "");
+
+        // null/absent → None (repli spawned_by).
+        let req = req_from(
+            "set_session_parent",
+            json!({"session": "s1", "parent": null}),
+        )
+        .unwrap();
+        assert!(matches!(req, ReqKind::SetSessionParent { parent: None, .. }));
     }
 
     /// Le bras final doit rester identifiable comme erreur LOCALE :
