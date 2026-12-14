@@ -2553,7 +2553,11 @@ fn session_meta_json(m: &SessionMeta, s: &Arc<Session>) -> Result<Value> {
 /// historique/payload ne doit JAMAIS devenir un `event_omitted` —
 /// l'omission n'est plus que le dernier recours d'une structure
 /// infaisable.
-pub(super) fn cap_event(dir: &std::path::Path, mut ev: proto::Event, budget: usize) -> proto::Event {
+pub(super) fn cap_event(
+    dir: &std::path::Path,
+    mut ev: proto::Event,
+    budget: usize,
+) -> proto::Event {
     if serde_json::to_string(&ev).map(|s| s.len()).unwrap_or(0) <= budget {
         return ev;
     }
@@ -2710,11 +2714,7 @@ fn externalize_event_payload(dir: &std::path::Path, ev: &mut proto::Event, budge
     let mut best: Option<(String, usize)> = None;
     for f in FIELDS {
         // Un event déjà externalisé ne re-externalise pas son champ.
-        if ev
-            .externalized
-            .as_ref()
-            .is_some_and(|x| x.field == *f)
-        {
+        if ev.externalized.as_ref().is_some_and(|x| x.field == *f) {
             continue;
         }
         let Some(s) = obj.get(*f).and_then(|x| x.as_str()) else {
@@ -2729,11 +2729,7 @@ fn externalize_event_payload(dir: &std::path::Path, ev: &mut proto::Event, budge
         }
     }
     let Some((field, _)) = best else { return };
-    let Some(s) = obj
-        .get(&field)
-        .and_then(|x| x.as_str())
-        .map(str::to_string)
-    else {
+    let Some(s) = obj.get(&field).and_then(|x| x.as_str()).map(str::to_string) else {
         return;
     };
     let size = s.len() as u64;
