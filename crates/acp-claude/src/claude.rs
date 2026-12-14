@@ -157,7 +157,8 @@ impl Shared {
     }
 
     /// Message user vers claude (prompt ou steer mid-turn — claude
-    /// les met en file et émet un `result` par message, dans l'ordre).
+    /// les queue ; un message arrivé pendant un tour peut être
+    /// fusionné à sa fin et soldé par SON result).
     /// `uuid` est echo par claude sur le `result` qui solde ce
     /// message (`user_message_uuids`) : c'est la clé de corrélation
     /// exacte entre un prompt et sa résolution (#515).
@@ -1232,6 +1233,15 @@ async fn handle_result(shared: &Arc<Shared>, v: &Value) {
     //
     // Même logique côté uuid : un result ne matchant AUCUN waiter
     // appartient à un tour déjà résolu (fallback/kill) → absorbé.
+    //
+    // `user_message_uuid` SINGULIER : ne porte que le DERNIER message
+    // fusionné — pas une liste complète. Les messages user étant
+    // consommés FIFO, on solde le PRÉFIXE de la file jusqu'au waiter
+    // matché inclus : les prompts absorbés par des tours précédents
+    // dont le result s'est perdu sont soldés avec (attribution
+    // dégradée, identique au FIFO historique) au lieu de rester
+    // orphelins — sans ça un steer fusionné sur un CLI intermédiaire
+    // orphelinerait le prompt PRINCIPAL.
     enum Pop {
         Uuid(Vec<oneshot::Sender<Result<Value, RpcError>>>),
         Waiter(Option<oneshot::Sender<Result<Value, RpcError>>>),
@@ -1246,45 +1256,68 @@ async fn handle_result(shared: &Arc<Shared>, v: &Value) {
             q.late_results.pop_front();
         }
         let abnormal = aborted || is_error || subtype.starts_with("error");
-        if !result_uuids.is_empty() {
-            // Soldes exacts par uuid — l'ordre de la file est
-            // préservé pour les waiters non listés.
-            let drained: Vec<PromptWaiter> = q.waiters.drain(..).collect();
-            let (hit, miss): (Vec<_>, Vec<_>) = drained
-                .into_iter()
-                .partition(|w| result_uuids.iter().any(|u| u == &w.uuid));
-            q.waiters = miss.into_iter().collect();
-            let senders: Vec<_> = hit.into_iter().map(|w| w.tx).collect();
-            if senders.is_empty() {
-                // Tour déjà résolu (fallback/kill) : le result
-                // tardif est absorbé, et consomme le crédit de
-                // late-result s'il y en a un — c'est lui qu'il
-                // solde.
-                q.late_results.pop_front();
-                Pop::Late
-            } else {
-                q.resolved += senders.len() as u64;
-                Pop::Uuid(senders)
-            }
-        } else {
-            // Le crédit n'absorbe que les results cohérents avec la
-            // fin armée (end_turn/stop_sequence) : un result
-            // max_tokens ou refusal est forcément celui du tour
-            // SUIVANT — le tour soldé par fallback avait un stop
-            // terminal end_turn, le sien ne peut pas être
-            // max_tokens. Sans ce garde-fou, le result propre de P2
-            // serait absorbé et P2 resterait pendu (ces stops
-            // n'arment pas de pending_end → pas de fallback non plus).
-            let absorbable = matches!(stop_reason, Some("end_turn") | Some("stop_sequence"));
-            if !had_pending && !abnormal && absorbable && q.late_results.pop_front().is_some() {
-                Pop::Late
-            } else {
-                let w = q.waiters.pop_front();
-                let tx = w.map(|w| w.tx);
-                if tx.is_some() {
-                    q.resolved += 1;
+        match result_uuids {
+            ResultUuids::Full(list) if !list.is_empty() => {
+                // Soldes exacts par uuid — l'ordre de la file est
+                // préservé pour les waiters non listés.
+                let drained: Vec<PromptWaiter> = q.waiters.drain(..).collect();
+                let (hit, miss): (Vec<_>, Vec<_>) = drained
+                    .into_iter()
+                    .partition(|w| list.iter().any(|u| u == &w.uuid));
+                q.waiters = miss.into_iter().collect();
+                let senders: Vec<_> = hit.into_iter().map(|w| w.tx).collect();
+                if senders.is_empty() {
+                    // Tour déjà résolu (fallback/kill) : le result
+                    // tardif est absorbé, et consomme le crédit de
+                    // late-result s'il y en a un — c'est lui qu'il
+                    // solde.
+                    q.late_results.pop_front();
+                    Pop::Late
+                } else {
+                    q.resolved += senders.len() as u64;
+                    Pop::Uuid(senders)
                 }
-                Pop::Waiter(tx)
+            }
+            ResultUuids::Last(u) => {
+                let drained: Vec<PromptWaiter> = q.waiters.drain(..).collect();
+                match drained.iter().position(|w| w.uuid == u) {
+                    Some(i) => {
+                        let mut it = drained.into_iter();
+                        let prefix: Vec<PromptWaiter> = it.by_ref().take(i + 1).collect();
+                        q.waiters = it.collect();
+                        let senders: Vec<_> = prefix.into_iter().map(|w| w.tx).collect();
+                        q.resolved += senders.len() as u64;
+                        Pop::Uuid(senders)
+                    }
+                    None => {
+                        q.waiters = drained.into_iter().collect();
+                        q.late_results.pop_front();
+                        Pop::Late
+                    }
+                }
+            }
+            // Full vide ou aucun champ uuid → repli FIFO.
+            ResultUuids::Full(_) | ResultUuids::None => {
+                // Le crédit n'absorbe que les results cohérents avec
+                // la fin armée (end_turn/stop_sequence) : un result
+                // max_tokens ou refusal est forcément celui du tour
+                // SUIVANT — le tour soldé par fallback avait un stop
+                // terminal end_turn, le sien ne peut pas être
+                // max_tokens. Sans ce garde-fou, le result propre de
+                // P2 serait absorbé et P2 resterait pendu (ces stops
+                // n'arment pas de pending_end → pas de fallback non
+                // plus).
+                let absorbable = matches!(stop_reason, Some("end_turn") | Some("stop_sequence"));
+                if !had_pending && !abnormal && absorbable && q.late_results.pop_front().is_some() {
+                    Pop::Late
+                } else {
+                    let w = q.waiters.pop_front();
+                    let tx = w.map(|w| w.tx);
+                    if tx.is_some() {
+                        q.resolved += 1;
+                    }
+                    Pop::Waiter(tx)
+                }
             }
         }
     };
@@ -1323,13 +1356,20 @@ async fn handle_result(shared: &Arc<Shared>, v: &Value) {
     }
 }
 
-/// Uuids des messages user soldés par ce `result` :
-/// `user_message_uuids` liste TOUS les prompts fusionnés au tour
-/// (CLI ≥ 2.1.259) ; `user_message_uuid` (singulier) n'en porte que
-/// le dernier — repli pour les versions intermédiaires. Vide = pas
-/// de corrélation possible (très vieux CLI) → FIFO.
-fn result_user_uuids(v: &Value) -> Vec<String> {
-    let mut out: Vec<String> = v
+/// Corrélation uuid d'un `result` : `Full` = liste COMPLÈTE des
+/// prompts fusionnés au tour (`user_message_uuids`, CLI ≥ 2.1.259) ;
+/// `Last` = uuid du DERNIER message fusionné seulement
+/// (`user_message_uuid`, versions intermédiaires — insuffisant pour
+/// une correspondance exacte, d'où le solde du préfixe) ; `None` =
+/// aucun champ → repli FIFO.
+enum ResultUuids {
+    Full(Vec<String>),
+    Last(String),
+    None,
+}
+
+fn result_user_uuids(v: &Value) -> ResultUuids {
+    let full: Vec<String> = v
         .get("user_message_uuids")
         .and_then(Value::as_array)
         .map(|a| {
@@ -1340,16 +1380,17 @@ fn result_user_uuids(v: &Value) -> Vec<String> {
                 .collect()
         })
         .unwrap_or_default();
-    if out.is_empty() {
-        if let Some(u) = v
-            .get("user_message_uuid")
-            .and_then(Value::as_str)
-            .filter(|s| !s.is_empty())
-        {
-            out.push(u.to_string());
-        }
+    if !full.is_empty() {
+        return ResultUuids::Full(full);
     }
-    out
+    match v
+        .get("user_message_uuid")
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty())
+    {
+        Some(u) => ResultUuids::Last(u.to_string()),
+        None => ResultUuids::None,
+    }
 }
 
 /// Message d'échec d'un `result` — toujours explicite. `errors[]`

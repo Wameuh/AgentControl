@@ -722,6 +722,62 @@ async fn merged_steer_settles_with_turn_error_result() {
     assert_no_silence_notice(&mut c).await;
 }
 
+/// #515 (revue) : CLI intermédiaire n'exposant que
+/// `user_message_uuid` SINGULIER — il ne porte que le DERNIER message
+/// fusionné. Sur un steer fusionné à un tour qui meurt en erreur, le
+/// result ne liste que l'uuid du steer : l'adaptateur doit solder le
+/// PRÉFIXE de la file jusqu'à lui (P1 puis P2) — sinon le prompt
+/// principal resterait orphelin, pire que le FIFO historique.
+#[tokio::test]
+async fn singular_uuid_settles_merged_prefix_on_error() {
+    let turn = json!([
+        {"_sleep":0.3},
+        {"_merge_user": true},
+        err_result_429()
+    ]);
+    let mut scen = init_scenario(json!([turn]));
+    scen["default_turn"] = json!([]);
+    scen["uuid_mode"] = json!("single");
+    scen["_env"] = silence_env();
+    let (mut c, _d) = start(scen).await;
+    let r = handshake(&mut c).await;
+    let sid = r["sessionId"].as_str().unwrap().to_string();
+
+    let id1 = c.next_id;
+    c.next_id += 1;
+    c.send(
+        json!({"jsonrpc":"2.0","id":id1,"method":"session/prompt","params":{
+        "sessionId":sid,"prompt":[{"type":"text","text":"one"}]}}),
+    )
+    .await;
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    let id2 = c.next_id;
+    c.next_id += 1;
+    c.send(
+        json!({"jsonrpc":"2.0","id":id2,"method":"session/prompt","params":{
+        "sessionId":sid,"prompt":[{"type":"text","text":"two"}]}}),
+    )
+    .await;
+
+    // Le result singulier (uuid du steer) solde le préfixe : LES DEUX
+    // prompts sont résolus — aucun hang, aucun orphelin.
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(30);
+    let (mut r1, mut r2) = (None, None);
+    while r1.is_none() || r2.is_none() {
+        let v = c.recv(deadline).await;
+        if v.get("id") == Some(&json!(id1)) {
+            r1 = Some(v);
+        } else if v.get("id") == Some(&json!(id2)) {
+            r2 = Some(v);
+        }
+    }
+    for (tag, r) in [("P1", r1), ("P2", r2)] {
+        let e = r.unwrap()["error"]["message"].as_str().unwrap().to_string();
+        assert!(e.contains("rate_limit_error"), "{tag}: {e}");
+    }
+    assert_no_silence_notice(&mut c).await;
+}
+
 /// #515 (correction review) : un prompt ÉCRIT mais PAS encore
 /// consommé par le tour (user_message_uuids ne le liste pas) ne doit
 /// PAS être soldé par le result d'erreur du tour en cours — claude

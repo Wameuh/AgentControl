@@ -14,10 +14,12 @@ Scénario :
 fusionné : son uuid rejoint ceux du tour, comme un steer claude).
 
 Corrélation : chaque ligne user porte un `uuid` (posé par
-l'adaptateur) ; le `result` d'un tour échoie `user_message_uuids`
-avec les uuid des messages qu'il a consommés (comme le vrai CLI
-≥ 2.1.259). `"uuid_echo": false` dans le scénario désactive l'écho
-(CLI ancien → repli FIFO côté adaptateur).
+l'adaptateur) ; le `result` d'un tour échoie les uuid des messages
+qu'il a consommés (comme le vrai CLI). `"uuid_mode"` dans le
+scénario : "full" (défaut — `user_message_uuids` + singulier, CLI
+≥ 2.1.259), "single" (singulier seul — CLI intermédiaire, ne porte
+que le DERNIER message fusionné), "off" (aucun champ — repli FIFO ;
+`"uuid_echo": false` équivaut à "off").
 """
 import json
 import os
@@ -33,9 +35,11 @@ default_turn = scenario.get("default_turn", [])
 on_interrupt = scenario.get("on_interrupt", [])
 pending_users = []
 # Uuids des messages user consommés par le tour courant — échoie
-# dans `user_message_uuids` du prochain result (puis remis à zéro :
-# un tour sans result laisse son uuid orphelin, comme le vrai bug).
-uuid_echo = scenario.get("uuid_echo", True)
+# dans le prochain result (puis remis à zéro : un tour sans result
+# laisse son uuid orphelin, comme le vrai bug).
+uuid_mode = scenario.get("uuid_mode") or (
+    "off" if scenario.get("uuid_echo") is False else "full"
+)
 turn_uuids = []
 # État session factice : effortLevel posé par apply_flag_settings,
 # relu par get_settings (comme le vrai claude).
@@ -56,8 +60,20 @@ def emit(evt):
     if "_perm_wait" in evt:
         return
     if evt.get("type") == "result":
-        if uuid_echo and turn_uuids and "user_message_uuids" not in evt:
-            evt = dict(evt, user_message_uuids=list(turn_uuids))
+        if (
+            uuid_mode != "off"
+            and turn_uuids
+            and "user_message_uuids" not in evt
+            and "user_message_uuid" not in evt
+        ):
+            if uuid_mode == "single":
+                evt = dict(evt, user_message_uuid=turn_uuids[-1])
+            else:
+                evt = dict(
+                    evt,
+                    user_message_uuid=turn_uuids[-1],
+                    user_message_uuids=list(turn_uuids),
+                )
         turn_uuids.clear()
     sys.stdout.write(json.dumps(evt) + "\n")
     sys.stdout.flush()

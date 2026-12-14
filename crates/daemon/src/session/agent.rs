@@ -1576,10 +1576,13 @@ impl Session {
             && v.pointer("/params/update/watchdog")
                 .and_then(Value::as_bool)
                 == Some(true);
-        // Session déjà en erreur : plus aucun prompt ne peut être « en
-        // vol » de façon légitime — une notice « silent » de
-        // l'adaptateur n'est que du bruit de waiter orphelin (#515),
-        // et son conseil « interrupt to recover » est sans objet.
+        // Session déjà en erreur : l'erreur principale est visible et
+        // le « interrupt to recover » de la notice est sans objet —
+        // les notices « silent » répétées n'y sont que du bruit
+        // (waiters orphelins des vieux CLI sans corrélation uuid,
+        // #515). Arbitre assumé : un prompt encore légitimement en
+        // vol (steer non consommé) qui se figerait ne serait plus
+        // signalé — rare, et l'erreur reste de toute façon affichée.
         if synthetic_notice && self.meta_snapshot().state == "error" {
             return;
         }
