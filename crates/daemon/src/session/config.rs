@@ -750,8 +750,7 @@ impl Session {
     /// id = enfant. Trimée ; une valeur blanche devient "" (détachée).
     /// Cosmétique : `spawned_by` n'est jamais touché.
     pub fn set_display_parent(&self, parent: Option<String>) {
-        self.meta.lock().unwrap().display_parent =
-            parent.map(|p| p.trim().to_string());
+        self.meta.lock().unwrap().display_parent = parent.map(|p| p.trim().to_string());
         self.save_meta();
     }
 

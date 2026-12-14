@@ -2144,11 +2144,7 @@ impl Daemon {
         // `set_display_parent` est synchrone (meta + meta.json) : pas
         // d'`.await` sous le guard.
         let sessions = self.sessions.write().await;
-        if let Some(pid) = parent
-            .as_deref()
-            .map(str::trim)
-            .filter(|p| !p.is_empty())
-        {
+        if let Some(pid) = parent.as_deref().map(str::trim).filter(|p| !p.is_empty()) {
             if pid == session {
                 anyhow::bail!("a session cannot be its own display parent");
             }

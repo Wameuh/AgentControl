@@ -2375,12 +2375,8 @@ async fn set_session_parent_guards_and_cleanup() {
     let d = daemon_test("sparent").await;
     for id in ["s-a", "s-b", "s-c"] {
         let dir = crate::session::Session::create_dir(&d.root, &test_meta(id)).unwrap();
-        let s = crate::session::Session::open(
-            dir,
-            &d.compact,
-            std::sync::Arc::clone(&d.caps),
-        )
-        .unwrap();
+        let s =
+            crate::session::Session::open(dir, &d.compact, std::sync::Arc::clone(&d.caps)).unwrap();
         d.sessions.write().await.insert(id.into(), s);
     }
 
