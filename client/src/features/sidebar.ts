@@ -21,7 +21,7 @@ import { PrListView, prBadge, prCited, prUnresolved, repoLabel, type PrRow } fro
 import { BacklogView } from "./backlog";
 import type { ChatView } from "./chat-view";
 import type { AcTransport, ConnectionManager } from "./connections";
-import { grpNorm, grpParent, inSubtree } from "./groups";
+import { displayAncestors, grpNorm, grpParent, inSubtree, treeParent } from "./groups";
 import type { GroupStore } from "./groups";
 import { stateDiff } from "./state-diff";
 import { notifications } from "./notifications";
@@ -123,9 +123,11 @@ interface GNode {
 }
 
 /** Ordonne un compartiment de sessions en arbre parent→sous-agents :
- *  une session spawnée (spawned_by) dont la créatrice est rendue dans le
- *  même compartiment s'y imbrique juste après elle (depth+1) ; les
- *  orphelines (parent supprimé, autre groupe, filtré) restent racines.
+ *  une session dont le parent d'affichage effectif (treeParent —
+ *  surcharge display_parent prioritaire, spawned_by en repli) est
+ *  rendue dans le même compartiment s'y imbrique juste après elle
+ *  (depth+1) ; les orphelines (parent supprimé, autre groupe, filtré,
+ *  détachée explicite) restent racines.
  *  Garde-fou cycles (meta corrompu) : tout nœud non atteint ressort
  *  racine plutôt que disparaître. Retour aplatie dans l'ordre d'affichage. */
 function nestSessions(rows: SessionMeta[]): { s: SessionMeta; depth: number }[] {
@@ -133,7 +135,7 @@ function nestSessions(rows: SessionMeta[]): { s: SessionMeta; depth: number }[] 
   const byParent = new Map<string, SessionMeta[]>();
   const roots: SessionMeta[] = [];
   for (const s of rows) {
-    const p = s.spawned_by;
+    const p = treeParent(s);
     if (p && ids.has(p)) {
       const a = byParent.get(p);
       if (a) a.push(s); else byParent.set(p, [s]);
@@ -857,6 +859,10 @@ export class Sidebar {
     const sess = app.lastSessions.map((s) => [
       s.conn ?? "", s.id, s.title, s.agent, s.group ?? "", s.state,
       s.offline ? 1 : 0, s.origin ?? "", s.spawned_by ?? "",
+      // Parent d'affichage effectif : sans lui, un reparent/détache
+      // sans autre changement de meta ne rebuildait pas l'arbre
+      // (renderSig inchangée → renderList sortait tôt).
+      treeParent(s) ?? "",
       s.last_error ?? null, s.wait ?? null, stateAgeBucket(s),
     ]);
     const connKeys = [
@@ -1178,7 +1184,12 @@ export class Sidebar {
           grpParent(p.path) !== target;
       }
       const s = app.lastSessions.find((x) => x.id === p.id);
-      return !!s && grpNorm(s.group ?? "") !== target;
+      if (!s) return false;
+      // No-op seulement si le groupe est déjà le bon ET qu'il n'y a
+      // pas de surcharge à poser : une session nichée sous une autre
+      // du même groupe DOIT pouvoir être déposée sur le header pour
+      // se détacher (sinon le geste serait impossible à cet endroit).
+      return grpNorm(s.group ?? "") !== target || treeParent(s) !== null;
     };
     el.addEventListener("dragover", (e) => {
       if (e.dataTransfer?.types.includes(DTYPE) && ok(this.dragPayload)) {
@@ -1202,8 +1213,60 @@ export class Sidebar {
         } else {
           const s = app.lastSessions.find((x) => x.id === d.id);
           if (!s) return;
-          await this.groups.applyAssign(s, target || undefined);
+          // Header de groupe/connexion = rang du compartiment : sur un
+          // démon capable, la surcharge display_parent est posée à ""
+          // (détachée) — sinon un spawned_by dans le même groupe la
+          // re-nicherait sous sa créatrice. Vieux démon sans la
+          // méthode : repli sur le simple changement de groupe.
+          if (this.conns.rpcCapable(conn, "set_session_parent")) {
+            await this.groups.applyAssignDetached(s, target || undefined);
+          } else {
+            await this.groups.applyAssign(s, target || undefined);
+          }
         }
+        void this.refresh();
+      } catch {
+        /* donnée étrangère : ignorer */
+      }
+    });
+  }
+
+  /** Ligne session = cible de drop : rattache la session glissée
+   *  comme enfant d'affichage de celle-ci (display_parent + adoption
+   *  du groupe de la cible — l'imbrication n'existe qu'à l'intérieur
+   *  d'un même compartiment). La surcharge reste cosmétique :
+   *  spawned_by (provenance) n'est pas réécrit. */
+  private bindSessionDrop(el: HTMLElement, target: SessionMeta, conn: string) {
+    const ok = (p: DragPayload | null): boolean => {
+      // Seules les sessions sont des cibles « session » — un
+      // sous-arbre de groupe ne peut pas s'y raccrocher.
+      if (!p || p.kind === "group" || p.conn !== conn || p.id === target.id) return false;
+      const src = app.lastSessions.find((x) => x.id === p.id);
+      if (!src) return false;
+      // Déjà enfant d'affichage de cette session dans son groupe →
+      // no-op (un écart de groupe résiduel reste corrigeable).
+      if (treeParent(src) === target.id &&
+          grpNorm(src.group ?? "") === grpNorm(target.group ?? "")) return false;
+      // Garde cycle : la source ne peut pas être un ancêtre de la
+      // cible dans l'arbre d'affichage (sinon la hiérarchie boucle).
+      return !displayAncestors(conn, target.id).has(src.id);
+    };
+    el.addEventListener("dragover", (e) => {
+      if (e.dataTransfer?.types.includes(DTYPE) && ok(this.dragPayload)) {
+        e.preventDefault();
+        el.classList.add("drop-hint");
+      }
+    });
+    el.addEventListener("dragleave", () => el.classList.remove("drop-hint"));
+    el.addEventListener("drop", async (e) => {
+      e.preventDefault();
+      el.classList.remove("drop-hint");
+      try {
+        const d = JSON.parse(e.dataTransfer!.getData(DTYPE)) as DragPayload;
+        if (d.kind === "group" || !ok(d)) return;
+        const src = app.lastSessions.find((x) => x.id === d.id);
+        if (!src) return;
+        await this.groups.applyReparent(src, target);
         void this.refresh();
       } catch {
         /* donnée étrangère : ignorer */
@@ -1284,6 +1347,16 @@ export class Sidebar {
       hideSessCtx();
       this.groups.openDlg("session", s);
     });
+    // « Déplacer… » = surcharge display_parent (rattacher sous une
+    // session / détacher / repli spawned_by) — le seul chemin de
+    // réorganisation sur Android où le drag n'existe pas. Démon sans
+    // la méthode (vieux) → l'entrée n'a pas d'effet, on la cache.
+    if (this.conns.rpcCapable(s.conn ?? "default", "set_session_parent")) {
+      menuBtn(this.ctx, t("ctx_move"), "", () => {
+        hideSessCtx();
+        this.groups.openMoveDlg(s);
+      });
+    }
     // Endormir = libère le process agent (la session native reste
     // reprenable — réveil auto au prochain envoi). Sans objet si la
     // session n'a déjà plus de process (dead/interrupted/asleep).
@@ -1617,6 +1690,13 @@ export class Sidebar {
         e.dataTransfer!.effectAllowed = "move";
         this.dragPayload = p; // soldé par endDrag() au dragend
       });
+      // La ligne est aussi cible de drop : y déposer une session la
+      // rattache comme enfant d'affichage (display_parent) — exige le
+      // RPC dédié, absent des vieux démons (la ligne reste une simple
+      // source de drag, comme avant).
+      if (this.conns.rpcCapable(conn, "set_session_parent")) {
+        this.bindSessionDrop(div, s, conn);
+      }
     }
     return div;
   }

@@ -262,6 +262,7 @@ mod tests {
             state: "idle".into(),
             group: None,
             spawned_by: None,
+            display_parent: None,
             origin: Some(COMPONENT_ORIGIN.to_string()),
             context_used: None,
             context_size: None,

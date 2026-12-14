@@ -1338,6 +1338,9 @@ impl Daemon {
             ReqKind::SetSessionGroup { session, group } => {
                 self.h_set_session_group(session, group).await
             }
+            ReqKind::SetSessionParent { session, parent } => {
+                self.h_set_session_parent(session, parent).await
+            }
             ReqKind::DeleteSession { session } => self.h_delete_session(session).await,
             ReqKind::KillSession { session } => self.h_kill_session(session).await,
             ReqKind::PrList { session } => self.h_pr_list(session, proto).await,

@@ -93,6 +93,7 @@ fn advisor_meta(advisor: Option<&str>) -> proto::SessionMeta {
         state: "idle".into(),
         group: None,
         spawned_by: None,
+        display_parent: None,
         origin: None,
         context_used: None,
         context_size: None,
@@ -690,6 +691,7 @@ async fn session_catalogs_split_and_slim_lists() {
         state: "idle".into(),
         group: None,
         spawned_by: None,
+        display_parent: None,
         origin: None,
         context_used: None,
         context_size: None,
@@ -811,6 +813,7 @@ async fn create_path_concurrent_collision_is_already_exists() {
         state: "idle".into(),
         group: None,
         spawned_by: None,
+        display_parent: None,
         origin: None,
         context_used: None,
         context_size: None,
@@ -1067,6 +1070,7 @@ async fn queue_trunc_flag_and_get_pages() {
         state: "idle".into(),
         group: None,
         spawned_by: None,
+        display_parent: None,
         origin: None,
         context_used: None,
         context_size: None,
@@ -1208,6 +1212,7 @@ fn test_meta(id: &str) -> proto::SessionMeta {
         state: "idle".into(),
         group: None,
         spawned_by: None,
+        display_parent: None,
         origin: None,
         context_used: None,
         context_size: None,
@@ -2359,4 +2364,77 @@ async fn agent_caps_bounded_single_profile() {
         .expect("serve_conn stuck")
         .expect("serve_conn task")
         .unwrap();
+}
+
+/// `set_session_parent` (#513) : self-parent, parent inconnu et
+/// cycle refusés ; les trois états (id / "" détachée / null repli)
+/// sont persistés dans meta ; la suppression d'une session purge
+/// les display_parent qui la citaient.
+#[tokio::test]
+async fn set_session_parent_guards_and_cleanup() {
+    let d = daemon_test("sparent").await;
+    for id in ["s-a", "s-b", "s-c"] {
+        let dir = crate::session::Session::create_dir(&d.root, &test_meta(id)).unwrap();
+        let s =
+            crate::session::Session::open(dir, &d.compact, std::sync::Arc::clone(&d.caps)).unwrap();
+        d.sessions.write().await.insert(id.into(), s);
+    }
+
+    // Self-parent et parent inconnu refusés.
+    assert!(d
+        .h_set_session_parent("s-a".into(), Some("s-a".into()))
+        .await
+        .is_err());
+    assert!(d
+        .h_set_session_parent("s-a".into(), Some("s-zz".into()))
+        .await
+        .is_err());
+
+    // a→b, b→c valides ; c→a refermerait le cycle → refusé.
+    d.h_set_session_parent("s-a".into(), Some("s-b".into()))
+        .await
+        .unwrap();
+    d.h_set_session_parent("s-b".into(), Some("s-c".into()))
+        .await
+        .unwrap();
+    assert!(d
+        .h_set_session_parent("s-c".into(), Some("s-a".into()))
+        .await
+        .is_err());
+    {
+        let sessions = d.sessions.read().await;
+        assert_eq!(
+            sessions["s-a"].meta_snapshot().display_parent.as_deref(),
+            Some("s-b")
+        );
+        assert_eq!(
+            sessions["s-b"].meta_snapshot().display_parent.as_deref(),
+            Some("s-c")
+        );
+    }
+
+    // "" = détachée explicite, null = repli spawned_by.
+    d.h_set_session_parent("s-a".into(), Some(String::new()))
+        .await
+        .unwrap();
+    d.h_set_session_parent("s-b".into(), None).await.unwrap();
+    {
+        let sessions = d.sessions.read().await;
+        assert_eq!(
+            sessions["s-a"].meta_snapshot().display_parent.as_deref(),
+            Some("")
+        );
+        assert_eq!(sessions["s-b"].meta_snapshot().display_parent, None);
+    }
+
+    // Re-crée le lien b→c puis supprime c : le display_parent de b
+    // repasse à None (référence orpheline purgée).
+    d.h_set_session_parent("s-b".into(), Some("s-c".into()))
+        .await
+        .unwrap();
+    d.h_delete_session("s-c".into()).await.unwrap();
+    {
+        let sessions = d.sessions.read().await;
+        assert_eq!(sessions["s-b"].meta_snapshot().display_parent, None);
+    }
 }

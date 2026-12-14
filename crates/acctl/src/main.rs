@@ -565,11 +565,22 @@ async fn main() -> Result<()> {
             // Registre PR (tolère un vieux démon qui n'a pas pr_list).
             let prs = pr_list_all(&mut c, None).await.unwrap_or_default();
             let rows: Vec<&Value> = v.as_array().map(|a| a.iter().collect()).unwrap_or_default();
-            // Sous-agents : spawned_by pointant une ligne de la liste →
-            // la session s'imprime sous sa créatrice, indentée (↳,
-            // estompée). Les orphelines restent racines.
-            // id vide exclu : sinon un spawned_by "" s'imbriquerait sous
-            // une ligne sans identité, et `seen` les dédoublonnerait à tort.
+            // Sous-agents : parent d'affichage (display_parent en
+            // surcharge, spawned_by en repli — même règle que
+            // SessionMeta::tree_parent / la sidebar) pointant une
+            // ligne de la liste → la session s'imprime sous lui,
+            // indentée (↳, estompée). Les orphelines restent racines.
+            // id vide exclu : sinon un parent "" ou un id vide
+            // s'imbriquerait sous une ligne sans identité, et `seen`
+            // les dédoublonnerait à tort.
+            fn tree_parent(s: &Value) -> Option<&str> {
+                match s["display_parent"].as_str() {
+                    // "" = détachée explicite : pas de repli spawned_by.
+                    Some("") => None,
+                    Some(id) => Some(id),
+                    None => s["spawned_by"].as_str(),
+                }
+            }
             let ids: std::collections::HashSet<&str> = rows
                 .iter()
                 .filter_map(|s| s["id"].as_str())
@@ -578,15 +589,15 @@ async fn main() -> Result<()> {
             let mut children: std::collections::HashMap<&str, Vec<&Value>> = Default::default();
             let mut roots: Vec<&Value> = Vec::new();
             for s in &rows {
-                match s["spawned_by"].as_str().filter(|p| ids.contains(p)) {
+                match tree_parent(s).filter(|p| ids.contains(p)) {
                     Some(p) => children.entry(p).or_default().push(*s),
                     None => roots.push(*s),
                 }
             }
             let mut seen = std::collections::HashSet::new();
-            // `rows` en second passage : un cycle spawned_by (meta
-            // corrompu) réinjecte ses membres en racines plutôt que
-            // de les faire disparaître.
+            // `rows` en second passage : un cycle de parent d'affichage
+            // (meta corrompu) réinjecte ses membres en racines plutôt
+            // que de les faire disparaître.
             for seed in roots.iter().chain(rows.iter()) {
                 let mut stack = vec![(*seed, 0usize)];
                 while let Some((s, depth)) = stack.pop() {

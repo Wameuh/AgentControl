@@ -48,6 +48,7 @@ pub(super) fn tmp_session_src(tag: &str, src: &CompactSrc) -> (Arc<Session>, Pat
         state: "idle".into(),
         group: None,
         spawned_by: None,
+        display_parent: None,
         origin: None,
         context_used: None,
         context_size: None,

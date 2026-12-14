@@ -7,12 +7,12 @@
 // groupes racine : rétrocompatible.
 // ---------------------------------------------------------------------------
 
-import { $, showErr } from "../core/dom";
+import { $, esc, showErr } from "../core/dom";
 import { call } from "../core/rpc";
 import { app } from "../core/state";
 import type { SessionMeta } from "../core/types";
 import { t } from "../i18n";
-import { sessionStateLabel } from "./status";
+import { sessionDisplayTitle, sessionStateLabel } from "./status";
 
 const GKEY = (c: string) => `ac-groups:${c}`;
 
@@ -48,6 +48,42 @@ export const grpAncestors = (p: string): string[] => {
 /** p est-il dans le sous-arbre de root (root inclus) ? */
 export const inSubtree = (p: string, root: string): boolean =>
   p === root || p.startsWith(root + "/");
+
+/** Parent d'affichage effectif d'une session — même règle que
+ *  `SessionMeta::tree_parent` côté démon : `display_parent` prime sur
+ *  `spawned_by` ("") = détachée → null sans repli, id = session,
+ *  absent/null = repli spawned_by). null = racine du compartiment.
+ *  Utilisé par l'arbre sidebar (nestSessions), la cascade de groupe
+ *  (planAssigns) et le garde anti-cycle des déplacements. */
+export const treeParent = (s: SessionMeta): string | null => {
+  const dp = s.display_parent;
+  if (dp === undefined || dp === null) return s.spawned_by ?? null;
+  return dp === "" ? null : dp;
+};
+
+/** Ancêtres d'affichage de `id` sur UNE connexion (arbre treeParent,
+ *  conn-scopé — les ids sont propres à chaque démon). Sert de garde
+ *  anti-cycle : déposer `src` sous `id` est refusé si `src` figure
+ *  parmi ses ancêtres. `seen` rend la marche anti-cycle sur meta
+ *  corrompue. */
+export function displayAncestors(conn: string, id: string): Set<string> {
+  const byId = new Map(
+    app.lastSessions
+      .filter((x) => (x.conn ?? "default") === conn)
+      .map((x) => [x.id, x]),
+  );
+  const out = new Set<string>();
+  const seen = new Set<string>([id]);
+  let cur = byId.get(id);
+  while (cur) {
+    const p = treeParent(cur);
+    if (!p || seen.has(p)) break;
+    seen.add(p);
+    out.add(p);
+    cur = byId.get(p);
+  }
+  return out;
+}
 
 /** Assignation optimiste en vol : la valeur locale est déjà posée,
  *  `promise` porte le RPC `set_session_group`, `before` est le
@@ -230,33 +266,38 @@ export class GroupStore {
     }
   }
 
-  /** Enfants directs par `spawned_by` sur UNE connexion : la cascade de
-   *  déplacement ne traverse jamais les frontières de connexion (meta
-   *  sans rapport possible — spawned_by est un id de session). */
-  private spawnedChildren(conn: string): Map<string, SessionMeta[]> {
+  /** Enfants directs par parent d'affichage (treeParent — surcharge
+   *  display_parent prioritaire, spawned_by en repli) sur UNE
+   *  connexion : la cascade de déplacement ne traverse jamais les
+   *  frontières de connexion (meta sans rapport possible — les ids
+   *  de session sont propres à chaque démon). */
+  private treeChildren(conn: string): Map<string, SessionMeta[]> {
     const ids = new Set(
       app.lastSessions.filter((x) => (x.conn ?? "default") === conn).map((x) => x.id),
     );
     const kids = new Map<string, SessionMeta[]>();
     for (const s of app.lastSessions) {
-      if ((s.conn ?? "default") !== conn || !s.spawned_by || !ids.has(s.spawned_by)) continue;
-      const a = kids.get(s.spawned_by);
-      if (a) a.push(s); else kids.set(s.spawned_by, [s]);
+      if ((s.conn ?? "default") !== conn) continue;
+      const p = treeParent(s);
+      if (!p || !ids.has(p)) continue;
+      const a = kids.get(p);
+      if (a) a.push(s); else kids.set(p, [s]);
     }
     return kids;
   }
 
   /** Étend des assignations explicites (graines) à tout l'arbre
-   *  `spawned_by` : chaque descendant non couvert suit son parent.
+   *  d'affichage (treeParent) : chaque descendant non couvert suit
+   *  son parent.
    *  Cible d'un descendant `d` (groupe courant `dOld`) : on cherche le
-   *  plus proche ancêtre spawné dont l'ANCIEN groupe (`aOld`) contient
+   *  plus proche ancêtre d'affichage dont l'ANCIEN groupe (`aOld`) contient
    *  `dOld` dans son sous-arbre — `d` garde alors le même suffixe sous
    *  le nouveau groupe de cet ancêtre ("A/tests" → "B/tests"), ce qui
    *  préserve l'organisation relative quel que soit le niveau
-   *  d'imbrication spawné. Sans ancêtre contenant (descendant resté
+   *  d'imbrication. Sans ancêtre contenant (descendant resté
    *  hors du sous-arbre d'origine — reliquat d'un déplacement
    *  partiel), `d` rejoint simplement le nouveau groupe de son parent
-   *  spawné : l'arbre reste soudé, choix assumé (l'attente par défaut
+   *  d'affichage : l'arbre reste soudé, choix assumé (l'attente par défaut
    *  est que le descendant suive aussi). Ancêtre sans groupe → pas de
    *  base de suffixe : le descendant suit à la racine.
    *  Garde-fous : `seen` rend la marche anti-cycle (meta corrompu) —
@@ -267,7 +308,7 @@ export class GroupStore {
    *  (~1 RTT pour N sessions, rollback par membre en échec). */
   private planAssigns(seeds: { s: SessionMeta; to?: string }[]): AssignOp[] {
     const conn = seeds[0]?.s.conn ?? "default";
-    const kids = this.spawnedChildren(conn);
+    const kids = this.treeChildren(conn);
     const ops: AssignOp[] = [];
     const seen = new Set<string>();
     interface Move { oldG?: string; newG?: string }
@@ -310,13 +351,136 @@ export class GroupStore {
   /** Assignation d'une session isolée (drop, dialogue, ctx menu) :
    *  locale d'abord, RPC attendu pour le toast d'erreur — l'UI n'a
    *  déjà plus besoin d'attendre (refresh() posée dans assignOp).
-   *  La cascade `spawned_by` (planAssigns) déplace aussi tout l'arbre
+   *  La cascade d'affichage (planAssigns) déplace aussi tout l'arbre
    *  des sous-sessions — même chemin pour le drag desktop et les
    *  dialogues/menus Android. */
   async applyAssign(s: SessionMeta, group?: string) {
     const ops = this.planAssigns([{ s, to: group }]);
     this.refresh();
     await this.settleAssigns(ops);
+  }
+
+  /** Pose la surcharge `display_parent` seule (pas de changement de
+   *  groupe) : `parent` = null (repli spawned_by), "" (détachée) ou
+   *  id de session. Locale d'abord, RPC `set_session_parent` attendu —
+   *  rollback + toast en cas d'échec (vieux démon sans la méthode :
+   *  l'override local est annulé, spawned_by continue de faire foi).
+   *  Retourne false si le RPC a échoué (l'appelant peut alors sauter
+   *  la suite — ex. ne pas déplacer le groupe sans avoir rattaché). */
+  private async pushParent(s: SessionMeta, parent: string | null): Promise<boolean> {
+    const prev = s.display_parent ?? null;
+    s.display_parent = parent;
+    this.refresh();
+    try {
+      await call("set_session_parent", { session: s.id, conn: s.conn, parent });
+      // Resync post-écriture : le refresh optimiste a pu précenter la
+      // meta (list_sessions encore ancienne) et écraser la valeur
+      // locale — sans ce second passage l'arbre resterait périmé
+      // jusqu'au prochain event.
+      this.refresh();
+      return true;
+    } catch (e) {
+      s.display_parent = prev;
+      this.refresh();
+      showErr(String(e));
+      return false;
+    }
+  }
+
+  /** « Déplacer… » sans changement de groupe : auto (spawned_by) ou
+   *  détachée — choix du dialogue mobile/ctx. */
+  async applyParentOnly(s: SessionMeta, parent: string | null) {
+    await this.pushParent(s, parent);
+  }
+
+  /** Rattache `s` sous `target` (display_parent = target.id) ET adopte
+   *  le groupe de la cible — sans ça la surcharge serait inerte :
+   *  l'imbrication n'existe qu'à l'intérieur d'un même compartiment
+   *  (groupe). La cascade applyAssign entraîne le sous-arbre
+   *  d'affichage de `s` avec lui. */
+  async applyReparent(s: SessionMeta, target: SessionMeta) {
+    if (!(await this.pushParent(s, target.id))) return;
+    await this.applyAssign(s, target.group);
+  }
+
+  /** Drop d'une session sur un header de groupe/connexion : rang du
+   *  compartiment — la surcharge est posée à "" (détachée) sinon un
+   *  spawned_by dans le même groupe la re-nicherait sous son
+   *  créateur, contrairement au geste voulu. */
+  async applyAssignDetached(s: SessionMeta, group?: string) {
+    if (!(await this.pushParent(s, ""))) return;
+    await this.applyAssign(s, group);
+  }
+
+  /** Dialogue « Déplacer… » (menu ctx session — le chemin Android,
+   *  le drag n'existant pas sur tactile) : choix de la surcharge
+   *  display_parent — auto (suivi spawned_by), détachée (racine du
+   *  groupe) ou rattachement sous une session du même connexion
+   *  (adopte son groupe, comme le drop desktop). Les cibles qui
+   *  créeraient un cycle (s ou ses descendants d'affichage) sont
+   *  exclues — même garde que le survol drag & drop. */
+  openMoveDlg(s: SessionMeta) {
+    const dlg = $("dlg-move") as HTMLDialogElement;
+    const list = $("mv-list");
+    list.innerHTML = "";
+    $("mv-summary").textContent = sessionDisplayTitle(s);
+    const conn = s.conn ?? "default";
+    const sessions = app.lastSessions.filter((x) => (x.conn ?? "default") === conn);
+    const byId = new Map(sessions.map((x) => [x.id, x]));
+    // Enfants d'affichage (treeParent) → descendants de s : cibles
+    // interdites (le démon refuserait aussi le cycle).
+    const kids = new Map<string, SessionMeta[]>();
+    for (const x of sessions) {
+      const p = treeParent(x);
+      const par = p ? byId.get(p) : undefined;
+      if (!par) continue;
+      const a = kids.get(par.id);
+      if (a) a.push(x); else kids.set(par.id, [x]);
+    }
+    const banned = new Set<string>([s.id]);
+    const stack = [s.id];
+    while (stack.length) {
+      for (const c of kids.get(stack.pop()!) ?? []) {
+        if (!banned.has(c.id)) {
+          banned.add(c.id);
+          stack.push(c.id);
+        }
+      }
+    }
+    const cur = s.display_parent ?? null;
+    const mk = (label: string, sub: string, current: boolean, fn: () => void) => {
+      const b = document.createElement("button");
+      b.type = "button";
+      b.className = "mv-item" + (current ? " cur" : "");
+      b.innerHTML =
+        `<span class="mv-t">${esc(label)}</span>` +
+        (sub ? `<span class="mv-s">${esc(sub)}</span>` : "") +
+        (current ? `<span class="mv-cur">${esc(t("move_current"))}</span>` : "");
+      b.onclick = () => {
+        dlg.close();
+        fn();
+      };
+      list.appendChild(b);
+    };
+    // Auto : suivi spawned_by — sous-titre = titre de la créatrice
+    // quand il y en a une (la provenance que la surcharge masque).
+    const creator = s.spawned_by ? byId.get(s.spawned_by) : undefined;
+    mk(t("move_auto"), creator ? sessionDisplayTitle(creator) : "", cur === null,
+      () => void this.applyParentOnly(s, null));
+    mk(t("move_detach"), grpNorm(s.group ?? ""), cur === "",
+      () => void this.applyParentOnly(s, ""));
+    const pick = document.createElement("div");
+    pick.className = "mv-pick";
+    pick.textContent = t("move_pick");
+    list.appendChild(pick);
+    const candidates = sessions
+      .filter((x) => !banned.has(x.id))
+      .sort((a, b) => sessionDisplayTitle(a).localeCompare(sessionDisplayTitle(b)));
+    for (const x of candidates) {
+      mk(sessionDisplayTitle(x), grpNorm(x.group ?? "") || x.agent, cur === x.id,
+        () => void this.applyReparent(s, x));
+    }
+    dlg.showModal();
   }
 
   /** Membres du sous-arbre : sessions dont le groupe est `path` ou un de
@@ -337,7 +501,7 @@ export class GroupStore {
   async dissolve(conn: string, path: string) {
     const p = grpNorm(path);
     // planAssigns : les membres perdent leur groupe ET leurs
-    // sous-sessions spawned_by hors du sous-arbre les suivent
+    // sous-sessions d'affichage hors du sous-arbre les suivent
     // (l'arbre reste soudé — même règle que applyAssign).
     const ops = this.planAssigns(
       this.subtreeMembers(conn, p).map((s) => ({ s, to: undefined })),
@@ -420,7 +584,7 @@ export class GroupStore {
     // posées d'abord via assignOp/remapStored, les RPC membres partent
     // en parallèle dans settleAssigns — ~1 RTT quel que soit N.
     // planAssigns : les membres gardent leur cible = remap de préfixe
-    // (la règle de sous-arbre prime) et chaque arbre spawned_by est
+    // (la règle de sous-arbre prime) et chaque arbre d'affichage est
     // ensuite chaîné — un descendant resté hors du sous-arbre de
     // groupe (déplacement individuel antérieur) suit son parent.
     const ops = this.planAssigns(
@@ -478,6 +642,9 @@ export class GroupStore {
     });
     $("gd-cancel").onclick = () => dd.close("cancel");
     $("gd-ok").onclick = () => dd.close("ok");
+    // « Déplacer… » : choix déjà exécuté au clic d'une cible — le
+    // cancel se contente de fermer (type=button → pas de submit).
+    $("mv-cancel").onclick = () => ($("dlg-move") as HTMLDialogElement).close("cancel");
   }
 }
 

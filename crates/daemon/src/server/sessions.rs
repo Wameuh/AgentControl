@@ -218,6 +218,7 @@ impl Daemon {
             // Même normalisation que set_group : blank → None.
             group: group.filter(|g| !g.trim().is_empty()),
             spawned_by: None,
+            display_parent: None,
             origin: origin.clone(),
             context_used: None,
             context_size: None,
@@ -313,6 +314,7 @@ impl Daemon {
             state: "starting".into(),
             group: None,
             spawned_by: None,
+            display_parent: None,
             origin: None,
             context_used: None,
             context_size: None,
@@ -2121,6 +2123,57 @@ impl Daemon {
         Ok(json!({"group": group}))
     }
 
+    /// Surcharge d'organisation `display_parent` — purement cosmétique
+    /// (meta.json, jamais `spawned_by`). `parent` : null = suivi
+    /// spawned_by, "" = détachée, id = enfant de cette session — la
+    /// cible doit exister ici et la liaison ne doit pas refermer un
+    /// cycle de l'arbre d'affichage (même règle `tree_parent` que la
+    /// sidebar ; le client refuse déjà ces cibles au survol, ceci est
+    /// le garde-fou côté autorité).
+    pub(super) async fn h_set_session_parent(
+        self: &Arc<Self>,
+        session: String,
+        parent: Option<String>,
+    ) -> Result<Value> {
+        let s = self.get_session(&session).await?;
+        // Validation + écriture sous le MÊME write-lock : deux
+        // reparentages croisés concurrents (A→B pendant que B→A) ne
+        // peuvent plus se valider mutuellement sur des metas
+        // pré-écriture puis refermer un cycle — le second attend le
+        // premier et voit sa valeur déjà posée via meta_snapshot.
+        // `set_display_parent` est synchrone (meta + meta.json) : pas
+        // d'`.await` sous le guard.
+        let sessions = self.sessions.write().await;
+        if let Some(pid) = parent.as_deref().map(str::trim).filter(|p| !p.is_empty()) {
+            if pid == session {
+                anyhow::bail!("a session cannot be its own display parent");
+            }
+            if !sessions.contains_key(pid) {
+                anyhow::bail!("unknown parent session: {pid}");
+            }
+            // Marche des ancêtres d'affichage de la cible : atteindre
+            // `session` créerait un cycle (le `seen` rend la marche
+            // anti-cycle sur une meta déjà corrompue).
+            let mut seen = std::collections::HashSet::new();
+            let mut cur = sessions.get(pid).map(|t| t.meta_snapshot());
+            while let Some(m) = cur {
+                let Some(p) = m.tree_parent().map(str::to_string) else {
+                    break;
+                };
+                if p == session {
+                    anyhow::bail!("display parent would create a cycle");
+                }
+                if !seen.insert(p.clone()) {
+                    break;
+                }
+                cur = sessions.get(&p).map(|t| t.meta_snapshot());
+            }
+        }
+        s.set_display_parent(parent);
+        drop(sessions);
+        Ok(json!({"parent": s.meta_snapshot().display_parent}))
+    }
+
     pub(super) async fn h_delete_session(self: &Arc<Self>, session: String) -> Result<Value> {
         let s = self.get_session(&session).await?;
         // Suppression pendant l'override : le respawn final
@@ -2143,6 +2196,18 @@ impl Daemon {
         // suppression avant que le flux ne se ferme.
         s.emit_ephemeral(proto::EventKind::SessionDeleted {});
         self.sessions.write().await.remove(&session);
+        // Surcharges display_parent des autres sessions pointant la
+        // supprimée : la référence devient orpheline (l'arbre la
+        // traiterait déjà racine) — on la purge pour revenir au suivi
+        // spawned_by plutôt que garder un id mort dans meta.json.
+        {
+            let sessions = self.sessions.read().await;
+            for other in sessions.values() {
+                if other.meta_snapshot().display_parent.as_deref() == Some(session.as_str()) {
+                    other.set_display_parent(None);
+                }
+            }
+        }
         // Waiters ac-wait de la session : annulés ici — sinon
         // le worker survivant pinguerait une session morte à
         // sa prochaine échéance (send en échec, loggé).

@@ -705,6 +705,7 @@ mod tests {
             state: "error".into(),
             group: None,
             spawned_by: None,
+            display_parent: None,
             origin: Some(COMPONENT_ORIGIN.into()),
             context_used: None,
             context_size: None,

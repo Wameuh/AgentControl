@@ -25,6 +25,7 @@ fn meta(origin: Option<&str>, title: &str, state: &str) -> SessionMeta {
         state: state.into(),
         group: None,
         spawned_by: None,
+        display_parent: None,
         origin: origin.map(str::to_string),
         context_used: None,
         context_size: None,

@@ -65,6 +65,12 @@ export interface SessionMeta {
   };
   /** Session créatrice (spawn agent→agent) — affichage imbriqué sidebar. */
   spawned_by?: string;
+  /** Surcharge d'organisation de l'arbre sidebar (display_parent,
+   *  posée par set_session_parent) : absent/null = suivre spawned_by ;
+   *  "" = détachée (racine du compartiment, spawned_by ignoré) ;
+   *  id = enfant de cette session. Cosmétique — spawned_by (provenance)
+   *  n'est jamais réécrit. */
+  display_parent?: string | null;
   /** Provenance externe (session créée par un service via new_session
    *  `origin`) — badge « via » sidebar + marquage du prompt initial. */
   origin?: string;

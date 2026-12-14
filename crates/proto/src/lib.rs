@@ -713,6 +713,17 @@ pub struct SessionMeta {
     /// créée par un client.
     #[serde(default)]
     pub spawned_by: Option<String>,
+    /// Surcharge d'organisation pour l'arbre d'affichage (sidebar) —
+    /// persistée dans meta.json, posée par `set_session_parent`
+    /// (glisser-déposer / menu « Déplacer »). `spawned_by` reste la
+    /// provenance historique et n'est JAMAIS réécrit : l'orchestrateur
+    /// s'en sert pour surveiller ses workers, acctl/fork idem — la
+    /// surcharge est purement cosmétique. Trois états :
+    /// absent/null = suivre `spawned_by` ; `""` = session explicitement
+    /// détachée (racine de son compartiment, spawned_by ignoré) ;
+    /// id de session = enfant de cette session (même compartiment).
+    #[serde(default)]
+    pub display_parent: Option<String>,
     /// Provenance externe de la session — créée par un service/programme
     /// hors session (orchestrateur, cron, intégration…) via le paramètre
     /// `origin` de new_session. Champ libre : conventions suggérées
@@ -790,6 +801,21 @@ pub struct LastError {
 
 fn default_state() -> String {
     "idle".into()
+}
+
+impl SessionMeta {
+    /// Parent d'affichage effectif pour l'arbre de la sidebar :
+    /// `display_parent` prime sur `spawned_by` — `Some("")` = détachée
+    /// (racine du compartiment, repli spawned_by NON consulté),
+    /// `Some(id)` = cet id, `None` = repli sur `spawned_by`.
+    /// `None` retourné = racine du compartiment.
+    pub fn tree_parent(&self) -> Option<&str> {
+        match self.display_parent.as_deref() {
+            Some("") => None,
+            Some(id) => Some(id),
+            None => self.spawned_by.as_deref(),
+        }
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -1547,6 +1573,17 @@ pub enum ReqKind {
         session: String,
         group: Option<String>,
     },
+    /// Pose la surcharge d'organisation `display_parent` (arbre
+    /// sidebar) — `spawned_by` (provenance) inchangé. `parent` :
+    /// null = revenir au suivi de spawned_by, `""` = détachée (racine
+    /// du compartiment), id = rattacher sous cette session (elle doit
+    /// exister sur ce démon et ne pas créer de cycle d'affichage).
+    /// Réponse : `{parent}` — la valeur stockée.
+    /// Extension additive : démons anciens → erreur « req inconnue ».
+    SetSessionParent {
+        session: String,
+        parent: Option<String>,
+    },
     /// Réponse à une permission ou une question (request_id de l'event).
     Respond {
         session: String,
@@ -2198,6 +2235,7 @@ impl ReqKind {
             Self::SleepSession { .. } => "sleep_session",
             Self::RenameSession { .. } => "rename_session",
             Self::SetSessionGroup { .. } => "set_session_group",
+            Self::SetSessionParent { .. } => "set_session_parent",
             Self::Respond { .. } => "respond",
             Self::GetBlob { .. } => "get_blob",
             Self::KillSession { .. } => "kill_session",
@@ -2313,6 +2351,7 @@ pub const RPC_METHODS: &[&str] = &[
     "sleep_session",
     "rename_session",
     "set_session_group",
+    "set_session_parent",
     "respond",
     "get_blob",
     "kill_session",
