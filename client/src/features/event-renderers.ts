@@ -221,6 +221,10 @@ export class EventRenderer {
   ///  - null : rendre normalement.
   textDup(ev: AcEvent): "skip" | HTMLElement | null {
     if (ev.type !== "agent_text" && ev.type !== "agent_thought") return null;
+    // Event externalisé (#512) : `text` n'est qu'un extrait — deux
+    // contenus différents partageant le préfixe seraient dédupliqués
+    // à tort. Jamais de comparaison sur un extrait.
+    if (ev.externalized) return null;
     const norm = this.normText(ev.text);
     if (!norm) return null;
     const prev = this.lastText;
@@ -238,6 +242,12 @@ export class EventRenderer {
       return;
     }
     if (ev.type !== "agent_text" && ev.type !== "agent_thought") return;
+    // Extrait externalisé : pas une ancre de dédup fiable — reset
+    // comme une frontière de tour.
+    if (ev.externalized) {
+      this.lastText = null;
+      return;
+    }
     const norm = this.normText(ev.text);
     if (norm) this.lastText = { thought: ev.type === "agent_thought", norm, el };
   }
@@ -283,11 +293,27 @@ export class EventRenderer {
             ? `<span class="origin-badge">${esc(t("via"))} ${esc(ev.origin as string)}</span> `
             : "") +
           (ev.steer ? `<span class="steer-badge">${t("steer_badge")}</span> ` : "");
-        return this.userBubble(mkEv("msg user", ev.seq), txt, badges, servicePrompt);
+        const d = this.userBubble(mkEv("msg user", ev.seq), txt, badges, servicePrompt);
+        // Message externalisé (#512 — collage > budget frame) :
+        // l'extrait est affiché, le complet se charge à la demande.
+        const body = d.querySelector<HTMLElement>(".um-body");
+        const lb = this.blobLoader(ev, (full) => {
+          if (body) body.innerHTML = badges + linkify(esc(full));
+        });
+        if (lb) d.appendChild(lb);
+        return d;
       }
       case "agent_text": {
         const d = mkEv("msg agent", ev.seq);
-        d.innerHTML = `<div class="md">${mdRender(ev.text as string)}</div>`;
+        const md = document.createElement("div");
+        md.className = "md";
+        md.innerHTML = mdRender(ev.text as string);
+        d.appendChild(md);
+        const lb = this.blobLoader(ev, (full) => {
+          md.innerHTML = mdRender(full);
+          this.codeCopyButtons(d);
+        });
+        if (lb) d.appendChild(lb);
         this.codeCopyButtons(d);
         this.deps.agentText(d, ev);
         return d;
@@ -304,6 +330,11 @@ export class EventRenderer {
         d.innerHTML =
           `<div class="peer-head" title="${q(esc(peerId))}">${icon(outgoing ? "arrow-right" : "peer")} ${esc(label)}</div>` +
           `<div class="peer-body">${linkify(esc(ev.text as string))}</div>`;
+        const pbody = d.querySelector<HTMLElement>(".peer-body");
+        const lb = this.blobLoader(ev, (full) => {
+          if (pbody) pbody.innerHTML = linkify(esc(full));
+        });
+        if (lb) d.appendChild(lb);
         d.querySelector(".peer-head")?.addEventListener("click", () =>
           this.deps.openSession(peerId));
         return d;
@@ -313,15 +344,27 @@ export class EventRenderer {
         const txt = ev.text as string;
         const head = thoughtHead(txt);
         d.innerHTML = `<details class="th"><summary>${icon("chev-right", "ic-caret")} ${icon("thought")} ${esc(head)}</summary><div class="md th-body">${mdRender(txt)}</div></details>`;
+        const tbody = d.querySelector<HTMLElement>(".th-body");
+        const lb = this.blobLoader(ev, (full) => {
+          if (tbody) tbody.innerHTML = mdRender(full);
+          this.codeCopyButtons(d);
+        });
+        if (lb) d.appendChild(lb);
         this.codeCopyButtons(d);
         return d;
       }
       case "tool_call":
         return this.renderToolCall(ev);
-      case "permission_request":
-        return this.renderPermission(ev);
-      case "question_request":
-        return this.renderQuestion(ev);
+      case "permission_request": {
+        const d = this.renderPermission(ev);
+        this.genericBlobFallback(d, ev);
+        return d;
+      }
+      case "question_request": {
+        const d = this.renderQuestion(ev);
+        this.genericBlobFallback(d, ev);
+        return d;
+      }
       case "permission_resolved":
       case "question_resolved": {
         const d = mkEv("resolved", ev.seq);
@@ -332,6 +375,9 @@ export class EventRenderer {
         d.innerHTML = `${icon("check")} ${esc(t("resolved") + formatResolved(raw))}`;
         const card = $("events").querySelector(`[data-req="${rid}"]`);
         if (card) card.classList.add("done");
+        // `answer` externalisé (#512 — réponse JSON/texte volumineuse) :
+        // l'extrait est dans la ligne, le complet se charge à la demande.
+        this.genericBlobFallback(d, ev);
         return d;
       }
       case "mode_changed": {
@@ -441,6 +487,7 @@ export class EventRenderer {
       case "error": {
         const d = mkEv("errline", ev.seq);
         d.innerHTML = `${icon("warn")} ${esc(ev.message as string)}`;
+        this.genericBlobFallback(d, ev);
         return d;
       }
       case "system": {
@@ -507,6 +554,7 @@ export class EventRenderer {
             this.deps.metaChanged();
           }
         }
+        this.genericBlobFallback(d, ev);
         return d;
       }
       case "history_replayed": {
@@ -523,6 +571,7 @@ export class EventRenderer {
       default: {
         const d = mkEv("sysline", ev.seq);
         d.textContent = ev.type;
+        this.genericBlobFallback(d, ev);
         return d;
       }
     }
@@ -587,6 +636,59 @@ export class EventRenderer {
       d.appendChild(btn);
     }
     return d;
+  }
+
+  /// Contenu intégral d'un event externalisé (#512) : `externalized`
+  /// = {blob, field, size} — le champ `field` ne porte qu'un extrait
+  /// et le complet se relit par tranches via get_blob (blobAll).
+  /// Retourne un bouton « charger… » qui appelle `apply(texte intégral)`
+  /// puis se retire ; null sans externalized.
+  private blobLoader(
+    ev: AcEvent,
+    apply: (full: string) => void,
+  ): HTMLButtonElement | null {
+    const ext = ev.externalized as
+      | { blob?: string; field?: string; size?: number }
+      | undefined;
+    if (!ext?.blob || !app.current) return null;
+    const blob = ext.blob;
+    const b = document.createElement("button");
+    b.type = "button";
+    b.className = "btn-more";
+    b.textContent = t("load_payload");
+    b.addEventListener("click", async () => {
+      b.disabled = true;
+      b.textContent = t("loading");
+      try {
+        // Le blob peut faire plusieurs Mo — tranches bornées par le
+        // cap frame (#415) ; `read` = octets lus (data est du texte
+        // lossy, sa longueur ne mesure pas la tranche).
+        const r = await blobAll(app.current!.id, app.current!.conn, blob);
+        apply(r.data + (r.read < r.total ? `\n… (${r.total} o total)` : ""));
+        b.remove();
+      } catch (e) {
+        showErr(String(e));
+        b.disabled = false;
+        b.textContent = t("load_payload");
+      }
+    });
+    return b;
+  }
+
+  /// Bouton « charger » générique pour les kinds sans rendu dédié du
+  /// champ externalisé (system, error, question, permission…) : le
+  /// contenu intégral s'affiche dans un <pre> joint — jamais
+  /// d'omission définitive.
+  private genericBlobFallback(d: HTMLElement, ev: AcEvent) {
+    const ext = ev.externalized as { blob?: string } | undefined;
+    if (!ext?.blob) return;
+    const b = this.blobLoader(ev, (full) => {
+      const pre = document.createElement("pre");
+      pre.className = "tool-out";
+      pre.textContent = full;
+      b?.replaceWith(pre);
+    });
+    if (b) d.appendChild(b);
   }
 
   /// Bouton « copier » en surimpression de chaque bloc de code markdown.
@@ -815,6 +917,21 @@ export class EventRenderer {
         }
         dbtn.remove();
       });
+    }
+    // Input externalisé par le budget frame (#512 — gros arguments) :
+    // `ev.input` ne porte que l'extrait, le complet se charge dans
+    // .tool-cmd ; tout autre champ externalisé → repli générique.
+    const extField = (ev.externalized as { field?: string } | undefined)?.field;
+    if (extField === "input" && cmd) {
+      const lb = this.blobLoader(ev, (full) => {
+        cmd.textContent = full;
+        cmd.parentElement
+          ?.querySelector(".btn-cmd")
+          ?.remove();
+      });
+      if (lb) body.appendChild(lb);
+    } else {
+      this.genericBlobFallback(d, ev);
     }
     return d;
   }

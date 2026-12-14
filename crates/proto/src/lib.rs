@@ -22,8 +22,30 @@ pub const ERR_AUTH_REQUIRED: &str = "auth-required";
 pub struct Event {
     pub seq: u64,
     pub ts: String, // ISO-8601
+    /// Charge textuelle externalisée en blob (#512) : présent quand la
+    /// forme sérialisée de l'event dépassait le budget de frame — le
+    /// champ `field` ne porte alors qu'un extrait et le contenu intégral
+    /// se relit par tranches via `get_blob`. Posé à la SERVE (page
+    /// `events`, push live) : le journal garde le texte intégral —
+    /// l'externalisation est lazy, comme les vieux diffs (#465), ce
+    /// qui couvre aussi les journaux d'avant le correctif. Additif :
+    /// absent des événements jamais bornés, ignoré par les vieux
+    /// clients (qui voient l'extrait — déjà mieux que l'omission).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub externalized: Option<EventExternalized>,
     #[serde(flatten)]
     pub kind: EventKind,
+}
+
+/// Marqueur d'externalisation d'un event — voir `Event::externalized`.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct EventExternalized {
+    /// Chemin relatif du blob (sessions/<id>/blobs/<nom>).
+    pub blob: String,
+    /// Champ du kind remplacé par l'extrait ("text", "message", "input"…).
+    pub field: String,
+    /// Taille totale du contenu d'origine en octets.
+    pub size: u64,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

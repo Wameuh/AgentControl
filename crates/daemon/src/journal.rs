@@ -97,6 +97,7 @@ impl Journal {
         let ev = Event {
             seq: g.last_seq + 1,
             ts: proto::now_iso(),
+            externalized: None,
             kind,
         };
         let mut line = serde_json::to_string(&ev)?;
@@ -743,6 +744,7 @@ mod tests {
         let line = serde_json::to_string(&Event {
             seq: 7,
             ts: "t".into(),
+            externalized: None,
             kind: um("queue", None, false),
         })
         .unwrap();

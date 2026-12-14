@@ -4,6 +4,7 @@ fn ev(seq: u64, text: &str) -> proto::Event {
     proto::Event {
         seq,
         ts: "2026-01-01T00:00:00Z".into(),
+        externalized: None,
         kind: EventKind::AgentText { text: text.into() },
     }
 }

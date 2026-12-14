@@ -240,7 +240,7 @@ export const de: Record<Key, string> = {
   bganim_desc: "Langsam wandernder Farbverlauf hinter der App — aus spart Akku",
   lang_desc: "Wird beim Speichern auf die ganze Oberfläche angewendet",
   // generated
-  loading: "lädt…", load_full: "vollständige Ausgabe laden…", load_diff: "vollständiges Diff laden…", cmd_full: "vollständigen Befehl anzeigen…",
+  loading: "lädt…", load_full: "vollständige Ausgabe laden…", load_diff: "vollständiges Diff laden…", load_payload: "vollständige Nachricht laden…", cmd_full: "vollständigen Befehl anzeigen…",
   thought: "Gedanke", resolved: "gelöst — ", mode_arrow: "Modus → ",
   cmds_avail: "{n} Befehle verfügbar", state_arrow: "Status → ",
   history_replayed: "Kontext geladen — {n} Events wiedergegeben",

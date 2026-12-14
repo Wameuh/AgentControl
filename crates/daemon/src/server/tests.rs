@@ -1386,6 +1386,175 @@ async fn events_giant_inline_diff_bounded() {
         .unwrap();
 }
 
+/// #512 (acceptance) : un `user_message` géant (collage ~360 Kio —
+/// cas réel 499 Kio en JDR) ne doit plus être remplacé par le marqueur
+/// `event_omitted` dans la page `events` (le push `subscribe` passe par
+/// le même `cap_event`). Le texte part en blob à la LECTURE
+/// (`externalized:{blob,field,size}` + extrait borné), `get_blob`
+/// ressert l'intégral — y compris les caractères multi-octets à cheval
+/// sur deux tranches (#512 revue) — et le journal garde le texte
+/// complet (recherche/orchestrateur intacts).
+#[tokio::test]
+#[allow(unused_assignments)]
+async fn events_giant_user_message_externalized() {
+    let d = daemon_test("evmsg").await;
+    let dir = crate::session::Session::create_dir(&d.root, &test_meta("s-msg")).unwrap();
+    let s = crate::session::Session::open(dir, &d.compact, std::sync::Arc::clone(&d.caps)).unwrap();
+    // Fixture : collage >350 Kio journalisé tel quel (l'utilisateur
+    // colle un document entier — rien ne borne la saisie). Le préfixe
+    // ASCII est VOLONTAIREMENT impair : la section « é » (2 o) commence
+    // alors à une offset impaire et des frontières de tranche
+    // BLOB_CHUNK (24 Kio, pair) coupent des `é` en deux — sans le
+    // réalignement UTF-8 de get_blob (#512 revue) le texte relu
+    // contiendrait des U+FFFD.
+    let giant = format!("{}{}", "l".repeat(120 * 1024 + 1), "é".repeat(120 * 1024));
+    assert!(
+        giant.len() > 350 * 1024,
+        "fixture >350 Kio : {}",
+        giant.len()
+    );
+    s.journal
+        .append(proto::EventKind::UserMessage {
+            text: giant.clone(),
+            steer: false,
+            origin: None,
+            spawn_prompt: false,
+        })
+        .unwrap();
+    s.journal
+        .append(proto::EventKind::AgentText {
+            text: "reçu".into(),
+        })
+        .unwrap();
+    d.sessions.write().await.insert("s-msg".into(), s);
+
+    let (client, server) = tokio::io::duplex(4 * 1024 * 1024);
+    let mut serve = {
+        let d = Arc::clone(&d);
+        tokio::spawn(async move {
+            d.serve_conn(server, "unix#evmsg", None, super::conn_meta())
+                .await
+        })
+    };
+    let (rd, mut wr) = tokio::io::split(client);
+    let mut rd = BufReader::new(rd);
+    let mut next_id = 1u64;
+    macro_rules! call {
+        ($body:expr) => {{
+            let id = next_id;
+            next_id += 1;
+            rpc_call(&mut rd, &mut wr, &mut serve, id, $body).await
+        }};
+    }
+
+    let (elen, ev) = call!(r#""req":"events","session":"s-msg","client":{"kind":"t","proto":4}"#);
+    assert_eq!(ev["ok"], true, "{ev}");
+    assert!(
+        elen <= proto::MAX_FRAME_BYTES + 64,
+        "events avec un user_message >200 Kio = {elen} o"
+    );
+    let events = ev["result"]["events"].as_array().unwrap();
+    assert_eq!(events.len(), 2, "{events:?}");
+    let e0 = &events[0];
+    assert_eq!(e0["type"], "user_message", "{e0}");
+    // Externalisation lazy : extrait borné + pointeur blob.
+    let ext = &e0["externalized"];
+    let blob = ext["blob"].as_str().expect("externalized.blob");
+    assert!(blob.starts_with("blobs/ev1-text"), "{blob}");
+    assert_eq!(ext["field"].as_str().unwrap(), "text");
+    assert_eq!(ext["size"].as_u64().unwrap() as usize, giant.len());
+    let excerpt = e0["text"].as_str().unwrap();
+    assert!(excerpt.len() < 8 * 1024, "extrait = {} o", excerpt.len());
+    assert!(excerpt.starts_with("lll"), "{excerpt:.40}");
+    assert!(excerpt.ends_with('…'), "{excerpt:.40}");
+    // Le second event passe intact.
+    assert_eq!(events[1]["type"], "agent_text", "{events:?}");
+
+    // Récupération à la demande : get_blob pagine le texte intégral.
+    let mut got = String::new();
+    let mut boff = 0u64;
+    let mut total = 0u64;
+    for _ in 0..16 {
+        let body = format!(
+            r#""req":"get_blob","session":"s-msg","blob":"{blob}","offset":{boff},"limit":65536"#
+        );
+        let (blen, b) = call!(&body);
+        assert_eq!(b["ok"], true, "{b}");
+        assert!(blen <= proto::MAX_FRAME_BYTES + 64, "get_blob = {blen} o");
+        let r = &b["result"];
+        total = r["total"].as_u64().unwrap();
+        let chunk = r["data"].as_str().unwrap();
+        let n = r["size"].as_u64().unwrap() as usize;
+        got.push_str(chunk);
+        if n == 0 || (boff as usize) + n >= total as usize {
+            break;
+        }
+        boff += n as u64;
+    }
+    assert_eq!(total as usize, giant.len(), "taille blob ≠ texte");
+    assert_eq!(got, giant, "blob ≠ texte journalisé");
+
+    drop(wr);
+    drop(rd);
+    tokio::time::timeout(std::time::Duration::from_secs(5), serve)
+        .await
+        .expect("serve_conn stuck")
+        .expect("serve_conn task")
+        .unwrap();
+}
+
+/// #512 revue : collision de nom de blob entre cycles de journal.
+/// `journal.reset` (clear/rebind) vide events+blobs et les seqs
+/// repartent à 1 — mais un event de l'ANCIEN cycle peut être servi
+/// APRÈS (broadcast bufferisé, page lue avant reset) et recréer un
+/// blob `ev1-text.*`. Sans digest de contenu, `write_blob_once`
+/// déduplique par nom et le nouvel event seq 1 resservirait le texte
+/// de l'ancien cycle. Le nom content-adressé rend ça impossible.
+#[test]
+fn cap_event_blob_names_content_addressed() {
+    let dir = std::env::temp_dir().join(format!(
+        "ac-capblob-{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    std::fs::create_dir_all(&dir).unwrap();
+    let mk = |ch: char| proto::Event {
+        seq: 1,
+        ts: "t".into(),
+        externalized: None,
+        kind: proto::EventKind::UserMessage {
+            text: ch.to_string().repeat(200 * 1024),
+            steer: false,
+            origin: None,
+            spawn_prompt: false,
+        },
+    };
+    let budget = 32 * 1024;
+    // Cycle 0 : event seq 1 externalisé.
+    let ea = super::sessions::cap_event(&dir, mk('a'), budget);
+    // Reset/rebind : journal + blobs vidés ; un event de l'ANCIEN
+    // cycle est servi APRÈS — il recrée son blob (même contenu ⇒
+    // même nom content-adressé).
+    let bdir = dir.join("blobs");
+    std::fs::remove_dir_all(&bdir).unwrap();
+    let _stale = super::sessions::cap_event(&dir, mk('a'), budget);
+    // Cycle 1 : seq 1 réutilisé avec un contenu DIFFÉRENT.
+    let eb = super::sessions::cap_event(&dir, mk('b'), budget);
+    let blob_a = ea.externalized.as_ref().unwrap().blob.clone();
+    let blob_b = eb.externalized.as_ref().unwrap().blob.clone();
+    assert_ne!(blob_a, blob_b, "même nom pour deux contenus ?");
+    let content_b = std::fs::read(dir.join(&blob_b)).unwrap();
+    assert_eq!(
+        content_b,
+        "b".repeat(200 * 1024).as_bytes(),
+        "blob du nouvel event = contenu de l'ancien cycle ?"
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 /// #465 (acceptance) : `component_info` proto ≥ COMPONENTS_LITE est
 /// borné par construction même avec un catalogue de choix large +
 /// enums à usage unique + descriptions longues — les `choice_sets`

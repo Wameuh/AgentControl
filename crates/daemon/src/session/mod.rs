@@ -1011,6 +1011,7 @@ impl Session {
         let ev = Event {
             seq: self.journal.last_seq() + 1,
             ts: proto::now_iso(),
+            externalized: None,
             kind,
         };
         let _ = self.events_tx.send(ev);

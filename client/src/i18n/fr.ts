@@ -237,7 +237,7 @@ export const fr: Record<Key, string> = {
   accent_int_desc: "Variante saturée et flashy de la palette d'accent",
   bganim_desc: "Dégradé animé en arrière-plan — le couper économise la batterie",
   lang_desc: "Appliquée à toute l'interface à l'enregistrement",
-  loading: "chargement…", load_full: "charger la sortie complète…", load_diff: "charger le diff complet…", cmd_full: "afficher la commande complète…",
+  loading: "chargement…", load_full: "charger la sortie complète…", load_diff: "charger le diff complet…", load_payload: "charger le message complet…", cmd_full: "afficher la commande complète…",
   thought: "pensée", resolved: "résolu — ", mode_arrow: "mode → ",
   cmds_avail: "{n} commandes disponibles", state_arrow: "état → ",
   history_replayed: "contexte chargé — {n} événements rejoués",

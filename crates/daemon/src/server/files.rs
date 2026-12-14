@@ -274,11 +274,28 @@ impl Daemon {
         let s = self.get_session(&session).await?;
         // Lecture disque bornée au chunk protocole (hors executor).
         let dir = s.dir.clone();
-        let (data, total) = tokio::task::spawn_blocking(move || {
+        let (mut data, total) = tokio::task::spawn_blocking(move || {
             journal::read_blob(&dir, &blob, offset, limit.min(BLOB_CHUNK))
         })
         .await
         .context("reading blob")??;
+        // Tranche non finale : ne pas servir une queue de séquence
+        // UTF-8 incomplète — `data` est décodé lossy et le client
+        // avance son curseur sur `size` : un caractère multi-octets
+        // coupé à la frontière deviendrait U+FFFD des deux côtés
+        // (#512 revue — externalized blobs = String UTF-8 valides,
+        // le « complet » relu doit être identique au journalisé).
+        // On tronque au `valid_up_to` ; `size` = octets consommés,
+        // la suite repart sur la frontière. `error_len() == None`
+        // = fin de séquence manquante en fin de tranche ; un octet
+        // invalide franche (blob binaire) garde le lossy historique.
+        if offset + (data.len() as u64) < total {
+            if let Err(e) = std::str::from_utf8(&data) {
+                if e.error_len().is_none() {
+                    data.truncate(e.valid_up_to());
+                }
+            }
+        }
         // `size` = octets réellement lus (data est du texte lossy — sa
         // longueur ne permet pas de déduire la tranche couverte) : le
         // client avance son curseur offset dessus (#302, diff blobs).
