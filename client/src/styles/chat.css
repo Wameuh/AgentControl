@@ -955,15 +955,25 @@ img.md-img {
   color: var(--ink);
 }
 .att-chip .s { color: var(--dim); font-size: 10.5px; flex: none; }
-.att-chip .x { flex: none; padding: 1px; color: var(--dim); }
+.att-chip .x {
+  flex: none; display: inline-flex; align-items: center; justify-content: center;
+  min-width: 26px; min-height: 26px; margin: -6px -7px -6px 0; padding: 3px;
+  color: var(--dim);
+}
 .att-chip .x:hover { color: var(--ink); }
-.att-chip .x .ic { width: 10px; height: 10px; }
+.att-chip .x .ic { width: 11px; height: 11px; }
 .att-chip.att-err { border-color: color-mix(in srgb, var(--err) 50%, transparent); }
 .att-chip.att-err .s { color: var(--err); }
-/* Progression : filet accent en pied de chip. */
+/* Annulation demandée pendant l'upload : chip grisé, barre figée —
+   le clic ✕ doit être visible à la milliseconde. */
+.att-chip.att-cancel { opacity: .6; }
+.att-chip.att-cancel .pg { background: var(--dim); transition: none; }
+/* Progression : filet accent en pied de chip (pointer-events: none —
+   ne capte jamais les clics, cible tactile ✕ prioritaire). */
 .att-chip .pg {
   position: absolute; left: 0; bottom: 0; height: 2px;
   background: var(--accent); transition: width .15s;
+  pointer-events: none;
 }
 /* Bouton « + » : carré icône, centré sur la hauteur de la ligne
    input+boutons — flex-start le collait en haut dès que le champ ou

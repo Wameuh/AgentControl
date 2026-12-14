@@ -63,6 +63,7 @@ export const de: Record<Key, string> = {
   att_add: "Datei anhängen (wählen, einfügen oder ablegen)", att_drop: "Dateien zum Anhängen hier ablegen",
   att_remove: "Diesen Anhang entfernen", att_err: "fehlgeschlagen",
   att_wait: "Anhänge werden hochgeladen…",
+  att_cancel: "Abbruch…",
   att_fail: "Hochladen des Anhangs fehlgeschlagen: {name}",
   att_too_big: "{name}: zu groß für einen Anhang (max {max})",
   att_no_session: "Öffnen Sie eine Sitzung, um Dateien anzuhängen",
