@@ -291,6 +291,63 @@ for line in sys.stdin:
     script
 }
 
+/// Variante de `fake_agent_prompt_err` : le SECOND session/prompt émet
+/// une sortie agent (agent_message_chunk) avant d'échouer — un retry
+/// productif qui meurt en plein tour (#516).
+fn fake_agent_prompt_err_after_output(dir: &Path, err_msg: &str) -> PathBuf {
+    let script = dir.join("fake-agent-err-output.py");
+    std::fs::write(
+        &script,
+        format!(
+            r#"import sys, json, time
+
+prompts = 0
+
+def ok(mid, result):
+    print(json.dumps({{"jsonrpc": "2.0", "id": mid, "result": result}}), flush=True)
+
+def err(mid, message):
+    print(json.dumps({{"jsonrpc": "2.0", "id": mid,
+        "error": {{"code": -32000, "message": message}}}}), flush=True)
+
+def note(sid):
+    print(json.dumps({{"jsonrpc": "2.0", "method": "session/update",
+        "params": {{"sessionId": sid,
+                   "update": {{"sessionUpdate": "agent_message_chunk",
+                              "content": {{"type": "text",
+                                          "text": "still working"}}}}}}}}),
+          flush=True)
+
+for line in sys.stdin:
+    line = line.strip()
+    if not line:
+        continue
+    msg = json.loads(line)
+    mid = msg.get("id")
+    method = msg.get("method")
+    params = msg.get("params") or {{}}
+    if mid is None:
+        continue
+    if method == "initialize":
+        ok(mid, {{"protocolVersion": 1,
+                 "agentCapabilities": {{"loadSession": True}}}})
+    elif method == "session/load":
+        ok(mid, {{"sessionId": params.get("sessionId")}})
+    elif method == "session/new":
+        ok(mid, {{"sessionId": "new-native-1"}})
+    elif method == "session/prompt":
+        prompts += 1
+        if prompts == 2:
+            note(params.get("sessionId"))
+            time.sleep(0.05)
+        err(mid, {err_msg:?})
+"#
+        ),
+    )
+    .unwrap();
+    script
+}
+
 /// Faux agent « devin-like » au handshake LENT (#408) : session/new
 /// tarde ~1,2 s à répondre — la fenêtre où le process est vivant
 /// (is_alive, stdin posé) mais la session native pas encore liée.
@@ -1411,6 +1468,64 @@ async fn queue_rate_limit_still_requeued() {
         3,
         "{ks:?}"
     );
+    s.kill().await;
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// #516 : un retry qui produit réellement (sortie agent) puis meurt en
+/// plein tour prouve que l'incapacité précédente est levée — la série
+/// d'erreurs repart à zéro (at/now, count=1) au lieu de conserver
+/// l'horodatage du premier échec de la série.
+#[tokio::test]
+async fn error_series_resets_after_productive_retry() {
+    let Some(py) = python() else {
+        eprintln!("python missing — test skipped");
+        return;
+    };
+    let (s, dir) = tmp_session("series-productive", "native-516");
+    let agent = fake_agent_prompt_err_after_output(&dir, "HTTP 429 rate limit exceeded");
+    let cmd = vec![py, agent.display().to_string()];
+    let ok = s
+        .spawn_agent(
+            &cmd,
+            &Default::default(),
+            Some("native-516".into()),
+            true,
+            json!([]),
+            None,
+            SpawnHints::default(),
+        )
+        .await
+        .unwrap();
+    assert!(ok && s.is_alive());
+
+    // 1er tour : échec immédiat sans sortie → série initiale.
+    s.send_prompt("first", false, false).await.unwrap();
+    for _ in 0..200 {
+        if s.error_held() {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+    }
+    assert!(s.error_held());
+    let le1 = s.meta_snapshot().last_error.unwrap();
+    assert_eq!(le1.kind, "rate_limit");
+    assert_eq!(le1.count, 1);
+    let at1 = le1.at.clone();
+
+    // Fenêtre de retry expirée : sans solde de série, le prochain
+    // échec compterait 2 et garderait `at1`.
+    s.meta.lock().unwrap().last_error.as_mut().unwrap().retry_at = Some(0);
+
+    // Reprise forcée : le 2e tour émet une sortie agent puis échoue.
+    s.send_prompt("second", true, false).await.unwrap();
+    tokio::time::sleep(std::time::Duration::from_millis(600)).await;
+    assert!(s.error_held());
+    let le2 = s.meta_snapshot().last_error.unwrap();
+    assert_eq!(le2.kind, "rate_limit");
+    assert_eq!(le2.count, 1, "productive retry must start a fresh series");
+    assert_ne!(le2.at, at1);
+
     s.kill().await;
     let _ = std::fs::remove_dir_all(&dir);
 }

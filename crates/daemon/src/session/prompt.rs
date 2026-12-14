@@ -17,8 +17,14 @@ pub(super) enum TurnOutcome {
     /// Réponse OK (ou stopReason `cancelled` — annulation volontaire,
     /// jamais une erreur).
     Ok,
-    /// RPC ou stopReason en échec : kind = classification, msg brut.
-    Failed { kind: &'static str, msg: String },
+    /// RPC ou stopReason en échec : kind = classification, msg brut,
+    /// produced = le tour a émis au moins une sortie agent avant de
+    /// mourir (#516 — une reprise productive morte solde la série).
+    Failed {
+        kind: &'static str,
+        msg: String,
+        produced: bool,
+    },
     /// Génération périmée pendant le tour (clear/kill) : ni erreur ni
     /// action — le nouveau cycle décide.
     Cancelled,
@@ -1426,7 +1432,20 @@ impl Session {
             }
             match self.run_turn(&prompt_text).await {
                 TurnOutcome::Ok | TurnOutcome::Cancelled => {}
-                TurnOutcome::Failed { kind, msg } => {
+                TurnOutcome::Failed {
+                    kind,
+                    msg,
+                    produced,
+                } => {
+                    // Sortie agent réelle pendant le tour : la limite /
+                    // panne précédente est démontrée levée — la série
+                    // d'erreurs repart à zéro (at=now, count=1) au lieu
+                    // de conserver l'âge du premier échec (#516). Un
+                    // retry mort sans aucune sortie garde la série
+                    // (#500) : l'âge « en erreur depuis » reste honnête.
+                    if produced {
+                        self.clear_last_error();
+                    }
                     // Kill attendu : le watchdog a envoyé
                     // session/cancel et l'adaptateur a traduit
                     // l'absence de réponse en kill du process wedged
@@ -1701,6 +1720,7 @@ impl Session {
                 if self.spawn_gen.load(Ordering::SeqCst) != gen {
                     return TurnOutcome::Cancelled;
                 }
+                let produced = self.turn_outputs.load(Ordering::SeqCst) != out0;
                 match sr {
                     // Annulation volontaire (cancel utilisateur) : pas
                     // une erreur — la file poursuit normalement.
@@ -1739,6 +1759,7 @@ impl Session {
                         TurnOutcome::Failed {
                             kind: "other",
                             msg: format!("stopReason: {sr}"),
+                            produced,
                         }
                     }
                 }
@@ -1754,6 +1775,7 @@ impl Session {
                 TurnOutcome::Failed {
                     kind: self.classify_turn_error(&msg),
                     msg,
+                    produced: self.turn_outputs.load(Ordering::SeqCst) != out0,
                 }
             }
         }
