@@ -63,6 +63,7 @@ export const es: Record<Key, string> = {
   att_add: "Adjuntar un archivo (elegir, pegar o soltar)", att_drop: "Suelta archivos para adjuntarlos",
   att_remove: "Quitar este adjunto", att_err: "fallo",
   att_wait: "Subiendo adjuntos…",
+  att_cancel: "cancelando…",
   att_fail: "Fallo al subir el adjunto: {name}",
   att_too_big: "{name}: demasiado grande para un adjunto (máx {max})",
   att_no_session: "Abre una sesión para adjuntar archivos",

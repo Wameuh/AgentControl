@@ -60,6 +60,7 @@ export const en = {
   att_add: "Attach a file (pick, paste or drop)", att_drop: "Drop files to attach them",
   att_remove: "Remove this attachment", att_err: "failed",
   att_wait: "Attachment upload in progress…",
+  att_cancel: "cancelling…",
   att_fail: "Attachment upload failed: {name}",
   att_too_big: "{name}: too large for an attachment (max {max})",
   att_no_session: "Open a session to attach files",

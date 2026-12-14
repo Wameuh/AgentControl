@@ -24,9 +24,15 @@ import { t } from "../i18n";
 
 /// Taille max d'une pièce jointe — au-delà : refus + toast.
 const MAX_BYTES = 256 * 1024 * 1024;
-/// Tranche d'upload (octets bruts) — base64 ×1.34 bien sous le plafond
-/// write_file (~16 Mio de JSON par appel).
-const CHUNK = 4 * 1024 * 1024;
+/// Tranches d'upload (octets bruts) — base64 ×1.34 bien sous le plafond
+/// write_file (~16 Mio de JSON par appel). La taille effective est
+/// adaptative par pièce : ~CHUNK_TARGET_MS visé par appel pour borner
+/// la latence d'annulation (aborted n'est testé qu'entre deux tranches)
+/// sans multiplier les allers-retours RPC sur les liens rapides.
+const CHUNK_MIN = 256 * 1024;
+const CHUNK_START = 1024 * 1024;
+const CHUNK_MAX = 4 * 1024 * 1024;
+const CHUNK_TARGET_MS = 300;
 /// Dossier d'upload dans le workspace (borné cwd côté démon — l'agent
 /// lit les pièces avec ses outils fichiers habituels).
 const DIR = ".ac-uploads";
@@ -66,6 +72,9 @@ interface Att {
   sent: number;
   /** Retrait demandé : la boucle d'upload s'arrête au prochain tour. */
   aborted: boolean;
+  /** Progression figée au clic ✕ pendant l'upload — le chip passe en
+   *  « annulation… » sans que la barre continue d'avancer. */
+  cancelPct?: number;
   el: HTMLElement;
 }
 
@@ -476,6 +485,8 @@ export class Attachments {
     this.render();
     const conn = a.conn;
     try {
+      // ✕ cliqué pendant l'attente du chip : ne rien créer du tout.
+      if (a.aborted) throw ABORT;
       // Dossiers d'uploads : .ac-uploads/<sid>/ (un par session — le
       // démon purge ce sous-dossier à delete_session). create exclusif
       // → collision = présent (already exists ou EEXIST OS), toute
@@ -510,12 +521,17 @@ export class Attachments {
           if (n >= 99) throw e;
         }
       }
+      let chunk = CHUNK_START;
       while (a.sent < a.size) {
         if (a.aborted) throw ABORT;
-        const buf = await a.read(a.sent, a.sent + CHUNK);
+        const buf = await a.read(a.sent, a.sent + chunk);
         // Fichier clipboard tronqué/modifié en vol : une tranche vide
         // bouclerait sans fin — échec franc.
         if (!buf.byteLength) throw new Error("lecture vide");
+        // L'utilisateur a pu cliquer ✕ pendant la lecture : ne pas
+        // envoyer une tranche de plus après sa demande.
+        if (a.aborted) throw ABORT;
+        const t0 = performance.now();
         await call("write_file", {
           session: a.sid,
           path: a.rel,
@@ -524,7 +540,20 @@ export class Attachments {
           delete_len: 0,
           data: b64(buf),
         });
+        const dt = performance.now() - t0;
         a.sent += buf.byteLength;
+        // Calibrage : tranche dimensionnée pour ~CHUNK_TARGET_MS par
+        // appel — un lien lent descend vers CHUNK_MIN (annulation
+        // réactive), un lien rapide remonte à CHUNK_MAX.
+        if (dt > 0) {
+          chunk = Math.min(
+            CHUNK_MAX,
+            Math.max(
+              CHUNK_MIN,
+              Math.round(buf.byteLength * (CHUNK_TARGET_MS / dt)),
+            ),
+          );
+        }
         this.paintChip(a);
       }
       a.status = "ok";
@@ -577,7 +606,14 @@ export class Attachments {
    *  fichier déjà posé est supprimé — rien d'orphelin dans .ac-uploads). */
   private removeChip(a: Att) {
     a.aborted = true;
-    if (a.status === "up") return; // la boucle le verra et nettoiera
+    if (a.status === "up") {
+      // Feedback immédiat : l'abort n'agit qu'à la fin de la tranche
+      // en vol — sans repère visuel le clic ✕ semble inerte et
+      // l'utilisateur attend la fin de l'upload pour « réessayer ».
+      a.cancelPct = a.size ? Math.round((a.sent / a.size) * 100) : 0;
+      this.paintChip(a);
+      return; // la boucle le verra et nettoiera
+    }
     if (a.status === "ok") this.removeRemote(a);
     this.dropChip(a);
   }
@@ -597,17 +633,23 @@ export class Attachments {
   }
 
   private paintChip(a: Att) {
-    const pct = a.size ? Math.round((a.sent / a.size) * 100) : 0;
-    a.el.className = `att-chip att-${a.status}`;
+    const live = a.size ? Math.round((a.sent / a.size) * 100) : 0;
+    const cancelling = a.status === "up" && a.aborted;
+    const pct = cancelling ? (a.cancelPct ?? live) : live;
+    a.el.className = `att-chip att-${a.status}${cancelling ? " att-cancel" : ""}`;
     a.el.innerHTML =
       icon("file") +
       `<span class="n">${esc(a.name)}</span>` +
       `<span class="s">${
-        a.status === "up" ? `${fmtSize(a.sent)} / ${fmtSize(a.size)}`
+        cancelling ? t("att_cancel")
+        : a.status === "up" ? `${fmtSize(a.sent)} / ${fmtSize(a.size)}`
         : a.status === "err" ? t("att_err")
         : fmtSize(a.size)
       }</span>` +
       (a.status === "up" ? `<i class="pg" style="width:${pct}%"></i>` : "");
+    // ✕ masqué pendant l'annulation : la demande est déjà enregistrée,
+    // un second clic n'ajouterait rien.
+    if (cancelling) return;
     const x = qIco("close", t("att_remove"));
     x.className = "x";
     x.onclick = () => this.removeChip(a);
