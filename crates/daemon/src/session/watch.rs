@@ -682,6 +682,34 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    /// #515 : une notice watchdog synthétique reçue alors que la
+    /// session est en « error » est ignorée — plus aucun prompt ne
+    /// peut être légitimement en vol, le conseil « interrupt » est
+    /// sans objet et la sysline est du bruit de waiter orphelin.
+    /// En « working » la même notice passe et est journalisée.
+    #[tokio::test]
+    async fn synthetic_notice_dropped_in_error_state() {
+        let (s, dir) = tmp_session("watch-err-notice");
+        s.set_state("error");
+        let gen = s.spawn_gen.load(std::sync::atomic::Ordering::SeqCst);
+        let line = serde_json::json!({
+            "jsonrpc": "2.0", "method": "session/update",
+            "params": {"sessionId": "n1", "update": {
+                "sessionUpdate": "notice", "watchdog": true,
+                "message": "claude silent for 700s"}}})
+        .to_string();
+        s.handle_agent_line(&line, gen).await;
+        assert!(
+            !kinds(&dir).contains(&"system"),
+            "notice watchdog en error ne doit pas être journalisée"
+        );
+        // Même ligne en « working » : journalisée normalement.
+        s.set_state("working");
+        s.handle_agent_line(&line, gen).await;
+        assert!(kinds(&dir).contains(&"system"));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     /// apply_tool_update maintient tool_inflight : un tool Pending
     /// puis Done ne laisse rien en vol.
     #[test]

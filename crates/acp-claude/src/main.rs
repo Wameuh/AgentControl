@@ -525,9 +525,13 @@ async fn handle_prompt(app: &Arc<App>, params: &Value) -> Result<Value, RpcError
         return Err(RpcError::invalid_params("empty prompt"));
     }
     // pending AVANT le write : un result ne peut pas arriver avant
-    // le message, mais l'ordre garantit la résolution FIFO.
-    let rx = session.shared.push_prompt();
-    session.shared.send_user(content);
+    // le message, mais l'ordre garantit la résolution.
+    // L'uuid est echo par claude sur le result qui solde ce prompt
+    // (user_message_uuids) — corrélation exacte même quand des
+    // steers fusionnent au même tour (#515).
+    let uuid = new_uuid();
+    let rx = session.shared.push_prompt(uuid.clone());
+    session.shared.send_user(content, &uuid);
     match rx.await {
         Ok(r) => r,
         Err(_) => Err(RpcError::internal("prompt waiter dropped")),

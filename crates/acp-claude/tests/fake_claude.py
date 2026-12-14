@@ -9,7 +9,17 @@ Scénario :
   "turns": [[evt, ...], ...],        # un script par message user
   "on_interrupt": [evt, ...],       # émis sur control interrupt
 }
-Événements spéciaux : {"_sleep": s}, {"_perm_wait": rid}.
+Événements spéciaux : {"_sleep": s}, {"_perm_wait": rid},
+{"_merge_user": true} (un message user arrivé pendant le tour est
+fusionné : son uuid rejoint ceux du tour, comme un steer claude).
+
+Corrélation : chaque ligne user porte un `uuid` (posé par
+l'adaptateur) ; le `result` d'un tour échoie les uuid des messages
+qu'il a consommés (comme le vrai CLI). `"uuid_mode"` dans le
+scénario : "full" (défaut — `user_message_uuids` + singulier, CLI
+≥ 2.1.259), "single" (singulier seul — CLI intermédiaire, ne porte
+que le DERNIER message fusionné), "off" (aucun champ — repli FIFO ;
+`"uuid_echo": false` équivaut à "off").
 """
 import json
 import os
@@ -24,6 +34,13 @@ turns = list(scenario.get("turns", []))
 default_turn = scenario.get("default_turn", [])
 on_interrupt = scenario.get("on_interrupt", [])
 pending_users = []
+# Uuids des messages user consommés par le tour courant — échoie
+# dans le prochain result (puis remis à zéro : un tour sans result
+# laisse son uuid orphelin, comme le vrai bug).
+uuid_mode = scenario.get("uuid_mode") or (
+    "off" if scenario.get("uuid_echo") is False else "full"
+)
+turn_uuids = []
 # État session factice : effortLevel posé par apply_flag_settings,
 # relu par get_settings (comme le vrai claude).
 _state = {"effortLevel": None}
@@ -42,6 +59,41 @@ def emit(evt):
         return
     if "_perm_wait" in evt:
         return
+    # Comme le vrai CLI : la première frame de réponse du tour porte
+    # les uuid des messages user consommés — ici on stampe TOUTES les
+    # frames assistant/stream_event du tour (sur-ensemble sans
+    # conséquence pour l'adaptateur, qui relit la même valeur).
+    if (
+        uuid_mode != "off"
+        and turn_uuids
+        and evt.get("type") in ("assistant", "stream_event")
+        and "user_message_uuids" not in evt
+        and "user_message_uuid" not in evt
+    ):
+        if uuid_mode == "single":
+            evt = dict(evt, user_message_uuid=turn_uuids[-1])
+        else:
+            evt = dict(
+                evt,
+                user_message_uuid=turn_uuids[-1],
+                user_message_uuids=list(turn_uuids),
+            )
+    if evt.get("type") == "result":
+        if (
+            uuid_mode != "off"
+            and turn_uuids
+            and "user_message_uuids" not in evt
+            and "user_message_uuid" not in evt
+        ):
+            if uuid_mode == "single":
+                evt = dict(evt, user_message_uuid=turn_uuids[-1])
+            else:
+                evt = dict(
+                    evt,
+                    user_message_uuid=turn_uuids[-1],
+                    user_message_uuids=list(turn_uuids),
+                )
+        turn_uuids.clear()
     sys.stdout.write(json.dumps(evt) + "\n")
     sys.stdout.flush()
 
@@ -83,6 +135,22 @@ def run_turn():
                         break
                 elif m.get("type") == "user":
                     pending_users.append(line)
+            continue
+        if "_merge_user" in evt:
+            # Un message user arrivé pendant le tour est fusionné :
+            # on consomme sa ligne ICI (son uuid rejoint ceux du
+            # tour) au lieu de déclencher un tour séparé — comme le
+            # steer que claude queue dans le tour courant.
+            for line in sys.stdin:
+                try:
+                    m = json.loads(line)
+                except Exception:
+                    continue
+                if m.get("type") == "user":
+                    u = m.get("uuid")
+                    if isinstance(u, str) and u:
+                        turn_uuids.append(u)
+                    break
             continue
         emit(evt)
 
@@ -185,5 +253,11 @@ for line in input_lines():
             )
             sys.stdout.flush()
     elif t == "user":
+        # Le message ouvre un tour : ses uuid repartent de zéro —
+        # un éventuel uuid non soldé du tour précédent reste orphelin.
+        u = msg.get("uuid")
+        turn_uuids.clear()
+        if isinstance(u, str) and u:
+            turn_uuids.append(u)
         run_turn()
     # control_response / autre : ignoré

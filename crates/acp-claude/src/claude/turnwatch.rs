@@ -86,24 +86,41 @@ pub(crate) struct PendingEnd {
     /// réponse de hook est sans ambiguïté : elle appartient au tour
     /// qui vient de finir).
     hooked: bool,
+    /// Uuids des messages user du tour qui a armé cette fin —
+    /// stampés par le CLI sur la première frame de réponse du tour
+    /// (`user_message_uuid(s)`). Vide sur les versions sans stamp :
+    /// la corrélation retombe sur les règles positionnelles.
+    pub(crate) uuids: Vec<String>,
 }
 
-/// File des prompts `session/prompt` en attente de leur `result`
-/// (FIFO — claude traite les user messages dans l'ordre d'arrivée) +
-/// état de corrélation fin de tour / fallback. Un seul mutex pour
-/// waiters + pending_ends + crédits : le fallback et `handle_result`
-/// ne peuvent pas s'entrelacer.
+/// Prompt en attente de son `result`. `uuid` est le champ posé sur la
+/// ligne user envoyée à claude : le `result` liste les uuid des
+/// messages qu'il solde (`user_message_uuids`, tous les prompts
+/// fusionnés au tour ; `user_message_uuid` en repli) — corrélation
+/// exacte, un steer fusionné est soldé AVEC le tour, un message pas
+/// encore consommé garde son waiter pour son propre result (#515).
+pub(crate) struct PromptWaiter {
+    pub(crate) uuid: String,
+    pub(crate) tx: oneshot::Sender<Result<Value, RpcError>>,
+}
+
+/// File des prompts `session/prompt` en attente de leur `result`,
+/// avec l'état de corrélation fin de tour / fallback. Un seul mutex
+/// pour waiters, pending_ends et crédits : le fallback et
+/// `handle_result` ne peuvent pas s'entrelacer.
 ///
-/// Limite assumée : dans le scénario dégradé « result manquant puis
-/// tour suivant » (le bug upstream que ce fallback répare), l'ordre
-/// d'arrivée des `result` ne permet pas de distinguer à quel prompt
-/// ils appartiennent — le FIFO peut donc attribuer le result du tour
-/// N au prompt N-1 déjà résolu par fallback (absorbé par le crédit)
-/// et les stopReason peuvent se croiser. Mieux vaut une attribution
+/// Attribution : un `result` portant `user_message_uuids` solde
+/// EXACTEMENT les waiters listés (succès comme erreur) ; sans ces
+/// champs (CLI < 2.1.259) on retombe sur le FIFO — dans le scénario
+/// dégradé « result manquant puis tour suivant » l'ordre d'arrivée
+/// des `result` ne permet pas de distinguer à quel prompt ils
+/// appartiennent, le FIFO peut donc attribuer le result du tour N au
+/// prompt N-1 déjà résolu par fallback (absorbé par le crédit) et les
+/// stopReason peuvent se croiser. Mieux vaut une attribution
 /// approximative qu'un hang ; les notices fallback gardent la trace.
 #[derive(Default)]
 pub struct PromptQueue {
-    pub(crate) waiters: VecDeque<oneshot::Sender<Result<Value, RpcError>>>,
+    pub(crate) waiters: VecDeque<PromptWaiter>,
     /// stop_reasons terminaux vus sur la chaîne principale, en
     /// attente du `result` qui devrait suivre chacun — FIFO comme les
     /// tours. Plusieurs entrées sont possibles précisément dans le
@@ -116,6 +133,11 @@ pub struct PromptQueue {
     pub(crate) late_results: VecDeque<Instant>,
     /// Dernière notice « claude silent » émise (anti-spam watchdog).
     pub(crate) silence_notice_at: Option<Instant>,
+    /// Notices « claude silent » déjà émises pour l'épisode courant —
+    /// pilote le backoff exponentiel (une par silence_warn, puis
+    /// intervalles ×2 plafonnés) : un waiter orphelin ne doit pas
+    /// inonder le journal à cadence fixe (#515).
+    pub(crate) silence_repeats: u32,
     /// Nombre de prompts résolus (result, fallback, kill) — mark de
     /// corrélation pour le watchdog de cancel : un cancel n'est soldé
     /// que quand le tour interrompu a produit sa résolution, pas quand
@@ -138,6 +160,13 @@ pub struct PromptQueue {
     /// `Timings::tool_inflight_max` l'entrée est évincée (tool_use
     /// orphelin = wedge entre émission et exécution).
     pub(crate) tools_in_flight: HashMap<String, Instant>,
+    /// Uuids des messages user du tour en cours de stream — stampés
+    /// par le CLI sur la première frame de réponse (assistant /
+    /// stream_event). Instantané au moment où une fin de tour est
+    /// armée : c'est l'étiquette qui permet à `handle_result` de
+    /// consommer la `pending_end` du tour réellement soldé (#515).
+    /// Remis à zéro à chaque result.
+    pub(crate) current_turn_uuids: Vec<String>,
 }
 
 // ---------------------------------------------------------------------------
@@ -282,10 +311,12 @@ pub(crate) fn track_turn_end(shared: &Arc<Shared>, msg: &Value) {
         return;
     };
     let mut q = shared.prompts.lock().unwrap();
+    let uuids = q.current_turn_uuids.clone();
     q.pending_ends.push_back(PendingEnd {
         stop: acp_stop,
         armed_at: Instant::now(),
         hooked: false,
+        uuids,
     });
     drop(q);
     // Timer de grâce : à l'échéance on draine les fins de tour
@@ -324,10 +355,10 @@ fn drain_overdue_ends(shared: &Shared) {
                 break;
             }
             let pe = q.pending_ends.pop_front().unwrap();
-            if let Some(tx) = q.waiters.pop_front() {
+            if let Some(w) = q.waiters.pop_front() {
                 q.late_results.push_back(now);
                 q.resolved += 1;
-                resolved.push((pe.stop, tx));
+                resolved.push((pe.stop, w.tx));
             }
             // Fin de tour sans waiter (result déjà passé ou prompt
             // jamais enregistré) : rien à résoudre, pas de crédit.
@@ -435,7 +466,9 @@ async fn watchdog_tick(shared: &Shared) {
     };
     if !waiting || tools > 0 {
         if !waiting {
-            shared.prompts.lock().unwrap().silence_notice_at = None;
+            let mut q = shared.prompts.lock().unwrap();
+            q.silence_notice_at = None;
+            q.silence_repeats = 0;
         }
         return;
     }
@@ -443,11 +476,21 @@ async fn watchdog_tick(shared: &Shared) {
     if silent_for < warn {
         return;
     }
+    // Backoff : la n-ième notice n'est réémise qu'après
+    // warn × 2^min(i,4) — 120 s, 4 min, 8 min, 16 min, 32 min puis
+    // ~32 min de pas fixe. Un hang réel garde un signal régulier ;
+    // un waiter orphelin (cas #515) ne spamme plus à cadence fixe.
+    let repeats = shared.prompts.lock().unwrap().silence_repeats;
+    let interval = warn.saturating_mul(1u32 << repeats.min(4));
     let rewarn = last_notice
-        .map(|t| now.duration_since(t) >= warn)
+        .map(|t| now.duration_since(t) >= interval)
         .unwrap_or(true);
     if rewarn {
-        shared.prompts.lock().unwrap().silence_notice_at = Some(now);
+        {
+            let mut q = shared.prompts.lock().unwrap();
+            q.silence_notice_at = Some(now);
+            q.silence_repeats = q.silence_repeats.saturating_add(1);
+        }
         tracing::warn!("claude stdout silent for {silent_for:?} with prompt pending");
         shared.update(json!({
             "sessionUpdate": "notice",

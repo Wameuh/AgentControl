@@ -623,6 +623,358 @@ async fn api_error_result_still_fails() {
         .contains("Failed to authenticate"));
 }
 
+/// Watchdog aux timings courts : un waiter resté orphelin émettrait
+/// des notices « claude silent » en boucle — le test les guette.
+fn silence_env() -> Value {
+    json!({
+        "ACPD_SILENCE_WARN_MS": "200",
+        "ACPD_WATCHDOG_TICK_MS": "50"
+    })
+}
+
+/// Garde-fou : après la résolution des prompts, aucune notice
+/// « claude silent » ne doit partir même avec un watchdog à 50 ms.
+async fn assert_no_silence_notice(c: &mut Client) {
+    let deadline = tokio::time::Instant::now() + Duration::from_millis(700);
+    loop {
+        let left = deadline.saturating_duration_since(tokio::time::Instant::now());
+        if left.is_zero() {
+            break;
+        }
+        match tokio::time::timeout(left, c.rx.recv()).await {
+            Ok(Some(v)) => {
+                if let Some(u) = v.pointer("/params/update") {
+                    if u["sessionUpdate"] == "notice"
+                        && u["message"].as_str().unwrap_or("").contains("silent")
+                    {
+                        panic!("notice silencieuse avec prompt fantôme: {u}");
+                    }
+                }
+            }
+            _ => break,
+        }
+    }
+}
+
+fn err_result_429() -> Value {
+    json!({
+        "type":"result","subtype":"success","is_error":true,
+        "stop_reason":"stop_sequence","terminal_reason":"api_error",
+        "errors":["usage_limit_reached"],
+        "api_error_type":"rate_limit_error","api_error_status":429,
+        "usage":{"input_tokens":1,"output_tokens":1},"total_cost_usd":0.0
+    })
+}
+
+/// #515 : un steer fusionné au tour qui meurt en erreur est listé
+/// dans `user_message_uuids` du result — les DEUX prompts doivent
+/// être soldés par CE result (même erreur), pas un seul FIFO et un
+/// orphelin qui ferait tourner le watchdog « claude silent » en
+/// boucle (142 syslines sur 2 jours en prod).
+#[tokio::test]
+async fn merged_steer_settles_with_turn_error_result() {
+    let turn = json!([
+        {"_sleep":0.3},
+        // Le second message user est arrivé pendant le tour : le
+        // faux claude le fusionne — son uuid rejoint ceux du tour.
+        {"_merge_user": true},
+        err_result_429()
+    ]);
+    let mut scen = init_scenario(json!([turn]));
+    scen["default_turn"] = json!([]);
+    scen["_env"] = silence_env();
+    let (mut c, _d) = start(scen).await;
+    let r = handshake(&mut c).await;
+    let sid = r["sessionId"].as_str().unwrap().to_string();
+
+    let id1 = c.next_id;
+    c.next_id += 1;
+    c.send(
+        json!({"jsonrpc":"2.0","id":id1,"method":"session/prompt","params":{
+        "sessionId":sid,"prompt":[{"type":"text","text":"one"}]}}),
+    )
+    .await;
+    // Second prompt parti pendant le sleep du tour 1 — steer fusionné.
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    let id2 = c.next_id;
+    c.next_id += 1;
+    c.send(
+        json!({"jsonrpc":"2.0","id":id2,"method":"session/prompt","params":{
+        "sessionId":sid,"prompt":[{"type":"text","text":"two"}]}}),
+    )
+    .await;
+
+    // Les DEUX prompts se soldent en erreur par le même result.
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(30);
+    let (mut r1, mut r2) = (None, None);
+    while r1.is_none() || r2.is_none() {
+        let v = c.recv(deadline).await;
+        if v.get("id") == Some(&json!(id1)) {
+            r1 = Some(v);
+        } else if v.get("id") == Some(&json!(id2)) {
+            r2 = Some(v);
+        }
+    }
+    for (tag, r) in [("P1", r1), ("P2", r2)] {
+        let e = r.unwrap()["error"]["message"].as_str().unwrap().to_string();
+        assert!(e.contains("rate_limit_error"), "{tag}: {e}");
+    }
+    assert_no_silence_notice(&mut c).await;
+}
+
+/// #515 (revue) : un result uuid ne doit PAS consommer la fin de tour
+/// armée d'un AUTRE tour. Tour 1 : end_turn puis result perdu (le trou
+/// protocolaire que pending_ends répare) — sa grâce n'est pas échue.
+/// Tour 2 part et finit par un result d'erreur AVANT l'échéance,
+/// uuid=[P2] seulement. Si handle_result dépilait pending_ends tête
+/// de liste, la fin de P1 serait volée : P1 ne pourrait plus jamais
+/// être soldé par le fallback → hang. Il faut : P2 soldé par uuid,
+/// P1 soldé par SON fallback end_turn.
+#[tokio::test]
+async fn newer_turn_result_preserves_older_pending_end() {
+    let turn1 = json!([asst_end("one")]); // end_turn, JAMAIS de result
+    let turn2 = json!([asst_end("two"), err_result_429()]);
+    let mut scen = init_scenario(json!([turn1, turn2]));
+    scen["default_turn"] = json!([]);
+    scen["_env"] = fast_env();
+    let (mut c, _d) = start(scen).await;
+    let r = handshake(&mut c).await;
+    let sid = r["sessionId"].as_str().unwrap().to_string();
+
+    let id1 = c.next_id;
+    c.next_id += 1;
+    c.send(
+        json!({"jsonrpc":"2.0","id":id1,"method":"session/prompt","params":{
+        "sessionId":sid,"prompt":[{"type":"text","text":"one"}]}}),
+    )
+    .await;
+    // P2 part pendant que la grâce de P1 court — son result (~55 ms)
+    // arrive bien avant l'échéance du fallback (~200 ms).
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    let id2 = c.next_id;
+    c.next_id += 1;
+    c.send(
+        json!({"jsonrpc":"2.0","id":id2,"method":"session/prompt","params":{
+        "sessionId":sid,"prompt":[{"type":"text","text":"two"}]}}),
+    )
+    .await;
+
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(30);
+    let (mut r1, mut r2) = (None, None);
+    while r1.is_none() || r2.is_none() {
+        let v = c.recv(deadline).await;
+        if v.get("id") == Some(&json!(id1)) {
+            r1 = Some(v);
+        } else if v.get("id") == Some(&json!(id2)) {
+            r2 = Some(v);
+        }
+    }
+    // P2 : result d'erreur de son propre tour (uuid exact).
+    let e2 = r2.unwrap()["error"]["message"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    assert!(e2.contains("rate_limit_error"), "{e2}");
+    // P1 : fallback end_turn — sa fin armée a survécu au result de P2.
+    assert_eq!(r1.unwrap()["result"]["stopReason"], "end_turn");
+    assert_eq!(fallback_notices(&c).len(), 1, "{:?}", fallback_notices(&c));
+}
+
+/// #515 (revue) : la fin armée du tour RÉELLEMENT soldé doit être
+/// consommée, pas seulement « la tête ou rien ». Tour 1 : end_turn
+/// puis result perdu → sa grâce court. Tour 2 : end_turn puis result
+/// uuid=[P2] → P2 soldé, SA fin armée doit être refermée par
+/// corrélation uuid. P3 part pendant la grâce de P1 et réfléchit
+/// longtemps : si la fin de P2 était restée orpheline dans
+/// pending_ends, son échéance solderait P3 par fallback (end_turn
+/// prématuré) — or P3 doit recevoir SON result (refusal).
+#[tokio::test]
+async fn settled_turn_end_does_not_fallback_next_prompt() {
+    let turn1 = json!([asst_end("one")]); // end_turn, JAMAIS de result
+    let turn2 = json!([asst_end("two"), ok_result_sr("max_tokens")]);
+    let turn3 = json!([
+        {"_sleep":0.5},
+        asst_end("three"),
+        ok_result_sr("refusal")
+    ]);
+    let mut scen = init_scenario(json!([turn1, turn2, turn3]));
+    scen["default_turn"] = json!([]);
+    scen["_env"] = fast_env();
+    let (mut c, _d) = start(scen).await;
+    let r = handshake(&mut c).await;
+    let sid = r["sessionId"].as_str().unwrap().to_string();
+
+    let id1 = c.next_id;
+    c.next_id += 1;
+    c.send(
+        json!({"jsonrpc":"2.0","id":id1,"method":"session/prompt","params":{
+        "sessionId":sid,"prompt":[{"type":"text","text":"one"}]}}),
+    )
+    .await;
+    // P2 part pendant la grâce de P1 ; son result (~55 ms) solde P2
+    // par uuid exact AVANT l'échéance du fallback de P1 (~200 ms).
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    let id2 = c.next_id;
+    c.next_id += 1;
+    c.send(
+        json!({"jsonrpc":"2.0","id":id2,"method":"session/prompt","params":{
+        "sessionId":sid,"prompt":[{"type":"text","text":"two"}]}}),
+    )
+    .await;
+
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(30);
+    let (mut r1, mut r2, mut r3) = (None, None, None);
+    let mut id3 = None;
+    // P3 part dès que P2 est soldé — sa réflexion (500 ms) dépasse
+    // l'échéance qu'aurait eue la fin orpheline de P2.
+    while r1.is_none() || r2.is_none() || r3.is_none() {
+        let v = c.recv(deadline).await;
+        if v.get("id") == Some(&json!(id1)) {
+            r1 = Some(v);
+        } else if v.get("id") == Some(&json!(id2)) {
+            r2 = Some(v);
+            if id3.is_none() {
+                let i = c.next_id;
+                c.next_id += 1;
+                id3 = Some(i);
+                c.send(
+                    json!({"jsonrpc":"2.0","id":i,"method":"session/prompt","params":{
+                    "sessionId":sid,"prompt":[{"type":"text","text":"three"}]}}),
+                )
+                .await;
+            }
+        } else if let Some(i) = id3 {
+            if v.get("id") == Some(&json!(i)) {
+                r3 = Some(v);
+            }
+        }
+    }
+    // P2 : son propre result (max_tokens), pas un fallback.
+    assert_eq!(r2.unwrap()["result"]["stopReason"], "max_tokens");
+    // P1 : fallback end_turn — sa fin armée a survécu aux deux results.
+    assert_eq!(r1.unwrap()["result"]["stopReason"], "end_turn");
+    // P3 : SON result (refusal) — une fin orpheline de P2 l'aurait
+    // soldé par fallback end_turn à ~255 ms, bien avant ses 500 ms.
+    assert_eq!(r3.unwrap()["result"]["stopReason"], "refusal");
+    // Une seule notice de fallback : celle de P1.
+    assert_eq!(fallback_notices(&c).len(), 1, "{:?}", fallback_notices(&c));
+}
+
+/// #515 (revue) : CLI intermédiaire n'exposant que
+/// `user_message_uuid` SINGULIER — il ne porte que le DERNIER message
+/// fusionné. Sur un steer fusionné à un tour qui meurt en erreur, le
+/// result ne liste que l'uuid du steer : l'adaptateur doit solder le
+/// PRÉFIXE de la file jusqu'à lui (P1 puis P2) — sinon le prompt
+/// principal resterait orphelin, pire que le FIFO historique.
+#[tokio::test]
+async fn singular_uuid_settles_merged_prefix_on_error() {
+    let turn = json!([
+        {"_sleep":0.3},
+        {"_merge_user": true},
+        err_result_429()
+    ]);
+    let mut scen = init_scenario(json!([turn]));
+    scen["default_turn"] = json!([]);
+    scen["uuid_mode"] = json!("single");
+    scen["_env"] = silence_env();
+    let (mut c, _d) = start(scen).await;
+    let r = handshake(&mut c).await;
+    let sid = r["sessionId"].as_str().unwrap().to_string();
+
+    let id1 = c.next_id;
+    c.next_id += 1;
+    c.send(
+        json!({"jsonrpc":"2.0","id":id1,"method":"session/prompt","params":{
+        "sessionId":sid,"prompt":[{"type":"text","text":"one"}]}}),
+    )
+    .await;
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    let id2 = c.next_id;
+    c.next_id += 1;
+    c.send(
+        json!({"jsonrpc":"2.0","id":id2,"method":"session/prompt","params":{
+        "sessionId":sid,"prompt":[{"type":"text","text":"two"}]}}),
+    )
+    .await;
+
+    // Le result singulier (uuid du steer) solde le préfixe : LES DEUX
+    // prompts sont résolus — aucun hang, aucun orphelin.
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(30);
+    let (mut r1, mut r2) = (None, None);
+    while r1.is_none() || r2.is_none() {
+        let v = c.recv(deadline).await;
+        if v.get("id") == Some(&json!(id1)) {
+            r1 = Some(v);
+        } else if v.get("id") == Some(&json!(id2)) {
+            r2 = Some(v);
+        }
+    }
+    for (tag, r) in [("P1", r1), ("P2", r2)] {
+        let e = r.unwrap()["error"]["message"].as_str().unwrap().to_string();
+        assert!(e.contains("rate_limit_error"), "{tag}: {e}");
+    }
+    assert_no_silence_notice(&mut c).await;
+}
+
+/// #515 (correction review) : un prompt ÉCRIT mais PAS encore
+/// consommé par le tour (user_message_uuids ne le liste pas) ne doit
+/// PAS être soldé par le result d'erreur du tour en cours — claude
+/// lui fera son propre tour et son propre result. Sans cette
+/// corrélation exacte, le drain global soldait aussi les prompts
+/// simplement en file.
+#[tokio::test]
+async fn unconsumed_prompt_survives_turn_error_result() {
+    let turn1 = json!([
+        {"_sleep":0.3},
+        err_result_429()
+        // PAS de _merge_user : le second message n'est pas consommé.
+    ]);
+    // Le second prompt a son propre tour → son propre result.
+    let turn2 = json!([ok_result()]);
+    let mut scen = init_scenario(json!([turn1, turn2]));
+    scen["default_turn"] = json!([]);
+    scen["_env"] = silence_env();
+    let (mut c, _d) = start(scen).await;
+    let r = handshake(&mut c).await;
+    let sid = r["sessionId"].as_str().unwrap().to_string();
+
+    let id1 = c.next_id;
+    c.next_id += 1;
+    c.send(
+        json!({"jsonrpc":"2.0","id":id1,"method":"session/prompt","params":{
+        "sessionId":sid,"prompt":[{"type":"text","text":"one"}]}}),
+    )
+    .await;
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    let id2 = c.next_id;
+    c.next_id += 1;
+    c.send(
+        json!({"jsonrpc":"2.0","id":id2,"method":"session/prompt","params":{
+        "sessionId":sid,"prompt":[{"type":"text","text":"two"}]}}),
+    )
+    .await;
+
+    // P1 soldé en erreur par le result du tour 1 ; P2 survit et est
+    // soldé par le result de SON tour — pas d'erreur parasite.
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(30);
+    let (mut r1, mut r2) = (None, None);
+    while r1.is_none() || r2.is_none() {
+        let v = c.recv(deadline).await;
+        if v.get("id") == Some(&json!(id1)) {
+            r1 = Some(v);
+        } else if v.get("id") == Some(&json!(id2)) {
+            r2 = Some(v);
+        }
+    }
+    let e1 = r1.unwrap()["error"]["message"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    assert!(e1.contains("rate_limit_error"), "{e1}");
+    assert_eq!(r2.unwrap()["result"]["stopReason"], "end_turn");
+    assert_no_silence_notice(&mut c).await;
+}
+
 #[tokio::test]
 async fn config_mode_model_via_config_option() {
     let (mut c, _d) = start(init_scenario(json!([]))).await;
@@ -1849,10 +2201,14 @@ async fn concurrent_prompts_keep_fifo_with_fallback() {
     // (FIFO, le plus vieux waiter) et P2 est soldé par SON fallback
     // en end_turn. Les stopReason distincts prouvent l'attribution
     // sans tri tautologique des ids.
+    // uuid_echo=false : simule un CLI < 2.1.259 sans
+    // user_message_uuids — seul le repli FIFO dégradé est testé ici
+    // (avec écho uuid, le result du tour 2 solderait P2, pas P1).
     let turn1 = json!([asst_end("one")]); // end_turn, pas de result
     let turn2 = json!([asst_end("two"), ok_result_sr("max_tokens")]);
     let mut scen = init_scenario(json!([turn1, turn2]));
     scen["default_turn"] = json!([]);
+    scen["uuid_echo"] = json!(false);
     let mut env = fast_env();
     // Grâce large : le result du tour 2 doit arriver bien avant
     // l'échéance du fallback de P1 pour garantir l'ordre voulu.
@@ -2026,7 +2382,8 @@ async fn steer_sent_before_end_turn_keeps_pending_fallback() {
     // tranche). Sinon P1 perd son fallback et P2 reste pendu.
     // Tour 1 : 300 ms de tour puis end_turn, JAMAIS de result.
     // Tour 2 : end_turn + result(max_tokens) — le result solde P1
-    // (FIFO), le fallback solde P2.
+    // (FIFO), le fallback solde P2. uuid_echo=false : CLI ancien sans
+    // user_message_uuids — le repli FIFO est le seul chemin testé.
     let turn1 = json!([
         {"_sleep":0.3},
         asst_end("one"),
@@ -2034,6 +2391,7 @@ async fn steer_sent_before_end_turn_keeps_pending_fallback() {
     let turn2 = json!([asst_end("two"), ok_result_sr("max_tokens")]);
     let mut scen = init_scenario(json!([turn1, turn2]));
     scen["default_turn"] = json!([]);
+    scen["uuid_echo"] = json!(false);
     scen["_env"] = fast_env();
     let (mut c, _d) = start(scen).await;
     let r = handshake(&mut c).await;
