@@ -1386,24 +1386,31 @@ async fn events_giant_inline_diff_bounded() {
         .unwrap();
 }
 
-/// #512 (acceptance) : un `user_message` géant (collage ~200 Kio —
+/// #512 (acceptance) : un `user_message` géant (collage ~360 Kio —
 /// cas réel 499 Kio en JDR) ne doit plus être remplacé par le marqueur
-/// `event_omitted` dans la page `events` ni dans le push. Le texte
-/// part en blob à la LECTURE (`externalized:{blob,field,size}` +
-/// extrait borné), `get_blob` ressert l'intégral, et le journal garde
-/// le texte complet (recherche/orchestrateur intacts).
+/// `event_omitted` dans la page `events` (le push `subscribe` passe par
+/// le même `cap_event`). Le texte part en blob à la LECTURE
+/// (`externalized:{blob,field,size}` + extrait borné), `get_blob`
+/// ressert l'intégral — y compris les caractères multi-octets à cheval
+/// sur deux tranches (#512 revue) — et le journal garde le texte
+/// complet (recherche/orchestrateur intacts).
 #[tokio::test]
 #[allow(unused_assignments)]
 async fn events_giant_user_message_externalized() {
     let d = daemon_test("evmsg").await;
     let dir = crate::session::Session::create_dir(&d.root, &test_meta("s-msg")).unwrap();
     let s = crate::session::Session::open(dir, &d.compact, std::sync::Arc::clone(&d.caps)).unwrap();
-    // Fixture : collage >200 Kio journalisé tel quel (l'utilisateur
-    // colle un document entier — rien ne borne la saisie).
-    let giant = format!("{}{}", "l".repeat(120 * 1024), "é".repeat(120 * 1024));
+    // Fixture : collage >350 Kio journalisé tel quel (l'utilisateur
+    // colle un document entier — rien ne borne la saisie). Le préfixe
+    // ASCII est VOLONTAIREMENT impair : la section « é » (2 o) commence
+    // alors à une offset impaire et des frontières de tranche
+    // BLOB_CHUNK (24 Kio, pair) coupent des `é` en deux — sans le
+    // réalignement UTF-8 de get_blob (#512 revue) le texte relu
+    // contiendrait des U+FFFD.
+    let giant = format!("{}{}", "l".repeat(120 * 1024 + 1), "é".repeat(120 * 1024));
     assert!(
-        giant.len() > 200 * 1024,
-        "fixture >200 Kio : {}",
+        giant.len() > 350 * 1024,
+        "fixture >350 Kio : {}",
         giant.len()
     );
     s.journal

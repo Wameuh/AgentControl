@@ -221,6 +221,10 @@ export class EventRenderer {
   ///  - null : rendre normalement.
   textDup(ev: AcEvent): "skip" | HTMLElement | null {
     if (ev.type !== "agent_text" && ev.type !== "agent_thought") return null;
+    // Event externalisé (#512) : `text` n'est qu'un extrait — deux
+    // contenus différents partageant le préfixe seraient dédupliqués
+    // à tort. Jamais de comparaison sur un extrait.
+    if (ev.externalized) return null;
     const norm = this.normText(ev.text);
     if (!norm) return null;
     const prev = this.lastText;
@@ -238,6 +242,12 @@ export class EventRenderer {
       return;
     }
     if (ev.type !== "agent_text" && ev.type !== "agent_thought") return;
+    // Extrait externalisé : pas une ancre de dédup fiable — reset
+    // comme une frontière de tour.
+    if (ev.externalized) {
+      this.lastText = null;
+      return;
+    }
     const norm = this.normText(ev.text);
     if (norm) this.lastText = { thought: ev.type === "agent_thought", norm, el };
   }
@@ -365,6 +375,9 @@ export class EventRenderer {
         d.innerHTML = `${icon("check")} ${esc(t("resolved") + formatResolved(raw))}`;
         const card = $("events").querySelector(`[data-req="${rid}"]`);
         if (card) card.classList.add("done");
+        // `answer` externalisé (#512 — réponse JSON/texte volumineuse) :
+        // l'extrait est dans la ligne, le complet se charge à la demande.
+        this.genericBlobFallback(d, ev);
         return d;
       }
       case "mode_changed": {
