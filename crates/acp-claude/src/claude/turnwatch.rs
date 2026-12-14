@@ -88,22 +88,34 @@ pub(crate) struct PendingEnd {
     hooked: bool,
 }
 
-/// File des prompts `session/prompt` en attente de leur `result`
-/// (FIFO — claude traite les user messages dans l'ordre d'arrivée) +
-/// état de corrélation fin de tour / fallback. Un seul mutex pour
-/// waiters + pending_ends + crédits : le fallback et `handle_result`
-/// ne peuvent pas s'entrelacer.
+/// Prompt en attente de son `result`. `uuid` est le champ posé sur la
+/// ligne user envoyée à claude : le `result` liste les uuid des
+/// messages qu'il solde (`user_message_uuids`, tous les prompts
+/// fusionnés au tour ; `user_message_uuid` en repli) — corrélation
+/// exacte, un steer fusionné est soldé AVEC le tour, un message pas
+/// encore consommé garde son waiter pour son propre result (#515).
+pub(crate) struct PromptWaiter {
+    pub(crate) uuid: String,
+    pub(crate) tx: oneshot::Sender<Result<Value, RpcError>>,
+}
+
+/// File des prompts `session/prompt` en attente de leur `result`,
+/// avec l'état de corrélation fin de tour / fallback. Un seul mutex
+/// pour waiters, pending_ends et crédits : le fallback et
+/// `handle_result` ne peuvent pas s'entrelacer.
 ///
-/// Limite assumée : dans le scénario dégradé « result manquant puis
-/// tour suivant » (le bug upstream que ce fallback répare), l'ordre
-/// d'arrivée des `result` ne permet pas de distinguer à quel prompt
-/// ils appartiennent — le FIFO peut donc attribuer le result du tour
-/// N au prompt N-1 déjà résolu par fallback (absorbé par le crédit)
-/// et les stopReason peuvent se croiser. Mieux vaut une attribution
+/// Attribution : un `result` portant `user_message_uuids` solde
+/// EXACTEMENT les waiters listés (succès comme erreur) ; sans ces
+/// champs (CLI < 2.1.259) on retombe sur le FIFO — dans le scénario
+/// dégradé « result manquant puis tour suivant » l'ordre d'arrivée
+/// des `result` ne permet pas de distinguer à quel prompt ils
+/// appartiennent, le FIFO peut donc attribuer le result du tour N au
+/// prompt N-1 déjà résolu par fallback (absorbé par le crédit) et les
+/// stopReason peuvent se croiser. Mieux vaut une attribution
 /// approximative qu'un hang ; les notices fallback gardent la trace.
 #[derive(Default)]
 pub struct PromptQueue {
-    pub(crate) waiters: VecDeque<oneshot::Sender<Result<Value, RpcError>>>,
+    pub(crate) waiters: VecDeque<PromptWaiter>,
     /// stop_reasons terminaux vus sur la chaîne principale, en
     /// attente du `result` qui devrait suivre chacun — FIFO comme les
     /// tours. Plusieurs entrées sont possibles précisément dans le
@@ -329,10 +341,10 @@ fn drain_overdue_ends(shared: &Shared) {
                 break;
             }
             let pe = q.pending_ends.pop_front().unwrap();
-            if let Some(tx) = q.waiters.pop_front() {
+            if let Some(w) = q.waiters.pop_front() {
                 q.late_results.push_back(now);
                 q.resolved += 1;
-                resolved.push((pe.stop, tx));
+                resolved.push((pe.stop, w.tx));
             }
             // Fin de tour sans waiter (result déjà passé ou prompt
             // jamais enregistré) : rien à résoudre, pas de crédit.
@@ -478,37 +490,5 @@ async fn watchdog_tick(shared: &Shared) {
                 silent_for.as_secs()
             ),
         }));
-    }
-}
-
-/// Mort terminale du tour (result en erreur — rate_limit, erreur API,
-/// EmptyResponse…) : les prompts encore en vol ne recevront JAMAIS de
-/// `result` propre. Un steer injecté pendant le tour partage le
-/// `result` de fin — un seul waiter est soldé par `handle_result`,
-/// les autres restent orphelins : le watchdog « claude silent »
-/// tournerait alors en boucle sur une session déjà en erreur (#515).
-/// On solde TOUTE la comptabilité : waiters restants en erreur (même
-/// message que le tour — le démon requeue les steers refusés), fins
-/// armées et crédits de late-result purgés (un crédit stale
-/// absorberait le result du prochain tour).
-pub(crate) fn fail_waiters_on_turn_death(shared: &Shared, cause: &str) {
-    let drained: Vec<oneshot::Sender<Result<Value, RpcError>>> = {
-        let mut q = shared.prompts.lock().unwrap();
-        q.pending_ends.clear();
-        q.late_results.clear();
-        let v: Vec<_> = q.waiters.drain(..).collect();
-        q.resolved += v.len() as u64;
-        v
-    };
-    if drained.is_empty() {
-        return;
-    }
-    tracing::warn!(
-        "claude turn died with {} prompt(s) still in flight — resolving them",
-        drained.len()
-    );
-    let msg = format!("claude turn ended in error — prompt dropped with it: {cause}");
-    for tx in drained {
-        let _ = tx.send(Err(RpcError::internal(msg.clone())));
     }
 }

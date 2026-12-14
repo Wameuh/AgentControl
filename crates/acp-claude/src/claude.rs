@@ -19,8 +19,8 @@ use tokio::process::{Child, Command};
 use tokio::sync::{mpsc, oneshot};
 use tokio::time::{timeout, Duration};
 use turnwatch::{
-    disarm_ends_on_continuation, fail_waiters_on_turn_death, track_stop_hook, track_turn_end,
-    watchdog_loop, PromptQueue, Timings,
+    disarm_ends_on_continuation, track_stop_hook, track_turn_end, watchdog_loop, PromptQueue,
+    PromptWaiter, Timings,
 };
 
 /// Modèle annoncé par le contrôle `initialize` (alias + display).
@@ -158,19 +158,28 @@ impl Shared {
 
     /// Message user vers claude (prompt ou steer mid-turn — claude
     /// les met en file et émet un `result` par message, dans l'ordre).
-    pub fn send_user(&self, content: Vec<Value>) {
+    /// `uuid` est echo par claude sur le `result` qui solde ce
+    /// message (`user_message_uuids`) : c'est la clé de corrélation
+    /// exacte entre un prompt et sa résolution (#515).
+    pub fn send_user(&self, content: Vec<Value>, uuid: &str) {
         self.send_line(json!({
             "type": "user",
             "message": {"role": "user", "content": content},
             "parent_tool_use_id": null,
             "session_id": self.info.lock().unwrap().native_id,
+            "uuid": uuid,
         }));
     }
 
-    /// Enregistre un prompt en attente de son `result`.
-    pub fn push_prompt(&self) -> oneshot::Receiver<Result<Value, RpcError>> {
+    /// Enregistre un prompt en attente de son `result`, clé par
+    /// l'uuid posé sur la ligne user.
+    pub fn push_prompt(&self, uuid: String) -> oneshot::Receiver<Result<Value, RpcError>> {
         let (tx, rx) = oneshot::channel();
-        self.prompts.lock().unwrap().waiters.push_back(tx);
+        self.prompts
+            .lock()
+            .unwrap()
+            .waiters
+            .push_back(PromptWaiter { uuid, tx });
         rx
     }
 
@@ -212,7 +221,7 @@ impl Shared {
         let err = || RpcError::internal("claude process killed");
         let prompts: Vec<_> = {
             let mut q = self.prompts.lock().unwrap();
-            let v: Vec<_> = q.waiters.drain(..).collect();
+            let v: Vec<_> = q.waiters.drain(..).map(|w| w.tx).collect();
             q.resolved += v.len() as u64;
             v
         };
@@ -685,7 +694,7 @@ async fn finish_dead(shared: &Shared) {
     let err = || RpcError::internal("claude process exited");
     let prompts: Vec<_> = {
         let mut q = shared.prompts.lock().unwrap();
-        let v: Vec<_> = q.waiters.drain(..).collect();
+        let v: Vec<_> = q.waiters.drain(..).map(|w| w.tx).collect();
         q.resolved += v.len() as u64;
         v
     };
@@ -1150,7 +1159,9 @@ async fn handle_user(shared: &Arc<Shared>, v: &Value) {
     // émis depuis le tool_use (handle_assistant) via input.todos.
 }
 
-/// `result` : résout le plus vieux prompt en attente (FIFO) + usage/cost.
+/// `result` : résout le(s) prompt(s) que ce tour a consommé — par
+/// `user_message_uuids` quand le CLI les fournit, FIFO sinon — +
+/// usage/cost.
 async fn handle_result(shared: &Arc<Shared>, v: &Value) {
     // modelUsage → contextWindow du SEUL modèle principal : AVANT
     // l'emit, sinon le premier usage_update du process rapporte le
@@ -1198,9 +1209,18 @@ async fn handle_result(shared: &Arc<Shared>, v: &Value) {
     let aborted = terminal.starts_with("aborted")
         || matches!(stop_reason, Some("cancelled") | Some("canceled"));
 
-    // Corrélation FIFO / late-result. Un `result` arrivant APRÈS un
-    // fallback end_turn solde le tour DÉJÀ résolu — il ne doit pas
-    // être attribué au prompt suivant. Règles :
+    // Corrélation prompt↔result. Priorité aux uuid que claude pose
+    // sur chaque ligne user et liste dans `user_message_uuids` du
+    // result (CLI ≥ 2.1.259 ; `user_message_uuid` en repli) : un
+    // result solde EXACTEMENT les prompts qu'il a consommés — un
+    // steer fusionné au tour meurt avec lui (succès comme erreur),
+    // un message pas encore consommé garde son waiter pour son
+    // propre result (#515). Sans ces champs (vieux CLI) on retombe
+    // sur le FIFO historique.
+    //
+    // Règles du repli FIFO / late-result : un `result` arrivant
+    // APRÈS un fallback end_turn solde le tour DÉJÀ résolu — il ne
+    // doit pas être attribué au prompt suivant :
     // - une fin de tour armée existe → ce result solde le plus vieux
     //   tour non résolu (le result d'un tour plus récent ne peut pas
     //   devancer les résultats plus anciens) → pop normal ;
@@ -1209,10 +1229,15 @@ async fn handle_result(shared: &Arc<Shared>, v: &Value) {
     // - results anormaux (abort/error) → toujours le tour courant :
     //   un cancel ou un échec ne doit jamais être absorbé par un
     //   crédit stale.
+    //
+    // Même logique côté uuid : un result ne matchant AUCUN waiter
+    // appartient à un tour déjà résolu (fallback/kill) → absorbé.
     enum Pop {
+        Uuid(Vec<oneshot::Sender<Result<Value, RpcError>>>),
         Waiter(Option<oneshot::Sender<Result<Value, RpcError>>>),
         Late,
     }
+    let result_uuids = result_user_uuids(v);
     let pop = {
         let mut q = shared.prompts.lock().unwrap();
         let had_pending = q.pending_ends.pop_front().is_some();
@@ -1221,55 +1246,71 @@ async fn handle_result(shared: &Arc<Shared>, v: &Value) {
             q.late_results.pop_front();
         }
         let abnormal = aborted || is_error || subtype.starts_with("error");
-        // Le crédit n'absorbe que les results cohérents avec la fin
-        // armée (end_turn/stop_sequence) : un result max_tokens ou
-        // refusal est forcément celui du tour SUIVANT — le tour soldé
-        // par fallback avait un stop terminal end_turn, le sien ne
-        // peut pas être max_tokens. Sans ce garde-fou, le result
-        // propre de P2 serait absorbé et P2 resterait pendu (ces
-        // stops n'arment pas de pending_end → pas de fallback non
-        // plus).
-        let absorbable = matches!(stop_reason, Some("end_turn") | Some("stop_sequence"));
-        if !had_pending && !abnormal && absorbable && q.late_results.pop_front().is_some() {
-            Pop::Late
-        } else {
-            let tx = q.waiters.pop_front();
-            if tx.is_some() {
-                q.resolved += 1;
+        if !result_uuids.is_empty() {
+            // Soldes exacts par uuid — l'ordre de la file est
+            // préservé pour les waiters non listés.
+            let drained: Vec<PromptWaiter> = q.waiters.drain(..).collect();
+            let (hit, miss): (Vec<_>, Vec<_>) = drained
+                .into_iter()
+                .partition(|w| result_uuids.iter().any(|u| u == &w.uuid));
+            q.waiters = miss.into_iter().collect();
+            let senders: Vec<_> = hit.into_iter().map(|w| w.tx).collect();
+            if senders.is_empty() {
+                // Tour déjà résolu (fallback/kill) : le result
+                // tardif est absorbé, et consomme le crédit de
+                // late-result s'il y en a un — c'est lui qu'il
+                // solde.
+                q.late_results.pop_front();
+                Pop::Late
+            } else {
+                q.resolved += senders.len() as u64;
+                Pop::Uuid(senders)
             }
-            Pop::Waiter(tx)
+        } else {
+            // Le crédit n'absorbe que les results cohérents avec la
+            // fin armée (end_turn/stop_sequence) : un result
+            // max_tokens ou refusal est forcément celui du tour
+            // SUIVANT — le tour soldé par fallback avait un stop
+            // terminal end_turn, le sien ne peut pas être
+            // max_tokens. Sans ce garde-fou, le result propre de P2
+            // serait absorbé et P2 resterait pendu (ces stops
+            // n'arment pas de pending_end → pas de fallback non plus).
+            let absorbable = matches!(stop_reason, Some("end_turn") | Some("stop_sequence"));
+            if !had_pending && !abnormal && absorbable && q.late_results.pop_front().is_some() {
+                Pop::Late
+            } else {
+                let w = q.waiters.pop_front();
+                let tx = w.map(|w| w.tx);
+                if tx.is_some() {
+                    q.resolved += 1;
+                }
+                Pop::Waiter(tx)
+            }
         }
     };
-    let tx = match pop {
+    let senders: Vec<oneshot::Sender<Result<Value, RpcError>>> = match pop {
         Pop::Late => {
             tracing::info!("claude result absorbed by post-fallback late-result credit");
             return;
         }
-        Pop::Waiter(tx) => tx,
+        Pop::Uuid(v) => v,
+        Pop::Waiter(tx) => tx.into_iter().collect(),
     };
-    // Mort terminale du tour : les prompts encore en vol (steers
-    // fusionnés à ce tour, jamais consommés) ne recevront pas de
-    // result — on solde TOUTE la comptabilité, y compris sans waiter
-    // (fins armées et crédits de late-result stale purgés, sinon un
-    // crédit absorberait le result du prochain tour). Sinon le
-    // watchdog « claude silent » boucle sur des waiters orphelins
-    // (#515).
-    // Un abort (interrupt utilisateur) n'est PAS une mort de tour
-    // pour les prompts en file : les messages suivants peuvent
-    // encore être traités — on ne solde que le waiter FIFO.
-    let term_error = !aborted && (is_error || subtype.starts_with("error"));
-    let err_msg = term_error.then(|| result_error_message(v));
-    if let Some(msg) = &err_msg {
-        fail_waiters_on_turn_death(shared, msg);
-    }
-    let Some(tx) = tx else { return };
-
-    if aborted {
-        let _ = tx.send(Ok(json!({"stopReason": "cancelled"})));
+    if senders.is_empty() {
         return;
     }
-    if let Some(msg) = err_msg {
-        let _ = tx.send(Err(RpcError::internal(msg)));
+
+    if aborted {
+        for tx in senders {
+            let _ = tx.send(Ok(json!({"stopReason": "cancelled"})));
+        }
+        return;
+    }
+    if is_error || subtype.starts_with("error") {
+        let msg = result_error_message(v);
+        for tx in senders {
+            let _ = tx.send(Err(RpcError::internal(msg.clone())));
+        }
         return;
     }
     let stop = match stop_reason {
@@ -1277,7 +1318,38 @@ async fn handle_result(shared: &Arc<Shared>, v: &Value) {
         Some("refusal") => "refusal",
         _ => "end_turn",
     };
-    let _ = tx.send(Ok(json!({"stopReason": stop})));
+    for tx in senders {
+        let _ = tx.send(Ok(json!({"stopReason": stop})));
+    }
+}
+
+/// Uuids des messages user soldés par ce `result` :
+/// `user_message_uuids` liste TOUS les prompts fusionnés au tour
+/// (CLI ≥ 2.1.259) ; `user_message_uuid` (singulier) n'en porte que
+/// le dernier — repli pour les versions intermédiaires. Vide = pas
+/// de corrélation possible (très vieux CLI) → FIFO.
+fn result_user_uuids(v: &Value) -> Vec<String> {
+    let mut out: Vec<String> = v
+        .get("user_message_uuids")
+        .and_then(Value::as_array)
+        .map(|a| {
+            a.iter()
+                .filter_map(Value::as_str)
+                .filter(|s| !s.is_empty())
+                .map(String::from)
+                .collect()
+        })
+        .unwrap_or_default();
+    if out.is_empty() {
+        if let Some(u) = v
+            .get("user_message_uuid")
+            .and_then(Value::as_str)
+            .filter(|s| !s.is_empty())
+        {
+            out.push(u.to_string());
+        }
+    }
+    out
 }
 
 /// Message d'échec d'un `result` — toujours explicite. `errors[]`
