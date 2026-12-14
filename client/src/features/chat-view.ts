@@ -36,7 +36,7 @@ import { sessionBypass } from "./bypass";
 import { costFor, ensureCosts } from "./modelcosts";
 import { notifications } from "./notifications";
 import { catalogFor, ensureCatalog } from "./modelcatalog";
-import { dotCls, sessionDisplayTitle, sessionNeedsAction, sessionStateLabel } from "./status";
+import { dotCls, errorAutoRetry, sessionDisplayTitle, sessionNeedsAction, sessionStateLabel } from "./status";
 import type { EventRenderer, SysRun } from "./event-renderers";
 import { probeDomFlush, telemetryActive } from "./telemetry";
 import { TailCache } from "./tail-cache";
@@ -179,6 +179,7 @@ export class ChatView {
   /** Tick 1 s de la durée « compacting » affichée dans le badge —
    *  armé tant que la session courante est en compact, sinon null. */
   private compactTick: number | undefined;
+  private retryTick: number | undefined;
   /** Vue figée « session supprimée » (markGone) : sans session mais
    *  avec fil + marqueur — l'en-tête NE doit PAS se masquer comme sur
    *  l'accueil vide (revue PR #561). Soldé par clearConv. */
@@ -1168,8 +1169,35 @@ export class ChatView {
     $("chat-state").textContent = `compacting · ${this.compactAge()}`;
   }
 
+  /** (Arme) le tick 1 s du compte à rebours « ↻ 4 min » (#510) :
+   *  pendant une reprise auto la session n'émet aucun event avant le
+   *  retry — sans tick, le bandeau lifecycle et les sous-titres des
+   *  barres mobiles afficheraient un délai figé (revue #577). Le tick
+   *  rejoue updateLife + afterHeader (barre mobile + feuille Session
+   *  via renderSessionBar→refreshSessionSheet) et se désarme dès que
+   *  l'erreur sort de la fenêtre de reprise. */
+  private syncRetryTick() {
+    const on = errorAutoRetry(app.current?.state ?? "", app.current?.last_error);
+    if (on && this.retryTick == null) {
+      this.retryTick = window.setInterval(() => this.tickRetry(), 1000);
+    } else if (!on && this.retryTick != null) {
+      window.clearInterval(this.retryTick);
+      this.retryTick = undefined;
+    }
+  }
+
+  private tickRetry() {
+    if (!errorAutoRetry(app.current?.state ?? "", app.current?.last_error)) {
+      this.syncRetryTick();
+      return;
+    }
+    this.updateLife();
+    this.deps.afterHeader();
+  }
+
   updateHeader() {
     this.syncCompactTick();
+    this.syncRetryTick();
     $("btn-files").hidden = !app.current;
     $("btn-search").hidden = !app.current;
     $("btn-first").hidden =
