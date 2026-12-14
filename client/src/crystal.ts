@@ -13,6 +13,10 @@ const PALETTES: Record<string, string[]> = {
   // « attention » = waiting_input (une réponse est due) — bleu, distinct
   // de l'inference rouge (échec) et du wait sarcelle (attente passive).
   attention: ["#4a73a8", "#7098ce", "#86a9e8", "#2e4b6b", "#5c84b9", "#49729e", "#a0baf4", "#375a81"],
+  // « retry » = erreur à reprise automatique — orange, famille chaude
+  // de l'inference (rouge) mais distincte : « c'est une erreur, ça
+  // repart seul » (#510 — le sarcelle wait reste aux attentes non-erreur).
+  retry: ["#b8641f", "#d98a3a", "#f0b268", "#7d3f14", "#c3742c", "#a85f22", "#f7cf9a", "#96511d"],
 };
 
 const BASES: Record<string, string> = {
@@ -23,6 +27,7 @@ const BASES: Record<string, string> = {
   inference: "#5c2929",
   wait: "#28423f",
   attention: "#29435c",
+  retry: "#5e2f0e",
 };
 
 type Pt = [number, number];
@@ -151,7 +156,7 @@ function geometry(key: string, shape: GemShape = "gem"): Geometry {
 
 let uid = 0;
 
-/** SVG complet d'une gemme. `role` ∈ agent|human|neutral|slate|inference|wait|attention. */
+/** SVG complet d'une gemme. `role` ∈ agent|human|neutral|slate|inference|wait|attention|retry. */
 export function gemSVG(role: string, shape: GemShape = "gem"): string {
   const g = geometry("agentcontrol", shape);
   const pal = PALETTES[role] ?? PALETTES.neutral;

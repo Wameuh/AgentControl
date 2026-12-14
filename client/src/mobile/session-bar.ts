@@ -12,7 +12,8 @@ import { isAndroid } from "../core/chrome";
 import { icon } from "../ui/icons";
 import { nav } from "../ui/nav";
 import { t } from "../i18n";
-import { dotCls, dotIcon, sessionDisplayTitle, sessionStateLabel } from "../features/status";
+import { autoRetryAt, dotCls, dotIcon, errorAutoRetry, sessionDisplayTitle, sessionStateLabel } from "../features/status";
+import { fmtDur } from "../core/format";
 import { sessionBypass } from "../features/bypass";
 import { sessionConfigParts } from "../features/modelbar";
 import { refreshSessionSheet } from "./session-sheet";
@@ -57,7 +58,10 @@ export function renderSessionBar() {
     gemCls = cls;
     gem.innerHTML = dotIcon(st, s.last_error);
   }
-  gem.title = sessionStateLabel(st);
+  // « reprise auto » (erreur à retry planifié, #510) : le sous-titre
+  // porte le compte à rebours — même vocabulaire « ↻ 4 min » que la
+  // ligne sidebar ; icône seule dans la gemme, pas de second gemme.
+  gem.title = sessionStateLabel(st, s.last_error);
   gem.classList.toggle("spin", st === "working" || st === "compacting");
   $("m-sbar-name").textContent = sessionDisplayTitle(s);
   // « agent · modèle · effort » — libellés des options sélectionnées
@@ -79,6 +83,14 @@ export function renderSessionBar() {
   if (st === "dead" || st === "failed" || st === "interrupted") {
     const badge = $("chat-state");
     if (badge.textContent) sub.push(badge.textContent);
+  }
+  if (errorAutoRetry(st, s.last_error)) {
+    const ra = autoRetryAt(st, s.last_error);
+    sub.push(
+      ra != null
+        ? t("sess_retry_in", { d: fmtDur(ra - Date.now() / 1000) })
+        : t("sess_st_retry"),
+    );
   }
   const subEl = $("m-sbar-sub");
   // Chevron = affordance « tap → feuille » (mockup : sous-titre ⌄).

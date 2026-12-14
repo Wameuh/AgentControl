@@ -56,6 +56,7 @@
 #map-svg .e.e-s.st-idle { stroke: var(--st-idle); opacity: .75; }
 #map-svg .e.e-s.st-waiting_input { stroke: var(--st-att); opacity: .8; }
 #map-svg .e.e-s.st-wait { stroke: var(--st-wait); opacity: .8; }
+#map-svg .e.e-s.st-retry { stroke: var(--st-retry); opacity: .8; }
 #map-svg .e.e-s.st-compacting { stroke: var(--st-compact); opacity: .8; }
 #map-svg .e.e-s.st-error, #map-svg .e.e-s.st-failed { stroke: var(--st-err); opacity: .8; }
 
@@ -122,8 +123,9 @@
 
 /* Anneau d'état des nœuds (sessions + composants) — palette --st-*
    (base.css), partagée avec les gemmes et les pastilles : or actif,
-   bleu attention (waiting_input), rouge erreur, sarcelle attente
-   (wait), sauge idle, violet compacting, gris éteint (dead…). */
+   bleu attention (waiting_input), rouge erreur, orange reprise auto
+   (retry), sarcelle attente (wait), sauge idle, violet compacting,
+   gris éteint (dead…). */
 .n.st-working .nc, .n.st-running .nc {
   stroke: var(--st-busy); animation: mpulse 1.6s ease-in-out infinite;
 }
@@ -136,9 +138,12 @@
 }
 .n.st-compacting .nc { stroke: var(--st-compact); animation: mpulse 1.4s ease-in-out infinite; }
 .n.st-idle .nc { stroke: var(--st-idle); }
-/* wait (backoff rate_limit, veille réveillable) : sarcelle, pulsation
+/* wait (attente non-erreur : backoff, veille) : sarcelle, pulsation
    plus lente — transitoire, pas une panne. */
 .n.st-wait .nc { stroke: var(--st-wait); animation: mpulse 2.6s ease-in-out infinite; }
+/* retry (erreur à reprise auto, #510) : orange — famille chaude de
+   l'erreur, même pulsation lente que le wait. */
+.n.st-retry .nc { stroke: var(--st-retry); animation: mpulse 2.6s ease-in-out infinite; }
 .n-comp.st-running .nc { stroke: var(--sage); }
 .n-comp.st-degraded .nc { stroke: var(--st-att); }
 .n-comp.st-stopped .nc { stroke: var(--st-dead); }
@@ -182,6 +187,7 @@
 .lg-dot.st-working, .lg-dot.st-running, .lg-dot.st-starting { background: var(--st-busy); }
 .lg-dot.st-waiting_input { background: var(--st-att); }
 .lg-dot.st-wait, .lg-dot.st-wait-asleep, .lg-dot.st-asleep { background: var(--st-wait); }
+.lg-dot.st-retry { background: var(--st-retry); }
 .lg-dot.st-idle { background: var(--st-idle); }
 .lg-dot.st-compacting { background: var(--st-compact); }
 .lg-dot.st-error, .lg-dot.st-failed { background: var(--st-err); }

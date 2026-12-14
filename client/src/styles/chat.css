@@ -1164,6 +1164,7 @@ select option { background: var(--panel-solid); color: var(--ink); }
 .badge.st-running, .badge.st-working, .badge.st-starting { color: var(--st-busy); border-color: color-mix(in srgb, var(--st-busy) 45%, transparent); }
 .badge.st-waiting_input { color: var(--st-att); border-color: color-mix(in srgb, var(--st-att) 45%, transparent); }
 .badge.st-wait, .badge.st-wait-asleep, .badge.st-asleep { color: var(--st-wait); border-color: color-mix(in srgb, var(--st-wait) 45%, transparent); }
+.badge.st-retry { color: var(--st-retry); border-color: color-mix(in srgb, var(--st-retry) 45%, transparent); }
 .badge.st-compacting { color: var(--st-compact); border-color: color-mix(in srgb, var(--st-compact) 45%, transparent); }
 .badge.warn { color: var(--gold); border-color: color-mix(in srgb, var(--gold) 40%, transparent); }
 .badge.st-interrupted, .badge.st-dead, .badge.st-gone { color: var(--st-dead); border-color: color-mix(in srgb, var(--st-dead) 45%, transparent); cursor: pointer; }
@@ -1406,6 +1407,7 @@ html.nocv #events > .ev {
 .sl-dead .sl-ic, .sl-asleep .sl-ic { color: var(--warn, var(--dim)); }
 .sl-error .sl-ic { color: var(--err); }
 .sl-wait .sl-ic { color: var(--st-wait, var(--dim)); }
+.sl-retry .sl-ic { color: var(--st-retry, var(--dim)); }
 .sl-txt {
   flex: 1; min-width: 0; font-size: 12px; color: var(--muted);
   overflow: hidden; text-overflow: ellipsis; white-space: nowrap;

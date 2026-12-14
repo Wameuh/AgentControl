@@ -68,6 +68,7 @@ const STATES = [
   "st-wait",     // wait · wait-asleep · asleep
   "st-att",      // waiting_input
   "st-err",      // failed · error
+  "st-retry",    // error à reprise automatique (orange — #510)
   "st-compact",  // compacting
   "st-dead",     // dead · interrupted · gone
 ];

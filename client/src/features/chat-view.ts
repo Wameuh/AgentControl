@@ -36,7 +36,7 @@ import { sessionBypass } from "./bypass";
 import { costFor, ensureCosts } from "./modelcosts";
 import { notifications } from "./notifications";
 import { catalogFor, ensureCatalog } from "./modelcatalog";
-import { dotCls, sessionDisplayTitle, sessionNeedsAction, sessionStateLabel } from "./status";
+import { dotCls, errorAutoRetry, sessionDisplayTitle, sessionNeedsAction, sessionStateLabel } from "./status";
 import type { EventRenderer, SysRun } from "./event-renderers";
 import { probeDomFlush, telemetryActive } from "./telemetry";
 import { TailCache } from "./tail-cache";
@@ -179,6 +179,7 @@ export class ChatView {
   /** Tick 1 s de la durée « compacting » affichée dans le badge —
    *  armé tant que la session courante est en compact, sinon null. */
   private compactTick: number | undefined;
+  private retryTick: number | undefined;
   /** Vue figée « session supprimée » (markGone) : sans session mais
    *  avec fil + marqueur — l'en-tête NE doit PAS se masquer comme sur
    *  l'accueil vide (revue PR #561). Soldé par clearConv. */
@@ -1168,8 +1169,35 @@ export class ChatView {
     $("chat-state").textContent = `compacting · ${this.compactAge()}`;
   }
 
+  /** (Arme) le tick 1 s du compte à rebours « ↻ 4 min » (#510) :
+   *  pendant une reprise auto la session n'émet aucun event avant le
+   *  retry — sans tick, le bandeau lifecycle et les sous-titres des
+   *  barres mobiles afficheraient un délai figé (revue #577). Le tick
+   *  rejoue updateLife + afterHeader (barre mobile + feuille Session
+   *  via renderSessionBar→refreshSessionSheet) et se désarme dès que
+   *  l'erreur sort de la fenêtre de reprise. */
+  private syncRetryTick() {
+    const on = errorAutoRetry(app.current?.state ?? "", app.current?.last_error);
+    if (on && this.retryTick == null) {
+      this.retryTick = window.setInterval(() => this.tickRetry(), 1000);
+    } else if (!on && this.retryTick != null) {
+      window.clearInterval(this.retryTick);
+      this.retryTick = undefined;
+    }
+  }
+
+  private tickRetry() {
+    if (!errorAutoRetry(app.current?.state ?? "", app.current?.last_error)) {
+      this.syncRetryTick();
+      return;
+    }
+    this.updateLife();
+    this.deps.afterHeader();
+  }
+
   updateHeader() {
     this.syncCompactTick();
+    this.syncRetryTick();
     $("btn-files").hidden = !app.current;
     $("btn-search").hidden = !app.current;
     $("btn-first").hidden =
@@ -1225,10 +1253,11 @@ export class ChatView {
         ? `${sessionStateLabel("compacting")} · ${this.compactAge()}`
         : app.current.state === "idle" && this.deps.stepsActive()
           ? t("sess_st_steps_active")
-          : sessionStateLabel(app.current.state);
-    // dotCls (pas l'état brut) : error+kind=rate_limit et les états
-    // endormis partagent la teinte « wait » sarcelle avec la sidebar,
-    // la gemme et le diagramme — le badge suit la même clé effective.
+          : sessionStateLabel(app.current.state, app.current.last_error);
+    // dotCls (pas l'état brut) : error+kind=rate_limit (teinte retry
+    // orange), les états endormis (wait sarcelle) et waiting_input
+    // (attention bleu) partagent la clé effective avec la sidebar, la
+    // gemme et le diagramme — le badge suit la même clé.
     st.className = `badge st-${dotCls(app.current.state, app.current.last_error)}`;
     // Le gem tourne aussi pendant "compacting" (le démon retient les
     // envois en file jusqu'au signal de fin du compact) — en améthyste
@@ -1597,13 +1626,20 @@ export class ChatView {
       return;
     }
     bar.hidden = false;
-    const kind = dead ? "dead" : asleep ? "asleep" : rlWait ? "wait" : st;
+    const kind = dead ? "dead" : asleep ? "asleep" : rlWait ? "retry" : st;
+    // Reprise auto : le bandeau affiche le compte à rebours quand
+    // retry_at est connu — même vocabulaire « ↻ 4 min » que la ligne
+    // sidebar (#510), cohérent avec l'icône clock déjà présente.
+    const retryIn =
+      rlWait && typeof retryAt === "number" && retryAt * 1000 > Date.now()
+        ? ` · ${t("sess_retry_in", { d: fmtDur(retryAt - Date.now() / 1000) })}`
+        : "";
     const txt =
       st === "starting" ? t("life_starting")
       : st === "compacting" ? t("life_compacting")
       : asleep ? t("life_asleep")
       : rlWait
-        ? errKind === "rate_limit" ? t("life_rl") : t("life_retry")
+        ? (errKind === "rate_limit" ? t("life_rl") : t("life_retry")) + retryIn
       : quota ? t("life_quota")
       : dead ? `${sessionStateLabel(st)} — ${t("life_dead")}`
       : errKind ? t("life_error_kind", { kind: errKind })

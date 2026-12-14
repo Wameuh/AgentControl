@@ -16,7 +16,8 @@ import { connLabel } from "../core/conn";
 import type { SessionMeta } from "../core/types";
 import { sessionBypass } from "../features/bypass";
 import { renderOptsMirror } from "../features/opts-mirror";
-import { dotIcon, sessionDisplayTitle, sessionStateLabel } from "../features/status";
+import { autoRetryAt, dotIcon, errorAutoRetry, sessionDisplayTitle, sessionStateLabel } from "../features/status";
+import { fmtDur } from "../core/format";
 import { icon } from "../ui/icons";
 import type { SheetItem } from "../ui/nav";
 
@@ -109,7 +110,7 @@ function renderHead(s: SessionMeta) {
   const head = $("ss-head");
   const spin = s.state === "working" || s.state === "compacting";
   head.innerHTML =
-    `<span class="ss-gem${spin ? " spin" : ""}" data-lint-ok title="${q(esc(sessionStateLabel(s.state)))}">${dotIcon(s.state, s.last_error)}</span>` +
+    `<span class="ss-gem${spin ? " spin" : ""}" data-lint-ok title="${q(esc(sessionStateLabel(s.state, s.last_error)))}">${dotIcon(s.state, s.last_error)}</span>` +
     `<div id="ss-titles"><div id="ss-title-row">` +
     `<span id="ss-title">${esc(sessionDisplayTitle(s))}</span>` +
     `<button id="ss-rename" type="button" title="${esc(t("ctx_rename"))}" aria-label="${esc(t("ctx_rename"))}">${icon("edit")}</button>` +
@@ -121,6 +122,16 @@ function subLine(s: SessionMeta): string {
   const parts = [s.agent];
   if (s.conn) parts.push(connLabel(s.conn));
   if (s.cwd) parts.push(s.cwd);
+  // Erreur à reprise auto (#510) : compte à rebours dans la sous-ligne,
+  // même vocabulaire « ↻ 4 min » que la sidebar.
+  if (errorAutoRetry(s.state, s.last_error)) {
+    const ra = autoRetryAt(s.state, s.last_error);
+    parts.push(
+      ra != null
+        ? t("sess_retry_in", { d: fmtDur(ra - Date.now() / 1000) })
+        : t("sess_st_retry"),
+    );
+  }
   // Jauge desktop = « Contexte N % » + barre : sous-ligne = tokens
   // exacts (.ctx-tok), pas le libellé pourcentage.
   const ctx = $("chat-ctx");

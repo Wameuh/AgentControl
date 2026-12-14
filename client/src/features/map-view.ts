@@ -737,7 +737,7 @@ export class MapView {
       nodes.push(
         `<g class="n n-sess st-${st}" transform="translate(${x.toFixed(1)} ${y.toFixed(1)})" ` +
           `data-session="${q(s.id)}" role="button" tabindex="0">` +
-          `<title>${esc(`${sessionDisplayTitle(s)}\n${sessionStateLabel(s.state)} · ${s.agent}${s.origin ? `\n${t("via")} ${s.origin}` : ""}`)}</title>` +
+          `<title>${esc(`${sessionDisplayTitle(s)}\n${sessionStateLabel(s.state, s.last_error)} · ${s.agent}${s.origin ? `\n${t("via")} ${s.origin}` : ""}`)}</title>` +
           `<circle class="nc" r="${R_SESS}"/>` +
           nest(dotIcon(s.state, s.last_error), -10, -10, 20) +
           lead +

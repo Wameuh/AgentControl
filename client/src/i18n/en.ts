@@ -541,6 +541,7 @@ export const en = {
   sess_st_wait_asleep: "asleep · waiting", sess_st_dead: "ended", sess_st_error: "error",
   sess_st_interrupted: "interrupted", sess_st_gone: "gone",
   sess_st_steps_active: "step in progress",
+  sess_st_retry: "auto-retry",
   // Syslines daemon→client (code + params, voir features/syslines.ts) —
   // les codes « techniques » sont repliés dans une ligne « détails ».
   sys_usage_full: "{used} / {size} tokens", sys_usage_part: "{used} tokens",
@@ -738,6 +739,8 @@ export const en = {
   via: "via", origin_tip: "created by service {origin}",
   dot_asleep_tip: "asleep — wakes on next message",
   dot_wait_tip: "waiting — an ac-wait waiter will wake it",
+  dot_retry_tip: "transient error — the daemon retries the session automatically",
+  sess_retry_in: "↻ {d}", sess_retry_at: "retry {t}",
   just_now: "just now",
   wait_for: "for {d}",
   wait_max: "max {d}",

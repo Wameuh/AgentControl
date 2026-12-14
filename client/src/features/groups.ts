@@ -368,8 +368,13 @@ export class GroupStore {
     }
     this.delCtx = { conn, path: p };
     const counts = new Map<string, number>();
-    for (const s of members) counts.set(s.state, (counts.get(s.state) ?? 0) + 1);
-    const states = [...counts.entries()].map(([st, n]) => `${n} ${sessionStateLabel(st)}`).join(", ");
+    // Libellé effectif (last_error) : une erreur à reprise auto compte
+    // à part sous « reprise auto » plutôt qu'un « erreur » générique.
+    for (const s of members) {
+      const lbl = sessionStateLabel(s.state, s.last_error);
+      counts.set(lbl, (counts.get(lbl) ?? 0) + 1);
+    }
+    const states = [...counts.entries()].map(([st, n]) => `${n} ${st}`).join(", ");
     $("gd-summary").textContent = t("grpdel_summary", { n: members.length, grp: p, states });
     const warns = $("gd-warns");
     warns.innerHTML = "";
