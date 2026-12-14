@@ -12,8 +12,11 @@ import type { SessionMeta } from "../core/types";
 /** Gemme d'état : or working, violet compacting, bleu attention
  *  (waiting_input — une réponse est due), rouge failed/error, verte
  *  idle, grise dead/interrupted, **sarcelle wait** — attente transitoire
- *  (backoff rate_limit à reprise auto, session endormie réveillable)
- *  distincte des échecs terminaux et de la demande d'input utilisateur.
+ *  NON-erreur (session endormie réveillable, waiter ac-wait) et
+ *  **orange retry** — erreur à reprise automatique planifiée
+ *  (backoff rate_limit, transitoire borné) : famille chaude de
+ *  l'erreur, distincte des échecs terminaux, de la demande d'input et
+ *  des attentes passives (#510).
  *  Les teintes CSS correspondantes vivent dans --st-* (base.css). */
 const DOT_ROLE: Record<string, string> = {
   working: "human", running: "human", starting: "human",
@@ -22,6 +25,7 @@ const DOT_ROLE: Record<string, string> = {
   idle: "neutral",
   interrupted: "slate", dead: "slate", asleep: "slate",
   wait: "wait",
+  retry: "retry",
 };
 
 interface LastError {
@@ -31,18 +35,17 @@ interface LastError {
 
 /** Clé effective de l'indicateur : `error` avec reprise automatique
  *  programmée — `kind=rate_limit` (backoff) ou tout kind porteur d'un
- *  `retry_at` (other transitoire borné, #502) — et `asleep`
- *  (endormie, réveillable — pas morte) basculent sur la teinte `wait` ;
+ *  `retry_at` (other transitoire borné, #502) — bascule sur `retry`
+ *  (orange : « c'est une erreur, ça repart seul » — décision #510, le
+ *  sarcelle wait reste aux attentes non-erreur) ; `asleep`
+ *  (endormie, réveillable — pas morte) bascule sur `wait` ;
  *  `waiting_input` passe au rôle chromatique `attention` (bleu —
  *  demande d'input utilisateur, sémantique différente du wait passif)
  *  et `error`+`kind=quota` / `other` sans retry reste en `inference`
  *  (bloqué jusqu'à action humaine, pas une attente qui se résout
  *  seule). */
 function dotKey(state: string, lastError?: LastError | null): string {
-  if (
-    state === "error" &&
-    (lastError?.kind === "rate_limit" || lastError?.retry_at != null)
-  ) return "wait";
+  if (errorAutoRetry(state, lastError)) return "retry";
   if (state === "asleep" || state === "wait-asleep") return "wait";
   return state;
 }
@@ -55,8 +58,9 @@ export function dotIcon(state: string, lastError?: LastError | null): string {
  *  `kind=rate_limit` (backoff provider) ou tout kind porteur d'un
  *  `retry_at` (transitoire borné, #502) : le démon solde l'erreur seul.
  *  Même prédicat que la branche `error` de dotKey — l'UI s'en sert pour
- *  le libellé « reprise auto » et le compte à rebours visibles au scan
- *  (#510 : la teinte sarcelle seule ne se lisait pas). */
+ *  le libellé « reprise auto », le compte à rebours et la teinte
+ *  orange `retry` visibles au scan (#510 : la couleur seule ne se
+ *  lisait pas, et le sarcelle wait a été réservé aux non-erreurs). */
 export function errorAutoRetry(
   state: string,
   lastError?: LastError | null,

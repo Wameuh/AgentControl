@@ -84,12 +84,13 @@
   animation: pulse 1.6s ease-in-out infinite;
 }
 /* Reprise automatique d'une erreur (#510) : horloge + compte à rebours
-   « ↻ 4 min » dans la ligne secondaire — teinte wait (sarcelle) comme
-   la gemme, pour lire « ça repart seul » au scan sans survol. */
+   « ↻ 4 min » dans la ligne secondaire — teinte retry (orange) comme
+   la gemme : famille chaude de l'erreur, « ça repart seul » lisible
+   au scan sans survol. */
 #session-list .sess .sess-retry,
 #m-home-state .sess .sess-retry {
   flex: none; display: inline-flex; align-items: center; gap: 3px;
-  color: var(--st-wait); font-size: 10px; font-weight: 500;
+  color: var(--st-retry); font-size: 10px; font-weight: 500;
 }
 #session-list .sess .sess-retry .ic,
 #m-home-state .sess .sess-retry .ic { width: 10px; height: 10px; }
@@ -136,6 +137,9 @@
 .sess .dot.st-dead svg { opacity: .45; }
 .sess .dot.st-asleep svg { opacity: .55; }
 .sess .dot.st-wait svg { animation: pulse 2.6s ease-in-out infinite; opacity: .8; }
+/* Erreur à reprise auto (#510) : orange retry, même pulsation lente
+   que le wait — transitoire qui se résout seul. */
+.sess .dot.st-retry svg { animation: pulse 2.6s ease-in-out infinite; opacity: .85; }
 @keyframes pulse { 50% { opacity: .35; } }
 /* Ligne session sur deux niveaux (#437) : titre pleine largeur
    (.sess-l1), métadonnées « état · agent · #PR · via · âge »
@@ -177,6 +181,7 @@
 .sess .sess-l2 .sess-st.st-wait,
 .sess .sess-l2 .sess-st.st-wait-asleep,
 .sess .sess-l2 .sess-st.st-asleep { color: var(--st-wait); }
+.sess .sess-l2 .sess-st.st-retry { color: var(--st-retry); }
 .sess .sess-l2 .sess-st.st-dead,
 .sess .sess-l2 .sess-st.st-interrupted,
 .sess .sess-l2 .sess-st.st-gone { color: var(--st-dead); }

@@ -1529,8 +1529,9 @@ export class Sidebar {
       ? `<span class="sess-origin" title="${q(esc(t("origin_tip", { origin: s.origin })))}">${t("via")} ${this.hl(originShown || s.origin)}</span>`
       : "";
     // Erreur à reprise auto (#510) : le tooltip dit explicitement que le
-    // démon relance seul + l'heure du retry — la teinte sarcelle de la
-    // gemme ne porte pas cette information (wait/asleep la partagent).
+    // démon relance seul + l'heure du retry — la teinte orange seule ne
+    // porte pas toute l'information (et le sarcelle wait la partageait
+    // avec les attentes non-erreur avant #510).
     const autoRetry = errorAutoRetry(s.state, s.last_error);
     const retryAtSecs = autoRetryAt(s.state, s.last_error);
     const retryAtTxt =

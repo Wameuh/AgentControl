@@ -97,6 +97,9 @@
                                    attente transitoire (backoff, veille) */
   --st-att: #82b0d9;            /* waiting_input — une réponse est due */
   --st-err: var(--err);         /* failed · error */
+  --st-retry: #f0a35c;          /* error à reprise auto — orange, famille
+                                   chaude de l'erreur mais distincte du
+                                   rouge terminal et de l'or working */
   --st-compact: var(--violet);  /* compacting */
   /* ≥4,5:1 sur --panel-solid (surface réelle des badges/ sidebar —
      vérifié par tests/status-palette-test.mjs) : #7c7f84 n'y atteignait
@@ -192,6 +195,7 @@ body {
   --st-wait: #2f6a72;
   --st-att: #2f5f96;
   --st-err: var(--err);
+  --st-retry: #a24f0e;
   --st-compact: var(--violet);
   --st-dead: #3c4148;
 }

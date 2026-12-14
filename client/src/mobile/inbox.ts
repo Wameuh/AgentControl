@@ -28,9 +28,10 @@ const PENDING_TTL = 30_000;
 /** Sections dans l'ordre d'affichage — clé i18n du libellé + rôles de
  *  gemme couverts (`DOT_ROLE[dotKey]`). */
 const SECTIONS: { id: string; label: Parameters<typeof t>[0]; roles: string[] }[] = [
-  // « todo » = action requise : inference (failed/error) + attention
+  // « todo » = erreur : inference (failed/error terminal) + retry
+  // (error à reprise auto — orange, famille erreur #510) + attention
   // (waiting_input — teinte bleue propre, même sémantique fonctionnelle).
-  { id: "todo", label: "home_todo", roles: ["inference", "attention"] },
+  { id: "todo", label: "home_todo", roles: ["inference", "retry", "attention"] },
   { id: "active", label: "home_active", roles: ["human", "agent"] },
   { id: "wait", label: "home_waiting", roles: ["wait"] },
   { id: "idle", label: "home_idle", roles: ["neutral", "slate"] },

@@ -1226,9 +1226,10 @@ export class ChatView {
         : app.current.state === "idle" && this.deps.stepsActive()
           ? t("sess_st_steps_active")
           : sessionStateLabel(app.current.state, app.current.last_error);
-    // dotCls (pas l'état brut) : error+kind=rate_limit et les états
-    // endormis partagent la teinte « wait » sarcelle avec la sidebar,
-    // la gemme et le diagramme — le badge suit la même clé effective.
+    // dotCls (pas l'état brut) : error+kind=rate_limit (teinte retry
+    // orange), les états endormis (wait sarcelle) et waiting_input
+    // (attention bleu) partagent la clé effective avec la sidebar, la
+    // gemme et le diagramme — le badge suit la même clé.
     st.className = `badge st-${dotCls(app.current.state, app.current.last_error)}`;
     // Le gem tourne aussi pendant "compacting" (le démon retient les
     // envois en file jusqu'au signal de fin du compact) — en améthyste
@@ -1597,7 +1598,7 @@ export class ChatView {
       return;
     }
     bar.hidden = false;
-    const kind = dead ? "dead" : asleep ? "asleep" : rlWait ? "wait" : st;
+    const kind = dead ? "dead" : asleep ? "asleep" : rlWait ? "retry" : st;
     // Reprise auto : le bandeau affiche le compte à rebours quand
     // retry_at est connu — même vocabulaire « ↻ 4 min » que la ligne
     // sidebar (#510), cohérent avec l'icône clock déjà présente.
