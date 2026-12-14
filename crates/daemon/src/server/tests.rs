@@ -1503,6 +1503,58 @@ async fn events_giant_user_message_externalized() {
         .unwrap();
 }
 
+/// #512 revue : collision de nom de blob entre cycles de journal.
+/// `journal.reset` (clear/rebind) vide events+blobs et les seqs
+/// repartent à 1 — mais un event de l'ANCIEN cycle peut être servi
+/// APRÈS (broadcast bufferisé, page lue avant reset) et recréer un
+/// blob `ev1-text.*`. Sans digest de contenu, `write_blob_once`
+/// déduplique par nom et le nouvel event seq 1 resservirait le texte
+/// de l'ancien cycle. Le nom content-adressé rend ça impossible.
+#[test]
+fn cap_event_blob_names_content_addressed() {
+    let dir = std::env::temp_dir().join(format!(
+        "ac-capblob-{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    std::fs::create_dir_all(&dir).unwrap();
+    let mk = |ch: char| proto::Event {
+        seq: 1,
+        ts: "t".into(),
+        externalized: None,
+        kind: proto::EventKind::UserMessage {
+            text: ch.to_string().repeat(200 * 1024),
+            steer: false,
+            origin: None,
+            spawn_prompt: false,
+        },
+    };
+    let budget = 32 * 1024;
+    // Cycle 0 : event seq 1 externalisé.
+    let ea = super::sessions::cap_event(&dir, mk('a'), budget);
+    // Reset/rebind : journal + blobs vidés ; un event de l'ANCIEN
+    // cycle est servi APRÈS — il recrée son blob (même contenu ⇒
+    // même nom content-adressé).
+    let bdir = dir.join("blobs");
+    std::fs::remove_dir_all(&bdir).unwrap();
+    let _stale = super::sessions::cap_event(&dir, mk('a'), budget);
+    // Cycle 1 : seq 1 réutilisé avec un contenu DIFFÉRENT.
+    let eb = super::sessions::cap_event(&dir, mk('b'), budget);
+    let blob_a = ea.externalized.as_ref().unwrap().blob.clone();
+    let blob_b = eb.externalized.as_ref().unwrap().blob.clone();
+    assert_ne!(blob_a, blob_b, "même nom pour deux contenus ?");
+    let content_b = std::fs::read(dir.join(&blob_b)).unwrap();
+    assert_eq!(
+        content_b,
+        "b".repeat(200 * 1024).as_bytes(),
+        "blob du nouvel event = contenu de l'ancien cycle ?"
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 /// #465 (acceptance) : `component_info` proto ≥ COMPONENTS_LITE est
 /// borné par construction même avec un catalogue de choix large +
 /// enums à usage unique + descriptions longues — les `choice_sets`

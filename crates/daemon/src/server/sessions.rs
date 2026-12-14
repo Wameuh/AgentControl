@@ -2589,10 +2589,27 @@ fn cap_events(dir: &std::path::Path, events: Vec<proto::Event>) -> Vec<proto::Ev
         .collect()
 }
 
+/// Nom de blob content-adressé pour l'externalisation à la serve
+/// (#512 revue) : `ev<seq>-<champ>` seul entrait en collision entre
+/// cycles de journal — les seqs repartent à 1 après `/clear`/rebind
+/// alors qu'un événement de l'ancien cycle peut être externalisé
+/// APRÈS le reset et recréer `blobs/ev<N>-<champ>.txt` avec l'ancien
+/// contenu ; `write_blob_once` déduplique par nom sans comparer les
+/// données → le nouvel event aurait resservi le texte de l'ancien
+/// cycle. Le digest du contenu rend le nom injectif : même nom ⇒
+/// même contenu ⇒ l'idempotence de `write_blob_once` reste correcte.
+/// 8 octets de sha1 (16 hex) : collision négligeable à cette échelle.
+fn content_blob_name(prefix: &str, data: &[u8], ext: &str) -> String {
+    use sha1::Digest;
+    let d = sha1::Sha1::digest(data);
+    let hex: String = d[..8].iter().map(|b| format!("{b:02x}")).collect();
+    format!("{prefix}-{hex}.{ext}")
+}
+
 /// Étape 1 de `cap_events` : un `diff` inline > `FIELD_BYTES` des
-/// tool calls part en blob `{seq}-{call_id}.diff` (nom unique par
-/// event — `write_blob` ajoute, un nom partagé corromprait les
-/// lectures décalées). `diff` garde un extrait, `diff_blob`/`diff_size`
+/// tool calls part en blob `ev{seq}-{call_id}-{digest}.diff` (nom
+/// content-adressé — `write_blob` ajoute, un nom partagé corromprait
+/// les lectures décalées). `diff` garde un extrait, `diff_blob`/`diff_size`
 /// permettent la récupération à la demande via `get_blob`.
 fn externalize_event_diff(dir: &std::path::Path, ev: &mut proto::Event) {
     const FIELD_BYTES: usize = 8 * 1024;
@@ -2634,7 +2651,7 @@ fn externalize_event_diff(dir: &std::path::Path, ev: &mut proto::Event) {
         }
         return;
     }
-    let name = format!("ev{}-{}.diff", ev.seq, call_id);
+    let name = content_blob_name(&format!("ev{}-{}", ev.seq, call_id), d.as_bytes(), "diff");
     let size = d.len() as u64;
     let excerpt: String = d.chars().take(EXCERPT_CHARS).collect();
     match journal::write_blob_once(dir, &name, d.as_bytes()) {
@@ -2720,7 +2737,7 @@ fn externalize_event_payload(dir: &std::path::Path, ev: &mut proto::Event, budge
         return;
     };
     let size = s.len() as u64;
-    let name = format!("ev{}-{}.txt", ev.seq, field);
+    let name = content_blob_name(&format!("ev{}-{}", ev.seq, field), s.as_bytes(), "txt");
     let Ok(rel) = journal::write_blob_once(dir, &name, s.as_bytes()) else {
         // Blob impossible : on laisse le filet fit_json_budget
         // tronquer — la borne de frame prime.
