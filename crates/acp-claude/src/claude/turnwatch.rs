@@ -116,6 +116,11 @@ pub struct PromptQueue {
     pub(crate) late_results: VecDeque<Instant>,
     /// Dernière notice « claude silent » émise (anti-spam watchdog).
     pub(crate) silence_notice_at: Option<Instant>,
+    /// Notices « claude silent » déjà émises pour l'épisode courant —
+    /// pilote le backoff exponentiel (une par silence_warn, puis
+    /// intervalles ×2 plafonnés) : un waiter orphelin ne doit pas
+    /// inonder le journal à cadence fixe (#515).
+    pub(crate) silence_repeats: u32,
     /// Nombre de prompts résolus (result, fallback, kill) — mark de
     /// corrélation pour le watchdog de cancel : un cancel n'est soldé
     /// que quand le tour interrompu a produit sa résolution, pas quand
@@ -435,7 +440,9 @@ async fn watchdog_tick(shared: &Shared) {
     };
     if !waiting || tools > 0 {
         if !waiting {
-            shared.prompts.lock().unwrap().silence_notice_at = None;
+            let mut q = shared.prompts.lock().unwrap();
+            q.silence_notice_at = None;
+            q.silence_repeats = 0;
         }
         return;
     }
@@ -443,11 +450,21 @@ async fn watchdog_tick(shared: &Shared) {
     if silent_for < warn {
         return;
     }
+    // Backoff : la n-ième notice n'est réémise qu'après
+    // warn × 2^min(i,4) — 120 s, 4 min, 8 min, 16 min, 32 min puis
+    // ~32 min de pas fixe. Un hang réel garde un signal régulier ;
+    // un waiter orphelin (cas #515) ne spamme plus à cadence fixe.
+    let repeats = shared.prompts.lock().unwrap().silence_repeats;
+    let interval = warn.saturating_mul(1u32 << repeats.min(4));
     let rewarn = last_notice
-        .map(|t| now.duration_since(t) >= warn)
+        .map(|t| now.duration_since(t) >= interval)
         .unwrap_or(true);
     if rewarn {
-        shared.prompts.lock().unwrap().silence_notice_at = Some(now);
+        {
+            let mut q = shared.prompts.lock().unwrap();
+            q.silence_notice_at = Some(now);
+            q.silence_repeats = q.silence_repeats.saturating_add(1);
+        }
         tracing::warn!("claude stdout silent for {silent_for:?} with prompt pending");
         shared.update(json!({
             "sessionUpdate": "notice",
@@ -461,5 +478,37 @@ async fn watchdog_tick(shared: &Shared) {
                 silent_for.as_secs()
             ),
         }));
+    }
+}
+
+/// Mort terminale du tour (result en erreur — rate_limit, erreur API,
+/// EmptyResponse…) : les prompts encore en vol ne recevront JAMAIS de
+/// `result` propre. Un steer injecté pendant le tour partage le
+/// `result` de fin — un seul waiter est soldé par `handle_result`,
+/// les autres restent orphelins : le watchdog « claude silent »
+/// tournerait alors en boucle sur une session déjà en erreur (#515).
+/// On solde TOUTE la comptabilité : waiters restants en erreur (même
+/// message que le tour — le démon requeue les steers refusés), fins
+/// armées et crédits de late-result purgés (un crédit stale
+/// absorberait le result du prochain tour).
+pub(crate) fn fail_waiters_on_turn_death(shared: &Shared, cause: &str) {
+    let drained: Vec<oneshot::Sender<Result<Value, RpcError>>> = {
+        let mut q = shared.prompts.lock().unwrap();
+        q.pending_ends.clear();
+        q.late_results.clear();
+        let v: Vec<_> = q.waiters.drain(..).collect();
+        q.resolved += v.len() as u64;
+        v
+    };
+    if drained.is_empty() {
+        return;
+    }
+    tracing::warn!(
+        "claude turn died with {} prompt(s) still in flight — resolving them",
+        drained.len()
+    );
+    let msg = format!("claude turn ended in error — prompt dropped with it: {cause}");
+    for tx in drained {
+        let _ = tx.send(Err(RpcError::internal(msg.clone())));
     }
 }

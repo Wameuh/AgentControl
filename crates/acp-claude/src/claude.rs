@@ -19,8 +19,8 @@ use tokio::process::{Child, Command};
 use tokio::sync::{mpsc, oneshot};
 use tokio::time::{timeout, Duration};
 use turnwatch::{
-    disarm_ends_on_continuation, track_stop_hook, track_turn_end, watchdog_loop, PromptQueue,
-    Timings,
+    disarm_ends_on_continuation, fail_waiters_on_turn_death, track_stop_hook, track_turn_end,
+    watchdog_loop, PromptQueue, Timings,
 };
 
 /// Modèle annoncé par le contrôle `initialize` (alias + display).
@@ -1247,14 +1247,28 @@ async fn handle_result(shared: &Arc<Shared>, v: &Value) {
         }
         Pop::Waiter(tx) => tx,
     };
+    // Mort terminale du tour : les prompts encore en vol (steers
+    // fusionnés à ce tour, jamais consommés) ne recevront pas de
+    // result — on solde TOUTE la comptabilité, y compris sans waiter
+    // (fins armées et crédits de late-result stale purgés, sinon un
+    // crédit absorberait le result du prochain tour). Sinon le
+    // watchdog « claude silent » boucle sur des waiters orphelins
+    // (#515).
+    // Un abort (interrupt utilisateur) n'est PAS une mort de tour
+    // pour les prompts en file : les messages suivants peuvent
+    // encore être traités — on ne solde que le waiter FIFO.
+    let term_error = !aborted && (is_error || subtype.starts_with("error"));
+    let err_msg = term_error.then(|| result_error_message(v));
+    if let Some(msg) = &err_msg {
+        fail_waiters_on_turn_death(shared, msg);
+    }
     let Some(tx) = tx else { return };
 
     if aborted {
         let _ = tx.send(Ok(json!({"stopReason": "cancelled"})));
         return;
     }
-    if is_error || subtype.starts_with("error") {
-        let msg = result_error_message(v);
+    if let Some(msg) = err_msg {
         let _ = tx.send(Err(RpcError::internal(msg)));
         return;
     }

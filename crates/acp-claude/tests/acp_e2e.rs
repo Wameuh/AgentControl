@@ -623,6 +623,98 @@ async fn api_error_result_still_fails() {
         .contains("Failed to authenticate"));
 }
 
+/// #515 : un tour meurt en erreur pendant qu'un second prompt est en
+/// vol (steer fusionné au tour, ou file jamais consommée). Le result
+/// d'erreur solde le tour — TOUS les waiters restants doivent être
+/// résolus en erreur : sans ça le waiter orphelin fait tourner le
+/// watchdog « claude silent » en boucle (142 syslines sur 2 jours en
+/// prod). Ici le faux claude n'émet JAMAIS de result pour le second
+/// message (default_turn vide) — son RPC doit quand même se solder.
+#[tokio::test]
+async fn error_result_settles_all_in_flight_prompts() {
+    let err_result = json!({
+        "type":"result","subtype":"success","is_error":true,
+        "stop_reason":"stop_sequence","terminal_reason":"api_error",
+        "errors":["usage_limit_reached"],
+        "api_error_type":"rate_limit_error","api_error_status":429,
+        "usage":{"input_tokens":1,"output_tokens":1},"total_cost_usd":0.0
+    });
+    let turn = json!([
+        {"_sleep":0.3},
+        err_result
+    ]);
+    let mut scen = init_scenario(json!([turn]));
+    scen["default_turn"] = json!([]);
+    // Watchdog rapide : sans le fix, le waiter orphelin du second
+    // prompt émettrait des notices « claude silent » en boucle.
+    scen["_env"] = json!({
+        "ACPD_SILENCE_WARN_MS": "200",
+        "ACPD_WATCHDOG_TICK_MS": "50"
+    });
+    let (mut c, _d) = start(scen).await;
+    let r = handshake(&mut c).await;
+    let sid = r["sessionId"].as_str().unwrap().to_string();
+
+    let id1 = c.next_id;
+    c.next_id += 1;
+    c.send(
+        json!({"jsonrpc":"2.0","id":id1,"method":"session/prompt","params":{
+        "sessionId":sid,"prompt":[{"type":"text","text":"one"}]}}),
+    )
+    .await;
+    // Second prompt parti pendant le sleep du tour 1 — comme un steer.
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    let id2 = c.next_id;
+    c.next_id += 1;
+    c.send(
+        json!({"jsonrpc":"2.0","id":id2,"method":"session/prompt","params":{
+        "sessionId":sid,"prompt":[{"type":"text","text":"two"}]}}),
+    )
+    .await;
+
+    // Les DEUX prompts se soldent en erreur — le second n'attend pas
+    // un result qui ne viendra jamais.
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(30);
+    let (mut r1, mut r2) = (None, None);
+    while r1.is_none() || r2.is_none() {
+        let v = c.recv(deadline).await;
+        if v.get("id") == Some(&json!(id1)) {
+            r1 = Some(v);
+        } else if v.get("id") == Some(&json!(id2)) {
+            r2 = Some(v);
+        }
+    }
+    let e1 = r1.unwrap()["error"]["message"].as_str().unwrap().to_string();
+    assert!(e1.contains("rate_limit_error"), "{e1}");
+    let e2 = r2.unwrap()["error"]["message"].as_str().unwrap().to_string();
+    assert!(e2.contains("prompt dropped"), "{e2}");
+
+    // Waiters soldés → aucune notice « claude silent » ne doit partir,
+    // même avec un watchdog à 50 ms et un seuil de silence à 200 ms.
+    let deadline = tokio::time::Instant::now() + Duration::from_millis(700);
+    loop {
+        let left = deadline.saturating_duration_since(tokio::time::Instant::now());
+        if left.is_zero() {
+            break;
+        }
+        match tokio::time::timeout(left, c.rx.recv()).await {
+            Ok(Some(v)) => {
+                if let Some(u) = v.pointer("/params/update") {
+                    if u["sessionUpdate"] == "notice"
+                        && u["message"]
+                            .as_str()
+                            .unwrap_or("")
+                            .contains("silent")
+                    {
+                        panic!("notice silencieuse après mort du tour: {u}");
+                    }
+                }
+            }
+            _ => break,
+        }
+    }
+}
+
 #[tokio::test]
 async fn config_mode_model_via_config_option() {
     let (mut c, _d) = start(init_scenario(json!([]))).await;

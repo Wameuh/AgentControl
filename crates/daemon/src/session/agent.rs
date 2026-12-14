@@ -1576,6 +1576,13 @@ impl Session {
             && v.pointer("/params/update/watchdog")
                 .and_then(Value::as_bool)
                 == Some(true);
+        // Session déjà en erreur : plus aucun prompt ne peut être « en
+        // vol » de façon légitime — une notice « silent » de
+        // l'adaptateur n'est que du bruit de waiter orphelin (#515),
+        // et son conseil « interrupt to recover » est sans objet.
+        if synthetic_notice && self.meta_snapshot().state == "error" {
+            return;
+        }
         // Toute autre ligne valide = signe de vie pour le watchdog
         // « tour silencieux » (watch.rs) — réponses, notifications et
         // requêtes agent→client comptent pareil.
