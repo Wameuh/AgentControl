@@ -541,6 +541,7 @@ export const fr: Record<Key, string> = {
   sess_st_wait_asleep: "endormie · attente", sess_st_dead: "terminée", sess_st_error: "erreur",
   sess_st_interrupted: "interrompue", sess_st_gone: "supprimée",
   sess_st_steps_active: "étape en cours",
+  sess_st_retry: "reprise auto",
   // Syslines daemon→client (code + params, voir features/syslines.ts).
   sys_usage_full: "{used} / {size} tokens", sys_usage_part: "{used} tokens",
   sys_pol_disabled: "désactivé", sys_pol_inert: "actif mais aucun seuil défini",
@@ -737,6 +738,8 @@ export const fr: Record<Key, string> = {
   via: "via", origin_tip: "créée par le service {origin}",
   dot_asleep_tip: "endormie — se réveille au prochain message",
   dot_wait_tip: "en attente — un waiter ac-wait la réveillera",
+  dot_retry_tip: "erreur transitoire — le démon relance la session automatiquement",
+  sess_retry_in: "↻ {d}", sess_retry_at: "reprise {t}",
   just_now: "à l'instant",
   wait_for: "depuis {d}",
   wait_max: "max {d}",

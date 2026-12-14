@@ -13,7 +13,7 @@ import { connLabel } from "../core/conn";
 import type { PrEntry, SessionMeta } from "../core/types";
 import { getLang, t } from "../i18n";
 import { gemSVG } from "../crystal";
-import { aggregateIcon, AGG_ICON_ROLE, dotCls, dotIcon, sessionDisplayTitle, sessionNeedsAction, sessionStateLabel, setAppIcon } from "./status";
+import { aggregateIcon, AGG_ICON_ROLE, autoRetryAt, dotCls, dotIcon, errorAutoRetry, sessionDisplayTitle, sessionNeedsAction, sessionStateLabel, setAppIcon } from "./status";
 import { icon } from "../ui/icons";
 import { bindCtx, hideSessCtx, menuBtn, placeMenu } from "../ui/ctxmenu";
 import { nav } from "../ui/nav";
@@ -1338,7 +1338,7 @@ export class Sidebar {
     $("sd-summary").textContent = t("sessdel_summary", {
       title: sessionDisplayTitle(s),
       agent: s.agent,
-      state: sessionStateLabel(s.state),
+      state: sessionStateLabel(s.state, s.last_error),
     });
     const warns = $("sd-warns");
     warns.innerHTML = "";
@@ -1528,12 +1528,21 @@ export class Sidebar {
     const originHtml = s.origin
       ? `<span class="sess-origin" title="${q(esc(t("origin_tip", { origin: s.origin })))}">${t("via")} ${this.hl(originShown || s.origin)}</span>`
       : "";
+    // Erreur à reprise auto (#510) : le tooltip dit explicitement que le
+    // démon relance seul + l'heure du retry — la teinte sarcelle de la
+    // gemme ne porte pas cette information (wait/asleep la partagent).
+    const autoRetry = errorAutoRetry(s.state, s.last_error);
+    const retryAtSecs = autoRetryAt(s.state, s.last_error);
+    const retryAtTxt =
+      typeof s.last_error?.retry_at === "number" && s.last_error.retry_at > 0
+        ? ` · ${t("sess_retry_at", { t: new Date(s.last_error.retry_at * 1000).toLocaleTimeString() })}`
+        : "";
     const dotTip =
       s.state === "error" && s.last_error
-        ? `${sessionStateLabel("error")}${ageTip(errorAgeSecs(s))}: ${s.last_error.kind} · ${s.last_error.message} · x${s.last_error.count}` +
-          (s.last_error.retry_at
-            ? ` · retry ${new Date(s.last_error.retry_at * 1000).toLocaleTimeString()}`
-            : "")
+        ? autoRetry
+          ? `${sessionStateLabel(s.state, s.last_error)}${ageTip(errorAgeSecs(s))} · ${t("dot_retry_tip")}` +
+            `: ${s.last_error.kind} · ${s.last_error.message} · x${s.last_error.count}${retryAtTxt}`
+          : `${sessionStateLabel("error")}${ageTip(errorAgeSecs(s))}: ${s.last_error.kind} · ${s.last_error.message} · x${s.last_error.count}${retryAtTxt}`
         : s.state === "asleep"
           ? `${sessionStateLabel("asleep")}${stateAgeTip(s)} · ${t("dot_asleep_tip")}`
           : s.state === "compacting"
@@ -1557,16 +1566,32 @@ export class Sidebar {
     const ageHtml = rowAge != null
       ? `<span class="sess-age${ageHot ? " hot" : ""}" title="${q(esc(dotTip))}">${this.hl(fmtDur(rowAge))}</span>`
       : "";
+    // Compte à rebours de la reprise auto (#510) : horloge + « ↻ 4 min »
+    // dans la ligne secondaire, à côté du badge d'âge — « en erreur
+    // depuis 8 min · reprise dans 4 min » raconte toute l'histoire au
+    // scan, sans survol (invisible sur Android sinon). Icône seule
+    // quand le retry_at n'est pas connu (rate_limit sans échéance
+    // future) ; le libellé d'état « reprise auto » fait déjà foi.
+    // Même cadence de rebuild que le badge d'âge (stateAgeBucket
+    // couvre « error ») : aucun tick supplémentaire.
+    const retryHtml = autoRetry
+      ? `<span class="sess-retry" title="${q(esc(dotTip))}">${icon("clock")}` +
+        (retryAtSecs != null
+          ? `<span>${esc(t("sess_retry_in", { d: fmtDur(retryAtSecs - Date.now() / 1000) }))}</span>`
+          : "") +
+        `</span>`
+      : "";
     // Ligne session sur DEUX niveaux (#437) : titre pleine largeur
     // (jamais tronqué au profit des métadonnées), puis une ligne
-    // « état · agent · #PR · via origine · âge » — l'état est
-    // écrit en toutes lettres, plus seulement la gemme.
+    // « état · agent · #PR · via origine · âge · reprise » — l'état
+    // est écrit en toutes lettres, plus seulement la gemme.
     const meta = [
-      `<span class="sess-st st-${dotCls(s.state, s.last_error)}">${esc(sessionStateLabel(s.state))}</span>`,
+      `<span class="sess-st st-${dotCls(s.state, s.last_error)}">${esc(sessionStateLabel(s.state, s.last_error))}</span>`,
       `<span class="a">${this.hl(s.agent)}</span>`,
       prHtml,
       originHtml,
       ageHtml,
+      retryHtml,
     ]
       .filter(Boolean)
       .join(`<span class="sess-sep" aria-hidden="true">·</span>`);

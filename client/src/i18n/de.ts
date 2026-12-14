@@ -544,6 +544,7 @@ export const de: Record<Key, string> = {
   sess_st_wait_asleep: "Standby · wartend", sess_st_dead: "beendet", sess_st_error: "Fehler",
   sess_st_interrupted: "unterbrochen", sess_st_gone: "gelöscht",
   sess_st_steps_active: "Schritt läuft",
+  sess_st_retry: "Auto-Retry",
   // Syslines daemon→client (code + params, voir features/syslines.ts).
   sys_usage_full: "{used} / {size} Tokens", sys_usage_part: "{used} Tokens",
   sys_pol_disabled: "deaktiviert", sys_pol_inert: "aktiv, aber kein Schwellwert gesetzt",
@@ -740,6 +741,8 @@ export const de: Record<Key, string> = {
   via: "via", origin_tip: "erstellt vom Dienst {origin}",
   dot_asleep_tip: "ruhend — wacht bei der nächsten Nachricht auf",
   dot_wait_tip: "wartend — ein ac-wait-Waiter weckt sie",
+  dot_retry_tip: "vorübergehender Fehler — der Daemon startet die Sitzung automatisch neu",
+  sess_retry_in: "↻ {d}", sess_retry_at: "Wiederholung {t}",
   just_now: "gerade eben",
   wait_for: "seit {d}",
   wait_max: "max. {d}",

@@ -51,6 +51,31 @@ export function dotIcon(state: string, lastError?: LastError | null): string {
   return gemSVG(DOT_ROLE[dotKey(state, lastError)] ?? "slate");
 }
 
+/** Vrai si une session en `error` a une reprise automatique engagée —
+ *  `kind=rate_limit` (backoff provider) ou tout kind porteur d'un
+ *  `retry_at` (transitoire borné, #502) : le démon solde l'erreur seul.
+ *  Même prédicat que la branche `error` de dotKey — l'UI s'en sert pour
+ *  le libellé « reprise auto » et le compte à rebours visibles au scan
+ *  (#510 : la teinte sarcelle seule ne se lisait pas). */
+export function errorAutoRetry(
+  state: string,
+  lastError?: LastError | null,
+): boolean {
+  return state === "error" &&
+    (lastError?.kind === "rate_limit" || lastError?.retry_at != null);
+}
+
+/** `retry_at` en secondes epoch quand il est dans le futur — null sinon
+ *  (pas de reprise auto, ou retry déjà échu/en cours). */
+export function autoRetryAt(
+  state: string,
+  lastError?: LastError | null,
+): number | null {
+  if (!errorAutoRetry(state, lastError)) return null;
+  const at = lastError?.retry_at;
+  return typeof at === "number" && at * 1000 > Date.now() ? at : null;
+}
+
 /** Rôle de gemme d'un état (`DOT_ROLE[dotKey]` ou "slate") — sert au
  *  regroupement « par état » de l'accueil mobile (N3). */
 export function dotRole(state: string, lastError?: LastError | null): string {
@@ -77,7 +102,14 @@ const STATE_LABEL: Record<string, Key> = {
   gone: "sess_st_gone",
 };
 
-export function sessionStateLabel(state: string): string {
+export function sessionStateLabel(
+  state: string,
+  lastError?: LastError | null,
+): string {
+  // Erreur à reprise automatique : libellé distinct « reprise auto » —
+  // « erreur » en toutes lettres restait identique aux échecs
+  // terminaux, la couleur de gemme ne suffit pas au scan (#510).
+  if (errorAutoRetry(state, lastError)) return t("sess_st_retry");
   const k = STATE_LABEL[state];
   return k ? t(k) : state;
 }

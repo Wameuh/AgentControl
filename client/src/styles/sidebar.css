@@ -83,6 +83,16 @@
   color: var(--st-err); font-weight: 700;
   animation: pulse 1.6s ease-in-out infinite;
 }
+/* Reprise automatique d'une erreur (#510) : horloge + compte à rebours
+   « ↻ 4 min » dans la ligne secondaire — teinte wait (sarcelle) comme
+   la gemme, pour lire « ça repart seul » au scan sans survol. */
+#session-list .sess .sess-retry,
+#m-home-state .sess .sess-retry {
+  flex: none; display: inline-flex; align-items: center; gap: 3px;
+  color: var(--st-wait); font-size: 10px; font-weight: 500;
+}
+#session-list .sess .sess-retry .ic,
+#m-home-state .sess .sess-retry .ic { width: 10px; height: 10px; }
 #session-list .sess .sess-pr,
 #m-home-state .sess .sess-pr {
   flex: none; font-size: 10px;

@@ -1225,7 +1225,7 @@ export class ChatView {
         ? `${sessionStateLabel("compacting")} · ${this.compactAge()}`
         : app.current.state === "idle" && this.deps.stepsActive()
           ? t("sess_st_steps_active")
-          : sessionStateLabel(app.current.state);
+          : sessionStateLabel(app.current.state, app.current.last_error);
     // dotCls (pas l'état brut) : error+kind=rate_limit et les états
     // endormis partagent la teinte « wait » sarcelle avec la sidebar,
     // la gemme et le diagramme — le badge suit la même clé effective.
@@ -1598,12 +1598,19 @@ export class ChatView {
     }
     bar.hidden = false;
     const kind = dead ? "dead" : asleep ? "asleep" : rlWait ? "wait" : st;
+    // Reprise auto : le bandeau affiche le compte à rebours quand
+    // retry_at est connu — même vocabulaire « ↻ 4 min » que la ligne
+    // sidebar (#510), cohérent avec l'icône clock déjà présente.
+    const retryIn =
+      rlWait && typeof retryAt === "number" && retryAt * 1000 > Date.now()
+        ? ` · ${t("sess_retry_in", { d: fmtDur(retryAt - Date.now() / 1000) })}`
+        : "";
     const txt =
       st === "starting" ? t("life_starting")
       : st === "compacting" ? t("life_compacting")
       : asleep ? t("life_asleep")
       : rlWait
-        ? errKind === "rate_limit" ? t("life_rl") : t("life_retry")
+        ? (errKind === "rate_limit" ? t("life_rl") : t("life_retry")) + retryIn
       : quota ? t("life_quota")
       : dead ? `${sessionStateLabel(st)} — ${t("life_dead")}`
       : errKind ? t("life_error_kind", { kind: errKind })
