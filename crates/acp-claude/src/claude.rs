@@ -1250,7 +1250,6 @@ async fn handle_result(shared: &Arc<Shared>, v: &Value) {
     let result_uuids = result_user_uuids(v);
     let pop = {
         let mut q = shared.prompts.lock().unwrap();
-        let had_pending = q.pending_ends.pop_front().is_some();
         let ttl = shared.timings.late_result_ttl;
         while q.late_results.front().is_some_and(|t| t.elapsed() > ttl) {
             q.late_results.pop_front();
@@ -1260,6 +1259,7 @@ async fn handle_result(shared: &Arc<Shared>, v: &Value) {
             ResultUuids::Full(list) if !list.is_empty() => {
                 // Soldes exacts par uuid — l'ordre de la file est
                 // préservé pour les waiters non listés.
+                let head_uuid = q.waiters.front().map(|w| w.uuid.clone());
                 let drained: Vec<PromptWaiter> = q.waiters.drain(..).collect();
                 let (hit, miss): (Vec<_>, Vec<_>) = drained
                     .into_iter()
@@ -1274,6 +1274,18 @@ async fn handle_result(shared: &Arc<Shared>, v: &Value) {
                     q.late_results.pop_front();
                     Pop::Late
                 } else {
+                    // La fin de tour armée n'est consommée que si ce
+                    // result solde le waiter de TÊTE : son tour est
+                    // alors le plus ancien non résolu et sa fin est
+                    // la plus ancienne armée. Sinon (steer d'un tour
+                    // plus récent, ou prompt d'un tour dont le result
+                    // s'est perdu) dépiler la tête volerait la fin
+                    // armée d'un autre tour et orphelinerait son
+                    // prompt — le fallback ne pourrait plus jamais le
+                    // solder (#515 revue).
+                    if head_uuid.is_some_and(|h| list.iter().any(|u| u == &h)) {
+                        q.pending_ends.pop_front();
+                    }
                     q.resolved += senders.len() as u64;
                     Pop::Uuid(senders)
                 }
@@ -1282,6 +1294,10 @@ async fn handle_result(shared: &Arc<Shared>, v: &Value) {
                 let drained: Vec<PromptWaiter> = q.waiters.drain(..).collect();
                 match drained.iter().position(|w| w.uuid == u) {
                     Some(i) => {
+                        // Le préfixe inclut toujours le waiter de
+                        // tête → sa fin armée est consommée (FIFO
+                        // dégradé, comme le repli historique).
+                        q.pending_ends.pop_front();
                         let mut it = drained.into_iter();
                         let prefix: Vec<PromptWaiter> = it.by_ref().take(i + 1).collect();
                         q.waiters = it.collect();
@@ -1298,6 +1314,7 @@ async fn handle_result(shared: &Arc<Shared>, v: &Value) {
             }
             // Full vide ou aucun champ uuid → repli FIFO.
             ResultUuids::Full(_) | ResultUuids::None => {
+                let had_pending = q.pending_ends.pop_front().is_some();
                 // Le crédit n'absorbe que les results cohérents avec
                 // la fin armée (end_turn/stop_sequence) : un result
                 // max_tokens ou refusal est forcément celui du tour

@@ -722,6 +722,64 @@ async fn merged_steer_settles_with_turn_error_result() {
     assert_no_silence_notice(&mut c).await;
 }
 
+/// #515 (revue) : un result uuid ne doit PAS consommer la fin de tour
+/// armée d'un AUTRE tour. Tour 1 : end_turn puis result perdu (le trou
+/// protocolaire que pending_ends répare) — sa grâce n'est pas échue.
+/// Tour 2 part et finit par un result d'erreur AVANT l'échéance,
+/// uuid=[P2] seulement. Si handle_result dépilait pending_ends tête
+/// de liste, la fin de P1 serait volée : P1 ne pourrait plus jamais
+/// être soldé par le fallback → hang. Il faut : P2 soldé par uuid,
+/// P1 soldé par SON fallback end_turn.
+#[tokio::test]
+async fn newer_turn_result_preserves_older_pending_end() {
+    let turn1 = json!([asst_end("one")]); // end_turn, JAMAIS de result
+    let turn2 = json!([asst_end("two"), err_result_429()]);
+    let mut scen = init_scenario(json!([turn1, turn2]));
+    scen["default_turn"] = json!([]);
+    scen["_env"] = fast_env();
+    let (mut c, _d) = start(scen).await;
+    let r = handshake(&mut c).await;
+    let sid = r["sessionId"].as_str().unwrap().to_string();
+
+    let id1 = c.next_id;
+    c.next_id += 1;
+    c.send(
+        json!({"jsonrpc":"2.0","id":id1,"method":"session/prompt","params":{
+        "sessionId":sid,"prompt":[{"type":"text","text":"one"}]}}),
+    )
+    .await;
+    // P2 part pendant que la grâce de P1 court — son result (~55 ms)
+    // arrive bien avant l'échéance du fallback (~200 ms).
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    let id2 = c.next_id;
+    c.next_id += 1;
+    c.send(
+        json!({"jsonrpc":"2.0","id":id2,"method":"session/prompt","params":{
+        "sessionId":sid,"prompt":[{"type":"text","text":"two"}]}}),
+    )
+    .await;
+
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(30);
+    let (mut r1, mut r2) = (None, None);
+    while r1.is_none() || r2.is_none() {
+        let v = c.recv(deadline).await;
+        if v.get("id") == Some(&json!(id1)) {
+            r1 = Some(v);
+        } else if v.get("id") == Some(&json!(id2)) {
+            r2 = Some(v);
+        }
+    }
+    // P2 : result d'erreur de son propre tour (uuid exact).
+    let e2 = r2.unwrap()["error"]["message"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    assert!(e2.contains("rate_limit_error"), "{e2}");
+    // P1 : fallback end_turn — sa fin armée a survécu au result de P2.
+    assert_eq!(r1.unwrap()["result"]["stopReason"], "end_turn");
+    assert_eq!(fallback_notices(&c).len(), 1, "{:?}", fallback_notices(&c));
+}
+
 /// #515 (revue) : CLI intermédiaire n'exposant que
 /// `user_message_uuid` SINGULIER — il ne porte que le DERNIER message
 /// fusionné. Sur un steer fusionné à un tour qui meurt en erreur, le
