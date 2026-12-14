@@ -86,6 +86,11 @@ pub(crate) struct PendingEnd {
     /// réponse de hook est sans ambiguïté : elle appartient au tour
     /// qui vient de finir).
     hooked: bool,
+    /// Uuids des messages user du tour qui a armé cette fin —
+    /// stampés par le CLI sur la première frame de réponse du tour
+    /// (`user_message_uuid(s)`). Vide sur les versions sans stamp :
+    /// la corrélation retombe sur les règles positionnelles.
+    pub(crate) uuids: Vec<String>,
 }
 
 /// Prompt en attente de son `result`. `uuid` est le champ posé sur la
@@ -155,6 +160,13 @@ pub struct PromptQueue {
     /// `Timings::tool_inflight_max` l'entrée est évincée (tool_use
     /// orphelin = wedge entre émission et exécution).
     pub(crate) tools_in_flight: HashMap<String, Instant>,
+    /// Uuids des messages user du tour en cours de stream — stampés
+    /// par le CLI sur la première frame de réponse (assistant /
+    /// stream_event). Instantané au moment où une fin de tour est
+    /// armée : c'est l'étiquette qui permet à `handle_result` de
+    /// consommer la `pending_end` du tour réellement soldé (#515).
+    /// Remis à zéro à chaque result.
+    pub(crate) current_turn_uuids: Vec<String>,
 }
 
 // ---------------------------------------------------------------------------
@@ -299,10 +311,12 @@ pub(crate) fn track_turn_end(shared: &Arc<Shared>, msg: &Value) {
         return;
     };
     let mut q = shared.prompts.lock().unwrap();
+    let uuids = q.current_turn_uuids.clone();
     q.pending_ends.push_back(PendingEnd {
         stop: acp_stop,
         armed_at: Instant::now(),
         hooked: false,
+        uuids,
     });
     drop(q);
     // Timer de grâce : à l'échéance on draine les fins de tour

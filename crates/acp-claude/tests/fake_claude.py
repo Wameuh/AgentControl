@@ -59,6 +59,25 @@ def emit(evt):
         return
     if "_perm_wait" in evt:
         return
+    # Comme le vrai CLI : la première frame de réponse du tour porte
+    # les uuid des messages user consommés — ici on stampe TOUTES les
+    # frames assistant/stream_event du tour (sur-ensemble sans
+    # conséquence pour l'adaptateur, qui relit la même valeur).
+    if (
+        uuid_mode != "off"
+        and turn_uuids
+        and evt.get("type") in ("assistant", "stream_event")
+        and "user_message_uuids" not in evt
+        and "user_message_uuid" not in evt
+    ):
+        if uuid_mode == "single":
+            evt = dict(evt, user_message_uuid=turn_uuids[-1])
+        else:
+            evt = dict(
+                evt,
+                user_message_uuid=turn_uuids[-1],
+                user_message_uuids=list(turn_uuids),
+            )
     if evt.get("type") == "result":
         if (
             uuid_mode != "off"

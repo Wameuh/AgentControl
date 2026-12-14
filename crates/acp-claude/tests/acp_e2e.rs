@@ -780,6 +780,86 @@ async fn newer_turn_result_preserves_older_pending_end() {
     assert_eq!(fallback_notices(&c).len(), 1, "{:?}", fallback_notices(&c));
 }
 
+/// #515 (revue) : la fin armée du tour RÉELLEMENT soldé doit être
+/// consommée, pas seulement « la tête ou rien ». Tour 1 : end_turn
+/// puis result perdu → sa grâce court. Tour 2 : end_turn puis result
+/// uuid=[P2] → P2 soldé, SA fin armée doit être refermée par
+/// corrélation uuid. P3 part pendant la grâce de P1 et réfléchit
+/// longtemps : si la fin de P2 était restée orpheline dans
+/// pending_ends, son échéance solderait P3 par fallback (end_turn
+/// prématuré) — or P3 doit recevoir SON result (refusal).
+#[tokio::test]
+async fn settled_turn_end_does_not_fallback_next_prompt() {
+    let turn1 = json!([asst_end("one")]); // end_turn, JAMAIS de result
+    let turn2 = json!([asst_end("two"), ok_result_sr("max_tokens")]);
+    let turn3 = json!([
+        {"_sleep":0.5},
+        asst_end("three"),
+        ok_result_sr("refusal")
+    ]);
+    let mut scen = init_scenario(json!([turn1, turn2, turn3]));
+    scen["default_turn"] = json!([]);
+    scen["_env"] = fast_env();
+    let (mut c, _d) = start(scen).await;
+    let r = handshake(&mut c).await;
+    let sid = r["sessionId"].as_str().unwrap().to_string();
+
+    let id1 = c.next_id;
+    c.next_id += 1;
+    c.send(
+        json!({"jsonrpc":"2.0","id":id1,"method":"session/prompt","params":{
+        "sessionId":sid,"prompt":[{"type":"text","text":"one"}]}}),
+    )
+    .await;
+    // P2 part pendant la grâce de P1 ; son result (~55 ms) solde P2
+    // par uuid exact AVANT l'échéance du fallback de P1 (~200 ms).
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    let id2 = c.next_id;
+    c.next_id += 1;
+    c.send(
+        json!({"jsonrpc":"2.0","id":id2,"method":"session/prompt","params":{
+        "sessionId":sid,"prompt":[{"type":"text","text":"two"}]}}),
+    )
+    .await;
+
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(30);
+    let (mut r1, mut r2, mut r3) = (None, None, None);
+    let mut id3 = None;
+    // P3 part dès que P2 est soldé — sa réflexion (500 ms) dépasse
+    // l'échéance qu'aurait eue la fin orpheline de P2.
+    while r1.is_none() || r2.is_none() || r3.is_none() {
+        let v = c.recv(deadline).await;
+        if v.get("id") == Some(&json!(id1)) {
+            r1 = Some(v);
+        } else if v.get("id") == Some(&json!(id2)) {
+            r2 = Some(v);
+            if id3.is_none() {
+                let i = c.next_id;
+                c.next_id += 1;
+                id3 = Some(i);
+                c.send(
+                    json!({"jsonrpc":"2.0","id":i,"method":"session/prompt","params":{
+                    "sessionId":sid,"prompt":[{"type":"text","text":"three"}]}}),
+                )
+                .await;
+            }
+        } else if let Some(i) = id3 {
+            if v.get("id") == Some(&json!(i)) {
+                r3 = Some(v);
+            }
+        }
+    }
+    // P2 : son propre result (max_tokens), pas un fallback.
+    assert_eq!(r2.unwrap()["result"]["stopReason"], "max_tokens");
+    // P1 : fallback end_turn — sa fin armée a survécu aux deux results.
+    assert_eq!(r1.unwrap()["result"]["stopReason"], "end_turn");
+    // P3 : SON result (refusal) — une fin orpheline de P2 l'aurait
+    // soldé par fallback end_turn à ~255 ms, bien avant ses 500 ms.
+    assert_eq!(r3.unwrap()["result"]["stopReason"], "refusal");
+    // Une seule notice de fallback : celle de P1.
+    assert_eq!(fallback_notices(&c).len(), 1, "{:?}", fallback_notices(&c));
+}
+
 /// #515 (revue) : CLI intermédiaire n'exposant que
 /// `user_message_uuid` SINGULIER — il ne porte que le DERNIER message
 /// fusionné. Sur un steer fusionné à un tour qui meurt en erreur, le
