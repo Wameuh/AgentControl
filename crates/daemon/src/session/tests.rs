@@ -1149,6 +1149,24 @@ fn error_classify() {
         classify_error("please upgrade your daemon to continue"),
         "other"
     );
+    // #518 : backend agent mort — kind dédié `dead`, réparé par le
+    // respawn watchdog, JAMAIS « other » terminal. « killed »
+    // (cancel→kill volontaire du watchdog #501) n'est PAS un mort
+    // interne : il garde son chemin respawn_req existant.
+    assert_eq!(
+        classify_error("acp session/prompt: claude process not running"),
+        "dead"
+    );
+    assert_eq!(
+        classify_error("acp session/prompt: claude process exited"),
+        "dead"
+    );
+    assert_eq!(
+        classify_error("Steer refused: agent process exited"),
+        "dead"
+    );
+    assert_eq!(classify_error("agent exited unexpectedly"), "dead");
+    assert_eq!(classify_error("claude process killed"), "other");
 }
 
 /// Backoff rate_limit : 60 s puis exponentiel, plafonné à 1 h ;

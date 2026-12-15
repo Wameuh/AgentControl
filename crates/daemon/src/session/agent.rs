@@ -382,6 +382,13 @@ impl Session {
         // TENTATIVE (spawn_attempts boucle jusqu'à 2 essais) : le flag
         // d'un kill en vol ne doit pas survivre au process suivant.
         self.expected_exit.store(false, Ordering::SeqCst);
+        // Backend mort signalé par l'ancien cycle (adaptateur zombie,
+        // #518) : le nouveau process est censé être vivant — les flags
+        // repartent à zéro PAR TENTATIVE comme expected_exit. Une mort
+        // du NOUVEAU backend (notice pendant le handshake) les
+        // re-posera après ce point.
+        self.agent_dead.store(false, Ordering::SeqCst);
+        self.dead_respawn_req.store(false, Ordering::SeqCst);
         // Le token longue durée (setup-token #480) peut arriver via le
         // profil OU l'env du démon lui-même — dans les deux cas le
         // process n'utilise plus le fichier credentials : le flag
@@ -1664,6 +1671,18 @@ impl Session {
             Some(u) => u,
             None => return,
         };
+        // Mort du backend signalée par l'adaptateur (claude CLI mort
+        // sous acp-claude — zombie, #518) : interceptée AVANT le
+        // filtre replay — une mort en vol de session/load reste un
+        // événement réel, pas du bruit d'historique.
+        if update.get("sessionUpdate").and_then(Value::as_str) == Some("agent_process_exited") {
+            let msg = update
+                .get("message")
+                .and_then(Value::as_str)
+                .unwrap_or("agent backend exited");
+            self.note_agent_dead(msg);
+            return;
+        }
         if self.load_active.load(Ordering::SeqCst) {
             self.note_load_progress();
             // Rejeu ignoré (skip_replay) : seuls les updates à effet de
@@ -2178,8 +2197,71 @@ impl Session {
         false
     }
 
+    /// Process agent joignable ET backend vivant : stdin posé et pas
+    /// de mort interne signalée (agent_dead — l'adaptateur peut être
+    /// un zombie, #518). « Vivant » = un prompt écrit dessus a une
+    /// chance d'être traité.
     pub fn is_alive(&self) -> bool {
-        self.stdin_tx.lock().unwrap().is_some()
+        self.stdin_tx.lock().unwrap().is_some() && !self.agent_dead.load(Ordering::SeqCst)
+    }
+
+    /// Backend rapporté mort (notification `agent_process_exited`
+    /// ou échec « process not running »/« process exited ») —
+    /// l'adaptateur peut être un zombie : distinct de la mort du
+    /// process adaptateur lui-même (state « dead »).
+    pub fn agent_dead(&self) -> bool {
+        self.agent_dead.load(Ordering::SeqCst)
+    }
+
+    /// Surface la mort du backend agent (#518) : l'adaptateur reste
+    /// vivant (process zombie) mais plus rien ne peut être livré —
+    /// sans ce signal la session restait en error-hold comme si
+    /// l'agent était vivant et le retry programmé tombait sur
+    /// « process not running » classé « other » terminal.
+    ///
+    /// - `agent_dead` → is_alive() faux : envois sur le chemin de
+    ///   réveil/respawn, plus de hold_error (l'agent ne peut pas
+    ///   échouer « à l'identique » — il n'existe plus).
+    /// - `dead_respawn_req` → la boucle watchdog exécute le même
+    ///   kill+session/load que le backstop #501 (contexte préservé,
+    ///   file conservée).
+    /// - last_error kind `dead` (réparable — jamais un « other »
+    ///   terminal) + sysline `agent_process_exited` : la mort
+    ///   devient visible dans le journal et pour l'orchestrateur.
+    ///
+    ///   Idempotent : seul le premier signal journalise et pose
+    ///   l'état — les suivantes ne font que lever les flags.
+    pub(super) fn note_agent_dead(&self, msg: &str) {
+        let first = !self.agent_dead.swap(true, Ordering::SeqCst);
+        self.dead_respawn_req.store(true, Ordering::SeqCst);
+        // Mort déjà arbitrée par la voie « agent process exited »
+        // (adaptateur mort → state dead, on_agent_exit porte le
+        // récit) : les flags suffisent — pas de double sysline ni
+        // de last_error « dead » par-dessus le crash constaté.
+        if self.meta_snapshot().state == "dead" || !first {
+            return;
+        }
+        let count = {
+            let m = self.meta.lock().unwrap();
+            match &m.last_error {
+                Some(le) if le.kind == "dead" => le.count + 1,
+                _ => 1,
+            }
+        };
+        self.set_last_error("dead", msg, count, None);
+        // « error » plutôt que « dead » : la session reste
+        // relançable (respawn watchdog ou envoi utilisateur),
+        // dead est réservé au kill volontaire.
+        let st = self.meta_snapshot().state;
+        if !matches!(st.as_str(), "asleep" | "starting") && !self.is_spawning() {
+            self.set_state("error");
+        }
+        self.emit(EventKind::sys(
+            "agent_process_exited",
+            serde_json::json!({ "msg": msg }),
+            format!("agent backend exited — respawn scheduled ({msg})"),
+        ));
+        info!("[{}] agent backend dead: {msg}", self.meta_snapshot().id);
     }
 
     /// Génération courante des spawns — comparée avant/après une

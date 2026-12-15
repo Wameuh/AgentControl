@@ -317,6 +317,40 @@ impl Session {
         std::mem::take(&mut self.watch.lock().unwrap().respawn_req)
     }
 
+    /// Vrai si la mort du backend agent a demandé un respawn
+    /// watchdog (notification `agent_process_exited` ou échec RPC
+    /// « process not running » — #518) — consommé par la boucle
+    /// watchdog comme take_respawn_request.
+    pub fn take_dead_respawn_request(&self) -> bool {
+        self.dead_respawn_req.swap(false, Ordering::SeqCst)
+    }
+
+    /// Compte une tentative de respawn backend-mort et rend son rang
+    /// (1-based) — watchdog_respawn l'appelle avant kill_for_respawn
+    /// et borne à DEAD_RESPAWN_MAX (crash-loop #518). Le compteur ne
+    /// se remet à zéro que sur un tour réussi (TurnOutcome::Ok).
+    pub fn note_dead_respawn_attempt(&self) -> u64 {
+        self.dead_respawn_fails.fetch_add(1, Ordering::SeqCst) + 1
+    }
+
+    /// Le respawn « backend mort » est-il encore justifié ?
+    /// Revalidation juste avant kill_for_respawn (même discipline
+    /// que respawn_warranted) : entre la pose de la demande et le
+    /// tick watchdog, une action explicite (Kill/Sleep) a pu
+    /// changer l'état — « dead » (kill volontaire) et « asleep »
+    /// (endormie volontaire) excluent le respawn. Pas de borne
+    /// streak ici : elle est vérifiée par l'appelant qui la
+    /// comptabilise (watchdog_respawn DeadBackend).
+    pub fn dead_respawn_warranted(&self) -> bool {
+        self.agent_dead()
+            && !self.is_spawning()
+            && !self.is_waking()
+            && !matches!(
+                self.meta_snapshot().state.as_str(),
+                "dead" | "asleep" | "starting"
+            )
+    }
+
     /// Le respawn watchdog est-il encore justifié ? Revalidation
     /// juste avant `kill_for_respawn` : entre la pose de la demande
     /// et le tick suivant (check_secs), une action utilisateur
@@ -643,6 +677,42 @@ mod tests {
         s.watch.lock().unwrap().respawn_req = true;
         assert!(s.take_respawn_request());
         assert!(!s.take_respawn_request());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// #518 : take_dead_respawn_request consomme une fois la demande
+    /// posée par note_agent_dead ; dead_respawn_warranted exige
+    /// agent_dead et exclut les états où le respawn n'a plus de sens
+    /// (dead = kill volontaire, asleep/starting = cycle de vie).
+    #[tokio::test]
+    async fn dead_respawn_request_and_warrant() {
+        let (s, dir) = tmp_session("watch-dead-req");
+        assert!(!s.take_dead_respawn_request());
+        assert!(!s.dead_respawn_warranted(), "pas mort → pas justifié");
+        s.note_agent_dead("claude process not running");
+        assert!(s.agent_dead());
+        assert!(s.take_dead_respawn_request());
+        assert!(!s.take_dead_respawn_request());
+        // État « error » (cas nominal #518 : mort pendant un hold) →
+        // le respawn est justifié.
+        s.hold_error("dead", "claude process not running");
+        assert_eq!(s.meta_snapshot().state, "error");
+        assert!(s.dead_respawn_warranted());
+        // Kill volontaire entre la pose et le tick → dead : plus
+        // de respawn.
+        s.set_state("dead");
+        assert!(!s.dead_respawn_warranted());
+        s.set_state("error");
+        s.hold_error("dead", "claude process not running");
+        // Spawn déjà en cours.
+        s.spawning.store(true, Ordering::SeqCst);
+        assert!(!s.dead_respawn_warranted());
+        s.spawning.store(false, Ordering::SeqCst);
+        // Mort signalée mais nouvelle génération (spawn reset
+        // agent_dead) → plus rien.
+        s.agent_dead
+            .store(false, std::sync::atomic::Ordering::SeqCst);
+        assert!(!s.dead_respawn_warranted());
         let _ = std::fs::remove_dir_all(&dir);
     }
 

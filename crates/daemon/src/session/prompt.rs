@@ -128,6 +128,20 @@ pub(super) fn classify_error(msg: &str) -> &'static str {
     {
         return "model";
     }
+    // Backend agent mort : l'adaptateur (ou un autre proxy) répond
+    // « process not running » / « process exited » / « agent exited »
+    // sur un process zombie — JAMAIS un « other » terminal (#518) :
+    // kind dédié `dead`, réparé par le respawn watchdog (agent_dead
+    // → is_alive faux → kill+session/load, file conservée). « killed »
+    // est volontairement exclu : c'est le cancel→kill du watchdog
+    // (#501), déjà couvert par respawn_req.
+    if m.contains("process not running")
+        || m.contains("process exited")
+        || m.contains("agent exited")
+        || m.contains("agent process exited")
+    {
+        return "dead";
+    }
     "other"
 }
 
@@ -657,7 +671,11 @@ impl Session {
                 .last_error
                 .map(|le| le.kind)
                 .unwrap_or_default();
-            if kind == "rate_limit" {
+            // Backend mort pendant le hold (rate_limit ou autre) :
+            // le timer de retry ne peut rien livrer — traiter
+            // l'envoi comme un déblocage explicite et réveiller
+            // (respawn) plutôt que remettre espoir dans le timer.
+            if kind == "rate_limit" && !self.agent_dead() {
                 self.enqueue_prompt(text, false, PromptSrc::User);
                 self.emit(EventKind::sys(
                     "queued_rate_limit",
@@ -667,6 +685,13 @@ impl Session {
                 return Ok(false);
             }
             let _ = self.clear_error();
+            if self.agent_dead() {
+                // Seul un respawn ranime le backend — même chemin
+                // que l'envoi sur session endormie (le caller
+                // déclenche spawn_wake sur le Ok(true)).
+                self.enqueue_for_wake(text, force);
+                return Ok(true);
+            }
             self.enqueue_prompt(text, false, PromptSrc::User);
             self.spawn_drain();
             return Ok(false);
@@ -1431,7 +1456,13 @@ impl Session {
                 self.arm_compact(src == PromptSrc::Auto);
             }
             match self.run_turn(&prompt_text).await {
-                TurnOutcome::Ok | TurnOutcome::Cancelled => {}
+                TurnOutcome::Ok => {
+                    // Backend prouvé vivant par un tour mené à bien :
+                    // la série de respawns « dead » repart à zéro
+                    // (#518 — borne crash-loop).
+                    self.dead_respawn_fails.store(0, Ordering::SeqCst);
+                }
+                TurnOutcome::Cancelled => {}
                 TurnOutcome::Failed {
                     kind,
                     msg,
@@ -1445,6 +1476,16 @@ impl Session {
                     // (#500) : l'âge « en erreur depuis » reste honnête.
                     if produced {
                         self.clear_last_error();
+                    }
+                    // Backend mort (adaptateur zombie ou mort sans
+                    // notice) : note_agent_dead pose agent_dead +
+                    // dead_respawn_req — is_alive() tombe, le prompt
+                    // est re-enfilé (branche !is_alive ci-dessous) et
+                    // le watchdog recycle l'agent à contexte préservé.
+                    // APRÈS le clear_last_error du produced : la trace
+                    // « dead » doit survivre.
+                    if kind == "dead" {
+                        self.note_agent_dead(&msg);
                     }
                     // Kill attendu : le watchdog a envoyé
                     // session/cancel et l'adaptateur a traduit

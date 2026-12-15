@@ -59,6 +59,11 @@ def emit(evt):
         return
     if "_perm_wait" in evt:
         return
+    if "_exit" in evt:
+        # Mort brutale du backend (crash / kill -9) : stdout se ferme
+        # sans result — l'adaptateur doit la signaler (#518).
+        sys.stdout.flush()
+        os._exit(evt.get("_exit", 1))
     # Comme le vrai CLI : la première frame de réponse du tour porte
     # les uuid des messages user consommés — ici on stampe TOUTES les
     # frames assistant/stream_event du tour (sur-ensemble sans

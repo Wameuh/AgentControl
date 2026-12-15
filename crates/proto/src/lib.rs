@@ -782,7 +782,11 @@ pub struct WaitInfo {
 pub struct LastError {
     /// Message d'erreur brut (tronqué à la pose).
     pub message: String,
-    /// Classification : rate_limit | quota | model | auth | other.
+    /// Classification : rate_limit | quota | model | auth | dead |
+    /// other. `dead` = backend agent mort signalé par l'adaptateur
+    /// ou un RPC « process not running » — réparé par respawn
+    /// (watchdog ou orchestrateur), jamais un « other » terminal
+    /// (#518).
     pub kind: String,
     /// Horodatage du premier échec de la série — conservé tant que le
     /// kind ne change pas (comme `count`) : base de l'âge « en erreur

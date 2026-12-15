@@ -95,13 +95,16 @@ pub(crate) enum ErrRecover {
 /// Kinds d'erreur pour lesquels l'orchestrateur peut reprendre la
 /// main : pannes côté provider transitoires (`rate_limit` — le timer
 /// de retry de la session a pu échouer — et `other`, famille
-/// « ended its turn »/timeouts/5xx). `quota`/`auth`/`model` et un
-/// kind inconnu sont EXCLUS : leur politique est l'intervention
-/// humaine ou le failover sur changement de profil (orch_failover),
-/// jamais un respawn automatique sur le même profil — sinon le
-/// worker neuf retomberait sur la même panne en boucle.
+/// « ended its turn »/timeouts/5xx) et `dead` (backend agent mort —
+/// le respawn watchdog a pu être désactivé ou avoir échoué, #518 ;
+/// la reprise orchestrateur = le même kill+respawn à contexte
+/// préservé). `quota`/`auth`/`model` et un kind inconnu sont EXCLUS :
+/// leur politique est l'intervention humaine ou le failover sur
+/// changement de profil (orch_failover), jamais un respawn
+/// automatique sur le même profil — sinon le worker neuf
+/// retomberait sur la même panne en boucle.
 pub(crate) fn err_recover_kind_eligible(kind: Option<&str>) -> bool {
-    matches!(kind, Some("rate_limit") | Some("other"))
+    matches!(kind, Some("rate_limit") | Some("other") | Some("dead"))
 }
 
 /// Décision de `orch_error_recover` : kind non éligible (quota/auth/
