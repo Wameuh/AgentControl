@@ -542,6 +542,19 @@ mode    = "agent"   # empty = global `mode`
   come from that row's profile caps (`agent_caps`), plus a live
   « N slots · max M active » total.
 
+### 2.13 Worked example — `devin-quota-autopilot` (external plugin)
+
+`components/devin-quota-autopilot/` is a **self-contained, distributable
+plugin**: a stdlib-only Python program installed as a `process`
+component — no daemon or client change. It polls the Devin
+`GetUserStatus` quota endpoint itself (credentials.toml → Connect JSON,
+strategy "autonomous" of backlog #522) and drives `set_model` over the
+injected `AGENTCONTROL_TCP` socket to implement per-session model
+chains (premium while quota lasts → free model at a consumed-%
+threshold, hysteresis + reset restore, manual-override disarm). See
+`components/devin-quota-autopilot/README.md` for install/config; it is
+the reference shape for future out-of-tree components.
+
 ---
 
 ## 3. Risks & constraints

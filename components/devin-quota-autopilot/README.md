@@ -1,0 +1,127 @@
+# devin-quota-autopilot
+
+Per-session **Devin model chains** for AgentControl: burn the premium
+model while the account quota lasts, switch automatically to a free
+model before the wall — never a hard stop.
+
+```
+claude-fable-5-2-high  ──≥90% quota consumed──▶  swe-2-1-high
+        ▲                                            │
+        └──────────── quota reset ───────────────────┘
+```
+
+Standalone installable component (`kind = "process"`) — no daemon or
+client change required. Stdlib-only Python 3, single file.
+
+## How it works
+
+- Polls `SeatManagementService/GetUserStatus` (the same Connect endpoint
+  the `devin` CLI calls) every `interval_sec` (default 300 s) using the
+  local `credentials.toml` — the `windsurf_api_key` never leaves the
+  machine and is never logged.
+- Triggers on the **worst** of the daily/weekly remaining percentages:
+  when `100 - remaining ≥ at_pct` (default 90 %) the session's model is
+  switched via the daemon `set_model` RPC — applied live, context
+  preserved (visible in the session timeline as a `config_changed`
+  sysline).
+- **Hysteresis**: once fired, the chain never oscillates — no switch
+  back until the quota window resets.
+- **Reset restore**: when the daily/weekly reset timestamp rolls (or
+  the remaining percentage jumps back up), sessions still on the
+  fallback are returned to the premium model and the chain re-arms.
+- **Never fights the user**: if the session's model diverges from what
+  the chain expects (manual `/model` or picker change), the chain
+  disarms (`manual`). It re-arms only on quota reset, and only if the
+  session still sits on a chain model — a third model chosen by hand
+  is left alone.
+- Quota unavailable / API error → **no action** (never a blind switch).
+- Non-`devin` sessions and sessions without a chain are ignored.
+
+## Install
+
+Any of:
+
+```bash
+# 1. from a clone of this repo
+git clone https://github.com/Wameuh/AgentControl
+install -m755 AgentControl/components/devin-quota-autopilot/quota_autopilot.py \
+    ~/.local/bin/devin-quota-autopilot
+
+# 2. uv tool (from the subdirectory)
+uv tool install "devin-quota-autopilot @ git+https://github.com/Wameuh/AgentControl#subdirectory=components/devin-quota-autopilot"
+
+# 3. run in place — command = ["python3", "<path>/quota_autopilot.py", "serve"]
+```
+
+Then declare the component — `acctl comp add` or a `components.toml`
+entry (see `components.toml.example`):
+
+```toml
+[[components]]
+name = "devin-quota-autopilot"
+kind = "process"
+command = ["~/.local/bin/devin-quota-autopilot", "serve"]
+autostart = true
+restart = "on-failure"
+healthcheck = { kind = "process" }
+description = "Devin model chains — premium while quota lasts, auto fallback at threshold"
+```
+
+The daemon injects `AGENTCONTROL_TCP`/`AGENTCONTROL_SOCK`/
+`AGENTCONTROL_HOME`, so no daemon address configuration is needed.
+Logs: `acctl comp logs devin-quota-autopilot`.
+
+## Configure a chain
+
+```bash
+devin-quota-autopilot chain set s-abc123 claude-fable-5-2-high swe-2-1-high --at 90
+devin-quota-autopilot chain list
+devin-quota-autopilot chain rm s-abc123
+devin-quota-autopilot chain arm|disarm s-abc123
+devin-quota-autopilot status     # live quota + chains
+devin-quota-autopilot once       # single poll cycle (debug)
+```
+
+`chain set` immediately puts the session on the premium model (live
+`set_model`, or staged for resume when the session sleeps). Model
+uids come from `devin models list` — e.g. `swe-2-1-high`,
+`claude-fable-5-2-high`, `swe-2-flash-medium`.
+
+Chains and state persist in
+`~/.config/devin-quota-autopilot/config.json` (`$XDG_CONFIG_HOME` or
+`--config`/`QUOTA_AUTOPILOT_CONFIG` override) — restart-safe.
+
+```json
+{
+  "interval_sec": 300,
+  "threshold_pct": 90,
+  "credentials": null,
+  "api_base": null,
+  "chains": {
+    "s-abc123": {"premium": "claude-fable-5-2-high",
+                 "fallback": "swe-2-1-high", "at_pct": 90,
+                 "state": "armed", "since": 1765812345.0}
+  }
+}
+```
+
+- `credentials` — path to `credentials.toml` (default
+  `~/.local/share/devin/credentials.toml`, env `DEVIN_CREDENTIALS`).
+- `api_base` — Connect base URL override (default: `api_server_url`
+  from the credentials file).
+- `threshold_pct` — global default for `at_pct`.
+
+## `set_model` semantics mid-session
+
+`set_model` goes through the daemon's normal path (`session/set_model`
+or `session/set_config_option` for Devin): applied to the live agent
+without losing context, journaled as a `config_changed` sysline. On a
+working session it takes effect from the next model dispatch — the
+running turn is not interrupted.
+
+## Tests
+
+```bash
+cd components/devin-quota-autopilot
+python3 -m unittest -v
+```
