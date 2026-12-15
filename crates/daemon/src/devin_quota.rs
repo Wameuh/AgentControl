@@ -19,12 +19,13 @@
 //! le corps de la requête — jamais en log ni en event.
 //!
 //! Billing strategies gérées (planStatus.planInfo.billingStrategy) :
-//!   - QUOTA  : dailyQuotaRemainingPercent / weeklyQuotaRemainingPercent
-//!     + *_QuotaResetAtUnix → fenêtres "daily"/"weekly" ;
-//!     overageBalanceMicros → `overage_balance_micros` (solde prépayé).
-//!   - ACU    : acuConsumed/acuLimit + planEnd → fenêtre "acu_cycle".
-//!   - CREDITS (anciens plans) : used/available *_credits → fenêtres
-//!     "prompt_credits"/"flex_credits".
+//! pour QUOTA, dailyQuotaRemainingPercent / weeklyQuotaRemainingPercent
+//! et *_QuotaResetAtUnix → fenêtres "daily"/"weekly", et
+//! overageBalanceMicros → `overage_balance_micros` (solde prépayé).
+//! Pour ACU, acuConsumed/acuLimit + planEnd → fenêtre "acu_cycle".
+//! Pour CREDITS (anciens plans), used/available *_credits → fenêtres
+//! "prompt_credits"/"flex_credits".
+//!
 //! Parsing défensif : champ absent = fenêtre ignorée, réponse sans
 //! champ connu = pas de pastille, erreur endpoint = snapshot conservé.
 
