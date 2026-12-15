@@ -253,6 +253,21 @@ export function sysLineText(ev: AcEvent): string {
       return T("sys_svc_session_created", { origin: str(p, "origin") });
     case "advisor_set":
       return T("sys_advisor_set", { advisor: str(p, "advisor") });
+    case "commands_snapshot":
+      // #523 — le journal ne porte plus le catalogue en clair
+      // (commands_available/config_options) : dénombrement seul,
+      // les listes fraîches viennent de session_info/session_catalogs.
+      return T("sys_commands_snapshot", { n: fmt(num(p, "commands")) });
+    case "config_snapshot": {
+      const model = str(p, "model");
+      const vars = {
+        options: fmt(num(p, "options")),
+        models: fmt(num(p, "models")),
+      };
+      return model
+        ? T("sys_config_snapshot", { ...vars, model })
+        : T("sys_config_snapshot_plain", vars);
+    }
     case "native_lost_fresh":
       return T("sys_native_lost_fresh", { err: str(p, "err") });
     case "err_rate_limit":

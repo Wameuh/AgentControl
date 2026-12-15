@@ -2579,3 +2579,98 @@ async fn set_session_parent_guards_and_cleanup() {
         assert_eq!(sessions["s-b"].meta_snapshot().display_parent, None);
     }
 }
+
+/// #523 : un commands_available/config_options hors budget (journal
+/// d'avant la forme compacte) est servi en sysline de dénombrement
+/// — la troncature générique détruirait la structure et le dernier
+/// recours était `event_omitted`.
+#[test]
+fn cap_event_catalog_snapshot() {
+    let dir = std::env::temp_dir().join(format!(
+        "ac-capsnap-{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    std::fs::create_dir_all(&dir).unwrap();
+    let budget = 32 * 1024;
+    let cmds = proto::Event {
+        seq: 8,
+        ts: "t".into(),
+        externalized: None,
+        kind: proto::EventKind::CommandsAvailable {
+            commands: vec![proto::CmdInfo::Full {
+                name: "/x".into(),
+                description: "d".repeat(200 * 1024),
+                hint: String::new(),
+            }],
+        },
+    };
+    let out = super::sessions::cap_event(&dir, cmds, budget);
+    match out.kind {
+        proto::EventKind::System {
+            code: Some(ref c),
+            params: Some(ref p),
+            ..
+        } => {
+            assert_eq!(c, "commands_snapshot");
+            assert_eq!(p["commands"], 1);
+        }
+        ref k => panic!("expected commands_snapshot sysline, got {k:?}"),
+    }
+    assert!(serde_json::to_string(&out).unwrap().len() <= budget);
+    let cfg = proto::Event {
+        seq: 9,
+        ts: "t".into(),
+        externalized: None,
+        kind: proto::EventKind::ConfigOptions {
+            options: vec![proto::ConfigOption {
+                id: "model".into(),
+                category: "model".into(),
+                current_value: "swe-2".into(),
+                options: vec![proto::ConfigOpt {
+                    value: "v".into(),
+                    description: "d".repeat(200 * 1024),
+                    ..Default::default()
+                }],
+                ..Default::default()
+            }],
+        },
+    };
+    let out = super::sessions::cap_event(&dir, cfg, budget);
+    match out.kind {
+        proto::EventKind::System {
+            code: Some(c),
+            params: Some(p),
+            ..
+        } => {
+            assert_eq!(c, "config_snapshot");
+            assert_eq!(p["model"], "swe-2");
+            assert_eq!(p["models"], 1);
+        }
+        ref k => panic!("expected config_snapshot sysline, got {k:?}"),
+    }
+    // currentValue agent-contrôlé géant : params.model est borné à la
+    // source et le pipeline revérifie le budget — jamais de frame
+    // hors cap via une sysline « compacte » (revue #588).
+    let huge = proto::Event {
+        seq: 10,
+        ts: "t".into(),
+        externalized: None,
+        kind: proto::EventKind::ConfigOptions {
+            options: vec![proto::ConfigOption {
+                id: "model".into(),
+                current_value: "m".repeat(500 * 1024),
+                ..Default::default()
+            }],
+        },
+    };
+    let out = super::sessions::cap_event(&dir, huge, budget);
+    assert!(
+        serde_json::to_string(&out).unwrap().len() <= budget,
+        "snapshot avec currentValue géant hors budget"
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}

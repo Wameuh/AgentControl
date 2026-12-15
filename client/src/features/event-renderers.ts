@@ -203,6 +203,10 @@ export class EventRenderer {
     /** Message agent rendu → le TTS y attache son bouton haut-parleur
      *  (no-op hors Android). */
     agentText: (_el: HTMLElement, _ev: AcEvent) => {},
+    /** Sysline catalogue #523 (commands_snapshot / config_snapshot)
+     *  reçue en live : le journal ne porte plus le payload — le
+     *  client re-sonde session_info pour picker modèle / commandes. */
+    catalogsChanged: () => {},
   };
 
   bind(d: Partial<typeof this.deps>) {
@@ -266,6 +270,22 @@ export class EventRenderer {
         TOOL_BOUNDARY_STATES.has(String(ev.state)))
     ) {
       this.noteToolBoundary(ev.seq);
+    }
+    // Snapshot de catalogue (#523) : le payload n'est plus dans
+    // l'event — session_info (catalogs fusionnés) fait foi.
+    // Détecté AVANT le repli sysline : ces codes sont foldables et
+    // sortent par renderSysFold sans passer par le switch. Hors `live`
+    // aussi (page initiale, queue de tail) : un snapshot journalisé
+    // entre le session_info d'ouverture et le subscribe ne sera pas
+    // rejoué — sa présence dans la page rendue signale justement une
+    // meta possiblement plus fraîche que celle déjà chargée. Exclus :
+    // le prepend scroll-up (inPrepend) — de l'historique ancien sans
+    // rapport avec l'état courant.
+    if (
+      app.current && ev.type === "system" && !this.inPrepend &&
+      (ev.code === "commands_snapshot" || ev.code === "config_snapshot")
+    ) {
+      this.deps.catalogsChanged();
     }
     // Sysline technique codée → run replié ; tout event visible
     // (hors types « silencieux » qui ne rendent qu'un nœud hidden)

@@ -16,8 +16,9 @@
 //! entre devises ; `used`/`size` de UsageUpdate est une jauge de
 //! contexte (point-in-time), pas une consommation → non agrégé.
 //! Le modèle est approximatif : dernière valeur d'option « model »
-//! vue dans le journal (config_options), sinon meta.model en graine
-//! — #447 affinera avec la timeline config dédiée.
+//! vue dans le journal (config_options historique, ou params.model
+//! de la sysline `config_snapshot` depuis #523), sinon meta.model
+//! en graine — #447 affinera avec la timeline config dédiée.
 
 use anyhow::{Context, Result};
 use proto::EventKind;
@@ -350,7 +351,7 @@ impl UsageStore {
                     });
                 }
             }
-            "status_changed" | "usage_update" | "config_options" => {
+            "status_changed" | "usage_update" | "config_options" | "system" => {
                 let Ok(ev) = serde_json::from_str::<proto::Event>(line) else {
                     return;
                 };
@@ -372,20 +373,23 @@ impl UsageStore {
                     }
                     EventKind::ConfigOptions { options } => {
                         if let Some(o) = options.iter().find(|o| o.id == "model") {
-                            let new = o.current_value.trim();
-                            if !new.is_empty() && st.cur_model.as_deref() != Some(new) {
-                                // Split de l'intervalle ouvert sur le
-                                // changement de modèle.
-                                if let Some(p) = st.pending.as_mut() {
-                                    Self::attribute_active(
-                                        sid, agent, &p.model, &p.state, p.flushed, f, g,
-                                    );
-                                    p.model = Some(new.to_string());
-                                    p.flushed = f;
-                                }
-                                st.cur_model = Some(new.to_string());
-                            }
+                            Self::note_model(sid, agent, st, f, g, o.current_value.trim());
                         }
+                    }
+                    // Depuis #523 le journal ne porte plus le catalogue
+                    // config_options en clair — la sysline compacte
+                    // `config_snapshot` garde le modèle courant dans
+                    // params.model pour cette même timeline.
+                    EventKind::System { code, params, .. }
+                        if code.as_deref() == Some("config_snapshot") =>
+                    {
+                        let new = params
+                            .as_ref()
+                            .and_then(|p| p.get("model"))
+                            .and_then(|v| v.as_str())
+                            .unwrap_or("")
+                            .trim();
+                        Self::note_model(sid, agent, st, f, g, new);
                     }
                     EventKind::UsageUpdate { cost, currency, .. } => {
                         if let (Some(amount), Some(cur)) = (cost.as_ref(), currency.as_deref()) {
@@ -461,6 +465,21 @@ impl UsageStore {
             }
             cur = next_boundary;
         }
+    }
+
+    /// Modèle courant rapporté par un event config — `config_options`
+    /// historique ou sysline `config_snapshot` (#523) : split de
+    /// l'intervalle ouvert sur le changement de modèle.
+    fn note_model(sid: &str, agent: &str, st: &mut ScanState, f: f64, g: &mut Inner, new: &str) {
+        if new.is_empty() || st.cur_model.as_deref() == Some(new) {
+            return;
+        }
+        if let Some(p) = st.pending.as_mut() {
+            Self::attribute_active(sid, agent, &p.model, &p.state, p.flushed, f, g);
+            p.model = Some(new.to_string());
+            p.flushed = f;
+        }
+        st.cur_model = Some(new.to_string());
     }
 
     /// Event ponctuel (message, coût) rattaché au jour de son ts et au

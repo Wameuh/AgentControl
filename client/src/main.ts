@@ -11,7 +11,7 @@ import "./mesh-bg.ts";
 import { invoke, listen, isWeb } from "./core/bridge";
 import { $, logUi, notify, copyText } from "./core/dom";
 import { app } from "./core/state";
-import { call, initRpc } from "./core/rpc";
+import { call, callBg, initRpc } from "./core/rpc";
 import { initModalGuard } from "./core/modal";
 import { connKeyOf, connLabel } from "./core/conn";
 import {
@@ -254,6 +254,10 @@ pins.bind({
 });
 // Steps n'a pas besoin de deps injectées — la capability gate vit dans
 // chat.updateHeader (btn-steps) et le sheet ⋮.
+// Debounce des re-sondes catalogue (#523) : commands_snapshot et
+// config_snapshot arrivent en rafale au spawn — une seule requête
+// session_info suffit pour les deux.
+let catalogsDebounce: ReturnType<typeof setTimeout> | undefined;
 renderer.bind({
   metaChanged: () => chat.updateHeader(),
   ctxChanged: () => {
@@ -263,6 +267,39 @@ renderer.bind({
   statusChanged: () => void sidebar.refresh(),
   openSession: (id) => void chat.open(id, false, "", true),
   agentText: (el, ev) => tts.attachMsg(el, ev),
+  // #523 — sysline catalogue live (commands_snapshot/config_snapshot) :
+  // le payload n'est plus poussé dans l'event, session_info (catalogs
+  // fusionnés via session_catalogs) fournit les listes fraîches.
+  catalogsChanged: () => {
+    clearTimeout(catalogsDebounce);
+    catalogsDebounce = setTimeout(() => {
+      const s = app.current;
+      if (!s) return;
+      const sid = s.id;
+      void callBg<{ meta: SessionMeta }>("session_info", {
+        session: sid,
+        conn: s.conn,
+      })
+        .then((info) => {
+          const cur = app.current;
+          if (!cur || cur.id !== sid) return;
+          // Un tableau vide peut être un catalogue élidé dont la
+          // fusion session_catalogs a échoué — ne pas écraser des
+          // listes précédemment valides par du vide (revue #588).
+          const keepOr = <T,>(v: T[] | undefined, cur_: T[]) =>
+            v && v.length ? v : cur_;
+          cur.available_commands = keepOr(info.meta.available_commands, cur.available_commands ?? []);
+          cur.config_options = keepOr(info.meta.config_options, cur.config_options ?? []);
+          cur.available_models = keepOr(info.meta.available_models, cur.available_models ?? []);
+          cur.available_modes = keepOr(info.meta.available_modes, cur.available_modes ?? []);
+          cur.advisor_models = keepOr(info.meta.advisor_models, cur.advisor_models ?? []);
+          cur.mode = info.meta.mode;
+          cur.model = info.meta.model;
+          chat.updateHeader();
+        })
+        .catch(() => {});
+    }, 400);
+  },
 });
 // Canaux d'alerte branchés sur le diff partagé (state-diff) — sons et
 // notifications OS restent indépendants mais voient les mêmes transitions.

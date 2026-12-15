@@ -1918,7 +1918,8 @@ pub enum ReqKind {
     /// StatusChanged — waiting_input exclu, l'agent y attend
     /// l'utilisateur),
     /// messages, sessions et coûts par devise — par agent puis par
-    /// modèle quand le journal le permet (config_options). Le démon
+    /// modèle quand le journal le permet (config_options historique,
+    /// params.model des syslines `config_snapshot` depuis #523). Le démon
     /// scanne les journaux de façon incrémentale et persiste les
     /// agrégats (`usage_stats.json`) : l'historique survit à la
     /// suppression des sessions et à la compaction des journaux.

@@ -444,6 +444,57 @@ fn norm_collapse(s: &str) -> String {
     s.split_whitespace().collect::<Vec<_>>().join(" ")
 }
 
+/// Forme compacte des snapshots d'état #523 : `commands_available` /
+/// `config_options` sont des catalogues NON BORNÉS (descriptions de
+/// skills, familles de modèles — ~30-100 Ko sur les agents très
+/// outillés) qui ne sont pas des messages. La vérité fraîche vit
+/// dans meta — `session_info`/`session_catalogs`, déjà consultés par
+/// le client à l'ouverture et re-sondés sur l'event live. Les
+/// journaliser en clair dupliquait le catalogue dans CHAQUE journal
+/// de session et faisaient sauter la borne de frame → `event_omitted`
+/// au boot. L'event devient une sysline de dénombrement ; `model`
+/// reste dans params pour la timeline de coûts (usage.rs).
+/// `cap_event` réutilise la même forme pour les journaux d'avant.
+pub(crate) fn catalog_snapshot(kind: &EventKind) -> Option<EventKind> {
+    match kind {
+        EventKind::CommandsAvailable { commands } => Some(EventKind::sys(
+            "commands_snapshot",
+            serde_json::json!({ "commands": commands.len() }),
+            format!("{} commands available", commands.len()),
+        )),
+        EventKind::ConfigOptions { options } => {
+            let model_opt = options
+                .iter()
+                .find(|o| o.id == "model" || o.category == "model");
+            let models = model_opt.map(|o| o.options.len()).unwrap_or(0);
+            // currentValue est agent-contrôlé comme le reste du
+            // catalogue — borné : la sysline doit rester petite même
+            // sur une valeur pathologique (revue #588).
+            let model: String = model_opt
+                .map(|o| o.current_value.trim())
+                .unwrap_or("")
+                .chars()
+                .take(256)
+                .collect();
+            Some(EventKind::sys(
+                "config_snapshot",
+                serde_json::json!({
+                    "options": options.len(),
+                    "models": models,
+                    "model": model,
+                }),
+                format!(
+                    "{} config options · {} model values · current {}",
+                    options.len(),
+                    models,
+                    model
+                ),
+            ))
+        }
+        _ => None,
+    }
+}
+
 /// Amorce l'ancre anti-doublon depuis la queue du journal à l'open :
 /// le bloc texte agent le plus récent fixe l'état, sauf si un message
 /// user/peer plus récent a déjà ouvert un nouveau tour. Un écho émis
@@ -849,6 +900,12 @@ impl Session {
     }
 
     fn emit_inner_no_flush(&self, kind: EventKind, live: bool) {
+        // Snapshots d'état non bornés → forme compacte (#523) : le
+        // journal ET le push portent la sysline de dénombrement, le
+        // client re-sonde les catalogues (session_info /
+        // session_catalogs) — même forme live/replay, jamais de frame
+        // hors budget.
+        let kind = catalog_snapshot(&kind).unwrap_or(kind);
         // Même anti-doublon que flush_text pour les textes émis en
         // direct (un update `plan` produit un AgentText).
         let dup = match &kind {

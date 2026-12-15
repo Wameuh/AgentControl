@@ -455,8 +455,9 @@ export function initModelBar(openFusion: () => void, metaChanged: () => void = (
   // ⟳ : probe jetable côté démon (spawn session/new dans un cwd scratch)
   // → cache du profil + meta des sessions du profil rafraîchis (listes
   // mode/modèle/config sans recréer la session — ex. nouveau modèle
-  // provider). session_info relit les listes ; l'event config_options
-  // poussé en parallèle mène au même rendu (idempotent).
+  // provider). session_info relit les listes ; la sysline
+  // config_snapshot (#523) poussée en parallèle mène au même rendu
+  // (idempotent — la re-sonde session_info est debouncée).
   ($("btn-caps-refresh") as HTMLButtonElement).onclick = async (e) => {
     const s = app.current;
     if (!s) return;

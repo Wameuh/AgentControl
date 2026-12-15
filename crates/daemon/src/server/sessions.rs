@@ -2699,6 +2699,17 @@ pub(super) fn cap_event(
     if serde_json::to_string(&ev).map(|s| s.len()).unwrap_or(0) <= budget {
         return ev;
     }
+    // Snapshots d'état non bornés (journaux d'avant #523 — le journal
+    // n'en écrit plus depuis) : la forme compacte de dénombrement
+    // remplace le payload — la troncature générique détruirait la
+    // structure sans garantie de tenir le plancher. Le pipeline
+    // continue ensuite : params.model est agent-contrôlé et borné à
+    // la source, mais un reliquat hors budget retombe sur le filet
+    // générique plutôt que de ressortir tel quel.
+    if let Some(k) = crate::session::catalog_snapshot(&ev.kind) {
+        ev.kind = k;
+        ev.externalized = None;
+    }
     externalize_event_diff(dir, &mut ev);
     // Le diff externalisé peut déjà suffire — ne pas externaliser un
     // second champ pour rien.
