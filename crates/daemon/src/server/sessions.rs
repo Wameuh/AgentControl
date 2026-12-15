@@ -933,19 +933,20 @@ impl Daemon {
                 return;
             }
         }
-        let text = match why {
-            RespawnWhy::DeadBackend => {
-                "agent backend exited — respawning the agent (context preserved)"
-            }
-            _ => {
-                "watchdog: turn still silent after auto-interrupt — respawning the agent (context preserved)"
-            }
+        // `cause` distingue la mort backend (#518) du silence de tour
+        // (#501) : le client a une clé i18n dédiée — sans elle la
+        // sysline afficherait la cause « toujours silencieux ».
+        let (text, params) = match why {
+            RespawnWhy::DeadBackend => (
+                "agent backend exited — respawning the agent (context preserved)",
+                serde_json::json!({ "cause": "dead_backend" }),
+            ),
+            _ => (
+                "watchdog: turn still silent after auto-interrupt — respawning the agent (context preserved)",
+                serde_json::json!({}),
+            ),
         };
-        s.emit(EventKind::sys(
-            "watchdog_respawn",
-            serde_json::json!({}),
-            text,
-        ));
+        s.emit(EventKind::sys("watchdog_respawn", params, text));
         warn!("[{sid}] watchdog: respawn ({why:?})");
         // Solde les RPC en vol et invalide la génération — le
         // on_agent_exit du vieux reader se tait, la retenue d'erreur
@@ -1301,10 +1302,6 @@ impl Daemon {
             Some(self.ensure_agent_slot(&meta.agent).await?)
         };
         let was_asleep = s.leave_asleep();
-        // Génération avant le spawn : un kill/rebind intervenu (clear,
-        // sleep, rebind) la change — la session ne doit alors PAS être
-        // rendormie sur échec, l'état appartient au nouveau cycle.
-        let gen0 = s.generation();
         let profile = self
             .agents
             .read()
@@ -1331,6 +1328,14 @@ impl Daemon {
         if s.agent_dead() {
             s.kill_for_respawn().await;
         }
+        // Génération avant le spawn : un kill/rebind intervenu (clear,
+        // sleep, rebind) la change — la session ne doit alors PAS être
+        // rendormie sur échec, l'état appartient au nouveau cycle.
+        // Capturée APRÈS le kill interne du zombie (#518 review) :
+        // kill_for_respawn pose supplant_mark à la nouvelle génération
+        // — une baseline antérieure le lirait comme un kill externe
+        // et empêcherait le retour à asleep sur échec de spawn.
+        let gen0 = s.generation();
         // Ré-affirmer le modèle demandé après session/load : le store
         // natif peut avoir persisté un autre modèle (défaut du compte,
         // changement hors démon) — sans push, le résumé tourne sur le

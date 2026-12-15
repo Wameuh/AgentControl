@@ -291,6 +291,62 @@ for line in sys.stdin:
     script
 }
 
+/// #518 : ordre réel de l'adaptateur acp-claude — la notice
+/// `agent_process_exited` part AVANT la réponse d'erreur du
+/// session/prompt (finish_dead solde les waiters après l'update),
+/// et le tour a produit une sortie partielle. Le prompt échoue
+/// « process not running » → kind `dead`.
+fn fake_agent_dead_backend(dir: &Path) -> PathBuf {
+    let script = dir.join("fake-agent-dead.py");
+    std::fs::write(
+        &script,
+        r#"import sys, json, time
+
+def ok(mid, result):
+    print(json.dumps({"jsonrpc": "2.0", "id": mid, "result": result}), flush=True)
+
+def err(mid, message):
+    print(json.dumps({"jsonrpc": "2.0", "id": mid,
+        "error": {"code": -32000, "message": message}}), flush=True)
+
+def update(sid, upd):
+    print(json.dumps({"jsonrpc": "2.0", "method": "session/update",
+        "params": {"sessionId": sid, "update": upd}}), flush=True)
+
+for line in sys.stdin:
+    line = line.strip()
+    if not line:
+        continue
+    msg = json.loads(line)
+    mid = msg.get("id")
+    method = msg.get("method")
+    params = msg.get("params") or {}
+    if mid is None:
+        continue
+    if method == "initialize":
+        ok(mid, {"protocolVersion": 1,
+                 "agentCapabilities": {"loadSession": True}})
+    elif method == "session/load":
+        ok(mid, {"sessionId": params.get("sessionId")})
+    elif method == "session/new":
+        ok(mid, {"sessionId": "new-native-1"})
+    elif method == "session/prompt":
+        sid = params.get("sessionId")
+        # Mort signalée PUIS sortie partielle PUIS erreur du prompt —
+        # l'ordre FIFO exact d'acp-claude (finish_dead émet l'update
+        # avant de solder les waiters).
+        update(sid, {"sessionUpdate": "agent_process_exited",
+                     "message": "claude process exited (exit status: 1)"})
+        update(sid, {"sessionUpdate": "agent_message_chunk",
+                     "content": {"type": "text", "text": "partial"}})
+        time.sleep(0.05)
+        err(mid, "claude process not running")
+"#,
+    )
+    .unwrap();
+    script
+}
+
 /// Variante de `fake_agent_prompt_err` : le SECOND session/prompt émet
 /// une sortie agent (agent_message_chunk) avant d'échouer — un retry
 /// productif qui meurt en plein tour (#516).
@@ -1526,6 +1582,70 @@ async fn error_series_resets_after_productive_retry() {
     assert_eq!(le2.count, 1, "productive retry must start a fresh series");
     assert_ne!(le2.at, at1);
 
+    s.kill().await;
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// #518 review : mort signalée en plein tour (notice FIFO avant
+/// l'erreur du prompt) avec sortie partielle (`produced` →
+/// clear_last_error). La session ne doit NI repasser à idle NI perdre
+/// last_error `dead` : la mort reste visible et éligible à la
+/// reprise (watchdog DeadBackend / orchestrateur), le prompt fautif
+/// est ré-enfilé pour le respawn, et la sysline n'est pas dupliquée
+/// par le second signal.
+#[tokio::test]
+async fn agent_process_exited_survives_prompt_error() {
+    let Some(py) = python() else {
+        eprintln!("python missing — test skipped");
+        return;
+    };
+    let (s, dir) = tmp_session("dead-backend", "native-dead");
+    let agent = fake_agent_dead_backend(&dir);
+    let cmd = vec![py, agent.display().to_string()];
+    let ok = s
+        .spawn_agent(
+            &cmd,
+            &Default::default(),
+            Some("native-dead".into()),
+            true,
+            json!([]),
+            None,
+            SpawnHints::default(),
+        )
+        .await
+        .unwrap();
+    assert!(ok && s.is_alive());
+    s.send_prompt("boom", false, false).await.unwrap();
+    // Tour soldé : notice + erreur « process not running » traitées.
+    for _ in 0..300 {
+        if s.agent_dead() && !s.is_alive() {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+    }
+    tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+    assert!(s.agent_dead(), "backend mort non marqué");
+    assert!(!s.is_alive(), "is_alive doit tomber sur backend mort");
+    let m = s.meta_snapshot();
+    assert_eq!(m.state, "error", "la mort ne doit pas finir en idle");
+    let le = m.last_error.expect("last_error dead attendu");
+    assert_eq!(le.kind, "dead");
+    assert_eq!(le.count, 1);
+    // Le prompt fautif est ré-enfilé (le respawn drainera) — une
+    // seule entrée, pas de doublon.
+    assert_eq!(s.queue_snapshot_flagged().0, vec!["boom".to_string()]);
+    // Pas de hold_error sur la voie dead : c'est le respawn watchdog
+    // (dead_respawn_req) qui répare, pas un timer de retry.
+    assert!(!s.error_held());
+    assert!(s.take_dead_respawn_request(), "demande de respawn attendue");
+    assert!(!s.take_dead_respawn_request());
+    // Sysline unique malgré les deux signaux (notice + échec de tour).
+    let raw = std::fs::read_to_string(dir.join("events.jsonl")).unwrap();
+    assert_eq!(
+        raw.matches("\"agent_process_exited\"").count(),
+        1,
+        "sysline dupliquée: {raw}"
+    );
     s.kill().await;
     let _ = std::fs::remove_dir_all(&dir);
 }

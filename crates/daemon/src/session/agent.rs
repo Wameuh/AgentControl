@@ -2229,8 +2229,10 @@ impl Session {
     ///   terminal) + sysline `agent_process_exited` : la mort
     ///   devient visible dans le journal et pour l'orchestrateur.
     ///
-    ///   Idempotent : seul le premier signal journalise et pose
-    ///   l'état — les suivantes ne font que lever les flags.
+    ///   Idempotent : seul le premier signal journalise la sysline ;
+    ///   `last_error`/`state` sont en revanche RÉAFFIRMÉS à chaque
+    ///   appel (la réponse d'erreur du prompt arrive après la notice
+    ///   et peut avoir effacé la trace entre-temps).
     pub(super) fn note_agent_dead(&self, msg: &str) {
         let first = !self.agent_dead.swap(true, Ordering::SeqCst);
         self.dead_respawn_req.store(true, Ordering::SeqCst);
@@ -2238,17 +2240,28 @@ impl Session {
         // (adaptateur mort → state dead, on_agent_exit porte le
         // récit) : les flags suffisent — pas de double sysline ni
         // de last_error « dead » par-dessus le crash constaté.
-        if self.meta_snapshot().state == "dead" || !first {
+        if self.meta_snapshot().state == "dead" {
             return;
         }
-        let count = {
-            let m = self.meta.lock().unwrap();
-            match &m.last_error {
-                Some(le) if le.kind == "dead" => le.count + 1,
-                _ => 1,
-            }
-        };
-        self.set_last_error("dead", msg, count, None);
+        // last_error `dead` : posée au premier signal et RÉTABLIE à
+        // chaque appel tant que le backend reste mort. L'adaptateur
+        // émet la notice AVANT de solder les waiters (FIFO) : la
+        // réponse d'erreur du prompt arrive ensuite, son
+        // clear_last_error(produced) et le re-départ « idle » de
+        // prompt_rpc ne doivent pas faire perdre la trace ni
+        // l'éligibilité orchestrateur (#518 review). Pas de
+        // doublon : si le kind est déjà `dead`, on ne retouche ni
+        // compte ni message.
+        let has_dead_err = self
+            .meta
+            .lock()
+            .unwrap()
+            .last_error
+            .as_ref()
+            .is_some_and(|le| le.kind == "dead");
+        if !has_dead_err {
+            self.set_last_error("dead", msg, 1, None);
+        }
         // « error » plutôt que « dead » : la session reste
         // relançable (respawn watchdog ou envoi utilisateur),
         // dead est réservé au kill volontaire.
@@ -2256,12 +2269,14 @@ impl Session {
         if !matches!(st.as_str(), "asleep" | "starting") && !self.is_spawning() {
             self.set_state("error");
         }
-        self.emit(EventKind::sys(
-            "agent_process_exited",
-            serde_json::json!({ "msg": msg }),
-            format!("agent backend exited — respawn scheduled ({msg})"),
-        ));
-        info!("[{}] agent backend dead: {msg}", self.meta_snapshot().id);
+        if first {
+            self.emit(EventKind::sys(
+                "agent_process_exited",
+                serde_json::json!({ "msg": msg }),
+                format!("agent backend exited — respawn scheduled ({msg})"),
+            ));
+            info!("[{}] agent backend dead: {msg}", self.meta_snapshot().id);
+        }
     }
 
     /// Génération courante des spawns — comparée avant/après une

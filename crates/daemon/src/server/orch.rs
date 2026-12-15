@@ -2777,7 +2777,8 @@ impl Daemon {
     }
 
     /// Surveillance d'un worker « error » sans retry programmé et de
-    /// kind éligible (`rate_limit`/`other` — quota/auth/model relèvent
+    /// kind éligible (`rate_limit`/`other`/`dead` — quota/auth/model
+    /// relèvent
     /// de l'humain ou du failover, cf. err_recover_kind_eligible) :
     /// au-delà d'ERROR_STALE_S dans l'état, resume — le kill+respawn
     /// sur le MÊME contexte natif que la reprise manuelle (transcript et file
@@ -2809,7 +2810,7 @@ impl Daemon {
         // Âge dans l'état error : state_since (epoch s, posé par
         // set_state et persisté dans meta.json).
         let age = w.state_since.map(|t| now - t as f64).unwrap_or(0.0);
-        // Kind-aware : seuls rate_limit/other relèvent d'une reprise
+        // Kind-aware : seuls rate_limit/other/dead relèvent d'une reprise
         // automatique — quota/auth/model attendent l'humain ou le
         // failover profil, un respawn sur le même profil ne changerait
         // rien (politique documentée dans err_recover_kind_eligible).

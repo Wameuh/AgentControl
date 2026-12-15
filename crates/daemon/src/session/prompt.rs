@@ -1712,13 +1712,16 @@ impl Session {
                     // encore côté agent — l'état reste visible jusqu'au
                     // signal de fin (la retenue garde les envois en file).
                     self.set_state("compacting");
-                } else if !binding_dead && !self.error_held() {
+                } else if !binding_dead && !self.error_held() && !self.agent_dead() {
                     // Pas de re-départ idle : le kill ci-dessous va
                     // poser dead via on_agent_exit — un « idle »
                     // posé ici le recouvrirait selon l'ordre. Même
                     // garde pour la retenue d'erreur : un steer en vol
                     // qui finit après hold_error ne doit pas redescendre
-                    // l'état « error » à « idle ».
+                    // l'état « error » à « idle ». Backend mort
+                    // (agent_dead, #518) : la notice a posé « error »
+                    // — un « idle » laisserait la session affichée
+                    // saine alors que plus rien ne peut être livré.
                     self.set_state("idle");
                 }
                 // Dernier prompt en vol terminé — point sûr pour un

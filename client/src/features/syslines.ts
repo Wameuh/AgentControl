@@ -107,7 +107,16 @@ export function sysLineText(ev: AcEvent): string {
     case "watchdog_stuck":
       return T("sys_watchdog_stuck", { d: fmtDur(num(p, "secs")) });
     case "watchdog_respawn":
-      return T("sys_watchdog_respawn");
+      // #518 : cause=dead_backend = mort du backend agent (pas un
+      // silence de tour) — texte dédié, la cause « toujours
+      // silencieux » serait fausse.
+      return str(p, "cause") === "dead_backend"
+        ? T("sys_watchdog_respawn_dead")
+        : T("sys_watchdog_respawn");
+    case "agent_process_exited":
+      return T("sys_agent_process_exited", { msg: str(p, "msg") });
+    case "agent_respawn_gave_up":
+      return T("sys_agent_respawn_gave_up", { n: fmt(num(p, "attempts")) });
     case "compact_agent": {
       const k = COMPACT_OUTCOME[str(p, "outcome")] ?? "sys_compact_agent_done";
       return T(k);
@@ -344,6 +353,11 @@ const NOTABLE = new Set([
   "watchdog_escalate",
   "watchdog_stuck",
   "watchdog_respawn",
+  // Mort du backend agent (#518) : visible + actionnable —
+  // c'est le signal qui explique un « error » qui n'est
+  // pas une panne provider.
+  "agent_process_exited",
+  "agent_respawn_gave_up",
 ]);
 
 /** Vrai si l'event est une sysline technique à replier dans le run. */
