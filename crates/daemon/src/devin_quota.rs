@@ -73,7 +73,10 @@ fn load_credentials() -> Option<Credentials> {
     let v: toml::Value = text.parse().ok()?;
     let get = |k: &str| v.get(k).and_then(|x| x.as_str()).map(String::from);
     Some(Credentials {
-        api_server_url: get("api_server_url")?,
+        // Même repli que les autres lecteurs du fichier : les
+        // credentials anciens peuvent ne pas porter api_server_url.
+        api_server_url: get("api_server_url")
+            .unwrap_or_else(|| "https://server.codeium.com".to_string()),
         api_key: get("windsurf_api_key")?,
     })
 }
@@ -370,9 +373,7 @@ fn status_to_rate_limit(resp: &Value) -> Option<RateLimitInfo> {
         // règle proto3 « absent + reset = saturé » synthétiserait une
         // weekly rejected à 100 % fantôme. On réinterprète la valeur
         // daily comme weekly, avec le reset weekly.
-        if hidden("hide_daily_quota")
-            && field(ps, "weekly_quota_remaining_percent").is_none()
-        {
+        if hidden("hide_daily_quota") && field(ps, "weekly_quota_remaining_percent").is_none() {
             if let Some(w) = quota_window(
                 "weekly",
                 ps,
@@ -481,12 +482,11 @@ fn status_to_rate_limit(resp: &Value) -> Option<RateLimitInfo> {
     let blocked = windows
         .iter()
         .any(|w| matches!(w.status.as_str(), "rejected" | "limited"));
-    let (is_using_overage, overage_status) =
-        if blocked && overage_balance.is_some_and(|b| b > 0) {
-            (Some(true), Some("allowed".to_string()))
-        } else {
-            (None, None)
-        };
+    let (is_using_overage, overage_status) = if blocked && overage_balance.is_some_and(|b| b > 0) {
+        (Some(true), Some("allowed".to_string()))
+    } else {
+        (None, None)
+    };
 
     Some(RateLimitInfo {
         status: String::new(),
