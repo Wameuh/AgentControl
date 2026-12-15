@@ -1118,7 +1118,9 @@ export class ChatView {
         rl.is_using_overage ? t("rl_overage") : "",
         rl.overage_balance_micros != null
           ? t("rl_overage_balance", {
-              amt: `$${(rl.overage_balance_micros / 1e6).toFixed(2)}`,
+              amt: `${rl.overage_balance_micros < 0 ? "-" : ""}$${(
+                Math.abs(rl.overage_balance_micros) / 1e6
+              ).toFixed(2)}`,
             })
           : "",
         ...lines,

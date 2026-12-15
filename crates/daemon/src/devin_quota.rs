@@ -79,10 +79,20 @@ fn load_credentials() -> Option<Credentials> {
 /// spawn_blocking. La clé part en header `X-Api-Key` ET dans
 /// `metadata.api_key` (les deux canaux sont attendus par le serveur).
 fn fetch_user_status(creds: &Credentials) -> Result<Value, String> {
-    let url = format!(
-        "{}/exa.seat_management_pb.SeatManagementService/GetUserStatus",
-        creds.api_server_url.trim_end_matches('/')
-    );
+    let base = creds.api_server_url.trim_end_matches('/');
+    // La clé transite en header `X-Api-Key` ET dans le corps : HTTPS
+    // exigé, userinfo refusé, redirects désactivés — un redirect ne
+    // doit jamais rejouer la clé vers un autre hôte.
+    let authority = base
+        .strip_prefix("https://")
+        .ok_or("api_server_url must be https")?
+        .split('/')
+        .next()
+        .unwrap_or("");
+    if authority.contains('@') {
+        return Err("api_server_url must not carry userinfo".into());
+    }
+    let url = format!("{base}/exa.seat_management_pb.SeatManagementService/GetUserStatus");
     let body = serde_json::json!({
         "metadata": {
             "api_key": creds.api_key,
@@ -92,7 +102,9 @@ fn fetch_user_status(creds: &Credentials) -> Result<Value, String> {
             "extension_version": env!("CARGO_PKG_VERSION"),
         }
     });
-    let resp = ureq::post(&url)
+    let agent = ureq::AgentBuilder::new().redirects(0).build();
+    let resp = agent
+        .post(&url)
         .timeout(HTTP_TIMEOUT)
         .set("Content-Type", "application/json")
         .set("Connect-Protocol-Version", "1")
@@ -210,6 +222,14 @@ fn uint(v: &Value) -> Option<u64> {
         .or_else(|| v.as_i64().and_then(|i| u64::try_from(i).ok()))
 }
 
+/// Entier signé (string int64 proto3-JSON acceptée) — soldes
+/// overage négatifs possibles.
+fn int(v: &Value) -> Option<i64> {
+    v.as_i64()
+        .or_else(|| v.as_str().and_then(|s| s.trim().parse::<i64>().ok()))
+        .or_else(|| v.as_u64().and_then(|u| i64::try_from(u).ok()))
+}
+
 /// Epoch secondes : int unix direct ou string.
 fn epoch(v: &Value) -> Option<u64> {
     uint(v)
@@ -236,13 +256,22 @@ fn window_status(utilization: f64, exhausted: bool) -> &'static str {
 }
 
 fn quota_window(name: &str, ps: &Value, rem_key: &str, reset_key: &str) -> Option<RateLimitWindow> {
-    let remaining = field(ps, rem_key).and_then(num)?;
+    let reset = field(ps, reset_key).and_then(epoch);
+    let remaining = match field(ps, rem_key).and_then(num) {
+        Some(r) => r,
+        // proto3-JSON omet les scalaires à valeur par défaut : un
+        // pourcentage absent AVEC un reset présent = 0 restant
+        // (fenêtre saturée), pas une fenêtre inexistante — sinon la
+        // saturation disparaîtrait du payload au lieu d'être rejetée.
+        None if reset.is_some() => 0.0,
+        None => return None,
+    };
     let utilization = ((100.0 - remaining) / 100.0).clamp(0.0, 1.0);
     Some(RateLimitWindow {
         name: name.to_string(),
         status: window_status(utilization, remaining <= 0.0).to_string(),
         utilization,
-        resets_at: field(ps, reset_key).and_then(epoch),
+        resets_at: reset,
     })
 }
 
@@ -252,10 +281,19 @@ fn credits_window(
     used_key: &str,
     avail_key: &str,
 ) -> Option<RateLimitWindow> {
-    let used = field(ps, used_key).and_then(num)?;
-    let avail = field(ps, avail_key).and_then(num)?;
-    // -1 = illimité chez le provider : pas de fenêtre à afficher.
-    if avail <= 0.0 || used < 0.0 {
+    // proto3-JSON omet les scalaires à valeur par défaut : dans une
+    // stratégie crédits connue, un champ absent = 0 (used=0, avail=0)
+    // — la fenêtre n'existe que si l'un des deux est rapporté.
+    let used_v = field(ps, used_key);
+    let avail_v = field(ps, avail_key);
+    if used_v.is_none() && avail_v.is_none() {
+        return None;
+    }
+    let used = used_v.and_then(num).unwrap_or(0.0);
+    let avail = avail_v.and_then(num).unwrap_or(0.0);
+    // Négatif = illimité chez le provider (-1 documenté) : pas de
+    // fenêtre. available == 0 avec du utilisé = épuisé → 100 %.
+    if avail < 0.0 || used < 0.0 {
         return None;
     }
     let total = used + avail;
@@ -295,35 +333,47 @@ fn acu_window(ps: &Value) -> Option<RateLimitWindow> {
 fn status_to_rate_limit(resp: &Value) -> Option<RateLimitInfo> {
     let user = field(resp, "user_status")?;
     let ps = field(user, "plan_status")?;
-    let strategy = field(ps, "plan_info")
+    let plan_info = field(ps, "plan_info");
+    let strategy = plan_info
         .and_then(|pi| field(pi, "billing_strategy"))
         .and_then(Value::as_str)
         .unwrap_or("")
         .to_uppercase();
+    // planInfo.hideDailyQuota/hideWeeklyQuota : le provider masque la
+    // fenêtre dans son client officiel — on ne l'expose pas non plus
+    // (les champs quota peuvent rester présents dans le payload).
+    let hidden = |key: &str| {
+        plan_info
+            .and_then(|pi| field(pi, key))
+            .and_then(Value::as_bool)
+            == Some(true)
+    };
 
     let mut windows = Vec::new();
-    if strategy.contains("ACU") {
-        if let Some(w) = acu_window(ps) {
-            windows.push(w);
-        }
-    } else if strategy.contains("QUOTA") {
-        for (name, rem, reset) in [
+    let push_quota = |windows: &mut Vec<RateLimitWindow>| {
+        for (name, rem, reset, hide) in [
             (
                 "daily",
                 "daily_quota_remaining_percent",
                 "daily_quota_reset_at_unix",
+                "hide_daily_quota",
             ),
             (
                 "weekly",
                 "weekly_quota_remaining_percent",
                 "weekly_quota_reset_at_unix",
+                "hide_weekly_quota",
             ),
         ] {
+            if hidden(hide) {
+                continue;
+            }
             if let Some(w) = quota_window(name, ps, rem, reset) {
                 windows.push(w);
             }
         }
-    } else if strategy.contains("CREDIT") {
+    };
+    let push_credits = |windows: &mut Vec<RateLimitWindow>| {
         for (name, used, avail) in [
             (
                 "prompt_credits",
@@ -340,45 +390,25 @@ fn status_to_rate_limit(resp: &Value) -> Option<RateLimitInfo> {
                 windows.push(w);
             }
         }
+    };
+
+    if strategy.contains("ACU") {
+        if let Some(w) = acu_window(ps) {
+            windows.push(w);
+        }
+    } else if strategy.contains("QUOTA") {
+        push_quota(&mut windows);
+    } else if strategy.contains("CREDIT") {
+        push_credits(&mut windows);
     } else {
         // billingStrategy absent/inconnu : inférence sur les champs
         // présents — la hiérarchie la plus spécifique d'abord.
         if let Some(w) = acu_window(ps) {
             windows.push(w);
         } else {
-            for (name, rem, reset) in [
-                (
-                    "daily",
-                    "daily_quota_remaining_percent",
-                    "daily_quota_reset_at_unix",
-                ),
-                (
-                    "weekly",
-                    "weekly_quota_remaining_percent",
-                    "weekly_quota_reset_at_unix",
-                ),
-            ] {
-                if let Some(w) = quota_window(name, ps, rem, reset) {
-                    windows.push(w);
-                }
-            }
+            push_quota(&mut windows);
             if windows.is_empty() {
-                for (name, used, avail) in [
-                    (
-                        "prompt_credits",
-                        "used_prompt_credits",
-                        "available_prompt_credits",
-                    ),
-                    (
-                        "flex_credits",
-                        "used_flex_credits",
-                        "available_flex_credits",
-                    ),
-                ] {
-                    if let Some(w) = credits_window(name, ps, used, avail) {
-                        windows.push(w);
-                    }
-                }
+                push_credits(&mut windows);
             }
         }
     }
@@ -386,17 +416,27 @@ fn status_to_rate_limit(resp: &Value) -> Option<RateLimitInfo> {
         return None;
     }
 
-    // Prochain reset affiché en infobulle : le plus proche dans le
-    // futur parmi les fenêtres (jamais un min global passé).
+    // resets_at top-level = celui de la fenêtre BLOQUANTE (même
+    // priorité que ratelimit.rs : limited d'abord, puis plus forte
+    // utilisation) — jamais le min global : un reset daily proche ne
+    // doit pas faire croire que la weekly épuisée revient tôt.
     let now = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map(|d| d.as_secs())
         .unwrap_or(0);
+    let limited = |w: &RateLimitWindow| matches!(w.status.as_str(), "rejected" | "limited");
     let resets_at = windows
         .iter()
-        .filter_map(|w| w.resets_at)
-        .filter(|&t| t > now)
-        .min();
+        .filter(|w| w.resets_at.is_some())
+        .max_by(|a, b| {
+            limited(a).cmp(&limited(b)).then_with(|| {
+                a.utilization
+                    .partial_cmp(&b.utilization)
+                    .unwrap_or(std::cmp::Ordering::Equal)
+            })
+        })
+        .and_then(|w| w.resets_at)
+        .filter(|&t| t > now);
 
     Some(RateLimitInfo {
         status: String::new(),
@@ -406,7 +446,7 @@ fn status_to_rate_limit(resp: &Value) -> Option<RateLimitInfo> {
         is_using_overage: None,
         overage_status: None,
         overage_disabled_reason: None,
-        overage_balance_micros: field(ps, "overage_balance_micros").and_then(uint),
+        overage_balance_micros: field(ps, "overage_balance_micros").and_then(int),
     })
 }
 
@@ -444,8 +484,74 @@ mod tests {
         assert!((weekly.utilization - 0.85).abs() < 1e-9);
         assert_eq!(weekly.status, "allowed_warning"); // 15 % restant ≥ 80 % utilisé
         assert_eq!(info.overage_balance_micros, Some(272_122_972));
-        // resets_at = plus proche reset futur (daily < weekly).
+        // resets_at = fenêtre la plus contraignante (weekly, 85 %
+        // utilisé) — pas le min global des resets.
+        assert_eq!(info.resets_at, Some(4_000_086_400));
+    }
+
+    /// proto3-JSON omet les scalaires à 0 : pourcentage absent + reset
+    /// présent = fenêtre saturée (rejected), pas fenêtre inexistante.
+    #[test]
+    fn quota_omitted_percent_with_reset_is_saturated() {
+        let resp = json!({
+            "userStatus": {
+                "planStatus": {
+                    "planInfo": { "billingStrategy": "BILLING_STRATEGY_QUOTA" },
+                    "dailyQuotaResetAtUnix": "4000000000",
+                    "weeklyQuotaRemainingPercent": 50,
+                    "weeklyQuotaResetAtUnix": "4000086400"
+                }
+            }
+        });
+        let info = status_to_rate_limit(&resp).unwrap();
+        assert_eq!(info.windows.len(), 2);
+        let daily = &info.windows[0];
+        assert_eq!(daily.name, "daily");
+        assert_eq!(daily.utilization, 1.0);
+        assert_eq!(daily.status, "rejected");
+        assert_eq!(daily.resets_at, Some(4_000_000_000));
+        // La fenêtre bloquante (daily rejected) donne le resets_at.
         assert_eq!(info.resets_at, Some(4_000_000_000));
+    }
+
+    /// planInfo.hide*Quota : fenêtres masquées par le provider — les
+    /// champs peuvent rester dans le payload, on ne les expose pas.
+    #[test]
+    fn quota_hidden_windows_are_filtered() {
+        let resp = json!({
+            "userStatus": {
+                "planStatus": {
+                    "planInfo": {
+                        "billingStrategy": "BILLING_STRATEGY_QUOTA",
+                        "hideDailyQuota": true
+                    },
+                    "dailyQuotaRemainingPercent": 10,
+                    "dailyQuotaResetAtUnix": "4000000000",
+                    "weeklyQuotaRemainingPercent": 60,
+                    "weeklyQuotaResetAtUnix": "4000086400"
+                }
+            }
+        });
+        let info = status_to_rate_limit(&resp).unwrap();
+        assert_eq!(info.windows.len(), 1);
+        assert_eq!(info.windows[0].name, "weekly");
+        assert_eq!(info.resets_at, Some(4_000_086_400));
+    }
+
+    /// Solde overage négatif (montant dû) — i64, pas u64.
+    #[test]
+    fn negative_overage_balance_is_kept() {
+        let resp = json!({
+            "userStatus": {
+                "planStatus": {
+                    "planInfo": { "billingStrategy": "BILLING_STRATEGY_QUOTA" },
+                    "dailyQuotaRemainingPercent": 100,
+                    "overageBalanceMicros": "-5000000"
+                }
+            }
+        });
+        let info = status_to_rate_limit(&resp).unwrap();
+        assert_eq!(info.overage_balance_micros, Some(-5_000_000));
     }
 
     #[test]
@@ -456,8 +562,8 @@ mod tests {
                     "plan_info": { "billing_strategy": "BILLING_STRATEGY_QUOTA" },
                     "daily_quota_remaining_percent": 0,
                     "weekly_quota_remaining_percent": 40,
-                    "daily_quota_reset_at_unix": 1_800_000_000u64,
-                    "weekly_quota_reset_at_unix": 1_800_100_000u64
+                    "daily_quota_reset_at_unix": 4_000_000_000u64,
+                    "weekly_quota_reset_at_unix": 4_000_086_400u64
                 }
             }
         });
@@ -465,6 +571,28 @@ mod tests {
         assert_eq!(info.windows[0].status, "rejected");
         assert_eq!(info.windows[0].utilization, 1.0);
         assert_eq!(info.windows[1].status, "allowed");
+        // Fenêtre bloquante = daily rejected → son reset, pas weekly.
+        assert_eq!(info.resets_at, Some(4_000_000_000));
+    }
+
+    /// available == 0 (explicite ou omis par proto3) avec du utilisé =
+    /// crédits épuisés → fenêtre à 100 %, pas fenêtre absente.
+    #[test]
+    fn credits_exhausted_shows_full_window() {
+        let resp = json!({
+            "userStatus": {
+                "planStatus": {
+                    "planInfo": { "billingStrategy": "BILLING_STRATEGY_CREDITS" },
+                    "usedPromptCredits": 30,
+                    "availablePromptCredits": 0
+                }
+            }
+        });
+        let info = status_to_rate_limit(&resp).unwrap();
+        assert_eq!(info.windows.len(), 1);
+        assert_eq!(info.windows[0].name, "prompt_credits");
+        assert_eq!(info.windows[0].utilization, 1.0);
+        assert_eq!(info.windows[0].status, "rejected");
     }
 
     #[test]

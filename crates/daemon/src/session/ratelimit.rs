@@ -119,6 +119,12 @@ fn signature(info: &RateLimitInfo) -> String {
         info.is_using_overage
             .map(|b| b.to_string())
             .unwrap_or_default(),
+        // Solde overage bucketé au centime : un mouvement de balance
+        // seul émet bien un event (client déjà ouvert) sans spammer à
+        // chaque micro-variation.
+        info.overage_balance_micros
+            .map(|m| (m / 10_000).to_string())
+            .unwrap_or_default(),
     ];
     let mut wins: Vec<String> = info
         .windows
