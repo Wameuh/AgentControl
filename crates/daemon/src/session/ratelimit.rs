@@ -167,7 +167,7 @@ impl Session {
     /// reste frais même entre deux events émis) et ne journalise
     /// l'event `rate_limit` que si la signature significative a changé.
     /// Les transitions ok ↔ limited laissent en outre une sysline.
-    pub(super) fn note_rate_limit(&self, info: RateLimitInfo) {
+    pub(crate) fn note_rate_limit(&self, info: RateLimitInfo) {
         let prev_class = {
             let mut cur = self.rate_limit.lock().unwrap();
             let prev = cur.as_ref().map(snapshot_class).unwrap_or(Class::Ok);

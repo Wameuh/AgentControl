@@ -1116,6 +1116,11 @@ export class ChatView {
         rl.status ? `status: ${rl.status}` : "",
         rl.rate_limit_type ? `window: ${rl.rate_limit_type}` : "",
         rl.is_using_overage ? t("rl_overage") : "",
+        rl.overage_balance_micros != null
+          ? t("rl_overage_balance", {
+              amt: `$${(rl.overage_balance_micros / 1e6).toFixed(2)}`,
+            })
+          : "",
         ...lines,
       ]
         .filter(Boolean)
