@@ -406,11 +406,24 @@ use crate::prs::PrRegistry;
 use crate::session::Session;
 
 /// Horodatage du dernier event d'une session (ISO-8601, "" si journal vide).
+/// Les events `rate_limit` ne comptent PAS : ce sont des sondes d'état
+/// (quota du flux agent, quota de compte devin #519) sans activité de
+/// session — les laisser dater « la dernière activité » aplatirait le
+/// tri LRU et la fraîcheur sidebar de toutes les sessions d'un compte.
 fn last_event_ts(s: &Arc<Session>) -> String {
+    // Scan borné vers l'arrière : un journal ne contient jamais que
+    // des rate_limit en queue sans activité réelle derrière — « »
+    // (jamais actif) est alors la réponse correcte pour le tri.
+    const SCAN: usize = 64;
     s.journal
-        .read_page(&s.dir, None, 1)
+        .read_page(&s.dir, None, SCAN)
         .ok()
-        .and_then(|p| p.last().map(|e| e.ts.clone()))
+        .and_then(|p| {
+            p.iter()
+                .rev()
+                .find(|e| !matches!(e.kind, proto::EventKind::RateLimit { .. }))
+                .map(|e| e.ts.clone())
+        })
         .unwrap_or_default()
 }
 

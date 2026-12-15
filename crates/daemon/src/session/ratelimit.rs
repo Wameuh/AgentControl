@@ -174,6 +174,24 @@ impl Session {
     /// l'event `rate_limit` que si la signature significative a changé.
     /// Les transitions ok ↔ limited laissent en outre une sysline.
     pub(crate) fn note_rate_limit(&self, info: RateLimitInfo) {
+        self.note_rate_limit_inner(info, true);
+    }
+
+    /// Snapshot d'une sonde EXTERNE au flux agent (quota du compte
+    /// devin, #519) : l'état est toujours stocké pour session_info,
+    /// mais l'event n'est journalisé/poussé que si l'agent de la
+    /// session tourne. Un quota de COMPTE n'est pas une activité de
+    /// la session : pour une session endormie, chaque event
+    /// journalisé réécrirait events.jsonl (mtime → purge
+    /// d'inactivité) et daterait last_event_ts (tri LRU) sans que la
+    /// session ait rien fait. La signature n'est pas figée non plus :
+    /// au réveil, le prochain poll réémet si l'état a bougé pendant
+    /// le sommeil — et session_info porte déjà le snapshot frais.
+    pub(crate) fn note_rate_limit_polled(&self, info: RateLimitInfo) {
+        self.note_rate_limit_inner(info, self.is_alive());
+    }
+
+    fn note_rate_limit_inner(&self, info: RateLimitInfo, journal_event: bool) {
         let prev_class = {
             let mut cur = self.rate_limit.lock().unwrap();
             let prev = cur.as_ref().map(snapshot_class).unwrap_or(Class::Ok);
@@ -184,6 +202,9 @@ impl Session {
         {
             let mut last = self.rate_limit_sig.lock().unwrap();
             if last.as_deref() == Some(sig.as_str()) {
+                return;
+            }
+            if !journal_event {
                 return;
             }
             *last = Some(sig);

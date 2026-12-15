@@ -9,9 +9,11 @@
 //!
 //! Un SEUL compte devin pour toutes les sessions → un poller global
 //! mutualisé : une requête par intervalle, résultat distribué à chaque
-//! session devin via `note_rate_limit` (la dedupe par signature de
-//! ratelimit.rs absorbe les snapshots identiques — pas d'event
-//! `rate_limit` spam, session_info reste frais). Credentials lus dans
+//! session devin via `note_rate_limit_polled` — snapshot toujours
+//! stocké (session_info frais) mais event journalisé seulement pour
+//! les sessions dont l'agent tourne : un quota de compte n'est pas
+//! une activité de session (purge/LRU), et la dedupe par signature
+//! de ratelimit.rs absorbe les snapshots identiques. Credentials lus dans
 //! `credentials.toml` du CLI devin à chaque poll (re-login pris en
 //! compte sans restart) ; la clé ne transite que dans les headers /
 //! le corps de la requête — jamais en log ni en event.
@@ -173,7 +175,7 @@ pub fn spawn(d: Arc<Daemon>) {
                 Poll::Updated(info) => {
                     last_err = None;
                     for s in &devins {
-                        s.note_rate_limit(info.clone());
+                        s.note_rate_limit_polled(info.clone());
                     }
                 }
                 Poll::Unavailable => {}
@@ -351,6 +353,27 @@ fn status_to_rate_limit(resp: &Value) -> Option<RateLimitInfo> {
 
     let mut windows = Vec::new();
     let push_quota = |windows: &mut Vec<RateLimitWindow>| {
+        // Plan « fenêtre hebdo seule » (ex. Max) : hideDailyQuota
+        // masque la fenêtre daily et dailyQuotaRemainingPercent
+        // porte alors en fait la part de la fenêtre weekly visible —
+        // weeklyQuotaRemainingPercent est absent du payload alors que
+        // weeklyQuotaResetAtUnix reste présent. Sans ce repli, la
+        // règle proto3 « absent + reset = saturé » synthétiserait une
+        // weekly rejected à 100 % fantôme. On réinterprète la valeur
+        // daily comme weekly, avec le reset weekly.
+        if hidden("hide_daily_quota")
+            && field(ps, "weekly_quota_remaining_percent").is_none()
+        {
+            if let Some(w) = quota_window(
+                "weekly",
+                ps,
+                "daily_quota_remaining_percent",
+                "weekly_quota_reset_at_unix",
+            ) {
+                windows.push(w);
+            }
+            return;
+        }
         for (name, rem, reset, hide) in [
             (
                 "daily",
@@ -438,15 +461,33 @@ fn status_to_rate_limit(resp: &Value) -> Option<RateLimitInfo> {
         .and_then(|w| w.resets_at)
         .filter(|&t| t > now);
 
+    // Fenêtre saturée MAIS solde overage prépayé positif : les
+    // requêtes suivantes sont servies par l'extra usage — le modèle
+    // sait déjà qu'un rejected couvert par l'overage n'est pas un
+    // blocage franc (snapshot_class dans ratelimit.rs, même règle
+    // côté client). Sans cette synthèse la pastille passerait
+    // severe « rate_limited » alors que le compte continue à
+    // fonctionner sur ses crédits prépayés.
+    let overage_balance = field(ps, "overage_balance_micros").and_then(int);
+    let blocked = windows
+        .iter()
+        .any(|w| matches!(w.status.as_str(), "rejected" | "limited"));
+    let (is_using_overage, overage_status) =
+        if blocked && overage_balance.is_some_and(|b| b > 0) {
+            (Some(true), Some("allowed".to_string()))
+        } else {
+            (None, None)
+        };
+
     Some(RateLimitInfo {
         status: String::new(),
         rate_limit_type: None,
         resets_at,
         windows,
-        is_using_overage: None,
-        overage_status: None,
+        is_using_overage,
+        overage_status,
         overage_disabled_reason: None,
-        overage_balance_micros: field(ps, "overage_balance_micros").and_then(int),
+        overage_balance_micros: overage_balance,
     })
 }
 
@@ -666,5 +707,124 @@ mod tests {
         assert_eq!(info.windows[0].name, "weekly");
         assert_eq!(info.windows[0].resets_at, None);
         assert_eq!(info.resets_at, None);
+    }
+
+    /// Plan Max (`hideDailyQuota`, pas de daily côté UX) : le champ
+    /// dailyQuotaRemainingPercent porte la part de la fenêtre weekly
+    /// visible et weeklyQuotaRemainingPercent est ABSENT — avec
+    /// weeklyQuotaResetAtUnix présent. La valeur daily doit être
+    /// réinterprétée comme weekly, pas synthétiser une weekly
+    /// saturée fantôme via la règle proto3 « absent + reset ».
+    #[test]
+    fn quota_hidden_daily_reinterprets_value_as_weekly() {
+        let resp = json!({
+            "userStatus": {
+                "planStatus": {
+                    "planInfo": {
+                        "billingStrategy": "BILLING_STRATEGY_QUOTA",
+                        "hideDailyQuota": true
+                    },
+                    "dailyQuotaRemainingPercent": 37,
+                    "dailyQuotaResetAtUnix": "4000000000",
+                    "weeklyQuotaResetAtUnix": "4000086400"
+                }
+            }
+        });
+        let info = status_to_rate_limit(&resp).unwrap();
+        assert_eq!(info.windows.len(), 1);
+        let w = &info.windows[0];
+        assert_eq!(w.name, "weekly");
+        assert!((w.utilization - 0.63).abs() < 1e-9);
+        assert_eq!(w.status, "allowed"); // 63 % utilisé < seuil warn 80 %
+        assert_eq!(w.resets_at, Some(4_000_086_400));
+        assert_eq!(info.resets_at, Some(4_000_086_400));
+    }
+
+    /// Même shape Max avec la valeur reportée à 0 : weekly réellement
+    /// saturée → rejected, pas de fantôme.
+    #[test]
+    fn quota_hidden_daily_zero_remaining_is_rejected() {
+        let resp = json!({
+            "userStatus": {
+                "planStatus": {
+                    "planInfo": {
+                        "billingStrategy": "BILLING_STRATEGY_QUOTA",
+                        "hideDailyQuota": true
+                    },
+                    "dailyQuotaResetAtUnix": "4000000000",
+                    "weeklyQuotaResetAtUnix": "4000086400"
+                }
+            }
+        });
+        let info = status_to_rate_limit(&resp).unwrap();
+        assert_eq!(info.windows.len(), 1);
+        assert_eq!(info.windows[0].name, "weekly");
+        assert_eq!(info.windows[0].utilization, 1.0);
+        assert_eq!(info.windows[0].status, "rejected");
+    }
+
+    /// Quota épuisé + solde overage prépayé positif : le modèle
+    /// dégrade le rejected en Warn via is_using_overage/overage_status
+    /// — le compte continue sur l'extra usage, pas de blocage franc.
+    #[test]
+    fn quota_saturated_with_overage_balance_is_covered() {
+        let resp = json!({
+            "userStatus": {
+                "planStatus": {
+                    "planInfo": { "billingStrategy": "BILLING_STRATEGY_QUOTA" },
+                    "dailyQuotaRemainingPercent": 0,
+                    "weeklyQuotaRemainingPercent": 40,
+                    "dailyQuotaResetAtUnix": "4000000000",
+                    "weeklyQuotaResetAtUnix": "4000086400",
+                    "overageBalanceMicros": "5000000"
+                }
+            }
+        });
+        let info = status_to_rate_limit(&resp).unwrap();
+        assert_eq!(info.windows[0].status, "rejected");
+        assert_eq!(info.is_using_overage, Some(true));
+        assert_eq!(info.overage_status.as_deref(), Some("allowed"));
+        assert_eq!(info.overage_balance_micros, Some(5_000_000));
+    }
+
+    /// Saturation SANS solde overage (absent, nul ou négatif) : le
+    /// rejet reste franc — pas de couverture synthétisée.
+    #[test]
+    fn quota_saturated_without_overage_stays_hard() {
+        for balance in [json!("0"), json!("-1000"), serde_json::Value::Null] {
+            let mut ps = json!({
+                "planInfo": { "billingStrategy": "BILLING_STRATEGY_QUOTA" },
+                "dailyQuotaRemainingPercent": 0,
+                "dailyQuotaResetAtUnix": "4000000000"
+            });
+            if !balance.is_null() {
+                ps["overageBalanceMicros"] = balance.clone();
+            }
+            let resp = json!({ "userStatus": { "planStatus": ps } });
+            let info = status_to_rate_limit(&resp).unwrap();
+            assert_eq!(info.windows[0].status, "rejected");
+            assert_eq!(info.is_using_overage, None, "balance {balance}");
+            assert_eq!(info.overage_status, None);
+        }
+    }
+
+    /// Solde positif mais quota NON saturé : pas « using overage » —
+    /// l'extra usage ne sert qu'une fois le quota inclus épuisé.
+    #[test]
+    fn overage_balance_without_saturation_is_not_using() {
+        let resp = json!({
+            "userStatus": {
+                "planStatus": {
+                    "planInfo": { "billingStrategy": "BILLING_STRATEGY_QUOTA" },
+                    "dailyQuotaRemainingPercent": 50,
+                    "dailyQuotaResetAtUnix": "4000000000",
+                    "overageBalanceMicros": "5000000"
+                }
+            }
+        });
+        let info = status_to_rate_limit(&resp).unwrap();
+        assert_eq!(info.is_using_overage, None);
+        assert_eq!(info.overage_status, None);
+        assert_eq!(info.overage_balance_micros, Some(5_000_000));
     }
 }
