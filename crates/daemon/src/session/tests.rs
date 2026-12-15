@@ -2400,3 +2400,40 @@ fn consumption_reset_on_clear() {
     assert!(s.meta_snapshot().consumption.is_none());
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+/// #520 review : cadence de la sonde devin — le TTL cadence les
+/// lectures usage_update/post-handshake, la fin de tour force une
+/// lecture (le coût final peut postdater le dernier usage_update et
+/// ne doit pas attendre le TTL) et reset_consumption réarme le TTL.
+/// La base est détournée via XDG_DATA_HOME vers un dossier vide :
+/// probe_devin_consumption rend None sans écrire ni toucher le vrai
+/// store.
+#[tokio::test]
+async fn devin_probe_ttl_and_turn_end_force() {
+    let (s, dir) = tmp_session("conso-probe");
+    let xdg = std::env::temp_dir().join(format!("ac-conso-xdg-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&xdg);
+    std::fs::create_dir_all(&xdg).unwrap();
+    let prev_xdg = std::env::var_os("XDG_DATA_HOME");
+    std::env::set_var("XDG_DATA_HOME", &xdg);
+    s.arm_consumption_probe_for_test("n-test");
+    // maybe_probe (chemin cadencé) : 1re lecture dispatchée.
+    s.maybe_probe_consumption(false);
+    assert_eq!(s.consumption_probe_reads(), 1);
+    // Dans le TTL : un autre usage_update ne relit pas.
+    s.maybe_probe_consumption(false);
+    assert_eq!(s.consumption_probe_reads(), 1);
+    // Fin de tour : lecture forcée malgré le TTL.
+    s.probe_consumption_turn_end();
+    assert_eq!(s.consumption_probe_reads(), 2);
+    // reset_consumption réarme le TTL → prochaine lecture cadencée.
+    s.reset_consumption();
+    s.maybe_probe_consumption(false);
+    assert_eq!(s.consumption_probe_reads(), 3);
+    match prev_xdg {
+        Some(v) => std::env::set_var("XDG_DATA_HOME", v),
+        None => std::env::remove_var("XDG_DATA_HOME"),
+    }
+    let _ = std::fs::remove_dir_all(&xdg);
+    let _ = std::fs::remove_dir_all(&dir);
+}

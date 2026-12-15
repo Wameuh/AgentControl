@@ -38,13 +38,28 @@ const PROBE_TTL: Duration = Duration::from_secs(120);
 pub(crate) struct ConsumptionProbe {
     bin: Option<String>,
     at: Option<Instant>,
+    /// Nombre de lectures réellement dispatchées — observable en
+    /// test pour vérifier la cadence (TTL vs forced). Gardé sous le
+    /// Mutex du probe : u64 simple suffit.
+    #[cfg(test)]
+    reads: u64,
 }
 
-/// Store local du CLI devin (sessions.db) — chemin observé sur les
-/// installations standards ; absent → sonde silencieuse.
+impl ConsumptionProbe {
+    /// Compteur de lectures dispatchées — n'a de corps qu'en test
+    /// (le champ `reads` n'existe pas en build prod).
+    #[cfg(test)]
+    fn note_read(&mut self) {
+        self.reads += 1;
+    }
+    #[cfg(not(test))]
+    fn note_read(&mut self) {}
+}
+
+/// Store local du CLI devin (sessions.db) — même résolution XDG que
+/// `devin_quota` (credentials.toml) ; absent → sonde silencieuse.
 fn devin_db_path() -> Option<PathBuf> {
-    let home = std::env::var_os("HOME")?;
-    Some(PathBuf::from(home).join(".local/share/devin/cli/sessions.db"))
+    Some(crate::devin_quota::devin_data_dir()?.join("cli/sessions.db"))
 }
 
 impl Session {
@@ -132,13 +147,23 @@ impl Session {
     }
 
     /// Sonde provider cadencée — appelée à chaque usage_update (au
-    /// moins un par tour) ET en fin de tour (la dernière écriture du
-    /// store provider peut postdater le dernier usage_update), mais
-    /// ne lit le store externe que si le TTL est écoulé. Silencieuse
-    /// pour les agents sans source connue. La lecture sqlite part sur
-    /// le pool bloquant : la base devin fait ~9 Go et busy_timeout ne
-    /// borne que les verrous, pas l'I/O.
+    /// moins un par tour) et post-handshake, mais ne lit le store
+    /// externe que si le TTL est écoulé. Silencieuse pour les agents
+    /// sans source connue.
     pub(super) fn maybe_probe_consumption(&self, replaying: bool) {
+        self.probe_consumption(replaying, false);
+    }
+
+    /// Fin de tour : lecture FORCÉE (hors TTL) — la dernière écriture
+    /// du store provider peut postdater le dernier usage_update et le
+    /// TTL consommé par la sonde post-handshake ne doit pas laisser
+    /// la pastille vide jusqu'au tour suivant (#520 review). Une
+    /// lecture par tour est le coût assumé.
+    pub(super) fn probe_consumption_turn_end(&self) {
+        self.probe_consumption(false, true);
+    }
+
+    fn probe_consumption(&self, replaying: bool, force: bool) {
         if replaying || self.load_active.load(Ordering::SeqCst) {
             return;
         }
@@ -147,10 +172,11 @@ impl Session {
             if p.bin.as_deref() != Some("devin") {
                 return;
             }
-            if p.at.is_some_and(|t| t.elapsed() < PROBE_TTL) {
+            if !force && p.at.is_some_and(|t| t.elapsed() < PROBE_TTL) {
                 return;
             }
             p.at = Some(Instant::now());
+            p.note_read();
         }
         let (Some(sid), Some(this)) = (self.meta_snapshot().native_session_id, self.me.upgrade())
         else {
@@ -175,6 +201,25 @@ impl Session {
             }
             this.set_consumption(c, false);
         }));
+    }
+}
+
+#[cfg(test)]
+impl Session {
+    /// Arme la sonde « devin » + sid natif factices pour les tests de
+    /// cadence (session::tests) — la lecture part en spawn_blocking
+    /// et rend None sur une base absente, sans effet de bord.
+    pub(crate) fn arm_consumption_probe_for_test(&self, native_sid: &str) {
+        self.meta.lock().unwrap().native_session_id = Some(native_sid.into());
+        let mut p = self.consumption_probe.lock().unwrap();
+        p.bin = Some("devin".into());
+        p.at = None;
+        p.reads = 0;
+    }
+
+    /// Lectures dispatchées par la sonde — assertions de cadence.
+    pub(crate) fn consumption_probe_reads(&self) -> u64 {
+        self.consumption_probe.lock().unwrap().reads
     }
 }
 
