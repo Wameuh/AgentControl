@@ -42,8 +42,8 @@ QUOTA_LOW = Q(daily=5.0, weekly=80.0)      # worst remaining 5% → 95% consumed
 QUOTA_RESET = Q(daily=100.0, weekly=100.0, dr=3000, wr=4000)
 
 
-def session(sid="s-1", model="claude-fable-5-2-high"):
-    return {"id": sid, "agent": "devin", "model": model, "state": "working"}
+def session(sid="s-1", model="claude-fable-5-2-high", state="idle"):
+    return {"id": sid, "agent": "devin", "model": model, "state": state}
 
 
 def rl_info(util_daily=0.5, util_weekly=0.5, reset_daily=1000, reset_weekly=2000):
@@ -73,7 +73,7 @@ class EngineCase(unittest.TestCase):
         self.cfg_path.write_text(json.dumps(cfg))
         e = qa.Engine(self.cfg_path,
                       daemon=daemon or FakeDaemon(sessions),
-                      quota_fn=lambda: self.quota[0],
+                      quota_fn=lambda cfg: self.quota[0],
                       now_fn=lambda: self.now[0])
         return e
 
@@ -196,9 +196,104 @@ class EngineCase(unittest.TestCase):
         self.cfg_path.write_text(json.dumps(cfg))
         self.quota[0] = Q(daily=80.0, weekly=80.0)
         e = qa.Engine(self.cfg_path, daemon=FakeDaemon([session(model="swe-2-1-high")]),
-                      quota_fn=lambda: self.quota[0], now_fn=lambda: self.now[0])
+                      quota_fn=lambda cfg: self.quota[0], now_fn=lambda: self.now[0])
         e.tick()
         self.assertEqual(e.daemon.calls, [("s-1", "claude-fable-5-2-high")])
+
+    def test_partial_reset_without_headroom_stays_fired(self):
+        # Daily window rolls over but weekly is still saturated: a
+        # restore-to-premium here would yo-yo the model — the chain
+        # stays fired until quota actually has headroom.
+        cfg = {"interval_sec": 300, "threshold_pct": 90, "credentials": None,
+               "api_base": None, "chains": self.chains(state="fired", since=0.0),
+               "state": {"window_resets": {"daily": 1000, "weekly": 2000},
+                         "last_remaining": 5.0}}
+        self.cfg_path.write_text(json.dumps(cfg))
+        # daily reset to a new timestamp with 100% remaining; weekly
+        # unchanged at 5% remaining → worst remaining 5% → consumed 95%.
+        self.quota[0] = Q(daily=100.0, weekly=5.0, dr=3000, wr=2000)
+        e = qa.Engine(self.cfg_path, daemon=FakeDaemon([session(model="swe-2-1-high")]),
+                      quota_fn=lambda cfg: self.quota[0], now_fn=lambda: self.now[0])
+        e.tick()
+        self.assertEqual(e.daemon.calls, [])
+        self.assertEqual(self.saved_chain()["state"], "fired")
+
+    def test_partial_reset_with_headroom_restores(self):
+        # Same partial reset, but weekly also rolled back under the
+        # threshold → consumed < at_pct → restore is legitimate.
+        cfg = {"interval_sec": 300, "threshold_pct": 90, "credentials": None,
+               "api_base": None, "chains": self.chains(state="fired", since=0.0),
+               "state": {"window_resets": {"daily": 1000, "weekly": 2000},
+                         "last_remaining": 5.0}}
+        self.cfg_path.write_text(json.dumps(cfg))
+        self.quota[0] = Q(daily=100.0, weekly=50.0, dr=3000, wr=4000)
+        e = qa.Engine(self.cfg_path, daemon=FakeDaemon([session(model="swe-2-1-high")]),
+                      quota_fn=lambda cfg: self.quota[0], now_fn=lambda: self.now[0])
+        e.tick()
+        self.assertEqual(e.daemon.calls, [("s-1", "claude-fable-5-2-high")])
+        self.assertEqual(self.saved_chain()["state"], "armed")
+
+    # -- mid-turn deferral ---------------------------------------------------
+
+    def test_working_session_defers_auto_switch(self):
+        s = session(model="claude-fable-5-2-high")
+        s["state"] = "working"
+        self.quota[0] = QUOTA_LOW
+        e = self.engine([s], self.chains())
+        e.tick()
+        self.assertEqual(e.daemon.calls, [])
+        self.assertEqual(self.saved_chain()["state"], "armed")
+
+    def test_idle_session_switches(self):
+        s = session(model="claude-fable-5-2-high")
+        s["state"] = "idle"
+        self.quota[0] = QUOTA_LOW
+        e = self.engine([s], self.chains())
+        e.tick()
+        self.assertEqual(e.daemon.calls, [("s-1", "swe-2-1-high")])
+
+    def test_deferred_switch_fires_once_idle(self):
+        s = session(model="claude-fable-5-2-high")
+        s["state"] = "working"
+        self.quota[0] = QUOTA_LOW
+        e = self._primed_engine([s], self.chains())
+        self.assertEqual(e.daemon.calls, [])
+        s["state"] = "idle"
+        e.tick()
+        self.assertEqual(e.daemon.calls, [("s-1", "swe-2-1-high")])
+        self.assertEqual(self.saved_chain()["state"], "fired")
+
+    # -- live config reload ---------------------------------------------------
+
+    def test_chain_set_after_engine_start_is_picked_up(self):
+        # The serve loop re-reads the config file every tick — a chain
+        # added by `chain set` (separate process) must be honored.
+        self.quota[0] = QUOTA_LOW
+        e = self.engine([session()], {})  # no chains at first
+        e.tick()
+        self.assertEqual(e.daemon.calls, [])
+        # Simulate `quota-autopilot chain set` landing mid-run.
+        cfg = json.loads(self.cfg_path.read_text())
+        cfg["chains"] = self.chains()
+        self.cfg_path.write_text(json.dumps(cfg))
+        s = session()
+        s["state"] = "idle"
+        e.daemon.sessions = [s]
+        e.tick()
+        self.assertEqual(e.daemon.calls, [("s-1", "swe-2-1-high")])
+        self.assertEqual(self.saved_chain()["state"], "fired")
+
+    def test_chain_rm_mid_run_is_not_clobbered(self):
+        # Engine mutations are merged onto a fresh read — a concurrent
+        # `chain rm` is never resurrected by a stale save.
+        self.quota[0] = QUOTA_MID
+        e = self.engine([session()], self.chains())
+        e.tick()  # baseline poll establishes reset markers
+        cfg = json.loads(self.cfg_path.read_text())
+        cfg["chains"] = {}  # CLI removed the chain between ticks
+        self.cfg_path.write_text(json.dumps(cfg))
+        e.tick()
+        self.assertEqual(json.loads(self.cfg_path.read_text())["chains"], {})
 
     # -- daemon quota source (#519) ----------------------------------------
 
@@ -253,7 +348,7 @@ class EngineCase(unittest.TestCase):
                "state": {"window_resets": {}, "last_remaining": None}}
         self.cfg_path.write_text(json.dumps(cfg))
         e = qa.Engine(self.cfg_path, daemon=BadDaemon([session()]),
-                      quota_fn=lambda: self.quota[0], now_fn=lambda: self.now[0])
+                      quota_fn=lambda cfg: self.quota[0], now_fn=lambda: self.now[0])
         e.tick()
         self.assertEqual(self.saved_chain()["state"], "armed")
 
@@ -279,15 +374,15 @@ class FetchCase(unittest.TestCase):
             def __enter__(self): return self
             def __exit__(self, *a): return False
             def read(self): return json.dumps(payload).encode()
-        orig_urlopen = qa.urllib.request.urlopen
+        orig_opener = qa._OPENER
         orig_creds = qa.read_credentials
-        qa.urllib.request.urlopen = lambda *a, **k: R()
+        qa._OPENER = type("O", (), {"open": staticmethod(lambda *a, **k: R())})()
         qa.read_credentials = lambda p: {"windsurf_api_key": "k",
                                          "api_server_url": "https://x"}
         try:
             return qa.fetch_quota({"credentials": None, "api_base": None})
         finally:
-            qa.urllib.request.urlopen = orig_urlopen
+            qa._OPENER = orig_opener
             qa.read_credentials = orig_creds
 
     def test_parse_quota_windows(self):
@@ -314,17 +409,69 @@ class FetchCase(unittest.TestCase):
         self.assertIsNone(self._fetch({"userStatus": {"planStatus": {}}}))
 
     def test_http_error_returns_none(self):
-        orig_urlopen = qa.urllib.request.urlopen
+        orig_opener = qa._OPENER
         orig_creds = qa.read_credentials
-        qa.urllib.request.urlopen = lambda *a, **k: (_ for _ in ()).throw(OSError("boom"))
+        qa._OPENER = type("O", (), {"open": staticmethod(
+            lambda *a, **k: (_ for _ in ()).throw(OSError("boom")))})()
         qa.read_credentials = lambda p: {"windsurf_api_key": "k",
                                          "api_server_url": "https://x"}
         try:
             self.assertIsNone(qa.fetch_quota({"credentials": None,
                                               "api_base": None}))
         finally:
-            qa.urllib.request.urlopen = orig_urlopen
+            qa._OPENER = orig_opener
             qa.read_credentials = orig_creds
+
+    def test_no_credentials_returns_none(self):
+        orig_creds = qa.read_credentials
+        qa.read_credentials = lambda p: {}
+        try:
+            self.assertIsNone(qa.fetch_quota({"credentials": None,
+                                              "api_base": None}))
+        finally:
+            qa.read_credentials = orig_creds
+
+    def test_http_base_rejected(self):
+        orig_creds = qa.read_credentials
+        qa.read_credentials = lambda p: {"windsurf_api_key": "k",
+                                         "api_server_url": "http://insecure"}
+        try:
+            self.assertIsNone(qa.fetch_quota({"credentials": None,
+                                              "api_base": None}))
+        finally:
+            qa.read_credentials = orig_creds
+
+    def test_hide_daily_quota_weekly_only_plan(self):
+        # hideDailyQuota plan (Max): dailyQuotaRemainingPercent carries the
+        # visible weekly share, weeklyQuotaRemainingPercent is absent —
+        # same reinterpretation as crates/daemon/src/devin_quota.rs.
+        q = self._fetch({"userStatus": {"planStatus": {
+            "planInfo": {"billingStrategy": "BILLING_STRATEGY_QUOTA",
+                         "hideDailyQuota": True},
+            "dailyQuotaRemainingPercent": 37,
+            "dailyQuotaResetAtUnix": 1797408000,
+            "weeklyQuotaResetAtUnix": 1797753600,
+        }}, "planInfo": {"billingStrategy": "BILLING_STRATEGY_QUOTA",
+                         "hideDailyQuota": True}})
+        self.assertIn("weekly", q["windows"])
+        self.assertNotIn("daily", q["windows"])
+        self.assertEqual(q["windows"]["weekly"]["remaining"], 37.0)
+        self.assertEqual(q["windows"]["weekly"]["reset"], 1797753600)
+
+    def test_hide_daily_quota_with_weekly_present_hides_daily(self):
+        # hideDailyQuota always hides the daily window (provider masks
+        # it in its client); when weeklyQuotaRemainingPercent IS present
+        # the weekly window is reported normally — same as the daemon.
+        q = self._fetch({"userStatus": {"planStatus": {
+            "planInfo": {"billingStrategy": "BILLING_STRATEGY_QUOTA",
+                         "hideDailyQuota": True},
+            "dailyQuotaRemainingPercent": 100,
+            "weeklyQuotaRemainingPercent": 89,
+            "dailyQuotaResetAtUnix": 1797408000,
+            "weeklyQuotaResetAtUnix": 1797753600,
+        }}})
+        self.assertNotIn("daily", q["windows"])
+        self.assertEqual(q["windows"]["weekly"]["remaining"], 89.0)
 
 
 if __name__ == "__main__":

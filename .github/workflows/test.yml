@@ -46,6 +46,20 @@ jobs:
         run: cargo clippy --workspace --all-targets -- -D warnings
 
   # -----------------------------------------------------------------
+  # Tests Python des plugins/components autonomes (stdlib unittest,
+  # pas de dépendance — python3 du runner suffit).
+  # -----------------------------------------------------------------
+  python:
+    if: github.event.pull_request.draft != true
+    timeout-minutes: 10
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: unittest devin-quota-autopilot
+        working-directory: components/devin-quota-autopilot
+        run: python3 -m unittest -v
+
+  # -----------------------------------------------------------------
   # Tests client : tout ce qui tourne sans vrai démon.
   #   - *.mjs « node pur » (imports .ts via type stripping, Node ≥ 22.18)
   #   - pair-sh-test.sh (ssh-keygen + flock — présents sur le runner)

@@ -1,8 +1,7 @@
 #!/usr/bin/env python3
 """devin-quota-autopilot — per-session Devin model chains.
 
-Watches the Devin account quota (SeatManagementService/GetUserStatus,
-same endpoint the `devin` CLI polls) and drives `set_model` on the
+Watches the Devin account quota and drives `set_model` on the
 AgentControl daemon so a session burns its premium model while quota
 remains and falls back to a free model before the wall — never a hard
 stop.
@@ -11,17 +10,33 @@ Runs as a daemon-managed `process` component (AGENTCONTROL_TCP /
 AGENTCONTROL_SOCK / AGENTCONTROL_HOME are injected by the supervisor).
 Stdlib only — no dependencies.
 
-Chain state machine (per session, persisted in the config file):
+Quota source, best available first:
+  1. the daemon's own `rate_limit` snapshot on devin sessions
+     (`session_info` — daemon ≥ the GetUserStatus milestone, the
+     upstream poll is already mutualized daemon-side);
+  2. a direct `GetUserStatus` Connect call with the local devin
+     `credentials.toml` — same endpoint/headers/parsing rules as the
+     daemon's `devin_quota.rs` (the `windsurf_api_key` never leaves
+     the machine and is never logged).
+
+Chain state machine (per session, persisted in the config file —
+the file is re-read EVERY poll so `chain set/rm/arm/disarm` from the
+CLI take effect without restarting `serve`):
 
     armed  ──consumed >= at_pct──▶ fired ──user changed model──▶ manual
       ▲                              │                            │
-      │                              └──quota reset───────────▶ armed│
+      │                              └──reset AND headroom────▶ armed│
       └────────────── set_model(premium) ◀───────────────────────┘
                   (only when the session still sits on a chain model)
 
 `manual` = the user moved the model by hand after an automatic switch —
 the chain never fights the user; it re-arms only on quota reset, and
 only if the session is still on a chain model.
+
+Automatic switches are DEFERRED while the session is mid-turn
+(`working`/`starting`): a catalogue `set_model` can recycle the agent
+process and interrupt the running turn, so the autopilot waits for an
+idle/wait/asleep boundary — it protects the quota, it never cuts work.
 """
 
 from __future__ import annotations
@@ -42,11 +57,18 @@ DEFAULT_INTERVAL_SEC = 300
 DEFAULT_THRESHOLD_PCT = 90
 ARM_GRACE_SEC = 120  # leave room for a just-issued set_model to land
 GETUSERSTATUS_PATH = "/exa.seat_management_pb.SeatManagementService/GetUserStatus"
+DEFAULT_API_SERVER = "https://server.codeium.com"
+HTTP_TIMEOUT = 20
+# Session states where an automatic set_model could interrupt a live
+# turn (catalogue model switch recycles the agent process) — auto
+# transitions wait for a quieter state instead.
+ACTIVE_STATES = {"working", "starting"}
 
 
 # ---------------------------------------------------------------------------
 # Config — JSON file, atomic rewrite, 0600 (holds session→model mapping,
 # never secrets — the API key stays in the devin credentials file).
+# Re-read on EVERY tick: the CLI (`chain set`…) is a separate process.
 # ---------------------------------------------------------------------------
 
 def default_config_path() -> Path:
@@ -58,10 +80,14 @@ def default_config_path() -> Path:
     return base / "devin-quota-autopilot" / "config.json"
 
 
-def default_credentials_path() -> Path:
+def credentials_path() -> Path:
+    """Same resolution as the devin CLI / daemon devin_quota.rs."""
     env = os.environ.get("DEVIN_CREDENTIALS")
     if env:
         return Path(env).expanduser()
+    base = os.environ.get("XDG_DATA_HOME")
+    if base:
+        return Path(base) / "devin" / "credentials.toml"
     return Path.home() / ".local" / "share" / "devin" / "credentials.toml"
 
 
@@ -92,7 +118,58 @@ def save_config(path: Path, cfg: dict) -> None:
 
 
 # ---------------------------------------------------------------------------
-# Devin credentials + GetUserStatus (Connect JSON over HTTPS).
+# Field access tolerant to proto3-JSON naming — same normalization as
+# crates/daemon/src/devin_quota.rs (`_` and case ignored): the endpoint
+# emits camelCase, some implementations snake_case.
+# ---------------------------------------------------------------------------
+
+def _norm(s: str) -> str:
+    return "".join(c for c in s.lower() if c != "_")
+
+
+def field(obj, name: str):
+    if not isinstance(obj, dict):
+        return None
+    want = _norm(name)
+    for k, v in obj.items():
+        if _norm(k) == want:
+            return v
+    return None
+
+
+def _num(v) -> float | None:
+    if v is None or isinstance(v, bool):
+        return None
+    try:
+        return float(v)
+    except (TypeError, ValueError):
+        return None
+
+
+def _int(v):
+    n = _num(v)
+    return int(n) if n is not None else None
+
+
+def _epoch(v):
+    return _int(v)
+
+
+def _rfc3339(v):
+    if not isinstance(v, str):
+        return None
+    try:
+        from datetime import datetime, timezone
+        return int(datetime.fromisoformat(v.replace("Z", "+00:00"))
+                   .astimezone(timezone.utc).timestamp())
+    except ValueError:
+        return None
+
+
+# ---------------------------------------------------------------------------
+# Devin credentials + GetUserStatus (Connect JSON over HTTPS) — parity with
+# devin_quota.rs: snake_case metadata + X-Api-Key header, https required,
+# no userinfo, redirects disabled (a redirect must never replay the key).
 # The windsurf_api_key never leaves the machine and is never logged.
 # ---------------------------------------------------------------------------
 
@@ -112,7 +189,9 @@ def _toml_scalar(v: str):
 
 
 def read_credentials(path: Path) -> dict:
-    """Minimal flat TOML reader — credentials.toml is `key = "value"`."""
+    """Minimal flat TOML reader — credentials.toml is `key = "value"`.
+    Missing/unreadable file → {} (caller treats as quota unavailable,
+    never crashes the serve loop)."""
     out = {}
     try:
         for line in path.read_text().splitlines():
@@ -121,112 +200,182 @@ def read_credentials(path: Path) -> dict:
                 continue
             k, _, v = line.partition("=")
             out[k.strip()] = _toml_scalar(v)
-    except FileNotFoundError:
-        raise SystemExit(f"devin credentials not found: {path}")
+    except OSError:
+        pass
     return out
 
 
+class _NoRedirect(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self, *a, **k):
+        return None
+
+
+_OPENER = urllib.request.build_opener(_NoRedirect)
+
+
 def fetch_quota(cfg: dict) -> dict | None:
-    """Return quota info or None when unavailable — the autopilot must
+    """Direct GetUserStatus → {"windows": {name: {remaining%, reset}},
+    "billing": ...} or None when unavailable — the autopilot must
     NEVER switch on missing data."""
     cred_path = Path(cfg["credentials"]).expanduser() if cfg["credentials"] \
-        else default_credentials_path()
+        else credentials_path()
     cred = read_credentials(cred_path)
     api_key = cred.get("windsurf_api_key")
-    base = cfg["api_base"] or cred.get("api_server_url")
-    if not api_key or not base:
-        log.warning("quota: credentials incomplete (api key / api_server_url missing)")
+    base = (cfg["api_base"] or cred.get("api_server_url")
+            or DEFAULT_API_SERVER).rstrip("/")
+    if not api_key:
+        log.warning("quota: no windsurf_api_key in %s", cred_path)
         return None
-    url = base.rstrip("/") + GETUSERSTATUS_PATH
-    # The seat endpoint validates the client metadata — apiKey plus
-    # ide/extension names and semver-shaped versions are all required
-    # (bare "1" is rejected). Values are identifiers only, no secrets.
+    authority = base.split("://", 1)[-1].split("/", 1)[0]
+    if not base.startswith("https://") or "@" in authority:
+        log.warning("quota: api base must be https without userinfo")
+        return None
+    url = base + GETUSERSTATUS_PATH
     body = json.dumps({"metadata": {
-        "apiKey": api_key,
-        "ideName": "devin-quota-autopilot",
-        "ideVersion": "1.0.0",
-        "extensionName": "devin-quota-autopilot",
-        "extensionVersion": "1.0.0",
+        "api_key": api_key,
+        "ide_name": "devin-quota-autopilot",
+        "ide_version": "1.0.0",
+        "extension_name": "devin-quota-autopilot",
+        "extension_version": "1.0.0",
     }}).encode()
     req = urllib.request.Request(url, data=body, method="POST", headers={
         "Content-Type": "application/json",
         "Connect-Protocol-Version": "1",
+        "X-Api-Key": api_key,
     })
     try:
-        with urllib.request.urlopen(req, timeout=20) as r:
+        with _OPENER.open(req, timeout=HTTP_TIMEOUT) as r:
             data = json.loads(r.read())
     except Exception as e:
         log.warning("quota: GetUserStatus failed: %s", e)
         return None
-    try:
-        us = data["userStatus"]
-        ps = us["planStatus"]
-        plan = ps.get("planInfo") or data.get("planInfo") or {}
-        windows = {}
-        # proto3-JSON omits default scalars: a missing remaining field
-        # WITH a reset present means 0 remaining (saturated window),
-        # not an absent window — same rule as the daemon's parser.
-        for name, rem_key, reset_key in (
-            ("daily", "dailyQuotaRemainingPercent", "dailyQuotaResetAtUnix"),
-            ("weekly", "weeklyQuotaRemainingPercent", "weeklyQuotaResetAtUnix"),
-        ):
-            reset = _epoch(ps.get(reset_key))
-            rem = _pct(ps.get(rem_key))
-            if rem is None and reset is not None:
-                rem = 0.0
-            if rem is not None:
-                windows[name] = {"remaining": rem, "reset": reset or 0}
-        # ACU plans: consumed/limit → cycle window (reset = planEnd).
-        acu_limit = _num(ps.get("acuLimit") or ps.get("primaryAcuLimit"))
-        if acu_limit and acu_limit > 0:
-            consumed = _num(ps.get("acuConsumed")) or 0.0
-            windows["acu_cycle"] = {
-                "remaining": max(0.0, 100.0 * (1.0 - consumed / acu_limit)),
-                "reset": _rfc3339(ps.get("planEnd")) or 0,
-            }
-    except (KeyError, TypeError, ValueError) as e:
-        log.warning("quota: unexpected GetUserStatus shape: %s", e)
-        return None
+    windows = parse_user_status(data)
     if not windows:
         log.debug("quota: no usable quota windows — plan without quota")
         return None
-    return {"windows": windows,
-            "billing": plan.get("billingStrategy", "")}
+    return {"windows": windows, "billing": windows.pop("_billing", "")}
 
 
-def _num(v) -> float | None:
-    if v is None:
+def parse_user_status(resp: dict) -> dict | None:
+    """GetUserStatusResponse → {window_name: {remaining%, reset}} —
+    same mapping rules as crates/daemon/src/devin_quota.rs
+    (billing strategies, hidden windows, proto3 absent=0)."""
+    user = field(resp, "user_status")
+    if user is None:
         return None
-    try:
-        return float(v)
-    except (TypeError, ValueError):
+    ps = field(user, "plan_status")
+    if ps is None:
         return None
+    top_plan = field(resp, "plan_info") or field(user, "plan_info")
 
+    def plan_field(key):
+        pi = field(ps, "plan_info") or top_plan or {}
+        return field(pi, key)
 
-def _pct(v) -> float | None:
-    return _num(v)
+    strategy = (plan_field("billing_strategy") or "")
+    strategy = strategy if isinstance(strategy, str) else ""
+    strategy = strategy.upper()
+    hidden = lambda key: _is_true(plan_field(key))
 
+    def quota_window(name, rem_key, reset_key):
+        reset = field(ps, reset_key)
+        reset = _epoch(reset) or 0
+        rem_v = field(ps, rem_key)
+        rem = _num(rem_v)
+        # proto3-JSON omits default scalars: absent remaining WITH a
+        # reset present = 0 remaining (saturated), not absent window.
+        if rem is None and reset:
+            rem = 0.0
+        if rem is None:
+            return None
+        return {"remaining": max(0.0, min(100.0, rem)), "reset": reset}
 
-def _epoch(v) -> int | None:
-    n = _num(v)
-    return int(n) if n is not None else None
+    windows = {}
 
+    def push_quota():
+        # Plan « weekly-only » (hideDailyQuota): dailyQuotaRemainingPercent
+        # carries the visible weekly share and weeklyQuotaRemainingPercent
+        # is absent — reinterpret, exactly like devin_quota.rs.
+        if hidden("hide_daily_quota") \
+                and field(ps, "weekly_quota_remaining_percent") is None:
+            w = quota_window("weekly", "daily_quota_remaining_percent",
+                             "weekly_quota_reset_at_unix")
+            if w:
+                windows["weekly"] = w
+            return
+        for name, rem, reset, hide in (
+            ("daily", "daily_quota_remaining_percent",
+             "daily_quota_reset_at_unix", "hide_daily_quota"),
+            ("weekly", "weekly_quota_remaining_percent",
+             "weekly_quota_reset_at_unix", "hide_weekly_quota"),
+        ):
+            if hidden(hide):
+                continue
+            w = quota_window(name, rem, reset)
+            if w:
+                windows[name] = w
 
-def _rfc3339(v) -> int | None:
-    if not isinstance(v, str):
+    def push_credits():
+        for name, used_k, avail_k in (
+            ("prompt_credits", "used_prompt_credits",
+             "available_prompt_credits"),
+            ("flex_credits", "used_flex_credits",
+             "available_flex_credits"),
+        ):
+            used_v, avail_v = field(ps, used_k), field(ps, avail_k)
+            if used_v is None and avail_v is None:
+                continue
+            used, avail = _num(used_v) or 0.0, _num(avail_v) or 0.0
+            if avail < 0 or used < 0:
+                continue  # negative = unlimited at the provider
+            total = used + avail
+            if total <= 0:
+                continue
+            util = used / total
+            windows[name] = {"remaining": max(0.0, 100.0 * (1.0 - util)),
+                             "reset": 0}
+
+    def acu():
+        limit = _num(field(ps, "acu_limit")) \
+            or _num(field(ps, "primary_acu_limit"))
+        if not limit or limit <= 0:
+            return None
+        consumed = _num(field(ps, "acu_consumed")) or 0.0
+        return {"remaining": max(0.0, 100.0 * (1.0 - consumed / limit)),
+                "reset": _rfc3339(field(ps, "plan_end")) or 0}
+
+    if "ACU" in strategy:
+        w = acu()
+        if w:
+            windows["acu_cycle"] = w
+    elif "QUOTA" in strategy:
+        push_quota()
+    elif "CREDIT" in strategy:
+        push_credits()
+    else:
+        # billingStrategy absent/unknown: inference, most specific first.
+        w = acu()
+        if w:
+            windows["acu_cycle"] = w
+        else:
+            push_quota()
+            if not windows:
+                push_credits()
+
+    if not windows:
         return None
-    try:
-        from datetime import datetime, timezone
-        return int(datetime.fromisoformat(v.replace("Z", "+00:00"))
-                   .astimezone(timezone.utc).timestamp())
-    except ValueError:
-        return None
+    windows["_billing"] = strategy
+    return windows
+
+
+def _is_true(v) -> bool:
+    return v is True or (isinstance(v, str) and v.lower() in ("true", "1", "yes"))
 
 
 def worst_remaining(quota: dict) -> float | None:
     "`windows` → lowest remaining % across all quota windows."
     vals = [w["remaining"] for w in quota.get("windows", {}).values()
-            if w.get("remaining") is not None]
+            if isinstance(w, dict) and w.get("remaining") is not None]
     return min(vals) if vals else None
 
 
@@ -249,7 +398,8 @@ class Daemon:
             return tok
         home = os.environ.get("AGENTCONTROL_HOME") or str(Path.home() / ".agentcontrol")
         try:
-            return (Path(home) / "daemon.token").read_text().strip() or None
+            t = (Path(home) / "daemon.token").read_text().strip()
+            return t or None
         except OSError:
             return None
 
@@ -312,19 +462,26 @@ class Daemon:
 
 
 # ---------------------------------------------------------------------------
-# Engine — one poll cycle: quota → per-chain decision → set_model.
+# Engine — one poll cycle: sessions → quota → per-chain decision → set_model.
+# The config file is re-read every tick (CLI edits apply live) and the
+# engine's own mutations are merged onto a FRESH read at save time, so a
+# concurrent `chain set/rm` is never clobbered.
 # ---------------------------------------------------------------------------
 
 def decide(chain: dict, model: str | None, ctx: dict, now: float) -> str | None:
     """Pure decision — returns the action to take or None.
 
     ctx keys: consumed_pct (0-100, None = unknown → never act),
-    reset (bool), now. Actions: 'to_fallback' | 'to_premium' | 'manual'.
+    reset (bool), now. Actions: 'to_fallback' | 'to_premium' | 'manual' |
+    'rearm'. Restore-to-premium requires headroom: the worst window must
+    be back under the chain threshold, otherwise a partial reset (daily
+    rolled while weekly stays saturated) would yo-yo the model.
     """
     state = chain.get("state", "armed")
     premium, fallback = chain["premium"], chain["fallback"]
     at = float(chain.get("at_pct", DEFAULT_THRESHOLD_PCT))
     consumed = ctx.get("consumed_pct")
+    headroom = consumed is not None and consumed < at
 
     if state == "armed":
         if model != premium:
@@ -340,7 +497,7 @@ def decide(chain: dict, model: str | None, ctx: dict, now: float) -> str | None:
     if state == "fired":
         if model != fallback:
             return "manual"
-        if ctx.get("reset"):
+        if ctx.get("reset") and headroom:
             return "to_premium"
         return None
 
@@ -348,7 +505,9 @@ def decide(chain: dict, model: str | None, ctx: dict, now: float) -> str | None:
         # Re-arm only on reset, and only if the session still sits on
         # a chain model — a third model chosen by hand stays untouched.
         if ctx.get("reset") and model in (premium, fallback):
-            return "to_premium" if model == fallback else "rearm"
+            if model == fallback:
+                return "to_premium" if headroom else None
+            return "rearm"
         return None
 
     return None
@@ -358,18 +517,18 @@ class Engine:
     def __init__(self, cfg_path: Path, daemon: Daemon | None = None,
                  quota_fn=None, now_fn=None):
         self.cfg_path = cfg_path
-        self.cfg = load_config(cfg_path)
         self.daemon = daemon or Daemon()
-        self.quota_fn = quota_fn or (lambda: fetch_quota(self.cfg))
+        # quota_fn(cfg) -> quota dict | None — injectable for tests;
+        # default = direct GetUserStatus on the freshly loaded config.
+        self.quota_fn = quota_fn
         self.now = now_fn or time.time
 
     def quota_from_daemon(self, devin_sessions: list[dict]) -> dict | None:
         """Quota already polled by the daemon (devin_quota.rs distributes
         GetUserStatus onto each devin session's `rate_limit` snapshot) —
         preferred source: single upstream poll, defensive parsing done
-        daemon-side, works on daemon ≥ the #519 milestone. Returns None
-        when no devin session exposes a snapshot (old daemon, snapshot
-        not yet populated) → caller falls back to a direct fetch."""
+        daemon-side. Returns None when no devin session exposes a
+        snapshot (old daemon, not yet populated) → direct fetch."""
         for s in devin_sessions:
             try:
                 info = self.daemon.call({"req": "session_info",
@@ -387,31 +546,34 @@ class Engine:
                     "reset": int(w.get("resets_at") or 0),
                 }
             if windows:
-                return {"windows": windows, "billing": "daemon"}
+                return {"windows": windows,
+                        "billing": rl.get("billing_strategy") or "daemon"}
         return None
 
     # -- one cycle ------------------------------------------------------
 
     def tick(self) -> None:
-        cfg = self.cfg
+        cfg = load_config(self.cfg_path)  # fresh every tick — CLI edits live
         try:
             sessions = {s.get("id"): s for s in self.daemon.list_sessions()}
         except Exception as e:
             log.warning("daemon list_sessions failed: %s", e)
             return
         devins = [s for s in sessions.values() if s.get("agent") == "devin"]
-        quota = self.quota_from_daemon(devins) or self.quota_fn()
+        quota = self.quota_from_daemon(devins) \
+            or (self.quota_fn(cfg) if self.quota_fn else fetch_quota(cfg))
         if quota is None:
             return  # never switch on missing data
 
         st = cfg["state"]
         # A window reset only counts when its timestamp CHANGES from a
         # known previous value — the first poll establishes the
-        # baseline, it must not look like a rollover (else every chain
-        # would "restore" premium on the first cycle after install).
+        # baseline, it must not look like a rollover.
         wresets = st["window_resets"]
         reset = False
         for name, w in quota["windows"].items():
+            if not isinstance(w, dict) or name.startswith("_"):
+                continue
             r = int(w.get("reset") or 0)
             prev = int(wresets.get(name) or 0)
             if prev and r and r != prev:
@@ -430,57 +592,86 @@ class Engine:
 
         chains = cfg["chains"]
         if not chains:
+            save_config(self.cfg_path, cfg)
             return
         ctx = {"consumed_pct": None if remaining is None else 100.0 - remaining,
                "reset": reset, "now": self.now()}
 
+        # sid -> mutation to merge onto the FRESH file at save time
+        # (None = drop the chain — session gone).
+        mutations: dict[str, dict | None] = {}
         for sid, chain in list(chains.items()):
             meta = sessions.get(sid)
             if meta is None:
                 log.info("chain %s: session gone — dropping", sid)
-                del chains[sid]
+                mutations[sid] = None
                 continue
             if meta.get("agent") != "devin":
                 continue
             model = meta.get("model")
             action = decide(chain, model, ctx, self.now())
-            if action is None:
+            if action in ("to_fallback", "to_premium") \
+                    and meta.get("state") in ACTIVE_STATES:
+                log.info("%s: %s deferred — session %s mid-turn",
+                         sid, action, meta.get("state"))
                 continue
-            self._apply(sid, chain, action, model, ctx)
+            if action is not None:
+                self._apply(sid, chain, action, model, ctx, mutations)
 
-        save_config(self.cfg_path, cfg)
+        self._save_merged(cfg, st, mutations)
 
     def _apply(self, sid: str, chain: dict, action: str,
-               model: str | None, ctx: dict) -> None:
+               model: str | None, ctx: dict, mutations: dict) -> None:
         premium, fallback = chain["premium"], chain["fallback"]
         now = self.now()
         try:
             if action == "to_fallback":
                 self.daemon.set_model(sid, fallback)
-                chain["state"] = "fired"
-                chain["since"] = now
+                mutations[sid] = {"state": "fired", "since": now}
                 log.info("%s: quota %.0f%% consumed ≥ %s%% — %s → %s",
                          sid, ctx["consumed_pct"], chain.get("at_pct"),
                          model, fallback)
             elif action == "to_premium":
                 self.daemon.set_model(sid, premium)
-                chain["state"] = "armed"
-                chain["since"] = now
-                log.info("%s: quota reset — %s → %s", sid, model, premium)
+                mutations[sid] = {"state": "armed", "since": now}
+                log.info("%s: quota reset + headroom — %s → %s",
+                         sid, model, premium)
             elif action == "rearm":
-                chain["state"] = "armed"
-                chain["since"] = now
+                mutations[sid] = {"state": "armed", "since": now}
                 log.info("%s: quota reset — chain re-armed (already on %s)",
                          sid, model)
             elif action == "manual":
-                chain["state"] = "manual"
+                mutations[sid] = {"state": "manual"}
                 log.info("%s: model is %s (chain wants %s/%s) — disarmed",
                          sid, model, premium, fallback)
         except Exception as e:
             log.warning("%s: set_model failed: %s", sid, e)
 
+    def _save_merged(self, cfg: dict, st: dict, mutations: dict) -> None:
+        """Persist engine mutations onto a FRESH read of the file — a
+        `chain set/rm` issued by the CLI between our read and this save
+        is preserved (we only touch the chains we mutated, and the
+        engine-owned state keys)."""
+        try:
+            fresh = load_config(self.cfg_path)
+        except SystemExit:
+            fresh = cfg
+        for sid, mut in mutations.items():
+            if mut is None:
+                fresh["chains"].pop(sid, None)
+                continue
+            c = fresh["chains"].get(sid)
+            if c is None:
+                continue  # CLI removed the chain mid-tick — respect it
+            c.update(mut)
+        fresh["state"]["window_resets"] = st["window_resets"]
+        fresh["state"]["last_remaining"] = st["last_remaining"]
+        save_config(self.cfg_path, fresh)
+
     def serve(self, interval: float | None = None) -> None:
-        interval = interval or float(self.cfg.get("interval_sec") or DEFAULT_INTERVAL_SEC)
+        if interval is None:
+            interval = float(load_config(self.cfg_path)["interval_sec"]
+                             or DEFAULT_INTERVAL_SEC)
         log.info("serving — poll every %ss, config %s", interval, self.cfg_path)
         while True:
             try:
@@ -584,6 +775,8 @@ def _status(cfg_path: Path, _args) -> int:
         print(f"quota [{src}]: worst remaining {rem:.0f}%" if rem is not None
               else f"quota [{src}]: no usable windows")
         for name, w in sorted(quota["windows"].items()):
+            if name.startswith("_") or not isinstance(w, dict):
+                continue
             print(f"  {name}: {w['remaining']:.0f}% remaining, reset @{w['reset']}")
     for sid, c in sorted(cfg["chains"].items()):
         print(f"  {sid}  [{c.get('state','armed')}]  {c['premium']} -> {c['fallback']} @ {float(c.get('at_pct', 0)):g}%")
@@ -596,8 +789,7 @@ def main(argv=None) -> int:
         description="Per-session Devin model chains: premium while quota "
                     "lasts, automatic fallback before the wall.")
     ap.add_argument("--config", type=Path, default=None,
-                    help="config file (default %(default)s)",
-                    )
+                    help="config file (default %(default)s)")
     sub = ap.add_subparsers(dest="cmd", required=True)
 
     p = sub.add_parser("serve", help="run the polling loop (component command)")

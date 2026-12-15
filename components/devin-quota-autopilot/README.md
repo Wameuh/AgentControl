@@ -33,13 +33,24 @@ client change required. Stdlib-only Python 3, single file.
   back until the quota window resets.
 - **Reset restore**: when the daily/weekly reset timestamp rolls (or
   the remaining percentage jumps back up), sessions still on the
-  fallback are returned to the premium model and the chain re-arms.
+  fallback are returned to the premium model **only if the worst
+  window is back under the chain threshold** — a partial reset (daily
+  rolls while weekly stays saturated) keeps the chain fired instead of
+  yo-yoing the model. The chain re-arms on restore.
 - **Never fights the user**: if the session's model diverges from what
   the chain expects (manual `/model` or picker change), the chain
   disarms (`manual`). It re-arms only on quota reset, and only if the
   session still sits on a chain model — a third model chosen by hand
   is left alone.
 - Non-`devin` sessions and sessions without a chain are ignored.
+- **Never interrupts a turn**: automatic switches are deferred while
+  the session is `working`/`starting` — a catalogue model switch can
+  recycle the agent process mid-turn, so the autopilot waits for an
+  idle/waiting/asleep boundary. It protects the quota, it never cuts
+  work.
+- **Config is re-read every poll** (default 5 min): `chain set/rm/
+  arm/disarm` issued while `serve` runs take effect on the next tick —
+  no restart needed.
 
 ## Install
 
@@ -119,9 +130,14 @@ Chains and state persist in
 
 `set_model` goes through the daemon's normal path (`session/set_model`
 or `session/set_config_option` for Devin): applied to the live agent
-without losing context, journaled as a `config_changed` sysline. On a
-working session it takes effect from the next model dispatch — the
-running turn is not interrupted.
+without losing context, journaled as a `config_changed` sysline.
+
+⚠️ **Caveat**: switching to a *catalogue* model can recycle the agent
+process — on a session mid-turn that interrupts the running turn. The
+autopilot therefore only issues automatic switches while the session
+is not `working`/`starting` (deferred to the next idle boundary); the
+manual `chain set` command still applies immediately, as an explicit
+user request.
 
 ## Tests
 
