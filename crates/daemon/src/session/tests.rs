@@ -2368,9 +2368,7 @@ fn catalog_snapshots_compact() {
     // Broadcast : même forme compacte (live == journal).
     for expected in ["commands_snapshot", "config_snapshot"] {
         match rx.try_recv().map(|e| e.kind) {
-            Ok(EventKind::System {
-                code: Some(c), ..
-            }) => assert_eq!(c, expected),
+            Ok(EventKind::System { code: Some(c), .. }) => assert_eq!(c, expected),
             other => panic!("expected {expected} sysline, got {other:?}"),
         }
     }
