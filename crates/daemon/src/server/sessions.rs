@@ -988,7 +988,18 @@ impl Daemon {
             .await
         {
             warn!("[{sid}] watchdog respawn failed: {e:#}");
-            s.mark_dead();
+            // Backend TOUJOURS mort (#518) : mark_dead() sortirait la
+            // session de dead_respawn_warranted et de
+            // l'orchestrateur — la ladder bornée (DEAD_RESPAWN_MAX)
+            // et agent_respawn_gave_up ne pourraient jamais aboutir.
+            // On conserve l'état error + la demande de respawn : le
+            // prochain tick retente. Backend vivant / autre cause →
+            // mark_dead historique.
+            if why == RespawnWhy::DeadBackend && s.agent_dead() {
+                s.note_dead_respawn_failed();
+            } else {
+                s.mark_dead();
+            }
         }
     }
 

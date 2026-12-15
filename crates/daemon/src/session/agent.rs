@@ -2304,6 +2304,39 @@ impl Session {
         }
     }
 
+    /// Échec d'un respawn DeadBackend alors que le backend est
+    /// toujours mort (#518) : NE PAS mark_dead — l'état « dead »
+    /// exclut la session de dead_respawn_warranted et de
+    /// l'orchestrateur, ce qui court-circuiterait la ladder bornée
+    /// (DEAD_RESPAWN_MAX) et agent_respawn_gave_up. On ré-affirme
+    /// last_error `dead` + état « error » et ré-arme
+    /// dead_respawn_req : le prochain tick watchdog retente.
+    /// No-op si le backend n'est plus mort (vrai mark_dead à la
+    /// charge de l'appelant).
+    pub fn note_dead_respawn_failed(&self) {
+        if !self.agent_dead.load(Ordering::SeqCst) {
+            return;
+        }
+        self.dead_respawn_req.store(true, Ordering::SeqCst);
+        let has_dead_err = self
+            .meta
+            .lock()
+            .unwrap()
+            .last_error
+            .as_ref()
+            .is_some_and(|le| le.kind == "dead");
+        if !has_dead_err {
+            self.set_last_error("dead", "agent backend exited — respawn failed", 1, None);
+        }
+        // « starting » possible si l'échec a frappé en plein
+        // handshake : dead_respawn_warranted l'exclut aussi —
+        // forcer « error » garde la session dans la ladder.
+        let st = self.meta_snapshot().state;
+        if !matches!(st.as_str(), "dead" | "asleep") {
+            self.set_state("error");
+        }
+    }
+
     /// Génération courante des spawns — comparée avant/après une
     /// opération pour détecter un kill/rebind intervenu entre-temps.
     pub fn generation(&self) -> u64 {
