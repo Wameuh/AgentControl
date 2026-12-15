@@ -283,9 +283,16 @@ renderer.bind({
         .then((info) => {
           const cur = app.current;
           if (!cur || cur.id !== sid) return;
-          cur.available_commands = info.meta.available_commands ?? [];
-          cur.config_options = info.meta.config_options ?? [];
-          cur.available_models = info.meta.available_models ?? [];
+          // Un tableau vide peut être un catalogue élidé dont la
+          // fusion session_catalogs a échoué — ne pas écraser des
+          // listes précédemment valides par du vide (revue #588).
+          const keepOr = <T,>(v: T[] | undefined, cur_: T[]) =>
+            v && v.length ? v : cur_;
+          cur.available_commands = keepOr(info.meta.available_commands, cur.available_commands ?? []);
+          cur.config_options = keepOr(info.meta.config_options, cur.config_options ?? []);
+          cur.available_models = keepOr(info.meta.available_models, cur.available_models ?? []);
+          cur.available_modes = keepOr(info.meta.available_modes, cur.available_modes ?? []);
+          cur.advisor_models = keepOr(info.meta.advisor_models, cur.advisor_models ?? []);
           cur.mode = info.meta.mode;
           cur.model = info.meta.model;
           chat.updateHeader();
