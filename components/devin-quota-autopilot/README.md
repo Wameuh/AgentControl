@@ -15,12 +15,17 @@ client change required. Stdlib-only Python 3, single file.
 
 ## How it works
 
-- Polls `SeatManagementService/GetUserStatus` (the same Connect endpoint
-  the `devin` CLI calls) every `interval_sec` (default 300 s) using the
-  local `credentials.toml` — the `windsurf_api_key` never leaves the
-  machine and is never logged.
-- Triggers on the **worst** of the daily/weekly remaining percentages:
-  when `100 - remaining ≥ at_pct` (default 90 %) the session's model is
+- Reads the account quota every `interval_sec` (default 300 s) from
+  the **best available source**:
+  1. the daemon's own `rate_limit` snapshot on devin sessions
+     (`session_info` — daemon ≥ the GetUserStatus milestone, single
+     upstream poll already done for you);
+  2. otherwise a direct `GetUserStatus` Connect call using the local
+     `credentials.toml` — the `windsurf_api_key` never leaves the
+     machine and is never logged.
+- Triggers on the **worst** quota window (daily, weekly, ACU cycle —
+  lowest remaining %): when `100 - remaining ≥ at_pct` (default 90 %)
+  the session's model is
   switched via the daemon `set_model` RPC — applied live, context
   preserved (visible in the session timeline as a `config_changed`
   sysline).
@@ -34,7 +39,6 @@ client change required. Stdlib-only Python 3, single file.
   disarms (`manual`). It re-arms only on quota reset, and only if the
   session still sits on a chain model — a third model chosen by hand
   is left alone.
-- Quota unavailable / API error → **no action** (never a blind switch).
 - Non-`devin` sessions and sessions without a chain are ignored.
 
 ## Install

@@ -78,8 +78,7 @@ def load_config(path: Path) -> dict:
     cfg.setdefault("api_base", None)
     cfg.setdefault("chains", {})
     state = cfg.setdefault("state", {})
-    state.setdefault("daily_reset", 0)
-    state.setdefault("weekly_reset", 0)
+    state.setdefault("window_resets", {})
     state.setdefault("last_remaining", None)
     return cfg
 
@@ -162,23 +161,40 @@ def fetch_quota(cfg: dict) -> dict | None:
     try:
         us = data["userStatus"]
         ps = us["planStatus"]
-        quota = {
-            "daily_remaining": _pct(ps.get("dailyQuotaRemainingPercent")),
-            "weekly_remaining": _pct(ps.get("weeklyQuotaRemainingPercent")),
-            "daily_reset": int(ps.get("dailyQuotaResetAtUnix") or 0),
-            "weekly_reset": int(ps.get("weeklyQuotaResetAtUnix") or 0),
-            "billing": (ps.get("planInfo") or {}).get("billingStrategy", ""),
-        }
+        plan = ps.get("planInfo") or data.get("planInfo") or {}
+        windows = {}
+        # proto3-JSON omits default scalars: a missing remaining field
+        # WITH a reset present means 0 remaining (saturated window),
+        # not an absent window — same rule as the daemon's parser.
+        for name, rem_key, reset_key in (
+            ("daily", "dailyQuotaRemainingPercent", "dailyQuotaResetAtUnix"),
+            ("weekly", "weeklyQuotaRemainingPercent", "weeklyQuotaResetAtUnix"),
+        ):
+            reset = _epoch(ps.get(reset_key))
+            rem = _pct(ps.get(rem_key))
+            if rem is None and reset is not None:
+                rem = 0.0
+            if rem is not None:
+                windows[name] = {"remaining": rem, "reset": reset or 0}
+        # ACU plans: consumed/limit → cycle window (reset = planEnd).
+        acu_limit = _num(ps.get("acuLimit") or ps.get("primaryAcuLimit"))
+        if acu_limit and acu_limit > 0:
+            consumed = _num(ps.get("acuConsumed")) or 0.0
+            windows["acu_cycle"] = {
+                "remaining": max(0.0, 100.0 * (1.0 - consumed / acu_limit)),
+                "reset": _rfc3339(ps.get("planEnd")) or 0,
+            }
     except (KeyError, TypeError, ValueError) as e:
         log.warning("quota: unexpected GetUserStatus shape: %s", e)
         return None
-    if quota["daily_remaining"] is None and quota["weekly_remaining"] is None:
-        log.debug("quota: no daily/weekly fields — plan without quota windows")
+    if not windows:
+        log.debug("quota: no usable quota windows — plan without quota")
         return None
-    return quota
+    return {"windows": windows,
+            "billing": plan.get("billingStrategy", "")}
 
 
-def _pct(v) -> float | None:
+def _num(v) -> float | None:
     if v is None:
         return None
     try:
@@ -187,9 +203,30 @@ def _pct(v) -> float | None:
         return None
 
 
+def _pct(v) -> float | None:
+    return _num(v)
+
+
+def _epoch(v) -> int | None:
+    n = _num(v)
+    return int(n) if n is not None else None
+
+
+def _rfc3339(v) -> int | None:
+    if not isinstance(v, str):
+        return None
+    try:
+        from datetime import datetime, timezone
+        return int(datetime.fromisoformat(v.replace("Z", "+00:00"))
+                   .astimezone(timezone.utc).timestamp())
+    except ValueError:
+        return None
+
+
 def worst_remaining(quota: dict) -> float | None:
-    vals = [v for v in (quota["daily_remaining"], quota["weekly_remaining"])
-            if v is not None]
+    "`windows` → lowest remaining % across all quota windows."
+    vals = [w["remaining"] for w in quota.get("windows", {}).values()
+            if w.get("remaining") is not None]
     return min(vals) if vals else None
 
 
@@ -326,43 +363,76 @@ class Engine:
         self.quota_fn = quota_fn or (lambda: fetch_quota(self.cfg))
         self.now = now_fn or time.time
 
+    def quota_from_daemon(self, devin_sessions: list[dict]) -> dict | None:
+        """Quota already polled by the daemon (devin_quota.rs distributes
+        GetUserStatus onto each devin session's `rate_limit` snapshot) —
+        preferred source: single upstream poll, defensive parsing done
+        daemon-side, works on daemon ≥ the #519 milestone. Returns None
+        when no devin session exposes a snapshot (old daemon, snapshot
+        not yet populated) → caller falls back to a direct fetch."""
+        for s in devin_sessions:
+            try:
+                info = self.daemon.call({"req": "session_info",
+                                         "session": s["id"]})
+            except Exception:
+                continue
+            rl = ((info or {}).get("meta") or {}).get("rate_limit") or {}
+            windows = {}
+            for w in rl.get("windows") or []:
+                util = _num(w.get("utilization"))
+                if util is None:
+                    continue
+                windows[w.get("name") or "window"] = {
+                    "remaining": max(0.0, 100.0 * (1.0 - util)),
+                    "reset": int(w.get("resets_at") or 0),
+                }
+            if windows:
+                return {"windows": windows, "billing": "daemon"}
+        return None
+
     # -- one cycle ------------------------------------------------------
 
     def tick(self) -> None:
         cfg = self.cfg
-        quota = self.quota_fn()
+        try:
+            sessions = {s.get("id"): s for s in self.daemon.list_sessions()}
+        except Exception as e:
+            log.warning("daemon list_sessions failed: %s", e)
+            return
+        devins = [s for s in sessions.values() if s.get("agent") == "devin"]
+        quota = self.quota_from_daemon(devins) or self.quota_fn()
         if quota is None:
             return  # never switch on missing data
 
-        remaining = worst_remaining(quota)
-        consumed = None if remaining is None else 100.0 - remaining
-
         st = cfg["state"]
-        # A reset timestamp only counts when it CHANGES from a known
-        # previous value — the first poll establishes the baseline,
-        # it must not look like a rollover (else every chain would
-        # "restore" premium on the first cycle after install).
-        reset = (st["daily_reset"] and quota["daily_reset"]
-                 and quota["daily_reset"] != st["daily_reset"]) or \
-                (st["weekly_reset"] and quota["weekly_reset"]
-                 and quota["weekly_reset"] != st["weekly_reset"])
+        # A window reset only counts when its timestamp CHANGES from a
+        # known previous value — the first poll establishes the
+        # baseline, it must not look like a rollover (else every chain
+        # would "restore" premium on the first cycle after install).
+        wresets = st["window_resets"]
+        reset = False
+        for name, w in quota["windows"].items():
+            r = int(w.get("reset") or 0)
+            prev = int(wresets.get(name) or 0)
+            if prev and r and r != prev:
+                reset = True
+            if r:
+                wresets[name] = r
         # A jump back up in remaining also means a window rolled over
         # (or the plan changed) — treat as reset.
-        if not reset and st["last_remaining"] is not None and remaining is not None \
+        remaining = worst_remaining(quota)
+        if not reset and st["last_remaining"] is not None \
+                and remaining is not None \
                 and remaining > st["last_remaining"] + 5:
             reset = True
-        if quota["daily_reset"]:
-            st["daily_reset"] = quota["daily_reset"]
-        if quota["weekly_reset"]:
-            st["weekly_reset"] = quota["weekly_reset"]
         if remaining is not None:
             st["last_remaining"] = remaining
 
         chains = cfg["chains"]
         if not chains:
             return
-        sessions = {s.get("id"): s for s in self.daemon.list_sessions()}
-        ctx = {"consumed_pct": consumed, "reset": reset, "now": self.now()}
+        ctx = {"consumed_pct": None if remaining is None else 100.0 - remaining,
+               "reset": reset, "now": self.now()}
 
         for sid, chain in list(chains.items()):
             meta = sessions.get(sid)
@@ -496,14 +566,25 @@ def _chain_state(cfg_path: Path, args, state: str) -> int:
 
 def _status(cfg_path: Path, _args) -> int:
     cfg = load_config(cfg_path)
-    quota = fetch_quota(cfg)
+    e = Engine(cfg_path)
+    try:
+        devins = [s for s in e.daemon.list_sessions()
+                  if s.get("agent") == "devin"]
+        quota = e.quota_from_daemon(devins)
+        src = "daemon"
+        if quota is None:
+            quota = fetch_quota(cfg)
+            src = "direct GetUserStatus"
+    except Exception as ex:
+        quota, src = None, f"unavailable ({ex})"
     if quota is None:
-        print("quota: unavailable")
+        print(f"quota: unavailable ({src})")
     else:
         rem = worst_remaining(quota)
-        print(f"quota: worst remaining {rem:.0f}% (daily {quota['daily_remaining']}, "
-              f"weekly {quota['weekly_remaining']})")
-        print(f"  resets: daily @ {quota['daily_reset']}, weekly @ {quota['weekly_reset']}")
+        print(f"quota [{src}]: worst remaining {rem:.0f}%" if rem is not None
+              else f"quota [{src}]: no usable windows")
+        for name, w in sorted(quota["windows"].items()):
+            print(f"  {name}: {w['remaining']:.0f}% remaining, reset @{w['reset']}")
     for sid, c in sorted(cfg["chains"].items()):
         print(f"  {sid}  [{c.get('state','armed')}]  {c['premium']} -> {c['fallback']} @ {float(c.get('at_pct', 0)):g}%")
     return 0

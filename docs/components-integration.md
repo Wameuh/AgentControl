@@ -546,9 +546,10 @@ mode    = "agent"   # empty = global `mode`
 
 `components/devin-quota-autopilot/` is a **self-contained, distributable
 plugin**: a stdlib-only Python program installed as a `process`
-component — no daemon or client change. It polls the Devin
-`GetUserStatus` quota endpoint itself (credentials.toml → Connect JSON,
-strategy "autonomous" of backlog #522) and drives `set_model` over the
+component — no daemon or client change. It reads the Devin account
+quota (daemon `rate_limit` snapshot when available, else a direct
+`GetUserStatus` poll via credentials.toml — backlog #522 strategy a+b)
+and drives `set_model` over the
 injected `AGENTCONTROL_TCP` socket to implement per-session model
 chains (premium while quota lasts → free model at a consumed-%
 threshold, hysteresis + reset restore, manual-override disarm). See

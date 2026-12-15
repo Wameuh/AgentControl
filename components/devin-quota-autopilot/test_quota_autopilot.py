@@ -10,8 +10,9 @@ import quota_autopilot as qa
 
 
 class FakeDaemon:
-    def __init__(self, sessions):
+    def __init__(self, sessions, infos=None):
         self.sessions = sessions
+        self.infos = infos or {}
         self.calls = []
 
     def list_sessions(self):
@@ -23,17 +24,36 @@ class FakeDaemon:
             if s["id"] == session:
                 s["model"] = model
 
+    def call(self, req):
+        if req.get("req") == "session_info":
+            return self.infos.get(req["session"], {})
+        raise RuntimeError(f"unexpected req {req}")
 
-QUOTA_MID = {"daily_remaining": 50.0, "weekly_remaining": 50.0,
-             "daily_reset": 1000, "weekly_reset": 2000, "billing": "BILLING_STRATEGY_QUOTA"}
-QUOTA_LOW = {"daily_remaining": 5.0, "weekly_remaining": 80.0,
-             "daily_reset": 1000, "weekly_reset": 2000, "billing": "BILLING_STRATEGY_QUOTA"}
-QUOTA_RESET = {"daily_remaining": 100.0, "weekly_remaining": 100.0,
-               "daily_reset": 3000, "weekly_reset": 4000, "billing": "BILLING_STRATEGY_QUOTA"}
+
+def Q(daily=50.0, weekly=50.0, dr=1000, wr=2000):
+    return {"windows": {
+                "daily": {"remaining": daily, "reset": dr},
+                "weekly": {"remaining": weekly, "reset": wr}},
+            "billing": "BILLING_STRATEGY_QUOTA"}
+
+
+QUOTA_MID = Q()
+QUOTA_LOW = Q(daily=5.0, weekly=80.0)      # worst remaining 5% → 95% consumed
+QUOTA_RESET = Q(daily=100.0, weekly=100.0, dr=3000, wr=4000)
 
 
 def session(sid="s-1", model="claude-fable-5-2-high"):
     return {"id": sid, "agent": "devin", "model": model, "state": "working"}
+
+
+def rl_info(util_daily=0.5, util_weekly=0.5, reset_daily=1000, reset_weekly=2000):
+    """session_info meta.rate_limit shape (daemon devin_quota snapshot)."""
+    return {"meta": {"rate_limit": {"windows": [
+        {"name": "daily", "status": "allowed", "utilization": util_daily,
+         "resets_at": reset_daily},
+        {"name": "weekly", "status": "allowed", "utilization": util_weekly,
+         "resets_at": reset_weekly},
+    ]}}}
 
 
 class EngineCase(unittest.TestCase):
@@ -46,13 +66,13 @@ class EngineCase(unittest.TestCase):
     def tearDown(self):
         self.tmp.cleanup()
 
-    def engine(self, sessions, chains):
+    def engine(self, sessions, chains, daemon=None):
         cfg = {"interval_sec": 300, "threshold_pct": 90, "credentials": None,
                "api_base": None, "chains": chains,
-               "state": {"daily_reset": 0, "weekly_reset": 0, "last_remaining": None}}
+               "state": {"window_resets": {}, "last_remaining": None}}
         self.cfg_path.write_text(json.dumps(cfg))
         e = qa.Engine(self.cfg_path,
-                      daemon=FakeDaemon(sessions),
+                      daemon=daemon or FakeDaemon(sessions),
                       quota_fn=lambda: self.quota[0],
                       now_fn=lambda: self.now[0])
         return e
@@ -82,8 +102,7 @@ class EngineCase(unittest.TestCase):
         self.assertEqual(self.saved_chain()["state"], "fired")
 
     def test_weekly_worst_wins(self):
-        q = dict(QUOTA_MID, daily_remaining=80.0, weekly_remaining=8.0)
-        self.quota[0] = q
+        self.quota[0] = Q(daily=80.0, weekly=8.0)
         e = self.engine([session()], self.chains())
         e.tick()
         self.assertEqual(e.daemon.calls, [("s-1", "swe-2-1-high")])
@@ -128,10 +147,10 @@ class EngineCase(unittest.TestCase):
 
     # -- reset / restore ---------------------------------------------------
 
-    def _primed_engine(self, sessions, chains):
+    def _primed_engine(self, sessions, chains, daemon=None):
         """Engine after one baseline poll — reset markers are only
         meaningful once observed (first tick establishes them)."""
-        e = self.engine(sessions, chains)
+        e = self.engine(sessions, chains, daemon=daemon)
         e.tick()
         e.daemon.calls.clear()
         return e
@@ -170,18 +189,44 @@ class EngineCase(unittest.TestCase):
 
     def test_remaining_jump_counts_as_reset(self):
         # same reset timestamps but remaining jumped 5→80: window rolled.
-        q = dict(QUOTA_MID, daily_remaining=80.0, weekly_remaining=80.0,
-                 daily_reset=1000, weekly_reset=2000)
         cfg = {"interval_sec": 300, "threshold_pct": 90, "credentials": None,
                "api_base": None, "chains": self.chains(state="fired", since=0.0),
-               "state": {"daily_reset": 1000, "weekly_reset": 2000,
+               "state": {"window_resets": {"daily": 1000, "weekly": 2000},
                          "last_remaining": 5.0}}
         self.cfg_path.write_text(json.dumps(cfg))
-        self.quota[0] = q
+        self.quota[0] = Q(daily=80.0, weekly=80.0)
         e = qa.Engine(self.cfg_path, daemon=FakeDaemon([session(model="swe-2-1-high")]),
                       quota_fn=lambda: self.quota[0], now_fn=lambda: self.now[0])
         e.tick()
         self.assertEqual(e.daemon.calls, [("s-1", "claude-fable-5-2-high")])
+
+    # -- daemon quota source (#519) ----------------------------------------
+
+    def test_daemon_snapshot_preferred_over_direct(self):
+        # Daemon says 50% remaining (fine), direct fetch would say 5%
+        # (would trigger) — the daemon source must win.
+        d = FakeDaemon([session()], infos={"s-1": rl_info()})
+        self.quota[0] = QUOTA_LOW
+        e = self.engine([session()], self.chains(), daemon=d)
+        e.tick()
+        self.assertEqual(e.daemon.calls, [])
+        self.assertEqual(self.saved_chain()["state"], "armed")
+
+    def test_daemon_snapshot_triggers_fallback(self):
+        # utilization 0.95 → 5% remaining → 95% consumed ≥ 90.
+        d = FakeDaemon([session()], infos={"s-1": rl_info(util_daily=0.95)})
+        self.quota[0] = QUOTA_MID
+        e = self.engine([session()], self.chains(), daemon=d)
+        e.tick()
+        self.assertEqual(e.daemon.calls, [("s-1", "swe-2-1-high")])
+        self.assertEqual(self.saved_chain()["state"], "fired")
+
+    def test_daemon_source_absent_falls_back_to_direct(self):
+        d = FakeDaemon([session()], infos={})  # no rate_limit snapshot
+        self.quota[0] = QUOTA_LOW
+        e = self.engine([session()], self.chains(), daemon=d)
+        e.tick()
+        self.assertEqual(e.daemon.calls, [("s-1", "swe-2-1-high")])
 
     # -- misc ---------------------------------------------------------------
 
@@ -203,11 +248,9 @@ class EngineCase(unittest.TestCase):
             def set_model(self, session, model):
                 raise RuntimeError("daemon down")
         self.quota[0] = QUOTA_LOW
-        cfg = json.loads(json.dumps({"interval_sec": 300, "threshold_pct": 90,
-                                     "credentials": None, "api_base": None,
-                                     "chains": self.chains(),
-                                     "state": {"daily_reset": 0, "weekly_reset": 0,
-                                               "last_remaining": None}}))
+        cfg = {"interval_sec": 300, "threshold_pct": 90, "credentials": None,
+               "api_base": None, "chains": self.chains(),
+               "state": {"window_resets": {}, "last_remaining": None}}
         self.cfg_path.write_text(json.dumps(cfg))
         e = qa.Engine(self.cfg_path, daemon=BadDaemon([session()]),
                       quota_fn=lambda: self.quota[0], now_fn=lambda: self.now[0])
@@ -226,6 +269,62 @@ class DecideCase(unittest.TestCase):
         self.assertEqual(qa.decide(chain, "P", ctx, 1000.0), "to_fallback")
         ctx["consumed_pct"] = None
         self.assertIsNone(qa.decide(chain, "P", ctx, 1000.0))
+
+
+class FetchCase(unittest.TestCase):
+    """GetUserStatus parsing — fixtures shaped like the real response."""
+
+    def _fetch(self, payload):
+        class R:
+            def __enter__(self): return self
+            def __exit__(self, *a): return False
+            def read(self): return json.dumps(payload).encode()
+        orig_urlopen = qa.urllib.request.urlopen
+        orig_creds = qa.read_credentials
+        qa.urllib.request.urlopen = lambda *a, **k: R()
+        qa.read_credentials = lambda p: {"windsurf_api_key": "k",
+                                         "api_server_url": "https://x"}
+        try:
+            return qa.fetch_quota({"credentials": None, "api_base": None})
+        finally:
+            qa.urllib.request.urlopen = orig_urlopen
+            qa.read_credentials = orig_creds
+
+    def test_parse_quota_windows(self):
+        q = self._fetch({"userStatus": {"planStatus": {
+            "planInfo": {"billingStrategy": "BILLING_STRATEGY_QUOTA"},
+            "dailyQuotaRemainingPercent": 100,
+            "weeklyQuotaRemainingPercent": 89,
+            "dailyQuotaResetAtUnix": "1797408000",
+            "weeklyQuotaResetAtUnix": 1797753600,
+            "overageBalanceMicros": "272122972",
+        }}, "planInfo": {"billingStrategy": "BILLING_STRATEGY_QUOTA"}})
+        self.assertEqual(q["windows"]["daily"]["remaining"], 100.0)
+        self.assertEqual(q["windows"]["daily"]["reset"], 1797408000)
+        self.assertEqual(q["windows"]["weekly"]["remaining"], 89.0)
+        self.assertEqual(qa.worst_remaining(q), 89.0)
+
+    def test_missing_remaining_with_reset_means_zero(self):
+        q = self._fetch({"userStatus": {"planStatus": {
+            "dailyQuotaResetAtUnix": 1797408000,   # no remaining field
+        }}})
+        self.assertEqual(q["windows"]["daily"]["remaining"], 0.0)
+
+    def test_no_quota_fields_returns_none(self):
+        self.assertIsNone(self._fetch({"userStatus": {"planStatus": {}}}))
+
+    def test_http_error_returns_none(self):
+        orig_urlopen = qa.urllib.request.urlopen
+        orig_creds = qa.read_credentials
+        qa.urllib.request.urlopen = lambda *a, **k: (_ for _ in ()).throw(OSError("boom"))
+        qa.read_credentials = lambda p: {"windsurf_api_key": "k",
+                                         "api_server_url": "https://x"}
+        try:
+            self.assertIsNone(qa.fetch_quota({"credentials": None,
+                                              "api_base": None}))
+        finally:
+            qa.urllib.request.urlopen = orig_urlopen
+            qa.read_credentials = orig_creds
 
 
 if __name__ == "__main__":
