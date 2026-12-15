@@ -4,6 +4,7 @@ mod caps;
 mod catalogue;
 mod components;
 mod costs;
+mod devin_quota;
 mod forges;
 mod journal;
 mod jsonutil;
@@ -519,6 +520,11 @@ async fn serve(root: &std::path::Path) -> Result<()> {
             .collect::<Vec<_>>()
             .join(", ")
     );
+
+    // Quota du compte devin (GetUserStatus hors-bande) → pastille
+    // rate_limit des sessions `devin` — un poll mutualisé, no-op tant
+    // qu'aucune session devin n'existe (devin_quota.rs).
+    devin_quota::spawn(daemon.clone());
 
     // Socket Unix
     let sock_path = root.join("daemon.sock");

@@ -611,6 +611,12 @@ pub struct RateLimitInfo {
     /// Raison de désactivation d'overage si rapportée.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub overage_disabled_reason: Option<String>,
+    /// Solde overage en micro-dollars (comptes à quota — ex. devin
+    /// `overageBalanceMicros`) : positif = crédit prépayé, négatif =
+    /// montant dû au-delà du forfait. Information d'infobulle, pas un
+    /// facteur de sévérité.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub overage_balance_micros: Option<i64>,
 }
 
 // ---------------------------------------------------------------------------

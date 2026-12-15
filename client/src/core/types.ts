@@ -235,6 +235,8 @@ export interface RateLimitInfo {
   is_using_overage?: boolean;
   overage_status?: string;
   overage_disabled_reason?: string;
+  /** Solde overage prépayé en micro-dollars (comptes quota devin). */
+  overage_balance_micros?: number;
 }
 
 export interface AcEvent {

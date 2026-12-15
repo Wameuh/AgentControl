@@ -97,6 +97,7 @@ fn rate_limit_event_wire() {
             is_using_overage: Some(false),
             overage_status: Some("rejected".into()),
             overage_disabled_reason: Some("org_level_disabled".into()),
+            overage_balance_micros: None,
         },
     };
     assert_eq!(ev.type_tag(), "rate_limit");

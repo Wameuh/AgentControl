@@ -534,6 +534,7 @@ export const en = {
   rl_badge: "Rate limit {pct}%",
   rl_reset_in: "reset in {d}",
   rl_overage: "overage in use",
+  rl_overage_balance: "overage balance {amt}",
   compact_lbl: "auto-compact",
   compact_opt_inherit: "default — {state}", compact_opt_on: "enabled", compact_opt_off: "disabled",
   compact_src_session: "session", compact_src_inherit: "global",

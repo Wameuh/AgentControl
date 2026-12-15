@@ -2221,6 +2221,42 @@ fn rate_limit_overage_covered_is_warn() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// Le quota de COMPTE devin arrive par une sonde externe, pas
+/// par le flux agent — `note_rate_limit_polled` stocke toujours le
+/// snapshot (session_info frais) mais ne journalise RIEN pour une
+/// session sans agent vivant : un quota global ne doit pas passer
+/// pour une activité locale (mtime events.jsonl → purge, last_event_ts
+/// → LRU). tmp_session n'a pas de stdin → is_alive() == false.
+#[test]
+fn rate_limit_polled_snapshot_without_agent_is_silent() {
+    let (s, dir) = tmp_session("ratelimit-polled");
+    assert!(!s.is_alive());
+    let mk = |util: f64| proto::RateLimitInfo {
+        status: "allowed".into(),
+        windows: vec![proto::RateLimitWindow {
+            name: "weekly".into(),
+            status: "allowed".into(),
+            utilization: util,
+            resets_at: Some(4_000_086_400),
+        }],
+        ..Default::default()
+    };
+    s.note_rate_limit_polled(mk(0.10));
+    s.note_rate_limit_polled(mk(0.63));
+    // Snapshot bien à jour malgré l'absence d'events.
+    assert_eq!(
+        s.rate_limit_snapshot().unwrap().windows[0].utilization,
+        0.63
+    );
+    let j = Journal::open(&dir).unwrap();
+    let page = j.read_page(&dir, None, 100).unwrap();
+    assert!(
+        page.iter().all(|e| e.kind.type_tag() != "rate_limit"),
+        "aucun event rate_limit journalisé pour une session sans agent"
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 /// #507 : un envoi sur session interrompue/en erreur est relançable —
 /// il enfile ET signale le wake (Ok(true)) ; pendant un spawn déjà en
 /// vol il enfile seul (Ok(false) — pas de second respawn, le drain

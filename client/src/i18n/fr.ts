@@ -534,6 +534,7 @@ export const fr: Record<Key, string> = {
   rl_badge: "Limite {pct} %",
   rl_reset_in: "reset dans {d}",
   rl_overage: "overage en cours",
+  rl_overage_balance: "solde overage {amt}",
   compact_lbl: "compact auto",
   compact_opt_inherit: "défaut — {state}", compact_opt_on: "activé", compact_opt_off: "désactivé",
   compact_src_session: "session", compact_src_inherit: "global",

@@ -448,6 +448,15 @@ fn parse_rate_limit(update: &Value) -> proto::RateLimitInfo {
             .get("overageDisabledReason")
             .and_then(Value::as_str)
             .map(String::from),
+        overage_balance_micros: update
+            .get("overageBalanceMicros")
+            .and_then(Value::as_i64)
+            .or_else(|| {
+                update
+                    .get("overageBalanceMicros")
+                    .and_then(Value::as_u64)
+                    .and_then(|u| i64::try_from(u).ok())
+            }),
     }
 }
 
