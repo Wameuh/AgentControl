@@ -470,14 +470,7 @@ impl UsageStore {
     /// Modèle courant rapporté par un event config — `config_options`
     /// historique ou sysline `config_snapshot` (#523) : split de
     /// l'intervalle ouvert sur le changement de modèle.
-    fn note_model(
-        sid: &str,
-        agent: &str,
-        st: &mut ScanState,
-        f: f64,
-        g: &mut Inner,
-        new: &str,
-    ) {
+    fn note_model(sid: &str, agent: &str, st: &mut ScanState, f: f64, g: &mut Inner, new: &str) {
         if new.is_empty() || st.cur_model.as_deref() == Some(new) {
             return;
         }
