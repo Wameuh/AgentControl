@@ -203,6 +203,10 @@ export class EventRenderer {
     /** Message agent rendu → le TTS y attache son bouton haut-parleur
      *  (no-op hors Android). */
     agentText: (_el: HTMLElement, _ev: AcEvent) => {},
+    /** Sysline catalogue #523 (commands_snapshot / config_snapshot)
+     *  reçue en live : le journal ne porte plus le payload — le
+     *  client re-sonde session_info pour picker modèle / commandes. */
+    catalogsChanged: () => {},
   };
 
   bind(d: Partial<typeof this.deps>) {
@@ -502,6 +506,16 @@ export class EventRenderer {
         // ■ Interrompre du header (#501). Live seulement : un bouton
         // sur un event rejoué viserait une file qui n'existe plus.
         const wcode = typeof ev.code === "string" ? ev.code : "";
+        // Snapshot de catalogue (#523) : le payload n'est plus dans
+        // l'event — session_info (catalogs fusionnés) fait foi.
+        // Live seulement : au replay la session_info d'ouverture a
+        // déjà fourni les listes à jour.
+        if (
+          live && app.current &&
+          (wcode === "commands_snapshot" || wcode === "config_snapshot")
+        ) {
+          this.deps.catalogsChanged();
+        }
         if (
           live && app.current &&
           (wcode === "watchdog_silence" || wcode === "watchdog_escalate" ||

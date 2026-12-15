@@ -11,7 +11,7 @@ import "./mesh-bg.ts";
 import { invoke, listen, isWeb } from "./core/bridge";
 import { $, logUi, notify, copyText } from "./core/dom";
 import { app } from "./core/state";
-import { call, initRpc } from "./core/rpc";
+import { call, callBg, initRpc } from "./core/rpc";
 import { initModalGuard } from "./core/modal";
 import { connKeyOf, connLabel } from "./core/conn";
 import {
@@ -263,6 +263,29 @@ renderer.bind({
   statusChanged: () => void sidebar.refresh(),
   openSession: (id) => void chat.open(id, false, "", true),
   agentText: (el, ev) => tts.attachMsg(el, ev),
+  // #523 — sysline catalogue live (commands_snapshot/config_snapshot) :
+  // le payload n'est plus poussé dans l'event, session_info (catalogs
+  // fusionnés via session_catalogs) fournit les listes fraîches.
+  catalogsChanged: () => {
+    const s = app.current;
+    if (!s) return;
+    const sid = s.id;
+    void callBg<{ meta: SessionMeta }>("session_info", {
+      session: sid,
+      conn: s.conn,
+    })
+      .then((info) => {
+        const cur = app.current;
+        if (!cur || cur.id !== sid) return;
+        cur.available_commands = info.meta.available_commands ?? [];
+        cur.config_options = info.meta.config_options ?? [];
+        cur.available_models = info.meta.available_models ?? [];
+        cur.mode = info.meta.mode;
+        cur.model = info.meta.model;
+        chat.updateHeader();
+      })
+      .catch(() => {});
+  },
 });
 // Canaux d'alerte branchés sur le diff partagé (state-diff) — sons et
 // notifications OS restent indépendants mais voient les mêmes transitions.

@@ -2297,3 +2297,84 @@ async fn send_resumable_states() {
     }
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+/// #523 : commands_available/config_options sont des snapshots
+/// d'état non bornés — journalisés ET poussés sous forme compacte
+/// (sysline de dénombrement), le catalogue vivant dans meta
+/// (session_info/session_catalogs). `model` reste dans params pour
+/// la timeline de coûts (usage.rs).
+#[test]
+fn catalog_snapshots_compact() {
+    let (s, dir) = tmp_session("catalog-snap");
+    let mut rx = s.events_tx.subscribe();
+    s.emit(EventKind::CommandsAvailable {
+        commands: vec![
+            proto::CmdInfo::Full {
+                name: "/a".into(),
+                description: "x".repeat(10_000),
+                hint: String::new(),
+            },
+            proto::CmdInfo::Name("/b".into()),
+        ],
+    });
+    s.emit(EventKind::ConfigOptions {
+        options: vec![
+            proto::ConfigOption {
+                id: "model".into(),
+                category: "model".into(),
+                current_value: "swe-2".into(),
+                options: vec![
+                    proto::ConfigOpt {
+                        value: "a".into(),
+                        ..Default::default()
+                    },
+                    proto::ConfigOpt {
+                        value: "b".into(),
+                        ..Default::default()
+                    },
+                ],
+                ..Default::default()
+            },
+            proto::ConfigOption {
+                id: "thought_level".into(),
+                current_value: "high".into(),
+                ..Default::default()
+            },
+        ],
+    });
+    // Journal : deux syslines compactes, aucun payload catalogue.
+    let page = Journal::open(&dir)
+        .unwrap()
+        .read_page(&dir, None, 100)
+        .unwrap();
+    let systems: Vec<(String, serde_json::Value)> = page
+        .iter()
+        .filter_map(|e| match &e.kind {
+            EventKind::System {
+                code: Some(c),
+                params: Some(p),
+                ..
+            } => Some((c.clone(), p.clone())),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(systems.len(), 2, "journal: {systems:?}");
+    assert_eq!(systems[0].0, "commands_snapshot");
+    assert_eq!(systems[0].1["commands"], 2);
+    assert_eq!(systems[1].0, "config_snapshot");
+    assert_eq!(systems[1].1["options"], 2);
+    assert_eq!(systems[1].1["models"], 2);
+    assert_eq!(systems[1].1["model"], "swe-2");
+    // Broadcast : même forme compacte (live == journal).
+    for expected in ["commands_snapshot", "config_snapshot"] {
+        match rx.try_recv().map(|e| e.kind) {
+            Ok(EventKind::System {
+                code: Some(c),
+                params: _,
+                ..
+            }) => assert_eq!(c, expected),
+            other => panic!("expected {expected} sysline, got {other:?}"),
+        }
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
