@@ -1,0 +1,13 @@
+# components.toml snippet — paste into ~/.agentcontrol/components.toml
+# (or `acctl comp add devin-quota-autopilot --kind process --cmd
+#  "~/.local/bin/devin-quota-autopilot serve" --autostart`).
+
+[[components]]
+name = "devin-quota-autopilot"
+kind = "process"
+command = ["~/.local/bin/devin-quota-autopilot", "serve"]
+autostart = true
+restart = "on-failure"
+restart_sec = 10
+healthcheck = { kind = "process" }
+description = "Devin model chains — premium while quota lasts, auto fallback at threshold"
