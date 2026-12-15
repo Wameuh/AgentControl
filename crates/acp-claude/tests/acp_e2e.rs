@@ -2933,3 +2933,122 @@ async fn first_turn_init_keeps_chosen_model_alias() {
     let opt = thought_level_opt(&u["configOptions"]).expect("thought_level perdu");
     assert_eq!(opt["currentValue"], "high", "{u}");
 }
+
+// ---------------------------------------------------------------------------
+// #518 — mort interne du process claude : jamais silencieuse.
+// ---------------------------------------------------------------------------
+
+/// claude meurt en plein tour (stdout se ferme sans result) :
+/// l'adaptateur émet `agent_process_exited` AVANT de solder le
+/// prompt en erreur, et les prompts suivants échouent « not
+/// running » — la mort n'est plus invisible pour le démon.
+#[tokio::test]
+async fn internal_claude_death_is_surfaced() {
+    let turn = json!([
+        asst_end("partial"),
+        {"_exit": 1},
+    ]);
+    let mut scen = init_scenario(json!([turn]));
+    scen["default_turn"] = json!([]);
+    scen["_env"] = fast_env();
+    let (mut c, _d) = start(scen).await;
+    let r = handshake(&mut c).await;
+    let sid = r["sessionId"].as_str().unwrap().to_string();
+
+    // Prompt en vol au moment de la mort.
+    let id = c.next_id;
+    c.next_id += 1;
+    c.send(
+        json!({"jsonrpc":"2.0","id":id,"method":"session/prompt","params":{
+        "sessionId":sid,"prompt":[{"type":"text","text":"hi"}]}}),
+    )
+    .await;
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(30);
+    let mut resp = None;
+    let mut saw_exited = false;
+    while resp.is_none() {
+        let v = c.recv(deadline).await;
+        if v.get("id") == Some(&json!(id)) {
+            resp = Some(v);
+            continue;
+        }
+        if let Some(u) = v.pointer("/params/update") {
+            if u["sessionUpdate"] == "agent_process_exited" {
+                saw_exited = true;
+                assert!(
+                    u["message"].as_str().unwrap_or("").contains("exited"),
+                    "message de mort absente: {u}"
+                );
+            }
+        }
+    }
+    assert!(saw_exited, "agent_process_exited non émis");
+    let resp = resp.unwrap();
+    assert!(
+        resp.get("error").is_some(),
+        "prompt aurait dû échouer: {resp}"
+    );
+    assert!(
+        resp["error"]["message"]
+            .as_str()
+            .unwrap_or("")
+            .contains("exited"),
+        "erreur de mort attendue: {resp}"
+    );
+
+    // Prompt suivant sur le cadavre : erreur explicite, pas de hang.
+    let v = send_prompt(&mut c, &sid, "again").await;
+    assert!(
+        v["error"]["message"]
+            .as_str()
+            .unwrap_or("")
+            .contains("not running"),
+        "prompt sur cadavre: {v}"
+    );
+}
+
+/// Mort VOLONTAIRE (cancel→kill du watchdog sur process wedged) :
+/// pas de notice `agent_process_exited` — le démon connaît déjà la
+/// cause (« claude process killed », respawn #501).
+#[tokio::test]
+async fn voluntary_kill_emits_no_exit_notice() {
+    let turn = json!([
+        {"type":"assistant","message":{"role":"assistant","content":[
+            {"type":"text","text":"demi-phrase coupée"}]}},
+        // rien d'autre — pas de result, pas d'end_turn : wedged.
+    ]);
+    let mut scen = init_scenario(json!([turn]));
+    scen["default_turn"] = json!([]);
+    scen["_env"] = fast_env();
+    let (mut c, _d) = start(scen).await;
+    let r = handshake(&mut c).await;
+    let sid = r["sessionId"].as_str().unwrap().to_string();
+
+    let id = c.next_id;
+    c.next_id += 1;
+    c.send(
+        json!({"jsonrpc":"2.0","id":id,"method":"session/prompt","params":{
+        "sessionId":sid,"prompt":[{"type":"text","text":"hang"}]}}),
+    )
+    .await;
+    // Laisse le silence s'installer puis cancel → interrupt ignoré
+    // (pas d'on_interrupt) → cancel_grace → kill volontaire.
+    tokio::time::sleep(Duration::from_millis(600)).await;
+    c.notify("session/cancel", json!({"sessionId":sid})).await;
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(30);
+    let mut resp = None;
+    while resp.is_none() {
+        let v = c.recv(deadline).await;
+        if v.get("id") == Some(&json!(id)) {
+            resp = Some(v);
+        }
+    }
+    assert!(resp.unwrap().get("error").is_some());
+    // Aucun agent_process_exited dans les notifications collectées.
+    let leaked = c.notes.lock().unwrap().iter().any(|n| {
+        n.pointer("/params/update/sessionUpdate")
+            .and_then(Value::as_str)
+            == Some("agent_process_exited")
+    });
+    assert!(!leaked, "notice de mort sur kill volontaire");
+}

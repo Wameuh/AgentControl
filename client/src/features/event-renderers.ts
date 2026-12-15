@@ -529,7 +529,31 @@ export class EventRenderer {
         // revue PR #561).
         if (live && app.current) {
           const code = ev.code;
-          if (
+          if (code === "agent_process_exited") {
+            // Mort du backend agent (#518) : l'adaptateur est zombie —
+            // la session passe en error:dead sans retry. Sans cette
+            // synchro le client garderait un last_error rate_limit
+            // périmé (compte à rebours d'une reprise qui ne peut plus
+            // rien livrer) et app.alive=true masquerait le bouton
+            // Reprendre — session_info rend déjà alive=false puisque
+            // is_alive() tombe côté démon.
+            const p =
+              ev.params && typeof ev.params === "object" && !Array.isArray(ev.params)
+                ? (ev.params as Record<string, unknown>)
+                : {};
+            const msg = typeof p.msg === "string" ? p.msg : "";
+            const prev = app.current.last_error;
+            app.current.last_error = {
+              message: msg || prev?.message || "",
+              kind: "dead",
+              at: typeof ev.ts === "string" ? ev.ts : prev?.at ?? "",
+              count: prev?.kind === "dead" ? prev.count : 1,
+              retry_at: null,
+            };
+            app.alive = false;
+            this.deps.metaChanged();
+            this.deps.statusChanged();
+          } else if (
             code === "err_rate_limit" || code === "err_quota" ||
             code === "err_other" || code === "err_transient"
           ) {

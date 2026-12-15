@@ -646,6 +646,12 @@ fn err_recover_verdict_bounded_ladder() {
         ErrRecover::Recover(1),
         v(Some("rate_limit"), false, ERROR_STALE_S + 1.0, &empty)
     );
+    // #518 : backend mort (kind `dead`) → même reprise kill+respawn
+    // à contexte préservé quand le watchdog est désactivé/échoué.
+    assert_eq!(
+        ErrRecover::Recover(1),
+        v(Some("dead"), false, ERROR_STALE_S + 1.0, &empty)
+    );
     // Gap inter-tentatives non écoulé → Skip.
     let rec = json!({ "n": 1, "at": now - ERROR_RETRY_GAP_S + 1.0 });
     assert_eq!(ErrRecover::Skip, v(Some("other"), false, 10_000.0, &rec));

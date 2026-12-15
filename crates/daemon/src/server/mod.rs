@@ -2609,16 +2609,28 @@ pub async fn watchdog(daemon: Arc<Daemon>) {
             // dans watchdog_respawn (état error + last_error kill-ish
             // encore en place, ou silence frais pour le timer).
             let timer = s.watchdog_tick(&cfg);
-            // respawn_secs = 0 désactive AUSSI le respawn piloté
-            // par l'erreur de tour — la demande est toujours
-            // consommée (pas de résidu pour un réarmement futur)
-            // mais ignorée.
+            // respawn_secs = 0 désactive AUSSI les respawns pilotés
+            // par l'erreur de tour et la mort du backend — les
+            // demandes sont toujours consommées (pas de résidu pour
+            // un réarmement futur) mais ignorées.
             let turn_error = s.take_respawn_request() && cfg.respawn_secs > 0;
-            if timer || turn_error {
+            let dead = s.take_dead_respawn_request() && cfg.respawn_secs > 0;
+            if timer || turn_error || dead {
+                // Priorité : la mort backend prouvée (agent_dead)
+                // l'emporte sur les demandes plus anciennes — une
+                // seule tâche, la revalidation dans watchdog_respawn
+                // tranche.
+                let why = if dead {
+                    sessions::RespawnWhy::DeadBackend
+                } else if turn_error {
+                    sessions::RespawnWhy::TurnError
+                } else {
+                    sessions::RespawnWhy::Timer
+                };
                 let d = Arc::clone(&daemon);
                 let t = Arc::clone(s);
                 tokio::spawn(async move {
-                    d.watchdog_respawn(&t, turn_error).await;
+                    d.watchdog_respawn(&t, why).await;
                 });
             }
         }

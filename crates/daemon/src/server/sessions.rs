@@ -9,6 +9,24 @@ use proto::{EventKind, SessionMeta};
 use crate::session::SteerOutcome;
 use crate::tui;
 
+/// Origine d'une demande de respawn watchdog — détermine la
+/// revalidation (`respawn_warranted` vs `dead_respawn_warranted`)
+/// et le texte journalisé.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum RespawnWhy {
+    /// Backstop timer : tour ouvert + silence prolongé après
+    /// interrupt (#501).
+    Timer,
+    /// Échec de tour « kill attendu » après cancel watchdog
+    /// (adaptateur a soldé le process wedged, #501).
+    TurnError,
+    /// Backend agent mort signalé par l'adaptateur
+    /// (`agent_process_exited`) ou un RPC « process not
+    /// running »/« process exited » — adaptateur zombie à
+    /// recycler, file conservée (#518).
+    DeadBackend,
+}
+
 impl Daemon {
     /// Liste triée (created_at décroissant) des metas avec l'état « wait »
     /// dérivé — partagée par list_sessions et sa variante paginée : la
@@ -866,25 +884,18 @@ impl Daemon {
         });
     }
 
-    /// Backstop watchdog « tour silencieux » (#501) : le
-    /// `session/cancel` automatique est parti il y a `respawn_secs`
-    /// et le silence complet persiste — le tour est mort avec le
-    /// process wedged (l'adaptateur a déjà appliqué sa grâce
-    /// cancel→kill). Kill + respawn à contexte préservé
-    /// (`session/load` → `--resume` côté adaptateur) : la file et la
-    /// compaction reprennent là où le wedge les a laissées. Déclenché
-    /// par la boucle watchdog (watch.rs) au plus une fois par
-    /// épisode de silence.
-    /// `from_turn_error` = la demande vient du chemin d'erreur du
-    /// tour (kill cancel→kill de l'adaptateur déjà soldé) : la
-    /// session est alors en « error » — `respawn_warranted`
-    /// revalide que cet état est TOUJOURS en place (une action
-    /// utilisateur entre la pose et ce tick invalide la demande).
-    pub(super) async fn watchdog_respawn(
-        self: &Arc<Self>,
-        s: &Arc<Session>,
-        from_turn_error: bool,
-    ) {
+    /// Backstop watchdog « tour silencieux » (#501) et mort du
+    /// backend agent (#518) : kill + respawn à contexte préservé
+    /// (`session/load` → `--resume` côté adaptateur) — la file et la
+    /// compaction reprennent là où l'arrêt les a laissées. Déclenché
+    /// par la boucle watchdog au plus une fois par épisode de
+    /// silence ou par mort signalée.
+    /// La revalidation dépend de l'origine (`RespawnWhy`) : état
+    /// error kill-ish encore en place pour TurnError, silence frais
+    /// pour Timer, agent_dead + état récupérable pour DeadBackend —
+    /// une action utilisateur entre la pose et ce tick invalide la
+    /// demande dans tous les cas.
+    pub(super) async fn watchdog_respawn(self: &Arc<Self>, s: &Arc<Session>, why: RespawnWhy) {
         let sid = s.meta_snapshot().id;
         // Override catalogue en vol : un spawn ACP concurrent
         // violerait le side-channel — le prochain tick ne redemande
@@ -896,15 +907,53 @@ impl Daemon {
         // tâche, une action utilisateur explicite (Kill/Sleep/
         // Resume/Clear) a pu changer l'état — ne pas tuer un agent
         // qu'il vient de reprendre ou d'endormir (#501 review).
-        if !s.respawn_warranted(self.watchdog.silence_secs, from_turn_error) {
+        let warranted = match why {
+            RespawnWhy::TurnError => s.respawn_warranted(self.watchdog.silence_secs, true),
+            RespawnWhy::Timer => s.respawn_warranted(self.watchdog.silence_secs, false),
+            RespawnWhy::DeadBackend => s.dead_respawn_warranted(),
+        };
+        if !warranted {
             return;
         }
-        s.emit(EventKind::sys(
-            "watchdog_respawn",
-            serde_json::json!({}),
-            "watchdog: turn still silent after auto-interrupt — respawning the agent (context preserved)",
-        ));
-        warn!("[{sid}] watchdog: respawn after ignored interrupt");
+        // Borne crash-loop (#518) : un backend qui meurt à chaque
+        // spawn ne doit pas faire tourner kill+session/load sans
+        // fin — le compteur ne se remet à zéro que sur un tour
+        // réussi (TurnOutcome::Ok), pas sur un simple spawn.
+        if why == RespawnWhy::DeadBackend {
+            let n = s.note_dead_respawn_attempt();
+            if n > crate::session::DEAD_RESPAWN_MAX {
+                // `attempts` = respawns RÉELLEMENT exécutés : la
+                // tentative refusée (n) n'a pas tué de process —
+                // DEAD_RESPAWN_MAX est exactement ce nombre.
+                s.emit(EventKind::sys(
+                    "agent_respawn_gave_up",
+                    serde_json::json!({
+                        "attempts": crate::session::DEAD_RESPAWN_MAX
+                    }),
+                    format!(
+                        "agent backend keeps dying — auto-respawn stopped after {} attempts (resume manually)",
+                        crate::session::DEAD_RESPAWN_MAX
+                    ),
+                ));
+                warn!("[{sid}] watchdog: dead-backend respawn cap reached ({n})");
+                return;
+            }
+        }
+        // `cause` distingue la mort backend (#518) du silence de tour
+        // (#501) : le client a une clé i18n dédiée — sans elle la
+        // sysline afficherait la cause « toujours silencieux ».
+        let (text, params) = match why {
+            RespawnWhy::DeadBackend => (
+                "agent backend exited — respawning the agent (context preserved)",
+                serde_json::json!({ "cause": "dead_backend" }),
+            ),
+            _ => (
+                "watchdog: turn still silent after auto-interrupt — respawning the agent (context preserved)",
+                serde_json::json!({}),
+            ),
+        };
+        s.emit(EventKind::sys("watchdog_respawn", params, text));
+        warn!("[{sid}] watchdog: respawn ({why:?})");
         // Solde les RPC en vol et invalide la génération — le
         // on_agent_exit du vieux reader se tait, la retenue d'erreur
         // (« claude process killed ») tombe avec le cycle.
@@ -939,7 +988,18 @@ impl Daemon {
             .await
         {
             warn!("[{sid}] watchdog respawn failed: {e:#}");
-            s.mark_dead();
+            // Backend TOUJOURS mort (#518) : mark_dead() sortirait la
+            // session de dead_respawn_warranted et de
+            // l'orchestrateur — la ladder bornée (DEAD_RESPAWN_MAX)
+            // et agent_respawn_gave_up ne pourraient jamais aboutir.
+            // On conserve l'état error + la demande de respawn : le
+            // prochain tick retente. Backend vivant / autre cause →
+            // mark_dead historique.
+            if why == RespawnWhy::DeadBackend && s.agent_dead() {
+                s.note_dead_respawn_failed();
+            } else {
+                s.mark_dead();
+            }
         }
     }
 
@@ -1259,10 +1319,6 @@ impl Daemon {
             Some(self.ensure_agent_slot(&meta.agent).await?)
         };
         let was_asleep = s.leave_asleep();
-        // Génération avant le spawn : un kill/rebind intervenu (clear,
-        // sleep, rebind) la change — la session ne doit alors PAS être
-        // rendormie sur échec, l'état appartient au nouveau cycle.
-        let gen0 = s.generation();
         let profile = self
             .agents
             .read()
@@ -1280,6 +1336,23 @@ impl Daemon {
             s.mark_spawning();
         }
         drop(slot);
+        // Backend mort mais adaptateur zombie (#518) : kill_for_respawn
+        // solde les acp_pending et tue le cadavre AVANT le spawn —
+        // sinon spawn_agent_once écraserait stdin_tx/child en
+        // laissant les requêtes de l'ancien process sans réponse
+        // (son on_agent_exit est muet par génération) et le
+        // process adaptateur fuirait.
+        if s.agent_dead() {
+            s.kill_for_respawn().await;
+        }
+        // Génération avant le spawn : un kill/rebind intervenu (clear,
+        // sleep, rebind) la change — la session ne doit alors PAS être
+        // rendormie sur échec, l'état appartient au nouveau cycle.
+        // Capturée APRÈS le kill interne du zombie (#518 review) :
+        // kill_for_respawn pose supplant_mark à la nouvelle génération
+        // — une baseline antérieure le lirait comme un kill externe
+        // et empêcherait le retour à asleep sur échec de spawn.
+        let gen0 = s.generation();
         // Ré-affirmer le modèle demandé après session/load : le store
         // natif peut avoir persisté un autre modèle (défaut du compte,
         // changement hors démon) — sans push, le résumé tourne sur le

@@ -740,9 +740,10 @@ pub struct SessionMeta {
     #[serde(default)]
     pub context_size: Option<u64>,
     /// Dernier échec de tour session/prompt (état "error") — kind :
-    /// rate_limit | quota | model | auth | other. `rate_limit` =
+    /// rate_limit | quota | model | auth | dead | other. `rate_limit` =
     /// throttle transitoire à reprise auto ; `quota` = forfait/compte
-    /// épuisé, bloqué sans retry jusqu'à action humaine. Effacé au
+    /// épuisé, bloqué sans retry jusqu'à action humaine ; `dead` =
+    /// backend agent mort, réparé par respawn (#518). Effacé au
     /// premier tour réussi ou reset de cycle (spawn, /clear,
     /// set_model…).
     #[serde(default)]
@@ -782,7 +783,11 @@ pub struct WaitInfo {
 pub struct LastError {
     /// Message d'erreur brut (tronqué à la pose).
     pub message: String,
-    /// Classification : rate_limit | quota | model | auth | other.
+    /// Classification : rate_limit | quota | model | auth | dead |
+    /// other. `dead` = backend agent mort signalé par l'adaptateur
+    /// ou un RPC « process not running » — réparé par respawn
+    /// (watchdog ou orchestrateur), jamais un « other » terminal
+    /// (#518).
     pub kind: String,
     /// Horodatage du premier échec de la série — conservé tant que le
     /// kind ne change pas (comme `count`) : base de l'âge « en erreur

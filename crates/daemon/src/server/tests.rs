@@ -2070,6 +2070,147 @@ for line in sys.stdin:
     assert_eq!(m.native_session_id.as_deref(), Some("native-err-1"));
 }
 
+/// #518 review : un respawn `DeadBackend` qui échoue pendant
+/// session/load (backend mort à chaque tentative) ne doit PAS
+/// `mark_dead()` — l'état « dead » exclut la session de
+/// `dead_respawn_warranted` et de l'orchestrateur, ce qui
+/// court-circuiterait la ladder `DEAD_RESPAWN_MAX` et
+/// `agent_respawn_gave_up`. Attendu : état error conservé,
+/// `dead_respawn_req` ré-armée à chaque échec, gave_up au cap.
+#[tokio::test]
+async fn watchdog_dead_backend_respawn_failure_keeps_retrying() {
+    let d = daemon_test("wddead").await;
+    let dir = std::env::temp_dir().join(format!("ac-wddead-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    // Backend qui meurt PENDANT session/load : notice
+    // agent_process_exited PUIS Err — le vrai comportement
+    // acp-claude (handle_load revérifie is_dead après le replay).
+    let script = dir.join("fake-dead-load.py");
+    std::fs::write(
+        &script,
+        r#"import sys, json
+
+def ok(mid, result):
+    print(json.dumps({"jsonrpc": "2.0", "id": mid, "result": result}), flush=True)
+
+def err(mid, message):
+    print(json.dumps({"jsonrpc": "2.0", "id": mid,
+        "error": {"code": -32000, "message": message}}), flush=True)
+
+def update(sid, upd):
+    print(json.dumps({"jsonrpc": "2.0", "method": "session/update",
+        "params": {"sessionId": sid, "update": upd}}), flush=True)
+
+for line in sys.stdin:
+    line = line.strip()
+    if not line:
+        continue
+    msg = json.loads(line)
+    mid = msg.get("id")
+    method = msg.get("method")
+    params = msg.get("params") or {}
+    if mid is None:
+        continue
+    if method == "initialize":
+        ok(mid, {"protocolVersion": 1,
+                 "agentCapabilities": {"loadSession": True}})
+    elif method == "session/load":
+        sid = params.get("sessionId")
+        update(sid, {"sessionUpdate": "agent_process_exited",
+                     "message": "claude process exited (exit status: 1)"})
+        err(mid, "claude process exited during session/load")
+    elif method == "session/new":
+        ok(mid, {"sessionId": "new-native-1"})
+    elif method == "session/prompt":
+        err(mid, "claude process not running")
+"#,
+    )
+    .unwrap();
+    let mut profile = advisor_profile(&[]);
+    profile.name = "fakewd".into();
+    profile.commands = vec![vec!["python3".into(), script.display().to_string()]];
+    d.agents.write().await.insert("fakewd".into(), profile);
+    let mut tm = test_meta("s-wd");
+    tm.agent = "fakewd".into();
+    tm.state = "error".into();
+    tm.native_session_id = Some("native-wd-1".into());
+    tm.last_error = Some(proto::LastError {
+        message: "claude process not running".into(),
+        kind: "dead".into(),
+        at: proto::now_iso(),
+        count: 1,
+        retry_at: None,
+    });
+    let sdir = crate::session::Session::create_dir(&d.root, &tm).unwrap();
+    let s = crate::session::Session::open(sdir, &d.compact, Arc::clone(&d.caps)).unwrap();
+    d.sessions.write().await.insert("s-wd".into(), s.clone());
+
+    // Mort initiale : spawn direct → les deux tentatives de
+    // spawn_attempts voient la mort au load → agent_dead posé par
+    // la notice, dead_respawn_req armée.
+    let cmd = vec!["python3".to_string(), script.display().to_string()];
+    let r = s
+        .spawn_agent(
+            &cmd,
+            &Default::default(),
+            Some("native-wd-1".into()),
+            true,
+            serde_json::json!([]),
+            None,
+            crate::session::SpawnHints::default(),
+        )
+        .await;
+    assert!(r.is_err(), "spawn sur backend mort doit échouer");
+    assert!(s.agent_dead(), "backend mort non marqué");
+    assert!(
+        s.take_dead_respawn_request(),
+        "demande de respawn armée par la mort"
+    );
+
+    // watchdog_respawn(DeadBackend) : spawn retombe sur la mort →
+    // la session doit RESTER error avec la demande ré-armée, pas
+    // passer dead (sinon plus aucune reprise automatique).
+    d.watchdog_respawn(&s, super::sessions::RespawnWhy::DeadBackend)
+        .await;
+    let m = s.meta_snapshot();
+    assert_eq!(
+        m.state, "error",
+        "un respawn mort-né ne doit pas marquer la session dead"
+    );
+    assert_eq!(
+        m.last_error.as_ref().map(|le| le.kind.as_str()),
+        Some("dead")
+    );
+    assert!(s.agent_dead());
+    assert!(
+        s.take_dead_respawn_request(),
+        "dead_respawn_req doit être ré-armée après l'échec"
+    );
+
+    // Deuxième tentative : même issue — la ladder continue.
+    d.watchdog_respawn(&s, super::sessions::RespawnWhy::DeadBackend)
+        .await;
+    assert_eq!(s.meta_snapshot().state, "error");
+    assert!(s.take_dead_respawn_request());
+
+    // Troisième tentative : n=3 = DEAD_RESPAWN_MAX — encore
+    // exécutée, même issue.
+    d.watchdog_respawn(&s, super::sessions::RespawnWhy::DeadBackend)
+        .await;
+    assert_eq!(s.meta_snapshot().state, "error");
+    assert!(s.take_dead_respawn_request());
+
+    // Quatrième appel : n=4 > cap → gave_up, PAS de spawn, demande
+    // non ré-armée ; état error conservé (reprise orchestrateur ou
+    // manuelle toujours possible — pas de dead terminal).
+    d.watchdog_respawn(&s, super::sessions::RespawnWhy::DeadBackend)
+        .await;
+    assert!(!s.take_dead_respawn_request(), "gave_up : plus de retry");
+    assert_eq!(s.meta_snapshot().state, "error");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 /// #480 review : `persist_agent_oauth_token` écrit le token en
 /// `[agents.<id>.env]` de config.toml — section TOML correcte,
 /// fichier sorti en 0600 même si l'original était 0644, profil

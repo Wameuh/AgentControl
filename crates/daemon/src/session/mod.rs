@@ -66,6 +66,13 @@ struct ErrorHold {
     timer: Option<tokio::task::JoinHandle<()>>,
 }
 
+/// Borne des respawns « backend mort » consécutifs sans tour réussi
+/// (#518) : un claude qui meurt à chaque spawn (crash-loop) ne doit
+/// pas faire tourner kill+session/load en boucle — passé ce nombre
+/// la session reste en « error » (visible, last_error `dead`) et la
+/// reprise passe par une action explicite ou l'orchestrateur.
+pub(super) const DEAD_RESPAWN_MAX: u64 = 3;
+
 /// Vérification post-application d'une valeur de config (#471) :
 /// `want` = valeur demandée, `reported_gen` = génération des
 /// configOptions rapportées au moment de l'armement (un rapport
@@ -207,6 +214,25 @@ pub struct Session {
     /// supprimés par la génération (sleep/respawn) laissent le flag
     /// jusqu'au prochain spawn, sans effet (pas de process entre-temps).
     expected_exit: std::sync::atomic::AtomicBool,
+    /// Backend de l'agent rapporté MORT alors que l'adaptateur, lui,
+    /// reste vivant (claude CLI mort sous acp-claude — le « zombie »
+    /// de #518) : notification `agent_process_exited` ou échec RPC
+    /// « process not running »/« process exited ». is_alive() rend
+    /// faux tant que ce flag tient → les envois repartent sur le
+    /// chemin de réveil/respawn au lieu de partir dans un cadavre.
+    /// Soldé par le prochain spawn (spawn_agent_once).
+    agent_dead: std::sync::atomic::AtomicBool,
+    /// Demande de respawn pour backend mort — posée par
+    /// note_agent_dead, consommée par la boucle watchdog
+    /// (watchdog_respawn mode DeadBackend, même kill+session/load
+    /// que le backstop #501).
+    dead_respawn_req: std::sync::atomic::AtomicBool,
+    /// Respawns backend-mort consécutifs SANS tour réussi entre-temps
+    /// — borne la boucle quand le backend meurt à chaque spawn
+    /// (crash-loop) : au-delà de DEAD_RESPAWN_MAX on cesse de
+    /// réessayer, l'état « error » + syslines restent le signal.
+    /// Remis à zéro par un tour mené à bien (TurnOutcome::Ok).
+    dead_respawn_fails: AtomicU64,
     /// Vrai si le process agent actuel a été spawné avec
     /// `CLAUDE_CODE_OAUTH_TOKEN` dans son env (pose setup-token #480
     /// ou env du démon) — le process n'utilise alors plus le fichier
@@ -658,6 +684,9 @@ impl Session {
             rename_supported: std::sync::atomic::AtomicBool::new(true),
             config_option_supported: std::sync::atomic::AtomicBool::new(true),
             expected_exit: std::sync::atomic::AtomicBool::new(false),
+            agent_dead: std::sync::atomic::AtomicBool::new(false),
+            dead_respawn_req: std::sync::atomic::AtomicBool::new(false),
+            dead_respawn_fails: AtomicU64::new(0),
             oauth_token_env: std::sync::atomic::AtomicBool::new(false),
             turn_outputs: AtomicU64::new(0),
             watch: Mutex::new(watch::TurnWatch::new()),

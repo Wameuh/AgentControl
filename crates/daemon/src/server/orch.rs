@@ -66,7 +66,7 @@ pub(crate) const DEAD_WORKER_S: f64 = 1800.0;
 /// l'orchestrateur tente une reprise : resume — le kill+respawn sur
 /// le même contexte natif, la manipulation manuelle documentée,
 /// par le système. En dessous, la session peut encore être dans une
-/// reprise auto bornée (rate_limit, other transitoire) qui gère sa
+/// reprise auto bornée (rate_limit, other transitoire, dead) qui gère sa
 /// propre sortie d'erreur.
 pub(crate) const ERROR_STALE_S: f64 = 1200.0;
 /// Reprises max d'un worker en erreur persistante avant escalade :
@@ -95,13 +95,16 @@ pub(crate) enum ErrRecover {
 /// Kinds d'erreur pour lesquels l'orchestrateur peut reprendre la
 /// main : pannes côté provider transitoires (`rate_limit` — le timer
 /// de retry de la session a pu échouer — et `other`, famille
-/// « ended its turn »/timeouts/5xx). `quota`/`auth`/`model` et un
-/// kind inconnu sont EXCLUS : leur politique est l'intervention
-/// humaine ou le failover sur changement de profil (orch_failover),
-/// jamais un respawn automatique sur le même profil — sinon le
-/// worker neuf retomberait sur la même panne en boucle.
+/// « ended its turn »/timeouts/5xx) et `dead` (backend agent mort —
+/// le respawn watchdog a pu être désactivé ou avoir échoué, #518 ;
+/// la reprise orchestrateur = le même kill+respawn à contexte
+/// préservé). `quota`/`auth`/`model` et un kind inconnu sont EXCLUS :
+/// leur politique est l'intervention humaine ou le failover sur
+/// changement de profil (orch_failover), jamais un respawn
+/// automatique sur le même profil — sinon le worker neuf
+/// retomberait sur la même panne en boucle.
 pub(crate) fn err_recover_kind_eligible(kind: Option<&str>) -> bool {
-    matches!(kind, Some("rate_limit") | Some("other"))
+    matches!(kind, Some("rate_limit") | Some("other") | Some("dead"))
 }
 
 /// Décision de `orch_error_recover` : kind non éligible (quota/auth/
@@ -2128,7 +2131,7 @@ impl Daemon {
                 if acwait_pending(sid) {
                     continue;
                 }
-                // Session « error » kind éligible (rate_limit/other)
+                // Session « error » kind éligible (rate_limit/other/dead)
                 // sans retry programmé : la reprise auto bornée de la
                 // session a pu se clore sans succès — au-delà
                 // d'ERROR_STALE_S, l'orchestrateur prend le relais
@@ -2774,7 +2777,8 @@ impl Daemon {
     }
 
     /// Surveillance d'un worker « error » sans retry programmé et de
-    /// kind éligible (`rate_limit`/`other` — quota/auth/model relèvent
+    /// kind éligible (`rate_limit`/`other`/`dead` — quota/auth/model
+    /// relèvent
     /// de l'humain ou du failover, cf. err_recover_kind_eligible) :
     /// au-delà d'ERROR_STALE_S dans l'état, resume — le kill+respawn
     /// sur le MÊME contexte natif que la reprise manuelle (transcript et file
@@ -2806,7 +2810,7 @@ impl Daemon {
         // Âge dans l'état error : state_since (epoch s, posé par
         // set_state et persisté dans meta.json).
         let age = w.state_since.map(|t| now - t as f64).unwrap_or(0.0);
-        // Kind-aware : seuls rate_limit/other relèvent d'une reprise
+        // Kind-aware : seuls rate_limit/other/dead relèvent d'une reprise
         // automatique — quota/auth/model attendent l'humain ou le
         // failover profil, un respawn sur le même profil ne changerait
         // rien (politique documentée dans err_recover_kind_eligible).

@@ -2207,7 +2207,7 @@ impl Daemon {
         if acwait_pending(sid) {
             return true;
         }
-        // Session « error » kind éligible (rate_limit/other) sans
+        // Session « error » kind éligible (rate_limit/other/dead) sans
         // retry programmé : la reprise auto bornée de la session a
         // pu se clore sans succès — au-delà d'ERROR_STALE_S,
         // l'orchestrateur prend le relais (resume, escalade release

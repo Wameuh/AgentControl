@@ -66,6 +66,12 @@ pub struct Info {
     pub context_used: u64,
     pub cost_total: f64,
     pub dead: bool,
+    /// La mort du process a été demandée par NOUS (kill() — cancel→kill
+    /// du watchdog, erreur post-spawn) : la fermeture du stdout qui
+    /// suit ne doit PAS émettre la notice `agent_process_exited` — le
+    /// démon connaît déjà la cause (« claude process killed »,
+    /// respawn #501). Posé par kill(), lu par finish_dead.
+    pub expect_exit: bool,
 }
 
 impl Info {
@@ -125,6 +131,12 @@ impl Shared {
 
     /// control_request vers claude, attend la control_response.
     pub async fn ctrl_call(&self, request: Value) -> Result<Value, RpcError> {
+        // Backend mort : échouer immédiatement plutôt que d'attendre
+        // le timeout de 180 s sur une control_response qui ne viendra
+        // jamais (#518 — mort pendant session/load ou post-handshake).
+        if self.is_dead() {
+            return Err(RpcError::internal("claude process not running"));
+        }
         // Id string `req_N` (le schéma claude attend des ids string —
         // numériques tolérés mais pas le format canonique).
         let n = self.ctrl_next.fetch_add(1, Ordering::SeqCst);
@@ -218,6 +230,9 @@ impl Shared {
         {
             let mut i = self.info.lock().unwrap();
             i.dead = true;
+            // Mort volontaire : finish_dead (stdout fermé) ne doit pas
+            // la signaler comme une mort interne — voir expect_exit.
+            i.expect_exit = true;
         }
         let err = || RpcError::internal("claude process killed");
         let prompts: Vec<_> = {
@@ -650,6 +665,7 @@ pub async fn spawn(
             context_used: 0,
             cost_total: 0.0,
             dead: false,
+            expect_exit: false,
         }),
     });
     let shared = shared_placeholder.clone();
@@ -688,9 +704,35 @@ async fn run_actor<R: tokio::io::AsyncRead + Unpin>(
 
 /// Marque la session morte et échoue tout ce qui était en vol.
 async fn finish_dead(shared: &Shared) {
-    {
+    let voluntary = {
         let mut i = shared.info.lock().unwrap();
         i.dead = true;
+        i.expect_exit
+    };
+    // Statut de sortie best-effort pour le diagnostic — le process
+    // n'est pas encore récolté ici (kill() suit), try_wait suffit si
+    // la mort est déjà visible.
+    let status = {
+        let mut c = shared.child.lock().await;
+        c.try_wait().ok().flatten()
+    };
+    let msg = match &status {
+        Some(s) => format!("claude process exited ({s})"),
+        None => "claude process exited".to_string(),
+    };
+    // La mort du backend ne doit JAMAIS être silencieuse (#518) :
+    // log horodaté (stderr de l'adaptateur → journal du démon) +
+    // notification au démon AVANT de solder les waiters — il marque
+    // le backend mort (agent_dead) et programme le respawn au lieu
+    // de laisser la session pourrir en error-hold. Skip sur mort
+    // volontaire : kill() a déjà soldé les waiters en « process
+    // killed » et le démon pilote le respawn (#501).
+    tracing::error!("[acp-claude] session {}: {msg}", shared.acp_id);
+    if !voluntary {
+        shared.update(json!({
+            "sessionUpdate": "agent_process_exited",
+            "message": msg,
+        }));
     }
     let err = || RpcError::internal("claude process exited");
     let prompts: Vec<_> = {
