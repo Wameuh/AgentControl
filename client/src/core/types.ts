@@ -88,6 +88,11 @@ export interface SessionMeta {
    *  sérialisation list_sessions (jamais persisté dans meta.json) ;
    *  absent sur les vieux démons (#419, prefetch des queues). */
   last_event_ts?: string;
+  /** Nombre de messages en file d'attente — joint à la sérialisation
+   *  list_sessions (#524), absent = file vide ou vieux démon. La
+   *  sidebar s'en sert pour composer l'état affiché (ex. compacting
+   *  + file) — la gemme seule ne peut pas porter les deux signaux. */
+  queue_len?: number;
 }
 
 /** Registre PR ↔ session du démon (prs.json) — badge sidebar. */

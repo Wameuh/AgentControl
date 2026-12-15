@@ -94,6 +94,19 @@
 }
 #session-list .sess .sess-retry .ic,
 #m-home-state .sess .sess-retry .ic { width: 10px; height: 10px; }
+/* File d'attente (#524) : compteur « horloge + n » composé avec
+   n'importe quel état (compacting + file, erreur + retry…) — la
+   gemme ne porte qu'un état, le badge rend l'attente visible dans
+   la liste sans ouvrir la session. */
+#session-list .sess .sess-queue,
+#m-home-state .sess .sess-queue {
+  flex: none; display: inline-flex; align-items: center; gap: 3px;
+  color: var(--accent); font-size: 10px; font-weight: 500;
+}
+#session-list .sess .sess-queue .ic,
+#m-home-state .sess .sess-queue .ic { width: 10px; height: 10px; }
+#session-list .sess .sess-queue b,
+#m-home-state .sess .sess-queue b { font-weight: 600; }
 #session-list .sess .sess-pr,
 #m-home-state .sess .sess-pr {
   flex: none; font-size: 10px;
