@@ -589,7 +589,7 @@ export const en = {
   sys_watchdog_stuck: "Watchdog: still silent {d} after auto-interrupt — manual action needed",
   sys_watchdog_respawn: "Watchdog: still silent after auto-interrupt — respawning the agent (context preserved)",
   sys_watchdog_respawn_dead: "Agent backend exited — respawning the agent (context preserved)",
-  sys_agent_process_exited: "Agent backend exited — respawn scheduled ({msg})",
+  sys_agent_process_exited: "Agent backend exited — respawn required ({msg})",
   sys_agent_respawn_gave_up: "Agent backend keeps dying — auto-respawn stopped after {n} attempts (resume manually)",
   sys_turn_no_output: "Turn ended with no output (stopReason: {reason})",
   sys_turn_ended: "Turn ended: {reason}",

@@ -591,7 +591,7 @@ export const es: Record<Key, string> = {
   sys_watchdog_stuck: "Watchdog: sigue en silencio tras {d} — se necesita acción manual",
   sys_watchdog_respawn: "Watchdog: sigue en silencio tras la interrupción automática — reiniciando el agente (contexto preservado)",
   sys_watchdog_respawn_dead: "Backend del agente finalizado — reiniciando el agente (contexto preservado)",
-  sys_agent_process_exited: "Backend del agente finalizado — reinicio programado ({msg})",
+  sys_agent_process_exited: "Backend del agente finalizado — reinicio necesario ({msg})",
   sys_agent_respawn_gave_up: "El backend del agente muere en cada intento — reinicio automático detenido tras {n} intentos (reanudar manualmente)",
   sys_turn_no_output: "Turno terminado sin salida (stopReason: {reason})",
   sys_turn_ended: "Turno terminado: {reason}",

@@ -591,7 +591,7 @@ export const de: Record<Key, string> = {
   sys_watchdog_stuck: "Watchdog: nach {d} weiterhin still — manuelles Eingreifen nötig",
   sys_watchdog_respawn: "Watchdog: nach Auto-Unterbrechung weiterhin still — Agent wird neu gestartet (Kontext bleibt erhalten)",
   sys_watchdog_respawn_dead: "Agent-Backend beendet — Agent wird neu gestartet (Kontext bleibt erhalten)",
-  sys_agent_process_exited: "Agent-Backend beendet — Neustart geplant ({msg})",
+  sys_agent_process_exited: "Agent-Backend beendet — Neustart erforderlich ({msg})",
   sys_agent_respawn_gave_up: "Agent-Backend stirbt bei jedem Versuch — Auto-Neustart nach {n} Versuchen gestoppt (manuell fortsetzen)",
   sys_turn_no_output: "Durchlauf ohne Ausgabe beendet (stopReason: {reason})",
   sys_turn_ended: "Durchlauf beendet: {reason}",

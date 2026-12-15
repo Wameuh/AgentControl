@@ -922,11 +922,17 @@ impl Daemon {
         if why == RespawnWhy::DeadBackend {
             let n = s.note_dead_respawn_attempt();
             if n > crate::session::DEAD_RESPAWN_MAX {
+                // `attempts` = respawns RÉELLEMENT exécutés : la
+                // tentative refusée (n) n'a pas tué de process —
+                // DEAD_RESPAWN_MAX est exactement ce nombre.
                 s.emit(EventKind::sys(
                     "agent_respawn_gave_up",
-                    serde_json::json!({ "attempts": n }),
+                    serde_json::json!({
+                        "attempts": crate::session::DEAD_RESPAWN_MAX
+                    }),
                     format!(
-                        "agent backend keeps dying — auto-respawn stopped after {n} attempts (resume manually)"
+                        "agent backend keeps dying — auto-respawn stopped after {} attempts (resume manually)",
+                        crate::session::DEAD_RESPAWN_MAX
                     ),
                 ));
                 warn!("[{sid}] watchdog: dead-backend respawn cap reached ({n})");

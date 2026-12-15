@@ -2273,7 +2273,7 @@ impl Session {
             self.emit(EventKind::sys(
                 "agent_process_exited",
                 serde_json::json!({ "msg": msg }),
-                format!("agent backend exited — respawn scheduled ({msg})"),
+                format!("agent backend exited — respawn required ({msg})"),
             ));
             info!("[{}] agent backend dead: {msg}", self.meta_snapshot().id);
         }

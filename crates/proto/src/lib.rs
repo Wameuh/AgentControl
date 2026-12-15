@@ -740,9 +740,10 @@ pub struct SessionMeta {
     #[serde(default)]
     pub context_size: Option<u64>,
     /// Dernier échec de tour session/prompt (état "error") — kind :
-    /// rate_limit | quota | model | auth | other. `rate_limit` =
+    /// rate_limit | quota | model | auth | dead | other. `rate_limit` =
     /// throttle transitoire à reprise auto ; `quota` = forfait/compte
-    /// épuisé, bloqué sans retry jusqu'à action humaine. Effacé au
+    /// épuisé, bloqué sans retry jusqu'à action humaine ; `dead` =
+    /// backend agent mort, réparé par respawn (#518). Effacé au
     /// premier tour réussi ou reset de cycle (spawn, /clear,
     /// set_model…).
     #[serde(default)]

@@ -66,7 +66,7 @@ pub(crate) const DEAD_WORKER_S: f64 = 1800.0;
 /// l'orchestrateur tente une reprise : resume — le kill+respawn sur
 /// le même contexte natif, la manipulation manuelle documentée,
 /// par le système. En dessous, la session peut encore être dans une
-/// reprise auto bornée (rate_limit, other transitoire) qui gère sa
+/// reprise auto bornée (rate_limit, other transitoire, dead) qui gère sa
 /// propre sortie d'erreur.
 pub(crate) const ERROR_STALE_S: f64 = 1200.0;
 /// Reprises max d'un worker en erreur persistante avant escalade :
@@ -2131,7 +2131,7 @@ impl Daemon {
                 if acwait_pending(sid) {
                     continue;
                 }
-                // Session « error » kind éligible (rate_limit/other)
+                // Session « error » kind éligible (rate_limit/other/dead)
                 // sans retry programmé : la reprise auto bornée de la
                 // session a pu se clore sans succès — au-delà
                 // d'ERROR_STALE_S, l'orchestrateur prend le relais
