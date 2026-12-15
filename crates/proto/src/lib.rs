@@ -182,6 +182,15 @@ pub enum EventKind {
         #[serde(skip_serializing_if = "Option::is_none")]
         currency: Option<String>,
     },
+    /// Consommation cumulée de la session dans l'unité native du
+    /// provider (#520) — normalisée par le démon depuis le `cost` du
+    /// usage_update (claude USD…) ou une sonde provider hors flux
+    /// (devin → sessions.db ACU/credits). État de session comme
+    /// `rate_limit` : émis au changement significatif, relu par
+    /// session_info (`consumption`) — pastille du header client.
+    ConsumptionUpdate {
+        consumption: SessionConsumption,
+    },
     /// Étapes de la tâche publiées par l'agent (session_set_steps) :
     /// remplacement complet de la liste — l'event porte l'état entier
     /// pour que le client reconstruise sans replay. Persistée dans
@@ -303,6 +312,7 @@ impl EventKind {
             Self::CommandsAvailable { .. } => "commands_available",
             Self::ConfigOptions { .. } => "config_options",
             Self::UsageUpdate { .. } => "usage_update",
+            Self::ConsumptionUpdate { .. } => "consumption_update",
             Self::Steps { .. } => "steps",
             Self::RateLimit { .. } => "rate_limit",
             Self::QueueChanged {} => "queue_changed",
@@ -390,6 +400,7 @@ impl EventKind {
                 .join("\n"),
             Self::ConfigOptions { .. }
             | Self::UsageUpdate { .. }
+            | Self::ConsumptionUpdate { .. }
             | Self::RateLimit { .. }
             | Self::QueueChanged {}
             | Self::ModeChanged { .. }
@@ -619,6 +630,21 @@ pub struct RateLimitInfo {
     pub overage_balance_micros: Option<i64>,
 }
 
+/// Consommation cumulée d'une session (#520) — montant + unité native
+/// du provider. `unit` = code devise ISO ("USD", "EUR"…) pour un coût
+/// monétaire (équivalent-API quand le provider facture par
+/// abonnement — affiché honnêtement comme tel côté client), sinon
+/// unité provider ("ACU", "credits"…). Les montants de deux unités
+/// différentes ne sont JAMAIS additionnés.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct SessionConsumption {
+    /// Montant cumulé depuis le début du cycle de session courant
+    /// (remis à zéro avec le journal : /clear, rebind, respawn).
+    pub amount: f64,
+    /// Unité d'affichage stable — devise ISO ou unité provider.
+    pub unit: String,
+}
+
 // ---------------------------------------------------------------------------
 // Métadonnées de session (meta.json)
 // ---------------------------------------------------------------------------
@@ -745,6 +771,12 @@ pub struct SessionMeta {
     /// Fenêtre de contexte annoncée par l'agent (tokens).
     #[serde(default)]
     pub context_size: Option<u64>,
+    /// Consommation cumulée de la session dans l'unité native du
+    /// provider (#520) — None tant qu'aucune source n'a rapporté
+    /// (cost d'usage_update, sonde sessions.db devin…). Additif :
+    /// absent des meta.json écrits avant le champ.
+    #[serde(default)]
+    pub consumption: Option<SessionConsumption>,
     /// Dernier échec de tour session/prompt (état "error") — kind :
     /// rate_limit | quota | model | auth | dead | other. `rate_limit` =
     /// throttle transitoire à reprise auto ; `quota` = forfait/compte

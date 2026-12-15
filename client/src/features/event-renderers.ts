@@ -11,7 +11,7 @@ import { call } from "../core/rpc";
 import { blobAll } from "../core/filefetch";
 import { currentAccent, isAndroid } from "../core/chrome";
 import { app } from "../core/state";
-import type { AcEvent, CmdInfo, ConfigOption, RateLimitInfo } from "../core/types";
+import type { AcEvent, CmdInfo, ConfigOption, RateLimitInfo, SessionConsumption } from "../core/types";
 import { gemAccentSVG, gemSVG, type GemShape } from "../crystal";
 import { t, type Key } from "../i18n";
 import { sysDisplayText, sysFoldable } from "./syslines";
@@ -98,6 +98,7 @@ function toolStatusLabel(status: string): string {
 const SILENT_SYS = new Set([
   "config_options",
   "usage_update",
+  "consumption_update",
   "queue_changed",
   "steps",
   "rate_limit",
@@ -428,6 +429,20 @@ export class EventRenderer {
         if (app.current) {
           app.current.context_used = ev.used as number;
           app.current.context_size = ev.size as number;
+          this.deps.ctxChanged();
+        }
+        const d = mkEv("sysline", ev.seq);
+        d.hidden = true;
+        return d;
+      }
+      case "consumption_update": {
+        // Consommation cumulée de session (#520) — état, pas un
+        // message : la pastille du header est rafraîchie. Comme
+        // rate_limit, appliqué au flux LIVE seulement : au replay
+        // les events anciens sont rendus après le plus récent et
+        // session_info.meta.consumption porte déjà le snapshot frais.
+        if (live && app.current) {
+          app.current.consumption = ev.consumption as SessionConsumption;
           this.deps.ctxChanged();
         }
         const d = mkEv("sysline", ev.seq);

@@ -52,6 +52,7 @@ pub(super) fn tmp_session_src(tag: &str, src: &CompactSrc) -> (Arc<Session>, Pat
         origin: None,
         context_used: None,
         context_size: None,
+            consumption: None,
         last_error: None,
         wait: None,
         state_since: None,

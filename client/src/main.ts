@@ -263,6 +263,7 @@ renderer.bind({
   ctxChanged: () => {
     chat.updateCtx();
     chat.updateRateLimit();
+    chat.updateConsumption();
   },
   statusChanged: () => void sidebar.refresh(),
   openSession: (id) => void chat.open(id, false, "", true),

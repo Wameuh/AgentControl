@@ -730,3 +730,25 @@ export const fmtDur = (secs: number): string => {
   }
   return `${Math.floor(s / 86400)} ${ud}`;
 };
+
+/** Consommation cumulée de session (#520) : code devise ISO → format
+ *  monétaire localisé (« $13.61 », « 13,61 € ») ; unité provider →
+ *  « 2,3 ACU » / « 57 credits » (≤ 2 décimales, zéros rognés). */
+export const formatConsumption = (amount: number, unit: string): string => {
+  if (/^[A-Z]{3}$/.test(unit)) {
+    try {
+      return new Intl.NumberFormat(getLang(), {
+        style: "currency",
+        currency: unit,
+        maximumFractionDigits: 2,
+      }).format(amount);
+    } catch {
+      // Devise inconnue de l'Intl local → repli « 13.61 USD ».
+    }
+  }
+  const n =
+    Math.abs(amount) >= 100
+      ? amount.toFixed(0)
+      : amount.toFixed(2).replace(/\.?0+$/, "");
+  return `${n} ${unit}`;
+};

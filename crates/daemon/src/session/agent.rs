@@ -114,6 +114,9 @@ impl Session {
         // s'exécuteraient en parallèle (handshakes ACP écrits dans le
         // stdin l'un de l'autre, stdin_tx/child en last-writer-wins).
         let _guard = self.spawn_lock.lock().await;
+        // Binaire agent pour la sonde de consommation (#520 —
+        // « devin » → sessions.db ACU/credits).
+        self.note_agent_bin(command);
         // Override catalogue en vol : le `devin -r` tourne pendant que
         // le process acp est mort — un spawn ici créerait un acp
         // concurrent, exactement ce que le side-channel interdit.
@@ -1863,7 +1866,22 @@ impl Session {
                             self.note_model_scoped_drift();
                         }
                     }
-                    EventKind::UsageUpdate { used, size, .. } => {
+                    EventKind::UsageUpdate {
+                        used,
+                        size,
+                        cost,
+                        currency,
+                    } => {
+                        // Consommation cumulée (#520) — AVANT la dédup
+                        // jauge : un cost peut bouger à used/size
+                        // identiques. Le cost alimente aussi
+                        // usage_stats via le journal (inchangé).
+                        self.note_acp_consumption(
+                            cost.as_ref(),
+                            currency.as_deref(),
+                            replaying,
+                        );
+                        self.maybe_probe_consumption(replaying);
                         let mut m = self.meta.lock().unwrap();
                         if m.context_used == Some(*used) && m.context_size == Some(*size) {
                             return; // déduplique (replay, heartbeat à l'identique)

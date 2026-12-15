@@ -12,6 +12,7 @@
 mod agent;
 mod compact;
 mod config;
+mod consumption;
 mod cwd;
 mod pins;
 mod prompt;
@@ -155,6 +156,10 @@ pub struct Session {
     /// events agent arrivent à chaque réponse API, on ne journalise
     /// l'event `rate_limit` que sur changement réel.
     rate_limit_sig: Mutex<Option<String>>,
+    /// Sonde de consommation provider (#520) : binaire agent capturé
+    /// au spawn + TTL de la lecture du store externe (sessions.db
+    /// devin) — voir session/consumption.rs.
+    consumption_probe: Mutex<consumption::ConsumptionProbe>,
     /// Vrai pendant session/load : les updates d'historique rejoué sont
     /// ignorés (le journal local est déjà la source de vérité).
     loading_replay: std::sync::atomic::AtomicBool,
@@ -722,6 +727,7 @@ impl Session {
             steps,
             rate_limit: Mutex::new(None),
             rate_limit_sig: Mutex::new(None),
+            consumption_probe: Mutex::new(consumption::ConsumptionProbe::default()),
             loading_replay: std::sync::atomic::AtomicBool::new(false),
             load_active: std::sync::atomic::AtomicBool::new(false),
             replay_seen: AtomicU64::new(0),
