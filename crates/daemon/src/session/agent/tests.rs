@@ -347,6 +347,56 @@ for line in sys.stdin:
     script
 }
 
+/// #518 review : mort du backend PENDANT session/load — la notice
+/// `agent_process_exited` part AVANT la réponse ok du load (backend
+/// mort en plein replay, adaptateur qui n'a pas revérifié). Le
+/// démon doit traiter le spawn comme un échec de vivacité, pas un
+/// succès « idle ».
+fn fake_agent_dead_on_load(dir: &Path) -> PathBuf {
+    let script = dir.join("fake-agent-dead-load.py");
+    std::fs::write(
+        &script,
+        r#"import sys, json
+
+def ok(mid, result):
+    print(json.dumps({"jsonrpc": "2.0", "id": mid, "result": result}), flush=True)
+
+def update(sid, upd):
+    print(json.dumps({"jsonrpc": "2.0", "method": "session/update",
+        "params": {"sessionId": sid, "update": upd}}), flush=True)
+
+for line in sys.stdin:
+    line = line.strip()
+    if not line:
+        continue
+    msg = json.loads(line)
+    mid = msg.get("id")
+    method = msg.get("method")
+    params = msg.get("params") or {}
+    if mid is None:
+        continue
+    if method == "initialize":
+        ok(mid, {"protocolVersion": 1,
+                 "agentCapabilities": {"loadSession": True}})
+    elif method == "session/load":
+        sid = params.get("sessionId")
+        # Mort signalée PUIS load soldé — l'adaptateur n'a pas
+        # revérifié is_dead() après le replay.
+        update(sid, {"sessionUpdate": "agent_process_exited",
+                     "message": "claude process exited (exit status: 1)"})
+        ok(mid, {"sessionId": sid})
+    elif method == "session/new":
+        ok(mid, {"sessionId": "new-native-1"})
+    elif method == "session/prompt":
+        print(json.dumps({"jsonrpc": "2.0", "id": mid,
+            "error": {"code": -32000,
+                      "message": "claude process not running"}}), flush=True)
+"#,
+    )
+    .unwrap();
+    script
+}
+
 /// Variante de `fake_agent_prompt_err` : le SECOND session/prompt émet
 /// une sortie agent (agent_message_chunk) avant d'échouer — un retry
 /// productif qui meurt en plein tour (#516).
@@ -1646,6 +1696,65 @@ async fn agent_process_exited_survives_prompt_error() {
         1,
         "sysline dupliquée: {raw}"
     );
+    s.kill().await;
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// #518 review round 3 : mort du backend PENDANT session/load — la
+/// notice arrive avant la réponse ok du load, pendant la fenêtre
+/// `spawning` où `dead_respawn_warranted` refuse (un tick watchdog a
+/// pu consommer la demande). Le spawn ne doit PAS être soldé en
+/// succès « idle » sans trace : agent_dead reste, last_error `dead`
+/// restauré, dead_respawn_req RÉ-ARMÉE pour le prochain tick, état
+/// error — sinon la session resterait zombie sans aucune reprise.
+#[tokio::test]
+async fn agent_process_exited_during_load_keeps_dead() {
+    let Some(py) = python() else {
+        eprintln!("python missing — test skipped");
+        return;
+    };
+    let (s, dir) = tmp_session("dead-load", "native-dead-load");
+    let agent = fake_agent_dead_on_load(&dir);
+    let cmd = vec![py, agent.display().to_string()];
+    // Le spawn retourne une fois le handshake soldé — la notice a
+    // été lue avant la réponse du load (FIFO stdout).
+    let ok = s
+        .spawn_agent(
+            &cmd,
+            &Default::default(),
+            Some("native-dead-load".into()),
+            true,
+            json!([]),
+            None,
+            SpawnHints::default(),
+        )
+        .await
+        .unwrap();
+    assert!(ok, "le spawn adaptateur a abouti (load ok)");
+    // Laisse le reader traiter la notice avant le ok du load.
+    for _ in 0..300 {
+        if s.agent_dead() {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+    }
+    tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+    assert!(s.agent_dead(), "mort pendant load non marquée");
+    assert!(!s.is_alive(), "is_alive doit tomber sur backend mort");
+    let m = s.meta_snapshot();
+    assert_eq!(
+        m.state, "error",
+        "un spawn sur backend mort ne doit pas finir en idle"
+    );
+    let le = m.last_error.expect("last_error dead attendu");
+    assert_eq!(le.kind, "dead");
+    // La demande de respawn a été ré-armée en fin de spawn — un tick
+    // watchdog pendant la fenêtre spawning a pu la consommer.
+    assert!(
+        s.take_dead_respawn_request(),
+        "dead_respawn_req doit être ré-armée après un spawn sur backend mort"
+    );
+    assert!(!s.take_dead_respawn_request());
     s.kill().await;
     let _ = std::fs::remove_dir_all(&dir);
 }

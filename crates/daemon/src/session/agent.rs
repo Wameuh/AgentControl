@@ -843,6 +843,20 @@ impl Session {
         // d'un éventuel cycle précédent (respawn, /clear, réveil) et
         // lève la retenue — le drain post-spawn livrera la file.
         self.take_error_hold();
+        // Backend mort PENDANT le handshake (ex. claude meurt en plein
+        // replay session/load, #518) : le spawn ne doit PAS être soldé
+        // comme un succès — sinon la session finirait « idle » avec
+        // last_error effacé et dead_respawn_req peut-être déjà
+        // consommé par un tick watchdog pendant la fenêtre spawning
+        // (demande définitivement perdue). On ré-affirme la mort :
+        // req ré-armée pour le prochain tick, last_error dead
+        // restauré après le clear, état error au lieu d'idle.
+        if self.agent_dead.load(Ordering::SeqCst) {
+            self.clear_last_error();
+            self.note_agent_dead("agent backend exited during spawn");
+            self.set_state("error");
+            return Ok(true);
+        }
         self.clear_last_error();
         self.set_state("idle");
         Ok(true)

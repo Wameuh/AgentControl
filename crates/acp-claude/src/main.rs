@@ -433,6 +433,16 @@ async fn handle_load(app: &Arc<App>, params: &Value) -> Result<Value, RpcError> 
     })
     .await;
 
+    // Backend mort PENDANT le replay (transcript long — des dizaines
+    // de secondes) : ne pas répondre Ok sur un cadavre — le démon
+    // solderait le spawn en succès alors que plus rien ne peut être
+    // livré (#518). finish_dead a déjà émis agent_process_exited.
+    if shared.is_dead() {
+        return Err(RpcError::internal(
+            "claude process exited during session/load",
+        ));
+    }
+
     let mut resp = session_caps(&shared);
     resp["sessionId"] = json!(sid);
     app.sessions

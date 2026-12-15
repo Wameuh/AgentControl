@@ -131,6 +131,12 @@ impl Shared {
 
     /// control_request vers claude, attend la control_response.
     pub async fn ctrl_call(&self, request: Value) -> Result<Value, RpcError> {
+        // Backend mort : échouer immédiatement plutôt que d'attendre
+        // le timeout de 180 s sur une control_response qui ne viendra
+        // jamais (#518 — mort pendant session/load ou post-handshake).
+        if self.is_dead() {
+            return Err(RpcError::internal("claude process not running"));
+        }
         // Id string `req_N` (le schéma claude attend des ids string —
         // numériques tolérés mais pas le format canonique).
         let n = self.ctrl_next.fetch_add(1, Ordering::SeqCst);
