@@ -147,6 +147,28 @@ fn model_switch_splits_active_time() {
     assert_eq!(d.models["m2"].active_secs, 1800.0);
 }
 
+/// #523 : le journal ne porte plus `config_options` en clair — la
+/// sysline compacte `config_snapshot` (params.model) sert la même
+/// timeline de coûts qu'un event config_options historique.
+#[test]
+fn model_switch_via_config_snapshot() {
+    let (st, dir) = store();
+    let s = sdir(&dir);
+    write_events(
+        &s,
+        &[
+            status(1, "2026-12-05T10:00:00.000Z", "working"),
+            "{\"seq\":2,\"ts\":\"2026-12-05T10:30:00.000Z\",\"type\":\"system\",\"text\":\"2 config options\",\"code\":\"config_snapshot\",\"params\":{\"options\":2,\"models\":5,\"model\":\"m2\"}}".to_string(),
+            status(3, "2026-12-05T11:00:00.000Z", "idle"),
+        ],
+    );
+    st.scan_session("s-1", &s, "devin", Some("m1")).unwrap();
+    let g = st.inner.lock().unwrap();
+    let d = &g.days["2026-12-05"]["s-1"];
+    assert_eq!(d.models["m1"].active_secs, 1800.0);
+    assert_eq!(d.models["m2"].active_secs, 1800.0);
+}
+
 #[test]
 fn query_paginates_and_never_sums_currencies() {
     let (st, dir) = store();

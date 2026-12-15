@@ -467,9 +467,15 @@ pub(crate) fn catalog_snapshot(kind: &EventKind) -> Option<EventKind> {
                 .iter()
                 .find(|o| o.id == "model" || o.category == "model");
             let models = model_opt.map(|o| o.options.len()).unwrap_or(0);
-            let model = model_opt
-                .map(|o| o.current_value.clone())
-                .unwrap_or_default();
+            // currentValue est agent-contrôlé comme le reste du
+            // catalogue — borné : la sysline doit rester petite même
+            // sur une valeur pathologique (revue #588).
+            let model: String = model_opt
+                .map(|o| o.current_value.trim())
+                .unwrap_or("")
+                .chars()
+                .take(256)
+                .collect();
             Some(EventKind::sys(
                 "config_snapshot",
                 serde_json::json!({

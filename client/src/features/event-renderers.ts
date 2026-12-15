@@ -274,11 +274,15 @@ export class EventRenderer {
     // Snapshot de catalogue (#523) : le payload n'est plus dans
     // l'event — session_info (catalogs fusionnés) fait foi.
     // Détecté AVANT le repli sysline : ces codes sont foldables et
-    // sortent par renderSysFold sans passer par le switch. Live
-    // seulement : au replay la session_info d'ouverture a déjà
-    // fourni les listes à jour.
+    // sortent par renderSysFold sans passer par le switch. Hors `live`
+    // aussi (page initiale, queue de tail) : un snapshot journalisé
+    // entre le session_info d'ouverture et le subscribe ne sera pas
+    // rejoué — sa présence dans la page rendue signale justement une
+    // meta possiblement plus fraîche que celle déjà chargée. Exclus :
+    // le prepend scroll-up (inPrepend) — de l'historique ancien sans
+    // rapport avec l'état courant.
     if (
-      live && app.current && ev.type === "system" &&
+      app.current && ev.type === "system" && !this.inPrepend &&
       (ev.code === "commands_snapshot" || ev.code === "config_snapshot")
     ) {
       this.deps.catalogsChanged();

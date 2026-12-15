@@ -2652,5 +2652,25 @@ fn cap_event_catalog_snapshot() {
         }
         ref k => panic!("expected config_snapshot sysline, got {k:?}"),
     }
+    // currentValue agent-contrôlé géant : params.model est borné à la
+    // source et le pipeline revérifie le budget — jamais de frame
+    // hors cap via une sysline « compacte » (revue #588).
+    let huge = proto::Event {
+        seq: 10,
+        ts: "t".into(),
+        externalized: None,
+        kind: proto::EventKind::ConfigOptions {
+            options: vec![proto::ConfigOption {
+                id: "model".into(),
+                current_value: "m".repeat(500 * 1024),
+                ..Default::default()
+            }],
+        },
+    };
+    let out = super::sessions::cap_event(&dir, huge, budget);
+    assert!(
+        serde_json::to_string(&out).unwrap().len() <= budget,
+        "snapshot avec currentValue géant hors budget"
+    );
     let _ = std::fs::remove_dir_all(&dir);
 }

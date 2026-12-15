@@ -20,7 +20,8 @@
 // les coûts restent affichés par devise (« 1.2 USD », « 3 ACU »),
 // jamais additionnés entre devises ; « n/r » quand l'agent ne rapporte
 // rien. Le modèle est « (inconnu) » tant que le journal n'a pas de
-// config_options « model » (#447 affinera la timeline). Les deux séries
+// config_options « model » ou sysline `config_snapshot` (#523/#447
+// affinera la timeline). Les deux séries
 // du graphe sont normalisées chacune à son max — échelles propres,
 // noté sous la légende.
 // ---------------------------------------------------------------------------

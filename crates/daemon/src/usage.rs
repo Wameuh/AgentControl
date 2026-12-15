@@ -16,8 +16,9 @@
 //! entre devises ; `used`/`size` de UsageUpdate est une jauge de
 //! contexte (point-in-time), pas une consommation → non agrégé.
 //! Le modèle est approximatif : dernière valeur d'option « model »
-//! vue dans le journal (config_options), sinon meta.model en graine
-//! — #447 affinera avec la timeline config dédiée.
+//! vue dans le journal (config_options historique, ou params.model
+//! de la sysline `config_snapshot` depuis #523), sinon meta.model
+//! en graine — #447 affinera avec la timeline config dédiée.
 
 use anyhow::{Context, Result};
 use proto::EventKind;
