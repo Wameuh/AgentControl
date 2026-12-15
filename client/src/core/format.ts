@@ -731,11 +731,22 @@ export const fmtDur = (secs: number): string => {
   return `${Math.floor(s / 86400)} ${ud}`;
 };
 
+/** Codes devise ISO 4217 réellement connus de l'Intl local —
+ *  `supportedValuesOf` distingue « USD » (devise) de « ACU » /
+ *  « credits » (unités provider à 3 lettres qui passeraient sinon
+ *  pour des pseudo-devises : Intl accepte les codes bien formés
+ *  inconnus sans throw). Repli : motif 3 lettres = devise (comportement
+ *  historique sur les webviews sans supportedValuesOf). */
+const ISO_CCY: Set<string> | null =
+  typeof Intl.supportedValuesOf === "function"
+    ? new Set(Intl.supportedValuesOf("currency"))
+    : null;
+
 /** Consommation cumulée de session (#520) : code devise ISO → format
  *  monétaire localisé (« $13.61 », « 13,61 € ») ; unité provider →
  *  « 2,3 ACU » / « 57 credits » (≤ 2 décimales, zéros rognés). */
 export const formatConsumption = (amount: number, unit: string): string => {
-  if (/^[A-Z]{3}$/.test(unit)) {
+  if (/^[A-Z]{3}$/.test(unit) && (ISO_CCY === null || ISO_CCY.has(unit))) {
     try {
       return new Intl.NumberFormat(getLang(), {
         style: "currency",

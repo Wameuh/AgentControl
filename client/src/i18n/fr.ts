@@ -538,7 +538,6 @@ export const fr: Record<Key, string> = {
   rl_overage: "overage en cours",
   rl_overage_balance: "solde overage {amt}",
   cost_title: "Consommation de la session : {amount} depuis le début (cumulé, rapporté par le provider — pour un abonnement c'est le coût équivalent API, pas le montant facturé)",
-
   compact_lbl: "compact auto",
   compact_opt_inherit: "défaut — {state}", compact_opt_on: "activé", compact_opt_off: "désactivé",
   compact_src_session: "session", compact_src_inherit: "global",

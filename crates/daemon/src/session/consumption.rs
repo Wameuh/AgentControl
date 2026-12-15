@@ -90,6 +90,11 @@ impl Session {
     /// À appeler APRÈS un journal.reset pour que l'event parte dans
     /// la nouvelle numérotation.
     pub(crate) fn reset_consumption(&self) {
+        // La cadence repart à chaque reset de cycle : la première
+        // activité du nouveau cycle sonde immédiatement — les
+        // lectures en vol de l'ancien sont neutralisées par le
+        // re-check du sid natif avant écriture.
+        self.consumption_probe.lock().unwrap().at = None;
         let had = {
             let mut m = self.meta.lock().unwrap();
             m.consumption.take().is_some()
@@ -154,11 +159,22 @@ impl Session {
         if tokio::runtime::Handle::try_current().is_err() {
             return;
         }
-        let _ = tokio::task::spawn_blocking(move || {
-            if let Some(c) = probe_devin_consumption(&sid) {
-                this.set_consumption(c, false);
+        // JoinHandle droppé = tâche détachée : le résultat est
+        // appliqué dans le closure via set_consumption.
+        drop(tokio::task::spawn_blocking(move || {
+            let Some(c) = probe_devin_consumption(&sid) else {
+                return;
+            };
+            // La sonde a pu être lancée avant un reset de cycle
+            // (/clear, rebind, « resume --fresh ») : ne poser le
+            // coût que si le sid natif est toujours celui lu —
+            // sinon c'est le cumul de l'ANCIENNE conversation
+            // réinjecté dans le nouveau cycle (#520 review).
+            if this.meta_snapshot().native_session_id.as_deref() != Some(sid.as_str()) {
+                return;
             }
-        });
+            this.set_consumption(c, false);
+        }));
     }
 }
 

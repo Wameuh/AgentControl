@@ -709,6 +709,11 @@ impl Session {
             // tant que la nouvelle ne rapporte rien.
             self.reset_consumption();
         }
+        // Sonde consommation post-handshake (#520) : une session
+        // reprise/rebound affiche son cumul sans attendre le prochain
+        // tour — le TTL a été réarmé par reset_consumption le cas
+        // échéant ; no-op hors devin ou sous le TTL.
+        self.maybe_probe_consumption(false);
         let (code, params, text) = match (resume_native_id.is_some(), fell_back) {
             (_, true) => (
                 "agent_respawned_fresh",

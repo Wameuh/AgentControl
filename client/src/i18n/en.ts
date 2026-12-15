@@ -538,7 +538,6 @@ export const en = {
   rl_overage: "overage in use",
   rl_overage_balance: "overage balance {amt}",
   cost_title: "Session consumption: {amount} since session start (cumulative, provider-reported — for subscriptions this is the API-equivalent cost, not the billed amount)",
-
   compact_lbl: "auto-compact",
   compact_opt_inherit: "default — {state}", compact_opt_on: "enabled", compact_opt_off: "disabled",
   compact_src_session: "session", compact_src_inherit: "global",
