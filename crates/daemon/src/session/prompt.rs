@@ -1737,6 +1737,11 @@ impl Session {
                 // sorti entre-temps, c'est maintenant qu'il peut
                 // partir. no-op tant qu'un runner vit (CAS).
                 self.spawn_drain();
+                // Fin de tour : la sonde consommation provider
+                // (#520) retente sa lecture cadencée — la dernière
+                // écriture du store peut postdater le dernier
+                // usage_update. TTL interne : no-op hors devin.
+                self.maybe_probe_consumption(false);
             }
         } else {
             self.active_prompts.fetch_sub(1, Ordering::SeqCst);

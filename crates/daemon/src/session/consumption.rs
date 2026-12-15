@@ -66,21 +66,39 @@ impl Session {
     /// `replaying` = effet de bord méta seul (replay session/load),
     /// l'event n'est pas ré-émis (le journal porte déjà l'historique).
     fn set_consumption(&self, c: SessionConsumption, replaying: bool) {
-        let changed = {
+        {
             let mut m = self.meta.lock().unwrap();
             if m.consumption.as_ref() == Some(&c) {
                 return;
             }
             m.consumption = Some(c.clone());
-            true
-        };
-        if !changed {
-            return;
         }
         self.save_meta();
         if !replaying {
-            self.emit(EventKind::ConsumptionUpdate { consumption: c });
+            self.emit(EventKind::ConsumptionUpdate {
+                consumption: Some(c),
+            });
         }
+    }
+
+    /// Remise à zéro du cycle de consommation (#520 review) : /clear,
+    /// rebind vers un autre natif, « resume --fresh », fallback
+    /// session/load→new — la nouvelle conversation repart à zéro.
+    /// Sans remise explicite la pastille garderait le coût de
+    /// l'ancienne tant qu'aucune source ne rapporte (un plan quota
+    /// ne rapporte jamais). N'émet que si une valeur était affichée.
+    /// À appeler APRÈS un journal.reset pour que l'event parte dans
+    /// la nouvelle numérotation.
+    pub(crate) fn reset_consumption(&self) {
+        let had = {
+            let mut m = self.meta.lock().unwrap();
+            m.consumption.take().is_some()
+        };
+        if !had {
+            return;
+        }
+        self.save_meta();
+        self.emit(EventKind::ConsumptionUpdate { consumption: None });
     }
 
     /// Consommation rapportée par le flux ACP (`usage_update`
@@ -109,8 +127,12 @@ impl Session {
     }
 
     /// Sonde provider cadencée — appelée à chaque usage_update (au
-    /// moins un par tour) mais ne lit le store externe que si le TTL
-    /// est écoulé. Silencieuse pour les agents sans source connue.
+    /// moins un par tour) ET en fin de tour (la dernière écriture du
+    /// store provider peut postdater le dernier usage_update), mais
+    /// ne lit le store externe que si le TTL est écoulé. Silencieuse
+    /// pour les agents sans source connue. La lecture sqlite part sur
+    /// le pool bloquant : la base devin fait ~9 Go et busy_timeout ne
+    /// borne que les verrous, pas l'I/O.
     pub(super) fn maybe_probe_consumption(&self, replaying: bool) {
         if replaying || self.load_active.load(Ordering::SeqCst) {
             return;
@@ -125,12 +147,18 @@ impl Session {
             }
             p.at = Some(Instant::now());
         }
-        let Some(sid) = self.meta_snapshot().native_session_id else {
+        let (Some(sid), Some(this)) = (self.meta_snapshot().native_session_id, self.me.upgrade())
+        else {
             return;
         };
-        if let Some(c) = probe_devin_consumption(&sid) {
-            self.set_consumption(c, false);
+        if tokio::runtime::Handle::try_current().is_err() {
+            return;
         }
+        let _ = tokio::task::spawn_blocking(move || {
+            if let Some(c) = probe_devin_consumption(&sid) {
+                this.set_consumption(c, false);
+            }
+        });
     }
 }
 
@@ -143,11 +171,9 @@ fn probe_devin_consumption(native_sid: &str) -> Option<SessionConsumption> {
     if !path.exists() {
         return None;
     }
-    let conn = rusqlite::Connection::open_with_flags(
-        &path,
-        rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
-    )
-    .ok()?;
+    let conn =
+        rusqlite::Connection::open_with_flags(&path, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)
+            .ok()?;
     conn.busy_timeout(Duration::from_millis(200)).ok()?;
     use rusqlite::OptionalExtension;
     let meta: String = conn

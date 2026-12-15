@@ -702,6 +702,13 @@ impl Session {
         if self.spawn_gen.load(Ordering::SeqCst) != gen {
             return Ok(false);
         }
+        if fell_back {
+            // session/load perdu → session/new : nouveau contexte
+            // natif — la consommation repart à zéro (#520), sinon la
+            // pastille garderait le coût de l'ancienne conversation
+            // tant que la nouvelle ne rapporte rien.
+            self.reset_consumption();
+        }
         let (code, params, text) = match (resume_native_id.is_some(), fell_back) {
             (_, true) => (
                 "agent_respawned_fresh",
@@ -1876,11 +1883,7 @@ impl Session {
                         // jauge : un cost peut bouger à used/size
                         // identiques. Le cost alimente aussi
                         // usage_stats via le journal (inchangé).
-                        self.note_acp_consumption(
-                            cost.as_ref(),
-                            currency.as_deref(),
-                            replaying,
-                        );
+                        self.note_acp_consumption(cost.as_ref(), currency.as_deref(), replaying);
                         self.maybe_probe_consumption(replaying);
                         let mut m = self.meta.lock().unwrap();
                         if m.context_used == Some(*used) && m.context_size == Some(*size) {

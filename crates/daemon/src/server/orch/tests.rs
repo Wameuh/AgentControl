@@ -29,7 +29,7 @@ fn meta(origin: Option<&str>, title: &str, state: &str) -> SessionMeta {
         origin: origin.map(str::to_string),
         context_used: None,
         context_size: None,
-            consumption: None,
+        consumption: None,
         last_error: None,
         wait: None,
         state_since: None,

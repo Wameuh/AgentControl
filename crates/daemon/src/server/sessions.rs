@@ -519,6 +519,9 @@ impl Daemon {
         meta2.pending_config.clear();
         meta2.context_used = None;
         meta2.context_size = None;
+        // Le fork ouvre un nouveau cycle de consommation (#520) —
+        // le cumul de la source ne se reporte pas.
+        meta2.consumption = None;
         let dir = Session::create_dir(&self.root, &meta2)?;
         let session2 = Session::open(dir, &self.compact, Arc::clone(&self.caps))?;
         let sid2 = meta2.id.clone();
@@ -643,6 +646,10 @@ impl Daemon {
             s.reset_text_anchor();
             s.emit_ephemeral(EventKind::SessionCleared {});
             s.journal.reset(&s.dir)?;
+            // Consommation du cycle remplacé (#520) — après le reset
+            // journal pour que l'event parte dans la nouvelle
+            // numérotation, avant que le replay ne le déduplique.
+            s.reset_consumption();
             s.emit(EventKind::sys(
                 "rebound_reloaded",
                 serde_json::json!({}),

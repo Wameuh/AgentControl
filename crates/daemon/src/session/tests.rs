@@ -52,7 +52,7 @@ pub(super) fn tmp_session_src(tag: &str, src: &CompactSrc) -> (Arc<Session>, Pat
         origin: None,
         context_used: None,
         context_size: None,
-            consumption: None,
+        consumption: None,
         last_error: None,
         wait: None,
         state_since: None,
@@ -2373,5 +2373,30 @@ fn catalog_snapshots_compact() {
             other => panic!("expected {expected} sysline, got {other:?}"),
         }
     }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// #520 review : la consommation de session est remise à zéro par
+/// /clear — sinon la pastille garderait le coût de l'ancienne
+/// conversation tant que la nouvelle ne rapporte rien. Rebind,
+/// « resume --fresh » et fallback load→new passent par le même
+/// `reset_consumption`.
+#[test]
+fn consumption_reset_on_clear() {
+    let (s, dir) = tmp_session("conso-clear");
+    s.note_acp_consumption(Some(&13.61), Some("USD"), false);
+    assert_eq!(
+        s.meta_snapshot().consumption,
+        Some(proto::SessionConsumption {
+            amount: 13.61,
+            unit: "USD".into()
+        })
+    );
+    s.clear_context().unwrap();
+    assert!(s.meta_snapshot().consumption.is_none());
+    // Seconde pose puis nouveau clear : le reset reste idempotent.
+    s.note_acp_consumption(Some(&2.0), Some("USD"), false);
+    s.clear_context().unwrap();
+    assert!(s.meta_snapshot().consumption.is_none());
     let _ = std::fs::remove_dir_all(&dir);
 }

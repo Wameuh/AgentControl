@@ -1057,7 +1057,6 @@ export class ChatView {
     el.textContent = formatConsumption(c.amount, c.unit);
     el.title = t("cost_title", {
       amount: formatConsumption(c.amount, c.unit),
-      unit: c.unit,
     });
   }
 

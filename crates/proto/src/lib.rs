@@ -188,8 +188,10 @@ pub enum EventKind {
     /// (devin → sessions.db ACU/credits). État de session comme
     /// `rate_limit` : émis au changement significatif, relu par
     /// session_info (`consumption`) — pastille du header client.
+    /// `None` = reset du cycle (/clear, rebind, « resume --fresh »,
+    /// fallback session/load→new) — le client masque la pastille.
     ConsumptionUpdate {
-        consumption: SessionConsumption,
+        consumption: Option<SessionConsumption>,
     },
     /// Étapes de la tâche publiées par l'agent (session_set_steps) :
     /// remplacement complet de la liste — l'event porte l'état entier
@@ -638,8 +640,11 @@ pub struct RateLimitInfo {
 /// différentes ne sont JAMAIS additionnés.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct SessionConsumption {
-    /// Montant cumulé depuis le début du cycle de session courant
-    /// (remis à zéro avec le journal : /clear, rebind, respawn).
+    /// Montant cumulé depuis le début du cycle de conversation
+    /// courant — remis à zéro à chaque reset de contexte (/clear,
+    /// rebind vers un autre natif, « resume --fresh », fallback
+    /// session/load→new) ; un simple respawn à contexte préservé
+    /// ne le touche pas.
     pub amount: f64,
     /// Unité d'affichage stable — devise ISO ou unité provider.
     pub unit: String,

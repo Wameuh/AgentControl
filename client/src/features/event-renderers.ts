@@ -442,7 +442,10 @@ export class EventRenderer {
         // les events anciens sont rendus après le plus récent et
         // session_info.meta.consumption porte déjà le snapshot frais.
         if (live && app.current) {
-          app.current.consumption = ev.consumption as SessionConsumption;
+          // `consumption: null` = reset du cycle (/clear, rebind,
+          // resume --fresh, fallback load→new) — la pastille se
+          // masque comme une session sans source.
+          app.current.consumption = (ev.consumption as SessionConsumption | null | undefined) ?? null;
           this.deps.ctxChanged();
         }
         const d = mkEv("sysline", ev.seq);
