@@ -1212,6 +1212,17 @@ impl Session {
                     Ok((v, supports_load, false))
                 }
                 Err(e) => {
+                    // Backend mort pendant le load (#518) : la notice
+                    // agent_process_exited a posé agent_dead — replier
+                    // sur session/new perdrait le contexte natif et le
+                    // backend « frais » recréé dans le même adaptateur
+                    // zombie serait condamné par le garde-fou
+                    // post-handshake. Propager : le spawn échoue,
+                    // dead_respawn_req reste armée, le respawn borné
+                    // retente le load avec le même native_session_id.
+                    if self.agent_dead() {
+                        return Err(e).context("session/load (backend dead)");
+                    }
                     if load_err_keeps_native(&format!("{e:#}")) {
                         return Err(e).context("session/load");
                     }
@@ -2371,6 +2382,12 @@ fn load_err_keeps_native(msg: &str) -> bool {
         "timeout",
         "timed out",
         "unavailable",
+        // Mort du backend en plein load (#518) : transitoire côté
+        // démon — le respawn borné retente le load sur un process
+        // frais ; replier sur session/new perdrait le contexte natif.
+        "process exited",
+        "process not running",
+        "agent exited",
     ]
     .iter()
     .any(|k| m.contains(k))

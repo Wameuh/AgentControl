@@ -352,14 +352,26 @@ for line in sys.stdin:
 /// mort en plein replay, adaptateur qui n'a pas revérifié). Le
 /// démon doit traiter le spawn comme un échec de vivacité, pas un
 /// succès « idle ».
-fn fake_agent_dead_on_load(dir: &Path) -> PathBuf {
+fn fake_agent_dead_on_load(dir: &Path, fail_load: bool) -> PathBuf {
     let script = dir.join("fake-agent-dead-load.py");
+    // fail_load=true reproduit l'acp-claude réel :notice PUIS Err du
+    // load (handle_load revérifie is_dead après le replay). false =
+    // adaptateur qui solde quand même le load en ok.
+    let load_tail = if fail_load {
+        r#"err(mid, "claude process exited during session/load")"#
+    } else {
+        r#"ok(mid, {"sessionId": sid})"#
+    };
     std::fs::write(
         &script,
         r#"import sys, json
 
 def ok(mid, result):
     print(json.dumps({"jsonrpc": "2.0", "id": mid, "result": result}), flush=True)
+
+def err(mid, message):
+    print(json.dumps({"jsonrpc": "2.0", "id": mid,
+        "error": {"code": -32000, "message": message}}), flush=True)
 
 def update(sid, upd):
     print(json.dumps({"jsonrpc": "2.0", "method": "session/update",
@@ -384,14 +396,15 @@ for line in sys.stdin:
         # revérifié is_dead() après le replay.
         update(sid, {"sessionUpdate": "agent_process_exited",
                      "message": "claude process exited (exit status: 1)"})
-        ok(mid, {"sessionId": sid})
+        LOAD_TAIL
     elif method == "session/new":
         ok(mid, {"sessionId": "new-native-1"})
     elif method == "session/prompt":
         print(json.dumps({"jsonrpc": "2.0", "id": mid,
             "error": {"code": -32000,
                       "message": "claude process not running"}}), flush=True)
-"#,
+"#
+        .replace("LOAD_TAIL", load_tail),
     )
     .unwrap();
     script
@@ -1184,6 +1197,11 @@ fn load_err_classification() {
         "resource is busy",
         "timed out waiting for session lock",
         "Session LOCKED by tui",
+        // Mort du backend en plein load (#518) : transitoire — le
+        // respawn borné retente le load, pas de repli session/new.
+        "acp session/load: claude process exited during session/load",
+        "claude process not running",
+        "agent exited",
     ] {
         assert!(load_err_keeps_native(m), "{m}");
     }
@@ -1714,7 +1732,7 @@ async fn agent_process_exited_during_load_keeps_dead() {
         return;
     };
     let (s, dir) = tmp_session("dead-load", "native-dead-load");
-    let agent = fake_agent_dead_on_load(&dir);
+    let agent = fake_agent_dead_on_load(&dir, false);
     let cmd = vec![py, agent.display().to_string()];
     // Le spawn retourne une fois le handshake soldé — la notice a
     // été lue avant la réponse du load (FIFO stdout).
@@ -1755,6 +1773,63 @@ async fn agent_process_exited_during_load_keeps_dead() {
         "dead_respawn_req doit être ré-armée après un spawn sur backend mort"
     );
     assert!(!s.take_dead_respawn_request());
+    s.kill().await;
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// #518 review round 4 : mort du backend pendant session/load avec
+/// load soldé en ERREUR (vrai acp-claude : handle_load revérifie
+/// is_dead après le replay). Le handshake ne doit PAS replier sur
+/// session/new — ce serait une perte du contexte natif et un
+/// agent_dead non réinitialisé condamnerait le backend frais. Le
+/// spawn échoue, la session garde son native_session_id, et
+/// dead_respawn_req reste armée pour le respawn borné.
+#[tokio::test]
+async fn agent_process_exited_load_error_keeps_native() {
+    let Some(py) = python() else {
+        eprintln!("python missing — test skipped");
+        return;
+    };
+    let (s, dir) = tmp_session("dead-load-err", "native-dead-load-err");
+    // Session déjà chargée par le passé : son contexte natif est en
+    // meta — le repli session/new l'écraserait avec « new-native-1 ».
+    s.meta.lock().unwrap().native_session_id = Some("native-dead-load-err".into());
+    let agent = fake_agent_dead_on_load(&dir, true);
+    let cmd = vec![py, agent.display().to_string()];
+    // spawn_attempts retente une fois sur un nouveau process : les
+    // deux essais voient la mort pendant le load → Err global.
+    let r = s
+        .spawn_agent(
+            &cmd,
+            &Default::default(),
+            Some("native-dead-load-err".into()),
+            true,
+            json!([]),
+            None,
+            SpawnHints::default(),
+        )
+        .await;
+    assert!(r.is_err(), "un load sur backend mort ne doit pas aboutir");
+    for _ in 0..300 {
+        if s.agent_dead() {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+    }
+    tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+    assert!(s.agent_dead(), "mort pendant load non marquée");
+    assert!(!s.is_alive());
+    let m = s.meta_snapshot();
+    // Contexte natif PRÉSERVÉ : jamais de repli session/new.
+    assert_eq!(
+        m.native_session_id.as_deref(),
+        Some("native-dead-load-err"),
+        "le repli session/new ne doit pas avoir écrasé le contexte"
+    );
+    assert!(
+        s.take_dead_respawn_request(),
+        "dead_respawn_req doit survivre à l'échec de spawn"
+    );
     s.kill().await;
     let _ = std::fs::remove_dir_all(&dir);
 }
