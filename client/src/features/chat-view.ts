@@ -17,7 +17,7 @@ import { t } from "../i18n";
 import { icon, type IconName } from "../ui/icons";
 import { hideMenu, menuBtn, placeMenu } from "../ui/ctxmenu";
 import { nav } from "../ui/nav";
-import { isAndroid } from "../core/chrome";
+import { isAndroid, shellOpen } from "../core/chrome";
 import { msgMenuItems, openMsgCtx } from "../mobile/msg-actions";
 import {
   fillEfforts,
@@ -2268,6 +2268,33 @@ export class ChatView {
     placeMenu(ctx, "evctx", x, y);
   }
 
+  /** Clic droit / appui long sur un lien externe du fil (<a href>
+   *  http(s)/mailto — liens md, URLs auto-liées, images cliquables) :
+   *  copie de l'URL complète (jamais du texte affiché), ouverture dans
+   *  le navigateur — redondante avec le clic gauche mais utile à
+   *  l'appui long Android — et copie du libellé quand il diffère de
+   *  l'URL (ex. [doc](https://…)). */
+  private openLinkCtx(x: number, y: number, href: string, text: string) {
+    const ctx = this.selCtx;
+    ctx.innerHTML = "";
+    menuBtn(ctx, t("ctx_copy_link"), "", () => {
+      hideMenu(ctx, "evctx");
+      void copyText(href);
+    });
+    const label = text.trim();
+    if (label && label !== href) {
+      menuBtn(ctx, t("ctx_copy_link_text"), "", () => {
+        hideMenu(ctx, "evctx");
+        void copyText(label);
+      });
+    }
+    menuBtn(ctx, t("ctx_open_link"), "", () => {
+      hideMenu(ctx, "evctx");
+      void shellOpen(href);
+    });
+    placeMenu(ctx, "evctx", x, y);
+  }
+
   /** Ctrl+A scopé au fil (#370) — appelé par le handler global de
    *  main.ts : WebKitGTK n'exécute pas le select-all natif hors contenu
    *  éditable. Renvoie true si la sélection/le focus touche #events
@@ -2506,6 +2533,19 @@ export class ChatView {
         e.preventDefault();
         e.stopPropagation();
         this.openFileLinkCtx(e.clientX, e.clientY, flink.dataset.path);
+        return;
+      }
+      // Lien externe du fil → menu « copier le lien » (avant la branche
+      // Android : l'appui long dessus ouvre le même menu). Seuls les
+      // schémas réellement ouverts au clic (initExternalLinks) ont un
+      // menu — ancres #…, file:, agentcontrol:… gardent le
+      // comportement existant (clic = copie + toast).
+      const link = (e.target as HTMLElement).closest<HTMLAnchorElement>("a[href]");
+      const href = link?.getAttribute("href")?.trim() ?? "";
+      if (link && /^(?:https?|mailto):/i.test(href)) {
+        e.preventDefault();
+        e.stopPropagation();
+        this.openLinkCtx(e.clientX, e.clientY, href, link.textContent ?? "");
         return;
       }
       if (isAndroid() && msgEl) {
