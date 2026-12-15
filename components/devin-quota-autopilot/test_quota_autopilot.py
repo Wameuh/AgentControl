@@ -263,6 +263,30 @@ class EngineCase(unittest.TestCase):
         self.assertEqual(e.daemon.calls, [("s-1", "swe-2-1-high")])
         self.assertEqual(self.saved_chain()["state"], "fired")
 
+    def test_all_busy_states_defer(self):
+        # The daemon's busy list is wider than working/starting —
+        # waiting_input is a pending permission, compacting a live
+        # process, waking/spawning transitional. Only the SAFE_STATES
+        # allowlist may switch.
+        for st in ("running", "working", "waiting_input", "starting",
+                   "spawning", "compacting", "waking", "mystery-state"):
+            s = session(model="claude-fable-5-2-high", state=st)
+            self.quota[0] = QUOTA_LOW
+            e = self.engine([s], self.chains())
+            e.tick()
+            self.assertEqual(e.daemon.calls, [], f"state {st} must defer")
+            self.assertEqual(self.saved_chain()["state"], "armed",
+                             f"state {st} must stay armed")
+
+    def test_safe_states_switch(self):
+        for st in sorted(qa.SAFE_STATES):
+            s = session(model="claude-fable-5-2-high", state=st)
+            self.quota[0] = QUOTA_LOW
+            e = self.engine([s], self.chains())
+            e.tick()
+            self.assertEqual(e.daemon.calls, [("s-1", "swe-2-1-high")],
+                             f"state {st} must allow the switch")
+
     # -- live config reload ---------------------------------------------------
 
     def test_chain_set_after_engine_start_is_picked_up(self):
@@ -282,6 +306,27 @@ class EngineCase(unittest.TestCase):
         e.tick()
         self.assertEqual(e.daemon.calls, [("s-1", "swe-2-1-high")])
         self.assertEqual(self.saved_chain()["state"], "fired")
+
+    def test_chain_added_during_empty_tick_is_preserved(self):
+        # `chain set` landing WHILE a no-chains tick runs (the quota
+        # fetch is the slow part) must survive the state-marker save.
+        def quota_fn_with_side_effect(cfg):
+            # Simulate the CLI writing a chain mid-tick.
+            c = json.loads(self.cfg_path.read_text())
+            c["chains"] = self.chains()
+            self.cfg_path.write_text(json.dumps(c))
+            return QUOTA_MID
+        cfg = {"interval_sec": 300, "threshold_pct": 90, "credentials": None,
+               "api_base": None, "chains": {},
+               "state": {"window_resets": {}, "last_remaining": None}}
+        self.cfg_path.write_text(json.dumps(cfg))
+        e = qa.Engine(self.cfg_path, daemon=FakeDaemon([session()]),
+                      quota_fn=quota_fn_with_side_effect,
+                      now_fn=lambda: self.now[0])
+        e.tick()
+        saved = json.loads(self.cfg_path.read_text())
+        self.assertIn("s-1", saved["chains"],
+                      "chain added mid-tick was clobbered by the save")
 
     def test_chain_rm_mid_run_is_not_clobbered(self):
         # Engine mutations are merged onto a fresh read — a concurrent

@@ -43,11 +43,14 @@ client change required. Stdlib-only Python 3, single file.
   session still sits on a chain model — a third model chosen by hand
   is left alone.
 - Non-`devin` sessions and sessions without a chain are ignored.
-- **Never interrupts a turn**: automatic switches are deferred while
-  the session is `working`/`starting` — a catalogue model switch can
-  recycle the agent process mid-turn, so the autopilot waits for an
-  idle/waiting/asleep boundary. It protects the quota, it never cuts
-  work.
+- **Never interrupts a turn**: automatic switches only fire while the
+  session is in a known-safe state (`idle`, `asleep`, `dead`, `error`,
+  `interrupted`, `wait`, `wait-asleep`) — everything else
+  (`working`, `running`, `waiting_input`, `starting`, `spawning`,
+  `compacting`, `waking`, unknown) defers the switch. A catalogue
+  model switch recycles the agent process and would kill a live turn,
+  so the autopilot waits for a quiet boundary. It protects the quota,
+  it never cuts work.
 - **Config is re-read every poll** (default 5 min): `chain set/rm/
   arm/disarm` issued while `serve` runs take effect on the next tick —
   no restart needed.
@@ -97,6 +100,10 @@ devin-quota-autopilot status     # live quota + chains
 devin-quota-autopilot once       # single poll cycle (debug)
 ```
 
+`disarm` marks the chain `manual` — it stops acting but **re-arms on
+the next quota reset** if the session still sits on a chain model. For
+a permanent removal use `chain rm`.
+
 `chain set` immediately puts the session on the premium model (live
 `set_model`, or staged for resume when the session sleeps). Model
 uids come from `devin models list` — e.g. `swe-2-1-high`,
@@ -135,7 +142,7 @@ without losing context, journaled as a `config_changed` sysline.
 ⚠️ **Caveat**: switching to a *catalogue* model can recycle the agent
 process — on a session mid-turn that interrupts the running turn. The
 autopilot therefore only issues automatic switches while the session
-is not `working`/`starting` (deferred to the next idle boundary); the
+is in a known-safe state (deferred to the next quiet boundary); the
 manual `chain set` command still applies immediately, as an explicit
 user request.
 

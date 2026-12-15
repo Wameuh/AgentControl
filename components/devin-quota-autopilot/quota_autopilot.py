@@ -33,10 +33,11 @@ CLI take effect without restarting `serve`):
 the chain never fights the user; it re-arms only on quota reset, and
 only if the session is still on a chain model.
 
-Automatic switches are DEFERRED while the session is mid-turn
-(`working`/`starting`): a catalogue `set_model` can recycle the agent
-process and interrupt the running turn, so the autopilot waits for an
-idle/wait/asleep boundary — it protects the quota, it never cuts work.
+Automatic switches are DEFERRED unless the session sits in a known-safe
+state (`idle`/`asleep`/`dead`/`error`/`interrupted`/`wait*`): a
+catalogue `set_model` recycles the agent process and would kill a
+live turn (working, waiting_input, compacting…). The autopilot
+protects the quota, it never cuts work.
 """
 
 from __future__ import annotations
@@ -59,10 +60,14 @@ ARM_GRACE_SEC = 120  # leave room for a just-issued set_model to land
 GETUSERSTATUS_PATH = "/exa.seat_management_pb.SeatManagementService/GetUserStatus"
 DEFAULT_API_SERVER = "https://server.codeium.com"
 HTTP_TIMEOUT = 20
-# Session states where an automatic set_model could interrupt a live
-# turn (catalogue model switch recycles the agent process) — auto
-# transitions wait for a quieter state instead.
-ACTIVE_STATES = {"working", "starting"}
+# Session states where an automatic set_model is SAFE — everything else
+# (working, running, waiting_input, starting, spawning, compacting,
+# waking, unknown) defers the switch: a catalogue model switch recycles
+# the agent process and would interrupt the live turn. Mirrors the
+# daemon's own busy list in server/sessions.rs, inverted to an
+# allowlist so new busy states fail safe.
+SAFE_STATES = {"idle", "asleep", "dead", "error", "interrupted",
+               "wait", "wait-asleep"}
 
 
 # ---------------------------------------------------------------------------
@@ -266,11 +271,14 @@ def parse_user_status(resp: dict) -> dict | None:
     ps = field(user, "plan_status")
     if ps is None:
         return None
+    nested_pi = field(ps, "plan_info")
     top_plan = field(resp, "plan_info") or field(user, "plan_info")
 
     def plan_field(key):
-        pi = field(ps, "plan_info") or top_plan or {}
-        return field(pi, key)
+        # Same fallback as devin_quota.rs: nested planStatus.planInfo
+        # first, then the response/user-level planInfo — per key, so a
+        # nested plan_info lacking the field still consults top-level.
+        return field(nested_pi, key) or field(top_plan, key)
 
     strategy = (plan_field("billing_strategy") or "")
     strategy = strategy if isinstance(strategy, str) else ""
@@ -406,7 +414,10 @@ class Daemon:
     def _connect(self):
         self.close()
         if self.tcp:
+            # host:port — handles "127.0.0.1:7331" and "[::1]:7331".
             host, _, port = self.tcp.rpartition(":")
+            if host.startswith("[") and host.endswith("]"):
+                host = host[1:-1]
             self._sock = socket.create_connection((host, int(port)), timeout=15)
         else:
             self._sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
@@ -592,7 +603,9 @@ class Engine:
 
         chains = cfg["chains"]
         if not chains:
-            save_config(self.cfg_path, cfg)
+            # Still persist the state markers — via the merged save so a
+            # `chain set` landing mid-tick is never clobbered.
+            self._save_merged(cfg, st, {})
             return
         ctx = {"consumed_pct": None if remaining is None else 100.0 - remaining,
                "reset": reset, "now": self.now()}
@@ -611,8 +624,8 @@ class Engine:
             model = meta.get("model")
             action = decide(chain, model, ctx, self.now())
             if action in ("to_fallback", "to_premium") \
-                    and meta.get("state") in ACTIVE_STATES:
-                log.info("%s: %s deferred — session %s mid-turn",
+                    and meta.get("state") not in SAFE_STATES:
+                log.info("%s: %s deferred — session state %s unsafe",
                          sid, action, meta.get("state"))
                 continue
             if action is not None:
