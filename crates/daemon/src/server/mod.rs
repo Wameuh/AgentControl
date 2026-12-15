@@ -407,7 +407,7 @@ use crate::session::Session;
 
 /// Horodatage du dernier event d'une session (ISO-8601, "" si journal vide).
 /// Les events `rate_limit` ne comptent PAS : ce sont des sondes d'état
-/// (quota du flux agent, quota de compte devin #519) sans activité de
+/// (quota du flux agent, quota de compte devin) sans activité de
 /// session — les laisser dater « la dernière activité » aplatirait le
 /// tri LRU et la fraîcheur sidebar de toutes les sessions d'un compte.
 fn last_event_ts(s: &Arc<Session>) -> String {

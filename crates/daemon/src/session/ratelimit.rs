@@ -178,7 +178,7 @@ impl Session {
     }
 
     /// Snapshot d'une sonde EXTERNE au flux agent (quota du compte
-    /// devin, #519) : l'état est toujours stocké pour session_info,
+    /// devin) : l'état est toujours stocké pour session_info,
     /// mais l'event n'est journalisé/poussé que si l'agent de la
     /// session tourne. Un quota de COMPTE n'est pas une activité de
     /// la session : pour une session endormie, chaque event

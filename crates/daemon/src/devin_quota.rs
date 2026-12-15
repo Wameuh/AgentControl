@@ -44,9 +44,10 @@ use crate::session::Session;
 /// arriver avant l'erreur sans marteler l'API interne.
 const ACTIVE_INTERVAL: Duration = Duration::from_secs(120);
 /// Sans session devin on dort plus longtemps et on n'émet même pas la
-/// requête : coût zéro en idle (le scan de la map de sessions reste
-/// trivial à cette cadence).
-const IDLE_INTERVAL: Duration = Duration::from_secs(300);
+/// requête : coût quasi nul à cette cadence — un scan de la map de
+/// sessions par minute, et une session devin créée pendant le sommeil
+/// voit sa première pastille en ≤ 1 min au lieu de ≤ 5.
+const IDLE_INTERVAL: Duration = Duration::from_secs(60);
 const HTTP_TIMEOUT: Duration = Duration::from_secs(15);
 
 /// Clé API + endpoint lus dans credentials.toml — jamais loggés.
@@ -307,19 +308,26 @@ fn credits_window(
         name: name.to_string(),
         status: window_status(utilization, utilization >= 1.0).to_string(),
         utilization,
+        // resets_at non renseigné : les crédits anciens plans sont
+        // cycliques mais la sémantique exacte du reset (par planEnd ?
+        // glissant ?) n'est pas vérifiée — pas de devinette plutôt
+        // qu'un reset faux.
         resets_at: None,
     })
 }
 
 fn acu_window(ps: &Value) -> Option<RateLimitWindow> {
-    let consumed = field(ps, "acu_consumed").and_then(num)?;
-    // acu_limit prioritaire, primary_acu_limit en repli.
+    // acu_consumed est un scalaire proto3 non optionnel : la valeur 0
+    // est omise en JSON — en début de cycle la réponse porte la limite
+    // sans consumed. La limite positive est le discriminant suffisant,
+    // un consumed absent vaut 0 (cycle à 0 %), pas « fenêtre absente ».
     let limit = field(ps, "acu_limit")
         .and_then(num)
         .or_else(|| field(ps, "primary_acu_limit").and_then(num))?;
     if limit <= 0.0 {
         return None;
     }
+    let consumed = field(ps, "acu_consumed").and_then(num).unwrap_or(0.0);
     let utilization = (consumed / limit).clamp(0.0, 1.0);
     Some(RateLimitWindow {
         name: "acu_cycle".to_string(),
@@ -335,21 +343,22 @@ fn acu_window(ps: &Value) -> Option<RateLimitWindow> {
 fn status_to_rate_limit(resp: &Value) -> Option<RateLimitInfo> {
     let user = field(resp, "user_status")?;
     let ps = field(user, "plan_status")?;
-    let plan_info = field(ps, "plan_info");
-    let strategy = plan_info
-        .and_then(|pi| field(pi, "billing_strategy"))
+    // planInfo est dupliqué par le serveur : nested sous
+    // planStatus ET top-level dans la réponse — lecture avec repli.
+    let top_plan = field(resp, "plan_info").or_else(|| field(user, "plan_info"));
+    let plan_field = |key: &str| {
+        field(ps, "plan_info")
+            .and_then(|pi| field(pi, key))
+            .or_else(|| top_plan.and_then(|pi| field(pi, key)))
+    };
+    let strategy = plan_field("billing_strategy")
         .and_then(Value::as_str)
         .unwrap_or("")
         .to_uppercase();
     // planInfo.hideDailyQuota/hideWeeklyQuota : le provider masque la
     // fenêtre dans son client officiel — on ne l'expose pas non plus
     // (les champs quota peuvent rester présents dans le payload).
-    let hidden = |key: &str| {
-        plan_info
-            .and_then(|pi| field(pi, key))
-            .and_then(Value::as_bool)
-            == Some(true)
-    };
+    let hidden = |key: &str| plan_field(key).and_then(Value::as_bool) == Some(true);
 
     let mut windows = Vec::new();
     let push_quota = |windows: &mut Vec<RateLimitWindow>| {
@@ -826,5 +835,45 @@ mod tests {
         assert_eq!(info.is_using_overage, None);
         assert_eq!(info.overage_status, None);
         assert_eq!(info.overage_balance_micros, Some(5_000_000));
+    }
+
+    /// proto3 omet les scalaires à 0 : début de cycle ACU, la réponse
+    /// porte acuLimit SANS acuConsumed — la fenêtre doit exister à 0 %.
+    #[test]
+    fn acu_plan_omitted_consumed_is_zero_percent() {
+        let resp = json!({
+            "userStatus": {
+                "planStatus": {
+                    "planInfo": { "billingStrategy": "BILLING_STRATEGY_ACU" },
+                    "acuLimit": "500",
+                    "planEnd": "2099-01-10T00:00:00Z"
+                }
+            }
+        });
+        let info = status_to_rate_limit(&resp).unwrap();
+        assert_eq!(info.windows.len(), 1);
+        let w = &info.windows[0];
+        assert_eq!(w.name, "acu_cycle");
+        assert_eq!(w.utilization, 0.0);
+        assert_eq!(w.status, "allowed");
+    }
+
+    /// billingStrategy/hide*Quota lus aussi dans le planInfo
+    /// top-level de la réponse quand le nested planStatus.planInfo
+    /// est absent.
+    #[test]
+    fn plan_info_top_level_is_a_fallback() {
+        let resp = json!({
+            "planInfo": { "billingStrategy": "BILLING_STRATEGY_QUOTA" },
+            "userStatus": {
+                "planStatus": {
+                    "dailyQuotaRemainingPercent": 50,
+                    "dailyQuotaResetAtUnix": "4000000000"
+                }
+            }
+        });
+        let info = status_to_rate_limit(&resp).unwrap();
+        assert_eq!(info.windows.len(), 1);
+        assert_eq!(info.windows[0].name, "daily");
     }
 }

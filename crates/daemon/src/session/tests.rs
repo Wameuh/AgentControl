@@ -2221,7 +2221,7 @@ fn rate_limit_overage_covered_is_warn() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
-/// #519 : le quota de COMPTE devin arrive par une sonde externe, pas
+/// Le quota de COMPTE devin arrive par une sonde externe, pas
 /// par le flux agent — `note_rate_limit_polled` stocke toujours le
 /// snapshot (session_info frais) mais ne journalise RIEN pour une
 /// session sans agent vivant : un quota global ne doit pas passer
