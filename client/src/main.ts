@@ -254,6 +254,10 @@ pins.bind({
 });
 // Steps n'a pas besoin de deps injectées — la capability gate vit dans
 // chat.updateHeader (btn-steps) et le sheet ⋮.
+// Debounce des re-sondes catalogue (#523) : commands_snapshot et
+// config_snapshot arrivent en rafale au spawn — une seule requête
+// session_info suffit pour les deux.
+let catalogsDebounce: ReturnType<typeof setTimeout> | undefined;
 renderer.bind({
   metaChanged: () => chat.updateHeader(),
   ctxChanged: () => {
@@ -267,24 +271,27 @@ renderer.bind({
   // le payload n'est plus poussé dans l'event, session_info (catalogs
   // fusionnés via session_catalogs) fournit les listes fraîches.
   catalogsChanged: () => {
-    const s = app.current;
-    if (!s) return;
-    const sid = s.id;
-    void callBg<{ meta: SessionMeta }>("session_info", {
-      session: sid,
-      conn: s.conn,
-    })
-      .then((info) => {
-        const cur = app.current;
-        if (!cur || cur.id !== sid) return;
-        cur.available_commands = info.meta.available_commands ?? [];
-        cur.config_options = info.meta.config_options ?? [];
-        cur.available_models = info.meta.available_models ?? [];
-        cur.mode = info.meta.mode;
-        cur.model = info.meta.model;
-        chat.updateHeader();
+    clearTimeout(catalogsDebounce);
+    catalogsDebounce = setTimeout(() => {
+      const s = app.current;
+      if (!s) return;
+      const sid = s.id;
+      void callBg<{ meta: SessionMeta }>("session_info", {
+        session: sid,
+        conn: s.conn,
       })
-      .catch(() => {});
+        .then((info) => {
+          const cur = app.current;
+          if (!cur || cur.id !== sid) return;
+          cur.available_commands = info.meta.available_commands ?? [];
+          cur.config_options = info.meta.config_options ?? [];
+          cur.available_models = info.meta.available_models ?? [];
+          cur.mode = info.meta.mode;
+          cur.model = info.meta.model;
+          chat.updateHeader();
+        })
+        .catch(() => {});
+    }, 400);
   },
 });
 // Canaux d'alerte branchés sur le diff partagé (state-diff) — sons et

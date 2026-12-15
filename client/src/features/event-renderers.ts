@@ -271,6 +271,18 @@ export class EventRenderer {
     ) {
       this.noteToolBoundary(ev.seq);
     }
+    // Snapshot de catalogue (#523) : le payload n'est plus dans
+    // l'event — session_info (catalogs fusionnés) fait foi.
+    // Détecté AVANT le repli sysline : ces codes sont foldables et
+    // sortent par renderSysFold sans passer par le switch. Live
+    // seulement : au replay la session_info d'ouverture a déjà
+    // fourni les listes à jour.
+    if (
+      live && app.current && ev.type === "system" &&
+      (ev.code === "commands_snapshot" || ev.code === "config_snapshot")
+    ) {
+      this.deps.catalogsChanged();
+    }
     // Sysline technique codée → run replié ; tout event visible
     // (hors types « silencieux » qui ne rendent qu'un nœud hidden)
     // referme le run en cours.
@@ -506,16 +518,6 @@ export class EventRenderer {
         // ■ Interrompre du header (#501). Live seulement : un bouton
         // sur un event rejoué viserait une file qui n'existe plus.
         const wcode = typeof ev.code === "string" ? ev.code : "";
-        // Snapshot de catalogue (#523) : le payload n'est plus dans
-        // l'event — session_info (catalogs fusionnés) fait foi.
-        // Live seulement : au replay la session_info d'ouverture a
-        // déjà fourni les listes à jour.
-        if (
-          live && app.current &&
-          (wcode === "commands_snapshot" || wcode === "config_snapshot")
-        ) {
-          this.deps.catalogsChanged();
-        }
         if (
           live && app.current &&
           (wcode === "watchdog_silence" || wcode === "watchdog_escalate" ||
