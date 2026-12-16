@@ -1330,6 +1330,28 @@ impl Session {
         purged
     }
 
+    /// File vidée de l'extérieur pendant une retenue (purge des
+    /// /compact auto post-compaction native, steer_queued…) : le
+    /// break du runner garde `busy` sans rien pour le relâcher — le
+    /// prochain enqueue verrait `already == true` et ne drainerait
+    /// jamais, message coincé en file (#525 revue r5). Ne libère que
+    /// si AUCUNE raison légitime ne retient busy : file vide, aucun
+    /// tour en vol, pas de runner, pas de retenue compact/erreur, pas
+    /// de compaction native — sinon les relais existants (end_compact,
+    /// dernier prompt_rpc, hook post-spawn) gardent la main.
+    pub(super) fn release_idle_busy(&self) {
+        let q = self.prompt_queue.lock().unwrap();
+        if q.is_empty()
+            && !self.runner_active.load(Ordering::SeqCst)
+            && self.active_prompts.load(Ordering::SeqCst) == 0
+            && !self.agent_compacting.load(Ordering::SeqCst)
+            && self.compacting.lock().unwrap().is_none()
+            && self.error_hold.lock().unwrap().is_none()
+        {
+            self.busy.store(false, Ordering::SeqCst);
+        }
+    }
+
     /// Re-enfile la livraison fautive conservée — appelée quand une
     /// conversion quota → rate_limit survient APRÈS l'échec (snapshot
     /// limited arrivé trop tard pour classifier le tour) : sans ça le
@@ -1628,6 +1650,10 @@ impl Session {
         self.flush_pending_rename().await;
         self.spawn_config_replay_flush();
         self.runner_active.store(false, Ordering::SeqCst);
+        // File vide mais busy retenu par la sortie sur break (purge
+        // externe pendant la retenue) : sans ce reconciliage le prochain
+        // enqueue voit already==true et ne draine jamais (#525 revue r5).
+        self.release_idle_busy();
         // Fenêtre de sortie : un push arrivé pendant qu'on rendait le flag
         // (son spawn_drain a pu heurter le CAS et repartir sans livrer) —
         // relancer si des items livrables attendent. Les sorties sur

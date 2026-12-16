@@ -3073,6 +3073,9 @@ async fn auto_compact_env_maps_to_disable_auto_compact() {
         // (env_remove) — pas seulement ne pas l'ajouter.
         (Some("on"), true, None),
         (None, false, None),
+        // ACPD absent = comportement historique : un
+        // DISABLE_AUTO_COMPACT hérité reste tel quel.
+        (None, true, Some("1")),
     ] {
         let mut scen = init_scenario(json!([]));
         let mut env = serde_json::Map::new();

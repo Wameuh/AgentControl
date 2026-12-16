@@ -2573,6 +2573,42 @@ async fn native_compact_success_purges_queued_auto() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// #525 (revue r5) : file vidée pendant une retenue → busy ne doit pas
+/// rester collé sans runner (le prochain enqueue verrait already==true
+/// et ne drainerait jamais). release_idle_busy ne libère QUE le cas
+/// « file vide, aucun tour, aucun runner, aucune retenue ».
+#[tokio::test]
+async fn release_idle_busy_only_when_nothing_held() {
+    let (s, dir) = tmp_session("compact-idle-busy");
+    let busy = || s.busy.load(Ordering::SeqCst);
+    // Cas nominal : file vide, rien ne retient → busy retombe.
+    s.busy.store(true, Ordering::SeqCst);
+    s.release_idle_busy();
+    assert!(!busy(), "busy collé sur file vide sans retenue");
+    // Un tour en vol retient busy.
+    s.busy.store(true, Ordering::SeqCst);
+    s.active_prompts.store(1, Ordering::SeqCst);
+    s.release_idle_busy();
+    assert!(busy(), "busy libéré pendant un tour en vol");
+    s.active_prompts.store(0, Ordering::SeqCst);
+    // Une compaction native en cours retient busy.
+    s.agent_compacting.store(true, Ordering::SeqCst);
+    s.release_idle_busy();
+    assert!(busy(), "busy libéré pendant une compaction native");
+    s.agent_compacting.store(false, Ordering::SeqCst);
+    // Une retenue compact daemon retient busy.
+    s.arm_compact(false);
+    s.release_idle_busy();
+    assert!(busy(), "busy libéré pendant une retenue compact");
+    s.end_compact("done", false);
+    // File non vide : busy reste (les items attendent le drain).
+    s.busy.store(true, Ordering::SeqCst);
+    s.enqueue_prompt("hello", false, PromptSrc::User);
+    s.release_idle_busy();
+    assert!(busy(), "busy libéré avec des prompts en file");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 /// #525 (revue r4) : séquence complète hold auto + compaction native
 /// — l'in_progress ne pose pas le drapeau (le hold prime) et le
 /// terminal « failed » (ce que l'adaptateur émet pour un status:null

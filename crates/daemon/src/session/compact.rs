@@ -268,6 +268,12 @@ impl Session {
         // (#525 revue r4). Le runner no-op (CAS) si un drain vit déjà
         // et libère busy lui-même sur file vide.
         self.spawn_drain();
+        // Si le runner était en pleine sortie (CAS perdu pour le spawn
+        // ci-dessus) et que la purge a vidé la file, busy resterait
+        // collé sans runner — le prochain enqueue ne drainerait jamais
+        // (#525 revue r5). release_idle_busy ne touche que le cas
+        // « file vide, rien ne justifie busy ».
+        self.release_idle_busy();
     }
 
     /// Seuil de contexte franchi : enfile `/compact` EN TÊTE de file
