@@ -2741,3 +2741,79 @@ fn cap_event_catalog_snapshot() {
     );
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+/// #528 : `agents_doctor` — diagnostic « pourquoi indisponible » :
+/// dossiers fouillés, chaque binaire cherché avec son chemin résolu
+/// ou null, raison structurée, commandes d'install du registre.
+#[tokio::test]
+#[allow(unused_assignments)] // le compteur `next_id` déborde après le dernier appel!
+async fn agents_doctor_diagnostique_les_profils() {
+    let d = daemon_test("agentsdoctor").await;
+    std::fs::write(
+        d.root.join("config.toml"),
+        "[agents.ok]\nname = \"OK\"\ncommand = [\"sh\"]\n\n\
+         [agents.missing]\nname = \"Missing\"\ncommand = [\"ac-no-such-bin-528\"]\n",
+    )
+    .unwrap();
+    d.reload_agent_profiles().await;
+
+    let (client, server) = tokio::io::duplex(4 * 1024 * 1024);
+    let mut serve = {
+        let d = Arc::clone(&d);
+        tokio::spawn(async move {
+            d.serve_conn(server, "unix#ac528", None, super::conn_meta())
+                .await
+        })
+    };
+    let (rd, mut wr) = tokio::io::split(client);
+    let mut rd = BufReader::new(rd);
+    let mut next_id = 1u64;
+    macro_rules! call {
+        ($body:expr) => {{
+            let id = next_id;
+            next_id += 1;
+            rpc_call(&mut rd, &mut wr, &mut serve, id, $body).await
+        }};
+    }
+
+    // Tous les profils : dirs non vide, une fiche par profil triée.
+    let (_, p) = call!(r#""req":"agents_doctor""#);
+    assert_eq!(p["ok"], true, "{p}");
+    let r = &p["result"];
+    assert!(r["dirs"].as_array().unwrap().len() > 3, "{r}");
+    let profs = r["profiles"].as_array().unwrap();
+    let ok = profs.iter().find(|x| x["id"] == "ok").expect("profil ok");
+    assert_eq!(ok["available"], true, "{ok}");
+    assert!(ok["commands"][0]["resolved"].is_string(), "{ok}");
+    let missing = profs
+        .iter()
+        .find(|x| x["id"] == "missing")
+        .expect("profil missing");
+    assert_eq!(missing["available"], false, "{missing}");
+    // Hors registre → command_missing, searched = argv[0] du profil.
+    assert_eq!(missing["reason"], "command_missing", "{missing}");
+    assert_eq!(
+        missing["searched"],
+        serde_json::json!(["ac-no-such-bin-528"])
+    );
+    assert_eq!(missing["commands"][0]["resolved"], Value::Null);
+
+    // Filtre `agent` : une seule fiche ; inconnu → erreur franche.
+    let (_, p1) = call!(r#""req":"agents_doctor","agent":"missing""#);
+    assert_eq!(p1["ok"], true, "{p1}");
+    assert_eq!(p1["result"]["profiles"].as_array().unwrap().len(), 1);
+    let (_, p2) = call!(r#""req":"agents_doctor","agent":"nope""#);
+    assert_eq!(p2["ok"], false, "{p2}");
+    assert!(
+        p2["error"].as_str().unwrap_or("").contains("unknown agent"),
+        "{p2}"
+    );
+
+    drop(wr);
+    drop(rd);
+    tokio::time::timeout(std::time::Duration::from_secs(5), serve)
+        .await
+        .expect("serve_conn stuck")
+        .expect("serve_conn task")
+        .unwrap();
+}

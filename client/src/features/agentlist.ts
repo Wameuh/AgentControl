@@ -8,7 +8,43 @@
 // ---------------------------------------------------------------------------
 
 import { call } from "../core/rpc";
+import { t, type Key } from "../i18n";
 import type { AgentCaps, AgentOpt } from "../core/types";
+
+/** Clés i18n des raisons d'indisponibilité servies par le démon
+ *  (`unavailable.reason`, #528) — valeur inconnue → pas de libellé
+ *  (repli sur le hint seul). */
+const REASON_KEYS: Record<string, Key> = {
+  cli_missing: "agent_reason_cli_missing",
+  adapter_missing: "agent_reason_adapter_missing",
+  command_missing: "agent_reason_command_missing",
+};
+
+/** Libellé localisé de `unavailable.reason` — undefined si absent
+ *  ou inconnu (vieux démon sans le champ). */
+export function unavailableReasonLabel(reason?: string): string | undefined {
+  const k = reason ? REASON_KEYS[reason] : undefined;
+  return k ? t(k) : undefined;
+}
+
+/** Texte complet « pourquoi indisponible » — raison localisée +
+ *  outils `detect` trouvés + commande d'install exacte + binaires
+ *  recherchés + hint. Partagé par le tooltip du select agent et la
+ *  carte du dialogue capacités (les deux disaient la même chose en
+ *  double avant #528). */
+export function unavailableText(a: AgentOpt): string {
+  const u = a.unavailable;
+  if (!u) return "";
+  return [
+    unavailableReasonLabel(u.reason) ?? "",
+    u.detected?.length ? `${t("agent_detected")}: ${u.detected.join(", ")}` : "",
+    u.install_cmd ? u.install_cmd : "",
+    u.searched?.length ? `${t("agent_searched")}: ${u.searched.join(", ")}` : "",
+    u.hint ?? "",
+  ]
+    .filter(Boolean)
+    .join(" — ");
+}
 
 /** Agents + capacités détaillées — même forme que l'ancien list_agents
  *  complet (`caps`/`extra_models` présents quand le démon les sert). */

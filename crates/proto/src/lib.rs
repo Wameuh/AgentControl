@@ -2080,6 +2080,23 @@ pub enum ReqKind {
     InstallAgentAdapter {
         agent: String,
     },
+    /// Diagnostic « pourquoi cet agent n'est pas disponible »
+    /// (item #528) — la réponse à « j'ai installé codex, AC dit non
+    /// installé » SANS bidouiller les logs : pour chaque profil
+    /// (ou `agent` seul), les dossiers PATH fouillés, chaque binaire
+    /// cherché (commandes du profil + binaires `detect` du registre)
+    /// avec son chemin résolu ou null, la raison de l'indisponibilité
+    /// (`cli_missing` | `adapter_missing` | `command_missing`), les
+    /// commandes d'installation connues et le hint. Les résolutions
+    /// sont à chaud (pas de cache TTL) — l'état affiché est celui de
+    /// l'instant de l'appel. Réponse : `{dirs, profiles:[…]}`.
+    /// Extension additive : démons anciens → erreur « req inconnue »
+    /// (le client/acctl retombe sur list_agents).
+    AgentsDoctor {
+        /// Restreint le diagnostic à un profil — absent = tous.
+        #[serde(default)]
+        agent: Option<String>,
+    },
     /// Verdict de review de PR rendu en A2A par la session reviewer
     /// (pont MCP `agentcontrol_report_verdict`) : push direct au démon,
     /// qui poste lui-même le commentaire GitHub — la sortie de review
@@ -2325,6 +2342,7 @@ impl ReqKind {
             Self::TokenRotate => "token_rotate",
             Self::RefreshAgentCaps { .. } => "refresh_agent_caps",
             Self::InstallAgentAdapter { .. } => "install_agent_adapter",
+            Self::AgentsDoctor { .. } => "agents_doctor",
             Self::ReviewReport { .. } => "review_report",
             Self::PrReviewRequest { .. } => "pr_review_request",
             Self::ReviewQueueRequest { .. } => "review_queue_request",
@@ -2441,6 +2459,7 @@ pub const RPC_METHODS: &[&str] = &[
     "token_rotate",
     "refresh_agent_caps",
     "install_agent_adapter",
+    "agents_doctor",
     "review_report",
     "pr_review_request",
     "review_queue_request",

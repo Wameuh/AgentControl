@@ -353,6 +353,62 @@ pub(crate) fn install_cmds_for(id: &str) -> Option<&'static [&'static [&'static 
         .filter(|i| !i.is_empty())
 }
 
+/// Raison de l'indisponibilité d'un profil (item #528) — partagée
+/// par `unavailable` de list_agents et `agents doctor` :
+/// - `"adapter_missing"` : le CLI/outil du registre est sur le PATH
+///   (un binaire `detect` résout) mais aucune commande ACP — le cas
+///   « j'ai installé codex, AC dit non installé » : `codex` seul ne
+///   parle pas ACP, il faut AUSSI l'adaptateur `codex-acp` ;
+/// - `"cli_missing"` : le CLI/outil lui-même est absent — rien à
+///   installer côté adaptateur, il faut d'abord l'outil ;
+/// - `"command_missing"` : id hors registre ou spec sans `detect`
+///   (gemini/opencode : la commande cherchée EST l'outil) — les
+///   binaires recherchés sont ceux du profil.
+/// `resolves` = même prédicat « argv[0] résolvable » que sync.
+pub(crate) fn unavailable_reason(id: &str, resolves: &dyn Fn(&str) -> bool) -> &'static str {
+    let Some(spec) = KNOWN_ADAPTERS.iter().find(|s| s.id == id) else {
+        return "command_missing";
+    };
+    if spec.detect.is_empty() {
+        return "command_missing";
+    }
+    if spec.detect.iter().any(|b| resolves(b)) {
+        "adapter_missing"
+    } else {
+        "cli_missing"
+    }
+}
+
+/// Binaires `detect` du spec résolus — le « CLI trouvé » affiché au
+/// client quand la raison est `adapter_missing` (« codex trouvé,
+/// codex-acp absent »). Vide hors registre.
+pub(crate) fn detected_tools(id: &str, resolves: &dyn Fn(&str) -> bool) -> Vec<&'static str> {
+    KNOWN_ADAPTERS
+        .iter()
+        .find(|s| s.id == id)
+        .map(|s| {
+            s.detect
+                .iter()
+                .copied()
+                .filter(|b| resolves(b))
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+/// Première commande d'installation candidate d'un id du registre,
+/// rendue en ligne (« npm i -g @agentclientprotocol/codex-acp ») —
+/// la commande exacte à montrer quand le cas est « adaptateur
+/// manquant installable ». `None` = pas de provisioning automatique.
+pub(crate) fn install_cmd_for(id: &str) -> Option<String> {
+    install_cmds_for(id).and_then(|cmds| cmds.first()).map(|argv| {
+        argv.iter()
+            .map(|s| s.trim())
+            .collect::<Vec<_>>()
+            .join(" ")
+    })
+}
+
 /// Binaires `acp-*` que la release est censée livrer à côté du démon
 /// — dérivés des argv[0] des specs du registre (`acp-claude`
 /// aujourd'hui). Sert au rattrapage boot de `selfupdate::acp_bootstrap`

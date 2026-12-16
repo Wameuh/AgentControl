@@ -706,6 +706,35 @@ impl Daemon {
                 );
             }
         }
+        // Transitions `available` → daemon_log (item #528) : un
+        // binaire qui apparaît/disparaît du PATH change le verdict
+        // SANS toucher aux profils (le sync ci-dessus ne voit que les
+        // via:auto) — la trace rend « installé mais toujours non
+        // installé » auto-explicable. `profile_available` lit le cache
+        // TTL de command_path (10 s) : la transition est journalisée
+        // au plus ~10 s après le changement réel, une seule fois.
+        // Première passe = baseline silencieuse (le boot ne doit pas
+        // inonder le log des états initiaux).
+        {
+            let agents = self.agents.read().await;
+            let cur: HashMap<String, bool> = agents
+                .iter()
+                .map(|(id, p)| (id.clone(), super::misc::profile_available(p)))
+                .collect();
+            let mut seen = self.agent_avail.lock().unwrap_or_else(|e| e.into_inner());
+            if !seen.is_empty() {
+                for (id, ok) in &cur {
+                    if seen.get(id) == Some(ok) {
+                        continue;
+                    }
+                    tracing::info!(
+                        "agent « {id} » {} (command_path)",
+                        if *ok { "now available" } else { "no longer available" }
+                    );
+                }
+            }
+            *seen = cur;
+        }
         let path = self.root.join("config.toml");
         let Ok(meta) = std::fs::metadata(&path) else {
             return;

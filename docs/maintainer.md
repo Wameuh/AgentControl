@@ -293,9 +293,21 @@ without restart or config; a declared `[agents.*]` always wins (same
 id → `via:"config"`). A profile whose tool is installed but whose
 adapter is missing (e.g. `claude` CLI without `acp-claude`) is
 still listed, `available:false` — `list_agents` then exposes
-`unavailable:{searched, hint}` (install hint per known adapter,
-generic PATH hint otherwise) shown as a tooltip in the new-session
-dialog. `command` accepts ordered fallbacks:
+`unavailable:{searched, reason, detected, hint, installable,
+install_cmd}` where `reason` (#528) is `cli_missing` (the agent CLI
+itself is absent), `adapter_missing` (CLI found via a `detect`
+binary, the ACP adapter is not — the codex case: `codex` alone does
+not speak ACP, `codex-acp` is also required), or `command_missing`
+(outside the registry / spec without `detect`); shown localized in
+the new-session dialog, whose picker also lists unavailable-but-
+installable agents as one-click « Install » chips
+(`install_agent_adapter`, #277). Availability flips are logged to
+daemon.log (`agent « id » now available|no longer available`) and
+`acctl agents doctor [id]` (RPC `agents_doctor`, #528) answers
+« why not installed » without log spelunking: searched PATH dirs,
+every sought binary with its resolved path or null, the reason, and
+the exact install commands — the tool for « installed somewhere the
+daemon doesn't look » (npm prefix/home layout differences). `command` accepts ordered fallbacks:
 `command = [["bin1"], ["bin2", "arg"]]` — `AgentProfile.commands` is
 the candidate list, `misc::effective_command` picks the first whose
 argv[0] resolves (used by spawn, `available`, caps probe, costs,

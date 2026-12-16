@@ -82,6 +82,10 @@ impl Daemon {
             // « installer » du dialogue nouvelle session —
             // agents_install.rs, #277).
             "agent_install": true,
+            // Idem pour ReqKind::AgentsDoctor (diagnostic « pourquoi
+            // indisponible » — agents_doctor.rs, #528 ; `acctl agents
+            // doctor`).
+            "agents_doctor": true,
             // Idem pour ReqKind::ModelCatalog (variantes modèle
             // hors annonce ACP — catalogue.rs, clés
             // catalogue_cmd/model_override_cmd des profils).
@@ -623,7 +627,7 @@ fn bound_agent_caps(mut resp: Value) -> Value {
 
 /// `argv[0]` des commandes candidates d'un profil, dans l'ordre
 /// d'essai — liste vide si une commande est sans argv.
-fn searched_commands(p: &AgentProfile) -> Vec<String> {
+pub(crate) fn searched_commands(p: &AgentProfile) -> Vec<String> {
     p.commands
         .iter()
         .filter_map(|c| c.first().cloned())
@@ -657,10 +661,27 @@ fn effective_command_if(commands: &[Vec<String>], resolves: impl Fn(&str) -> boo
 }
 
 /// Diagnostic « pourquoi indisponible » de list_agents : les argv[0]
-/// recherchés et un hint d'install quand l'id est un adaptateur connu
-/// (registre agents_auto) — sinon un hint générique PATH.
+/// recherchés, la raison structurée (`cli_missing` /
+/// `adapter_missing` / `command_missing` — item #528 : « codex CLI
+/// trouvé mais adaptateur ACP absent » n'est plus un « non installé »
+/// sec), les binaires `detect` du registre qui ont résolu, la commande
+/// d'installation exacte quand le registre en connaît une, et un hint
+/// d'install (registre d'abord, PATH générique sinon).
 fn unavailable_info(id: &str, p: &AgentProfile) -> Value {
+    unavailable_info_if(id, p, &command_available)
+}
+
+/// `unavailable_info` avec prédicat injectable (tests) — partagé avec
+/// `agents doctor` (agents_doctor.rs) qui passe des résolutions live.
+pub(crate) fn unavailable_info_if(
+    id: &str,
+    p: &AgentProfile,
+    resolves: &dyn Fn(&str) -> bool,
+) -> Value {
     let searched: Vec<String> = searched_commands(p);
+    let reason = crate::server::agents_auto::unavailable_reason(id, resolves);
+    let detected = crate::server::agents_auto::detected_tools(id, resolves);
+    let install_cmds = crate::server::agents_auto::install_cmds_for(id);
     let hint = crate::server::agents_auto::install_hint_for(id)
         .map(str::to_string)
         .unwrap_or_else(|| {
@@ -670,11 +691,19 @@ fn unavailable_info(id: &str, p: &AgentProfile) -> Value {
         });
     json!({
         "searched": searched,
+        "reason": reason,
+        // Outils « detect » du registre résolus (ex. ["codex"]) —
+        // présent quand reason == "adapter_missing" : le CLI est là,
+        // c'est l'adaptateur ACP qui manque.
+        "detected": detected,
         "hint": hint,
         // Vrai quand le registre connaît une commande d'installation
         // pour cet id → le client propose le bouton « installer »
         // (install_agent_adapter, #277). Additif : absent = false.
-        "installable": crate::server::agents_auto::install_cmds_for(id).is_some(),
+        "installable": install_cmds.is_some(),
+        // Commande d'installation exacte (première candidate) —
+        // « npm i -g @agentclientprotocol/codex-acp ». Additif.
+        "install_cmd": crate::server::agents_auto::install_cmd_for(id),
     })
 }
 
@@ -683,6 +712,21 @@ fn unavailable_info(id: &str, p: &AgentProfile) -> Value {
 /// Réutilisé par la détection « installed » du catalogue composants.
 pub(crate) fn command_available(cmd: &str) -> bool {
     command_path(cmd).is_some()
+}
+
+/// `command_path` SANS le cache TTL — diagnostic `agents doctor`
+/// (item #528) : la vérité du moment de l'appel, pas l'instantané
+/// 10 s. Réservé aux sondes explicites (un scan PATH par binaire —
+/// trop coûteux pour list_agents/daemon_status).
+pub(crate) fn command_path_live(cmd: &str) -> Option<std::path::PathBuf> {
+    command_path_in(cmd, &search_dirs())
+}
+
+/// Dossiers fouillés par `command_path`, dans l'ordre — exposés par
+/// `agents doctor` pour montrer exactement où le démon cherche
+/// (cas « installé ailleurs que les dossiers usuels »).
+pub(crate) fn command_search_dirs() -> Vec<PathBuf> {
+    search_dirs()
 }
 
 /// TTL du cache de `command_path` : chaque `list_agents` (et chaque
@@ -926,5 +970,45 @@ mod tests {
         let found = command_path_in("./ac-rel-agent-xyz", std::slice::from_ref(&dir));
         let _ = std::fs::remove_dir_all(&dir);
         assert!(found.is_none());
+    }
+
+    /// #528 : `unavailable` distingue « CLI absent » de « CLI trouvé,
+    /// adaptateur ACP manquant » — le cas codex (detect=["codex"],
+    /// commands=["codex-acp"]) avec la commande d'install exacte.
+    #[test]
+    fn unavailable_info_distingue_cli_et_adaptateur() {
+        let p = crate::server::AgentProfile {
+            name: "Codex CLI".into(),
+            commands: vec![vec!["codex-acp".into()]],
+            via: crate::server::AgentVia::Auto,
+            env: HashMap::new(),
+            compact: Default::default(),
+            max_instances: super::DEFAULT_MAX_INSTANCES,
+            catalogue_cmd: None,
+            model_override_cmd: None,
+            extra_models: vec![],
+            advisor_models: vec![],
+            provision_skills: true,
+        };
+        // codex présent, codex-acp absent → adapter_missing + detected
+        // + install_cmd exact.
+        let v = unavailable_info_if("codex", &p, &|b| b == "codex");
+        assert_eq!(v["reason"], "adapter_missing");
+        assert_eq!(v["detected"], serde_json::json!(["codex"]));
+        assert_eq!(v["installable"], true);
+        assert_eq!(
+            v["install_cmd"],
+            "npm i -g @agentclientprotocol/codex-acp"
+        );
+        assert_eq!(v["searched"], serde_json::json!(["codex-acp"]));
+        // Rien du tout → cli_missing.
+        let v = unavailable_info_if("codex", &p, &|_| false);
+        assert_eq!(v["reason"], "cli_missing");
+        assert_eq!(v["detected"], serde_json::json!([]));
+        // Id hors registre → command_missing, pas d'install.
+        let v = unavailable_info_if("nope", &p, &|_| false);
+        assert_eq!(v["reason"], "command_missing");
+        assert_eq!(v["installable"], false);
+        assert!(v["install_cmd"].is_null());
     }
 }

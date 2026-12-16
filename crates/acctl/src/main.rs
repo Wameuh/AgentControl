@@ -1,7 +1,7 @@
 //! acctl — client CLI de test pour agentcontrol-daemon.
 //!
 //! Usage :
-//!   acctl status | agents [install <id>] | list
+//!   acctl status | agents [install <id> | doctor [id]] | list
 //!   acctl new <agent> <cwd> [prompt...] [--title T] [--mode M] [--model X]
 //!               [--origin O]   (provenance service — badge « via » client ;
 //!               ex. --origin service:backlog-orchestrator)
@@ -523,41 +523,53 @@ async fn main() -> Result<()> {
         "agents" => {
             // `agents install <id>` : provisioning de l'adaptateur ACP
             // côté démon (npm i -g déclaré par le registre — #277) ;
-            // sans argument → liste des profils comme avant.
-            if args.get(1).map(String::as_str) == Some("install") {
-                let id = args.get(2).context("usage: acctl agents install <id>")?;
-                println!(
-                    "{}",
-                    c.call(proto::ReqKind::InstallAgentAdapter { agent: id.clone() })
-                        .await?
-                );
-            } else {
-                let mut v = c.call(proto::ReqKind::ListAgents).await?;
-                // proto ≥ AGENT_CAPS : `caps` hors de la liste (#505) —
-                // re-marge par profil via agent_caps pour garder la
-                // forme historique de la sortie. Un démon ancien les
-                // a déjà inline (ou répond « unknown variant » →
-                // l'entrée reste sans caps, dégradé).
-                if v.as_array().is_some_and(|a| {
-                    a.iter()
-                        .any(|e| e.get("caps").is_none() && e["id"].as_str().is_some())
-                }) {
-                    if let Some(arr) = v.as_array_mut() {
-                        for e in arr.iter_mut() {
-                            if e.get("caps").is_some() {
-                                continue;
-                            }
-                            let agent = e["id"].as_str().unwrap_or("").to_string();
-                            if agent.is_empty() {
-                                continue;
-                            }
-                            if let Ok(d) = c.call(proto::ReqKind::AgentCaps { agent }).await {
-                                e["caps"] = d.get("caps").cloned().unwrap_or(Value::Null);
+            // `agents doctor [id]` : diagnostic « pourquoi indisponible »
+            // (dossiers fouillés, binaires résolus, raison, install —
+            // #528) ; sans argument → liste des profils comme avant.
+            match args.get(1).map(String::as_str) {
+                Some("install") => {
+                    let id = args.get(2).context("usage: acctl agents install <id>")?;
+                    println!(
+                        "{}",
+                        c.call(proto::ReqKind::InstallAgentAdapter { agent: id.clone() })
+                            .await?
+                    );
+                }
+                Some("doctor") => {
+                    let agent = args.get(2).cloned();
+                    println!(
+                        "{}",
+                        c.call(proto::ReqKind::AgentsDoctor { agent }).await?
+                    );
+                }
+                _ => {
+                    let mut v = c.call(proto::ReqKind::ListAgents).await?;
+                    // proto ≥ AGENT_CAPS : `caps` hors de la liste (#505) —
+                    // re-marge par profil via agent_caps pour garder la
+                    // forme historique de la sortie. Un démon ancien les
+                    // a déjà inline (ou répond « unknown variant » →
+                    // l'entrée reste sans caps, dégradé).
+                    if v.as_array().is_some_and(|a| {
+                        a.iter()
+                            .any(|e| e.get("caps").is_none() && e["id"].as_str().is_some())
+                    }) {
+                        if let Some(arr) = v.as_array_mut() {
+                            for e in arr.iter_mut() {
+                                if e.get("caps").is_some() {
+                                    continue;
+                                }
+                                let agent = e["id"].as_str().unwrap_or("").to_string();
+                                if agent.is_empty() {
+                                    continue;
+                                }
+                                if let Ok(d) = c.call(proto::ReqKind::AgentCaps { agent }).await {
+                                    e["caps"] = d.get("caps").cloned().unwrap_or(Value::Null);
+                                }
                             }
                         }
                     }
+                    println!("{v}");
                 }
-                println!("{v}");
             }
         }
         "list" => {
