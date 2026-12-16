@@ -3345,3 +3345,91 @@ async fn prompt_proceeds_when_mcp_never_connects() {
         "le prompt est bien passé: {marks:?}"
     );
 }
+
+#[tokio::test]
+async fn prompt_not_blocked_by_terminal_mcp_states() {
+    // #530 review : seuls les `pending` retiennent le prompt — les
+    // états terminaux (failed/needs-auth/disabled) et les connectés
+    // laissent passer immédiatement, même mélangés.
+    let pending = json!({"mcpServers":[
+        {"name":"a","status":"pending"},
+        {"name":"b","status":"connected"}]});
+    let settled_mix = json!({"mcpServers":[
+        {"name":"a","status":"connected"},
+        {"name":"b","status":"connected"},
+        {"name":"c","status":"failed"},
+        {"name":"d","status":"needs-auth"},
+        {"name":"e","status":"disabled"}]});
+    let mut scen = init_scenario(json!([ok_result_turn()]));
+    scen["default_turn"] = ok_result_turn();
+    scen["mcp_status"] = json!([pending, settled_mix]);
+    scen["_env"] = json!({"ACPD_MCP_READY_POLL_MS":"10"});
+    let (mut c, d) = start(scen).await;
+    let r = handshake(&mut c).await;
+    let sid = r["sessionId"].as_str().unwrap().to_string();
+
+    let resp = send_prompt(&mut c, &sid, "hi").await;
+    assert_eq!(resp["result"]["stopReason"], "end_turn");
+
+    let marks = dump_marks(d.path());
+    assert_eq!(
+        marks.iter().filter(|m| **m == "mcp").count(),
+        2,
+        "un pending puis un mix terminal → 2 polls, marks={marks:?}"
+    );
+    assert!(marks.contains(&"user"), "marks={marks:?}");
+}
+
+#[tokio::test]
+async fn cancel_during_mcp_wait_cancels_prompt() {
+    // #530 review : session/cancel pendant la fenêtre d'attente MCP —
+    // aucun waiter n'existe encore, l'interrupt seul ne peut pas
+    // annuler le prompt pas encore envoyé. La porte doit le retenir
+    // et résoudre `cancelled` sans rien écrire à claude.
+    let pending = json!({"mcpServers":[{"name":"claude.ai Docs","status":"pending"}]});
+    let mut scen = init_scenario(json!([ok_result_turn()]));
+    scen["default_turn"] = ok_result_turn();
+    scen["mcp_status"] = json!([pending]);
+    scen["_env"] = json!({
+        "ACPD_MCP_READY_POLL_MS":"10",
+        "ACPD_MCP_READY_TIMEOUT_MS":"5000",
+    });
+    let (mut c, d) = start(scen).await;
+    let r = handshake(&mut c).await;
+    let sid = r["sessionId"].as_str().unwrap().to_string();
+
+    // Prompt en vol (attente MCP), puis cancel pendant la fenêtre.
+    let id = c.next_id;
+    c.next_id += 1;
+    c.send(
+        json!({"jsonrpc":"2.0","id":id,"method":"session/prompt","params":{
+        "sessionId":sid,"prompt":[{"type":"text","text":"hi"}]}}),
+    )
+    .await;
+    tokio::time::sleep(Duration::from_millis(120)).await;
+    c.notify("session/cancel", json!({"sessionId":sid})).await;
+
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(30);
+    loop {
+        let v = c.recv(deadline).await;
+        if v.get("id") == Some(&json!(id)) {
+            assert_eq!(v["result"]["stopReason"], "cancelled");
+            break;
+        }
+    }
+
+    // Le prompt n'a JAMAIS été envoyé à claude (pas de user reçu) —
+    // et la porte a bien pollé avant le cancel.
+    let marks = dump_marks(d.path());
+    assert!(!marks.contains(&"user"), "marks={marks:?}");
+    assert!(
+        marks.iter().filter(|m| **m == "mcp").count() >= 1,
+        "marks={marks:?}"
+    );
+
+    // La session reste utilisable : la porte est `settled` par
+    // l'annulation, le prompt suivant part sans attendre (même si
+    // mcp_status continue de répondre `pending`).
+    let resp = send_prompt(&mut c, &sid, "again").await;
+    assert_eq!(resp["result"]["stopReason"], "end_turn");
+}
