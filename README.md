@@ -281,7 +281,11 @@ tunnel, token-protected): zero install on the client side.
   feature request
   [#93796](https://github.com/anthropics/claude-code/issues/93796)).
   `claude --bg` keeps them but exposes no programmatic input channel,
-  so there is no supported workaround yet. Ordinary claude.ai connectors (e.g.
+  so there is no *supported* workaround yet. An unofficial stopgap
+  exists: the embedded `ac-artifacts` skill delegates the task to a
+  `claude --bg` background session and extracts the artifact link from
+  its transcript (double token cost, artifacts stay private, workspace
+  trust must be consented). Ordinary claude.ai connectors (e.g.
   Claude Docs) do work: the adapter now waits for them to finish
   connecting before sending the first prompt.
 
