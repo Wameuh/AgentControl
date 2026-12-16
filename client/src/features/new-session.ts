@@ -342,7 +342,15 @@ export class NewSessionDialog {
     spin.hidden = false;
     const cached = this.agentsCache.get(conn);
     if (cached) this.renderAgents(cached, keep);
-    else this.agentPlaceholder(t("agents_loading"));
+    else {
+      this.agentPlaceholder(t("agents_loading"));
+      // Chips « installer » de la connexion PRÉCÉDENTE : masquées tant
+      // que la liste de CETTE connexion n'est pas connue — un clic
+      // ne doit jamais viser le mauvais démon (review #592).
+      const box = $("f-agent-missing") as HTMLElement;
+      box.innerHTML = "";
+      box.hidden = true;
+    }
     const settle = () => {
       if (req === this.agentsReq) spin.hidden = true;
     };

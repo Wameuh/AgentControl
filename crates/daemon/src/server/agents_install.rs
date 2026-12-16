@@ -18,7 +18,7 @@
 //! resolve — npm gère les versions, aucun pin imposé.
 
 use super::agents_auto::{AdapterSpec, KNOWN_ADAPTERS};
-use super::misc::command_path;
+use super::misc::{command_path, command_path_live};
 use super::Daemon;
 use anyhow::{bail, Context, Result};
 use serde_json::{json, Value};
@@ -110,20 +110,24 @@ impl Daemon {
 
 /// Vrai si au moins une commande candidate du spec a un argv[0]
 /// résolvable — l'adaptateur est déjà là, rien à installer.
+/// `command_path_live` (pas le cache TTL) : appelée APRÈS un
+/// `npm i -g`, un probe négatif vieux de <10 s ferait échouer une
+/// install réussie en « no adapter binary resolves » (#528 review).
 fn adapter_resolved(spec: &AdapterSpec) -> bool {
     spec.commands.iter().any(|c| {
         c.first()
-            .map(|b| command_path(b).is_some())
+            .map(|b| command_path_live(b).is_some())
             .unwrap_or(false)
     })
 }
 
-/// Binaire d'adaptateur résolu après install (pour la réponse).
+/// Binaire d'adaptateur résolu après install (pour la réponse) —
+/// live pour la même raison que `adapter_resolved`.
 fn resolved_bin(spec: &AdapterSpec) -> Option<&'static str> {
     spec.commands
         .iter()
         .filter_map(|c| c.first())
-        .find(|b| command_path(b).is_some())
+        .find(|b| command_path_live(b).is_some())
         .copied()
 }
 

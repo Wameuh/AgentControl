@@ -724,7 +724,13 @@ impl Daemon {
             let mut seen = self.agent_avail.lock().unwrap_or_else(|e| e.into_inner());
             if !seen.is_empty() {
                 for (id, ok) in &cur {
-                    if seen.get(id) == Some(ok) {
+                    // Id absent de la baseline = première vue (profil
+                    // nouveau ou premier reload) — pas une transition,
+                    // rien à journaliser.
+                    let Some(prev) = seen.get(id) else {
+                        continue;
+                    };
+                    if prev == ok {
                         continue;
                     }
                     tracing::info!(
