@@ -1,6 +1,6 @@
 ---
 name: ac-artifacts
-description: Create a Claude artifact (or similar interactive-only deliverable) by delegating to `claude --bg` — the background session gets the full interactive toolset (claude-artifacts MCP) that ACP sessions lack. Use when the user asks for an artifact or anything only available in interactive Claude Code.
+description: Create a Claude artifact (or similar interactive-only deliverable) by delegating to `claude --bg` — the background session gets the full interactive toolset (claude-artifacts MCP) that ACP sessions lack. Use when the user asks for an artifact or anything only available in interactive Claude Code. ACP/print-mode sessions ONLY — never invoke this skill from inside a `claude --bg` session yourself.
 argument-hint: "<what artifact to create>"
 allowed-tools:
   - exec
@@ -18,6 +18,16 @@ link from its transcript.
 This is a stopgap until a proper upstream path exists — expect double
 token cost (your turn + the bg turn) and no streaming.
 
+**Scope guard — recursion**: the delegated `claude --bg` runs in the
+same cwd, where the daemon has provisioned `.claude/skills/` —
+including this very skill. Left alone it could invoke `ac-artifacts`
+and delegate AGAIN. Two defenses, both applied below: launch with
+`--disable-slash-commands` (strips skills/commands from the bg
+session — MCP tools like claude-artifacts are unaffected) AND put an
+explicit "do not delegate" line in the prompt. If you ever find
+yourself running INSIDE a `claude --bg` session, do NOT use this
+skill — use your native artifact/easel tools directly.
+
 ## Workflow
 
 ### 1. Compose a self-contained prompt
@@ -29,6 +39,10 @@ context. Put EVERYTHING it needs in the prompt:
 - absolute paths to any input files (the bg session can read them)
 - the expected deliverable: "publish a Claude artifact and reply with
   its URL"
+- an anti-recursion guard, verbatim or close: "You are a one-shot
+  background worker. Do NOT invoke any skill named ac-artifacts, do
+  NOT start another `claude`/`claude --bg` process, and do NOT ask
+  questions — use your native artifact/easel tools directly."
 
 For long prompts, write the prompt to a temp file and pass it via
 `"$(cat /path/to/prompt.txt)"` — inline quoting of multi-line prompts
@@ -45,8 +59,14 @@ prompt, then retry.
 
 ACP-spawned session cwds never went through the interactive trust
 dialog, so most are NOT trusted. The trust flag lives in
-`~/.claude.json` under `projects[<abs cwd>].hasTrustDialogAccepted` —
-the same key the interactive dialog writes.
+`<config-dir>/.claude.json` under `projects[<abs cwd>].hasTrustDialogAccepted`
+— the same key the interactive dialog writes.
+
+Resolve `<config-dir>` exactly like the CLI does:
+
+```bash
+CD="${CLAUDE_CONFIG_DIR:-$HOME/.claude}"   # AgentControl profiles may set CLAUDE_CONFIG_DIR
+```
 
 **Writing that flag reproduces a security consent on the user's
 behalf**: it tells Claude Code the workspace is trusted (project
@@ -58,7 +78,7 @@ writing it you MUST:
 2. If untrusted, **ask the user explicitly**: name the directory, say
    that `claude --bg` needs it marked trusted (same consent as the
    interactive dialog) and that you will write
-   `hasTrustDialogAccepted` into `~/.claude.json`. Proceed only on a
+   `hasTrustDialogAccepted` into `<config-dir>/.claude.json`. Proceed only on a
    clear yes.
 3. If the user declines or does not answer, offer the honest
    alternative: they run `claude` once interactively in that directory
@@ -69,7 +89,8 @@ Check the current state first:
 
 ```python
 import json, os
-d = json.load(open(os.path.expanduser('~/.claude.json')))
+cd = os.environ.get('CLAUDE_CONFIG_DIR') or os.path.expanduser('~/.claude')
+d = json.load(open(os.path.join(cd, '.claude.json')))
 print(d.get('projects', {}).get('<ABS_CWD>', {})
       .get('hasTrustDialogAccepted'))
 ```
@@ -81,30 +102,40 @@ With consent, write the flag atomically:
 
 ```python
 import json, os, tempfile
-p = os.path.expanduser('~/.claude.json')
+cd = os.environ.get('CLAUDE_CONFIG_DIR') or os.path.expanduser('~/.claude')
+p = os.path.join(cd, '.claude.json')
 d = json.load(open(p))
 d.setdefault('projects', {}).setdefault('<ABS_CWD>', {})[
     'hasTrustDialogAccepted'] = True
-fd, tmp = tempfile.mkstemp(dir=os.path.dirname(p))
+fd, tmp = tempfile.mkstemp(dir=cd)
 with os.fdopen(fd, 'w') as f:
     json.dump(d, f)
 os.replace(tmp, p)
 ```
 
 - `<ABS_CWD>` is the session's cwd, absolute, no trailing slash.
+- `CLAUDE_CONFIG_DIR` matters: AgentControl agent profiles can inject
+  it (multi-account setups) — the bg session inherits it, so trust and
+  transcripts live under THAT dir, not `~/.claude`. Using `~` blindly
+  writes consent into the wrong account's config and the lookup fails.
 - The tmp+rename avoids a torn file, but it does NOT protect against
-  lost updates: other `claude` processes rewrite `~/.claude.json` on
+  lost updates: other `claude` processes rewrite the config file on
   exit, and replacing a stale copy can silently drop unrelated changes
   they made. The window is small; keep the read-modify-write tight and
   do not run it while Claude sessions are known to be shutting down.
-- If `~/.claude.json` is not writable, the interactive-trust fallback
+- If the config file is not writable, the interactive-trust fallback
   above is the only path — report it and stop.
 
 ### 3. Launch
 
 ```bash
-cd <session cwd> && claude --bg "<self-contained prompt>"
+cd <session cwd> && claude --bg --disable-slash-commands "<self-contained prompt>"
 ```
+
+Always pass `--disable-slash-commands`: it strips skills and slash
+commands from the bg session — including a provisioned copy of THIS
+skill — so it cannot recursively delegate. The claude-artifacts MCP
+and built-in tools are unaffected.
 
 Parse the short id from the `backgrounded · <id>` line (e.g.
 `072a83e5`). If the output says `Workspace not trusted`, do step 2
@@ -126,6 +157,13 @@ claude agents --json --all
 terminal `state` and disappear from the default listing. Match the
 entry by its short `id` (exact match — ids can prefix-collide).
 
+**Startup grace**: a freshly launched session takes a moment to
+appear in `--all`, and `sessionId` is populated "when set" — a row can
+exist before the field lands. For the first ~60 s, keep polling while
+the row or its `sessionId` is missing; only AFTER you have captured
+the `sessionId` once does "absent from `--all`" count as terminal
+(step 5 needs that id to find the transcript anyway).
+
 Verified on Claude Code **2.1.348** — this is a research-preview
 surface whose flags and state machine evolve fast. If `agents --json
 --all` errors or the fields below are absent, stop and report that the
@@ -137,9 +175,10 @@ steps — do NOT treat `status: idle` alone as "turn over"):
 
 - `state: working` → still running, keep polling (whatever `status`
   says).
-- `state: done`, `stopped`, `failed`, or the entry absent from
-  `--all` → turn over, go to step 5. `failed` is terminal: extract the
-  transcript immediately — it carries the real error.
+- `state: done`, `stopped`, `failed` → turn over, go to step 5.
+  `failed` is terminal: extract the transcript immediately — it
+  carries the real error. (Entry absent from `--all` is only terminal
+  per the startup-grace rule above.)
 - `state: blocked` → the session is alive but stuck (quota, a
   permission it cannot get, waiting on input). Go to step 5 and let
   the transcript decide; if it shows a stall, report it honestly
@@ -151,21 +190,29 @@ Poll every ~15–30 s, hard timeout ~5 min. Do NOT tight-loop.
 ### 5. Extract the result
 
 The full session UUID is the `sessionId` field of that entry. Find the
-transcript by filename — do NOT hand-derive the project directory slug
-(the sanitization is more than `/`→`-`; dots are dropped too):
+transcript by filename under the SAME config dir the CLI uses — do
+NOT hand-derive the project directory slug (the sanitization is more
+than `/`→`-`; dots are dropped too):
 
 ```bash
-find ~/.claude/projects -name "<sessionId>.jsonl"
+CD="${CLAUDE_CONFIG_DIR:-$HOME/.claude}"
+find "$CD/projects" -name "<sessionId>.jsonl"
 ```
 
 Each line is JSON; assistant `text` blocks and tool calls are in
 `message.content`. The deliverable depends on the task:
 
-- **Artifact**: grep for the published URL and return it:
+- **Artifact**: grep for the published URL and return it. TWO URL
+  forms exist in the wild — the `claude-artifacts` connector produces
+  `claude.ai/artifact/<id>` while the built-in Artifact tool produces
+  `claude.ai/code/artifact/<uuid>`; accept both:
 
   ```bash
-  grep -o 'https://claude\.ai/artifact/[A-Za-z0-9_-]*' <transcript> | tail -1
+  grep -oE 'https://claude\.ai/(code/)?artifact/[A-Za-z0-9_-]+' <transcript> | tail -1
   ```
+
+  If several URLs appear, prefer the one in the LAST assistant
+  message — earlier ones may be drafts or failures.
 
 - **Any other interactive-only capability** (easel doc, canvas…):
   collect every URL the bg session produced plus its last assistant
