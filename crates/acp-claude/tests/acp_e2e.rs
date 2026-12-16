@@ -3160,16 +3160,18 @@ async fn compact_result_terminal_dedupes_boundary() {
     assert_eq!(statuses, ["in_progress", "completed"], "{updates:?}");
 }
 
-/// #525 (revue r3) : status:null SANS compact_result ni permissionMode
-/// pendant un épisode ouvert = fin sans résultat (skip/blocage
-/// PreCompact, interrupt, vieux CLI) → terminal « cancelled » — sinon
-/// le démon restait coincé en « compacting ». Un compact_boundary
-/// ultérieur (vieux CLI) doit rester libre d'émettre « completed », et
-/// les frames status:null + permissionMode (annonce de mode) ne
-/// doivent PAS solder l'épisode.
+/// #525 (revue r3/r4) : status:null SANS compact_result ni
+/// permissionMode pendant un épisode = verdict ambigu — aucun
+/// terminal irréversible immédiat. Un compact_boundary reste
+/// prioritaire (« completed »), sinon le result de fin de tour (ou la
+/// grâce de 10 s pour une compaction post-tour) solde en « failed »
+/// — JAMAIS « cancelled », qui supprimerait la relance « continue
+/// your task » du hold auto (#525 revue r4). Les frames
+/// status:null + permissionMode (annonce de mode) ne soldent pas
+/// l'épisode.
 #[tokio::test]
 async fn status_null_without_result_ends_episode() {
-    // Skip : compacting → status:null nu → cancelled.
+    // Skip : compacting → status:null nu → result solde en failed.
     let skip_turn = json!([
         {"type":"system","subtype":"status","status":"compacting"},
         {"type":"system","subtype":"status","status":null},
@@ -3191,10 +3193,11 @@ async fn status_null_without_result_ends_episode() {
         .iter()
         .filter_map(|u| u["status"].as_str())
         .collect();
-    assert_eq!(statuses, ["in_progress", "cancelled"], "{updates:?}");
+    assert_eq!(statuses, ["in_progress", "failed"], "{updates:?}");
 
     // Vieux CLI : status:null sans résultat PUIS compact_boundary →
-    // cancelled puis completed (le boundary n'est pas dédupliqué).
+    // un seul « completed » (le boundary tranche avant tout terminal
+    // irréversible — pas de cancelled followed de completed).
     let old_cli_turn = json!([
         {"type":"system","subtype":"status","status":"compacting"},
         {"type":"system","subtype":"status","status":null},
@@ -3218,11 +3221,7 @@ async fn status_null_without_result_ends_episode() {
         .iter()
         .filter_map(|u| u["status"].as_str())
         .collect();
-    assert_eq!(
-        statuses,
-        ["in_progress", "cancelled", "completed"],
-        "{updates:?}"
-    );
+    assert_eq!(statuses, ["in_progress", "completed"], "{updates:?}");
 
     // status:null + permissionMode = annonce de mode, PAS une fin
     // d'épisode : compacting → status:null/permissionMode → compact_result.

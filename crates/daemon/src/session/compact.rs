@@ -239,32 +239,35 @@ impl Session {
         // La purge précède le test du drapeau : un terminal « completed »
         // peut arriver sans in_progress préalable (annonce perdue) — la
         // compaction native a quand même réussi et le /compact auto en
-        // file reste à purger (#525 revue).
+        // file reste à purger (#525 revue). Elle émet queue_changed
+        // pour resynchroniser le badge de file (#589).
         if succeeded {
-            self.prompt_queue
-                .lock()
-                .unwrap()
-                .retain(|t| !(super::prompt::item_is_compact(t) && t.src == PromptSrc::Auto));
+            self.purge_auto_compact_prompts();
         }
-        if !self.agent_compacting.swap(false, Ordering::SeqCst) {
-            return;
+        let was_open = self.agent_compacting.swap(false, Ordering::SeqCst);
+        if was_open && self.meta.lock().unwrap().state == "compacting" {
+            // pending_agent d'abord : une permission/question en attente
+            // porte son propre état même si le tour est encore actif.
+            // `busy` n'est PAS une preuve de tour en vol (drapeau de
+            // runner/file) — active_prompts seul dit qu'un session/prompt
+            // est réellement en cours.
+            let next = if !self.pending_agent.lock().unwrap().is_empty() {
+                "waiting_input"
+            } else if self.active_prompts.load(Ordering::SeqCst) > 0 {
+                "working"
+            } else {
+                "idle"
+            };
+            self.set_state(next);
         }
-        if self.meta.lock().unwrap().state != "compacting" {
-            return;
-        }
-        // pending_agent d'abord : une permission/question en attente
-        // porte son propre état même si le tour est encore actif.
-        // `busy` n'est PAS une preuve de tour en vol (drapeau de
-        // runner/file) — active_prompts seul dit qu'un session/prompt
-        // est réellement en cours.
-        let next = if !self.pending_agent.lock().unwrap().is_empty() {
-            "waiting_input"
-        } else if self.active_prompts.load(Ordering::SeqCst) > 0 {
-            "working"
-        } else {
-            "idle"
-        };
-        self.set_state(next);
+        // Relais file : un /compact retenu par l'épisode (ou une file
+        // purgée qui peut s'être vidée pendant qu'un drain la gardait
+        // busy) doit repartir maintenant — sans ce spawn il attendait
+        // le prochain enqueue, voire bouclait le drain en spin tant
+        // que compact_delivery_wait ne lisait pas agent_compacting
+        // (#525 revue r4). Le runner no-op (CAS) si un drain vit déjà
+        // et libère busy lui-même sur file vide.
+        self.spawn_drain();
     }
 
     /// Seuil de contexte franchi : enfile `/compact` EN TÊTE de file

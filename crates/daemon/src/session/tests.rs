@@ -2573,9 +2573,32 @@ async fn native_compact_success_purges_queued_auto() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
-/// #525 (revue r3) : un terminal « cancelled » (status:null sans
-/// compact_result côté adaptateur — skip PreCompact, interrupt)
-/// solde l'épisode comme un échec : état rendu, /compact auto conservé.
+/// #525 (revue r4) : séquence complète hold auto + compaction native
+/// — l'in_progress ne pose pas le drapeau (le hold prime) et le
+/// terminal « failed » (ce que l'adaptateur émet pour un status:null
+/// ambigu, JAMAIS cancelled) solde le hold AVEC la relance « continue
+/// your task » : un skip PreCompact ne doit pas passer pour une
+/// annulation utilisateur.
+#[tokio::test]
+async fn native_compact_failed_during_hold_still_resumes() {
+    let (s, dir) = tmp_session("compact-native-hold-fail");
+    let cu = |status: &str| serde_json::json!({"update": {"sessionUpdate": "compaction_update", "status": status}});
+    s.arm_compact(true);
+    s.handle_session_update(&cu("in_progress")).await;
+    assert!(!s.agent_compacting.load(Ordering::SeqCst));
+    s.handle_session_update(&cu("failed")).await;
+    assert!(s.compacting.lock().unwrap().is_none());
+    assert_eq!(
+        s.prompt_queue.lock().unwrap().front().unwrap().text,
+        "continue your task"
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// #525 (revue r3/r4) : un terminal « cancelled » (compact_result
+/// cancelled explicite côté adaptateur — le status:null ambigu
+/// n'émet plus que « failed ») solde l'épisode sans purge : état
+/// rendu, /compact auto conservé.
 /// Et un « completed » SANS in_progress préalable (annonce perdue)
 /// purge quand même le /compact auto en file.
 #[tokio::test]

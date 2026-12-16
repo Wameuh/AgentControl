@@ -80,6 +80,17 @@ pub struct Info {
     /// courant (compact_result prime ; compact_boundary ne doit pas
     /// doublonner le « completed » qui suit un succès).
     pub compact_terminal_sent: bool,
+    /// status:null vu pendant l'épisode SANS compact_result ni
+    /// permissionMode : la compaction s'est terminée côté claude mais
+    /// le verdict est ambigu (skip/blocage PreCompact, interrupt, vieux
+    /// CLI). Aucun terminal irréversible n'est émis tant qu'un
+    /// compact_boundary peut encore trancher — « failed » part à la
+    /// grâce ou à la fin de tour (#525 revue r4).
+    pub compact_unresolved: bool,
+    /// Compteur d'épisodes : invalide les timers de grâce des
+    /// épisodes clos (un « completed » tardif ou un nouvel épisode ne
+    /// doit pas hériter du failed d'un unresolved précédent).
+    pub compact_epoch: u64,
 }
 
 impl Info {
@@ -691,6 +702,8 @@ pub async fn spawn(
             expect_exit: false,
             compact_open: false,
             compact_terminal_sent: false,
+            compact_unresolved: false,
+            compact_epoch: 0,
         }),
     });
     let shared = shared_placeholder.clone();
@@ -1011,11 +1024,14 @@ async fn handle_system(shared: &Arc<Shared>, v: &Value) {
             tracing::info!("compact_boundary trigger={trigger} pre={pre} post={post}");
             // Si compact_result a déjà soldé l'épisode (chemin nominal
             // des CLI récents), ne pas doublonner le terminal — mais
-            // l'épisode reste refermé et l'usage post_tokens émis.
+            // l'épisode reste refermé et l'usage post_tokens émis. Un
+            // boundary après un « failed » de grâce est dédupliqué par
+            // compact_terminal_sent comme après un compact_result.
             let already = {
                 let mut i = shared.info.lock().unwrap();
                 let sent = i.compact_terminal_sent;
                 i.compact_open = false;
+                i.compact_unresolved = false;
                 i.compact_terminal_sent = false;
                 sent
             };
@@ -1044,6 +1060,7 @@ async fn handle_system(shared: &Arc<Shared>, v: &Value) {
                 {
                     let mut i = shared.info.lock().unwrap();
                     i.compact_open = false;
+                    i.compact_unresolved = false;
                     i.compact_terminal_sent = true;
                 }
                 let status = match res {
@@ -1063,13 +1080,17 @@ async fn handle_system(shared: &Arc<Shared>, v: &Value) {
             }
             if v.get("status").and_then(Value::as_str) == Some("compacting") {
                 // Re-émis toutes les ~30 s pendant la compaction : une
-                // seule annonce in_progress par épisode.
+                // seule annonce in_progress par épisode. Un nouvel
+                // épisode invalide la grâce d'un unresolved précédent
+                // (epoch).
                 let mut i = shared.info.lock().unwrap();
                 if i.compact_open {
                     return;
                 }
                 i.compact_open = true;
+                i.compact_unresolved = false;
                 i.compact_terminal_sent = false;
+                i.compact_epoch += 1;
                 drop(i);
                 shared.update(json!({
                     "sessionUpdate": "compaction_update",
@@ -1078,32 +1099,37 @@ async fn handle_system(shared: &Arc<Shared>, v: &Value) {
                 return;
             }
             // status:null SANS compact_result ni permissionMode pendant
-            // un épisode ouvert = fin sans résultat (skip/blocage
-            // PreCompact, interrupt, CLI ancien) : terminal « cancelled »
-            // — sans lui l'épisode restait ouvert à jamais et le démon
-            // ne soldait jamais « compacting » (#525 revue). Un
-            // compact_boundary ultérieur (vieux CLI) reste libre
-            // d'émettre « completed » : compact_terminal_sent n'est PAS
-            // posé ici. Les frames status:null + permissionMode sont une
-            // autre famille (annonce de mode) — exclues.
-            let ended = {
+            // un épisode = la compaction s'est terminée côté claude mais
+            // le verdict est AMBIGU : skip/blocage PreCompact, interrupt
+            // ou vieux CLI dont le compact_boundary n'est pas encore
+            // arrivé. On ne peut pas trancher ici — émettre d'emblée un
+            // terminal serait irréversible et potentiellement faux
+            // (« cancelled » supprimerait la relance « continue your
+            // task » du hold auto, et un boundary ultérieur donnerait
+            // deux verdicts contradictoires, #525 revue r4). L'épisode
+            // passe « unresolved » : un compact_boundary ou un
+            // compact_result reste prioritaire ; à défaut le timer de
+            // grâce émet « failed » (jamais cancelled — un skip ou un
+            // silence ne sont pas une annulation utilisateur). Les
+            // frames status:null + permissionMode sont une autre
+            // famille (annonce de mode) — exclues.
+            let grace = {
                 let mut i = shared.info.lock().unwrap();
                 if i.compact_open
+                    && !i.compact_terminal_sent
+                    && !i.compact_unresolved
                     && matches!(v.get("status"), Some(Value::Null))
                     && v.get("permissionMode").is_none()
                 {
                     i.compact_open = false;
-                    true
+                    i.compact_unresolved = true;
+                    Some(i.compact_epoch)
                 } else {
-                    false
+                    None
                 }
             };
-            if ended {
-                shared.update(json!({
-                    "sessionUpdate": "compaction_update",
-                    "status": "cancelled",
-                    "error": "compaction ended without compact_result",
-                }));
+            if let Some(epoch) = grace {
+                arm_compact_verdict_grace(shared.clone(), epoch);
             }
         }
         "hook_started" | "hook_progress" | "hook_response" => {
@@ -1327,10 +1353,61 @@ async fn handle_user(shared: &Arc<Shared>, v: &Value) {
     // émis depuis le tool_use (handle_assistant) via input.todos.
 }
 
+/// Grâce laissée à un compact_boundary / compact_result pour trancher
+/// un status:null ambigu : à défaut l'épisode est soldé « failed » —
+/// jamais « cancelled », qui supprimerait la relance « continue your
+/// task » du hold auto et ne est pas la sémantique d'un skip
+/// PreCompact ou d'un silence (#525 revue r4). L'epoch vérifiée
+/// invalide les timers d'épisodes déjà résolus.
+fn arm_compact_verdict_grace(shared: Arc<Shared>, epoch: u64) {
+    tokio::spawn(async move {
+        tokio::time::sleep(Duration::from_secs(10)).await;
+        let fire = {
+            let mut i = shared.info.lock().unwrap();
+            if i.compact_unresolved && i.compact_epoch == epoch {
+                i.compact_unresolved = false;
+                i.compact_open = false;
+                i.compact_terminal_sent = true;
+                true
+            } else {
+                false
+            }
+        };
+        if fire {
+            shared.update(json!({
+                "sessionUpdate": "compaction_update",
+                "status": "failed",
+                "error": "compaction ended without result",
+            }));
+        }
+    });
+}
+
 /// `result` : résout le(s) prompt(s) que ce tour a consommé — par
 /// `user_message_uuids` quand le CLI les fournit, FIFO sinon — +
 /// usage/cost.
 async fn handle_result(shared: &Arc<Shared>, v: &Value) {
+    // Verdict manquant pour une compaction native soldée « sans
+    // résultat » (status:null ambigu) : le result est la dernière
+    // frame du tour et un compact_boundary ne peut pas le suivre —
+    // ni boundary ni compact_result n'est arrivé → failed, jamais
+    // cancelled (pas une annulation utilisateur, #525 revue r4). Le
+    // timer de grâce reste le filet des compactions post-tour, qui
+    // n'ont pas de result pour les trancher.
+    {
+        let mut i = shared.info.lock().unwrap();
+        if i.compact_unresolved {
+            i.compact_unresolved = false;
+            i.compact_open = false;
+            i.compact_terminal_sent = true;
+            drop(i);
+            shared.update(json!({
+                "sessionUpdate": "compaction_update",
+                "status": "failed",
+                "error": "compaction ended without result",
+            }));
+        }
+    }
     // modelUsage → contextWindow du SEUL modèle principal : AVANT
     // l'emit, sinon le premier usage_update du process rapporte le
     // repli. La map est indexée par modèle (principal + sous-agents +

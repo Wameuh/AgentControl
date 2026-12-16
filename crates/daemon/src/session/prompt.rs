@@ -1311,6 +1311,25 @@ impl Session {
         }
     }
 
+    /// Retire les /compact AUTO en file — purge après une compaction
+    /// native RÉUSSIE (elle a déjà réduit le contexte : enchaîner un
+    /// /compact daemon serait une Seconde compaction inutile, #525
+    /// revue). Retourne vrai si la file a muté ; émet queue_changed
+    /// pour resynchroniser le badge (#589) — les /compact manuels
+    /// (src User) ne sont jamais purgés.
+    pub(super) fn purge_auto_compact_prompts(&self) -> bool {
+        let purged = {
+            let mut q = self.prompt_queue.lock().unwrap();
+            let before = q.len();
+            q.retain(|t| !(item_is_compact(t) && t.src == PromptSrc::Auto));
+            q.len() != before
+        };
+        if purged {
+            self.emit_queue_changed();
+        }
+        purged
+    }
+
     /// Re-enfile la livraison fautive conservée — appelée quand une
     /// conversion quota → rate_limit survient APRÈS l'échec (snapshot
     /// limited arrivé trop tard pour classifier le tour) : sans ça le
@@ -1348,15 +1367,19 @@ impl Session {
     /// prompts en vol — `busy` ne couvre que le runner de file : un
     /// steer concurrent peut survivre à la fin du tour principal
     /// (`active_prompts` > 0) et l'agent ne compacte pas pendant
-    /// qu'il travaille (#461). Le drain s'arrête dessus en conservant
-    /// busy ; le prompt_rpc du dernier vol le relance.
+    /// qu'il travaille (#461), ou qu'une compaction native est en vol
+    /// (`agent_compacting`, #525) — livrer le /compact pendant elle
+    /// enchaînerait une seconde compaction. Le drain s'arrête dessus
+    /// en conservant busy ; end_compact / note_agent_compact_end ou
+    /// le prompt_rpc du dernier vol le relancent.
     fn compact_delivery_wait(&self) -> bool {
         self.prompt_queue
             .lock()
             .unwrap()
             .front()
             .is_some_and(item_is_compact)
-            && self.active_prompts.load(Ordering::SeqCst) > 0
+            && (self.active_prompts.load(Ordering::SeqCst) > 0
+                || self.agent_compacting.load(Ordering::SeqCst))
     }
 
     /// Le runner draine la file FIFO jusqu'à vide, puis libère `busy`
