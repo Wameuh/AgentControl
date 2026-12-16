@@ -41,6 +41,10 @@ uuid_mode = scenario.get("uuid_mode") or (
     "off" if scenario.get("uuid_echo") is False else "full"
 )
 turn_uuids = []
+# File de réponses `mcp_status` : une entrée consommée par appel, la
+# dernière se répète — permet de scripter pending → connected (#530).
+# Absente/vide → `{}` (fail-open, comme un vieux CLI sans le sous-type).
+_mcp_status = list(scenario.get("mcp_status") or [])
 # État session factice : effortLevel posé par apply_flag_settings,
 # relu par get_settings (comme le vrai claude).
 _state = {"effortLevel": None}
@@ -247,11 +251,18 @@ for line in input_lines():
                 eff = scenario.get("default_effort")
             resp = {"applied": {"effort": eff}} if eff else {}
             ctrl_response(rid, resp)
+        elif sub == "mcp_status":
+            dump({"ctrl": "mcp_status"})
+            resp = _mcp_status.pop(0) if len(_mcp_status) > 1 else (_mcp_status[0] if _mcp_status else {})
+            if isinstance(resp, dict) and "_exit" in resp:
+                # Mort brutale pendant l'attente MCP (#530 review).
+                sys.stdout.flush()
+                os._exit(resp["_exit"])
+            ctrl_response(rid, resp)
         elif sub in (
             "set_permission_mode",
             "set_model",
             "set_max_thinking_tokens",
-            "mcp_status",
         ):
             ctrl_response(rid, {})
         else:
@@ -270,6 +281,7 @@ for line in input_lines():
             )
             sys.stdout.flush()
     elif t == "user":
+        dump({"recv": "user"})
         # Le message ouvre un tour : ses uuid repartent de zéro —
         # un éventuel uuid non soldé du tour précédent reste orphelin.
         u = msg.get("uuid")

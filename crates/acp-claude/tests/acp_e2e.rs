@@ -3253,3 +3253,269 @@ async fn status_null_without_result_ends_episode() {
         .collect();
     assert_eq!(statuses, ["in_progress", "completed"], "{updates:?}");
 }
+
+// ---------------------------------------------------------------------------
+// Porte de readiness MCP (#530)
+// ---------------------------------------------------------------------------
+
+fn ok_result_turn() -> Value {
+    json!([
+        {"type":"result","subtype":"success","is_error":false,"stop_reason":"end_turn",
+         "usage":{"input_tokens":1,"output_tokens":1},"total_cost_usd":0.0}
+    ])
+}
+
+/// Séquence des marqueurs dump : "mcp" = control mcp_status reçu,
+/// "user" = message user reçu. La porte MCP impose que tout mcp
+/// polling d'un prompt précède son envoi.
+fn dump_marks(dir: &std::path::Path) -> Vec<&'static str> {
+    let dump = std::fs::read_to_string(dir.join("dump.jsonl")).unwrap_or_default();
+    dump.lines()
+        .filter_map(|l| serde_json::from_str::<Value>(l).ok())
+        .filter_map(|v| {
+            if v.get("ctrl").and_then(Value::as_str) == Some("mcp_status") {
+                Some("mcp")
+            } else if v.get("recv").and_then(Value::as_str) == Some("user") {
+                Some("user")
+            } else {
+                None
+            }
+        })
+        .collect()
+}
+
+#[tokio::test]
+async fn prompt_waits_for_mcp_connectors_then_settles() {
+    // #530 : connecteur claude.ai `pending` → le prompt est retenu
+    // jusqu'au `connected` ; une fois settled, les prompts suivants
+    // ne repollent pas.
+    let pending =
+        json!({"mcpServers":[{"name":"claude.ai Docs","status":"pending","source":"claudeai"}]});
+    let connected =
+        json!({"mcpServers":[{"name":"claude.ai Docs","status":"connected","source":"claudeai"}]});
+    let mut scen = init_scenario(json!([ok_result_turn()]));
+    scen["default_turn"] = ok_result_turn();
+    scen["mcp_status"] = json!([pending, pending, connected]);
+    scen["_env"] = json!({"ACPD_MCP_READY_POLL_MS":"10"});
+    let (mut c, d) = start(scen).await;
+    let r = handshake(&mut c).await;
+    let sid = r["sessionId"].as_str().unwrap().to_string();
+
+    let resp = send_prompt(&mut c, &sid, "hi").await;
+    assert_eq!(resp["result"]["stopReason"], "end_turn");
+
+    // 2e prompt : settled → aucun mcp_status supplémentaire.
+    let resp = send_prompt(&mut c, &sid, "again").await;
+    assert_eq!(resp["result"]["stopReason"], "end_turn");
+
+    let marks = dump_marks(d.path());
+    let mcp = marks.iter().filter(|m| **m == "mcp").count();
+    let users = marks.iter().filter(|m| **m == "user").count();
+    assert_eq!(mcp, 3, "attendu 3 polls mcp_status, marks={marks:?}");
+    assert_eq!(users, 2, "marks={marks:?}");
+    // Tous les polls du 1er prompt ont précédé son envoi ; le 2e
+    // prompt n'a rien ajouté.
+    let last_mcp = marks.iter().rposition(|m| *m == "mcp").unwrap();
+    let first_user = marks.iter().position(|m| *m == "user").unwrap();
+    assert!(last_mcp < first_user, "marks={marks:?}");
+}
+
+#[tokio::test]
+async fn prompt_proceeds_when_mcp_never_connects() {
+    // Connecteur durablement pending : la borne timeout libère le
+    // prompt (fail-open) au lieu de le retenir indéfiniment.
+    let pending =
+        json!({"mcpServers":[{"name":"claude.ai Docs","status":"pending","source":"claudeai"}]});
+    let mut scen = init_scenario(json!([ok_result_turn()]));
+    scen["default_turn"] = ok_result_turn();
+    scen["mcp_status"] = json!([pending]);
+    scen["_env"] = json!({
+        "ACPD_MCP_READY_POLL_MS":"10",
+        "ACPD_MCP_READY_TIMEOUT_MS":"150",
+    });
+    let (mut c, d) = start(scen).await;
+    let r = handshake(&mut c).await;
+    let sid = r["sessionId"].as_str().unwrap().to_string();
+
+    let resp = send_prompt(&mut c, &sid, "hi").await;
+    assert_eq!(resp["result"]["stopReason"], "end_turn");
+
+    let marks = dump_marks(d.path());
+    let mcp = marks.iter().filter(|m| **m == "mcp").count();
+    assert!(mcp >= 2, "la porte a pollé avant de céder: {marks:?}");
+    assert!(
+        marks.contains(&"user"),
+        "le prompt est bien passé: {marks:?}"
+    );
+}
+
+#[tokio::test]
+async fn prompt_not_blocked_by_terminal_mcp_states() {
+    // #530 review : seuls les `pending` claude.ai retiennent le
+    // prompt — états terminaux (failed/needs-auth/disabled), MCP lazy
+    // pending par design et connectés laissent passer immédiatement,
+    // même mélangés.
+    let pending = json!({"mcpServers":[
+        {"name":"a","status":"pending","source":"claudeai"},
+        {"name":"b","status":"connected"}]});
+    let settled_mix = json!({"mcpServers":[
+        {"name":"a","status":"connected","source":"claudeai"},
+        {"name":"b","status":"connected"},
+        {"name":"c","status":"failed"},
+        {"name":"d","status":"needs-auth"},
+        {"name":"e","status":"disabled"},
+        // MCP lazy (HTTP/SSE à discovery cachée) : pending PAR DESIGN
+        // jusqu'au premier appel d'outil — ne doit PAS retenir (#530 r3).
+        {"name":"lazy-http","status":"pending"}]});
+    let mut scen = init_scenario(json!([ok_result_turn()]));
+    scen["default_turn"] = ok_result_turn();
+    scen["mcp_status"] = json!([pending, settled_mix]);
+    scen["_env"] = json!({"ACPD_MCP_READY_POLL_MS":"10"});
+    let (mut c, d) = start(scen).await;
+    let r = handshake(&mut c).await;
+    let sid = r["sessionId"].as_str().unwrap().to_string();
+
+    let resp = send_prompt(&mut c, &sid, "hi").await;
+    assert_eq!(resp["result"]["stopReason"], "end_turn");
+
+    let marks = dump_marks(d.path());
+    assert_eq!(
+        marks.iter().filter(|m| **m == "mcp").count(),
+        2,
+        "un pending puis un mix terminal → 2 polls, marks={marks:?}"
+    );
+    assert!(marks.contains(&"user"), "marks={marks:?}");
+}
+
+#[tokio::test]
+async fn cancel_during_mcp_wait_cancels_prompt() {
+    // #530 review : session/cancel pendant la fenêtre d'attente MCP —
+    // aucun waiter n'existe encore, l'interrupt seul ne peut pas
+    // annuler le prompt pas encore envoyé. La porte doit le retenir
+    // et résoudre `cancelled` sans rien écrire à claude — et SANS
+    // marquer la porte settled : le prompt suivant repollera.
+    let pending =
+        json!({"mcpServers":[{"name":"claude.ai Docs","status":"pending","source":"claudeai"}]});
+    let connected =
+        json!({"mcpServers":[{"name":"claude.ai Docs","status":"connected","source":"claudeai"}]});
+    // ~1 s de pending à poll 10 ms : large fenêtre pour le cancel à
+    // 120 ms, puis connected pour le prompt suivant.
+    let mut queue: Vec<Value> = (0..100).map(|_| pending.clone()).collect();
+    queue.push(connected);
+    let mut scen = init_scenario(json!([ok_result_turn()]));
+    scen["default_turn"] = ok_result_turn();
+    scen["mcp_status"] = Value::Array(queue);
+    scen["_env"] = json!({
+        "ACPD_MCP_READY_POLL_MS":"10",
+        "ACPD_MCP_READY_TIMEOUT_MS":"5000",
+    });
+    let (mut c, d) = start(scen).await;
+    let r = handshake(&mut c).await;
+    let sid = r["sessionId"].as_str().unwrap().to_string();
+
+    // Prompt en vol (attente MCP), puis cancel pendant la fenêtre.
+    let id = c.next_id;
+    c.next_id += 1;
+    c.send(
+        json!({"jsonrpc":"2.0","id":id,"method":"session/prompt","params":{
+        "sessionId":sid,"prompt":[{"type":"text","text":"hi"}]}}),
+    )
+    .await;
+    tokio::time::sleep(Duration::from_millis(120)).await;
+    c.notify("session/cancel", json!({"sessionId":sid})).await;
+
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(30);
+    loop {
+        let v = c.recv(deadline).await;
+        if v.get("id") == Some(&json!(id)) {
+            assert_eq!(v["result"]["stopReason"], "cancelled");
+            break;
+        }
+    }
+
+    // Le prompt annulé n'a JAMAIS été envoyé à claude.
+    let marks = dump_marks(d.path());
+    assert!(!marks.contains(&"user"), "marks={marks:?}");
+
+    // Prompt suivant : la porte n'était PAS settled — il repolle
+    // mcp_status jusqu'au connected avant d'écrire le user.
+    let resp = send_prompt(&mut c, &sid, "again").await;
+    assert_eq!(resp["result"]["stopReason"], "end_turn");
+    let marks = dump_marks(d.path());
+    let mcp = marks.iter().filter(|m| **m == "mcp").count();
+    let users = marks.iter().filter(|m| **m == "user").count();
+    // ~12 polls avant le cancel + ~80 restants avant connected :
+    // bien plus que les ~12 d'une porte soldée par l'annulation.
+    assert!(mcp >= 50, "repoll attendu après cancel: {marks:?}");
+    assert_eq!(users, 1, "seul le 2e prompt est envoyé: {marks:?}");
+}
+
+#[tokio::test]
+async fn prompt_waits_for_late_claudeai_discovery() {
+    // #530 review r4 : la grâce de discovery vaut aussi quand la liste
+    // contient déjà un serveur local — l'absence d'entrée claude.ai
+    // reste ambiguë (fetch pas encore fusionné) tant que la grâce
+    // court. 1re réponse : MCP local seul → on continue de poller ;
+    // 2e : connecteur claude.ai pending apparu → attente ; 3e :
+    // connected → envoi. AUCUN user après la 1re réponse.
+    let local_only = json!({"mcpServers":[
+        {"name":"local","status":"connected"}]});
+    let claudeai_pending = json!({"mcpServers":[
+        {"name":"local","status":"connected"},
+        {"name":"claude.ai Docs","status":"pending",
+         "scope":"claudeai","config":{"type":"claudeai-proxy"}}]});
+    let claudeai_connected = json!({"mcpServers":[
+        {"name":"local","status":"connected"},
+        {"name":"claude.ai Docs","status":"connected",
+         "scope":"claudeai","config":{"type":"claudeai-proxy"}}]});
+    let mut scen = init_scenario(json!([ok_result_turn()]));
+    scen["default_turn"] = ok_result_turn();
+    scen["mcp_status"] = json!([local_only, claudeai_pending, claudeai_connected]);
+    // Grâce large : la découverte tardive doit être observée même si
+    // le prompt part >2 s après le spawn.
+    scen["_env"] = json!({
+        "ACPD_MCP_READY_POLL_MS":"10",
+        "ACPD_MCP_DISCOVERY_GRACE_MS":"60000",
+    });
+    let (mut c, d) = start(scen).await;
+    let r = handshake(&mut c).await;
+    let sid = r["sessionId"].as_str().unwrap().to_string();
+
+    let resp = send_prompt(&mut c, &sid, "hi").await;
+    assert_eq!(resp["result"]["stopReason"], "end_turn");
+
+    let marks = dump_marks(d.path());
+    assert_eq!(
+        marks.iter().filter(|m| **m == "mcp").count(),
+        3,
+        "attendu 3 polls (local seul → pending → connected): {marks:?}"
+    );
+    assert_eq!(marks.iter().filter(|m| **m == "user").count(), 1);
+    // Le user n'arrive qu'après le dernier mcp_status.
+    let last_mcp = marks.iter().rposition(|m| *m == "mcp").unwrap();
+    let first_user = marks.iter().position(|m| *m == "user").unwrap();
+    assert!(last_mcp < first_user, "marks={marks:?}");
+}
+
+#[tokio::test]
+async fn backend_death_during_mcp_wait_is_error_not_cancelled() {
+    // #530 review : une mort du backend pendant l'attente MCP ne doit
+    // pas être reclassée en annulation utilisateur — le prompt
+    // répond en erreur (le démon retombe sur reprise/#518).
+    let mut scen = init_scenario(json!([]));
+    scen["default_turn"] = ok_result_turn();
+    scen["mcp_status"] = json!([json!({"_exit": 1})]);
+    scen["_env"] = json!({
+        "ACPD_MCP_READY_POLL_MS":"10",
+        "ACPD_MCP_READY_TIMEOUT_MS":"5000",
+    });
+    let (mut c, _d) = start(scen).await;
+    let r = handshake(&mut c).await;
+    let sid = r["sessionId"].as_str().unwrap().to_string();
+
+    let resp = send_prompt(&mut c, &sid, "hi").await;
+    assert!(
+        resp.get("error").is_some(),
+        "mort backend → erreur RPC, pas cancelled: {resp}"
+    );
+}
