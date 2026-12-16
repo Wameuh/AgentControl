@@ -1169,6 +1169,14 @@ impl Session {
         !self.prompt_queue.lock().unwrap().is_empty()
     }
 
+    /// Nombre d'entrées en file — exposé dans les metas de
+    /// list_sessions (`queue_len`, #524) pour que la sidebar puisse
+    /// composer l'état affiché (ex. compacting + file d'attente) sans
+    /// requête queue_list par session.
+    pub fn queue_len(&self) -> usize {
+        self.prompt_queue.lock().unwrap().len()
+    }
+
     /// Un message pair de `from` est en file ou en steer en vol sans
     /// que son PeerMessage soit encore journalisé (émission à la
     /// remise effective, #472). L'orchestrateur compte ces messages

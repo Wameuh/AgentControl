@@ -864,6 +864,7 @@ export class Sidebar {
       // (renderSig inchangée → renderList sortait tôt).
       treeParent(s) ?? "",
       s.last_error ?? null, s.wait ?? null, stateAgeBucket(s),
+      s.queue_len ?? 0,
     ]);
     const connKeys = [
       ...new Set([
@@ -1655,15 +1656,26 @@ export class Sidebar {
           : "") +
         `</span>`
       : "";
+    // File d'attente dans la liste (#524) : la gemme ne porte qu'UN
+    // état — un compact avec messages retenus (ou une file derrière un
+    // tour, une erreur rate_limit…) restait muet tant que la session
+    // n'était pas ouverte (le bandeau de file vit dans le chat). Le
+    // compteur est composé dans la ligne secondaire, quel que soit
+    // l'état — absent sur vieux démon (queue_len non émis).
+    const queueLen = s.queue_len ?? 0;
+    const queueHtml = queueLen > 0
+      ? `<span class="sess-queue" title="${q(esc(t("queue_chip", { n: queueLen })))}">${icon("clock")}<b>${queueLen}</b></span>`
+      : "";
     // Ligne session sur DEUX niveaux (#437) : titre pleine largeur
     // (jamais tronqué au profit des métadonnées), puis une ligne
-    // « état · agent · #PR · via origine · âge · reprise » — l'état
-    // est écrit en toutes lettres, plus seulement la gemme.
+    // « état · agent · #PR · via origine · file · âge · reprise » —
+    // l'état est écrit en toutes lettres, plus seulement la gemme.
     const meta = [
       `<span class="sess-st st-${dotCls(s.state, s.last_error)}">${esc(sessionStateLabel(s.state, s.last_error))}</span>`,
       `<span class="a">${this.hl(s.agent)}</span>`,
       prHtml,
       originHtml,
+      queueHtml,
       ageHtml,
       retryHtml,
     ]

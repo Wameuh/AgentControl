@@ -1190,6 +1190,68 @@ async fn queue_trunc_flag_and_get_pages() {
         .unwrap();
 }
 
+/// #524 : `list_sessions` expose `queue_len` — la sidebar compose
+/// l'état affiché (ex. compacting + file) sans queue_list par session.
+/// Absent quand la file est vide (vieux démons : jamais émis).
+#[tokio::test]
+#[allow(unused_assignments)]
+async fn list_sessions_exposes_queue_len() {
+    let d = daemon_test("qlen").await;
+    let meta = test_meta("s-ql");
+    let dir = crate::session::Session::create_dir(&d.root, &meta).unwrap();
+    let s = crate::session::Session::open(dir, &d.compact, std::sync::Arc::clone(&d.caps)).unwrap();
+    d.sessions.write().await.insert("s-ql".into(), s);
+
+    let (client, server) = tokio::io::duplex(4 * 1024 * 1024);
+    let mut serve = {
+        let d = Arc::clone(&d);
+        tokio::spawn(async move {
+            d.serve_conn(server, "unix#qlen", None, super::conn_meta())
+                .await
+        })
+    };
+    let (rd, mut wr) = tokio::io::split(client);
+    let mut rd = BufReader::new(rd);
+    let mut next_id = 1u64;
+    macro_rules! call {
+        ($body:expr) => {{
+            let id = next_id;
+            next_id += 1;
+            rpc_call(&mut rd, &mut wr, &mut serve, id, $body).await
+        }};
+    }
+
+    // File vide → champ absent (additif : rien à composer).
+    let (_, empty) = call!(r#""req":"list_sessions""#);
+    assert_eq!(empty["ok"], true, "{empty}");
+    let metas = empty["result"].as_array().unwrap();
+    assert_eq!(metas.len(), 1, "{empty}");
+    assert!(metas[0].get("queue_len").is_none(), "{empty}");
+
+    // Un envoi retenu (agent « test » non lançable → file) → queue_len.
+    let (_, sent) = call!(r#""req":"send","session":"s-ql","text":"bonjour""#);
+    assert_eq!(sent["ok"], true, "{sent}");
+    let (_, queued) = call!(r#""req":"list_sessions""#);
+    assert_eq!(queued["ok"], true, "{queued}");
+    let metas = queued["result"].as_array().unwrap();
+    assert_eq!(metas[0]["queue_len"], 1, "{queued}");
+
+    // File vidée → champ à nouveau absent.
+    let (_, cleared) = call!(r#""req":"queue_clear","session":"s-ql""#);
+    assert_eq!(cleared["ok"], true, "{cleared}");
+    let (_, done) = call!(r#""req":"list_sessions""#);
+    let metas = done["result"].as_array().unwrap();
+    assert!(metas[0].get("queue_len").is_none(), "{done}");
+
+    drop(wr);
+    drop(rd);
+    tokio::time::timeout(std::time::Duration::from_secs(5), serve)
+        .await
+        .expect("serve_conn stuck")
+        .expect("serve_conn task")
+        .unwrap();
+}
+
 /// Méta de session minimale pour les fixtures events (#465).
 fn test_meta(id: &str) -> proto::SessionMeta {
     proto::SessionMeta {

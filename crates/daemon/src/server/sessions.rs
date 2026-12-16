@@ -2670,6 +2670,15 @@ fn session_meta_json(m: &SessionMeta, s: &Arc<Session>) -> Result<Value> {
             o.insert("last_event_ts".into(), json!(ts));
         }
     }
+    // File de prompts en attente (#524) : la sidebar compose l'état
+    // affiché (ex. compacting + file) sans queue_list par session —
+    // scalaire additif, absent quand la file est vide.
+    let qlen = s.queue_len();
+    if qlen > 0 {
+        if let Some(o) = v.as_object_mut() {
+            o.insert("queue_len".into(), json!(qlen));
+        }
+    }
     // Listes seulement (session_info ne passe pas par ici) : les
     // catalogues dupliqués par session ne servent pas à la sidebar —
     // ils sont récupérés à la demande (session_catalogs / fiche).

@@ -650,6 +650,10 @@ await listen<{ session: string; event: AcEvent }>("session-event", (msg) => {
         /queue|steer|compact|file/i.test((event.text as string) ?? "")))) {
     void composer.refreshQueue();
   }
+  // Badge « n en file » de la sidebar (#524) : refresh immédiat pour la
+  // session souscrite — les files des autres sessions restent couvertes
+  // par le watchdog (list_sessions toutes les ~10 s).
+  if (event.type === "queue_changed") void sidebar.refresh();
   if (event.type === "status_changed") void sidebar.refresh();
 });
 
