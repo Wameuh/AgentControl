@@ -53,6 +53,18 @@ def dump(obj):
             f.write(json.dumps(obj) + "\n")
 
 
+# Spawn : argv + env reçus — les tests vérifient ce que l'adaptateur
+# injecte dans le process claude (ex. DISABLE_AUTO_COMPACT, #525).
+# Env FILTERÉ : l'environnement du harnais peut contenir des secrets
+# (GH_TOKEN, ANTHROPIC_API_KEY…) qui ne doivent pas finir dans un dump
+# de test ni dans un message d'échec.
+_KEEP_ENV = ("DISABLE_AUTO_COMPACT", "DISABLE_COMPACT", "ACPD_AUTO_COMPACT")
+dump({
+    "argv": sys.argv[1:],
+    "env": {k: os.environ[k] for k in _KEEP_ENV if k in os.environ},
+})
+
+
 def emit(evt):
     if "_sleep" in evt:
         time.sleep(evt["_sleep"])

@@ -72,6 +72,25 @@ pub struct Info {
     /// démon connaît déjà la cause (« claude process killed »,
     /// respawn #501). Posé par kill(), lu par finish_dead.
     pub expect_exit: bool,
+    /// Épisode de compaction native en cours : `status:"compacting"`
+    /// vu, terminal pas encore émis. Déduplique les status compacting
+    /// répétés (~30 s) et le couple compact_result → compact_boundary.
+    pub compact_open: bool,
+    /// Un compaction_update terminal a déjà été émis pour l'épisode
+    /// courant (compact_result prime ; compact_boundary ne doit pas
+    /// doublonner le « completed » qui suit un succès).
+    pub compact_terminal_sent: bool,
+    /// status:null vu pendant l'épisode SANS compact_result ni
+    /// permissionMode : la compaction s'est terminée côté claude mais
+    /// le verdict est ambigu (skip/blocage PreCompact, interrupt, vieux
+    /// CLI). Aucun terminal irréversible n'est émis tant qu'un
+    /// compact_boundary peut encore trancher — « failed » part à la
+    /// grâce ou à la fin de tour (#525 revue r4).
+    pub compact_unresolved: bool,
+    /// Compteur d'épisodes : invalide les timers de grâce des
+    /// épisodes clos (un « completed » tardif ou un nouvel épisode ne
+    /// doit pas hériter du failed d'un unresolved précédent).
+    pub compact_epoch: u64,
 }
 
 impl Info {
@@ -606,6 +625,21 @@ pub async fn spawn(
     if let Some(cfg) = mcp_config(mcp_servers) {
         cmd.arg("--mcp-config").arg(cfg);
     }
+    // Auto-compact natif du CLI : le démon pilote l'opt-in #504 via
+    // ACPD_AUTO_COMPACT posé à chaque spawn de session — "off" force
+    // DISABLE_AUTO_COMPACT=1 (compaction interne coupée, /compact
+    // manuel préservé) ; "on" retire la variable de l'env du process
+    // pour que ses propres settings décident (défaut = actif). Variable
+    // absente → environnement inchangé (usage hors démon).
+    match std::env::var("ACPD_AUTO_COMPACT").as_deref() {
+        Ok("off") | Ok("0") | Ok("false") => {
+            cmd.env("DISABLE_AUTO_COMPACT", "1");
+        }
+        Ok("on") | Ok("1") | Ok("true") => {
+            cmd.env_remove("DISABLE_AUTO_COMPACT");
+        }
+        _ => {}
+    }
 
     let mut child = cmd
         .spawn()
@@ -666,6 +700,10 @@ pub async fn spawn(
             cost_total: 0.0,
             dead: false,
             expect_exit: false,
+            compact_open: false,
+            compact_terminal_sent: false,
+            compact_unresolved: false,
+            compact_epoch: 0,
         }),
     });
     let shared = shared_placeholder.clone();
@@ -984,10 +1022,25 @@ async fn handle_system(shared: &Arc<Shared>, v: &Value) {
             let post = meta.get("post_tokens").and_then(Value::as_u64).unwrap_or(0);
             let pre = meta.get("pre_tokens").and_then(Value::as_u64).unwrap_or(0);
             tracing::info!("compact_boundary trigger={trigger} pre={pre} post={post}");
-            shared.update(json!({
-                "sessionUpdate": "compaction_update",
-                "status": "completed",
-            }));
+            // Si compact_result a déjà soldé l'épisode (chemin nominal
+            // des CLI récents), ne pas doublonner le terminal — mais
+            // l'épisode reste refermé et l'usage post_tokens émis. Un
+            // boundary après un « failed » de grâce est dédupliqué par
+            // compact_terminal_sent comme après un compact_result.
+            let already = {
+                let mut i = shared.info.lock().unwrap();
+                let sent = i.compact_terminal_sent;
+                i.compact_open = false;
+                i.compact_unresolved = false;
+                i.compact_terminal_sent = false;
+                sent
+            };
+            if !already {
+                shared.update(json!({
+                    "sessionUpdate": "compaction_update",
+                    "status": "completed",
+                }));
+            }
             if post > 0 {
                 // usage_size peut être 0 avant le premier result →
                 // même repli que context_usage.
@@ -997,12 +1050,86 @@ async fn handle_system(shared: &Arc<Shared>, v: &Value) {
             }
         }
         "status" => {
-            let s = v.get("status").and_then(Value::as_str).unwrap_or("");
-            if s == "compacting" {
+            // compact_result est le terminal de l'épisode : success →
+            // completed, sinon failed/cancelled + compact_error. Toujours
+            // émis, même si compact_terminal_sent est resté vrai d'un
+            // épisode précédent sans status « compacting » (compaction
+            // trop courte pour être annoncée) — seul le compact_boundary
+            // qui peut suivre se déduplique.
+            if let Some(res) = v.get("compact_result").and_then(Value::as_str) {
+                {
+                    let mut i = shared.info.lock().unwrap();
+                    i.compact_open = false;
+                    i.compact_unresolved = false;
+                    i.compact_terminal_sent = true;
+                }
+                let status = match res {
+                    "success" => "completed",
+                    "cancelled" | "canceled" => "cancelled",
+                    _ => "failed",
+                };
+                let mut u = json!({
+                    "sessionUpdate": "compaction_update",
+                    "status": status,
+                });
+                if let Some(e) = v.get("compact_error").and_then(Value::as_str) {
+                    u["error"] = json!(e);
+                }
+                shared.update(u);
+                return;
+            }
+            if v.get("status").and_then(Value::as_str) == Some("compacting") {
+                // Re-émis toutes les ~30 s pendant la compaction : une
+                // seule annonce in_progress par épisode. Un nouvel
+                // épisode invalide la grâce d'un unresolved précédent
+                // (epoch).
+                let mut i = shared.info.lock().unwrap();
+                if i.compact_open {
+                    return;
+                }
+                i.compact_open = true;
+                i.compact_unresolved = false;
+                i.compact_terminal_sent = false;
+                i.compact_epoch += 1;
+                drop(i);
                 shared.update(json!({
                     "sessionUpdate": "compaction_update",
                     "status": "in_progress",
                 }));
+                return;
+            }
+            // status:null SANS compact_result ni permissionMode pendant
+            // un épisode = la compaction s'est terminée côté claude mais
+            // le verdict est AMBIGU : skip/blocage PreCompact, interrupt
+            // ou vieux CLI dont le compact_boundary n'est pas encore
+            // arrivé. On ne peut pas trancher ici — émettre d'emblée un
+            // terminal serait irréversible et potentiellement faux
+            // (« cancelled » supprimerait la relance « continue your
+            // task » du hold auto, et un boundary ultérieur donnerait
+            // deux verdicts contradictoires, #525 revue r4). L'épisode
+            // passe « unresolved » : un compact_boundary ou un
+            // compact_result reste prioritaire ; à défaut le timer de
+            // grâce émet « failed » (jamais cancelled — un skip ou un
+            // silence ne sont pas une annulation utilisateur). Les
+            // frames status:null + permissionMode sont une autre
+            // famille (annonce de mode) — exclues.
+            let grace = {
+                let mut i = shared.info.lock().unwrap();
+                if i.compact_open
+                    && !i.compact_terminal_sent
+                    && !i.compact_unresolved
+                    && matches!(v.get("status"), Some(Value::Null))
+                    && v.get("permissionMode").is_none()
+                {
+                    i.compact_open = false;
+                    i.compact_unresolved = true;
+                    Some(i.compact_epoch)
+                } else {
+                    None
+                }
+            };
+            if let Some(epoch) = grace {
+                arm_compact_verdict_grace(shared.clone(), epoch);
             }
         }
         "hook_started" | "hook_progress" | "hook_response" => {
@@ -1226,10 +1353,61 @@ async fn handle_user(shared: &Arc<Shared>, v: &Value) {
     // émis depuis le tool_use (handle_assistant) via input.todos.
 }
 
+/// Grâce laissée à un compact_boundary / compact_result pour trancher
+/// un status:null ambigu : à défaut l'épisode est soldé « failed » —
+/// jamais « cancelled », qui supprimerait la relance « continue your
+/// task » du hold auto et ne est pas la sémantique d'un skip
+/// PreCompact ou d'un silence (#525 revue r4). L'epoch vérifiée
+/// invalide les timers d'épisodes déjà résolus.
+fn arm_compact_verdict_grace(shared: Arc<Shared>, epoch: u64) {
+    tokio::spawn(async move {
+        tokio::time::sleep(Duration::from_secs(10)).await;
+        let fire = {
+            let mut i = shared.info.lock().unwrap();
+            if i.compact_unresolved && i.compact_epoch == epoch {
+                i.compact_unresolved = false;
+                i.compact_open = false;
+                i.compact_terminal_sent = true;
+                true
+            } else {
+                false
+            }
+        };
+        if fire {
+            shared.update(json!({
+                "sessionUpdate": "compaction_update",
+                "status": "failed",
+                "error": "compaction ended without result",
+            }));
+        }
+    });
+}
+
 /// `result` : résout le(s) prompt(s) que ce tour a consommé — par
 /// `user_message_uuids` quand le CLI les fournit, FIFO sinon — +
 /// usage/cost.
 async fn handle_result(shared: &Arc<Shared>, v: &Value) {
+    // Verdict manquant pour une compaction native soldée « sans
+    // résultat » (status:null ambigu) : le result est la dernière
+    // frame du tour et un compact_boundary ne peut pas le suivre —
+    // ni boundary ni compact_result n'est arrivé → failed, jamais
+    // cancelled (pas une annulation utilisateur, #525 revue r4). Le
+    // timer de grâce reste le filet des compactions post-tour, qui
+    // n'ont pas de result pour les trancher.
+    {
+        let mut i = shared.info.lock().unwrap();
+        if i.compact_unresolved {
+            i.compact_unresolved = false;
+            i.compact_open = false;
+            i.compact_terminal_sent = true;
+            drop(i);
+            shared.update(json!({
+                "sessionUpdate": "compaction_update",
+                "status": "failed",
+                "error": "compaction ended without result",
+            }));
+        }
+    }
     // modelUsage → contextWindow du SEUL modèle principal : AVANT
     // l'emit, sinon le premier usage_update du process rapporte le
     // repli. La map est indexée par modèle (principal + sous-agents +

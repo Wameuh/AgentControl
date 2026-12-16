@@ -192,7 +192,90 @@ pub(super) fn compact_reject_text(text: &str) -> bool {
     REFUSALS.iter().any(|p| l.contains(p))
 }
 
+/// (clé, valeur) d'env injectée au spawn de l'adaptateur acp-claude
+/// pour piloter sa compaction native (#525) : `ACPD_AUTO_COMPACT` =
+/// "on"|"off" reflète la politique compact résolue (#504 — session >
+/// agent > global), l'adaptateur la traduit en DISABLE_AUTO_COMPACT
+/// côté process claude à chaque spawn. None pour tout autre argv[0].
+pub(super) fn native_compact_env(
+    argv0: Option<&String>,
+    enabled: bool,
+) -> Option<(&'static str, &'static str)> {
+    let is_acp_claude = argv0
+        .and_then(|c| std::path::Path::new(c).file_stem())
+        .and_then(|s| s.to_str())
+        == Some("acp-claude");
+    is_acp_claude.then_some(("ACPD_AUTO_COMPACT", if enabled { "on" } else { "off" }))
+}
+
 impl Session {
+    /// Compaction native pilotée par l'AGENT (compaction_update
+    /// in_progress sans hold daemon, #525) : sans elle la compaction
+    /// restait invisible — aucun état « compacting », la sysline
+    /// « context compacted » n'arrivant qu'après coup. Un hold
+    /// daemon (/compact, auto) prime : il pose déjà cet état.
+    pub(super) fn note_agent_compact_start(&self) {
+        if self.compacting.lock().unwrap().is_some()
+            || self.agent_compacting.swap(true, Ordering::SeqCst)
+        {
+            return;
+        }
+        self.set_state("compacting");
+    }
+
+    /// Symétrique de note_agent_compact_start : le drapeau tombe et
+    /// l'état « compacting » est remplacé par celui que la session
+    /// aurait sans la compaction — waiting_input si une
+    /// permission/question attend, working si un tour est en vol
+    /// (la compaction native a lieu en plein tour), idle sinon. Si
+    /// l'état a été pris entre-temps (erreur, mort, hold daemon) on
+    /// ne l'écrase pas.
+    /// `succeeded` : la compaction native a réellement réduit le
+    /// contexte → les /compact AUTO encore en file sont purgés (ils
+    /// enchaîneleraient une Seconde compaction inutile, #525 revue) ;
+    /// sur échec/annulation ils restent — filet daemon. Les /compact
+    /// manuels (src User) ne sont jamais purgés.
+    pub(super) fn note_agent_compact_end(&self, succeeded: bool) {
+        // La purge précède le test du drapeau : un terminal « completed »
+        // peut arriver sans in_progress préalable (annonce perdue) — la
+        // compaction native a quand même réussi et le /compact auto en
+        // file reste à purger (#525 revue). Elle émet queue_changed
+        // pour resynchroniser le badge de file (#589).
+        if succeeded {
+            self.purge_auto_compact_prompts();
+        }
+        let was_open = self.agent_compacting.swap(false, Ordering::SeqCst);
+        if was_open && self.meta.lock().unwrap().state == "compacting" {
+            // pending_agent d'abord : une permission/question en attente
+            // porte son propre état même si le tour est encore actif.
+            // `busy` n'est PAS une preuve de tour en vol (drapeau de
+            // runner/file) — active_prompts seul dit qu'un session/prompt
+            // est réellement en cours.
+            let next = if !self.pending_agent.lock().unwrap().is_empty() {
+                "waiting_input"
+            } else if self.active_prompts.load(Ordering::SeqCst) > 0 {
+                "working"
+            } else {
+                "idle"
+            };
+            self.set_state(next);
+        }
+        // Relais file : un /compact retenu par l'épisode (ou une file
+        // purgée qui peut s'être vidée pendant qu'un drain la gardait
+        // busy) doit repartir maintenant — sans ce spawn il attendait
+        // le prochain enqueue, voire bouclait le drain en spin tant
+        // que compact_delivery_wait ne lisait pas agent_compacting
+        // (#525 revue r4). Le runner no-op (CAS) si un drain vit déjà
+        // et libère busy lui-même sur file vide.
+        self.spawn_drain();
+        // Si le runner était en pleine sortie (CAS perdu pour le spawn
+        // ci-dessus) et que la purge a vidé la file, busy resterait
+        // collé sans runner — le prochain enqueue ne drainerait jamais
+        // (#525 revue r5). release_idle_busy ne touche que le cas
+        // « file vide, rien ne justifie busy ».
+        self.release_idle_busy();
+    }
+
     /// Seuil de contexte franchi : enfile `/compact` EN TÊTE de file
     /// (provenance Auto — livré sans user_message, la retenue s'armera
     /// au drain avec le flag auto → « continue your task » à la fin).

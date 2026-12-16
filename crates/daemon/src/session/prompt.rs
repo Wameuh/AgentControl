@@ -1311,6 +1311,47 @@ impl Session {
         }
     }
 
+    /// Retire les /compact AUTO en file — purge après une compaction
+    /// native RÉUSSIE (elle a déjà réduit le contexte : enchaîner un
+    /// /compact daemon serait une Seconde compaction inutile, #525
+    /// revue). Retourne vrai si la file a muté ; émet queue_changed
+    /// pour resynchroniser le badge (#589) — les /compact manuels
+    /// (src User) ne sont jamais purgés.
+    pub(super) fn purge_auto_compact_prompts(&self) -> bool {
+        let purged = {
+            let mut q = self.prompt_queue.lock().unwrap();
+            let before = q.len();
+            q.retain(|t| !(item_is_compact(t) && t.src == PromptSrc::Auto));
+            q.len() != before
+        };
+        if purged {
+            self.emit_queue_changed();
+        }
+        purged
+    }
+
+    /// File vidée de l'extérieur pendant une retenue (purge des
+    /// /compact auto post-compaction native, steer_queued…) : le
+    /// break du runner garde `busy` sans rien pour le relâcher — le
+    /// prochain enqueue verrait `already == true` et ne drainerait
+    /// jamais, message coincé en file (#525 revue r5). Ne libère que
+    /// si AUCUNE raison légitime ne retient busy : file vide, aucun
+    /// tour en vol, pas de runner, pas de retenue compact/erreur, pas
+    /// de compaction native — sinon les relais existants (end_compact,
+    /// dernier prompt_rpc, hook post-spawn) gardent la main.
+    pub(super) fn release_idle_busy(&self) {
+        let q = self.prompt_queue.lock().unwrap();
+        if q.is_empty()
+            && !self.runner_active.load(Ordering::SeqCst)
+            && self.active_prompts.load(Ordering::SeqCst) == 0
+            && !self.agent_compacting.load(Ordering::SeqCst)
+            && self.compacting.lock().unwrap().is_none()
+            && self.error_hold.lock().unwrap().is_none()
+        {
+            self.busy.store(false, Ordering::SeqCst);
+        }
+    }
+
     /// Re-enfile la livraison fautive conservée — appelée quand une
     /// conversion quota → rate_limit survient APRÈS l'échec (snapshot
     /// limited arrivé trop tard pour classifier le tour) : sans ça le
@@ -1348,15 +1389,19 @@ impl Session {
     /// prompts en vol — `busy` ne couvre que le runner de file : un
     /// steer concurrent peut survivre à la fin du tour principal
     /// (`active_prompts` > 0) et l'agent ne compacte pas pendant
-    /// qu'il travaille (#461). Le drain s'arrête dessus en conservant
-    /// busy ; le prompt_rpc du dernier vol le relance.
+    /// qu'il travaille (#461), ou qu'une compaction native est en vol
+    /// (`agent_compacting`, #525) — livrer le /compact pendant elle
+    /// enchaînerait une seconde compaction. Le drain s'arrête dessus
+    /// en conservant busy ; end_compact / note_agent_compact_end ou
+    /// le prompt_rpc du dernier vol le relancent.
     fn compact_delivery_wait(&self) -> bool {
         self.prompt_queue
             .lock()
             .unwrap()
             .front()
             .is_some_and(item_is_compact)
-            && self.active_prompts.load(Ordering::SeqCst) > 0
+            && (self.active_prompts.load(Ordering::SeqCst) > 0
+                || self.agent_compacting.load(Ordering::SeqCst))
     }
 
     /// Le runner draine la file FIFO jusqu'à vide, puis libère `busy`
@@ -1399,9 +1444,13 @@ impl Session {
             let (next, src, mut peer) = {
                 let mut q = self.prompt_queue.lock().unwrap();
                 // /compact attend la fin de tous les prompts en vol
-                // (steers concurrents inclus — voir compact_delivery_wait).
+                // (steers concurrents inclus — voir compact_delivery_wait)
+                // et une compaction native en cours : la livrer
+                // pendant elle enchaînerait une seconde compaction
+                // derrière celle de l'agent (#525 revue).
                 if q.front().is_some_and(item_is_compact)
-                    && self.active_prompts.load(Ordering::SeqCst) > 0
+                    && (self.active_prompts.load(Ordering::SeqCst) > 0
+                        || self.agent_compacting.load(Ordering::SeqCst))
                 {
                     break;
                 }
@@ -1601,6 +1650,10 @@ impl Session {
         self.flush_pending_rename().await;
         self.spawn_config_replay_flush();
         self.runner_active.store(false, Ordering::SeqCst);
+        // File vide mais busy retenu par la sortie sur break (purge
+        // externe pendant la retenue) : sans ce reconciliage le prochain
+        // enqueue voit already==true et ne draine jamais (#525 revue r5).
+        self.release_idle_busy();
         // Fenêtre de sortie : un push arrivé pendant qu'on rendait le flag
         // (son spawn_drain a pu heurter le CAS et repartir sans livrer) —
         // relancer si des items livrables attendent. Les sorties sur
@@ -1715,10 +1768,14 @@ impl Session {
                 // survivre — le watchdog ne lirait plus qu'une
                 // attente fantôme au tour suivant.
                 self.tool_inflight.lock().unwrap().clear();
-                if self.compacting.lock().unwrap().is_some() {
+                if self.compacting.lock().unwrap().is_some()
+                    || self.agent_compacting.load(Ordering::SeqCst)
+                {
                     // Le /compact a rendu la main mais la compaction tourne
                     // encore côté agent — l'état reste visible jusqu'au
                     // signal de fin (la retenue garde les envois en file).
+                    // Idem pour une compaction native en vol (#525) :
+                    // la fin du tour ne doit pas la masquer.
                     self.set_state("compacting");
                 } else if !binding_dead && !self.error_held() && !self.agent_dead() {
                     // Pas de re-départ idle : le kill ci-dessous va

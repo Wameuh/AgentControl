@@ -33,7 +33,12 @@ async fn start(scenario: Value) -> (Client, tempfile::TempDir) {
         .env("FAKE_PIDFILE", dir.path().join("fake.pid"))
         .env("FAKE_DUMP", dir.path().join("dump.jsonl"))
         .env("HOME", dir.path())
-        .env("PATH", std::env::var("PATH").unwrap_or_default());
+        .env("PATH", std::env::var("PATH").unwrap_or_default())
+        // Hermétique : un DISABLE_AUTO_COMPACT/ACPD_AUTO_COMPACT
+        // hérité de la machine de test ne doit pas fuiter dans
+        // l'adaptateur (le cas « absent » du test env en dépend).
+        .env_remove("DISABLE_AUTO_COMPACT")
+        .env_remove("ACPD_AUTO_COMPACT");
     // "_env": {"ACPD_*": "…"} — timings du fallback/watchdog par test.
     if let Some(env) = scenario.get("_env").and_then(Value::as_object) {
         for (k, v) in env {
@@ -3051,4 +3056,200 @@ async fn voluntary_kill_emits_no_exit_notice() {
             == Some("agent_process_exited")
     });
     assert!(!leaked, "notice de mort sur kill volontaire");
+}
+
+/// #525 : ACPD_AUTO_COMPACT (posé par le démon à chaque spawn de
+/// session) pilote DISABLE_AUTO_COMPACT dans l'env du process claude —
+/// "off" l'active (l'opt-out #504 couvre la compaction native), "on"
+/// le retire, absent → environnement inchangé.
+#[tokio::test]
+async fn auto_compact_env_maps_to_disable_auto_compact() {
+    // (ACPD_AUTO_COMPACT, DISABLE_AUTO_COMPACT hérité de l'adaptateur,
+    //  valeur attendue dans l'env du claude spawné)
+    for (acpd, inherit_disable, want) in [
+        (Some("off"), false, Some("1")),
+        (Some("on"), false, None),
+        // « on » doit RETIRER un DISABLE_AUTO_COMPACT hérité
+        // (env_remove) — pas seulement ne pas l'ajouter.
+        (Some("on"), true, None),
+        (None, false, None),
+        // ACPD absent = comportement historique : un
+        // DISABLE_AUTO_COMPACT hérité reste tel quel.
+        (None, true, Some("1")),
+    ] {
+        let mut scen = init_scenario(json!([]));
+        let mut env = serde_json::Map::new();
+        if let Some(v) = acpd {
+            env.insert("ACPD_AUTO_COMPACT".into(), json!(v));
+        }
+        if inherit_disable {
+            env.insert("DISABLE_AUTO_COMPACT".into(), json!("1"));
+        }
+        if !env.is_empty() {
+            scen["_env"] = Value::Object(env);
+        }
+        let (mut c, dir) = start(scen).await;
+        handshake(&mut c).await;
+        let dump = std::fs::read_to_string(dir.path().join("dump.jsonl")).unwrap_or_default();
+        let line = dump.lines().next().unwrap_or("");
+        let env = serde_json::from_str::<Value>(line)
+            .unwrap_or_else(|e| panic!("dump illisible ({e}): {dump}"))["env"]
+            .clone();
+        assert_eq!(
+            env.get("DISABLE_AUTO_COMPACT").and_then(Value::as_str),
+            want,
+            "ACPD_AUTO_COMPACT={acpd:?} inherit={inherit_disable} → DISABLE_AUTO_COMPACT attendu {want:?} ; dump={dump}"
+        );
+    }
+}
+
+/// #525 (revue) : compact_result est le terminal de l'épisode —
+/// failed + compact_error → compaction_update failed (sinon le démon
+/// restait en « compacting » : aucun compact_boundary ne suit un
+/// échec). success → completed, et le compact_boundary qui suit ne
+/// doit PAS doublonner le terminal.
+#[tokio::test]
+async fn compact_result_terminal_dedupes_boundary() {
+    // Échec : status compacting → status null/compact_result failed.
+    let fail_turn = json!([
+        {"type":"system","subtype":"status","status":"compacting"},
+        {"type":"system","subtype":"status","status":null,
+         "compact_result":"failed","compact_error":"too_few_groups"},
+        {"type":"result","subtype":"success","is_error":false,"stop_reason":"end_turn",
+         "usage":{"input_tokens":1,"output_tokens":1},"total_cost_usd":0.0}
+    ]);
+    let (mut c, _d) = start(init_scenario(json!([fail_turn]))).await;
+    let r = handshake(&mut c).await;
+    let sid = r["sessionId"].as_str().unwrap().to_string();
+    send_prompt(&mut c, &sid, "go").await;
+    let updates: Vec<Value> = c
+        .notes
+        .lock()
+        .unwrap()
+        .iter()
+        .filter_map(|n| update_of(n, "compaction_update").cloned())
+        .collect();
+    assert_eq!(updates.len(), 2, "{updates:?}");
+    assert_eq!(updates[0]["status"], "in_progress");
+    assert_eq!(updates[1]["status"], "failed");
+    assert_eq!(updates[1]["error"], "too_few_groups");
+
+    // Succès : compact_result success PUIS compact_boundary — un seul
+    // « completed » émis (le boundary ne doublonne pas).
+    let ok_turn = json!([
+        {"type":"system","subtype":"status","status":"compacting"},
+        {"type":"system","subtype":"status","status":null,
+         "compact_result":"success"},
+        {"type":"system","subtype":"compact_boundary","compact_metadata":{
+            "trigger":"auto","pre_tokens":90000,"post_tokens":12000,"duration_ms":50}},
+        {"type":"result","subtype":"success","is_error":false,"stop_reason":"end_turn",
+         "usage":{"input_tokens":1,"output_tokens":1},"total_cost_usd":0.0}
+    ]);
+    let (mut c, _d) = start(init_scenario(json!([ok_turn]))).await;
+    let r = handshake(&mut c).await;
+    let sid = r["sessionId"].as_str().unwrap().to_string();
+    send_prompt(&mut c, &sid, "go").await;
+    let updates: Vec<Value> = c
+        .notes
+        .lock()
+        .unwrap()
+        .iter()
+        .filter_map(|n| update_of(n, "compaction_update").cloned())
+        .collect();
+    let statuses: Vec<&str> = updates
+        .iter()
+        .filter_map(|u| u["status"].as_str())
+        .collect();
+    assert_eq!(statuses, ["in_progress", "completed"], "{updates:?}");
+}
+
+/// #525 (revue r3/r4) : status:null SANS compact_result ni
+/// permissionMode pendant un épisode = verdict ambigu — aucun
+/// terminal irréversible immédiat. Un compact_boundary reste
+/// prioritaire (« completed »), sinon le result de fin de tour (ou la
+/// grâce de 10 s pour une compaction post-tour) solde en « failed »
+/// — JAMAIS « cancelled », qui supprimerait la relance « continue
+/// your task » du hold auto (#525 revue r4). Les frames
+/// status:null + permissionMode (annonce de mode) ne soldent pas
+/// l'épisode.
+#[tokio::test]
+async fn status_null_without_result_ends_episode() {
+    // Skip : compacting → status:null nu → result solde en failed.
+    let skip_turn = json!([
+        {"type":"system","subtype":"status","status":"compacting"},
+        {"type":"system","subtype":"status","status":null},
+        {"type":"result","subtype":"success","is_error":false,"stop_reason":"end_turn",
+         "usage":{"input_tokens":1,"output_tokens":1},"total_cost_usd":0.0}
+    ]);
+    let (mut c, _d) = start(init_scenario(json!([skip_turn]))).await;
+    let r = handshake(&mut c).await;
+    let sid = r["sessionId"].as_str().unwrap().to_string();
+    send_prompt(&mut c, &sid, "go").await;
+    let updates: Vec<Value> = c
+        .notes
+        .lock()
+        .unwrap()
+        .iter()
+        .filter_map(|n| update_of(n, "compaction_update").cloned())
+        .collect();
+    let statuses: Vec<&str> = updates
+        .iter()
+        .filter_map(|u| u["status"].as_str())
+        .collect();
+    assert_eq!(statuses, ["in_progress", "failed"], "{updates:?}");
+
+    // Vieux CLI : status:null sans résultat PUIS compact_boundary →
+    // un seul « completed » (le boundary tranche avant tout terminal
+    // irréversible — pas de cancelled followed de completed).
+    let old_cli_turn = json!([
+        {"type":"system","subtype":"status","status":"compacting"},
+        {"type":"system","subtype":"status","status":null},
+        {"type":"system","subtype":"compact_boundary","compact_metadata":{
+            "trigger":"auto","pre_tokens":90000,"post_tokens":12000,"duration_ms":50}},
+        {"type":"result","subtype":"success","is_error":false,"stop_reason":"end_turn",
+         "usage":{"input_tokens":1,"output_tokens":1},"total_cost_usd":0.0}
+    ]);
+    let (mut c, _d) = start(init_scenario(json!([old_cli_turn]))).await;
+    let r = handshake(&mut c).await;
+    let sid = r["sessionId"].as_str().unwrap().to_string();
+    send_prompt(&mut c, &sid, "go").await;
+    let updates: Vec<Value> = c
+        .notes
+        .lock()
+        .unwrap()
+        .iter()
+        .filter_map(|n| update_of(n, "compaction_update").cloned())
+        .collect();
+    let statuses: Vec<&str> = updates
+        .iter()
+        .filter_map(|u| u["status"].as_str())
+        .collect();
+    assert_eq!(statuses, ["in_progress", "completed"], "{updates:?}");
+
+    // status:null + permissionMode = annonce de mode, PAS une fin
+    // d'épisode : compacting → status:null/permissionMode → compact_result.
+    let mode_turn = json!([
+        {"type":"system","subtype":"status","status":"compacting"},
+        {"type":"system","subtype":"status","status":null,"permissionMode":"default"},
+        {"type":"system","subtype":"status","status":null,
+         "compact_result":"success"},
+        {"type":"result","subtype":"success","is_error":false,"stop_reason":"end_turn",
+         "usage":{"input_tokens":1,"output_tokens":1},"total_cost_usd":0.0}
+    ]);
+    let (mut c, _d) = start(init_scenario(json!([mode_turn]))).await;
+    let r = handshake(&mut c).await;
+    let sid = r["sessionId"].as_str().unwrap().to_string();
+    send_prompt(&mut c, &sid, "go").await;
+    let updates: Vec<Value> = c
+        .notes
+        .lock()
+        .unwrap()
+        .iter()
+        .filter_map(|n| update_of(n, "compaction_update").cloned())
+        .collect();
+    let statuses: Vec<&str> = updates
+        .iter()
+        .filter_map(|u| u["status"].as_str())
+        .collect();
+    assert_eq!(statuses, ["in_progress", "completed"], "{updates:?}");
 }

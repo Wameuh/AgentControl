@@ -141,6 +141,9 @@ impl Session {
         self.take_compact_hold();
         self.usage_seen.store(false, Ordering::SeqCst);
         self.busy.store(false, Ordering::SeqCst);
+        // Nouveau process : aucune compaction native ne peut être « en
+        // vol » d'un ancien cycle — le flag repart à zéro comme busy.
+        self.agent_compacting.store(false, Ordering::SeqCst);
         // Nouveau process : aucun tool call ne peut être « en vol »
         // d'un ancien cycle — le watchdog ne doit pas lire une
         // attente fantôme.
@@ -175,6 +178,24 @@ impl Session {
             None
         } else {
             resume_native_id
+        };
+        // L'opt-in compact (#504) pilote AUSSI la compaction native de
+        // l'adaptateur (#525) : acp-claude lit ACPD_AUTO_COMPACT à
+        // chaque spawn — la politique courante (session > agent >
+        // global) s'applique donc à chaque (re)spawn du process.
+        // Sans effet sur les autres adaptateurs (→ None).
+        let envs_owned;
+        let envs = match compact::native_compact_env(command.first(), self.compact_policy().enabled)
+        {
+            Some((k, v)) => {
+                envs_owned = {
+                    let mut e = envs.clone();
+                    e.insert(k.to_string(), v.to_string());
+                    e
+                };
+                &envs_owned
+            }
+            None => envs,
         };
         let r = self
             .spawn_attempts(
@@ -1763,6 +1784,7 @@ impl Session {
                 // et un `plan` rejoué dupliquerait un message entier).
                 let replaying = self.loading_replay.load(Ordering::SeqCst);
                 let mut compact_done = false;
+                let mut agent_compact_done = false;
                 let mut auto_compact: Option<(u64, u64)> = None;
                 match &kind {
                     EventKind::ModeChanged { mode } => {
@@ -1915,6 +1937,14 @@ impl Session {
                         {
                             compact_done = true;
                         }
+                        // Filet compaction native (#525) : le terminal
+                        // ACP peut manquer (ancien adaptateur, frame
+                        // perdue) — une chute de jauge pendant une
+                        // compaction native est le signal de fin le
+                        // plus fiable (le contexte est réellement réduit).
+                        agent_compact_done = !replaying
+                            && self.agent_compacting.load(Ordering::SeqCst)
+                            && prev_used.is_some_and(|u| *used < u);
                         // Compact auto au seuil : déclenché au
                         // FRANCHISSEMENT (prev sous seuil → now au-dessus)
                         // — un usage qui reste haut après un compact
@@ -1949,6 +1979,12 @@ impl Session {
                 }
                 if compact_done {
                     self.end_compact("context compacted", false);
+                }
+                // Filet compaction native (#525) : soldée aussi par la
+                // chute de jauge si le terminal ACP n'est jamais arrivé
+                // — une jauge qui tombe est une compaction réussie.
+                if agent_compact_done {
+                    self.note_agent_compact_end(true);
                 }
                 if let Some((u, s)) = auto_compact {
                     self.request_auto_compact(u, s);
@@ -2007,6 +2043,20 @@ impl Session {
                     // (comme le timeout) — le garde anti-boucle borne
                     // les réessais si le compact ne réduit rien.
                     self.end_compact(reason, cancelled);
+                    // Compaction native terminée : l'état « compacting »
+                    // posé par l'in_progress est rendu (#525). Succès
+                    // seul → purge des /compact auto en file (double
+                    // compaction) ; échec/annulation → filet daemon.
+                    self.note_agent_compact_end(!cancelled && !failed);
+                }
+            }
+            acp::Mapped::CompactionProgress => {
+                // Début d'une compaction initiée par l'agent (#525) :
+                // l'état « compacting » la rend visible là où seuls les
+                // terminaux étaient journalisés. Le replay de load est
+                // ignoré comme les autres updates d'historique.
+                if !self.loading_replay.load(Ordering::SeqCst) {
+                    self.note_agent_compact_start();
                 }
             }
             acp::Mapped::RateLimit(info) => {
