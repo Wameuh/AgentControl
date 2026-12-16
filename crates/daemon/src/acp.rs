@@ -170,6 +170,11 @@ pub enum Mapped {
         cancelled: bool,
         failed: bool,
     },
+    /// compaction_update à état non terminal (in_progress…) : une
+    /// compaction pilotée par l'AGENT a démarré (#525) — la session
+    /// pose l'état « compacting » sans rien journaliser (le
+    /// status_changed suffit, comme pour le hold daemon).
+    CompactionProgress,
     /// Rien à journaliser
     Ignore,
     /// Instantané rate limit provider (rate_limit_update) — traité par
@@ -351,11 +356,17 @@ pub fn map_update(update: &Value) -> Mapped {
         }
         "compaction_update" => {
             // Cycle de vie d'une compaction (capacité "compaction" annoncée
-            // au session/new|load). Seuls les états terminaux font un event :
-            // les états intermédiaires (pending/in_progress) sont patchés en
-            // place côté agent et polluraient le journal.
+            // au session/new|load). Les états terminaux font un event ;
+            // in_progress remonte un signal de progression (état
+            // « compacting » visible, #525) sans rien journaliser —
+            // « pending » reste ignoré (compaction pas encore démarrée).
             let status = update.get("status").and_then(Value::as_str).unwrap_or("");
             match status {
+                // Début d'une compaction native (claude compacte en
+                // plein tour quand son auto-compact interne est armé —
+                // #525) : surfacé comme état « compacting » côté
+                // session, sinon la perte de contexte restait invisible.
+                "in_progress" | "started" | "running" => Mapped::CompactionProgress,
                 "completed" | "done" => Mapped::Compaction {
                     text: "context compacted".into(),
                     cancelled: false,

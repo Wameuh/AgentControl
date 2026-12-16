@@ -606,6 +606,21 @@ pub async fn spawn(
     if let Some(cfg) = mcp_config(mcp_servers) {
         cmd.arg("--mcp-config").arg(cfg);
     }
+    // Auto-compact natif du CLI : le démon pilote l'opt-in #504 via
+    // ACPD_AUTO_COMPACT posé à chaque spawn de session — "off" force
+    // DISABLE_AUTO_COMPACT=1 (compaction interne coupée, /compact
+    // manuel préservé) ; "on" retire la variable de l'env du process
+    // pour que ses propres settings décident (défaut = actif). Variable
+    // absente → environnement inchangé (usage hors démon).
+    match std::env::var("ACPD_AUTO_COMPACT").as_deref() {
+        Ok("off") | Ok("0") | Ok("false") => {
+            cmd.env("DISABLE_AUTO_COMPACT", "1");
+        }
+        Ok("on") | Ok("1") | Ok("true") => {
+            cmd.env_remove("DISABLE_AUTO_COMPACT");
+        }
+        _ => {}
+    }
 
     let mut child = cmd
         .spawn()

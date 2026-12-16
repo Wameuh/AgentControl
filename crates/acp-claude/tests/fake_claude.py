@@ -53,6 +53,11 @@ def dump(obj):
             f.write(json.dumps(obj) + "\n")
 
 
+# Spawn : argv + env reçus — les tests vérifient ce que l'adaptateur
+# injecte dans le process claude (ex. DISABLE_AUTO_COMPACT, #525).
+dump({"argv": sys.argv[1:], "env": dict(os.environ)})
+
+
 def emit(evt):
     if "_sleep" in evt:
         time.sleep(evt["_sleep"])

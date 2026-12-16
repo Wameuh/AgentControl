@@ -2437,3 +2437,80 @@ async fn devin_probe_ttl_and_turn_end_force() {
     let _ = std::fs::remove_dir_all(&xdg);
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+/// #525 : la politique compact résolue est exposée à l'adaptateur
+/// acp-claude via ACPD_AUTO_COMPACT — uniquement pour cet argv[0],
+/// "on"/"off" selon `enabled`.
+#[test]
+fn native_compact_env_injection() {
+    use super::compact::native_compact_env;
+    let claude = "acp-claude".to_string();
+    let other = "devin".to_string();
+    assert_eq!(
+        native_compact_env(Some(&claude), false),
+        Some(("ACPD_AUTO_COMPACT", "off"))
+    );
+    assert_eq!(
+        native_compact_env(Some(&claude), true),
+        Some(("ACPD_AUTO_COMPACT", "on"))
+    );
+    assert_eq!(native_compact_env(Some(&other), false), None);
+    assert_eq!(native_compact_env(None, false), None);
+    // Chemin absolu : file_stem suffit.
+    let path = "/usr/local/bin/acp-claude".to_string();
+    assert_eq!(
+        native_compact_env(Some(&path), true),
+        Some(("ACPD_AUTO_COMPACT", "on"))
+    );
+}
+
+/// #525 : compaction_update in_progress (compaction native de
+/// l'agent, ex. claude en plein tour) pose l'état « compacting » —
+/// la gemme violette s'allume — et le terminal le rend à idle.
+/// Aucun hold daemon : pas de file, pas de « continue your task ».
+#[tokio::test]
+async fn native_compact_state_visible() {
+    let (s, dir) = tmp_session("compact-native");
+    let cu = |status: &str| serde_json::json!({"update": {"sessionUpdate": "compaction_update", "status": status}});
+    s.handle_session_update(&cu("in_progress")).await;
+    assert_eq!(s.meta_snapshot().state, "compacting");
+    // pending/start ignorés sans effet d'état.
+    s.handle_session_update(&cu("pending")).await;
+    assert_eq!(s.meta_snapshot().state, "compacting");
+    s.handle_session_update(&cu("completed")).await;
+    assert_eq!(s.meta_snapshot().state, "idle");
+    assert!(s.prompt_queue.lock().unwrap().is_empty());
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// #525 : la compaction native a lieu EN PLEIN TOUR — à la fin du
+/// compact l'état revient à « working » tant qu'un tour est en vol,
+/// pas à idle.
+#[tokio::test]
+async fn native_compact_midturn_restores_working() {
+    let (s, dir) = tmp_session("compact-native-turn");
+    s.busy.store(true, Ordering::SeqCst);
+    s.set_state("working");
+    let cu = |status: &str| serde_json::json!({"update": {"sessionUpdate": "compaction_update", "status": status}});
+    s.handle_session_update(&cu("in_progress")).await;
+    assert_eq!(s.meta_snapshot().state, "compacting");
+    s.handle_session_update(&cu("completed")).await;
+    assert_eq!(s.meta_snapshot().state, "working");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// #525 : un hold daemon (/compact) prime — l'in_progress natif ne
+/// pose pas de second état ni de drapeau : le terminal solde le hold
+/// seul, sans « continue your task » pour un compact manuel.
+#[tokio::test]
+async fn native_compact_progress_respects_hold() {
+    let (s, dir) = tmp_session("compact-native-hold");
+    let cu = |status: &str| serde_json::json!({"update": {"sessionUpdate": "compaction_update", "status": status}});
+    s.arm_compact(false);
+    s.handle_session_update(&cu("in_progress")).await;
+    assert!(!s.agent_compacting.load(Ordering::SeqCst));
+    s.handle_session_update(&cu("completed")).await;
+    assert!(s.compacting.lock().unwrap().is_none());
+    assert!(s.prompt_queue.lock().unwrap().is_empty());
+    let _ = std::fs::remove_dir_all(&dir);
+}

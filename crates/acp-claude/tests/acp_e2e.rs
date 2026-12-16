@@ -3052,3 +3052,29 @@ async fn voluntary_kill_emits_no_exit_notice() {
     });
     assert!(!leaked, "notice de mort sur kill volontaire");
 }
+
+/// #525 : ACPD_AUTO_COMPACT (posé par le démon à chaque spawn de
+/// session) pilote DISABLE_AUTO_COMPACT dans l'env du process claude —
+/// "off" l'active (l'opt-out #504 couvre la compaction native), "on"
+/// le retire, absent → environnement inchangé.
+#[tokio::test]
+async fn auto_compact_env_maps_to_disable_auto_compact() {
+    for (acpd, want) in [(Some("off"), Some("1")), (Some("on"), None), (None, None)] {
+        let mut scen = init_scenario(json!([]));
+        if let Some(v) = acpd {
+            scen["_env"] = json!({"ACPD_AUTO_COMPACT": v});
+        }
+        let (mut c, dir) = start(scen).await;
+        handshake(&mut c).await;
+        let dump = std::fs::read_to_string(dir.path().join("dump.jsonl")).unwrap_or_default();
+        let line = dump.lines().next().unwrap_or("");
+        let env = serde_json::from_str::<Value>(line)
+            .unwrap_or_else(|e| panic!("dump illisible ({e}): {dump}"))["env"]
+            .clone();
+        assert_eq!(
+            env.get("DISABLE_AUTO_COMPACT").and_then(Value::as_str),
+            want,
+            "ACPD_AUTO_COMPACT={acpd:?} → DISABLE_AUTO_COMPACT attendu {want:?} ; dump={dump}"
+        );
+    }
+}

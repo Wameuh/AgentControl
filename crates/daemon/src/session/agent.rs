@@ -141,6 +141,9 @@ impl Session {
         self.take_compact_hold();
         self.usage_seen.store(false, Ordering::SeqCst);
         self.busy.store(false, Ordering::SeqCst);
+        // Nouveau process : aucune compaction native ne peut être « en
+        // vol » d'un ancien cycle — le flag repart à zéro comme busy.
+        self.agent_compacting.store(false, Ordering::SeqCst);
         // Nouveau process : aucun tool call ne peut être « en vol »
         // d'un ancien cycle — le watchdog ne doit pas lire une
         // attente fantôme.
@@ -175,6 +178,24 @@ impl Session {
             None
         } else {
             resume_native_id
+        };
+        // L'opt-in compact (#504) pilote AUSSI la compaction native de
+        // l'adaptateur (#525) : acp-claude lit ACPD_AUTO_COMPACT à
+        // chaque spawn — la politique courante (session > agent >
+        // global) s'applique donc à chaque (re)spawn du process.
+        // Sans effet sur les autres adaptateurs (→ None).
+        let envs_owned;
+        let envs = match compact::native_compact_env(command.first(), self.compact_policy().enabled)
+        {
+            Some((k, v)) => {
+                envs_owned = {
+                    let mut e = envs.clone();
+                    e.insert(k.to_string(), v.to_string());
+                    e
+                };
+                &envs_owned
+            }
+            None => envs,
         };
         let r = self
             .spawn_attempts(
@@ -1949,6 +1970,9 @@ impl Session {
                 }
                 if compact_done {
                     self.end_compact("context compacted", false);
+                    // La chute de jauge solde aussi une compaction
+                    // native sans compact_boundary explicite.
+                    self.note_agent_compact_end();
                 }
                 if let Some((u, s)) = auto_compact {
                     self.request_auto_compact(u, s);
@@ -2007,6 +2031,18 @@ impl Session {
                     // (comme le timeout) — le garde anti-boucle borne
                     // les réessais si le compact ne réduit rien.
                     self.end_compact(reason, cancelled);
+                    // Compaction native terminée : l'état « compacting »
+                    // posé par l'in_progress est rendu (#525).
+                    self.note_agent_compact_end();
+                }
+            }
+            acp::Mapped::CompactionProgress => {
+                // Début d'une compaction initiée par l'agent (#525) :
+                // l'état « compacting » la rend visible là où seuls les
+                // terminaux étaient journalisés. Le replay de load est
+                // ignoré comme les autres updates d'historique.
+                if !self.loading_replay.load(Ordering::SeqCst) {
+                    self.note_agent_compact_start();
                 }
             }
             acp::Mapped::RateLimit(info) => {

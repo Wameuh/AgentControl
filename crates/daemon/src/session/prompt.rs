@@ -1715,10 +1715,14 @@ impl Session {
                 // survivre — le watchdog ne lirait plus qu'une
                 // attente fantôme au tour suivant.
                 self.tool_inflight.lock().unwrap().clear();
-                if self.compacting.lock().unwrap().is_some() {
+                if self.compacting.lock().unwrap().is_some()
+                    || self.agent_compacting.load(Ordering::SeqCst)
+                {
                     // Le /compact a rendu la main mais la compaction tourne
                     // encore côté agent — l'état reste visible jusqu'au
                     // signal de fin (la retenue garde les envois en file).
+                    // Idem pour une compaction native en vol (#525) :
+                    // la fin du tour ne doit pas la masquer.
                     self.set_state("compacting");
                 } else if !binding_dead && !self.error_held() && !self.agent_dead() {
                     // Pas de re-départ idle : le kill ci-dessous va

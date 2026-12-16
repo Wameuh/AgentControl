@@ -289,6 +289,10 @@ pub struct Session {
     /// jusqu'au signal de fin (contexte réduit, message, cancel,
     /// timeout) — un prompt livré pendant le compact l'annulerait.
     compacting: Mutex<Option<CompactHold>>,
+    /// Compaction native pilotée par l'AGENT en cours (compaction_update
+    /// in_progress sans hold daemon, #525) : l'état « compacting » est
+    /// posé pour la rendre visible — soldée par note_agent_compact_end.
+    agent_compacting: std::sync::atomic::AtomicBool,
     /// Garde-fou anti-boucle de l'auto-compact (#412) — voir compact.rs.
     compact_guard: Mutex<CompactGuard>,
     /// Dernier tour en échec : livraison suspendue — le runner a breaké
@@ -757,6 +761,7 @@ impl Session {
             steer_pending: Mutex::new(Vec::new()),
             peer_steer_flight: Mutex::new(Vec::new()),
             compacting: Mutex::new(None),
+            agent_compacting: std::sync::atomic::AtomicBool::new(false),
             compact_guard: Mutex::new(CompactGuard::default()),
             error_hold: Mutex::new(None),
             caps,
