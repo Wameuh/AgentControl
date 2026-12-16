@@ -363,7 +363,11 @@ pub(crate) fn install_cmds_for(id: &str) -> Option<&'static [&'static [&'static 
 ///   installer côté adaptateur, il faut d'abord l'outil ;
 /// - `"command_missing"` : id hors registre ou spec sans `detect`
 ///   (gemini/opencode : la commande cherchée EST l'outil) — les
-///   binaires recherchés sont ceux du profil.
+///   binaires recherchés sont ceux du profil. Idem quand l'adaptateur
+///   du registre RÉSOUT déjà : un profil indisponible est alors dû à
+///   ses propres commandes (ex. `[agents.codex]` épinglant un chemin
+///   custom cassé) — « commande manquante », pas « adaptateur
+///   manquant » (review #592).
 ///
 /// `resolves` = même prédicat « argv[0] résolvable » que sync.
 pub(crate) fn unavailable_reason(id: &str, resolves: &dyn Fn(&str) -> bool) -> &'static str {
@@ -371,6 +375,16 @@ pub(crate) fn unavailable_reason(id: &str, resolves: &dyn Fn(&str) -> bool) -> &
         return "command_missing";
     };
     if spec.detect.is_empty() {
+        return "command_missing";
+    }
+    // L'adaptateur ACP du registre est présent : le profil est
+    // indisponible à cause de SES commandes (custom ou spec
+    // divergente) — searched les montre, la raison est command_missing.
+    if spec
+        .commands
+        .iter()
+        .any(|c| c.first().map(|b| resolves(b)).unwrap_or(false))
+    {
         return "command_missing";
     }
     if spec.detect.iter().any(|b| resolves(b)) {

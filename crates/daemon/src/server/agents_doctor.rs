@@ -25,7 +25,10 @@
 //! ici au lieu d'être deviné.
 
 use super::agents_auto::KNOWN_ADAPTERS;
-use super::misc::{command_path_live, command_search_dirs, searched_commands, unavailable_info_if};
+use super::misc::{
+    command_path_flush, command_path_live, command_search_dirs, searched_commands,
+    unavailable_info_if,
+};
 use super::Daemon;
 use anyhow::Result;
 use serde_json::{json, Value};
@@ -122,6 +125,12 @@ impl Daemon {
     pub(super) async fn h_agents_doctor(self: &Arc<Self>, agent: Option<String>) -> Result<Value> {
         // Hot-reload d'abord : un profil `[agents.*]` édité à la main
         // ou un adaptateur installé à l'instant est vu tel quel.
+        // Flush du cache TTL AVANT : le set de profils (sync auto) et
+        // les `available` du reload passent par `command_path` — un
+        // miss vieux de <10 s y masquerait un binaire qui vient
+        // d'atterrir (install en un clic), et `doctor <id>` répondrait
+        // « unknown agent » dans son cas nominal (review #592).
+        command_path_flush();
         self.reload_agent_profiles().await;
         let agents = self.agents.read().await;
         let dirs = command_search_dirs();

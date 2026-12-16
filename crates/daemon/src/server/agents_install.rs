@@ -18,7 +18,7 @@
 //! resolve — npm gère les versions, aucun pin imposé.
 
 use super::agents_auto::{AdapterSpec, KNOWN_ADAPTERS};
-use super::misc::{command_path, command_path_live};
+use super::misc::{command_path, command_path_flush, command_path_live};
 use super::Daemon;
 use anyhow::{bail, Context, Result};
 use serde_json::{json, Value};
@@ -60,6 +60,10 @@ impl Daemon {
         // Le check porte sur les adaptateurs du spec (pas le profil) —
         // un `[agents.<id>]` custom n'y change rien.
         if adapter_resolved(spec) {
+            // Le check est live mais le cache TTL peut encore servir
+            // un miss frais à list_agents — flush pour que le client
+            // voie l'état réel au rechargement qui suit (review #592).
+            command_path_flush();
             return Ok(json!({
                 "agent": agent,
                 "installed": false,
@@ -82,6 +86,11 @@ impl Daemon {
             let args = &base[1..];
             match attempt(spec, &agent, &prog, args, &prefix_args).await {
                 Ok(v) => {
+                    // Invalide les misses TTL : le reload ci-dessous
+                    // (et le list_agents du client) re-sonde en live —
+                    // sinon l'install réussie resterait invisible
+                    // jusqu'à expiration du cache (review #592).
+                    command_path_flush();
                     self.reload_agent_profiles().await;
                     return Ok(v);
                 }
@@ -94,6 +103,7 @@ impl Daemon {
                         if !pa.is_empty() {
                             match attempt(spec, &agent, &prog, args, &pa).await {
                                 Ok(v) => {
+                                    command_path_flush();
                                     self.reload_agent_profiles().await;
                                     return Ok(v);
                                 }

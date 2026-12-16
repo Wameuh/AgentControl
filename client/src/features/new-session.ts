@@ -10,7 +10,7 @@ import { app } from "../core/state";
 import type { AgentCaps, AgentOpt, SessionMeta } from "../core/types";
 import { t } from "../i18n";
 import { confirmBypass, isBypassMode } from "./bypass";
-import { listAgentOpts, unavailableText } from "./agentlist";
+import { installCandidate, listAgentOpts, unavailableText } from "./agentlist";
 import { costFor, ensureCosts } from "./modelcosts";
 import { catalogFor, ensureCatalog } from "./modelcatalog";
 import { groupModelOpts, modelLabel, splitModel } from "./modelbar";
@@ -285,9 +285,7 @@ export class NewSessionDialog {
   private renderMissingAgents() {
     const box = $("f-agent-missing") as HTMLElement;
     box.innerHTML = "";
-    const missing = this.agents.filter(
-      (a) => a.available === false && a.unavailable?.installable === true,
-    );
+    const missing = this.agents.filter(installCandidate);
     box.hidden = missing.length === 0;
     for (const a of missing) {
       const chip = document.createElement("div");

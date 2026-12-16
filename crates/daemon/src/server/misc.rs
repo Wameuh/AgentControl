@@ -781,6 +781,17 @@ pub(crate) fn command_path(cmd: &str) -> Option<std::path::PathBuf> {
     resolved
 }
 
+/// Vide le cache `command_path` — après une install d'adaptateur
+/// réussie et avant `agents doctor` : la prochaine sonde re-scanne
+/// le PATH live au lieu de servir un miss vieux de <10 s (un
+/// `npm i -g` vient d'atterrir — review #592).
+pub(crate) fn command_path_flush() {
+    cmd_path_cache()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .clear();
+}
+
 /// Dossiers fouillés par `command_path`, dans l'ordre : `agent_path_dirs()`
 /// (injectés en tête du PATH par `ensure_agent_path`) puis le PATH process.
 fn search_dirs() -> Vec<PathBuf> {
@@ -1007,5 +1018,43 @@ mod tests {
         assert_eq!(v["reason"], "command_missing");
         assert_eq!(v["installable"], false);
         assert!(v["install_cmd"].is_null());
+        // Adaptateur du registre RÉSOLU mais commande du profil
+        // absente (ex. [agents.codex] épinglant un chemin custom
+        // cassé) → command_missing, pas adapter_missing (review #592).
+        let v = unavailable_info_if("codex", &p, &|b| b == "codex" || b == "codex-acp");
+        assert_eq!(v["reason"], "command_missing");
+        assert_eq!(v["detected"], serde_json::json!(["codex"]));
+    }
+
+    /// #528 review : `command_path_flush` invalide un miss caché —
+    /// un binaire qui apparaît après un probe négatif est vu sans
+    /// attendre le TTL (install en un clic, agents doctor).
+    #[cfg(unix)]
+    #[test]
+    fn command_path_flush_efface_le_miss() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = std::env::temp_dir().join(format!(
+            "ac-flush-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let bin = dir.join("ac-flush-agent-528");
+        // argv[0] absolu = chemin littéral — pas besoin d'un dossier
+        // du PATH pour ce test.
+        let cmd = bin.display().to_string();
+        assert!(command_path(&cmd).is_none()); // miss mis en cache
+        std::fs::write(&bin, "#!/bin/sh\n").unwrap();
+        std::fs::set_permissions(&bin, std::fs::Permissions::from_mode(0o755)).unwrap();
+        // Le miss caché est servi pendant le TTL…
+        assert!(command_path(&cmd).is_none());
+        // …jusqu'au flush : la sonde suivante est live.
+        command_path_flush();
+        let found = command_path(&cmd);
+        let _ = std::fs::remove_dir_all(&dir);
+        assert!(found.is_some());
     }
 }

@@ -20,6 +20,20 @@ const REASON_KEYS: Record<string, Key> = {
   command_missing: "agent_reason_command_missing",
 };
 
+/** Vrai quand le bouton « installer » a un sens pour ce profil :
+ *  `installable` côté démon ET raison absente (vieux démon) ou
+ *  `adapter_missing`. `cli_missing` → l'adaptateur seul ne suffit
+ *  pas (le CLI manque aussi) ; `command_missing` → la commande du
+ *  profil est cassée, `npm i -g` ne la répare pas (review #592). */
+export function installCandidate(a: AgentOpt): boolean {
+  const r = a.unavailable?.reason;
+  return (
+    a.available === false &&
+    a.unavailable?.installable === true &&
+    (r === undefined || r === "adapter_missing")
+  );
+}
+
 /** Libellé localisé de `unavailable.reason` — undefined si absent
  *  ou inconnu (vieux démon sans le champ). */
 export function unavailableReasonLabel(reason?: string): string | undefined {

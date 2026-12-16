@@ -14,7 +14,7 @@ import { connLabel } from "../core/conn";
 import { call } from "../core/rpc";
 import { t } from "../i18n";
 import type { AgentCaps, AgentOpt, ConfigOption, ConfigOpt } from "../core/types";
-import { listAgentOpts, unavailableText } from "./agentlist";
+import { installCandidate, listAgentOpts, unavailableText } from "./agentlist";
 
 /** Modèles fusionnés pour l'affichage : annonce ACP (caps.models)
  *  + extras du profil non déjà présents. */
@@ -132,8 +132,7 @@ export class AgentCapsDialog {
       const card = document.createElement("section");
       card.className = "ac-card";
       const badges: string[] = [];
-      const installable =
-        a.available === false && a.unavailable?.installable === true;
+      const installable = installCandidate(a);
       if (a.available === false)
         badges.push(`<span class="badge warn">${esc(t("agent_missing"))}</span>`);
       if (a.via) badges.push(`<span class="badge">${esc(a.via)}</span>`);
