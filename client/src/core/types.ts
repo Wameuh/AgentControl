@@ -42,6 +42,11 @@ export interface SessionMeta {
   last_error?: { message: string; kind: string; at: string; count: number; retry_at?: number | null };
   context_used?: number;
   context_size?: number;
+  /** Consommation cumulée de la session dans l'unité native du
+   *  provider (#520), injectée par session_info — `unit` = code
+   *  devise ISO ("USD"…) ou unité provider ("ACU", "credits"…).
+   *  null/absent tant qu'aucune source n'a rapporté. */
+  consumption?: { amount: number; unit: string } | null;
   /** Instantané rate limit provider (rate_limit_update ACP), injecté
    *  par session_info — null/absent tant qu'aucun event agent n'en a
    *  rapporté. État de session : jauge du header, pas un message. */
@@ -225,6 +230,11 @@ export interface RateLimitWindow {
   utilization?: number;
   resets_at?: number;
 }
+
+/** Consommation cumulée d'une session (proto SessionConsumption) —
+ *  `unit` = code devise ISO ou unité provider, jamais additionnée
+ *  entre unités. */
+export type SessionConsumption = { amount: number; unit: string };
 
 /** Instantané rate limit provider — miroir proto::RateLimitInfo. */
 export interface RateLimitInfo {

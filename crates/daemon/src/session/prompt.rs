@@ -1737,6 +1737,12 @@ impl Session {
                 // sorti entre-temps, c'est maintenant qu'il peut
                 // partir. no-op tant qu'un runner vit (CAS).
                 self.spawn_drain();
+                // Fin de tour : la sonde consommation provider
+                // (#520) relit le store en FORCE — la dernière
+                // écriture peut postdater le dernier usage_update et
+                // le TTL post-handshake ne doit pas laisser la
+                // pastille vide jusqu'au tour d'après.
+                self.probe_consumption_turn_end();
             }
         } else {
             self.active_prompts.fetch_sub(1, Ordering::SeqCst);

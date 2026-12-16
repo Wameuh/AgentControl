@@ -57,15 +57,22 @@ struct Credentials {
     api_key: String,
 }
 
-/// `~/.local/share/devin/credentials.toml` (XDG_DATA_HOME honoré —
-/// même résolution que le CLI devin). Par USER MACHINE, pas par
-/// session : toutes les sessions du démon partagent le compte du user
-/// qui fait tourner le démon.
-fn credentials_path() -> Option<PathBuf> {
+/// Racine `~/.local/share/devin` du CLI — XDG_DATA_HOME honoré,
+/// même résolution que le CLI devin. Par USER MACHINE, pas par
+/// session : toutes les sessions du démon partagent le compte du
+/// user qui fait tourner le démon. Réutilisée par la sonde
+/// consommation (`session/consumption.rs` → cli/sessions.db).
+pub(crate) fn devin_data_dir() -> Option<PathBuf> {
     let base = std::env::var_os("XDG_DATA_HOME")
         .map(PathBuf::from)
         .or_else(|| std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".local/share")))?;
-    Some(base.join("devin").join("credentials.toml"))
+    Some(base.join("devin"))
+}
+
+/// `~/.local/share/devin/credentials.toml` (XDG_DATA_HOME honoré —
+/// même résolution que le CLI devin).
+fn credentials_path() -> Option<PathBuf> {
+    Some(devin_data_dir()?.join("credentials.toml"))
 }
 
 fn load_credentials() -> Option<Credentials> {

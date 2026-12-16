@@ -547,6 +547,7 @@ mod tests {
             origin: origin.map(str::to_string),
             context_used: None,
             context_size: None,
+            consumption: None,
             last_error: None,
             wait: None,
             state_since: None,

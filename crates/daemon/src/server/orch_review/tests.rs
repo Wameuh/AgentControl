@@ -660,6 +660,7 @@ fn rev_meta(state: &str, kind: Option<&str>) -> SessionMeta {
         origin: Some(PR_REVIEW_ORIGIN.into()),
         context_used: None,
         context_size: None,
+        consumption: None,
         last_error: kind.map(|k| proto::LastError {
             message: "boom".into(),
             kind: k.into(),

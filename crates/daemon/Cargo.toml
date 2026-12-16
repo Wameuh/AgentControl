@@ -41,6 +41,9 @@ tar = "0.4"
 sha1 = "0.11"
 # Validation `regex` des paramètres de composants (schéma catalogue).
 regex = "1"
+# Sonde sessions.db du CLI devin (consommation ACU/credits, #520) —
+# bundled : sqlite auto-contenu, pas de libsqlite3 système requise.
+rusqlite = { version = "0.32", features = ["bundled"] }
 # Métriques hôte (cpu/mem/load + RSS propre) dans daemon_status — même
 # crate/version que le client Tauri ; feature "system" seule suffit
 # (refresh_processes/get_current_pid inclus ; pas de feature "process"

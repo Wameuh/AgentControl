@@ -730,13 +730,17 @@ impl Session {
     /// Détache la session native (abandon du contexte côté agent —
     /// « resume --fresh ») : le prochain spawn partira en session/new.
     /// Le journal local est CONSERVÉ — l'historique affiché reste,
-    /// seule la mémoire de l'agent repart à zéro.
+    /// seule la mémoire de l'agent repart à zéro ; la consommation
+    /// suit le contexte natif et repart donc à zéro aussi (#520).
     pub fn clear_native_id(&self) {
-        let mut m = self.meta.lock().unwrap();
-        if m.native_session_id.take().is_some() {
-            drop(m);
+        let cleared = {
+            let mut m = self.meta.lock().unwrap();
+            m.native_session_id.take().is_some()
+        };
+        if cleared {
             self.save_meta();
         }
+        self.reset_consumption();
     }
 
     /// Renomme : meta local + tentative session/rename chez l'agent (optionnel).
@@ -1665,6 +1669,9 @@ impl Session {
             m.context_used = None;
         }
         self.save_meta();
+        // Consommation du cycle effacé (#520) — après le reset journal
+        // pour que l'event parte dans la nouvelle numérotation.
+        self.reset_consumption();
         self.emit(EventKind::sys(
             "context_cleared",
             serde_json::json!({}),

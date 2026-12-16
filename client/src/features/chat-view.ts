@@ -7,7 +7,7 @@
 
 import { invoke } from "../core/bridge";
 import { $, copyText, esc, showErr } from "../core/dom";
-import { expandImgPh, fmtDur, fmtTok } from "../core/format";
+import { expandImgPh, fmtDur, fmtTok, formatConsumption } from "../core/format";
 import { flinkAbsPath, flinkRelPath } from "../core/paths";
 import { bgErr, call, callBg, connOp } from "../core/rpc";
 import { app } from "../core/state";
@@ -1039,6 +1039,27 @@ export class ChatView {
     el.classList.toggle("ctx-hot", pct >= 80 || overOff);
   }
 
+  /** Pastille consommation de session dans le header (#520) :
+   *  montant cumulé dans l'unité native du provider — devise ISO
+   *  (« $13.61 » pour le coût USD équivalent-API de claude, pas la
+   *  facturation abonnement) ou unité provider (« 2,3 ACU »,
+   *  « 57 credits »). L'état vit dans app.current.consumption
+   *  (session_info à l'ouverture, event `consumption_update` en
+   *  live ; absent = aucune source n'a rapporté → rien affiché). */
+  updateConsumption() {
+    const el = $("chat-cost");
+    const c = app.current?.consumption;
+    if (!c || !Number.isFinite(c.amount)) {
+      el.hidden = true;
+      return;
+    }
+    el.hidden = false;
+    el.textContent = formatConsumption(c.amount, c.unit);
+    el.title = t("cost_title", {
+      amount: formatConsumption(c.amount, c.unit),
+    });
+  }
+
   /** Pastille rate limit provider dans le header (#460) : pire
    *  utilisation des fenêtres + statut — l'état vit dans
    *  app.current.rate_limit (session_info à l'ouverture, event
@@ -1227,6 +1248,7 @@ export class ChatView {
     if (!app.current) {
       $("chat-ctx").hidden = true;
       $("chat-rl").hidden = true;
+      $("chat-cost").hidden = true;
       $("chat-bypass").hidden = true;
       $("btn-fresh").hidden = true;
       // Accueil sans session : l'en-tête ne doit pas rester un squelette
@@ -1252,6 +1274,7 @@ export class ChatView {
     this.deps.refreshQueue();
     this.updateCtx();
     this.updateRateLimit();
+    this.updateConsumption();
     // « compacting » porte sa durée en direct — la retenue peut
     // durer jusqu'au timeout démon (3 min) sans event, sans ça la
     // session paraît morte (#412).

@@ -709,6 +709,7 @@ mod tests {
             origin: Some(COMPONENT_ORIGIN.into()),
             context_used: None,
             context_size: None,
+            consumption: None,
             last_error: Some(LastError {
                 message: "rl".into(),
                 kind: "rate_limit".into(),
