@@ -3253,3 +3253,95 @@ async fn status_null_without_result_ends_episode() {
         .collect();
     assert_eq!(statuses, ["in_progress", "completed"], "{updates:?}");
 }
+
+// ---------------------------------------------------------------------------
+// Porte de readiness MCP (#530)
+// ---------------------------------------------------------------------------
+
+fn ok_result_turn() -> Value {
+    json!([
+        {"type":"result","subtype":"success","is_error":false,"stop_reason":"end_turn",
+         "usage":{"input_tokens":1,"output_tokens":1},"total_cost_usd":0.0}
+    ])
+}
+
+/// Séquence des marqueurs dump : "mcp" = control mcp_status reçu,
+/// "user" = message user reçu. La porte MCP impose que tout mcp
+/// polling d'un prompt précède son envoi.
+fn dump_marks(dir: &std::path::Path) -> Vec<&'static str> {
+    let dump = std::fs::read_to_string(dir.join("dump.jsonl")).unwrap_or_default();
+    dump.lines()
+        .filter_map(|l| serde_json::from_str::<Value>(l).ok())
+        .filter_map(|v| {
+            if v.get("ctrl").and_then(Value::as_str) == Some("mcp_status") {
+                Some("mcp")
+            } else if v.get("recv").and_then(Value::as_str) == Some("user") {
+                Some("user")
+            } else {
+                None
+            }
+        })
+        .collect()
+}
+
+#[tokio::test]
+async fn prompt_waits_for_mcp_connectors_then_settles() {
+    // #530 : connecteur claude.ai `pending` → le prompt est retenu
+    // jusqu'au `connected` ; une fois settled, les prompts suivants
+    // ne repollent pas.
+    let pending = json!({"mcpServers":[{"name":"claude.ai Docs","status":"pending"}]});
+    let connected = json!({"mcpServers":[{"name":"claude.ai Docs","status":"connected"}]});
+    let mut scen = init_scenario(json!([ok_result_turn()]));
+    scen["default_turn"] = ok_result_turn();
+    scen["mcp_status"] = json!([pending, pending, connected]);
+    scen["_env"] = json!({"ACPD_MCP_READY_POLL_MS":"10"});
+    let (mut c, d) = start(scen).await;
+    let r = handshake(&mut c).await;
+    let sid = r["sessionId"].as_str().unwrap().to_string();
+
+    let resp = send_prompt(&mut c, &sid, "hi").await;
+    assert_eq!(resp["result"]["stopReason"], "end_turn");
+
+    // 2e prompt : settled → aucun mcp_status supplémentaire.
+    let resp = send_prompt(&mut c, &sid, "again").await;
+    assert_eq!(resp["result"]["stopReason"], "end_turn");
+
+    let marks = dump_marks(d.path());
+    let mcp = marks.iter().filter(|m| **m == "mcp").count();
+    let users = marks.iter().filter(|m| **m == "user").count();
+    assert_eq!(mcp, 3, "attendu 3 polls mcp_status, marks={marks:?}");
+    assert_eq!(users, 2, "marks={marks:?}");
+    // Tous les polls du 1er prompt ont précédé son envoi ; le 2e
+    // prompt n'a rien ajouté.
+    let last_mcp = marks.iter().rposition(|m| *m == "mcp").unwrap();
+    let first_user = marks.iter().position(|m| *m == "user").unwrap();
+    assert!(last_mcp < first_user, "marks={marks:?}");
+}
+
+#[tokio::test]
+async fn prompt_proceeds_when_mcp_never_connects() {
+    // Connecteur durablement pending : la borne timeout libère le
+    // prompt (fail-open) au lieu de le retenir indéfiniment.
+    let pending = json!({"mcpServers":[{"name":"claude.ai Docs","status":"pending"}]});
+    let mut scen = init_scenario(json!([ok_result_turn()]));
+    scen["default_turn"] = ok_result_turn();
+    scen["mcp_status"] = json!([pending]);
+    scen["_env"] = json!({
+        "ACPD_MCP_READY_POLL_MS":"10",
+        "ACPD_MCP_READY_TIMEOUT_MS":"150",
+    });
+    let (mut c, d) = start(scen).await;
+    let r = handshake(&mut c).await;
+    let sid = r["sessionId"].as_str().unwrap().to_string();
+
+    let resp = send_prompt(&mut c, &sid, "hi").await;
+    assert_eq!(resp["result"]["stopReason"], "end_turn");
+
+    let marks = dump_marks(d.path());
+    let mcp = marks.iter().filter(|m| **m == "mcp").count();
+    assert!(mcp >= 2, "la porte a pollé avant de céder: {marks:?}");
+    assert!(
+        marks.contains(&"user"),
+        "le prompt est bien passé: {marks:?}"
+    );
+}

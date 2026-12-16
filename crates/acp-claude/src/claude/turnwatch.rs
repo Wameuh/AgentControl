@@ -48,6 +48,17 @@ pub struct Timings {
     /// et exécution) est évincé au-delà — sinon un orphelin
     /// masquerait le silence à vie (#501). 1 h par défaut.
     pub tool_inflight_max: Duration,
+    /// Borne de la porte de readiness MCP avant un prompt : les
+    /// connecteurs claude.ai s'attachent en async et un tour shapé
+    /// trop tôt ne voit pas leurs outils (#530).
+    pub mcp_ready_timeout: Duration,
+    /// Intervalle de polling `mcp_status` pendant l'attente.
+    pub mcp_ready_poll: Duration,
+    /// Grâce de découverte : `mcp_status` peut répondre une liste
+    /// vide tant que le fetch claude.ai n'a pas abouti — en dessous
+    /// de cet âge depuis le spawn on continue de poller plutôt que
+    /// de déclarer prêt.
+    pub mcp_discovery_grace: Duration,
 }
 
 impl Timings {
@@ -67,6 +78,9 @@ impl Timings {
             watchdog_tick: ms("ACPD_WATCHDOG_TICK_MS", 10_000),
             stop_hook_grace: ms("ACPD_STOP_HOOK_GRACE_MS", 120_000),
             tool_inflight_max: ms("ACPD_TOOL_INFLIGHT_MAX_MS", 3_600_000),
+            mcp_ready_timeout: ms("ACPD_MCP_READY_TIMEOUT_MS", 10_000),
+            mcp_ready_poll: ms("ACPD_MCP_READY_POLL_MS", 300),
+            mcp_discovery_grace: ms("ACPD_MCP_DISCOVERY_GRACE_MS", 2_000),
         }
     }
 }

@@ -140,7 +140,19 @@ pub struct Shared {
     /// — (deadline, mark `resolved` au moment du cancel). Le watchdog
     /// tue le process si la résolution n'arrive pas sous cancel_grace.
     pub cancel_at: Mutex<Option<(Instant, u64)>>,
+    /// Porte de readiness MCP avant le premier prompt (connecteurs
+    /// claude.ai async — #530).
+    pub mcp_gate: Mutex<McpGate>,
     pub timings: Timings,
+}
+
+/// État de la porte MCP : `settled` une fois la readiness résolue
+/// (tous connectés, timeout, ou `mcp_status` indisponible) — un
+/// connecteur durablement pending ne doit pas taxer chaque prompt.
+#[derive(Debug)]
+pub struct McpGate {
+    pub settled: bool,
+    pub spawned_at: Instant,
 }
 
 impl Shared {
@@ -236,6 +248,44 @@ impl Shared {
         for tx in senders {
             let _ = tx.send(());
         }
+    }
+
+    /// Readiness MCP avant d'envoyer un prompt (#530) : les
+    /// connecteurs claude.ai (et les serveurs MCP async en général)
+    /// s'attachent en arrière-plan — un tour shapé avant leur
+    /// connexion ne voit pas leurs outils (`system/init` les annonce
+    /// `pending`, le `mcp_status` de contrôle les suit jusqu'à
+    /// `connected`). Borné par `timings.mcp_ready_timeout`, fail-open
+    /// sur erreur ou sous-type inconnu (vieux CLI) ; `settled` une
+    /// fois résolu pour ne pas taxer chaque prompt suivant d'un
+    /// connecteur durablement pending.
+    pub async fn wait_mcp_ready(&self) {
+        if self.mcp_gate.lock().unwrap().settled {
+            return;
+        }
+        let deadline = Instant::now() + self.timings.mcp_ready_timeout;
+        let mut ready = false;
+        while !ready {
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            if remaining.is_zero() {
+                tracing::info!("mcp readiness timeout — forwarding prompt anyway");
+                break;
+            }
+            let resp = timeout(remaining, self.ctrl_call(json!({"subtype": "mcp_status"}))).await;
+            ready = match resp {
+                Ok(Ok(v)) => {
+                    let age = self.mcp_gate.lock().unwrap().spawned_at.elapsed();
+                    mcp_servers_ready(&v, age, self.timings.mcp_discovery_grace)
+                }
+                // timeout ou erreur (vieux CLI sans `mcp_status`) :
+                // fail-open — comportement d'avant la porte.
+                _ => true,
+            };
+            if !ready {
+                tokio::time::sleep(self.timings.mcp_ready_poll).await;
+            }
+        }
+        self.mcp_gate.lock().unwrap().settled = true;
     }
 
     pub fn is_dead(&self) -> bool {
@@ -685,6 +735,10 @@ pub async fn spawn(
         perm_next: AtomicU64::new(1),
         last_activity: Mutex::new(Instant::now()),
         cancel_at: Mutex::new(None),
+        mcp_gate: Mutex::new(McpGate {
+            settled: false,
+            spawned_at: Instant::now(),
+        }),
         timings: Timings::from_env(),
         info: Mutex::new(Info {
             native_id: acp_id.to_string(),
@@ -1907,6 +1961,22 @@ fn fallback_context_window(model_id: &str, has_1m_beta: bool) -> u64 {
 fn context_usage(shared: &Shared, u: &Usage) -> (u64, u64) {
     let used = u.input + u.cache_read + u.cache_create;
     (used, shared.context_size())
+}
+
+/// `mcp_status` → tous les serveurs `connected` ? Liste absente ou
+/// forme inattendue → fail-open. Liste vide : pas (encore) de serveur
+/// découvert — le fetch des connecteurs claude.ai peut tarder après
+/// le spawn, donc le vide n'est accepté qu'une fois la grâce de
+/// discovery écoulée.
+fn mcp_servers_ready(resp: &Value, age: Duration, discovery_grace: Duration) -> bool {
+    let Some(list) = resp.get("mcpServers").and_then(Value::as_array) else {
+        return true;
+    };
+    if list.is_empty() {
+        return age >= discovery_grace;
+    }
+    list.iter()
+        .all(|s| s.get("status").and_then(Value::as_str) == Some("connected"))
 }
 
 /// Clé de corrélation d'un request_id JSON-RPC/contrôle : string →

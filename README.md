@@ -271,6 +271,20 @@ Prefer a browser to an app? The daemon can also **serve the same UI over
 HTTP** on the server (`bind_http` in `config.toml` — loopback + SSH
 tunnel, token-protected): zero install on the client side.
 
+### Known limitations
+
+- **Claude sessions can't create artifacts / easel docs.** The bundled
+  `acp-claude` adapter drives `claude` in print mode
+  (`-p --output-format stream-json`), which deliberately strips the
+  artifacts/easel integrations — an upstream limitation, not a bug
+  ([anthropics/claude-code#80606](https://github.com/anthropics/claude-code/issues/80606),
+  feature request
+  [#93796](https://github.com/anthropics/claude-code/issues/93796)).
+  `claude --bg` keeps them but exposes no programmatic input channel,
+  so there is no workaround yet. Ordinary claude.ai connectors (e.g.
+  Claude Docs) do work: the adapter now waits for them to finish
+  connecting before sending the first prompt.
+
 ## Security model
 
 AgentControl assumes **one trusted user per server account**.

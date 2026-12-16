@@ -534,6 +534,13 @@ async fn handle_prompt(app: &Arc<App>, params: &Value) -> Result<Value, RpcError
     if content.is_empty() {
         return Err(RpcError::invalid_params("empty prompt"));
     }
+    // Connecteurs MCP async (claude.ai) : un tour shapé avant leur
+    // connexion ne voit pas leurs outils — on retient le prompt
+    // jusqu'à readiness, borné et fail-open (#530).
+    session.shared.wait_mcp_ready().await;
+    if session.shared.is_dead() {
+        return Err(RpcError::internal("claude process not running"));
+    }
     // pending AVANT le write : un result ne peut pas arriver avant
     // le message, mais l'ordre garantit la résolution.
     // L'uuid est echo par claude sur le result qui solde ce prompt
