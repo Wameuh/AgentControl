@@ -2008,9 +2008,13 @@ fn context_usage(shared: &Shared, u: &Usage) -> (u64, u64) {
 /// fail-open. Liste vide : pas (encore) de serveur découvert — le
 /// fetch des connecteurs claude.ai peut tarder après le spawn, donc
 /// le vide n'est accepté qu'une fois la grâce de discovery écoulée.
-/// Seul `pending` bloque : les états terminaux (`failed`,
-/// `needs-auth`, `disabled`) et les statuts inconnus ne s'améliorent
-/// pas en patientant — les traiter comme prêts.
+/// Seuls les connecteurs claude.ai `pending` bloquent : ils se
+/// connectent réellement en arrière-plan, contrairement aux serveurs
+/// MCP lazy (HTTP/SSE à discovery cachée, tool-search différé) qui
+/// restent `pending` par design jusqu'au premier appel d'outil — les
+/// retenir serait une attente sans gain (#530 review). États
+/// terminaux (`failed`, `needs-auth`, `disabled`) et statuts
+/// inconnus : fail-open aussi.
 fn mcp_servers_ready(resp: &Value, age: Duration, discovery_grace: Duration) -> bool {
     let Some(list) = resp.get("mcpServers").and_then(Value::as_array) else {
         return true;
@@ -2018,9 +2022,18 @@ fn mcp_servers_ready(resp: &Value, age: Duration, discovery_grace: Duration) -> 
     if list.is_empty() {
         return age >= discovery_grace;
     }
-    !list
-        .iter()
-        .any(|s| s.get("status").and_then(Value::as_str) == Some("pending"))
+    !list.iter().any(|s| {
+        is_claudeai_connector(s) && s.get("status").and_then(Value::as_str) == Some("pending")
+    })
+}
+
+/// Entrée `mcp_status` identifiée comme connecteur claude.ai —
+/// forme observée (claude 2.1.x) : `source`/`scope: "claudeai"` et/ou
+/// `config.type: "claudeai-proxy"`.
+fn is_claudeai_connector(s: &Value) -> bool {
+    s.get("source").and_then(Value::as_str) == Some("claudeai")
+        || s.get("scope").and_then(Value::as_str) == Some("claudeai")
+        || s.pointer("/config/type").and_then(Value::as_str) == Some("claudeai-proxy")
 }
 
 /// Clé de corrélation d'un request_id JSON-RPC/contrôle : string →

@@ -3289,8 +3289,10 @@ async fn prompt_waits_for_mcp_connectors_then_settles() {
     // #530 : connecteur claude.ai `pending` → le prompt est retenu
     // jusqu'au `connected` ; une fois settled, les prompts suivants
     // ne repollent pas.
-    let pending = json!({"mcpServers":[{"name":"claude.ai Docs","status":"pending"}]});
-    let connected = json!({"mcpServers":[{"name":"claude.ai Docs","status":"connected"}]});
+    let pending =
+        json!({"mcpServers":[{"name":"claude.ai Docs","status":"pending","source":"claudeai"}]});
+    let connected =
+        json!({"mcpServers":[{"name":"claude.ai Docs","status":"connected","source":"claudeai"}]});
     let mut scen = init_scenario(json!([ok_result_turn()]));
     scen["default_turn"] = ok_result_turn();
     scen["mcp_status"] = json!([pending, pending, connected]);
@@ -3322,7 +3324,8 @@ async fn prompt_waits_for_mcp_connectors_then_settles() {
 async fn prompt_proceeds_when_mcp_never_connects() {
     // Connecteur durablement pending : la borne timeout libère le
     // prompt (fail-open) au lieu de le retenir indéfiniment.
-    let pending = json!({"mcpServers":[{"name":"claude.ai Docs","status":"pending"}]});
+    let pending =
+        json!({"mcpServers":[{"name":"claude.ai Docs","status":"pending","source":"claudeai"}]});
     let mut scen = init_scenario(json!([ok_result_turn()]));
     scen["default_turn"] = ok_result_turn();
     scen["mcp_status"] = json!([pending]);
@@ -3348,18 +3351,22 @@ async fn prompt_proceeds_when_mcp_never_connects() {
 
 #[tokio::test]
 async fn prompt_not_blocked_by_terminal_mcp_states() {
-    // #530 review : seuls les `pending` retiennent le prompt — les
-    // états terminaux (failed/needs-auth/disabled) et les connectés
-    // laissent passer immédiatement, même mélangés.
+    // #530 review : seuls les `pending` claude.ai retiennent le
+    // prompt — états terminaux (failed/needs-auth/disabled), MCP lazy
+    // pending par design et connectés laissent passer immédiatement,
+    // même mélangés.
     let pending = json!({"mcpServers":[
-        {"name":"a","status":"pending"},
+        {"name":"a","status":"pending","source":"claudeai"},
         {"name":"b","status":"connected"}]});
     let settled_mix = json!({"mcpServers":[
-        {"name":"a","status":"connected"},
+        {"name":"a","status":"connected","source":"claudeai"},
         {"name":"b","status":"connected"},
         {"name":"c","status":"failed"},
         {"name":"d","status":"needs-auth"},
-        {"name":"e","status":"disabled"}]});
+        {"name":"e","status":"disabled"},
+        // MCP lazy (HTTP/SSE à discovery cachée) : pending PAR DESIGN
+        // jusqu'au premier appel d'outil — ne doit PAS retenir (#530 r3).
+        {"name":"lazy-http","status":"pending"}]});
     let mut scen = init_scenario(json!([ok_result_turn()]));
     scen["default_turn"] = ok_result_turn();
     scen["mcp_status"] = json!([pending, settled_mix]);
@@ -3387,8 +3394,10 @@ async fn cancel_during_mcp_wait_cancels_prompt() {
     // annuler le prompt pas encore envoyé. La porte doit le retenir
     // et résoudre `cancelled` sans rien écrire à claude — et SANS
     // marquer la porte settled : le prompt suivant repollera.
-    let pending = json!({"mcpServers":[{"name":"claude.ai Docs","status":"pending"}]});
-    let connected = json!({"mcpServers":[{"name":"claude.ai Docs","status":"connected"}]});
+    let pending =
+        json!({"mcpServers":[{"name":"claude.ai Docs","status":"pending","source":"claudeai"}]});
+    let connected =
+        json!({"mcpServers":[{"name":"claude.ai Docs","status":"connected","source":"claudeai"}]});
     // ~1 s de pending à poll 10 ms : large fenêtre pour le cancel à
     // 120 ms, puis connected pour le prompt suivant.
     let mut queue: Vec<Value> = (0..100).map(|_| pending.clone()).collect();
