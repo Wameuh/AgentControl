@@ -58,23 +58,29 @@ The trust flag is `projects[<key>].hasTrustDialogAccepted` inside
 `$CLAUDE_JSON`. The `<key>` is NOT simply the cwd: inside a git repo
 the CLI keys on repo-level paths (repo root; for a linked worktree the
 docs say the main checkout root — empirically the worktree path itself
-is also accepted). Cover every candidate — write the flag under ALL of
-them:
+is also accepted). Cover every candidate — compute them in Python
+(spaces in paths break shell splitting):
 
-```bash
-# run from the SESSION cwd
-KEYS="$(pwd)"
-if git rev-parse --show-toplevel >/dev/null 2>&1; then
-  TOP="$(git rev-parse --show-toplevel)"
-  KEYS="$KEYS $TOP"
-  # main checkout root — for a linked worktree this differs from TOP
-  COMMON="$(git -C "$TOP" rev-parse --path-format=absolute --git-common-dir)"
-  KEYS="$KEYS $(dirname "$COMMON")"
-fi
-KEYS="$(printf '%s\n' $KEYS | sort -u)"   # dedupe
+```python
+import os, subprocess
+keys = [os.getcwd()]
+try:
+    top = subprocess.run(
+        ['git', 'rev-parse', '--show-toplevel'],
+        capture_output=True, text=True, check=True).stdout.strip()
+    keys.append(top)
+    common = subprocess.run(
+        ['git', '-C', top, 'rev-parse',
+         '--path-format=absolute', '--git-common-dir'],
+        capture_output=True, text=True, check=True).stdout.strip()
+    keys.append(os.path.dirname(common))   # main checkout root
+except subprocess.CalledProcessError:
+    pass                                    # not a repo → cwd only
+print('\n'.join(dict.fromkeys(keys)))
 ```
 
-For a non-repo cwd, `KEYS` is just the cwd itself.
+Run it from the SESSION cwd. For a non-repo cwd the list is just the
+cwd itself.
 
 ### 2. Consent — ASK THE USER FIRST
 
@@ -96,15 +102,19 @@ Before writing anything you MUST:
         os.path.expanduser('~/.claude.json')
    try:
        d = json.load(open(cj))
-   except (OSError, json.JSONDecodeError):
-       d = {}                      # absent/corrupt → treat as untrusted
+   except FileNotFoundError:
+       d = {}                      # absent → nothing trusted yet
+   except (OSError, json.JSONDecodeError) as e:
+       sys.exit(f'refusing to touch unreadable/corrupt {cj}: {e} — '
+                'repair or restore a backup first')
    projs = d.get('projects', {})
    for k in sys.argv[1:]:
        print(k, projs.get(k, {}).get('hasTrustDialogAccepted'))
    ```
 
-   Run it with each candidate key. All `True` → skip to step 3.
-   Anything else → untrusted, apply the consent flow.
+   Run it with each candidate key (one per line, spaces preserved).
+   All `True` → skip to step 3. Anything else → untrusted, apply the
+   consent flow. A corrupt file is a STOP, not an overwrite case.
 
 2. If untrusted, **ask the user explicitly**: name the directory(s),
    say that `claude --bg` needs them marked trusted (same consent as
@@ -124,8 +134,11 @@ cj = os.path.join(cj, '.claude.json') if cj else \
      os.path.expanduser('~/.claude.json')
 try:
     d = json.load(open(cj))
-except (OSError, json.JSONDecodeError):
-    d = {}
+except FileNotFoundError:
+    d = {}                          # absent → fresh init is fine
+except (OSError, json.JSONDecodeError) as e:
+    sys.exit(f'refusing to overwrite {cj}: unreadable/corrupt ({e}) — '
+             'restore a backup or repair it first')
 projs = d.setdefault('projects', {})
 for k in sys.argv[1:]:
     projs.setdefault(k, {})['hasTrustDialogAccepted'] = True
@@ -150,10 +163,10 @@ The background session starts with **zero** of this conversation's
 context. Put EVERYTHING it needs in the prompt:
 
 - the full task description, audience, tone, content to include
-- absolute paths to any input files it may read (granted via
-  `--add-dir` below)
 - the expected deliverable: "publish a Claude artifact and reply with
   its URL"
+- input files are COPIED into the scratch dir beforehand (step 4) —
+  reference those scratch paths in the prompt
 - repo-safety rules, verbatim or close: "Your working directory is a
   scratch dir. Write any source files ONLY there. Do NOT create,
   modify, commit, or push anything in any repository — the session
@@ -176,17 +189,26 @@ to preserve them (commit/push), and uncommitted leftovers make
 
 ```bash
 SCRATCH="$(mktemp -d -t ac-artifacts-XXXX)"
-cd "$SCRATCH" && claude --bg --disable-slash-commands \
-    "<self-contained prompt>" --add-dir "<session cwd>"
+# copy the inputs the artifact needs INTO the scratch dir:
+cp -r <needed files/dirs> "$SCRATCH/inputs/"   # adjust as needed
+(cd "$SCRATCH" && claude --bg --disable-slash-commands \
+    "<self-contained prompt>")
 ```
 
 - The scratch dir is empty and created by you — still mark it trusted
   (step 2, add `"$SCRATCH"` to the keys) so `--bg` accepts it as cwd.
   Mention it in the consent request.
-- `--add-dir <session cwd>` grants read access to session files; the
-  session cwd must be trusted (step 2 covers it). **Order matters**:
-  `--add-dir` is variadic and swallows trailing args — put the prompt
-  BEFORE it (verified on 2.1.348).
+- **Inputs go IN, not via `--add-dir`**: `--add-dir` grants READ *AND
+  WRITE* access to the whole session cwd — outside the scratch dir it
+  is not worktree-isolated, and the "read-only" instruction is only a
+  model-level hint, not enforcement. Copying the few needed inputs
+  into `$SCRATCH` keeps the bg session fully contained. Only fall back
+  to `--add-dir <session cwd>` (prompt BEFORE the flag — it is
+  variadic and swallows trailing args) when inputs are too large or
+  too numerous to copy, and say so explicitly in the prompt AND to the
+  user: it widens the bg session's write reach to the whole cwd.
+- The `(cd …)` subshell keeps YOUR shell out of the scratch dir, which
+  step 7 deletes.
 - `--disable-slash-commands` strips skills/commands from the bg
   session — including a provisioned copy of THIS skill — so it cannot
   recursively delegate. MCP tools (claude-artifacts) and built-ins are
