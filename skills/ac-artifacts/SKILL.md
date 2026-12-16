@@ -33,12 +33,16 @@ native artifact/easel tools directly.
 
 Two different locations, do not confuse them:
 
-- **trust file**: inside the config base dir —
-  `${CLAUDE_CONFIG_DIR:-$HOME}/.claude.json`, BUT if a sibling
-  `.config.json` exists it takes PRECEDENCE (verified on 2.1.348: a
-  `.config.json` with `hasTrustDialogAccepted:false` overrides a
-  `.claude.json` with `true` — writing only `.claude.json` would leave
-  `--bg` refused). The helper below resolves this for you.
+- **trust file**: TWO candidates, resolved in this order (verified on
+  2.1.348 in both directions):
+  1. **legacy**: `<config dir>/.config.json` where the config dir is
+     `${CLAUDE_CONFIG_DIR:-$HOME/.claude}` — i.e. `~/.claude/.config.json`
+     by default. When present it takes PRECEDENCE over the modern file
+     (a `false` there beats a `true` in `.claude.json` — writing only
+     `.claude.json` would leave `--bg` refused).
+  2. **modern**: `${CLAUDE_CONFIG_DIR:-$HOME}/.claude.json` — note the
+     base differs: `$CLAUDE_CONFIG_DIR` itself when set, else `$HOME`
+     (NOT `~/.claude`).
 - **transcripts dir**: `${CLAUDE_CONFIG_DIR:-$HOME/.claude}` —
   projects live under `<dir>/projects/`.
 
@@ -55,31 +59,35 @@ would let one invocation clobber another's scratch:
 
 ```bash
 SID="${AGENTCONTROL_SESSION:-ac-manual}"   # always set inside AC sessions
-STATE="/tmp/ac-artifacts-state-$SID"
 # absolute template: ignores $TMPDIR; canonicalize with pwd -P because
 # /tmp may be a symlink (macOS /tmp -> /private/tmp) and the trust key
 # must match the physical cwd Claude sees:
 SCRATCH_RAW="$(mktemp -d /tmp/ac-artifacts-XXXXXX)"
 SCRATCH="$(cd "$SCRATCH_RAW" && pwd -P)"
+# state file is PER-INVOCATION (suffix = scratch basename): two parallel
+# artifact requests in the same session must not clobber each other
+STATE="/tmp/ac-artifacts-state-$SID-$(basename "$SCRATCH")"
 printf '%s' "$SCRATCH" > "$STATE"
+touch "$SCRATCH/.ac-artifacts-run"   # sentinel: proves later that $SCRATCH is ours
 mkdir -p "$SCRATCH/inputs"
 # copy the input files the artifact needs INTO the scratch dir:
 cp -r <needed files/dirs> "$SCRATCH/inputs/"
 ```
 
-Every later step starts with `STATE="/tmp/ac-artifacts-state-
-${AGENTCONTROL_SESSION:-ac-manual}"` then `SCRATCH="$(cat "$STATE")"`
-— and MUST validate before trusting it:
+Every later step rediscovers the NEWEST state file for this session
+(`ls -t … | head -1`) then validates the sentinel before trusting it:
 
 ```bash
-case "$SCRATCH" in
-  */ac-artifacts-*) [ -d "$SCRATCH" ] || { echo "bad scratch: $SCRATCH"; exit 1; } ;;
-  *) echo "state file does not point at an ac-artifacts scratch"; exit 1 ;;
-esac
+SID="${AGENTCONTROL_SESSION:-ac-manual}"
+STATE="$(ls -t /tmp/ac-artifacts-state-$SID-* 2>/dev/null | head -1)"
+SCRATCH="$(cat "$STATE" 2>/dev/null)"
+[ -n "$SCRATCH" ] && [ -f "$SCRATCH/.ac-artifacts-run" ] \
+  || { echo "no valid ac-artifacts scratch state"; exit 1; }
 ```
 
-(`*/ac-artifacts-*`, not `/tmp/…` — the canonical path may live under
-`/private/tmp` or another TMPDIR root.) Outside AgentControl
+The sentinel check — not the directory name — is what proves `$SCRATCH`
+is a dir this skill created: it survives any TMPDIR/canonicalization
+surprise and cannot match an unrelated `/tmp/ac-artifacts-*` leftover. Outside AgentControl
 `$AGENTCONTROL_SESSION` is unset — export a fixed
 `AGENTCONTROL_SESSION=<run-id>` yourself first or the state file name
 will drift between tool calls. NEVER re-run `mktemp`: a second scratch
@@ -134,16 +142,22 @@ state, MCP servers, preferences. Before writing you MUST:
    ```python
 #!/usr/bin/env python3
 # ac_trust.py check|write — trust keys on stdin, one per line.
-import json, os, sys, tempfile, time, shutil, fcntl
+import json, os, sys, tempfile, time, shutil
 
 mode = sys.argv[1]
 keys = [k for k in sys.stdin.read().splitlines() if k]
-base = os.environ.get('CLAUDE_CONFIG_DIR') or os.path.expanduser('~')
-# .config.json takes precedence over .claude.json when present
-# (verified on CLI 2.1.348 — a FALSE there beats a TRUE here).
-cands = [os.path.join(base, '.config.json'),
-         os.path.join(base, '.claude.json')]
-cj = next((c for c in cands if os.path.exists(c)), cands[1])
+
+# Config layout (verified on CLI 2.1.348, both directions):
+#   config dir  = $CLAUDE_CONFIG_DIR or ~/.claude
+#   legacy file = <config dir>/.config.json      (PRIME quand present)
+#   modern file = ($CLAUDE_CONFIG_DIR or ~)/.claude.json
+cd_env = os.environ.get('CLAUDE_CONFIG_DIR')
+config_dir = cd_env or os.path.expanduser('~/.claude')
+modern_dir = cd_env or os.path.expanduser('~')
+legacy = os.path.join(config_dir, '.config.json')
+modern = os.path.join(modern_dir, '.claude.json')
+cj = legacy if os.path.exists(legacy) else modern
+lockdir = cj + '.lock'   # proper-lockfile: <file>.lock is a DIRECTORY
 
 def load():
     try:
@@ -160,21 +174,23 @@ if mode == 'check':
         print(repr(k), projs.get(k, {}).get('hasTrustDialogAccepted'))
     sys.exit(0)
 
-# write mode: sibling .lock file, same convention the CLI's own
-# saveConfigWithLock uses; re-read+merge INSIDE the lock so a
-# concurrent claude write is never clobbered by a stale copy.
+# write: mkdir-based lock — the SAME protocol the CLI uses
+# (proper-lockfile creates <file>.lock as a directory and rmdir's it).
+# NEVER leave a regular file at <file>.lock: the CLI's mkdir would fail
+# forever and every later config write would break.
 os.makedirs(os.path.dirname(cj), exist_ok=True)
-lf = open(cj + '.lock', 'a+')
 deadline = time.time() + 10
 while True:
     try:
-        fcntl.flock(lf, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        os.mkdir(lockdir)
         break
-    except BlockingIOError:
+    except FileExistsError:
         if time.time() > deadline:
-            sys.exit(f'stop: {cj}.lock held by another claude '
-                     'process — retry in a moment')
+            sys.exit(f'stop: {lockdir} held — another claude process '
+                     'is writing config; retry in a moment')
         time.sleep(0.5)
+    except OSError as e:
+        sys.exit(f'stop: cannot create {lockdir}: {e}')
 try:
     d = load()                      # fresh read under the lock
     projs = d.setdefault('projects', {})
@@ -187,8 +203,10 @@ try:
         json.dump(d, f)
     os.replace(tmp, cj)
 finally:
-    fcntl.flock(lf, fcntl.LOCK_UN)
-    lf.close()
+    try:
+        os.rmdir(lockdir)
+    except OSError as e:
+        print(f'warn: could not remove {lockdir}: {e}', file=sys.stderr)
 print(f'trusted {len(keys)} key(s) in {cj}')
    ```
 
@@ -198,8 +216,9 @@ print(f'trusted {len(keys)} key(s) in {cj}')
    it also surfaces a corrupt config file, which is a STOP):
 
    ```bash
-   STATE="/tmp/ac-artifacts-state-${AGENTCONTROL_SESSION:-ac-manual}"
-   SCRATCH="$(cat "$STATE")"
+   SID="${AGENTCONTROL_SESSION:-ac-manual}"
+   STATE="$(ls -t /tmp/ac-artifacts-state-$SID-* 2>/dev/null | head -1)"
+   SCRATCH="$(cat "$STATE" 2>/dev/null)"
    printf '%s\n' "$SCRATCH" | python3 "$SCRATCH/ac_trust.py" check
    ```
 
@@ -218,18 +237,20 @@ print(f'trusted {len(keys)} key(s) in {cj}')
 4. With consent, write — keys on stdin, one per line:
 
    ```bash
-   STATE="/tmp/ac-artifacts-state-${AGENTCONTROL_SESSION:-ac-manual}"
-   SCRATCH="$(cat "$STATE")"
+   SID="${AGENTCONTROL_SESSION:-ac-manual}"
+   STATE="$(ls -t /tmp/ac-artifacts-state-$SID-* 2>/dev/null | head -1)"
+   SCRATCH="$(cat "$STATE" 2>/dev/null)"
    printf '%s\n' "$SCRATCH" | python3 "$SCRATCH/ac_trust.py" write
    ```
 
-- The lock + re-read-under-lock + tmp/rename + `.ac-artifacts-bak`
-  backup is best-effort cooperation with the CLI's own
-  `saveConfigWithLock`: it eliminates the stale-read clobber for
-  well-behaved writers, but the CLI's internal "storage interface"
-  lock is not a public protocol — hence the explicit consent wording
-  above and the post-write verification (the `--bg` retry in step 5
-  proves the flag landed).
+- The `mkdir`/`rmdir` lock dir is the same mechanism the CLI's
+  `saveConfigWithLock` uses (proper-lockfile): mutual exclusion works
+  both ways and no stray regular file is ever left at `<config>.lock`.
+  Re-read-under-lock + tmp/rename + `.ac-artifacts-bak` backup remain
+  best-effort — the internal lock is not a public protocol, hence the
+  explicit consent wording above and the post-write verification (the
+  `--bg` retry in step 5 proves the flag landed). If the lock dir
+  cannot be created or is held >10 s, the write aborts — report it.
 - The trust entry for `$SCRATCH` is **persistent**: after cleanup it
   points at a deleted directory — harmless dead weight. Optional
   removal: delete `projects["$SCRATCH"]` with the same locked pattern
@@ -262,9 +283,10 @@ breaks easily.
 ### 5. Launch
 
 ```bash
-STATE="/tmp/ac-artifacts-state-${AGENTCONTROL_SESSION:-ac-manual}"
-SCRATCH="$(cat "$STATE")"
-# validate before use (see step 1): must match */ac-artifacts-* and exist
+SID="${AGENTCONTROL_SESSION:-ac-manual}"
+STATE="$(ls -t /tmp/ac-artifacts-state-$SID-* 2>/dev/null | head -1)"
+SCRATCH="$(cat "$STATE" 2>/dev/null)"
+[ -f "$SCRATCH/.ac-artifacts-run" ] || { echo "scratch state invalid"; exit 1; }
 (cd "$SCRATCH" && claude --bg --disable-slash-commands \
     --settings '{"env":{"CLAUDE_CODE_ARTIFACT_AUTO_OPEN":"0"}}' \
     "<self-contained prompt>")
@@ -286,7 +308,10 @@ SCRATCH="$(cat "$STATE")"
   step-3 write (with consent) and retry **once**.
 - Optional flags pass through when needed: `--permission-mode`,
   `--model`. Prefer the narrowest grant — a bg session cannot answer
-  permission prompts. Ask the user before `bypassPermissions`.
+  permission prompts. Ask the user before `bypassPermissions`. If the
+  account runs Manual permission mode, the bg's first
+  Write/publish call may stall waiting for input — say so upfront or
+  pass `--permission-mode acceptEdits`/`auto` with consent.
 
 **`--add-dir` fallback** (inputs too large to copy): it grants READ
 *AND* WRITE on the target — NOT read-only — and the target must be
@@ -302,12 +327,15 @@ session cwd.
 ### 6. Poll with a bounded timeout
 
 ```bash
-claude agents --json --all
+# --cwd filters to sessions started under the scratch dir (its
+# canonical path — the bg was launched there):
+claude agents --json --all --cwd "$SCRATCH"
 ```
 
 `--all` is REQUIRED: finished background sessions reach a terminal
-`state` and disappear from the default listing. Match by short `id`
-(exact match — ids can prefix-collide).
+`state` and disappear from the default listing. `--cwd` narrows the
+listing to YOUR scratch dir so parallel runs don't cross-match. Match
+by short `id` (exact match — ids can prefix-collide).
 
 Verified on Claude Code **2.1.348** — research-preview surface, flags
 and states evolve fast. If `agents --json --all` errors or the fields
@@ -367,16 +395,17 @@ summary.
 ### 8. Cleanup — ALWAYS, even on failure
 
 ```bash
-STATE="/tmp/ac-artifacts-state-${AGENTCONTROL_SESSION:-ac-manual}"
+SID="${AGENTCONTROL_SESSION:-ac-manual}"
+STATE="$(ls -t /tmp/ac-artifacts-state-$SID-* 2>/dev/null | head -1)"
 SCRATCH="$(cat "$STATE" 2>/dev/null)"
 # bg cleanup is UNCONDITIONAL — it must run even if the scratch state
 # is gone or invalid:
 claude stop <id>          # only if still listed active — ignore errors
 claude rm <id>            # always attempt; the transcript survives
-# scratch removal is the ONLY part gated on validation:
-case "$SCRATCH" in
-  */ac-artifacts-*) [ -d "$SCRATCH" ] && rm -rf "$SCRATCH" ;;
-esac
+# scratch removal is gated on the sentinel — proof the dir is ours:
+if [ -n "$SCRATCH" ] && [ -f "$SCRATCH/.ac-artifacts-run" ]; then
+  rm -rf "$SCRATCH"
+fi
 rm -f "$STATE"
 ```
 
