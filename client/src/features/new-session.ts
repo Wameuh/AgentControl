@@ -10,7 +10,7 @@ import { app } from "../core/state";
 import type { AgentCaps, AgentOpt, SessionMeta } from "../core/types";
 import { t } from "../i18n";
 import { confirmBypass, isBypassMode } from "./bypass";
-import { listAgentOpts } from "./agentlist";
+import { installCandidate, listAgentOpts, unavailableText } from "./agentlist";
 import { costFor, ensureCosts } from "./modelcosts";
 import { catalogFor, ensureCatalog } from "./modelcatalog";
 import { groupModelOpts, modelLabel, splitModel } from "./modelbar";
@@ -259,22 +259,75 @@ export class NewSessionDialog {
       o.value = a.id;
       o.textContent = a.name + (a.available === false ? ` (${t("agent_missing")})` : "");
       o.disabled = a.available === false;
-      // Pourquoi indisponible : binaires recherchés + hint d'install,
-      // en tooltip de l'option grisée.
+      // Pourquoi indisponible : raison + outils détectés + commande
+      // d'install + binaires recherchés + hint, en tooltip de
+      // l'option grisée.
       if (a.available === false && a.unavailable) {
-        const u = a.unavailable;
-        o.title = [
-          u.searched?.length ? `${t("agent_searched")}: ${u.searched.join(", ")}` : "",
-          u.hint ?? "",
-        ]
-          .filter(Boolean)
-          .join(" — ");
+        const txt = unavailableText(a);
+        if (txt) o.title = txt;
       }
       sel.appendChild(o);
     }
     if (!agents.length) this.agentPlaceholder(t("agents_failed"));
     if (keep && [...sel.options].some((o) => o.value === keep)) sel.value = keep;
     this.applyAgentCaps();
+    this.renderMissingAgents();
+  }
+
+  /** Agents indisponibles mais installables en un clic (#528) :
+   *  listés SOUS le select (une option désactivée n'est pas
+   *  sélectionnable — le bouton « installer » serait inaccessible
+   *  sinon). Le clic appelle install_agent_adapter côté démon puis
+   *  recharge la liste : le rescan PATH rend le profil available
+   *  sans restart. */
+  private installing = new Set<string>();
+
+  private renderMissingAgents() {
+    const box = $("f-agent-missing") as HTMLElement;
+    box.innerHTML = "";
+    const missing = this.agents.filter(installCandidate);
+    box.hidden = missing.length === 0;
+    for (const a of missing) {
+      const chip = document.createElement("div");
+      chip.className = "f-missing-agent";
+      const why = unavailableText(a);
+      const label = document.createElement("span");
+      label.className = "f-missing-why";
+      label.textContent = `${a.name} — ${why}`;
+      if (why) label.title = why;
+      const btn = document.createElement("button");
+      btn.type = "button";
+      btn.className = "f-install";
+      btn.textContent = this.installing.has(a.id)
+        ? t("agent_installing")
+        : t("agent_install");
+      btn.disabled = this.installing.has(a.id);
+      btn.onclick = () => void this.installAgent(a.id);
+      chip.append(label, btn);
+      box.appendChild(chip);
+    }
+  }
+
+  /** install_agent_adapter (npm i -g déclaré par le registre, #277)
+   *  puis rechargement de la liste — l'install peut dépasser le
+   *  timeout RPC 60 s (gros paquet) : on recharge QUAND MÊME après
+   *  une erreur, le binaire a pu atterrir entre-temps. */
+  private async installAgent(agent: string) {
+    if (this.installing.has(agent)) return;
+    this.installing.add(agent);
+    this.renderMissingAgents();
+    dlgErr("f-err", null);
+    const conn = ($("f-conn") as HTMLSelectElement).value || undefined;
+    try {
+      await call("install_agent_adapter", {
+        agent,
+        ...(conn ? { conn } : {}),
+      });
+    } catch (e) {
+      dlgErr("f-err", String(e));
+    }
+    this.installing.delete(agent);
+    this.loadAgents(($("f-conn") as HTMLSelectElement).value);
   }
 
   /** Remplit le select agent : cache de la connexion d'abord
@@ -287,7 +340,15 @@ export class NewSessionDialog {
     spin.hidden = false;
     const cached = this.agentsCache.get(conn);
     if (cached) this.renderAgents(cached, keep);
-    else this.agentPlaceholder(t("agents_loading"));
+    else {
+      this.agentPlaceholder(t("agents_loading"));
+      // Chips « installer » de la connexion PRÉCÉDENTE : masquées tant
+      // que la liste de CETTE connexion n'est pas connue — un clic
+      // ne doit jamais viser le mauvais démon (review #592).
+      const box = $("f-agent-missing") as HTMLElement;
+      box.innerHTML = "";
+      box.hidden = true;
+    }
     const settle = () => {
       if (req === this.agentsReq) spin.hidden = true;
     };

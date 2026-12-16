@@ -9,6 +9,9 @@ pub(crate) mod agents_auto;
 /// Profils agents éditables à chaud (composant interne `agents` —
 /// params → `[agents.*]` de config.toml, hot-reload du profil).
 pub(crate) mod agents_cfg;
+/// Diagnostic « pourquoi indisponible » (`agents_doctor` — dossiers
+/// fouillés, binaires résolus, raison, install — item #528).
+mod agents_doctor;
 /// Provisioning à la demande des adaptateurs du registre
 /// (`install_agent_adapter` — npm i -g côté démon, #277).
 mod agents_install;
@@ -453,6 +456,12 @@ pub struct Daemon {
     /// des profils — évite de re-parser le fichier à chaque
     /// list_agents/daemon_status.
     agents_cfg_stamp: std::sync::Mutex<Option<(std::time::SystemTime, u64)>>,
+    /// Dernier état `available` connu par profil — les transitions
+    /// sont journalisées par `reload_agent_profiles` (item #528) :
+    /// un binaire qui apparaît/disparaît du PATH change le verdict
+    /// sans toucher aux profils, et la trace rend le « non installé »
+    /// auto-explicable dans daemon.log.
+    agent_avail: std::sync::Mutex<HashMap<String, bool>>,
     pub retention: RetentionCfg,
     pub a2a: A2aCfg,
     /// Horodatage des envois agent→agent par paire (from,to) — rate-limit.
@@ -638,6 +647,7 @@ impl Daemon {
             sessions: RwLock::new(HashMap::new()),
             agents: Arc::clone(&agents),
             agents_cfg_stamp: std::sync::Mutex::new(None),
+            agent_avail: std::sync::Mutex::new(HashMap::new()),
             retention,
             components: Components::open(
                 &root,
@@ -1186,6 +1196,7 @@ impl Daemon {
             } => self.h_model_costs(agent, offset, limit, proto).await,
             ReqKind::RefreshAgentCaps { agent } => self.h_refresh_agent_caps(agent).await,
             ReqKind::InstallAgentAdapter { agent } => self.h_install_agent_adapter(agent).await,
+            ReqKind::AgentsDoctor { agent } => self.h_agents_doctor(agent).await,
             ReqKind::ModelCatalog {
                 agent,
                 offset,

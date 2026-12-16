@@ -282,11 +282,24 @@ export type AgentOpt = {
   /** Présent quand available === false : pourquoi indisponible —
    *  argv[0] recherchés + hint d'install. `installable` = le registre
    *  connaît une commande d'installation (install_agent_adapter, #277)
-   *  → le client propose le bouton « installer ». */
+   *  → le client propose le bouton « installer ». `reason` (#528) :
+   *  "cli_missing" (le CLI/outil est absent) | "adapter_missing" (CLI
+   *  trouvé, adaptateur ACP absent — `detected` liste les outils
+   *  repérés, `install_cmd` la commande exacte) | "command_missing"
+   *  (hors registre / spec sans detect). */
   unavailable?: {
     searched?: string[];
+    reason?: string;
+    detected?: string[];
     hint?: string;
     installable?: boolean;
+    /** Vrai quand l'install registre répare CE profil (commande
+     *  canonique du spec parmi les siennes) — distinct d'`installable`
+     *  qui ne dit que « le registre sait installer cet id ». Le
+     *  client ne propose « installer » que sur install_fixes ;
+     *  absent = vieux démon → repli sur installable. */
+    install_fixes?: boolean;
+    install_cmd?: string | null;
   } | null;
   /** Modèles sélectionnables hors annonce ACP du profil
    *  ([agents.<id>.extra_models] / registre auto — ex. opus de

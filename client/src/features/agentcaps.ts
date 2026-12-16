@@ -14,7 +14,7 @@ import { connLabel } from "../core/conn";
 import { call } from "../core/rpc";
 import { t } from "../i18n";
 import type { AgentCaps, AgentOpt, ConfigOption, ConfigOpt } from "../core/types";
-import { listAgentOpts } from "./agentlist";
+import { installCandidate, listAgentOpts, unavailableText } from "./agentlist";
 
 /** Modèles fusionnés pour l'affichage : annonce ACP (caps.models)
  *  + extras du profil non déjà présents. */
@@ -132,8 +132,7 @@ export class AgentCapsDialog {
       const card = document.createElement("section");
       card.className = "ac-card";
       const badges: string[] = [];
-      const installable =
-        a.available === false && a.unavailable?.installable === true;
+      const installable = installCandidate(a);
       if (a.available === false)
         badges.push(`<span class="badge warn">${esc(t("agent_missing"))}</span>`);
       if (a.via) badges.push(`<span class="badge">${esc(a.via)}</span>`);
@@ -176,6 +175,7 @@ export class AgentCapsDialog {
           </button>
         </header>
         <div class="ac-meta">${esc(t("caps_updated"))}: ${fmtUpdated(caps?.updated_at)}</div>
+        ${a.available === false && a.unavailable ? `<div class="ac-meta ac-why">${esc(unavailableText(a))}</div>` : ""}
         <div class="ac-grid">
           <div><h5>${esc(t("caps_modes"))}</h5><ul>${fmtOpts(caps?.modes, caps?.current_mode)}</ul></div>
           <div><h5>${esc(t("caps_models"))}${caps?.current_model ? ` <span class="ac-cur">${esc(t("caps_current"))}: ${esc(caps.current_model)}</span>` : ""}</h5>
@@ -190,14 +190,8 @@ export class AgentCapsDialog {
       const ibtn = card.querySelector<HTMLButtonElement>(".ac-install");
       if (ibtn)
         ibtn.onclick = () => {
-          ibtn.title = [
-            a.unavailable?.searched?.length
-              ? `${t("agent_searched")}: ${a.unavailable.searched.join(", ")}`
-              : "",
-            a.unavailable?.hint ?? "",
-          ]
-            .filter(Boolean)
-            .join(" — ");
+          const txt = unavailableText(a);
+          if (txt) ibtn.title = txt;
           void this.install(a.id);
         };
       list.appendChild(card);

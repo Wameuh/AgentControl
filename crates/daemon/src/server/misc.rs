@@ -82,6 +82,10 @@ impl Daemon {
             // « installer » du dialogue nouvelle session —
             // agents_install.rs, #277).
             "agent_install": true,
+            // Idem pour ReqKind::AgentsDoctor (diagnostic « pourquoi
+            // indisponible » — agents_doctor.rs, #528 ; `acctl agents
+            // doctor`).
+            "agents_doctor": true,
             // Idem pour ReqKind::ModelCatalog (variantes modèle
             // hors annonce ACP — catalogue.rs, clés
             // catalogue_cmd/model_override_cmd des profils).
@@ -623,7 +627,7 @@ fn bound_agent_caps(mut resp: Value) -> Value {
 
 /// `argv[0]` des commandes candidates d'un profil, dans l'ordre
 /// d'essai — liste vide si une commande est sans argv.
-fn searched_commands(p: &AgentProfile) -> Vec<String> {
+pub(crate) fn searched_commands(p: &AgentProfile) -> Vec<String> {
     p.commands
         .iter()
         .filter_map(|c| c.first().cloned())
@@ -657,10 +661,27 @@ fn effective_command_if(commands: &[Vec<String>], resolves: impl Fn(&str) -> boo
 }
 
 /// Diagnostic « pourquoi indisponible » de list_agents : les argv[0]
-/// recherchés et un hint d'install quand l'id est un adaptateur connu
-/// (registre agents_auto) — sinon un hint générique PATH.
+/// recherchés, la raison structurée (`cli_missing` /
+/// `adapter_missing` / `command_missing` — item #528 : « codex CLI
+/// trouvé mais adaptateur ACP absent » n'est plus un « non installé »
+/// sec), les binaires `detect` du registre qui ont résolu, la commande
+/// d'installation exacte quand le registre en connaît une, et un hint
+/// d'install (registre d'abord, PATH générique sinon).
 fn unavailable_info(id: &str, p: &AgentProfile) -> Value {
+    unavailable_info_if(id, p, &command_available)
+}
+
+/// `unavailable_info` avec prédicat injectable (tests) — partagé avec
+/// `agents doctor` (agents_doctor.rs) qui passe des résolutions live.
+pub(crate) fn unavailable_info_if(
+    id: &str,
+    p: &AgentProfile,
+    resolves: &dyn Fn(&str) -> bool,
+) -> Value {
     let searched: Vec<String> = searched_commands(p);
+    let reason = crate::server::agents_auto::unavailable_reason(id, p, resolves);
+    let detected = crate::server::agents_auto::detected_tools(id, resolves);
+    let install_cmds = crate::server::agents_auto::install_cmds_for(id);
     let hint = crate::server::agents_auto::install_hint_for(id)
         .map(str::to_string)
         .unwrap_or_else(|| {
@@ -670,11 +691,24 @@ fn unavailable_info(id: &str, p: &AgentProfile) -> Value {
         });
     json!({
         "searched": searched,
+        "reason": reason,
+        // Outils « detect » du registre résolus (ex. ["codex"]) —
+        // présent quand reason == "adapter_missing" : le CLI est là,
+        // c'est l'adaptateur ACP qui manque.
+        "detected": detected,
         "hint": hint,
         // Vrai quand le registre connaît une commande d'installation
         // pour cet id → le client propose le bouton « installer »
         // (install_agent_adapter, #277). Additif : absent = false.
-        "installable": crate::server::agents_auto::install_cmds_for(id).is_some(),
+        "installable": install_cmds.is_some(),
+        // Vrai quand l'install registre répare CE profil (commande
+        // canonique du spec parmi les siennes — #528 review) : le
+        // client ne propose « installer » que là, pas pour une
+        // commande custom cassée que npm i -g ne répare pas.
+        "install_fixes": crate::server::agents_auto::install_fixes(id, p),
+        // Commande d'installation exacte (première candidate) —
+        // « npm i -g @agentclientprotocol/codex-acp ». Additif.
+        "install_cmd": crate::server::agents_auto::install_cmd_for(id),
     })
 }
 
@@ -683,6 +717,21 @@ fn unavailable_info(id: &str, p: &AgentProfile) -> Value {
 /// Réutilisé par la détection « installed » du catalogue composants.
 pub(crate) fn command_available(cmd: &str) -> bool {
     command_path(cmd).is_some()
+}
+
+/// `command_path` SANS le cache TTL — diagnostic `agents doctor`
+/// (item #528) : la vérité du moment de l'appel, pas l'instantané
+/// 10 s. Réservé aux sondes explicites (un scan PATH par binaire —
+/// trop coûteux pour list_agents/daemon_status).
+pub(crate) fn command_path_live(cmd: &str) -> Option<std::path::PathBuf> {
+    command_path_in(cmd, &search_dirs())
+}
+
+/// Dossiers fouillés par `command_path`, dans l'ordre — exposés par
+/// `agents doctor` pour montrer exactement où le démon cherche
+/// (cas « installé ailleurs que les dossiers usuels »).
+pub(crate) fn command_search_dirs() -> Vec<PathBuf> {
+    search_dirs()
 }
 
 /// TTL du cache de `command_path` : chaque `list_agents` (et chaque
@@ -735,6 +784,17 @@ pub(crate) fn command_path(cmd: &str) -> Option<std::path::PathBuf> {
             (std::time::Instant::now(), resolved.clone()),
         );
     resolved
+}
+
+/// Vide le cache `command_path` — après une install d'adaptateur
+/// réussie et avant `agents doctor` : la prochaine sonde re-scanne
+/// le PATH live au lieu de servir un miss vieux de <10 s (un
+/// `npm i -g` vient d'atterrir — review #592).
+pub(crate) fn command_path_flush() {
+    cmd_path_cache()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .clear();
 }
 
 /// Dossiers fouillés par `command_path`, dans l'ordre : `agent_path_dirs()`
@@ -926,5 +986,113 @@ mod tests {
         let found = command_path_in("./ac-rel-agent-xyz", std::slice::from_ref(&dir));
         let _ = std::fs::remove_dir_all(&dir);
         assert!(found.is_none());
+    }
+
+    /// #528 : `unavailable` distingue « CLI absent » de « CLI trouvé,
+    /// adaptateur ACP manquant » — le cas codex (detect=["codex"],
+    /// commands=["codex-acp"]) avec la commande d'install exacte.
+    #[test]
+    fn unavailable_info_distingue_cli_et_adaptateur() {
+        let p = crate::server::AgentProfile {
+            name: "Codex CLI".into(),
+            commands: vec![vec!["codex-acp".into()]],
+            via: crate::server::AgentVia::Auto,
+            env: HashMap::new(),
+            compact: Default::default(),
+            max_instances: super::DEFAULT_MAX_INSTANCES,
+            catalogue_cmd: None,
+            model_override_cmd: None,
+            extra_models: vec![],
+            advisor_models: vec![],
+            provision_skills: true,
+        };
+        // codex présent, codex-acp absent → adapter_missing + detected
+        // + install_cmd exact + install_fixes (commande canonique).
+        let v = unavailable_info_if("codex", &p, &|b| b == "codex");
+        assert_eq!(v["reason"], "adapter_missing");
+        assert_eq!(v["detected"], serde_json::json!(["codex"]));
+        assert_eq!(v["installable"], true);
+        assert_eq!(v["install_fixes"], true);
+        assert_eq!(v["install_cmd"], "npm i -g @agentclientprotocol/codex-acp");
+        assert_eq!(v["searched"], serde_json::json!(["codex-acp"]));
+        // Rien du tout → cli_missing.
+        let v = unavailable_info_if("codex", &p, &|_| false);
+        assert_eq!(v["reason"], "cli_missing");
+        assert_eq!(v["detected"], serde_json::json!([]));
+        // Id hors registre → command_missing, pas d'install.
+        let v = unavailable_info_if("nope", &p, &|_| false);
+        assert_eq!(v["reason"], "command_missing");
+        assert_eq!(v["installable"], false);
+        assert!(v["install_cmd"].is_null());
+        // Adaptateur du registre RÉSOLU mais commande du profil
+        // absente (ex. [agents.codex] épinglant un chemin custom
+        // cassé) → command_missing, pas adapter_missing (review #592).
+        let v = unavailable_info_if("codex", &p, &|b| b == "codex" || b == "codex-acp");
+        assert_eq!(v["reason"], "command_missing");
+        assert_eq!(v["detected"], serde_json::json!(["codex"]));
+        // Profil 100 % custom ([agents.codex] command=["/opt/…"]) :
+        // même avec codex présent et codex-acp absent, la raison est
+        // command_missing — installer codex-acp ne répare pas
+        // l'épinglé → install_fixes false (review #592 r5).
+        let custom = crate::server::AgentProfile {
+            commands: vec![vec!["/opt/codex-acp-custom".into()]],
+            ..p.clone()
+        };
+        let v = unavailable_info_if("codex", &custom, &|b| b == "codex");
+        assert_eq!(v["reason"], "command_missing");
+        assert_eq!(v["installable"], true); // le registre sait installer…
+        assert_eq!(v["install_fixes"], false); // …mais pas ce profil
+        assert_eq!(v["searched"], serde_json::json!(["/opt/codex-acp-custom"]));
+        // gemini (detect vide, install = le binaire cherché) : profil
+        // canonique → command_missing MAIS install_fixes vrai — le
+        // npm i -g @google/gemini-cli pose exactement `gemini`.
+        let gemini = crate::server::AgentProfile {
+            name: "Gemini CLI".into(),
+            commands: vec![vec!["gemini".into(), "--experimental-acp".into()]],
+            via: crate::server::AgentVia::Config,
+            ..p.clone()
+        };
+        let v = unavailable_info_if("gemini", &gemini, &|_| false);
+        assert_eq!(v["reason"], "command_missing");
+        assert_eq!(v["install_fixes"], true);
+        // …mais épinglé sur /opt/gemini → install_fixes faux.
+        let gemini_custom = crate::server::AgentProfile {
+            commands: vec![vec!["/opt/gemini".into()]],
+            ..gemini.clone()
+        };
+        let v = unavailable_info_if("gemini", &gemini_custom, &|_| false);
+        assert_eq!(v["install_fixes"], false);
+    }
+
+    /// #528 review : `command_path_flush` invalide un miss caché —
+    /// un binaire qui apparaît après un probe négatif est vu sans
+    /// attendre le TTL (install en un clic, agents doctor).
+    #[cfg(unix)]
+    #[test]
+    fn command_path_flush_efface_le_miss() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = std::env::temp_dir().join(format!(
+            "ac-flush-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let bin = dir.join("ac-flush-agent-528");
+        // argv[0] absolu = chemin littéral — pas besoin d'un dossier
+        // du PATH pour ce test.
+        let cmd = bin.display().to_string();
+        assert!(command_path(&cmd).is_none()); // miss mis en cache
+        std::fs::write(&bin, "#!/bin/sh\n").unwrap();
+        std::fs::set_permissions(&bin, std::fs::Permissions::from_mode(0o755)).unwrap();
+        // Le miss caché est servi pendant le TTL…
+        assert!(command_path(&cmd).is_none());
+        // …jusqu'au flush : la sonde suivante est live.
+        command_path_flush();
+        let found = command_path(&cmd);
+        let _ = std::fs::remove_dir_all(&dir);
+        assert!(found.is_some());
     }
 }

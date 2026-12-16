@@ -18,7 +18,7 @@
 //! resolve — npm gère les versions, aucun pin imposé.
 
 use super::agents_auto::{AdapterSpec, KNOWN_ADAPTERS};
-use super::misc::command_path;
+use super::misc::{command_path, command_path_flush, command_path_live};
 use super::Daemon;
 use anyhow::{bail, Context, Result};
 use serde_json::{json, Value};
@@ -60,6 +60,10 @@ impl Daemon {
         // Le check porte sur les adaptateurs du spec (pas le profil) —
         // un `[agents.<id>]` custom n'y change rien.
         if adapter_resolved(spec) {
+            // Le check est live mais le cache TTL peut encore servir
+            // un miss frais à list_agents — flush pour que le client
+            // voie l'état réel au rechargement qui suit (review #592).
+            command_path_flush();
             return Ok(json!({
                 "agent": agent,
                 "installed": false,
@@ -82,6 +86,11 @@ impl Daemon {
             let args = &base[1..];
             match attempt(spec, &agent, &prog, args, &prefix_args).await {
                 Ok(v) => {
+                    // Invalide les misses TTL : le reload ci-dessous
+                    // (et le list_agents du client) re-sonde en live —
+                    // sinon l'install réussie resterait invisible
+                    // jusqu'à expiration du cache (review #592).
+                    command_path_flush();
                     self.reload_agent_profiles().await;
                     return Ok(v);
                 }
@@ -94,6 +103,7 @@ impl Daemon {
                         if !pa.is_empty() {
                             match attempt(spec, &agent, &prog, args, &pa).await {
                                 Ok(v) => {
+                                    command_path_flush();
                                     self.reload_agent_profiles().await;
                                     return Ok(v);
                                 }
@@ -110,20 +120,24 @@ impl Daemon {
 
 /// Vrai si au moins une commande candidate du spec a un argv[0]
 /// résolvable — l'adaptateur est déjà là, rien à installer.
+/// `command_path_live` (pas le cache TTL) : appelée APRÈS un
+/// `npm i -g`, un probe négatif vieux de <10 s ferait échouer une
+/// install réussie en « no adapter binary resolves » (#528 review).
 fn adapter_resolved(spec: &AdapterSpec) -> bool {
     spec.commands.iter().any(|c| {
         c.first()
-            .map(|b| command_path(b).is_some())
+            .map(|b| command_path_live(b).is_some())
             .unwrap_or(false)
     })
 }
 
-/// Binaire d'adaptateur résolu après install (pour la réponse).
+/// Binaire d'adaptateur résolu après install (pour la réponse) —
+/// live pour la même raison que `adapter_resolved`.
 fn resolved_bin(spec: &AdapterSpec) -> Option<&'static str> {
     spec.commands
         .iter()
         .filter_map(|c| c.first())
-        .find(|b| command_path(b).is_some())
+        .find(|b| command_path_live(b).is_some())
         .copied()
 }
 
