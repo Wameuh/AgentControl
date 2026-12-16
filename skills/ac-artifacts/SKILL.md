@@ -33,13 +33,10 @@ native artifact/easel tools directly.
 
 Two different locations, do not confuse them:
 
-```bash
-# The global state file (trust flags, projects map):
-CLAUDE_JSON="${CLAUDE_CONFIG_DIR:+$CLAUDE_CONFIG_DIR/.claude.json}"
-CLAUDE_JSON="${CLAUDE_JSON:-$HOME/.claude.json}"
-# The per-project data dir (transcripts under projects/):
-CLAUDE_HOME="${CLAUDE_CONFIG_DIR:-$HOME/.claude}"
-```
+- **trust file**: `$CLAUDE_CONFIG_DIR/.claude.json` when
+  `CLAUDE_CONFIG_DIR` is set, else `~/.claude.json`
+- **transcripts dir**: `$CLAUDE_CONFIG_DIR` when set, else
+  `~/.claude` (projects live under `<dir>/projects/`)
 
 `CLAUDE_CONFIG_DIR` matters: AgentControl agent profiles can inject it
 (multi-account setups) and the bg session inherits it — using `~`
@@ -48,22 +45,36 @@ lookup fails. (Verified on 2.1.348: with `CLAUDE_CONFIG_DIR` set, the
 CLI reads/writes `<dir>/.claude.json`; without it, `~/.claude.json`.)
 
 Then create the sandbox the bg session will live in — BEFORE any
-consent step, so the trust request names the right directory:
+consent step, so the trust request names the right directory. State is
+**per session**, never a fixed `/tmp` name: AgentControl runs several
+agents in parallel under the same account and a shared state file
+would let one invocation clobber another's scratch:
 
 ```bash
+SID="${AGENTCONTROL_SESSION:-ac-manual}"   # always set inside AC sessions
+STATE="/tmp/ac-artifacts-state-$SID"
 SCRATCH="$(mktemp -d -t ac-artifacts-XXXX)"
+printf '%s' "$SCRATCH" > "$STATE"
 mkdir -p "$SCRATCH/inputs"
 # copy the input files the artifact needs INTO the scratch dir:
 cp -r <needed files/dirs> "$SCRATCH/inputs/"
-# PERSIST the path — shell vars may not survive tool calls or the
-# user-consent wait; every later step reads it back from this file:
-printf '%s' "$SCRATCH" > /tmp/ac-artifacts-scratch
 ```
 
-`/tmp/ac-artifacts-scratch` is the single source of truth for the
-scratch path: `SCRATCH="$(cat /tmp/ac-artifacts-scratch)"` at the start
-of every later step that needs it. NEVER re-run `mktemp` — a second
-scratch would be untrusted, empty of your copied inputs, and missed by
+Every later step starts with `SCRATCH="$(cat "$STATE")"` — and MUST
+validate before trusting it:
+
+```bash
+SCRATCH="$(cat "$STATE")"
+case "$SCRATCH" in
+  /tmp/ac-artifacts-*) [ -d "$SCRATCH" ] || { echo "bad scratch: $SCRATCH"; exit 1; } ;;
+  *) echo "state file does not point at an ac-artifacts scratch"; exit 1 ;;
+esac
+```
+
+Outside AgentControl `$AGENTCONTROL_SESSION` is unset — export a fixed
+`AGENTCONTROL_SESSION=<run-id>` yourself first or the state file name
+will drift between tool calls. NEVER re-run `mktemp`: a second scratch
+would be untrusted, empty of your copied inputs, and missed by
 cleanup.
 
 Running the bg inside a dedicated scratch dir — NOT the user's repo —
@@ -126,11 +137,13 @@ Claude config. Before writing you MUST:
            print(repr(k), projs.get(k, {}).get('hasTrustDialogAccepted'))
    ```
 
-   Save the snippet once as `/tmp/ac_trust_check.py`, then feed keys
+   Save the snippet once as `"$SCRATCH/ac_trust_check.py"` (inside the
+   per-run scratch — no fixed `/tmp` name to collide), then feed keys
    on stdin — one per line, spaces preserved:
 
    ```bash
-   printf '%s\n' "$SCRATCH" | python3 /tmp/ac_trust_check.py
+   SCRATCH="$(cat "$STATE")"
+   printf '%s\n' "$SCRATCH" | python3 "$SCRATCH/ac_trust_check.py"
    ```
 
    (`True` → skip to step 4. Anything else → untrusted.) A corrupt
@@ -144,10 +157,11 @@ Claude config. Before writing you MUST:
    stop and report.
 
 3. With consent, write the flag atomically — same pattern: save the
-   snippet as `/tmp/ac_trust_write.py`, keys on stdin:
+   snippet as `"$SCRATCH/ac_trust_write.py"`, keys on stdin:
 
    ```bash
-   printf '%s\n' "$SCRATCH" | python3 /tmp/ac_trust_write.py
+   SCRATCH="$(cat "$STATE")"
+   printf '%s\n' "$SCRATCH" | python3 "$SCRATCH/ac_trust_write.py"
    ```
 
    ```python
@@ -208,15 +222,21 @@ breaks easily.
 ### 5. Launch
 
 ```bash
-SCRATCH="$(cat /tmp/ac-artifacts-scratch)"   # the step-1 dir — never mktemp again
-(cd "$SCRATCH" && CLAUDE_CODE_ARTIFACT_AUTO_OPEN=0 \
-    claude --bg --disable-slash-commands "<self-contained prompt>")
+STATE="/tmp/ac-artifacts-state-${AGENTCONTROL_SESSION:-ac-manual}"
+SCRATCH="$(cat "$STATE")"
+# validate before use (see step 1): must match /tmp/ac-artifacts-* and exist
+(cd "$SCRATCH" && claude --bg --disable-slash-commands \
+    --settings '{"env":{"CLAUDE_CODE_ARTIFACT_AUTO_OPEN":"0"}}' \
+    "<self-contained prompt>")
 ```
 
 - `(cd …)` subshell keeps YOUR shell out of the dir step 8 deletes.
-- `CLAUDE_CODE_ARTIFACT_AUTO_OPEN=0` prevents the CLI from popping a
-  browser on the daemon host when the artifact publishes (harmless if
-  the var is unknown to older CLIs).
+- `--settings '{"env":{…}}'` is the documented way to set env for the
+  bg session — an inline `VAR=0 claude …` prefix is NOT reliable here
+  (bg sessions are hosted by a long-lived supervisor and may not
+  inherit the launching shell's env). It prevents the CLI from popping
+  a browser on the daemon host when the artifact publishes; harmless
+  if the var is unknown to older CLIs.
 - `--disable-slash-commands` strips skills/commands from the bg
   session — including a provisioned copy of THIS skill — so it cannot
   recursively delegate. MCP tools (claude-artifacts) and built-ins are
@@ -278,8 +298,12 @@ by filename — do NOT hand-derive the project slug (sanitization is
 more than `/`→`-`; dots are dropped too):
 
 ```bash
-find "$CLAUDE_HOME/projects" -name "<sessionId>.jsonl"
+find "${CLAUDE_CONFIG_DIR:-$HOME/.claude}/projects" -name "<sessionId>.jsonl"
 ```
+
+(Recompute the config dir inline — shell vars do not survive between
+tool calls; `${CLAUDE_CONFIG_DIR:-$HOME/.claude}` is the same rule as
+step 1.)
 
 Each line is JSON; assistant `text` blocks and tool calls are in
 `message.content`. The deliverable depends on the task:
@@ -303,11 +327,15 @@ summary.
 ### 8. Cleanup — ALWAYS, even on failure
 
 ```bash
-SCRATCH="$(cat /tmp/ac-artifacts-scratch)"
+STATE="/tmp/ac-artifacts-state-${AGENTCONTROL_SESSION:-ac-manual}"
+SCRATCH="$(cat "$STATE")"
+# validate: must match /tmp/ac-artifacts-* and exist — abort otherwise
+case "$SCRATCH" in /tmp/ac-artifacts-*) ;; *) echo "bad scratch state"; exit 1;; esac
+[ -d "$SCRATCH" ] || { echo "scratch gone: $SCRATCH"; exit 1; }
 claude stop <id>          # only if still listed active — ignore errors
 claude rm <id>            # always attempt; the transcript survives
-rm -rf "$SCRATCH"         # the scratch dir is yours — safe to remove
-rm -f /tmp/ac-artifacts-scratch /tmp/ac_trust_check.py /tmp/ac_trust_write.py
+rm -rf "$SCRATCH"         # the validated scratch dir is yours
+rm -f "$STATE"
 ```
 
 Because the bg ran contained in the scratch dir, `rm` should succeed
