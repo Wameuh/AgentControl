@@ -1,6 +1,6 @@
 ---
 name: ac-artifacts
-description: Create a Claude artifact (or any interactive-only Claude capability) by delegating to `claude --bg` — the background session gets the full interactive toolset (claude-artifacts MCP) that ACP sessions lack. Use when the user asks for an artifact, an easel/canvas, or anything only available in interactive Claude Code.
+description: Create a Claude artifact (or similar interactive-only deliverable) by delegating to `claude --bg` — the background session gets the full interactive toolset (claude-artifacts MCP) that ACP sessions lack. Use when the user asks for an artifact or anything only available in interactive Claude Code.
 argument-hint: "<what artifact to create>"
 allowed-tools:
   - exec
@@ -122,22 +122,29 @@ that would prompt stalls or is auto-denied. Ask the user before using
 claude agents --json --all
 ```
 
-`--all` is REQUIRED: finished background sessions transition to
-`state: done`/`stopped` and disappear from the default listing. Match
-the entry by its short `id` (exact match — ids can prefix-collide).
+`--all` is REQUIRED: finished background sessions transition to a
+terminal `state` and disappear from the default listing. Match the
+entry by its short `id` (exact match — ids can prefix-collide).
 
-Real state machine (CLI ≥ 2.1.x): the entry carries `status`
-(`busy`/`idle`, absent once finished) and `state`
-(`working`/`blocked`/`done`/`stopped`). Interpret:
+Verified on Claude Code **2.1.348** — this is a research-preview
+surface whose flags and state machine evolve fast. If `agents --json
+--all` errors or the fields below are absent, stop and report that the
+installed CLI is too old/different rather than guessing.
 
-- `state: working` (or `status: busy`) → still running, keep polling.
-- `state: done`, `stopped`, or the entry vanished → turn over, go to
-  step 5.
-- `status: idle` / `state: blocked` → the turn ended but the session
-  is still alive (blocked often means it is waiting on something —
-  quota, a permission it cannot get, or simply done). Go to step 5 and
-  let the transcript decide; if the transcript shows a stall, report
-  it honestly rather than polling forever.
+`state` is the authoritative field; `status`/`waitingFor` only refine
+it (a `working` session can momentarily report `idle` between internal
+steps — do NOT treat `status: idle` alone as "turn over"):
+
+- `state: working` → still running, keep polling (whatever `status`
+  says).
+- `state: done`, `stopped`, `failed`, or the entry absent from
+  `--all` → turn over, go to step 5. `failed` is terminal: extract the
+  transcript immediately — it carries the real error.
+- `state: blocked` → the session is alive but stuck (quota, a
+  permission it cannot get, waiting on input). Go to step 5 and let
+  the transcript decide; if it shows a stall, report it honestly
+  rather than polling forever. `status: waiting` / a `waitingFor`
+  field tells you what it waits on — relay that to the user.
 
 Poll every ~15–30 s, hard timeout ~5 min. Do NOT tight-loop.
 
@@ -152,24 +159,45 @@ find ~/.claude/projects -name "<sessionId>.jsonl"
 ```
 
 Each line is JSON; assistant `text` blocks and tool calls are in
-`message.content`. Grep for `claude.ai/artifact/`:
+`message.content`. The deliverable depends on the task:
 
-```bash
-grep -o 'https://claude\.ai/artifact/[A-Za-z0-9_-]*' <transcript> | tail -1
-```
+- **Artifact**: grep for the published URL and return it:
 
-Also read the last assistant text — the bg agent usually states the
-outcome or the reason it failed (quota, permission stall, refusal…).
+  ```bash
+  grep -o 'https://claude\.ai/artifact/[A-Za-z0-9_-]*' <transcript> | tail -1
+  ```
+
+- **Any other interactive-only capability** (easel doc, canvas…):
+  collect every URL the bg session produced plus its last assistant
+  text — that text normally states the outcome, the link, or the
+  reason it failed (quota, permission stall, refusal…).
+
+Always read the last assistant message too: it is the authoritative
+summary of what happened.
 
 ### 6. Cleanup — ALWAYS, even on failure
 
 ```bash
 claude stop <id>     # only if the session is still listed as active — ignore errors
-claude rm <id>       # always; the transcript survives
+claude rm <id>       # always attempt; the transcript survives
 ```
 
 The session can stay alive after its turn; without cleanup they
-accumulate. `rm` on an already-finished session is fine.
+accumulate.
+
+**Check the `rm` output.** `claude rm` can REFUSE to remove a session
+whose isolated worktree holds uncommitted or unpushed changes — the
+session then stays listed. For a pure artifact task (no repo edits) it
+succeeds silently; if it refuses:
+
+- report the session id to the user honestly ("background session
+  `<id>` is still listed — it has uncommitted work"), and
+- only retry after the work is preserved or pushed — never delete
+  work blindly.
+
+If `stop`/`rm` themselves error because the session already reached a
+terminal state, that is fine — verify with `claude agents --json
+--all` that nothing is left under your id.
 
 ## Failure handling
 
