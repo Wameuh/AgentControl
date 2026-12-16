@@ -264,7 +264,7 @@ breaks easily.
 ```bash
 STATE="/tmp/ac-artifacts-state-${AGENTCONTROL_SESSION:-ac-manual}"
 SCRATCH="$(cat "$STATE")"
-# validate before use (see step 1): must match /tmp/ac-artifacts-* and exist
+# validate before use (see step 1): must match */ac-artifacts-* and exist
 (cd "$SCRATCH" && claude --bg --disable-slash-commands \
     --settings '{"env":{"CLAUDE_CODE_ARTIFACT_AUTO_OPEN":"0"}}' \
     "<self-contained prompt>")
@@ -375,7 +375,7 @@ claude stop <id>          # only if still listed active — ignore errors
 claude rm <id>            # always attempt; the transcript survives
 # scratch removal is the ONLY part gated on validation:
 case "$SCRATCH" in
-  /tmp/ac-artifacts-*) [ -d "$SCRATCH" ] && rm -rf "$SCRATCH" ;;
+  */ac-artifacts-*) [ -d "$SCRATCH" ] && rm -rf "$SCRATCH" ;;
 esac
 rm -f "$STATE"
 ```
