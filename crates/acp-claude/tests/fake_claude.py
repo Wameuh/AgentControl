@@ -254,6 +254,10 @@ for line in input_lines():
         elif sub == "mcp_status":
             dump({"ctrl": "mcp_status"})
             resp = _mcp_status.pop(0) if len(_mcp_status) > 1 else (_mcp_status[0] if _mcp_status else {})
+            if isinstance(resp, dict) and "_exit" in resp:
+                # Mort brutale pendant l'attente MCP (#530 review).
+                sys.stdout.flush()
+                os._exit(resp["_exit"])
             ctrl_response(rid, resp)
         elif sub in (
             "set_permission_mode",

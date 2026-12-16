@@ -3385,11 +3385,17 @@ async fn cancel_during_mcp_wait_cancels_prompt() {
     // #530 review : session/cancel pendant la fenêtre d'attente MCP —
     // aucun waiter n'existe encore, l'interrupt seul ne peut pas
     // annuler le prompt pas encore envoyé. La porte doit le retenir
-    // et résoudre `cancelled` sans rien écrire à claude.
+    // et résoudre `cancelled` sans rien écrire à claude — et SANS
+    // marquer la porte settled : le prompt suivant repollera.
     let pending = json!({"mcpServers":[{"name":"claude.ai Docs","status":"pending"}]});
+    let connected = json!({"mcpServers":[{"name":"claude.ai Docs","status":"connected"}]});
+    // ~1 s de pending à poll 10 ms : large fenêtre pour le cancel à
+    // 120 ms, puis connected pour le prompt suivant.
+    let mut queue: Vec<Value> = (0..100).map(|_| pending.clone()).collect();
+    queue.push(connected);
     let mut scen = init_scenario(json!([ok_result_turn()]));
     scen["default_turn"] = ok_result_turn();
-    scen["mcp_status"] = json!([pending]);
+    scen["mcp_status"] = Value::Array(queue);
     scen["_env"] = json!({
         "ACPD_MCP_READY_POLL_MS":"10",
         "ACPD_MCP_READY_TIMEOUT_MS":"5000",
@@ -3418,18 +3424,42 @@ async fn cancel_during_mcp_wait_cancels_prompt() {
         }
     }
 
-    // Le prompt n'a JAMAIS été envoyé à claude (pas de user reçu) —
-    // et la porte a bien pollé avant le cancel.
+    // Le prompt annulé n'a JAMAIS été envoyé à claude.
     let marks = dump_marks(d.path());
     assert!(!marks.contains(&"user"), "marks={marks:?}");
-    assert!(
-        marks.iter().filter(|m| **m == "mcp").count() >= 1,
-        "marks={marks:?}"
-    );
 
-    // La session reste utilisable : la porte est `settled` par
-    // l'annulation, le prompt suivant part sans attendre (même si
-    // mcp_status continue de répondre `pending`).
+    // Prompt suivant : la porte n'était PAS settled — il repolle
+    // mcp_status jusqu'au connected avant d'écrire le user.
     let resp = send_prompt(&mut c, &sid, "again").await;
     assert_eq!(resp["result"]["stopReason"], "end_turn");
+    let marks = dump_marks(d.path());
+    let mcp = marks.iter().filter(|m| **m == "mcp").count();
+    let users = marks.iter().filter(|m| **m == "user").count();
+    // ~12 polls avant le cancel + ~80 restants avant connected :
+    // bien plus que les ~12 d'une porte soldée par l'annulation.
+    assert!(mcp >= 50, "repoll attendu après cancel: {marks:?}");
+    assert_eq!(users, 1, "seul le 2e prompt est envoyé: {marks:?}");
+}
+
+#[tokio::test]
+async fn backend_death_during_mcp_wait_is_error_not_cancelled() {
+    // #530 review : une mort du backend pendant l'attente MCP ne doit
+    // pas être reclassée en annulation utilisateur — le prompt
+    // répond en erreur (le démon retombe sur reprise/#518).
+    let mut scen = init_scenario(json!([]));
+    scen["default_turn"] = ok_result_turn();
+    scen["mcp_status"] = json!([json!({"_exit": 1})]);
+    scen["_env"] = json!({
+        "ACPD_MCP_READY_POLL_MS":"10",
+        "ACPD_MCP_READY_TIMEOUT_MS":"5000",
+    });
+    let (mut c, _d) = start(scen).await;
+    let r = handshake(&mut c).await;
+    let sid = r["sessionId"].as_str().unwrap().to_string();
+
+    let resp = send_prompt(&mut c, &sid, "hi").await;
+    assert!(
+        resp.get("error").is_some(),
+        "mort backend → erreur RPC, pas cancelled: {resp}"
+    );
 }

@@ -281,7 +281,7 @@ tunnel, token-protected): zero install on the client side.
   feature request
   [#93796](https://github.com/anthropics/claude-code/issues/93796)).
   `claude --bg` keeps them but exposes no programmatic input channel,
-  so there is no workaround yet. Ordinary claude.ai connectors (e.g.
+  so there is no supported workaround yet. Ordinary claude.ai connectors (e.g.
   Claude Docs) do work: the adapter now waits for them to finish
   connecting before sending the first prompt.
 

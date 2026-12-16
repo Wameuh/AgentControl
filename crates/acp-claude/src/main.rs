@@ -57,7 +57,7 @@ async fn main() {
                 if method == "session/cancel" {
                     if let Some(sid) = params.get("sessionId").and_then(Value::as_str) {
                         if let Some(s) = app.sessions.read().await.get(sid) {
-                            s.shared.cancel();
+                            s.shared.cancel_user();
                         }
                     }
                 }
@@ -537,12 +537,14 @@ async fn handle_prompt(app: &Arc<App>, params: &Value) -> Result<Value, RpcError
     // Connecteurs MCP async (claude.ai) : un tour shapé avant leur
     // connexion ne voit pas leurs outils — on retient le prompt
     // jusqu'à readiness, borné et fail-open (#530). Un cancel pendant
-    // la porte résout `cancelled` sans rien envoyer.
-    if !session.shared.wait_mcp_ready().await {
-        return Ok(json!({"stopReason": "cancelled"}));
-    }
+    // la porte résout `cancelled` sans rien envoyer — mais une mort
+    // backend pendant l'attente reste une erreur, pas une annulation.
+    let mcp_ready = session.shared.wait_mcp_ready().await;
     if session.shared.is_dead() {
         return Err(RpcError::internal("claude process not running"));
+    }
+    if !mcp_ready {
+        return Ok(json!({"stopReason": "cancelled"}));
     }
     // pending AVANT le write : un result ne peut pas arriver avant
     // le message, mais l'ordre garantit la résolution.

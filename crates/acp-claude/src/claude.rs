@@ -236,10 +236,10 @@ impl Shared {
     /// résolu sous `cancel_grace` — un interrupt ignoré = process
     /// wedged. Armé uniquement s'il y a un tour en vol : sans waiter,
     /// il n'y a rien à interrompre et aucune deadline à courir.
-    /// Le flag `mcp_gate.cancelled` couvre la fenêtre d'attente MCP
-    /// où aucun waiter n'existe encore (le prompt n'est pas envoyé).
+    /// NE pose PAS `mcp_gate.cancelled` : cancel() sert aussi au
+    /// cleanup interne (kill/finish_dead) et une mort backend ne doit
+    /// pas être reclassée en annulation volontaire (#530 review).
     pub fn cancel(&self) {
-        self.mcp_gate.lock().unwrap().cancelled = true;
         self.ctrl_cast(json!({"subtype": "interrupt"}));
         let mark = {
             let q = self.prompts.lock().unwrap();
@@ -254,6 +254,16 @@ impl Shared {
         for tx in senders {
             let _ = tx.send(());
         }
+    }
+
+    /// `session/cancel` côté client — annulation UTILISATEUR : pose le
+    /// flag de la porte MCP (un prompt en attente de readiness est
+    /// résolu `cancelled` sans être envoyé) puis delegue à cancel().
+    /// cancel() seul ne suffit pas : il est aussi appelé par le
+    /// cleanup interne, qui ne doit pas annuler la porte.
+    pub fn cancel_user(&self) {
+        self.mcp_gate.lock().unwrap().cancelled = true;
+        self.cancel();
     }
 
     /// Readiness MCP avant d'envoyer un prompt (#530) : les
@@ -285,7 +295,8 @@ impl Shared {
         while !ready {
             if self.mcp_gate.lock().unwrap().cancelled {
                 tracing::info!("mcp readiness wait cancelled");
-                self.mcp_gate.lock().unwrap().settled = true;
+                // PAS settled : une annulation n'est pas une résolution
+                // de readiness — le prompt suivant repollera.
                 return false;
             }
             let remaining = deadline.saturating_duration_since(Instant::now());
@@ -311,7 +322,6 @@ impl Shared {
         // être perdu : on revérifie avant de déclarer le prompt envoyable.
         if self.mcp_gate.lock().unwrap().cancelled {
             tracing::info!("mcp readiness wait cancelled");
-            self.mcp_gate.lock().unwrap().settled = true;
             return false;
         }
         self.mcp_gate.lock().unwrap().settled = true;
