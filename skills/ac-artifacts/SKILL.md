@@ -33,16 +33,19 @@ native artifact/easel tools directly.
 
 Two different locations, do not confuse them:
 
-- **trust file**: `$CLAUDE_CONFIG_DIR/.claude.json` when
-  `CLAUDE_CONFIG_DIR` is set, else `~/.claude.json`
-- **transcripts dir**: `$CLAUDE_CONFIG_DIR` when set, else
-  `~/.claude` (projects live under `<dir>/projects/`)
+- **trust file**: inside the config base dir —
+  `${CLAUDE_CONFIG_DIR:-$HOME}/.claude.json`, BUT if a sibling
+  `.config.json` exists it takes PRECEDENCE (verified on 2.1.348: a
+  `.config.json` with `hasTrustDialogAccepted:false` overrides a
+  `.claude.json` with `true` — writing only `.claude.json` would leave
+  `--bg` refused). The helper below resolves this for you.
+- **transcripts dir**: `${CLAUDE_CONFIG_DIR:-$HOME/.claude}` —
+  projects live under `<dir>/projects/`.
 
 `CLAUDE_CONFIG_DIR` matters: AgentControl agent profiles can inject it
 (multi-account setups) and the bg session inherits it — using `~`
 blindly writes consent into the wrong account and the transcript
-lookup fails. (Verified on 2.1.348: with `CLAUDE_CONFIG_DIR` set, the
-CLI reads/writes `<dir>/.claude.json`; without it, `~/.claude.json`.)
+lookup fails.
 
 Then create the sandbox the bg session will live in — BEFORE any
 consent step, so the trust request names the right directory. State is
@@ -53,26 +56,31 @@ would let one invocation clobber another's scratch:
 ```bash
 SID="${AGENTCONTROL_SESSION:-ac-manual}"   # always set inside AC sessions
 STATE="/tmp/ac-artifacts-state-$SID"
-# absolute template: ignores $TMPDIR so the /tmp prefix below always holds
-SCRATCH="$(mktemp -d /tmp/ac-artifacts-XXXXXX)"
+# absolute template: ignores $TMPDIR; canonicalize with pwd -P because
+# /tmp may be a symlink (macOS /tmp -> /private/tmp) and the trust key
+# must match the physical cwd Claude sees:
+SCRATCH_RAW="$(mktemp -d /tmp/ac-artifacts-XXXXXX)"
+SCRATCH="$(cd "$SCRATCH_RAW" && pwd -P)"
 printf '%s' "$SCRATCH" > "$STATE"
 mkdir -p "$SCRATCH/inputs"
 # copy the input files the artifact needs INTO the scratch dir:
 cp -r <needed files/dirs> "$SCRATCH/inputs/"
 ```
 
-Every later step starts with `SCRATCH="$(cat "$STATE")"` — and MUST
-validate before trusting it:
+Every later step starts with `STATE="/tmp/ac-artifacts-state-
+${AGENTCONTROL_SESSION:-ac-manual}"` then `SCRATCH="$(cat "$STATE")"`
+— and MUST validate before trusting it:
 
 ```bash
-SCRATCH="$(cat "$STATE")"
 case "$SCRATCH" in
-  /tmp/ac-artifacts-*) [ -d "$SCRATCH" ] || { echo "bad scratch: $SCRATCH"; exit 1; } ;;
+  */ac-artifacts-*) [ -d "$SCRATCH" ] || { echo "bad scratch: $SCRATCH"; exit 1; } ;;
   *) echo "state file does not point at an ac-artifacts scratch"; exit 1 ;;
 esac
 ```
 
-Outside AgentControl `$AGENTCONTROL_SESSION` is unset — export a fixed
+(`*/ac-artifacts-*`, not `/tmp/…` — the canonical path may live under
+`/private/tmp` or another TMPDIR root.) Outside AgentControl
+`$AGENTCONTROL_SESSION` is unset — export a fixed
 `AGENTCONTROL_SESSION=<run-id>` yourself first or the state file name
 will drift between tool calls. NEVER re-run `mktemp`: a second scratch
 would be untrusted, empty of your copied inputs, and missed by
@@ -94,13 +102,14 @@ prompt, then retry.
 ```
 
 The check applies to the directory the bg session STARTS in — i.e.
-`$SCRATCH`. With inputs copied in (the default), NOTHING else needs to
-be trusted: the session cwd is never touched by the bg session, and an
-`--add-dir` is not used at all.
+the canonical `$SCRATCH`. With inputs copied in (the default), NOTHING
+else needs to be trusted: the session cwd is never touched by the bg
+session, and an `--add-dir` is not used at all.
 
-The trust flag is `projects[<key>].hasTrustDialogAccepted` inside
-`$CLAUDE_JSON`; for a non-repo directory the key is the directory path
-itself → **the only key needed is `"$SCRATCH"`**.
+The trust flag is `projects[<key>].hasTrustDialogAccepted` inside the
+effective config file; for a non-repo directory the key is the
+directory path itself → **the only key needed is `"$SCRATCH"`** (the
+canonical form — the same string `pwd -P` printed).
 
 Do NOT pre-trust the session cwd or repo roots: that would durably
 mark the user's repo trusted (activating its `permissions.allow`,
@@ -109,96 +118,124 @@ point of the scratch dir is containment. The single exception is the
 `--add-dir` fallback below, which DOES require its target to be
 trusted.
 
-### 3. Consent — ASK THE USER FIRST
+### 3. Consent — ASK THE USER FIRST, then write under the config lock
 
 **Writing the trust flag reproduces a security consent on the user's
 behalf**: it tells Claude Code a directory is trusted. Here the
 directory is `$SCRATCH` — an empty temp dir you just created, so the
-real-world risk is minimal, but the write still happens in the user's
-Claude config. Before writing you MUST:
+trust risk is minimal, BUT the write still lands in the user's global
+Claude config (`.claude.json`/`.config.json`) which holds account
+state, MCP servers, preferences. Before writing you MUST:
 
-1. Check whether `$SCRATCH` is already trusted (it never is — fresh
-   dir — but run the check anyway for correctness):
+1. Save ONE helper into the scratch (handles file resolution,
+   `.config.json` precedence, locking, backup — do not improvise
+   variants):
 
    ```python
-   import json, os, sys
-   cj = os.environ.get('CLAUDE_CONFIG_DIR')
-   cj = os.path.join(cj, '.claude.json') if cj else \
-        os.path.expanduser('~/.claude.json')
-   try:
-       d = json.load(open(cj))
-   except FileNotFoundError:
-       d = {}                      # absent → nothing trusted yet
-   except (OSError, json.JSONDecodeError) as e:
-       sys.exit(f'refusing to touch unreadable/corrupt {cj}: {e} — '
-                'repair or restore a backup first')
-   projs = d.get('projects', {})
-   for k in sys.stdin.read().splitlines():
-       if k:
-           print(repr(k), projs.get(k, {}).get('hasTrustDialogAccepted'))
+#!/usr/bin/env python3
+# ac_trust.py check|write — trust keys on stdin, one per line.
+import json, os, sys, tempfile, time, shutil, fcntl
+
+mode = sys.argv[1]
+keys = [k for k in sys.stdin.read().splitlines() if k]
+base = os.environ.get('CLAUDE_CONFIG_DIR') or os.path.expanduser('~')
+# .config.json takes precedence over .claude.json when present
+# (verified on CLI 2.1.348 — a FALSE there beats a TRUE here).
+cands = [os.path.join(base, '.config.json'),
+         os.path.join(base, '.claude.json')]
+cj = next((c for c in cands if os.path.exists(c)), cands[1])
+
+def load():
+    try:
+        return json.load(open(cj))
+    except FileNotFoundError:
+        return {}
+    except (OSError, json.JSONDecodeError) as e:
+        sys.exit(f'stop: {cj} unreadable/corrupt ({e}) — '
+                 'repair or restore a backup first, never overwrite')
+
+if mode == 'check':
+    projs = load().get('projects', {})
+    for k in keys:
+        print(repr(k), projs.get(k, {}).get('hasTrustDialogAccepted'))
+    sys.exit(0)
+
+# write mode: sibling .lock file, same convention the CLI's own
+# saveConfigWithLock uses; re-read+merge INSIDE the lock so a
+# concurrent claude write is never clobbered by a stale copy.
+os.makedirs(os.path.dirname(cj), exist_ok=True)
+lf = open(cj + '.lock', 'a+')
+deadline = time.time() + 10
+while True:
+    try:
+        fcntl.flock(lf, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        break
+    except BlockingIOError:
+        if time.time() > deadline:
+            sys.exit(f'stop: {cj}.lock held by another claude '
+                     'process — retry in a moment')
+        time.sleep(0.5)
+try:
+    d = load()                      # fresh read under the lock
+    projs = d.setdefault('projects', {})
+    for k in keys:
+        projs.setdefault(k, {})['hasTrustDialogAccepted'] = True
+    if os.path.exists(cj):
+        shutil.copy2(cj, cj + '.ac-artifacts-bak')
+    fd, tmp = tempfile.mkstemp(dir=os.path.dirname(cj))
+    with os.fdopen(fd, 'w') as f:
+        json.dump(d, f)
+    os.replace(tmp, cj)
+finally:
+    fcntl.flock(lf, fcntl.LOCK_UN)
+    lf.close()
+print(f'trusted {len(keys)} key(s) in {cj}')
    ```
 
-   Save the snippet once as `"$SCRATCH/ac_trust_check.py"` (inside the
-   per-run scratch — no fixed `/tmp` name to collide), then feed keys
-   on stdin — one per line, spaces preserved:
+   Save it as `"$SCRATCH/ac_trust.py"`.
+
+2. Check current state (fresh scratch is never trusted, but run it —
+   it also surfaces a corrupt config file, which is a STOP):
 
    ```bash
    STATE="/tmp/ac-artifacts-state-${AGENTCONTROL_SESSION:-ac-manual}"
    SCRATCH="$(cat "$STATE")"
-   printf '%s\n' "$SCRATCH" | python3 "$SCRATCH/ac_trust_check.py"
+   printf '%s\n' "$SCRATCH" | python3 "$SCRATCH/ac_trust.py" check
    ```
 
-   (`True` → skip to step 4. Anything else → untrusted.) A corrupt
-   file is a STOP, not an overwrite case.
+   `True` → skip to step 4. Anything else → untrusted, consent flow.
 
-2. **Ask the user explicitly**: "`claude --bg` needs a trusted working
-   directory; I will mark the empty temp dir `$SCRATCH` as trusted in
-   `<trust file>` (same flag the interactive dialog writes). OK?" —
-   proceed only on a clear yes. If declined: they can run `claude`
-   once interactively inside `$SCRATCH` and accept the prompt, or you
-   stop and report.
+3. **Ask the user explicitly**, naming BOTH consequences: "`claude
+   --bg` needs a trusted working directory; I will mark the empty temp
+   dir `$SCRATCH` as trusted in `<resolved trust file>` (same flag the
+   interactive dialog writes, under the config lock with a backup).
+   This writes to your global Claude config — a concurrent claude
+   process could in theory still lose an unrelated write in a tiny
+   window. OK?" — proceed only on a clear yes. If declined: they run
+   `claude` once interactively inside `$SCRATCH` and accept the trust
+   prompt, or you stop and report.
 
-3. With consent, write the flag atomically — same pattern: save the
-   snippet as `"$SCRATCH/ac_trust_write.py"`, keys on stdin:
+4. With consent, write — keys on stdin, one per line:
 
    ```bash
    STATE="/tmp/ac-artifacts-state-${AGENTCONTROL_SESSION:-ac-manual}"
    SCRATCH="$(cat "$STATE")"
-   printf '%s\n' "$SCRATCH" | python3 "$SCRATCH/ac_trust_write.py"
+   printf '%s\n' "$SCRATCH" | python3 "$SCRATCH/ac_trust.py" write
    ```
 
-   ```python
-   import json, os, sys, tempfile
-   cj = os.environ.get('CLAUDE_CONFIG_DIR')
-   cj = os.path.join(cj, '.claude.json') if cj else \
-        os.path.expanduser('~/.claude.json')
-   try:
-       d = json.load(open(cj))
-   except FileNotFoundError:
-       d = {}                          # absent → fresh init is fine
-   except (OSError, json.JSONDecodeError) as e:
-       sys.exit(f'refusing to overwrite {cj}: unreadable/corrupt ({e}) — '
-                'restore a backup or repair it first')
-   projs = d.setdefault('projects', {})
-   for k in sys.stdin.read().splitlines():
-       if k:
-           projs.setdefault(k, {})['hasTrustDialogAccepted'] = True
-   os.makedirs(os.path.dirname(cj), exist_ok=True)
-   fd, tmp = tempfile.mkstemp(dir=os.path.dirname(cj))
-   with os.fdopen(fd, 'w') as f:
-       json.dump(d, f)
-   os.replace(tmp, cj)
-   ```
-
-- The tmp+rename avoids a torn file but does NOT protect against lost
-  updates: other `claude` processes rewrite the file on exit. Keep the
-  read-modify-write tight.
+- The lock + re-read-under-lock + tmp/rename + `.ac-artifacts-bak`
+  backup is best-effort cooperation with the CLI's own
+  `saveConfigWithLock`: it eliminates the stale-read clobber for
+  well-behaved writers, but the CLI's internal "storage interface"
+  lock is not a public protocol — hence the explicit consent wording
+  above and the post-write verification (the `--bg` retry in step 5
+  proves the flag landed).
 - The trust entry for `$SCRATCH` is **persistent**: after cleanup it
-  points at a deleted directory — harmless dead weight. If you want it
-  gone, remove `projects["$SCRATCH"]` with the same atomic pattern
-  after `claude rm` (optional; another small lost-update window).
-- If the file is not writable, the interactive-trust fallback is the
-  only path — report it and stop.
+  points at a deleted directory — harmless dead weight. Optional
+  removal: delete `projects["$SCRATCH"]` with the same locked pattern
+  after `claude rm`.
+- If the lock cannot be taken or the file is unwritable, the
+  interactive-trust fallback is the only path — report it and stop.
 
 ### 4. Compose a self-contained prompt
 
@@ -245,8 +282,8 @@ SCRATCH="$(cat "$STATE")"
   recursively delegate. MCP tools (claude-artifacts) and built-ins are
   unaffected.
 - Parse the short id from the `backgrounded · <id>` line (e.g.
-  `072a83e5`). If the output says `Workspace not trusted`, do step 3
-  (with consent) and retry **once**.
+  `072a83e5`). If the output says `Workspace not trusted`, run the
+  step-3 write (with consent) and retry **once**.
 - Optional flags pass through when needed: `--permission-mode`,
   `--model`. Prefer the narrowest grant — a bg session cannot answer
   permission prompts. Ask the user before `bypassPermissions`.
