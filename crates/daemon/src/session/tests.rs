@@ -2536,3 +2536,39 @@ async fn native_compact_usage_drop_ends_episode() {
     assert_eq!(s.meta_snapshot().state, "idle");
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+/// #525 (revue) : une compaction native RÉUSSIE purge les /compact
+/// auto encore en file — sinon le drain enchaînerait une seconde
+/// compaction derrière celle de l'agent. Sur échec/annulation ils
+/// restent (filet daemon) ; les /compact manuels ne sont jamais
+/// purgés.
+#[tokio::test]
+async fn native_compact_success_purges_queued_auto() {
+    let (s, dir) = tmp_session("compact-native-purge");
+    let cu = |status: &str| serde_json::json!({"update": {"sessionUpdate": "compaction_update", "status": status}});
+    let auto_compacts = || {
+        s.prompt_queue
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|i| i.text == "/compact" && i.src == PromptSrc::Auto)
+            .count()
+    };
+    s.enqueue_prompt("/compact", true, PromptSrc::Auto);
+    s.enqueue_prompt("/compact --keep", true, PromptSrc::User);
+    s.handle_session_update(&cu("in_progress")).await;
+    s.handle_session_update(&cu("completed")).await;
+    assert_eq!(auto_compacts(), 0, "auto /compact non purgé après succès");
+    assert!(s
+        .prompt_queue
+        .lock()
+        .unwrap()
+        .iter()
+        .any(|i| i.text == "/compact --keep"));
+    // Échec : le /compact auto reste — c'est le filet daemon.
+    s.enqueue_prompt("/compact", true, PromptSrc::Auto);
+    s.handle_session_update(&cu("in_progress")).await;
+    s.handle_session_update(&cu("failed")).await;
+    assert_eq!(auto_compacts(), 1, "/compact auto perdu après échec");
+    let _ = std::fs::remove_dir_all(&dir);
+}

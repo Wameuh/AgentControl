@@ -1399,9 +1399,13 @@ impl Session {
             let (next, src, mut peer) = {
                 let mut q = self.prompt_queue.lock().unwrap();
                 // /compact attend la fin de tous les prompts en vol
-                // (steers concurrents inclus — voir compact_delivery_wait).
+                // (steers concurrents inclus — voir compact_delivery_wait)
+                // et une compaction native en cours : la livrer
+                // pendant elle enchaînerait une seconde compaction
+                // derrière celle de l'agent (#525 revue).
                 if q.front().is_some_and(item_is_compact)
-                    && self.active_prompts.load(Ordering::SeqCst) > 0
+                    && (self.active_prompts.load(Ordering::SeqCst) > 0
+                        || self.agent_compacting.load(Ordering::SeqCst))
                 {
                     break;
                 }

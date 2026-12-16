@@ -1981,9 +1981,10 @@ impl Session {
                     self.end_compact("context compacted", false);
                 }
                 // Filet compaction native (#525) : soldée aussi par la
-                // chute de jauge si le terminal ACP n'est jamais arrivé.
+                // chute de jauge si le terminal ACP n'est jamais arrivé
+                // — une jauge qui tombe est une compaction réussie.
                 if agent_compact_done {
-                    self.note_agent_compact_end();
+                    self.note_agent_compact_end(true);
                 }
                 if let Some((u, s)) = auto_compact {
                     self.request_auto_compact(u, s);
@@ -2043,8 +2044,10 @@ impl Session {
                     // les réessais si le compact ne réduit rien.
                     self.end_compact(reason, cancelled);
                     // Compaction native terminée : l'état « compacting »
-                    // posé par l'in_progress est rendu (#525).
-                    self.note_agent_compact_end();
+                    // posé par l'in_progress est rendu (#525). Succès
+                    // seul → purge des /compact auto en file (double
+                    // compaction) ; échec/annulation → filet daemon.
+                    self.note_agent_compact_end(!cancelled && !failed);
                 }
             }
             acp::Mapped::CompactionProgress => {

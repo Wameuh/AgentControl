@@ -3064,10 +3064,26 @@ async fn voluntary_kill_emits_no_exit_notice() {
 /// le retire, absent → environnement inchangé.
 #[tokio::test]
 async fn auto_compact_env_maps_to_disable_auto_compact() {
-    for (acpd, want) in [(Some("off"), Some("1")), (Some("on"), None), (None, None)] {
+    // (ACPD_AUTO_COMPACT, DISABLE_AUTO_COMPACT hérité de l'adaptateur,
+    //  valeur attendue dans l'env du claude spawné)
+    for (acpd, inherit_disable, want) in [
+        (Some("off"), false, Some("1")),
+        (Some("on"), false, None),
+        // « on » doit RETIRER un DISABLE_AUTO_COMPACT hérité
+        // (env_remove) — pas seulement ne pas l'ajouter.
+        (Some("on"), true, None),
+        (None, false, None),
+    ] {
         let mut scen = init_scenario(json!([]));
+        let mut env = serde_json::Map::new();
         if let Some(v) = acpd {
-            scen["_env"] = json!({"ACPD_AUTO_COMPACT": v});
+            env.insert("ACPD_AUTO_COMPACT".into(), json!(v));
+        }
+        if inherit_disable {
+            env.insert("DISABLE_AUTO_COMPACT".into(), json!("1"));
+        }
+        if !env.is_empty() {
+            scen["_env"] = Value::Object(env);
         }
         let (mut c, dir) = start(scen).await;
         handshake(&mut c).await;
@@ -3079,7 +3095,7 @@ async fn auto_compact_env_maps_to_disable_auto_compact() {
         assert_eq!(
             env.get("DISABLE_AUTO_COMPACT").and_then(Value::as_str),
             want,
-            "ACPD_AUTO_COMPACT={acpd:?} → DISABLE_AUTO_COMPACT attendu {want:?} ; dump={dump}"
+            "ACPD_AUTO_COMPACT={acpd:?} inherit={inherit_disable} → DISABLE_AUTO_COMPACT attendu {want:?} ; dump={dump}"
         );
     }
 }

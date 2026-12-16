@@ -225,13 +225,25 @@ impl Session {
 
     /// Symétrique de note_agent_compact_start : le drapeau tombe et
     /// l'état « compacting » est remplacé par celui que la session
-    /// aurait sans la compaction — working si un tour est en vol (la
-    /// compaction native a lieu en plein tour), waiting_input si une
-    /// permission/question attend, idle sinon. Si l'état a été pris
-    /// entre-temps (erreur, mort, hold daemon) on ne l'écrase pas.
-    pub(super) fn note_agent_compact_end(&self) {
+    /// aurait sans la compaction — waiting_input si une
+    /// permission/question attend, working si un tour est en vol
+    /// (la compaction native a lieu en plein tour), idle sinon. Si
+    /// l'état a été pris entre-temps (erreur, mort, hold daemon) on
+    /// ne l'écrase pas.
+    /// `succeeded` : la compaction native a réellement réduit le
+    /// contexte → les /compact AUTO encore en file sont purgés (ils
+    /// enchaîneleraient une Seconde compaction inutile, #525 revue) ;
+    /// sur échec/annulation ils restent — filet daemon. Les /compact
+    /// manuels (src User) ne sont jamais purgés.
+    pub(super) fn note_agent_compact_end(&self, succeeded: bool) {
         if !self.agent_compacting.swap(false, Ordering::SeqCst) {
             return;
+        }
+        if succeeded {
+            self.prompt_queue
+                .lock()
+                .unwrap()
+                .retain(|t| !(super::prompt::item_is_compact(t) && t.src == PromptSrc::Auto));
         }
         if self.meta.lock().unwrap().state != "compacting" {
             return;
