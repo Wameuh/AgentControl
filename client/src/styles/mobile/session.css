@@ -189,8 +189,11 @@ body.android.m-in-session:not(.m-map) #m-sbar {
   background: var(--panel-solid); border-bottom: 1px solid var(--line);
 }
 body.android #m-sbar button {
-  border: 0; background: none; color: var(--fg); flex: none;
+  border: 0; background: none; color: var(--fg);
 }
+/* flex:none hors du titre : la règle ci-dessus est plus spécifique que
+   #m-sbar-title et l'emporterait sur son flex:1 — la barre déborderait. */
+body.android #m-sbar button:not(#m-sbar-title) { flex: none; }
 body.android #m-sbar-nav {
   font-size: 24px; min-width: 44px; min-height: 44px; padding: 8px;
 }
