@@ -364,6 +364,7 @@ pub(crate) fn install_cmds_for(id: &str) -> Option<&'static [&'static [&'static 
 /// - `"command_missing"` : id hors registre ou spec sans `detect`
 ///   (gemini/opencode : la commande cherchée EST l'outil) — les
 ///   binaires recherchés sont ceux du profil.
+///
 /// `resolves` = même prédicat « argv[0] résolvable » que sync.
 pub(crate) fn unavailable_reason(id: &str, resolves: &dyn Fn(&str) -> bool) -> &'static str {
     let Some(spec) = KNOWN_ADAPTERS.iter().find(|s| s.id == id) else {
