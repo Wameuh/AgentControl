@@ -209,7 +209,9 @@ A few concrete setups — every bullet is something you can do today:
   dedicated model), and sessions can carry an optional advisor model
   declared per profile.
 - **Give every agent AgentControl's skills for free**: at each spawn the
-  daemon syncs its bundled skills (`acctl`, `ac-wait`, `ac-steps`) into
+  daemon syncs its bundled skills (`acctl`, `ac-wait`, `ac-steps`,
+  `ac-artifacts` — the last one a stopgap for interactive-only Claude
+  capabilities like artifacts, see "Known limitations") into
   the directories your provider scans (`.claude/skills/`,
   `.agents/skills/`…) inside the session's folder — and adds them to the
   repo's `.git/info/exclude`, so `git status` stays clean without
@@ -281,7 +283,11 @@ tunnel, token-protected): zero install on the client side.
   feature request
   [#93796](https://github.com/anthropics/claude-code/issues/93796)).
   `claude --bg` keeps them but exposes no programmatic input channel,
-  so there is no supported workaround yet. Ordinary claude.ai connectors (e.g.
+  so there is no *supported* workaround yet. An unofficial stopgap
+  exists: the embedded `ac-artifacts` skill delegates the task to a
+  `claude --bg` background session and extracts the artifact link from
+  its transcript (double token cost, artifacts stay private, workspace
+  trust must be consented). Ordinary claude.ai connectors (e.g.
   Claude Docs) do work: the adapter now waits for them to finish
   connecting before sending the first prompt.
 
