@@ -209,7 +209,9 @@ A few concrete setups — every bullet is something you can do today:
   dedicated model), and sessions can carry an optional advisor model
   declared per profile.
 - **Give every agent AgentControl's skills for free**: at each spawn the
-  daemon syncs its bundled skills (`acctl`, `ac-wait`, `ac-steps`) into
+  daemon syncs its bundled skills (`acctl`, `ac-wait`, `ac-steps`,
+  `ac-artifacts` — the last one a stopgap for interactive-only Claude
+  capabilities like artifacts, see "Known limitations") into
   the directories your provider scans (`.claude/skills/`,
   `.agents/skills/`…) inside the session's folder — and adds them to the
   repo's `.git/info/exclude`, so `git status` stays clean without

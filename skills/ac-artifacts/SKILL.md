@@ -55,7 +55,16 @@ SCRATCH="$(mktemp -d -t ac-artifacts-XXXX)"
 mkdir -p "$SCRATCH/inputs"
 # copy the input files the artifact needs INTO the scratch dir:
 cp -r <needed files/dirs> "$SCRATCH/inputs/"
+# PERSIST the path — shell vars may not survive tool calls or the
+# user-consent wait; every later step reads it back from this file:
+printf '%s' "$SCRATCH" > /tmp/ac-artifacts-scratch
 ```
+
+`/tmp/ac-artifacts-scratch` is the single source of truth for the
+scratch path: `SCRATCH="$(cat /tmp/ac-artifacts-scratch)"` at the start
+of every later step that needs it. NEVER re-run `mktemp` — a second
+scratch would be untrusted, empty of your copied inputs, and missed by
+cleanup.
 
 Running the bg inside a dedicated scratch dir — NOT the user's repo —
 is what contains it: Claude Code isolates file writes into
@@ -124,7 +133,7 @@ Claude config. Before writing you MUST:
    printf '%s\n' "$SCRATCH" | python3 /tmp/ac_trust_check.py
    ```
 
-   (`True` → skip to step 5. Anything else → untrusted.) A corrupt
+   (`True` → skip to step 4. Anything else → untrusted.) A corrupt
    file is a STOP, not an overwrite case.
 
 2. **Ask the user explicitly**: "`claude --bg` needs a trusted working
@@ -199,7 +208,7 @@ breaks easily.
 ### 5. Launch
 
 ```bash
-SCRATCH="$(mktemp -d -t ac-artifacts-XXXX)"   # reuse the step-1 value
+SCRATCH="$(cat /tmp/ac-artifacts-scratch)"   # the step-1 dir — never mktemp again
 (cd "$SCRATCH" && CLAUDE_CODE_ARTIFACT_AUTO_OPEN=0 \
     claude --bg --disable-slash-commands "<self-contained prompt>")
 ```
@@ -294,9 +303,11 @@ summary.
 ### 8. Cleanup — ALWAYS, even on failure
 
 ```bash
+SCRATCH="$(cat /tmp/ac-artifacts-scratch)"
 claude stop <id>          # only if still listed active — ignore errors
 claude rm <id>            # always attempt; the transcript survives
 rm -rf "$SCRATCH"         # the scratch dir is yours — safe to remove
+rm -f /tmp/ac-artifacts-scratch /tmp/ac_trust_check.py /tmp/ac_trust_write.py
 ```
 
 Because the bg ran contained in the scratch dir, `rm` should succeed
