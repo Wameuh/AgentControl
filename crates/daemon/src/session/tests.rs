@@ -2572,3 +2572,37 @@ async fn native_compact_success_purges_queued_auto() {
     assert_eq!(auto_compacts(), 1, "/compact auto perdu après échec");
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+/// #525 (revue r3) : un terminal « cancelled » (status:null sans
+/// compact_result côté adaptateur — skip PreCompact, interrupt)
+/// solde l'épisode comme un échec : état rendu, /compact auto conservé.
+/// Et un « completed » SANS in_progress préalable (annonce perdue)
+/// purge quand même le /compact auto en file.
+#[tokio::test]
+async fn native_compact_cancelled_and_late_success() {
+    let (s, dir) = tmp_session("compact-native-cancel");
+    let cu = |status: &str| serde_json::json!({"update": {"sessionUpdate": "compaction_update", "status": status}});
+    let auto_compacts = || {
+        s.prompt_queue
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|i| i.text == "/compact" && i.src == PromptSrc::Auto)
+            .count()
+    };
+    s.enqueue_prompt("/compact", true, PromptSrc::Auto);
+    s.handle_session_update(&cu("in_progress")).await;
+    s.handle_session_update(&cu("cancelled")).await;
+    assert!(!s.agent_compacting.load(Ordering::SeqCst));
+    assert_eq!(s.meta_snapshot().state, "idle");
+    assert_eq!(auto_compacts(), 1, "/compact auto perdu après annulation");
+    // Succès tardif sans in_progress : la purge ne dépend pas du
+    // drapeau — la compaction a réussi, le /compact auto est purgé.
+    s.handle_session_update(&cu("completed")).await;
+    assert_eq!(
+        auto_compacts(),
+        0,
+        "/compact auto non purgé après succès tardif"
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}

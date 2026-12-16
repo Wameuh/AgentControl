@@ -236,14 +236,18 @@ impl Session {
     /// sur échec/annulation ils restent — filet daemon. Les /compact
     /// manuels (src User) ne sont jamais purgés.
     pub(super) fn note_agent_compact_end(&self, succeeded: bool) {
-        if !self.agent_compacting.swap(false, Ordering::SeqCst) {
-            return;
-        }
+        // La purge précède le test du drapeau : un terminal « completed »
+        // peut arriver sans in_progress préalable (annonce perdue) — la
+        // compaction native a quand même réussi et le /compact auto en
+        // file reste à purger (#525 revue).
         if succeeded {
             self.prompt_queue
                 .lock()
                 .unwrap()
                 .retain(|t| !(super::prompt::item_is_compact(t) && t.src == PromptSrc::Auto));
+        }
+        if !self.agent_compacting.swap(false, Ordering::SeqCst) {
+            return;
         }
         if self.meta.lock().unwrap().state != "compacting" {
             return;

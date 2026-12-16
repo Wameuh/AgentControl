@@ -3159,3 +3159,95 @@ async fn compact_result_terminal_dedupes_boundary() {
         .collect();
     assert_eq!(statuses, ["in_progress", "completed"], "{updates:?}");
 }
+
+/// #525 (revue r3) : status:null SANS compact_result ni permissionMode
+/// pendant un épisode ouvert = fin sans résultat (skip/blocage
+/// PreCompact, interrupt, vieux CLI) → terminal « cancelled » — sinon
+/// le démon restait coincé en « compacting ». Un compact_boundary
+/// ultérieur (vieux CLI) doit rester libre d'émettre « completed », et
+/// les frames status:null + permissionMode (annonce de mode) ne
+/// doivent PAS solder l'épisode.
+#[tokio::test]
+async fn status_null_without_result_ends_episode() {
+    // Skip : compacting → status:null nu → cancelled.
+    let skip_turn = json!([
+        {"type":"system","subtype":"status","status":"compacting"},
+        {"type":"system","subtype":"status","status":null},
+        {"type":"result","subtype":"success","is_error":false,"stop_reason":"end_turn",
+         "usage":{"input_tokens":1,"output_tokens":1},"total_cost_usd":0.0}
+    ]);
+    let (mut c, _d) = start(init_scenario(json!([skip_turn]))).await;
+    let r = handshake(&mut c).await;
+    let sid = r["sessionId"].as_str().unwrap().to_string();
+    send_prompt(&mut c, &sid, "go").await;
+    let updates: Vec<Value> = c
+        .notes
+        .lock()
+        .unwrap()
+        .iter()
+        .filter_map(|n| update_of(n, "compaction_update").cloned())
+        .collect();
+    let statuses: Vec<&str> = updates
+        .iter()
+        .filter_map(|u| u["status"].as_str())
+        .collect();
+    assert_eq!(statuses, ["in_progress", "cancelled"], "{updates:?}");
+
+    // Vieux CLI : status:null sans résultat PUIS compact_boundary →
+    // cancelled puis completed (le boundary n'est pas dédupliqué).
+    let old_cli_turn = json!([
+        {"type":"system","subtype":"status","status":"compacting"},
+        {"type":"system","subtype":"status","status":null},
+        {"type":"system","subtype":"compact_boundary","compact_metadata":{
+            "trigger":"auto","pre_tokens":90000,"post_tokens":12000,"duration_ms":50}},
+        {"type":"result","subtype":"success","is_error":false,"stop_reason":"end_turn",
+         "usage":{"input_tokens":1,"output_tokens":1},"total_cost_usd":0.0}
+    ]);
+    let (mut c, _d) = start(init_scenario(json!([old_cli_turn]))).await;
+    let r = handshake(&mut c).await;
+    let sid = r["sessionId"].as_str().unwrap().to_string();
+    send_prompt(&mut c, &sid, "go").await;
+    let updates: Vec<Value> = c
+        .notes
+        .lock()
+        .unwrap()
+        .iter()
+        .filter_map(|n| update_of(n, "compaction_update").cloned())
+        .collect();
+    let statuses: Vec<&str> = updates
+        .iter()
+        .filter_map(|u| u["status"].as_str())
+        .collect();
+    assert_eq!(
+        statuses,
+        ["in_progress", "cancelled", "completed"],
+        "{updates:?}"
+    );
+
+    // status:null + permissionMode = annonce de mode, PAS une fin
+    // d'épisode : compacting → status:null/permissionMode → compact_result.
+    let mode_turn = json!([
+        {"type":"system","subtype":"status","status":"compacting"},
+        {"type":"system","subtype":"status","status":null,"permissionMode":"default"},
+        {"type":"system","subtype":"status","status":null,
+         "compact_result":"success"},
+        {"type":"result","subtype":"success","is_error":false,"stop_reason":"end_turn",
+         "usage":{"input_tokens":1,"output_tokens":1},"total_cost_usd":0.0}
+    ]);
+    let (mut c, _d) = start(init_scenario(json!([mode_turn]))).await;
+    let r = handshake(&mut c).await;
+    let sid = r["sessionId"].as_str().unwrap().to_string();
+    send_prompt(&mut c, &sid, "go").await;
+    let updates: Vec<Value> = c
+        .notes
+        .lock()
+        .unwrap()
+        .iter()
+        .filter_map(|n| update_of(n, "compaction_update").cloned())
+        .collect();
+    let statuses: Vec<&str> = updates
+        .iter()
+        .filter_map(|u| u["status"].as_str())
+        .collect();
+    assert_eq!(statuses, ["in_progress", "completed"], "{updates:?}");
+}

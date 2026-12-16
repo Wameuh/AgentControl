@@ -1034,20 +1034,18 @@ async fn handle_system(shared: &Arc<Shared>, v: &Value) {
             }
         }
         "status" => {
-            // compact_result est le terminal de l'épisode (status:null)
-            // : success → completed, sinon failed/cancelled + compact_error.
-            // Sans lui un échec ou un interrupt de compaction laissait le
-            // démon bloqué en « compacting » — aucun compact_boundary ne
-            // suit un échec (#525 revue). compact_boundary peut suivre un
-            // succès : dédupliqué par compact_terminal_sent.
+            // compact_result est le terminal de l'épisode : success →
+            // completed, sinon failed/cancelled + compact_error. Toujours
+            // émis, même si compact_terminal_sent est resté vrai d'un
+            // épisode précédent sans status « compacting » (compaction
+            // trop courte pour être annoncée) — seul le compact_boundary
+            // qui peut suivre se déduplique.
             if let Some(res) = v.get("compact_result").and_then(Value::as_str) {
-                let mut i = shared.info.lock().unwrap();
-                i.compact_open = false;
-                if i.compact_terminal_sent {
-                    return;
+                {
+                    let mut i = shared.info.lock().unwrap();
+                    i.compact_open = false;
+                    i.compact_terminal_sent = true;
                 }
-                i.compact_terminal_sent = true;
-                drop(i);
                 let status = match res {
                     "success" => "completed",
                     "cancelled" | "canceled" => "cancelled",
@@ -1076,6 +1074,35 @@ async fn handle_system(shared: &Arc<Shared>, v: &Value) {
                 shared.update(json!({
                     "sessionUpdate": "compaction_update",
                     "status": "in_progress",
+                }));
+                return;
+            }
+            // status:null SANS compact_result ni permissionMode pendant
+            // un épisode ouvert = fin sans résultat (skip/blocage
+            // PreCompact, interrupt, CLI ancien) : terminal « cancelled »
+            // — sans lui l'épisode restait ouvert à jamais et le démon
+            // ne soldait jamais « compacting » (#525 revue). Un
+            // compact_boundary ultérieur (vieux CLI) reste libre
+            // d'émettre « completed » : compact_terminal_sent n'est PAS
+            // posé ici. Les frames status:null + permissionMode sont une
+            // autre famille (annonce de mode) — exclues.
+            let ended = {
+                let mut i = shared.info.lock().unwrap();
+                if i.compact_open
+                    && matches!(v.get("status"), Some(Value::Null))
+                    && v.get("permissionMode").is_none()
+                {
+                    i.compact_open = false;
+                    true
+                } else {
+                    false
+                }
+            };
+            if ended {
+                shared.update(json!({
+                    "sessionUpdate": "compaction_update",
+                    "status": "cancelled",
+                    "error": "compaction ended without compact_result",
                 }));
             }
         }
