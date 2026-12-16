@@ -1784,6 +1784,7 @@ impl Session {
                 // et un `plan` rejoué dupliquerait un message entier).
                 let replaying = self.loading_replay.load(Ordering::SeqCst);
                 let mut compact_done = false;
+                let mut agent_compact_done = false;
                 let mut auto_compact: Option<(u64, u64)> = None;
                 match &kind {
                     EventKind::ModeChanged { mode } => {
@@ -1936,6 +1937,14 @@ impl Session {
                         {
                             compact_done = true;
                         }
+                        // Filet compaction native (#525) : le terminal
+                        // ACP peut manquer (ancien adaptateur, frame
+                        // perdue) — une chute de jauge pendant une
+                        // compaction native est le signal de fin le
+                        // plus fiable (le contexte est réellement réduit).
+                        agent_compact_done = !replaying
+                            && self.agent_compacting.load(Ordering::SeqCst)
+                            && prev_used.is_some_and(|u| *used < u);
                         // Compact auto au seuil : déclenché au
                         // FRANCHISSEMENT (prev sous seuil → now au-dessus)
                         // — un usage qui reste haut après un compact
@@ -1970,8 +1979,10 @@ impl Session {
                 }
                 if compact_done {
                     self.end_compact("context compacted", false);
-                    // La chute de jauge solde aussi une compaction
-                    // native sans compact_boundary explicite.
+                }
+                // Filet compaction native (#525) : soldée aussi par la
+                // chute de jauge si le terminal ACP n'est jamais arrivé.
+                if agent_compact_done {
                     self.note_agent_compact_end();
                 }
                 if let Some((u, s)) = auto_compact {

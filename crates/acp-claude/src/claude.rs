@@ -72,6 +72,14 @@ pub struct Info {
     /// démon connaît déjà la cause (« claude process killed »,
     /// respawn #501). Posé par kill(), lu par finish_dead.
     pub expect_exit: bool,
+    /// Épisode de compaction native en cours : `status:"compacting"`
+    /// vu, terminal pas encore émis. Déduplique les status compacting
+    /// répétés (~30 s) et le couple compact_result → compact_boundary.
+    pub compact_open: bool,
+    /// Un compaction_update terminal a déjà été émis pour l'épisode
+    /// courant (compact_result prime ; compact_boundary ne doit pas
+    /// doublonner le « completed » qui suit un succès).
+    pub compact_terminal_sent: bool,
 }
 
 impl Info {
@@ -681,6 +689,8 @@ pub async fn spawn(
             cost_total: 0.0,
             dead: false,
             expect_exit: false,
+            compact_open: false,
+            compact_terminal_sent: false,
         }),
     });
     let shared = shared_placeholder.clone();
@@ -999,10 +1009,22 @@ async fn handle_system(shared: &Arc<Shared>, v: &Value) {
             let post = meta.get("post_tokens").and_then(Value::as_u64).unwrap_or(0);
             let pre = meta.get("pre_tokens").and_then(Value::as_u64).unwrap_or(0);
             tracing::info!("compact_boundary trigger={trigger} pre={pre} post={post}");
-            shared.update(json!({
-                "sessionUpdate": "compaction_update",
-                "status": "completed",
-            }));
+            // Si compact_result a déjà soldé l'épisode (chemin nominal
+            // des CLI récents), ne pas doublonner le terminal — mais
+            // l'épisode reste refermé et l'usage post_tokens émis.
+            let already = {
+                let mut i = shared.info.lock().unwrap();
+                let sent = i.compact_terminal_sent;
+                i.compact_open = false;
+                i.compact_terminal_sent = false;
+                sent
+            };
+            if !already {
+                shared.update(json!({
+                    "sessionUpdate": "compaction_update",
+                    "status": "completed",
+                }));
+            }
             if post > 0 {
                 // usage_size peut être 0 avant le premier result →
                 // même repli que context_usage.
@@ -1012,8 +1034,45 @@ async fn handle_system(shared: &Arc<Shared>, v: &Value) {
             }
         }
         "status" => {
-            let s = v.get("status").and_then(Value::as_str).unwrap_or("");
-            if s == "compacting" {
+            // compact_result est le terminal de l'épisode (status:null)
+            // : success → completed, sinon failed/cancelled + compact_error.
+            // Sans lui un échec ou un interrupt de compaction laissait le
+            // démon bloqué en « compacting » — aucun compact_boundary ne
+            // suit un échec (#525 revue). compact_boundary peut suivre un
+            // succès : dédupliqué par compact_terminal_sent.
+            if let Some(res) = v.get("compact_result").and_then(Value::as_str) {
+                let mut i = shared.info.lock().unwrap();
+                i.compact_open = false;
+                if i.compact_terminal_sent {
+                    return;
+                }
+                i.compact_terminal_sent = true;
+                drop(i);
+                let status = match res {
+                    "success" => "completed",
+                    "cancelled" | "canceled" => "cancelled",
+                    _ => "failed",
+                };
+                let mut u = json!({
+                    "sessionUpdate": "compaction_update",
+                    "status": status,
+                });
+                if let Some(e) = v.get("compact_error").and_then(Value::as_str) {
+                    u["error"] = json!(e);
+                }
+                shared.update(u);
+                return;
+            }
+            if v.get("status").and_then(Value::as_str) == Some("compacting") {
+                // Re-émis toutes les ~30 s pendant la compaction : une
+                // seule annonce in_progress par épisode.
+                let mut i = shared.info.lock().unwrap();
+                if i.compact_open {
+                    return;
+                }
+                i.compact_open = true;
+                i.compact_terminal_sent = false;
+                drop(i);
                 shared.update(json!({
                     "sessionUpdate": "compaction_update",
                     "status": "in_progress",

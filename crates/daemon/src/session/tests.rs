@@ -2489,7 +2489,9 @@ async fn native_compact_state_visible() {
 #[tokio::test]
 async fn native_compact_midturn_restores_working() {
     let (s, dir) = tmp_session("compact-native-turn");
-    s.busy.store(true, Ordering::SeqCst);
+    // Un tour session/prompt réellement en vol (active_prompts, pas
+    // le drapeau busy du runner).
+    s.active_prompts.store(1, Ordering::SeqCst);
     s.set_state("working");
     let cu = |status: &str| serde_json::json!({"update": {"sessionUpdate": "compaction_update", "status": status}});
     s.handle_session_update(&cu("in_progress")).await;
@@ -2512,5 +2514,25 @@ async fn native_compact_progress_respects_hold() {
     s.handle_session_update(&cu("completed")).await;
     assert!(s.compacting.lock().unwrap().is_none());
     assert!(s.prompt_queue.lock().unwrap().is_empty());
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// #525 : filet — une chute de jauge pendant une compaction native
+/// solde l'épisode même sans compaction_update terminal (ancien
+/// adaptateur, frame perdue) : l'état « compacting » ne reste pas
+/// collé.
+#[tokio::test]
+async fn native_compact_usage_drop_ends_episode() {
+    let (s, dir) = tmp_session("compact-native-drop");
+    let cu = |status: &str| serde_json::json!({"update": {"sessionUpdate": "compaction_update", "status": status}});
+    let usage = |used: u64| serde_json::json!({"update": {"sessionUpdate": "usage_update", "used": used, "size": 200_000}});
+    s.handle_session_update(&usage(150_000)).await;
+    s.handle_session_update(&cu("in_progress")).await;
+    assert_eq!(s.meta_snapshot().state, "compacting");
+    // Jauge qui chute sans terminal : le contexte a réellement été
+    // compacté → l'épisode est soldé.
+    s.handle_session_update(&usage(20_000)).await;
+    assert!(!s.agent_compacting.load(Ordering::SeqCst));
+    assert_eq!(s.meta_snapshot().state, "idle");
     let _ = std::fs::remove_dir_all(&dir);
 }

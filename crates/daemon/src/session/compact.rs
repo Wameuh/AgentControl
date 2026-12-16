@@ -236,14 +236,18 @@ impl Session {
         if self.meta.lock().unwrap().state != "compacting" {
             return;
         }
-        let next =
-            if self.busy.load(Ordering::SeqCst) || self.active_prompts.load(Ordering::SeqCst) > 0 {
-                "working"
-            } else if !self.pending_agent.lock().unwrap().is_empty() {
-                "waiting_input"
-            } else {
-                "idle"
-            };
+        // pending_agent d'abord : une permission/question en attente
+        // porte son propre état même si le tour est encore actif.
+        // `busy` n'est PAS une preuve de tour en vol (drapeau de
+        // runner/file) — active_prompts seul dit qu'un session/prompt
+        // est réellement en cours.
+        let next = if !self.pending_agent.lock().unwrap().is_empty() {
+            "waiting_input"
+        } else if self.active_prompts.load(Ordering::SeqCst) > 0 {
+            "working"
+        } else {
+            "idle"
+        };
         self.set_state(next);
     }
 
