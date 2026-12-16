@@ -386,13 +386,7 @@ pub(crate) fn detected_tools(id: &str, resolves: &dyn Fn(&str) -> bool) -> Vec<&
     KNOWN_ADAPTERS
         .iter()
         .find(|s| s.id == id)
-        .map(|s| {
-            s.detect
-                .iter()
-                .copied()
-                .filter(|b| resolves(b))
-                .collect()
-        })
+        .map(|s| s.detect.iter().copied().filter(|b| resolves(b)).collect())
         .unwrap_or_default()
 }
 
@@ -401,12 +395,9 @@ pub(crate) fn detected_tools(id: &str, resolves: &dyn Fn(&str) -> bool) -> Vec<&
 /// la commande exacte à montrer quand le cas est « adaptateur
 /// manquant installable ». `None` = pas de provisioning automatique.
 pub(crate) fn install_cmd_for(id: &str) -> Option<String> {
-    install_cmds_for(id).and_then(|cmds| cmds.first()).map(|argv| {
-        argv.iter()
-            .map(|s| s.trim())
-            .collect::<Vec<_>>()
-            .join(" ")
-    })
+    install_cmds_for(id)
+        .and_then(|cmds| cmds.first())
+        .map(|argv| argv.iter().map(|s| s.trim()).collect::<Vec<_>>().join(" "))
 }
 
 /// Binaires `acp-*` que la release est censée livrer à côté du démon

@@ -67,6 +67,10 @@ const EXCEPTIONS = {
   token_rotate: "acctl-only",
   // acctl-only : file de revue locale (acctl review …).
   review_report: "acctl-only",
+  // acctl-only : diagnostic « pourquoi indisponible » des agents
+  // (acctl agents doctor — #528) ; le frontend n'a pas d'écran
+  // doctor, il lit les champs unavailable de list_agents.
+  agents_doctor: "acctl-only",
   pr_review_request: "acctl-only",
   review_queue_request: "acctl-only",
   review_queue_status: "acctl-only",

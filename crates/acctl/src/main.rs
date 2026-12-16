@@ -537,10 +537,7 @@ async fn main() -> Result<()> {
                 }
                 Some("doctor") => {
                     let agent = args.get(2).cloned();
-                    println!(
-                        "{}",
-                        c.call(proto::ReqKind::AgentsDoctor { agent }).await?
-                    );
+                    println!("{}", c.call(proto::ReqKind::AgentsDoctor { agent }).await?);
                 }
                 _ => {
                     let mut v = c.call(proto::ReqKind::ListAgents).await?;

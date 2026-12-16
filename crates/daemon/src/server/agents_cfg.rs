@@ -735,7 +735,11 @@ impl Daemon {
                     }
                     tracing::info!(
                         "agent « {id} » {} (command_path)",
-                        if *ok { "now available" } else { "no longer available" }
+                        if *ok {
+                            "now available"
+                        } else {
+                            "no longer available"
+                        }
                     );
                 }
             }

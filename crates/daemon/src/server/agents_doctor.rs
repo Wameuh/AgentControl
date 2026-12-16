@@ -25,9 +25,7 @@
 //! ici au lieu d'être deviné.
 
 use super::agents_auto::KNOWN_ADAPTERS;
-use super::misc::{
-    command_path_live, command_search_dirs, searched_commands, unavailable_info_if,
-};
+use super::misc::{command_path_live, command_search_dirs, searched_commands, unavailable_info_if};
 use super::Daemon;
 use anyhow::Result;
 use serde_json::{json, Value};
@@ -121,10 +119,7 @@ impl Daemon {
     /// `profiles` = une fiche par profil (filtre `agent` optionnel,
     /// inconnu → erreur franche). additif : les vieux démons
     /// répondent « unknown variant ».
-    pub(super) async fn h_agents_doctor(
-        self: &Arc<Self>,
-        agent: Option<String>,
-    ) -> Result<Value> {
+    pub(super) async fn h_agents_doctor(self: &Arc<Self>, agent: Option<String>) -> Result<Value> {
         // Hot-reload d'abord : un profil `[agents.*]` édité à la main
         // ou un adaptateur installé à l'instant est vu tel quel.
         self.reload_agent_profiles().await;
@@ -138,7 +133,9 @@ impl Daemon {
         profiles.sort_by(|a, b| a["id"].as_str().cmp(&b["id"].as_str()));
         if let Some(want) = agent {
             anyhow::ensure!(
-                profiles.iter().any(|p| p["id"].as_str() == Some(want.as_str())),
+                profiles
+                    .iter()
+                    .any(|p| p["id"].as_str() == Some(want.as_str())),
                 "unknown agent: {want}"
             );
         }

@@ -996,10 +996,7 @@ mod tests {
         assert_eq!(v["reason"], "adapter_missing");
         assert_eq!(v["detected"], serde_json::json!(["codex"]));
         assert_eq!(v["installable"], true);
-        assert_eq!(
-            v["install_cmd"],
-            "npm i -g @agentclientprotocol/codex-acp"
-        );
+        assert_eq!(v["install_cmd"], "npm i -g @agentclientprotocol/codex-acp");
         assert_eq!(v["searched"], serde_json::json!(["codex-acp"]));
         // Rien du tout → cli_missing.
         let v = unavailable_info_if("codex", &p, &|_| false);
