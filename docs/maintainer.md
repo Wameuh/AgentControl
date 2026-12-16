@@ -294,14 +294,20 @@ id → `via:"config"`). A profile whose tool is installed but whose
 adapter is missing (e.g. `claude` CLI without `acp-claude`) is
 still listed, `available:false` — `list_agents` then exposes
 `unavailable:{searched, reason, detected, hint, installable,
-install_cmd}` where `reason` (#528) is `cli_missing` (the agent CLI
-itself is absent), `adapter_missing` (CLI found via a `detect`
-binary, the ACP adapter is not — the codex case: `codex` alone does
-not speak ACP, `codex-acp` is also required), or `command_missing`
-(outside the registry / spec without `detect`); shown localized in
-the new-session dialog, whose picker also lists unavailable-but-
-installable agents as one-click « Install » chips
-(`install_agent_adapter`, #277). Availability flips are logged to
+install_fixes, install_cmd}` where `reason` (#528) is `cli_missing`
+(the agent CLI itself is absent), `adapter_missing` (CLI found via a
+`detect` binary, the ACP adapter is not — the codex case: `codex`
+alone does not speak ACP, `codex-acp` is also required), or
+`command_missing` (outside the registry / spec without `detect` /
+profile pinning only custom commands / registry adapter already
+resolving while the profile's own command does not); shown localized
+in the new-session dialog, whose picker also lists unavailable-but-
+install-fixable agents as one-click « Install » chips
+(`install_agent_adapter`, #277) gated on `install_fixes` — true only
+when the registry install can actually repair THIS profile (a
+canonical spec command among its commands; `installable` alone stays
+registry-level, a custom pinned command like `/opt/codex-acp` is not
+fixable by `npm i -g`). Availability flips are logged to
 daemon.log (`agent « id » now available|no longer available`) and
 `acctl agents doctor [id]` (RPC `agents_doctor`, #528) answers
 « why not installed » without log spelunking: searched PATH dirs,
@@ -319,8 +325,9 @@ candidates for the third-party adapters (codex, gemini, opencode);
 `claude` declares none since #285 (`acp-claude` ships with the
 daemon — the Install action fails with the « update the daemon »
 hint instead of `npm i -g`). The `install_agent_adapter` RPC (button « Install » of
-the agent-capabilities dialog on `available:false` +
-`unavailable.installable`, or `acctl agents install <id>`) runs them
+the agent-capabilities dialog and the new-session chips on
+`available:false` + `unavailable.install_fixes` — `installable`
+fallback for older daemons — or `acctl agents install <id>`) runs them
 daemon-side, user-triggered only: no shell, never sudo, 300 s timeout,
 serialized, user-namespace only — when npm's global prefix is outside
 HOME the command gets `--prefix ~/.npm-global` (already in

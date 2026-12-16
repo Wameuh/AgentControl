@@ -24,8 +24,9 @@ const REASON_KEYS: Record<string, Key> = {
  *  `install_fixes` côté démon (l'install registre répare CE profil —
  *  commande canonique du spec, #528 review) ; absent = vieux démon
  *  sans le champ → repli sur `installable`. Une commande custom
- *  cassée (`/opt/codex-acp`) ou un cli_missing pur n'est pas
- *  réparée par `npm i -g` → pas de bouton. */
+ *  cassée (`/opt/codex-acp`) n'est pas réparée par `npm i -g` → pas
+ *  de bouton ; `cli_missing`/`command_missing` canoniques le sont
+ *  (codex-acp pose l'adaptateur, gemini pose le binaire cherché). */
 export function installCandidate(a: AgentOpt): boolean {
   if (a.available !== false || !a.unavailable) return false;
   return a.unavailable.install_fixes ?? (a.unavailable.installable === true);
