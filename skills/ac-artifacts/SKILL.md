@@ -18,9 +18,11 @@ from its transcript.
 This is a stopgap until a proper upstream path exists — expect double
 token cost (your turn + the bg turn) and no streaming.
 
-**Scope guard — recursion**: the delegated `claude --bg` inherits this
-session's environment and can see provisioned skills. Left alone it
-could invoke `ac-artifacts` and delegate AGAIN. Defenses applied
+**Scope guard — recursion**: a `claude --bg` session is hosted by the
+long-lived background supervisor and sees the skills provisioned on
+disk — it could invoke `ac-artifacts` and delegate AGAIN (exact env
+inheritance from the launching shell is NOT guaranteed; what it
+reliably sees is the on-disk skill set). Defenses applied
 below: launch with `--disable-slash-commands` (strips skills/commands
 from the bg session — MCP tools are unaffected) AND an explicit "do
 not delegate" line in the prompt. If you ever find yourself running
@@ -46,10 +48,12 @@ Two different locations, do not confuse them:
 - **transcripts dir**: `${CLAUDE_CONFIG_DIR:-$HOME/.claude}` —
   projects live under `<dir>/projects/`.
 
-`CLAUDE_CONFIG_DIR` matters: AgentControl agent profiles can inject it
-(multi-account setups) and the bg session inherits it — using `~`
-blindly writes consent into the wrong account and the transcript
-lookup fails.
+`CLAUDE_CONFIG_DIR` matters: it selects which supervisor/account the
+bg session joins (AgentControl agent profiles can inject it for
+multi-account setups), and the bg reads trust/transcripts from that
+config dir — using `~` blindly writes consent into the wrong account
+and the transcript lookup fails. Do NOT assume other env vars propagate
+to the bg — pass one-off variables via `--settings '{"env":{…}}'`.
 
 Then create the sandbox the bg session will live in — BEFORE any
 consent step, so the trust request names the right directory. State is
@@ -159,6 +163,11 @@ modern_dir = cd_env or os.path.expanduser('~')
 legacy = os.path.join(config_dir, '.config.json')
 modern = os.path.join(modern_dir, '.claude.json')
 cj = legacy if os.path.exists(legacy) else modern
+# canonicalize: ~/.claude.json is often a symlink (dotfiles/Nix/home-
+# manager). proper-lockfile resolves the real path before deriving
+# <file>.lock, and os.replace on a symlink would replace the LINK with
+# a regular file — so lock/backup/temp/rename all use the real target.
+cj = os.path.realpath(cj)
 lockdir = cj + '.lock'   # proper-lockfile: <file>.lock is a DIRECTORY
 
 def load():
@@ -365,7 +374,10 @@ while the row or its `sessionId` is missing; only AFTER you captured
 
 - `state: working` → keep polling.
 - `state: done`, `stopped`, `failed` → turn over, go to step 7.
-  `failed` is terminal: the transcript carries the real error.
+  `failed` is terminal: the transcript carries the real error. `state`
+  and `status` are independent axes — before extracting, re-read the
+  entry once and prefer a stable terminal read (no `status: busy`)
+  over a single snapshot.
 - `state: blocked` → alive but stuck (quota, permission it cannot
   get, waiting on input). Go to step 7 and let the transcript decide;
   report stalls honestly. `status: waiting` / `waitingFor` says what
