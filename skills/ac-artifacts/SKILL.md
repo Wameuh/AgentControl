@@ -29,7 +29,7 @@ native artifact/easel tools directly.
 
 ## Workflow
 
-### 1. Resolve paths and trust keys
+### 1. Resolve paths, create the scratch dir
 
 Two different locations, do not confuse them:
 
@@ -47,53 +47,57 @@ blindly writes consent into the wrong account and the transcript
 lookup fails. (Verified on 2.1.348: with `CLAUDE_CONFIG_DIR` set, the
 CLI reads/writes `<dir>/.claude.json`; without it, `~/.claude.json`.)
 
-**Trust keys**: `claude --bg` refuses untrusted workspaces:
+Then create the sandbox the bg session will live in — BEFORE any
+consent step, so the trust request names the right directory:
+
+```bash
+SCRATCH="$(mktemp -d -t ac-artifacts-XXXX)"
+mkdir -p "$SCRATCH/inputs"
+# copy the input files the artifact needs INTO the scratch dir:
+cp -r <needed files/dirs> "$SCRATCH/inputs/"
+```
+
+Running the bg inside a dedicated scratch dir — NOT the user's repo —
+is what contains it: Claude Code isolates file writes into
+`.claude/worktrees/` inside repos, nudges the agent to preserve them
+(commit/push), and uncommitted leftovers make `claude rm` refuse
+cleanup. In an empty scratch dir none of that applies.
+
+### 2. Determine the trust keys — scratch ONLY by default
+
+`claude --bg` refuses untrusted workspaces:
 
 ```
 Workspace not trusted. Run `claude` in <dir> once and accept the trust
 prompt, then retry.
 ```
 
+The check applies to the directory the bg session STARTS in — i.e.
+`$SCRATCH`. With inputs copied in (the default), NOTHING else needs to
+be trusted: the session cwd is never touched by the bg session, and an
+`--add-dir` is not used at all.
+
 The trust flag is `projects[<key>].hasTrustDialogAccepted` inside
-`$CLAUDE_JSON`. The `<key>` is NOT simply the cwd: inside a git repo
-the CLI keys on repo-level paths (repo root; for a linked worktree the
-docs say the main checkout root — empirically the worktree path itself
-is also accepted). Cover every candidate — compute them in Python
-(spaces in paths break shell splitting):
+`$CLAUDE_JSON`; for a non-repo directory the key is the directory path
+itself → **the only key needed is `"$SCRATCH"`**.
 
-```python
-import os, subprocess
-keys = [os.getcwd()]
-try:
-    top = subprocess.run(
-        ['git', 'rev-parse', '--show-toplevel'],
-        capture_output=True, text=True, check=True).stdout.strip()
-    keys.append(top)
-    common = subprocess.run(
-        ['git', '-C', top, 'rev-parse',
-         '--path-format=absolute', '--git-common-dir'],
-        capture_output=True, text=True, check=True).stdout.strip()
-    keys.append(os.path.dirname(common))   # main checkout root
-except subprocess.CalledProcessError:
-    pass                                    # not a repo → cwd only
-print('\n'.join(dict.fromkeys(keys)))
-```
+Do NOT pre-trust the session cwd or repo roots: that would durably
+mark the user's repo trusted (activating its `permissions.allow`,
+hooks, MCP config for FUTURE sessions) for no benefit — the whole
+point of the scratch dir is containment. The single exception is the
+`--add-dir` fallback below, which DOES require its target to be
+trusted.
 
-Run it from the SESSION cwd. For a non-repo cwd the list is just the
-cwd itself.
+### 3. Consent — ASK THE USER FIRST
 
-### 2. Consent — ASK THE USER FIRST
+**Writing the trust flag reproduces a security consent on the user's
+behalf**: it tells Claude Code a directory is trusted. Here the
+directory is `$SCRATCH` — an empty temp dir you just created, so the
+real-world risk is minimal, but the write still happens in the user's
+Claude config. Before writing you MUST:
 
-ACP-spawned session cwds never went through the interactive trust
-dialog, so most are NOT trusted. **Writing that flag reproduces a
-security consent on the user's behalf**: it tells Claude Code the
-workspace is trusted (project settings, hooks, MCP servers,
-`.claude/` contents all become active). A request to "make an
-artifact" is NOT authorization for that.
-
-Before writing anything you MUST:
-
-1. Check whether the relevant keys are already trusted:
+1. Check whether `$SCRATCH` is already trusted (it never is — fresh
+   dir — but run the check anyway for correctness):
 
    ```python
    import json, os, sys
@@ -108,69 +112,81 @@ Before writing anything you MUST:
        sys.exit(f'refusing to touch unreadable/corrupt {cj}: {e} — '
                 'repair or restore a backup first')
    projs = d.get('projects', {})
-   for k in sys.argv[1:]:
-       print(k, projs.get(k, {}).get('hasTrustDialogAccepted'))
+   for k in sys.stdin.read().splitlines():
+       if k:
+           print(repr(k), projs.get(k, {}).get('hasTrustDialogAccepted'))
    ```
 
-   Run it with each candidate key (one per line, spaces preserved).
-   All `True` → skip to step 3. Anything else → untrusted, apply the
-   consent flow. A corrupt file is a STOP, not an overwrite case.
+   Save the snippet once as `/tmp/ac_trust_check.py`, then feed keys
+   on stdin — one per line, spaces preserved:
 
-2. If untrusted, **ask the user explicitly**: name the directory(s),
-   say that `claude --bg` needs them marked trusted (same consent as
-   the interactive dialog) and that you will write
-   `hasTrustDialogAccepted` into the trust file. Proceed only on a
-   clear yes.
-3. If the user declines or does not answer, offer the honest
-   alternative: they run `claude` once interactively in that
-   directory and accept the trust prompt, then you retry.
+   ```bash
+   printf '%s\n' "$SCRATCH" | python3 /tmp/ac_trust_check.py
+   ```
 
-With consent, write the flag for EVERY candidate key, atomically:
+   (`True` → skip to step 5. Anything else → untrusted.) A corrupt
+   file is a STOP, not an overwrite case.
 
-```python
-import json, os, sys, tempfile
-cj = os.environ.get('CLAUDE_CONFIG_DIR')
-cj = os.path.join(cj, '.claude.json') if cj else \
-     os.path.expanduser('~/.claude.json')
-try:
-    d = json.load(open(cj))
-except FileNotFoundError:
-    d = {}                          # absent → fresh init is fine
-except (OSError, json.JSONDecodeError) as e:
-    sys.exit(f'refusing to overwrite {cj}: unreadable/corrupt ({e}) — '
-             'restore a backup or repair it first')
-projs = d.setdefault('projects', {})
-for k in sys.argv[1:]:
-    projs.setdefault(k, {})['hasTrustDialogAccepted'] = True
-os.makedirs(os.path.dirname(cj), exist_ok=True)
-fd, tmp = tempfile.mkstemp(dir=os.path.dirname(cj))
-with os.fdopen(fd, 'w') as f:
-    json.dump(d, f)
-os.replace(tmp, cj)
-```
+2. **Ask the user explicitly**: "`claude --bg` needs a trusted working
+   directory; I will mark the empty temp dir `$SCRATCH` as trusted in
+   `<trust file>` (same flag the interactive dialog writes). OK?" —
+   proceed only on a clear yes. If declined: they can run `claude`
+   once interactively inside `$SCRATCH` and accept the prompt, or you
+   stop and report.
 
-- The tmp+rename avoids a torn file, but does NOT protect against lost
-  updates: other `claude` processes rewrite the file on exit, and
-  replacing a stale copy can silently drop unrelated changes. Keep the
-  read-modify-write tight; do not run it while Claude sessions are
-  known to be shutting down.
-- If the file is not writable, the interactive-trust fallback above is
-  the only path — report it and stop.
+3. With consent, write the flag atomically — same pattern: save the
+   snippet as `/tmp/ac_trust_write.py`, keys on stdin:
 
-### 3. Compose a self-contained prompt
+   ```bash
+   printf '%s\n' "$SCRATCH" | python3 /tmp/ac_trust_write.py
+   ```
+
+   ```python
+   import json, os, sys, tempfile
+   cj = os.environ.get('CLAUDE_CONFIG_DIR')
+   cj = os.path.join(cj, '.claude.json') if cj else \
+        os.path.expanduser('~/.claude.json')
+   try:
+       d = json.load(open(cj))
+   except FileNotFoundError:
+       d = {}                          # absent → fresh init is fine
+   except (OSError, json.JSONDecodeError) as e:
+       sys.exit(f'refusing to overwrite {cj}: unreadable/corrupt ({e}) — '
+                'restore a backup or repair it first')
+   projs = d.setdefault('projects', {})
+   for k in sys.stdin.read().splitlines():
+       if k:
+           projs.setdefault(k, {})['hasTrustDialogAccepted'] = True
+   os.makedirs(os.path.dirname(cj), exist_ok=True)
+   fd, tmp = tempfile.mkstemp(dir=os.path.dirname(cj))
+   with os.fdopen(fd, 'w') as f:
+       json.dump(d, f)
+   os.replace(tmp, cj)
+   ```
+
+- The tmp+rename avoids a torn file but does NOT protect against lost
+  updates: other `claude` processes rewrite the file on exit. Keep the
+  read-modify-write tight.
+- The trust entry for `$SCRATCH` is **persistent**: after cleanup it
+  points at a deleted directory — harmless dead weight. If you want it
+  gone, remove `projects["$SCRATCH"]` with the same atomic pattern
+  after `claude rm` (optional; another small lost-update window).
+- If the file is not writable, the interactive-trust fallback is the
+  only path — report it and stop.
+
+### 4. Compose a self-contained prompt
 
 The background session starts with **zero** of this conversation's
-context. Put EVERYTHING it needs in the prompt:
+context AND cannot see the session cwd (no `--add-dir` by default).
+Put EVERYTHING it needs in the prompt:
 
 - the full task description, audience, tone, content to include
+- the scratch paths of the copied inputs (`$SCRATCH/inputs/…`)
 - the expected deliverable: "publish a Claude artifact and reply with
   its URL"
-- input files are COPIED into the scratch dir beforehand (step 4) —
-  reference those scratch paths in the prompt
 - repo-safety rules, verbatim or close: "Your working directory is a
   scratch dir. Write any source files ONLY there. Do NOT create,
-  modify, commit, or push anything in any repository — the session
-  directory is read-only context for you."
+  modify, commit, or push anything in any repository."
 - the anti-recursion guard: "You are a one-shot background worker. Do
   NOT invoke any skill named ac-artifacts, do NOT start another
   `claude`/`claude --bg` process, and do NOT ask questions — use your
@@ -180,49 +196,41 @@ For long prompts, write the prompt to a temp file and pass it via
 `"$(cat /path/to/prompt.txt)"` — inline quoting of multi-line prompts
 breaks easily.
 
-### 4. Launch from a scratch dir — NOT the session cwd
-
-Running the bg session **inside the user's repo is unsafe**: Claude
-Code isolates file writes into `.claude/worktrees/`, nudges the agent
-to preserve them (commit/push), and uncommitted leftovers make
-`claude rm` refuse cleanup. Instead:
+### 5. Launch
 
 ```bash
-SCRATCH="$(mktemp -d -t ac-artifacts-XXXX)"
-# copy the inputs the artifact needs INTO the scratch dir:
-cp -r <needed files/dirs> "$SCRATCH/inputs/"   # adjust as needed
-(cd "$SCRATCH" && claude --bg --disable-slash-commands \
-    "<self-contained prompt>")
+SCRATCH="$(mktemp -d -t ac-artifacts-XXXX)"   # reuse the step-1 value
+(cd "$SCRATCH" && CLAUDE_CODE_ARTIFACT_AUTO_OPEN=0 \
+    claude --bg --disable-slash-commands "<self-contained prompt>")
 ```
 
-- The scratch dir is empty and created by you — still mark it trusted
-  (step 2, add `"$SCRATCH"` to the keys) so `--bg` accepts it as cwd.
-  Mention it in the consent request.
-- **Inputs go IN, not via `--add-dir`**: `--add-dir` grants READ *AND
-  WRITE* access to the whole session cwd — outside the scratch dir it
-  is not worktree-isolated, and the "read-only" instruction is only a
-  model-level hint, not enforcement. Copying the few needed inputs
-  into `$SCRATCH` keeps the bg session fully contained. Only fall back
-  to `--add-dir <session cwd>` (prompt BEFORE the flag — it is
-  variadic and swallows trailing args) when inputs are too large or
-  too numerous to copy, and say so explicitly in the prompt AND to the
-  user: it widens the bg session's write reach to the whole cwd.
-- The `(cd …)` subshell keeps YOUR shell out of the scratch dir, which
-  step 7 deletes.
+- `(cd …)` subshell keeps YOUR shell out of the dir step 8 deletes.
+- `CLAUDE_CODE_ARTIFACT_AUTO_OPEN=0` prevents the CLI from popping a
+  browser on the daemon host when the artifact publishes (harmless if
+  the var is unknown to older CLIs).
 - `--disable-slash-commands` strips skills/commands from the bg
   session — including a provisioned copy of THIS skill — so it cannot
   recursively delegate. MCP tools (claude-artifacts) and built-ins are
   unaffected.
-- Trade-off: the bg session loses the repo's CLAUDE.md auto-context —
-  that is why step 3 demands a fully self-contained prompt.
 - Parse the short id from the `backgrounded · <id>` line (e.g.
-  `072a83e5`). If the output says `Workspace not trusted`, do step 2
+  `072a83e5`). If the output says `Workspace not trusted`, do step 3
   (with consent) and retry **once**.
 - Optional flags pass through when needed: `--permission-mode`,
   `--model`. Prefer the narrowest grant — a bg session cannot answer
   permission prompts. Ask the user before `bypassPermissions`.
 
-### 5. Poll with a bounded timeout
+**`--add-dir` fallback** (inputs too large to copy): it grants READ
+*AND* WRITE on the target — NOT read-only — and the target must be
+trusted. If you use it: compute the session cwd's trust keys like the
+CLI does (cwd + `git rev-parse --show-toplevel` + main checkout root
+via `git rev-parse --path-format=absolute --git-common-dir`, dedup;
+spaces in paths → compute in Python, feed keys on stdin), get consent
+for THOSE keys too, and put the prompt BEFORE the flag — `--add-dir`
+is variadic and swallows trailing args (verified on 2.1.348). Say
+explicitly to the user that the bg session gains write access to the
+session cwd.
+
+### 6. Poll with a bounded timeout
 
 ```bash
 claude agents --json --all
@@ -245,16 +253,16 @@ while the row or its `sessionId` is missing; only AFTER you captured
 `working` session can momentarily report `idle`):
 
 - `state: working` → keep polling.
-- `state: done`, `stopped`, `failed` → turn over, go to step 6.
+- `state: done`, `stopped`, `failed` → turn over, go to step 7.
   `failed` is terminal: the transcript carries the real error.
 - `state: blocked` → alive but stuck (quota, permission it cannot
-  get, waiting on input). Go to step 6 and let the transcript decide;
+  get, waiting on input). Go to step 7 and let the transcript decide;
   report stalls honestly. `status: waiting` / `waitingFor` says what
   it waits on — relay that.
 
 Poll every ~15–30 s, hard timeout ~5 min. Do NOT tight-loop.
 
-### 6. Extract the result
+### 7. Extract the result
 
 The full session UUID is the entry's `sessionId`. Find the transcript
 by filename — do NOT hand-derive the project slug (sanitization is
@@ -283,26 +291,28 @@ Each line is JSON; assistant `text` blocks and tool calls are in
 Always read the last assistant message: it is the authoritative
 summary.
 
-### 7. Cleanup — ALWAYS, even on failure
+### 8. Cleanup — ALWAYS, even on failure
 
 ```bash
-claude stop <id>     # only if still listed active — ignore errors
-claude rm <id>       # always attempt; the transcript survives
-rm -rf "$SCRATCH"    # the scratch dir is yours — safe to remove
+claude stop <id>          # only if still listed active — ignore errors
+claude rm <id>            # always attempt; the transcript survives
+rm -rf "$SCRATCH"         # the scratch dir is yours — safe to remove
 ```
 
-Because the bg ran in a scratch dir with repo writes forbidden, `rm`
-should succeed silently. **Still check its output**: `claude rm` can
-REFUSE on uncommitted/unpushed work in an isolated worktree. If it
-refuses, report the session id honestly ("background session `<id>`
-still listed — it has uncommitted work") and let the user decide —
-never delete work blindly. Verify with `claude agents --json --all`
-that nothing is left under your id.
+Because the bg ran contained in the scratch dir, `rm` should succeed
+silently. **Still check its output**: `claude rm` can REFUSE on
+uncommitted/unpushed work in an isolated worktree (possible only if
+the `--add-dir` fallback was used). If it refuses, report the session
+id honestly and let the user decide — never delete work blindly.
+Verify with `claude agents --json --all` that nothing is left under
+your id.
 
 ## Failure handling
 
 - **Trust refused/declined**: report plainly and stop — no retry loop,
   no flag write without consent.
+- **Corrupt/unreadable trust file**: STOP and tell the user to repair
+  or restore a backup — never overwrite it with a fresh `{}`.
 - **Timeout**: stop+rm, report the budget was exceeded and include
   whatever the transcript shows.
 - **No artifact URL**: report the last assistant message verbatim.
