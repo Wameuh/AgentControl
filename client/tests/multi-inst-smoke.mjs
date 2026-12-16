@@ -6,6 +6,7 @@
 import puppeteer from "puppeteer-core";
 import { readFileSync } from "node:fs";
 import { startVitePreview } from "./lib/vite-preview.mjs";
+import { connLabel } from "../src/core/conn.ts";
 
 const EXE = process.env.CHROME_BIN ?? "/usr/bin/chromium";
 // vite preview : port libre + poll HTTP jusqu'à réponse — la sortie
@@ -82,6 +83,8 @@ const clsA = () => pA.evaluate(() => [...document.documentElement.classList].joi
 const titleA = () => pA.evaluate(() => document.title);
 // Headers de CONNEXION uniquement : la section « À traiter » (#437)
 // ajoute un .grp-head.sess-todo-head en tête — exclu du comptage.
+// Le libellé affiché est connLabel(clé) — lisible, sans préfixe
+// transport ni port ssh par défaut (#563, revue m-12).
 const connHeaders = (p) => p.evaluate(() => [...document.querySelectorAll(".grp-head.grp-conn .grp-name")].map((n) => n.textContent.trim()));
 
 ok((await clsA()).includes("conn-tinted"), "A1 :root.conn-tinted posé (conn colorée liée)");
@@ -109,7 +112,7 @@ const clsB = () => pB.evaluate(() => [...document.documentElement.classList].joi
 ok((await clsB()).includes("theme-gold"), "B1 accent gold appliqué (--conn ciblée)");
 ok((await pB.evaluate(() => document.title)) === "AgentControl — me@pi5.local", "B2 titre = hôte de la conn ciblée");
 const headsB = await connHeaders(pB);
-ok(headsB.length === 1 && headsB[0] === KEY_B, `B3 une seule conn, = --conn (${headsB})`);
+ok(headsB.length === 1 && headsB[0] === connLabel(KEY_B), `B3 une seule conn, = --conn (${headsB})`);
 ok(!(await clsB()).includes("theme-violet"), "B4 indépendance des instances (pas l'accent de A)");
 
 // ---------- C : « ouvrir dans une nouvelle instance » depuis la vue ----------
@@ -129,7 +132,7 @@ await sleep(900);
 ok((await clsA()).includes("theme-gold"), "D1 re-bind → accent de la nouvelle conn");
 ok((await titleA()) === "AgentControl — me@pi5.local", "D2 titre mis à jour au re-bind");
 const headsA2 = await connHeaders(pA);
-ok(headsA2.length === 1 && headsA2[0] === KEY_B, `D3 ancienne conn évincée (${headsA2})`);
+ok(headsA2.length === 1 && headsA2[0] === connLabel(KEY_B), `D3 ancienne conn évincée (${headsA2})`);
 ok((await pA.evaluate(() => window.__calls.disconnect)).includes("local"), "D4 disconnect invoqué sur l'ancienne conn");
 
 // ---------- E : garde de génération — deux connects croisés ----------
@@ -151,10 +154,10 @@ await pC.evaluate(() =>
   document.querySelectorAll("#cv-saved .cv-conn .cv-go")[1]?.click());
 await sleep(600);
 const headsC0 = await connHeaders(pC);
-ok(headsC0.length === 1 && headsC0[0] === KEY_FAST, `E1 FAST liée pendant que SLOW est en vol (${headsC0})`);
+ok(headsC0.length === 1 && headsC0[0] === connLabel(KEY_FAST), `E1 FAST liée pendant que SLOW est en vol (${headsC0})`);
 await sleep(3200); // SLOW résout → garde de génération doit le faire perdre
 const headsC1 = await connHeaders(pC);
-ok(headsC1.length === 1 && headsC1[0] === KEY_FAST, `E2 le perdant résolu en retard ne vole pas le binding (${headsC1})`);
+ok(headsC1.length === 1 && headsC1[0] === connLabel(KEY_FAST), `E2 le perdant résolu en retard ne vole pas le binding (${headsC1})`);
 ok((await pC.evaluate(() => window.__calls.disconnect)).includes(KEY_SLOW), "E3 transport du perdant relâché (disconnect SLOW)");
 ok((await pC.evaluate(() => document.title)) === "AgentControl — me@fast.local", "E4 titre = conn gagnante");
 ok((await pC.evaluate(() => [...document.documentElement.classList].join(" "))).includes("theme-grey"), "E5 accent = couleur de la conn gagnante");

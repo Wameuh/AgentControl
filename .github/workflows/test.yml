@@ -69,6 +69,13 @@ jobs:
   # Les *-e2e.py bootant un vrai binaire démon tournent dans le job
   # daemon-e2e ci-dessous ; seuls les *-shots.mjs / android-audit.mjs
   # (outils de captures manuels) restent hors CI.
+  #
+  # Statut : advisory (non requis) — décision #527. Ce job a attrapé une
+  # vraie régression (C4 empty-state, cassé par #561 et invisible
+  # pendant 4 jours) : il gagne à devenir requis, mais d'abord mesurer
+  # sa flakiness sur quelques runs verts d'affilée — le passage en
+  # check requis se fait côté protection de branche GitHub (setting
+  # repo, pas un fichier).
   # -----------------------------------------------------------------
   js:
     if: github.event.pull_request.draft != true
@@ -221,6 +228,16 @@ jobs:
   # client/src-tauri — workspace séparé) + npm (client/package-lock.json,
   # prod uniquement, sévérité high+). Un advisory non exploité/accepté
   # s'ignore avec motif dans .cargo/audit.toml (à recréer au besoin).
+  #
+  # Statut : advisory (non requis) — décision #527. La base RustSec
+  # évolue en continu : un arbre de deps invariant devient « vulnerable »
+  # sans changement de code (vague d'advisories des 12-15/12/2026 :
+  # p521, serde_json, chrono-unmaintained, puis libsqlite3-sys via
+  # rusqlite #585). Un run rouge sur CE job signifie « un nouvel advisory
+  # est publié » — actionnable par un bump de deps en PR, pas un échec
+  # de la PR courante : d'où le non-bloquant. Le rescanner à chaque push
+  # reste voulu (détection précoce) ; si la cadence devient trop bruyante,
+  # migrer vers un workflow `schedule` dédié + issue auto.
   # -----------------------------------------------------------------
   audit:
     if: github.event.pull_request.draft != true

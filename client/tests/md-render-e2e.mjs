@@ -262,8 +262,18 @@ check("fv-md masqué sur .ts", !(await vis("#fv-md")));
 check(".ts : éditeur direct visible (file-view masqué)", await vis("#file-edwrap") && !(await vis("#file-view")));
 
 // Retour sur deep.md → édition : split source/aperçu live (desktop)
-await p.evaluate(() => [...document.querySelectorAll(".fnode.is-dir")].find((n) => n.textContent.includes("docs"))?.click());
-await sleep(500);
+// Le reveal des liens .flink a pu déjà déplier docs/ — n'étendre que si besoin.
+for (let i = 0; i < 10; i++) {
+  const st = await p.evaluate(() => {
+    const deep = [...document.querySelectorAll(".fnode")].find((n) => n.textContent.includes("deep.md"));
+    if (deep) return "ready";
+    const dir = [...document.querySelectorAll(".fnode.is-dir")].find((n) => n.textContent.includes("docs"));
+    if (dir?.querySelector(".farrow")?.textContent === "▸") { dir.click(); return "expanding"; }
+    return dir ? "loading" : "missing";
+  });
+  if (st === "ready" || st === "missing") break;
+  await sleep(300);
+}
 await p.evaluate(() => [...document.querySelectorAll(".fnode")].find((n) => n.textContent.includes("deep.md"))?.click());
 await sleep(700);
 check("deep.md ouvert en mode rendu", await vis("#file-md"));

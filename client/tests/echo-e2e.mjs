@@ -1,7 +1,8 @@
-// E2E « écho optimiste d'envoi » — Enter affiche la bulle user
-// immédiatement (.um-pending, opacité réduite) sans attendre le
-// round-trip démo→agent→update ; le vrai user_message du journal la
-// réconcilie sans doublon ; un envoi refusé retire le pending et
+// E2E « envoi sans écho optimiste » — depuis #541/#469 le user_message
+// n'apparaît dans le fil QU'À LA REMISE effective à l'agent (journal
+// du démon) : Enter vide le champ et inscrit l'envoi dans la zone de
+// file (#queue-bar) sans bulle .msg.user ; le vrai user_message la
+// crée une seule fois ; un envoi refusé retire l'entrée de file et
 // restaure le brouillon.
 // Usage : npm run build && node tests/echo-e2e.mjs
 import puppeteer from "puppeteer-core";
@@ -10,7 +11,9 @@ import { startVitePreview } from "./lib/vite-preview.mjs";
 const CHROMIUM = process.env.CHROMIUM ?? "/usr/bin/chromium";
 
 // Session s1 ; window.__sendFail fait échouer le RPC send ;
-// window.__queue alimente queue_list (barre de file).
+// window.__queue alimente queue_list (barre de file). La « remise » est
+// simulée par deliver() : dépile __queue + émet user_message +
+// queue_changed (comme le démon à la livraison effective).
 const MOCK = `(function () {
   const SESS = { id: "s1", conn: "local", agent: "devin", title: "Echo",
     cwd: "/w", created_at: "2026-10-20T10:00:00Z",
@@ -87,16 +90,26 @@ const check = (name, ok, extra = "") => {
 };
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 const click = (sel) => p.evaluate((s) => document.querySelector(s)?.click(), sel);
-const pendings = () => p.evaluate(() =>
-  [...document.querySelectorAll("#events .msg.user.um-pending")].map((n) => n.textContent));
 const userBubbles = (txt) => p.evaluate((t) =>
   [...document.querySelectorAll("#events .msg.user")]
     .filter((n) => n.textContent.includes(t)).length, txt);
-const pushEvent = (ev) => p.evaluate((e) => {
-  const id = window.__acListeners["session-event"];
-  window.__TAURI_INTERNALS__.runCallback(id, { event: "session-event", payload: {
-    session: "s1", event: e } });
-}, ev);
+const queueBarText = () => p.evaluate(() =>
+  document.getElementById("queue-bar")?.textContent ?? "");
+const queueBarVisible = () => p.evaluate(() =>
+  !document.getElementById("queue-bar")?.hidden);
+// Remise effective côté démon : l'entrée sort de prompt_queue
+// (queue_changed) et le user_message est journalisé — les deux events
+// que le client écoute pour la bulle et la zone de file.
+const deliver = (text, seq) => p.evaluate(({ text, seq }) => {
+  window.__queue = window.__queue.filter((t) => t !== text);
+  const fire = (event) => {
+    const id = window.__acListeners["session-event"];
+    window.__TAURI_INTERNALS__.runCallback(id, { event: "session-event", payload: {
+      session: "s1", event } });
+  };
+  fire({ seq, ts: "x", type: "queue_changed" });
+  fire({ seq: seq + 1, ts: "x", type: "user_message", text });
+}, { text, seq });
 
 await p.goto(BASE + "/", { waitUntil: "networkidle0" });
 await p.waitForSelector("#btn-connect", { timeout: 15000 });
@@ -106,50 +119,52 @@ await click("#c-go"); await sleep(1200);
 await p.evaluate(() => document.querySelector(".sess")?.click());
 await sleep(1200);
 
-// --- envoi : pending immédiat, pas de bulle confirmée ----------------------
+// --- envoi : pas de bulle avant remise, retour visuel = zone de file ---
 await p.type("#input", "hello echo");
 await click("#btn-send");
-await sleep(60); // > latence frame, ≪ round-trip démo sur lien lent
-let pend = await pendings();
-check("Enter → bulle pending visible tout de suite", pend.length === 1 && pend[0].includes("hello echo"), JSON.stringify(pend));
-check("aucune bulle confirmée en double", (await userBubbles("hello echo")) === 1);
+await sleep(200);
+check("aucune bulle user avant la remise (#541)", (await userBubbles("hello echo")) === 0);
 check("champ vidé après envoi", (await p.$eval("#input", (n) => n.value)) === "");
+check("envoi visible dans la zone de file", await queueBarVisible() &&
+  (await queueBarText()).includes("hello echo"), await queueBarText());
 
-// --- livraison : le vrai user_message réconcilie sans doublon -------------
-await pushEvent({ seq: 2, ts: "x", type: "user_message", text: "hello echo" });
+// --- remise : le user_message journalisé crée la bulle, une seule ------
+await deliver("hello echo", 2);
 await sleep(300);
-pend = await pendings();
-check("user_message réel → pending retiré", pend.length === 0, JSON.stringify(pend));
-check("exactement une bulle user pour le message", (await userBubbles("hello echo")) === 1);
-check("la bulle restante n'est plus pending",
-  await p.evaluate(() => !document.querySelector("#events .msg.user.um-pending")));
+check("user_message réel → une seule bulle user",
+  (await userBubbles("hello echo")) === 1);
+check("file vidée après livraison", !(await queueBarVisible()),
+  await queueBarText());
 
-// --- envoi en file : le pending survit tant que le chunk n'arrive pas ----
+// --- second envoi en file : toujours pas de bulle, file visible ---------
 await p.type("#input", "queued msg");
 await click("#btn-send");
 await sleep(200);
-check("envoi en file → pending conservé", (await pendings()).some((t) => t.includes("queued msg")));
+check("envoi en file → aucune bulle anticipée",
+  (await userBubbles("queued msg")) === 0);
 check("barre de file visible (représentation file distincte)",
-  await p.evaluate(() => !document.getElementById("queue-bar").hidden));
+  await queueBarVisible());
 
-// --- erreur RPC : pending retiré + brouillon restauré ----------------------
+// --- erreur RPC : l'entrée de file est purgée + brouillon restauré ------
 await p.evaluate(() => { window.__sendFail = true; });
 await p.type("#input", "bad msg");
 await click("#btn-send");
 await sleep(300);
-pend = await pendings();
-check("envoi refusé → pending retiré", !pend.some((t) => t.includes("bad msg")), JSON.stringify(pend));
+check("aucune bulle pour l'envoi refusé",
+  (await userBubbles("bad msg")) === 0);
 check("brouillon restauré dans le champ",
   (await p.$eval("#input", (n) => n.value)).includes("bad msg"),
   await p.$eval("#input", (n) => n.value));
-check("le pending « queued msg » est toujours là",
-  (await pendings()).some((t) => t.includes("queued msg")));
+check("la zone de file ne contient plus que « queued msg »",
+  (await queueBarText()).includes("queued msg") &&
+  !(await queueBarText()).includes("bad msg"),
+  await queueBarText());
 
-// --- livraison du message en file : réconciliation différée ----------------
-await pushEvent({ seq: 3, ts: "x", type: "user_message", text: "queued msg" });
+// --- livraison du message en file : la bulle arrive à la remise ---------
+await deliver("queued msg", 4);
 await sleep(300);
-check("livraison différée → pending retiré, une seule bulle",
-  (await pendings()).length === 0 && (await userBubbles("queued msg")) === 1);
+check("livraison → une seule bulle, file refermée",
+  (await userBubbles("queued msg")) === 1 && !(await queueBarVisible()));
 
 await b.close();
 server.kill();

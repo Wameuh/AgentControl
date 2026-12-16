@@ -299,6 +299,11 @@ export class TermPanel {
     const fit = new FitAddon();
     xterm.loadAddon(fit);
     xterm.open(box);
+    // Le rendu DOM d'xterm peut dépasser la largeur d'une rangée de
+    // ~2 px (arrondi sous-pixel des cellules) — le clip horizontal est
+    // voulu dans un terminal (colonnes fixes, pas de scroll-x), le
+    // lint galerie l'exempte via data-lint-ok="x".
+    box.setAttribute("data-lint-ok", "x");
     const entry: TermEntry = {
       sid: s.id,
       conn: s.conn ?? "default",

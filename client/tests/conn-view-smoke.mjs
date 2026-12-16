@@ -3,7 +3,8 @@
 //   A. Aucune connexion enregistrée → la vue s'ouvre seule en accueil.
 //   B. Échap ferme → empty-state + CTA ; le CTA rouvre.
 //   C. Nouvelle connexion via le formulaire → connect + save → retour
-//      à la conversation (vue fermée, sessions listées).
+//      à la conversation (vue fermée, sessions listées, empty-state
+//      bascule sur le sélecteur de session — #561).
 //   D. La saved conn apparaît en liste : pastille, statut live, actions.
 //   E. Éditer → form prérempli ; reset → mode nouvelle connexion.
 //   F. Supprimer (2 taps) → remove_connection + ligne retirée.
@@ -123,8 +124,15 @@ ok((await pA.evaluate(() => [...document.querySelectorAll("#session-list .sess")
   .filter((s) => { for (let n = s.previousElementSibling; n; n = n.previousElementSibling)
     if (n.classList.contains("grp-conn")) return true; return false; }).length)) === 4,
   "C3 sessions de la conn listées");
-ok(!(await pA.evaluate(() => document.getElementById("empty-state").hidden))
-  === false, "C4 empty-state refermé");
+// Sessions listées mais aucune ouverte → l'empty-state n'est plus
+// masqué : il propose d'ouvrir la session la plus urgente (#561, m-7).
+ok((await pA.evaluate(() => !document.getElementById("empty-state").hidden)) &&
+  (await pA.evaluate(() => document.getElementById("empty-h").textContent)) ===
+    "Open a session" &&
+  (await pA.evaluate(() => !document.getElementById("empty-cta").hidden)) &&
+  (await pA.evaluate(() =>
+    document.getElementById("empty-cta").textContent.startsWith("Open"))),
+  "C4 empty-state = sélecteur de session après connexion");
 
 // ---------- D : ligne saved conn (pastille, statut, actions) ----------
 await pA.evaluate(() => document.getElementById("btn-connect").click());
