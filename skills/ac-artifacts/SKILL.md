@@ -53,7 +53,8 @@ would let one invocation clobber another's scratch:
 ```bash
 SID="${AGENTCONTROL_SESSION:-ac-manual}"   # always set inside AC sessions
 STATE="/tmp/ac-artifacts-state-$SID"
-SCRATCH="$(mktemp -d -t ac-artifacts-XXXX)"
+# absolute template: ignores $TMPDIR so the /tmp prefix below always holds
+SCRATCH="$(mktemp -d /tmp/ac-artifacts-XXXXXX)"
 printf '%s' "$SCRATCH" > "$STATE"
 mkdir -p "$SCRATCH/inputs"
 # copy the input files the artifact needs INTO the scratch dir:
@@ -142,6 +143,7 @@ Claude config. Before writing you MUST:
    on stdin — one per line, spaces preserved:
 
    ```bash
+   STATE="/tmp/ac-artifacts-state-${AGENTCONTROL_SESSION:-ac-manual}"
    SCRATCH="$(cat "$STATE")"
    printf '%s\n' "$SCRATCH" | python3 "$SCRATCH/ac_trust_check.py"
    ```
@@ -160,6 +162,7 @@ Claude config. Before writing you MUST:
    snippet as `"$SCRATCH/ac_trust_write.py"`, keys on stdin:
 
    ```bash
+   STATE="/tmp/ac-artifacts-state-${AGENTCONTROL_SESSION:-ac-manual}"
    SCRATCH="$(cat "$STATE")"
    printf '%s\n' "$SCRATCH" | python3 "$SCRATCH/ac_trust_write.py"
    ```
@@ -328,13 +331,15 @@ summary.
 
 ```bash
 STATE="/tmp/ac-artifacts-state-${AGENTCONTROL_SESSION:-ac-manual}"
-SCRATCH="$(cat "$STATE")"
-# validate: must match /tmp/ac-artifacts-* and exist — abort otherwise
-case "$SCRATCH" in /tmp/ac-artifacts-*) ;; *) echo "bad scratch state"; exit 1;; esac
-[ -d "$SCRATCH" ] || { echo "scratch gone: $SCRATCH"; exit 1; }
+SCRATCH="$(cat "$STATE" 2>/dev/null)"
+# bg cleanup is UNCONDITIONAL — it must run even if the scratch state
+# is gone or invalid:
 claude stop <id>          # only if still listed active — ignore errors
 claude rm <id>            # always attempt; the transcript survives
-rm -rf "$SCRATCH"         # the validated scratch dir is yours
+# scratch removal is the ONLY part gated on validation:
+case "$SCRATCH" in
+  /tmp/ac-artifacts-*) [ -d "$SCRATCH" ] && rm -rf "$SCRATCH" ;;
+esac
 rm -f "$STATE"
 ```
 
