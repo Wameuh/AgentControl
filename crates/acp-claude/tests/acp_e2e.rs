@@ -3451,6 +3451,53 @@ async fn cancel_during_mcp_wait_cancels_prompt() {
 }
 
 #[tokio::test]
+async fn prompt_waits_for_late_claudeai_discovery() {
+    // #530 review r4 : la grâce de discovery vaut aussi quand la liste
+    // contient déjà un serveur local — l'absence d'entrée claude.ai
+    // reste ambiguë (fetch pas encore fusionné) tant que la grâce
+    // court. 1re réponse : MCP local seul → on continue de poller ;
+    // 2e : connecteur claude.ai pending apparu → attente ; 3e :
+    // connected → envoi. AUCUN user après la 1re réponse.
+    let local_only = json!({"mcpServers":[
+        {"name":"local","status":"connected"}]});
+    let claudeai_pending = json!({"mcpServers":[
+        {"name":"local","status":"connected"},
+        {"name":"claude.ai Docs","status":"pending",
+         "scope":"claudeai","config":{"type":"claudeai-proxy"}}]});
+    let claudeai_connected = json!({"mcpServers":[
+        {"name":"local","status":"connected"},
+        {"name":"claude.ai Docs","status":"connected",
+         "scope":"claudeai","config":{"type":"claudeai-proxy"}}]});
+    let mut scen = init_scenario(json!([ok_result_turn()]));
+    scen["default_turn"] = ok_result_turn();
+    scen["mcp_status"] = json!([local_only, claudeai_pending, claudeai_connected]);
+    // Grâce large : la découverte tardive doit être observée même si
+    // le prompt part >2 s après le spawn.
+    scen["_env"] = json!({
+        "ACPD_MCP_READY_POLL_MS":"10",
+        "ACPD_MCP_DISCOVERY_GRACE_MS":"60000",
+    });
+    let (mut c, d) = start(scen).await;
+    let r = handshake(&mut c).await;
+    let sid = r["sessionId"].as_str().unwrap().to_string();
+
+    let resp = send_prompt(&mut c, &sid, "hi").await;
+    assert_eq!(resp["result"]["stopReason"], "end_turn");
+
+    let marks = dump_marks(d.path());
+    assert_eq!(
+        marks.iter().filter(|m| **m == "mcp").count(),
+        3,
+        "attendu 3 polls (local seul → pending → connected): {marks:?}"
+    );
+    assert_eq!(marks.iter().filter(|m| **m == "user").count(), 1);
+    // Le user n'arrive qu'après le dernier mcp_status.
+    let last_mcp = marks.iter().rposition(|m| *m == "mcp").unwrap();
+    let first_user = marks.iter().position(|m| *m == "user").unwrap();
+    assert!(last_mcp < first_user, "marks={marks:?}");
+}
+
+#[tokio::test]
 async fn backend_death_during_mcp_wait_is_error_not_cancelled() {
     // #530 review : une mort du backend pendant l'attente MCP ne doit
     // pas être reclassée en annulation utilisateur — le prompt

@@ -2019,8 +2019,13 @@ fn mcp_servers_ready(resp: &Value, age: Duration, discovery_grace: Duration) -> 
     let Some(list) = resp.get("mcpServers").and_then(Value::as_array) else {
         return true;
     };
-    if list.is_empty() {
-        return age >= discovery_grace;
+    // Le fetch claude.ai fusionne ses entrées en deux phases : des
+    // serveurs locaux/MCP utilisateur peuvent déjà être listés alors
+    // qu'aucun connecteur claude.ai n'est encore découvert — l'absence
+    // d'entrée claude.ai est ambiguë tant que la grâce de discovery
+    // court, même si la liste n'est pas vide (#530 review).
+    if !list.iter().any(is_claudeai_connector) && age < discovery_grace {
+        return false;
     }
     !list.iter().any(|s| {
         is_claudeai_connector(s) && s.get("status").and_then(Value::as_str) == Some("pending")
