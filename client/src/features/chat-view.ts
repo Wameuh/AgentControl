@@ -1681,7 +1681,9 @@ export class ChatView {
       : "sleep";
     let html =
       `<div class="sl-row sl-${kind}">` +
-      `<span class="sl-ic">${icon(ic)}</span>` +
+      // data-lint-ok : ic-loader tourne — le bounding box transformé
+      // (rotate) dépasse le cadre 14px selon l'angle, spill lint artefact.
+      `<span class="sl-ic" data-lint-ok>${icon(ic)}</span>` +
       `<span class="sl-txt">${esc(txt)}</span>`;
     // Actions : relancer un process mort ou débloquer une erreur
     // (resume_session rejoue le spawn même si le process vivait —
