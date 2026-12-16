@@ -9,258 +9,288 @@ allowed-tools:
 # ac-artifacts — artifacts via `claude --bg`
 
 ACP sessions (this one included) cannot reach interactive-only Claude
-capabilities such as the `claude-artifacts` MCP (guide/publish_version).
-The workaround shipped with AgentControl: delegate the task to a real
-`claude --bg` background session, which runs the full interactive
-entrypoint, then extract the resulting `https://claude.ai/artifact/…`
-link from its transcript.
+capabilities such as the `claude-artifacts` MCP (guide/publish_version)
+or the built-in Artifact tool. The workaround shipped with AgentControl:
+delegate the task to a real `claude --bg` background session running the
+full interactive entrypoint, then extract the resulting artifact URL
+from its transcript.
 
 This is a stopgap until a proper upstream path exists — expect double
 token cost (your turn + the bg turn) and no streaming.
 
-**Scope guard — recursion**: the delegated `claude --bg` runs in the
-same cwd, where the daemon has provisioned `.claude/skills/` —
-including this very skill. Left alone it could invoke `ac-artifacts`
-and delegate AGAIN. Two defenses, both applied below: launch with
-`--disable-slash-commands` (strips skills/commands from the bg
-session — MCP tools like claude-artifacts are unaffected) AND put an
-explicit "do not delegate" line in the prompt. If you ever find
-yourself running INSIDE a `claude --bg` session, do NOT use this
-skill — use your native artifact/easel tools directly.
+**Scope guard — recursion**: the delegated `claude --bg` inherits this
+session's environment and can see provisioned skills. Left alone it
+could invoke `ac-artifacts` and delegate AGAIN. Defenses applied
+below: launch with `--disable-slash-commands` (strips skills/commands
+from the bg session — MCP tools are unaffected) AND an explicit "do
+not delegate" line in the prompt. If you ever find yourself running
+INSIDE a `claude --bg` session, do NOT use this skill — use your
+native artifact/easel tools directly.
 
 ## Workflow
 
-### 1. Compose a self-contained prompt
+### 1. Resolve paths and trust keys
 
-The background session starts with **zero** of this conversation's
-context. Put EVERYTHING it needs in the prompt:
+Two different locations, do not confuse them:
 
-- the full task description, audience, tone, content to include
-- absolute paths to any input files (the bg session can read them)
-- the expected deliverable: "publish a Claude artifact and reply with
-  its URL"
-- an anti-recursion guard, verbatim or close: "You are a one-shot
-  background worker. Do NOT invoke any skill named ac-artifacts, do
-  NOT start another `claude`/`claude --bg` process, and do NOT ask
-  questions — use your native artifact/easel tools directly."
+```bash
+# The global state file (trust flags, projects map):
+CLAUDE_JSON="${CLAUDE_CONFIG_DIR:+$CLAUDE_CONFIG_DIR/.claude.json}"
+CLAUDE_JSON="${CLAUDE_JSON:-$HOME/.claude.json}"
+# The per-project data dir (transcripts under projects/):
+CLAUDE_HOME="${CLAUDE_CONFIG_DIR:-$HOME/.claude}"
+```
 
-For long prompts, write the prompt to a temp file and pass it via
-`"$(cat /path/to/prompt.txt)"` — inline quoting of multi-line prompts
-breaks easily.
+`CLAUDE_CONFIG_DIR` matters: AgentControl agent profiles can inject it
+(multi-account setups) and the bg session inherits it — using `~`
+blindly writes consent into the wrong account and the transcript
+lookup fails. (Verified on 2.1.348: with `CLAUDE_CONFIG_DIR` set, the
+CLI reads/writes `<dir>/.claude.json`; without it, `~/.claude.json`.)
 
-### 2. Ensure the cwd is trusted — ASK THE USER FIRST
-
-`claude --bg` refuses untrusted directories:
+**Trust keys**: `claude --bg` refuses untrusted workspaces:
 
 ```
 Workspace not trusted. Run `claude` in <dir> once and accept the trust
 prompt, then retry.
 ```
 
-ACP-spawned session cwds never went through the interactive trust
-dialog, so most are NOT trusted. The trust flag lives in
-`<config-dir>/.claude.json` under `projects[<abs cwd>].hasTrustDialogAccepted`
-— the same key the interactive dialog writes.
-
-Resolve `<config-dir>` exactly like the CLI does:
+The trust flag is `projects[<key>].hasTrustDialogAccepted` inside
+`$CLAUDE_JSON`. The `<key>` is NOT simply the cwd: inside a git repo
+the CLI keys on repo-level paths (repo root; for a linked worktree the
+docs say the main checkout root — empirically the worktree path itself
+is also accepted). Cover every candidate — write the flag under ALL of
+them:
 
 ```bash
-CD="${CLAUDE_CONFIG_DIR:-$HOME/.claude}"   # AgentControl profiles may set CLAUDE_CONFIG_DIR
+# run from the SESSION cwd
+KEYS="$(pwd)"
+if git rev-parse --show-toplevel >/dev/null 2>&1; then
+  TOP="$(git rev-parse --show-toplevel)"
+  KEYS="$KEYS $TOP"
+  # main checkout root — for a linked worktree this differs from TOP
+  COMMON="$(git -C "$TOP" rev-parse --path-format=absolute --git-common-dir)"
+  KEYS="$KEYS $(dirname "$COMMON")"
+fi
+KEYS="$(printf '%s\n' $KEYS | sort -u)"   # dedupe
 ```
 
-**Writing that flag reproduces a security consent on the user's
-behalf**: it tells Claude Code the workspace is trusted (project
-settings, hooks, MCP servers, `.claude/` contents all become active).
-A request to "make an artifact" is NOT authorization for that. Before
-writing it you MUST:
+For a non-repo cwd, `KEYS` is just the cwd itself.
 
-1. Check whether the cwd is already trusted (read the key — see below).
-2. If untrusted, **ask the user explicitly**: name the directory, say
-   that `claude --bg` needs it marked trusted (same consent as the
-   interactive dialog) and that you will write
-   `hasTrustDialogAccepted` into `<config-dir>/.claude.json`. Proceed only on a
+### 2. Consent — ASK THE USER FIRST
+
+ACP-spawned session cwds never went through the interactive trust
+dialog, so most are NOT trusted. **Writing that flag reproduces a
+security consent on the user's behalf**: it tells Claude Code the
+workspace is trusted (project settings, hooks, MCP servers,
+`.claude/` contents all become active). A request to "make an
+artifact" is NOT authorization for that.
+
+Before writing anything you MUST:
+
+1. Check whether the relevant keys are already trusted:
+
+   ```python
+   import json, os, sys
+   cj = os.environ.get('CLAUDE_CONFIG_DIR')
+   cj = os.path.join(cj, '.claude.json') if cj else \
+        os.path.expanduser('~/.claude.json')
+   try:
+       d = json.load(open(cj))
+   except (OSError, json.JSONDecodeError):
+       d = {}                      # absent/corrupt → treat as untrusted
+   projs = d.get('projects', {})
+   for k in sys.argv[1:]:
+       print(k, projs.get(k, {}).get('hasTrustDialogAccepted'))
+   ```
+
+   Run it with each candidate key. All `True` → skip to step 3.
+   Anything else → untrusted, apply the consent flow.
+
+2. If untrusted, **ask the user explicitly**: name the directory(s),
+   say that `claude --bg` needs them marked trusted (same consent as
+   the interactive dialog) and that you will write
+   `hasTrustDialogAccepted` into the trust file. Proceed only on a
    clear yes.
 3. If the user declines or does not answer, offer the honest
-   alternative: they run `claude` once interactively in that directory
-   and accept the trust prompt, then you retry — or they accept a
-   different already-trusted cwd.
+   alternative: they run `claude` once interactively in that
+   directory and accept the trust prompt, then you retry.
 
-Check the current state first:
-
-```python
-import json, os
-cd = os.environ.get('CLAUDE_CONFIG_DIR') or os.path.expanduser('~/.claude')
-d = json.load(open(os.path.join(cd, '.claude.json')))
-print(d.get('projects', {}).get('<ABS_CWD>', {})
-      .get('hasTrustDialogAccepted'))
-```
-
-`True` → already trusted, skip to step 3. `False` or missing → treat
-as untrusted, apply the consent flow above.
-
-With consent, write the flag atomically:
+With consent, write the flag for EVERY candidate key, atomically:
 
 ```python
-import json, os, tempfile
-cd = os.environ.get('CLAUDE_CONFIG_DIR') or os.path.expanduser('~/.claude')
-p = os.path.join(cd, '.claude.json')
-d = json.load(open(p))
-d.setdefault('projects', {}).setdefault('<ABS_CWD>', {})[
-    'hasTrustDialogAccepted'] = True
-fd, tmp = tempfile.mkstemp(dir=cd)
+import json, os, sys, tempfile
+cj = os.environ.get('CLAUDE_CONFIG_DIR')
+cj = os.path.join(cj, '.claude.json') if cj else \
+     os.path.expanduser('~/.claude.json')
+try:
+    d = json.load(open(cj))
+except (OSError, json.JSONDecodeError):
+    d = {}
+projs = d.setdefault('projects', {})
+for k in sys.argv[1:]:
+    projs.setdefault(k, {})['hasTrustDialogAccepted'] = True
+os.makedirs(os.path.dirname(cj), exist_ok=True)
+fd, tmp = tempfile.mkstemp(dir=os.path.dirname(cj))
 with os.fdopen(fd, 'w') as f:
     json.dump(d, f)
-os.replace(tmp, p)
+os.replace(tmp, cj)
 ```
 
-- `<ABS_CWD>` is the session's cwd, absolute, no trailing slash.
-- `CLAUDE_CONFIG_DIR` matters: AgentControl agent profiles can inject
-  it (multi-account setups) — the bg session inherits it, so trust and
-  transcripts live under THAT dir, not `~/.claude`. Using `~` blindly
-  writes consent into the wrong account's config and the lookup fails.
-- The tmp+rename avoids a torn file, but it does NOT protect against
-  lost updates: other `claude` processes rewrite the config file on
-  exit, and replacing a stale copy can silently drop unrelated changes
-  they made. The window is small; keep the read-modify-write tight and
-  do not run it while Claude sessions are known to be shutting down.
-- If the config file is not writable, the interactive-trust fallback
-  above is the only path — report it and stop.
+- The tmp+rename avoids a torn file, but does NOT protect against lost
+  updates: other `claude` processes rewrite the file on exit, and
+  replacing a stale copy can silently drop unrelated changes. Keep the
+  read-modify-write tight; do not run it while Claude sessions are
+  known to be shutting down.
+- If the file is not writable, the interactive-trust fallback above is
+  the only path — report it and stop.
 
-### 3. Launch
+### 3. Compose a self-contained prompt
+
+The background session starts with **zero** of this conversation's
+context. Put EVERYTHING it needs in the prompt:
+
+- the full task description, audience, tone, content to include
+- absolute paths to any input files it may read (granted via
+  `--add-dir` below)
+- the expected deliverable: "publish a Claude artifact and reply with
+  its URL"
+- repo-safety rules, verbatim or close: "Your working directory is a
+  scratch dir. Write any source files ONLY there. Do NOT create,
+  modify, commit, or push anything in any repository — the session
+  directory is read-only context for you."
+- the anti-recursion guard: "You are a one-shot background worker. Do
+  NOT invoke any skill named ac-artifacts, do NOT start another
+  `claude`/`claude --bg` process, and do NOT ask questions — use your
+  native artifact/easel tools directly."
+
+For long prompts, write the prompt to a temp file and pass it via
+`"$(cat /path/to/prompt.txt)"` — inline quoting of multi-line prompts
+breaks easily.
+
+### 4. Launch from a scratch dir — NOT the session cwd
+
+Running the bg session **inside the user's repo is unsafe**: Claude
+Code isolates file writes into `.claude/worktrees/`, nudges the agent
+to preserve them (commit/push), and uncommitted leftovers make
+`claude rm` refuse cleanup. Instead:
 
 ```bash
-cd <session cwd> && claude --bg --disable-slash-commands "<self-contained prompt>"
+SCRATCH="$(mktemp -d -t ac-artifacts-XXXX)"
+cd "$SCRATCH" && claude --bg --disable-slash-commands \
+    "<self-contained prompt>" --add-dir "<session cwd>"
 ```
 
-Always pass `--disable-slash-commands`: it strips skills and slash
-commands from the bg session — including a provisioned copy of THIS
-skill — so it cannot recursively delegate. The claude-artifacts MCP
-and built-in tools are unaffected.
+- The scratch dir is empty and created by you — still mark it trusted
+  (step 2, add `"$SCRATCH"` to the keys) so `--bg` accepts it as cwd.
+  Mention it in the consent request.
+- `--add-dir <session cwd>` grants read access to session files; the
+  session cwd must be trusted (step 2 covers it). **Order matters**:
+  `--add-dir` is variadic and swallows trailing args — put the prompt
+  BEFORE it (verified on 2.1.348).
+- `--disable-slash-commands` strips skills/commands from the bg
+  session — including a provisioned copy of THIS skill — so it cannot
+  recursively delegate. MCP tools (claude-artifacts) and built-ins are
+  unaffected.
+- Trade-off: the bg session loses the repo's CLAUDE.md auto-context —
+  that is why step 3 demands a fully self-contained prompt.
+- Parse the short id from the `backgrounded · <id>` line (e.g.
+  `072a83e5`). If the output says `Workspace not trusted`, do step 2
+  (with consent) and retry **once**.
+- Optional flags pass through when needed: `--permission-mode`,
+  `--model`. Prefer the narrowest grant — a bg session cannot answer
+  permission prompts. Ask the user before `bypassPermissions`.
 
-Parse the short id from the `backgrounded · <id>` line (e.g.
-`072a83e5`). If the output says `Workspace not trusted`, do step 2
-(with consent) and retry **once**.
-
-Optional flags pass through when needed: `--permission-mode <mode>`,
-`--allowedTools`, `--model`. Prefer the narrowest permission grant —
-a background session cannot answer permission prompts, so anything
-that would prompt stalls or is auto-denied. Ask the user before using
-`bypassPermissions`.
-
-### 4. Poll with a bounded timeout
+### 5. Poll with a bounded timeout
 
 ```bash
 claude agents --json --all
 ```
 
-`--all` is REQUIRED: finished background sessions transition to a
-terminal `state` and disappear from the default listing. Match the
-entry by its short `id` (exact match — ids can prefix-collide).
+`--all` is REQUIRED: finished background sessions reach a terminal
+`state` and disappear from the default listing. Match by short `id`
+(exact match — ids can prefix-collide).
 
-**Startup grace**: a freshly launched session takes a moment to
-appear in `--all`, and `sessionId` is populated "when set" — a row can
-exist before the field lands. For the first ~60 s, keep polling while
-the row or its `sessionId` is missing; only AFTER you have captured
-the `sessionId` once does "absent from `--all`" count as terminal
-(step 5 needs that id to find the transcript anyway).
+Verified on Claude Code **2.1.348** — research-preview surface, flags
+and states evolve fast. If `agents --json --all` errors or the fields
+below are absent, stop and report the CLI is too old/different.
 
-Verified on Claude Code **2.1.348** — this is a research-preview
-surface whose flags and state machine evolve fast. If `agents --json
---all` errors or the fields below are absent, stop and report that the
-installed CLI is too old/different rather than guessing.
+**Startup grace**: a fresh session takes a moment to appear in `--all`
+and `sessionId` lands "when set". For the first ~60 s keep polling
+while the row or its `sessionId` is missing; only AFTER you captured
+`sessionId` once does "absent from `--all`" count as terminal.
 
-`state` is the authoritative field; `status`/`waitingFor` only refine
-it (a `working` session can momentarily report `idle` between internal
-steps — do NOT treat `status: idle` alone as "turn over"):
+`state` is authoritative; `status`/`waitingFor` only refine it (a
+`working` session can momentarily report `idle`):
 
-- `state: working` → still running, keep polling (whatever `status`
-  says).
-- `state: done`, `stopped`, `failed` → turn over, go to step 5.
-  `failed` is terminal: extract the transcript immediately — it
-  carries the real error. (Entry absent from `--all` is only terminal
-  per the startup-grace rule above.)
-- `state: blocked` → the session is alive but stuck (quota, a
-  permission it cannot get, waiting on input). Go to step 5 and let
-  the transcript decide; if it shows a stall, report it honestly
-  rather than polling forever. `status: waiting` / a `waitingFor`
-  field tells you what it waits on — relay that to the user.
+- `state: working` → keep polling.
+- `state: done`, `stopped`, `failed` → turn over, go to step 6.
+  `failed` is terminal: the transcript carries the real error.
+- `state: blocked` → alive but stuck (quota, permission it cannot
+  get, waiting on input). Go to step 6 and let the transcript decide;
+  report stalls honestly. `status: waiting` / `waitingFor` says what
+  it waits on — relay that.
 
 Poll every ~15–30 s, hard timeout ~5 min. Do NOT tight-loop.
 
-### 5. Extract the result
+### 6. Extract the result
 
-The full session UUID is the `sessionId` field of that entry. Find the
-transcript by filename under the SAME config dir the CLI uses — do
-NOT hand-derive the project directory slug (the sanitization is more
-than `/`→`-`; dots are dropped too):
+The full session UUID is the entry's `sessionId`. Find the transcript
+by filename — do NOT hand-derive the project slug (sanitization is
+more than `/`→`-`; dots are dropped too):
 
 ```bash
-CD="${CLAUDE_CONFIG_DIR:-$HOME/.claude}"
-find "$CD/projects" -name "<sessionId>.jsonl"
+find "$CLAUDE_HOME/projects" -name "<sessionId>.jsonl"
 ```
 
 Each line is JSON; assistant `text` blocks and tool calls are in
 `message.content`. The deliverable depends on the task:
 
-- **Artifact**: grep for the published URL and return it. TWO URL
-  forms exist in the wild — the `claude-artifacts` connector produces
-  `claude.ai/artifact/<id>` while the built-in Artifact tool produces
-  `claude.ai/code/artifact/<uuid>`; accept both:
+- **Artifact**: grep for the published URL — TWO forms exist in the
+  wild (`claude-artifacts` connector → `claude.ai/artifact/<id>`,
+  built-in Artifact tool → `claude.ai/code/artifact/<uuid>`):
 
   ```bash
   grep -oE 'https://claude\.ai/(code/)?artifact/[A-Za-z0-9_-]+' <transcript> | tail -1
   ```
 
-  If several URLs appear, prefer the one in the LAST assistant
-  message — earlier ones may be drafts or failures.
+  Several URLs → prefer the one in the LAST assistant message.
+- **Other interactive-only capability** (easel, canvas…): collect
+  every URL produced plus the last assistant text — it states the
+  outcome, link, or failure reason.
 
-- **Any other interactive-only capability** (easel doc, canvas…):
-  collect every URL the bg session produced plus its last assistant
-  text — that text normally states the outcome, the link, or the
-  reason it failed (quota, permission stall, refusal…).
+Always read the last assistant message: it is the authoritative
+summary.
 
-Always read the last assistant message too: it is the authoritative
-summary of what happened.
-
-### 6. Cleanup — ALWAYS, even on failure
+### 7. Cleanup — ALWAYS, even on failure
 
 ```bash
-claude stop <id>     # only if the session is still listed as active — ignore errors
+claude stop <id>     # only if still listed active — ignore errors
 claude rm <id>       # always attempt; the transcript survives
+rm -rf "$SCRATCH"    # the scratch dir is yours — safe to remove
 ```
 
-The session can stay alive after its turn; without cleanup they
-accumulate.
-
-**Check the `rm` output.** `claude rm` can REFUSE to remove a session
-whose isolated worktree holds uncommitted or unpushed changes — the
-session then stays listed. For a pure artifact task (no repo edits) it
-succeeds silently; if it refuses:
-
-- report the session id to the user honestly ("background session
-  `<id>` is still listed — it has uncommitted work"), and
-- only retry after the work is preserved or pushed — never delete
-  work blindly.
-
-If `stop`/`rm` themselves error because the session already reached a
-terminal state, that is fine — verify with `claude agents --json
---all` that nothing is left under your id.
+Because the bg ran in a scratch dir with repo writes forbidden, `rm`
+should succeed silently. **Still check its output**: `claude rm` can
+REFUSE on uncommitted/unpushed work in an isolated worktree. If it
+refuses, report the session id honestly ("background session `<id>`
+still listed — it has uncommitted work") and let the user decide —
+never delete work blindly. Verify with `claude agents --json --all`
+that nothing is left under your id.
 
 ## Failure handling
 
-- **Trust refused/declined**: report it plainly and stop — do not
-  retry in a loop, do not write the flag without consent.
-- **Timeout**: stop+rm the session, report that the bg turn exceeded
-  the budget and include whatever the transcript shows.
-- **No artifact URL in transcript**: report the last assistant message
-  verbatim so the user sees why.
-- **Quota/limits**: the bg session shares the account's limits — a
-  "weekly limit" style message in the transcript is the honest answer.
+- **Trust refused/declined**: report plainly and stop — no retry loop,
+  no flag write without consent.
+- **Timeout**: stop+rm, report the budget was exceeded and include
+  whatever the transcript shows.
+- **No artifact URL**: report the last assistant message verbatim.
+- **Quota/limits**: the bg shares the account's limits — a "weekly
+  limit" style transcript message is the honest answer.
 
 ## Cost & privacy notes
 
-- Two full agent turns per request (yours + the bg one) — say so when
-  the task is expensive.
-- Artifacts are **private** (`claude.ai/artifact/<id>`) by default —
-  the link only works for the account owner. Mention this when
-  handing the link over.
+- Two full agent turns per request — say so when the task is
+  expensive.
+- Artifacts are **private** (`claude.ai/artifact/<id>` /
+  `claude.ai/code/artifact/<uuid>`) by default — the link only works
+  for the account owner. Mention this when handing it over.
