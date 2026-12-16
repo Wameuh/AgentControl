@@ -53,9 +53,10 @@ lookup fails.
 
 Then create the sandbox the bg session will live in — BEFORE any
 consent step, so the trust request names the right directory. State is
-**per session**, never a fixed `/tmp` name: AgentControl runs several
-agents in parallel under the same account and a shared state file
-would let one invocation clobber another's scratch:
+**per invocation**, never a fixed `/tmp` name: AgentControl runs
+several agents — and several artifact requests — in parallel under the
+same account, and a shared state file would let one run clobber
+another's scratch:
 
 ```bash
 SID="${AGENTCONTROL_SESSION:-ac-manual}"   # always set inside AC sessions
@@ -72,27 +73,28 @@ touch "$SCRATCH/.ac-artifacts-run"   # sentinel: proves later that $SCRATCH is o
 mkdir -p "$SCRATCH/inputs"
 # copy the input files the artifact needs INTO the scratch dir:
 cp -r <needed files/dirs> "$SCRATCH/inputs/"
+echo "STATE=$STATE"
+echo "SCRATCH=$SCRATCH"
 ```
 
-Every later step rediscovers the NEWEST state file for this session
-(`ls -t … | head -1`) then validates the sentinel before trusting it:
+**Bind this run by LITERAL paths — never rediscover.** The two `echo`
+lines above are this run's identity: copy the `STATE=` value verbatim
+into EVERY later snippet (like the bg `<id>`). Two artifact requests
+can overlap in one session and a `ls -t`/glob "newest" pick would bind
+the first run to the second run's scratch — trust writes, launches and
+cleanup would all cross. Each snippet below therefore starts with the
+literal `STATE=` line; `SCRATCH` is always re-read from that file and
+guarded by the `.ac-artifacts-run` sentinel (the sentinel — not the
+directory name — is what proves the dir is ours, whatever TMPDIR or
+canonicalization surprises occur).
+
+Template for every later step:
 
 ```bash
-SID="${AGENTCONTROL_SESSION:-ac-manual}"
-STATE="$(ls -t /tmp/ac-artifacts-state-$SID-* 2>/dev/null | head -1)"
-SCRATCH="$(cat "$STATE" 2>/dev/null)"
-[ -n "$SCRATCH" ] && [ -f "$SCRATCH/.ac-artifacts-run" ] \
-  || { echo "no valid ac-artifacts scratch state"; exit 1; }
+STATE="<paste the literal STATE=… printed at step 1 for THIS run>"
+SCRATCH="$(cat "$STATE")"
+[ -f "$SCRATCH/.ac-artifacts-run" ] || { echo "scratch state invalid"; exit 1; }
 ```
-
-The sentinel check — not the directory name — is what proves `$SCRATCH`
-is a dir this skill created: it survives any TMPDIR/canonicalization
-surprise and cannot match an unrelated `/tmp/ac-artifacts-*` leftover. Outside AgentControl
-`$AGENTCONTROL_SESSION` is unset — export a fixed
-`AGENTCONTROL_SESSION=<run-id>` yourself first or the state file name
-will drift between tool calls. NEVER re-run `mktemp`: a second scratch
-would be untrusted, empty of your copied inputs, and missed by
-cleanup.
 
 Running the bg inside a dedicated scratch dir — NOT the user's repo —
 is what contains it: Claude Code isolates file writes into
@@ -141,7 +143,7 @@ state, MCP servers, preferences. Before writing you MUST:
 
    ```python
 #!/usr/bin/env python3
-# ac_trust.py check|write — trust keys on stdin, one per line.
+# ac_trust.py check|write|clean — trust keys on stdin, one per line.
 import json, os, sys, tempfile, time, shutil
 
 mode = sys.argv[1]
@@ -173,11 +175,16 @@ if mode == 'check':
     for k in keys:
         print(repr(k), projs.get(k, {}).get('hasTrustDialogAccepted'))
     sys.exit(0)
+if mode == 'clean' and not os.path.exists(cj):
+    print('no trust file — nothing to clean')
+    sys.exit(0)
 
-# write: mkdir-based lock — the SAME protocol the CLI uses
+# write/clean: mkdir-based lock — the SAME protocol the CLI uses
 # (proper-lockfile creates <file>.lock as a directory and rmdir's it).
 # NEVER leave a regular file at <file>.lock: the CLI's mkdir would fail
-# forever and every later config write would break.
+# forever and every later config write would break. If a crashed run
+# left the DIR behind this aborts after ~10 s — remove it manually with
+# `rmdir <file>.lock` once you are sure no claude process is writing.
 os.makedirs(os.path.dirname(cj), exist_ok=True)
 deadline = time.time() + 10
 while True:
@@ -194,8 +201,12 @@ while True:
 try:
     d = load()                      # fresh read under the lock
     projs = d.setdefault('projects', {})
-    for k in keys:
-        projs.setdefault(k, {})['hasTrustDialogAccepted'] = True
+    if mode == 'clean':
+        n = sum(projs.pop(k, None) is not None for k in keys)
+    else:
+        for k in keys:
+            projs.setdefault(k, {})['hasTrustDialogAccepted'] = True
+        n = len(keys)
     if os.path.exists(cj):
         shutil.copy2(cj, cj + '.ac-artifacts-bak')
     fd, tmp = tempfile.mkstemp(dir=os.path.dirname(cj))
@@ -207,7 +218,7 @@ finally:
         os.rmdir(lockdir)
     except OSError as e:
         print(f'warn: could not remove {lockdir}: {e}', file=sys.stderr)
-print(f'trusted {len(keys)} key(s) in {cj}')
+print(f'{mode}: {n} key(s) updated in {cj}')
    ```
 
    Save it as `"$SCRATCH/ac_trust.py"`.
@@ -216,9 +227,9 @@ print(f'trusted {len(keys)} key(s) in {cj}')
    it also surfaces a corrupt config file, which is a STOP):
 
    ```bash
-   SID="${AGENTCONTROL_SESSION:-ac-manual}"
-   STATE="$(ls -t /tmp/ac-artifacts-state-$SID-* 2>/dev/null | head -1)"
-   SCRATCH="$(cat "$STATE" 2>/dev/null)"
+   STATE="<literal STATE=… from step 1>"
+   SCRATCH="$(cat "$STATE")"
+   [ -f "$SCRATCH/.ac-artifacts-run" ] || { echo "scratch state invalid"; exit 1; }
    printf '%s\n' "$SCRATCH" | python3 "$SCRATCH/ac_trust.py" check
    ```
 
@@ -237,9 +248,9 @@ print(f'trusted {len(keys)} key(s) in {cj}')
 4. With consent, write — keys on stdin, one per line:
 
    ```bash
-   SID="${AGENTCONTROL_SESSION:-ac-manual}"
-   STATE="$(ls -t /tmp/ac-artifacts-state-$SID-* 2>/dev/null | head -1)"
-   SCRATCH="$(cat "$STATE" 2>/dev/null)"
+   STATE="<literal STATE=… from step 1>"
+   SCRATCH="$(cat "$STATE")"
+   [ -f "$SCRATCH/.ac-artifacts-run" ] || { echo "scratch state invalid"; exit 1; }
    printf '%s\n' "$SCRATCH" | python3 "$SCRATCH/ac_trust.py" write
    ```
 
@@ -252,9 +263,11 @@ print(f'trusted {len(keys)} key(s) in {cj}')
   `--bg` retry in step 5 proves the flag landed). If the lock dir
   cannot be created or is held >10 s, the write aborts — report it.
 - The trust entry for `$SCRATCH` is **persistent**: after cleanup it
-  points at a deleted directory — harmless dead weight. Optional
-  removal: delete `projects["$SCRATCH"]` with the same locked pattern
-  after `claude rm`.
+  points at a deleted directory — harmless dead weight that accumulates
+  per run. Optional hygiene once `claude rm` succeeded:
+  `printf '%s\n' "$SCRATCH" | python3 "$SCRATCH/ac_trust.py" clean`
+  (helper is inside the scratch — run it BEFORE deleting the scratch,
+  or re-create the helper path first).
 - If the lock cannot be taken or the file is unwritable, the
   interactive-trust fallback is the only path — report it and stop.
 
@@ -283,9 +296,8 @@ breaks easily.
 ### 5. Launch
 
 ```bash
-SID="${AGENTCONTROL_SESSION:-ac-manual}"
-STATE="$(ls -t /tmp/ac-artifacts-state-$SID-* 2>/dev/null | head -1)"
-SCRATCH="$(cat "$STATE" 2>/dev/null)"
+STATE="<literal STATE=… from step 1>"
+SCRATCH="$(cat "$STATE")"
 [ -f "$SCRATCH/.ac-artifacts-run" ] || { echo "scratch state invalid"; exit 1; }
 (cd "$SCRATCH" && claude --bg --disable-slash-commands \
     --settings '{"env":{"CLAUDE_CODE_ARTIFACT_AUTO_OPEN":"0"}}' \
@@ -327,6 +339,8 @@ session cwd.
 ### 6. Poll with a bounded timeout
 
 ```bash
+STATE="<literal STATE=… from step 1>"
+SCRATCH="$(cat "$STATE")"
 # --cwd filters to sessions started under the scratch dir (its
 # canonical path — the bg was launched there):
 claude agents --json --all --cwd "$SCRATCH"
@@ -357,7 +371,10 @@ while the row or its `sessionId` is missing; only AFTER you captured
   report stalls honestly. `status: waiting` / `waitingFor` says what
   it waits on — relay that.
 
-Poll every ~15–30 s, hard timeout ~5 min. Do NOT tight-loop.
+Poll every ~15–30 s, hard timeout ~5 min. Do NOT tight-loop. On
+AgentControl sessions you may delegate the wait to the `ac-wait`
+skill/waiter instead of sleeping in-turn; outside AC, plain `sleep`
+between polls is fine.
 
 ### 7. Extract the result
 
@@ -395,8 +412,7 @@ summary.
 ### 8. Cleanup — ALWAYS, even on failure
 
 ```bash
-SID="${AGENTCONTROL_SESSION:-ac-manual}"
-STATE="$(ls -t /tmp/ac-artifacts-state-$SID-* 2>/dev/null | head -1)"
+STATE="<literal STATE=… from step 1>"
 SCRATCH="$(cat "$STATE" 2>/dev/null)"
 # bg cleanup is UNCONDITIONAL — it must run even if the scratch state
 # is gone or invalid:
@@ -408,6 +424,12 @@ if [ -n "$SCRATCH" ] && [ -f "$SCRATCH/.ac-artifacts-run" ]; then
 fi
 rm -f "$STATE"
 ```
+
+If the literal `STATE=` path was lost before cleanup, do NOT go
+hunting with `ls -t`/globs — with parallel runs that could delete
+another run's live scratch. The bg session is still stopped/removed
+(the `<id>` is the binding that matters); report the orphaned scratch
+path so the user can remove it by hand.
 
 Because the bg ran contained in the scratch dir, `rm` should succeed
 silently. **Still check its output**: `claude rm` can REFUSE on
