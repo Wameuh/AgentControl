@@ -353,6 +353,38 @@ pub(crate) fn install_cmds_for(id: &str) -> Option<&'static [&'static [&'static 
         .filter(|i| !i.is_empty())
 }
 
+/// Le profil pioche-t-il dans les commandes canoniques du spec ?
+/// `via:auto` oui par construction ; un `[agents.<id>]` custom peut
+/// épingler autre chose (`/opt/codex-acp`, wrapper…) — auquel cas
+/// l'install registre ne répare PAS le profil et la raison ne doit
+/// pas parler d'adaptateur (review #592).
+fn profile_uses_spec_commands(id: &str, p: &AgentProfile) -> bool {
+    let Some(spec) = KNOWN_ADAPTERS.iter().find(|s| s.id == id) else {
+        return false;
+    };
+    p.commands.iter().any(|c| {
+        c.first().is_some_and(|b| {
+            spec.commands
+                .iter()
+                .any(|sc| sc.first().copied() == Some(b.as_str()))
+        })
+    })
+}
+
+/// Vrai si `install_agent_adapter` peut rendre ce profil disponible :
+/// le registre connaît une install ET au moins une commande du profil
+/// est canonique du spec (son argv[0] est un binaire que l'install
+/// pose — `gemini` pour `[agents.gemini] command=["gemini"]`, mais pas
+/// pour `command=["/opt/gemini"]`). Distinct de `installable` qui ne
+/// dit que « le registre sait installer *quelque chose* pour cet id ».
+pub(crate) fn install_fixes(id: &str, p: &AgentProfile) -> bool {
+    KNOWN_ADAPTERS
+        .iter()
+        .find(|s| s.id == id)
+        .is_some_and(|s| !s.install.is_empty())
+        && profile_uses_spec_commands(id, p)
+}
+
 /// Raison de l'indisponibilité d'un profil (item #528) — partagée
 /// par `unavailable` de list_agents et `agents doctor` :
 /// - `"adapter_missing"` : le CLI/outil du registre est sur le PATH
@@ -361,25 +393,28 @@ pub(crate) fn install_cmds_for(id: &str) -> Option<&'static [&'static [&'static 
 ///   parle pas ACP, il faut AUSSI l'adaptateur `codex-acp` ;
 /// - `"cli_missing"` : le CLI/outil lui-même est absent — rien à
 ///   installer côté adaptateur, il faut d'abord l'outil ;
-/// - `"command_missing"` : id hors registre ou spec sans `detect`
-///   (gemini/opencode : la commande cherchée EST l'outil) — les
-///   binaires recherchés sont ceux du profil. Idem quand l'adaptateur
-///   du registre RÉSOUT déjà : un profil indisponible est alors dû à
-///   ses propres commandes (ex. `[agents.codex]` épinglant un chemin
-///   custom cassé) — « commande manquante », pas « adaptateur
-///   manquant » (review #592).
+/// - `"command_missing"` : id hors registre, spec sans `detect`
+///   (gemini/opencode : la commande cherchée EST l'outil), profil
+///   100 % custom (aucune commande canonique du spec — l'absence est
+///   celle de la commande épinglée, pas de l'adaptateur), ou
+///   adaptateur canonique déjà résolu alors que le profil pioche
+///   ailleurs — les binaires recherchés sont ceux du profil.
 ///
 /// `resolves` = même prédicat « argv[0] résolvable » que sync.
-pub(crate) fn unavailable_reason(id: &str, resolves: &dyn Fn(&str) -> bool) -> &'static str {
+pub(crate) fn unavailable_reason(
+    id: &str,
+    p: &AgentProfile,
+    resolves: &dyn Fn(&str) -> bool,
+) -> &'static str {
     let Some(spec) = KNOWN_ADAPTERS.iter().find(|s| s.id == id) else {
         return "command_missing";
     };
-    if spec.detect.is_empty() {
+    if spec.detect.is_empty() || !profile_uses_spec_commands(id, p) {
         return "command_missing";
     }
     // L'adaptateur ACP du registre est présent : le profil est
-    // indisponible à cause de SES commandes (custom ou spec
-    // divergente) — searched les montre, la raison est command_missing.
+    // indisponible à cause d'une commande hors spec — searched les
+    // montre, la raison est command_missing.
     if spec
         .commands
         .iter()

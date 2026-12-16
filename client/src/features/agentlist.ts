@@ -21,17 +21,14 @@ const REASON_KEYS: Record<string, Key> = {
 };
 
 /** Vrai quand le bouton « installer » a un sens pour ce profil :
- *  `installable` côté démon ET raison absente (vieux démon) ou
- *  `adapter_missing`. `cli_missing` → l'adaptateur seul ne suffit
- *  pas (le CLI manque aussi) ; `command_missing` → la commande du
- *  profil est cassée, `npm i -g` ne la répare pas (review #592). */
+ *  `install_fixes` côté démon (l'install registre répare CE profil —
+ *  commande canonique du spec, #528 review) ; absent = vieux démon
+ *  sans le champ → repli sur `installable`. Une commande custom
+ *  cassée (`/opt/codex-acp`) ou un cli_missing pur n'est pas
+ *  réparée par `npm i -g` → pas de bouton. */
 export function installCandidate(a: AgentOpt): boolean {
-  const r = a.unavailable?.reason;
-  return (
-    a.available === false &&
-    a.unavailable?.installable === true &&
-    (r === undefined || r === "adapter_missing")
-  );
+  if (a.available !== false || !a.unavailable) return false;
+  return a.unavailable.install_fixes ?? (a.unavailable.installable === true);
 }
 
 /** Libellé localisé de `unavailable.reason` — undefined si absent

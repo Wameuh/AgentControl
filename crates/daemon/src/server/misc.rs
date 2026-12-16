@@ -679,7 +679,7 @@ pub(crate) fn unavailable_info_if(
     resolves: &dyn Fn(&str) -> bool,
 ) -> Value {
     let searched: Vec<String> = searched_commands(p);
-    let reason = crate::server::agents_auto::unavailable_reason(id, resolves);
+    let reason = crate::server::agents_auto::unavailable_reason(id, p, resolves);
     let detected = crate::server::agents_auto::detected_tools(id, resolves);
     let install_cmds = crate::server::agents_auto::install_cmds_for(id);
     let hint = crate::server::agents_auto::install_hint_for(id)
@@ -701,6 +701,11 @@ pub(crate) fn unavailable_info_if(
         // pour cet id → le client propose le bouton « installer »
         // (install_agent_adapter, #277). Additif : absent = false.
         "installable": install_cmds.is_some(),
+        // Vrai quand l'install registre répare CE profil (commande
+        // canonique du spec parmi les siennes — #528 review) : le
+        // client ne propose « installer » que là, pas pour une
+        // commande custom cassée que npm i -g ne répare pas.
+        "install_fixes": crate::server::agents_auto::install_fixes(id, p),
         // Commande d'installation exacte (première candidate) —
         // « npm i -g @agentclientprotocol/codex-acp ». Additif.
         "install_cmd": crate::server::agents_auto::install_cmd_for(id),
@@ -1002,11 +1007,12 @@ mod tests {
             provision_skills: true,
         };
         // codex présent, codex-acp absent → adapter_missing + detected
-        // + install_cmd exact.
+        // + install_cmd exact + install_fixes (commande canonique).
         let v = unavailable_info_if("codex", &p, &|b| b == "codex");
         assert_eq!(v["reason"], "adapter_missing");
         assert_eq!(v["detected"], serde_json::json!(["codex"]));
         assert_eq!(v["installable"], true);
+        assert_eq!(v["install_fixes"], true);
         assert_eq!(v["install_cmd"], "npm i -g @agentclientprotocol/codex-acp");
         assert_eq!(v["searched"], serde_json::json!(["codex-acp"]));
         // Rien du tout → cli_missing.
@@ -1024,6 +1030,38 @@ mod tests {
         let v = unavailable_info_if("codex", &p, &|b| b == "codex" || b == "codex-acp");
         assert_eq!(v["reason"], "command_missing");
         assert_eq!(v["detected"], serde_json::json!(["codex"]));
+        // Profil 100 % custom ([agents.codex] command=["/opt/…"]) :
+        // même avec codex présent et codex-acp absent, la raison est
+        // command_missing — installer codex-acp ne répare pas
+        // l'épinglé → install_fixes false (review #592 r5).
+        let custom = crate::server::AgentProfile {
+            commands: vec![vec!["/opt/codex-acp-custom".into()]],
+            ..p.clone()
+        };
+        let v = unavailable_info_if("codex", &custom, &|b| b == "codex");
+        assert_eq!(v["reason"], "command_missing");
+        assert_eq!(v["installable"], true); // le registre sait installer…
+        assert_eq!(v["install_fixes"], false); // …mais pas ce profil
+        assert_eq!(v["searched"], serde_json::json!(["/opt/codex-acp-custom"]));
+        // gemini (detect vide, install = le binaire cherché) : profil
+        // canonique → command_missing MAIS install_fixes vrai — le
+        // npm i -g @google/gemini-cli pose exactement `gemini`.
+        let gemini = crate::server::AgentProfile {
+            name: "Gemini CLI".into(),
+            commands: vec![vec!["gemini".into(), "--experimental-acp".into()]],
+            via: crate::server::AgentVia::Config,
+            ..p.clone()
+        };
+        let v = unavailable_info_if("gemini", &gemini, &|_| false);
+        assert_eq!(v["reason"], "command_missing");
+        assert_eq!(v["install_fixes"], true);
+        // …mais épinglé sur /opt/gemini → install_fixes faux.
+        let gemini_custom = crate::server::AgentProfile {
+            commands: vec![vec!["/opt/gemini".into()]],
+            ..gemini.clone()
+        };
+        let v = unavailable_info_if("gemini", &gemini_custom, &|_| false);
+        assert_eq!(v["install_fixes"], false);
     }
 
     /// #528 review : `command_path_flush` invalide un miss caché —

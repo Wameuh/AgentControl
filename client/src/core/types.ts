@@ -293,6 +293,12 @@ export type AgentOpt = {
     detected?: string[];
     hint?: string;
     installable?: boolean;
+    /** Vrai quand l'install registre répare CE profil (commande
+     *  canonique du spec parmi les siennes) — distinct d'`installable`
+     *  qui ne dit que « le registre sait installer cet id ». Le
+     *  client ne propose « installer » que sur install_fixes ;
+     *  absent = vieux démon → repli sur installable. */
+    install_fixes?: boolean;
     install_cmd?: string | null;
   } | null;
   /** Modèles sélectionnables hors annonce ACP du profil
