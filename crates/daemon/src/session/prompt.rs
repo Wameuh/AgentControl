@@ -830,7 +830,7 @@ impl Session {
                         }
                         s.emit(EventKind::sys(
                             "steer_refused",
-                            serde_json::json!({ "err": format!("{e}") }),
+                            serde_json::json!({ "err": format!("{e}"), "src": "user" }),
                             format!("steer refused ({e}) — message queued"),
                         ));
                         // Remise en file inconditionnelle (la
@@ -1092,7 +1092,7 @@ impl Session {
                 }
                 self.emit(EventKind::sys(
                     "steer_refused",
-                    serde_json::json!({ "err": format!("{e}") }),
+                    serde_json::json!({ "err": format!("{e}"), "src": "peer" }),
                     format!("steer refused ({e}) — message queued"),
                 ));
                 // Si la requête a été écrite, le PeerMessage est déjà
@@ -2077,7 +2077,7 @@ impl Session {
                 };
                 self.emit(EventKind::sys(
                     "steer_refused",
-                    serde_json::json!({ "err": why }),
+                    serde_json::json!({ "err": why, "src": "user" }),
                     format!("steer interrupted ({why}) — message queued"),
                 ));
                 // Bulle déjà journalisée à la remise (écriture sur
@@ -2144,7 +2144,7 @@ impl Session {
                 };
                 self.emit(EventKind::sys(
                     "steer_refused",
-                    serde_json::json!({ "err": why }),
+                    serde_json::json!({ "err": why, "src": "peer" }),
                     format!("steer interrupted ({why}) — message queued"),
                 ));
                 if self.is_waking() {
@@ -2238,9 +2238,18 @@ impl Session {
                     Some(Err(e)) => format!("{e}"),
                     _ => "agent replaced".to_string(),
                 };
+                let src_tag = if peer.is_some() {
+                    "peer"
+                } else {
+                    match src {
+                        PromptSrc::User | PromptSrc::UserJournaled => "user",
+                        PromptSrc::Peer => "peer",
+                        PromptSrc::Auto => "auto",
+                    }
+                };
                 self.emit(EventKind::sys(
                     "steer_requeued",
-                    serde_json::json!({ "err": why }),
+                    serde_json::json!({ "err": why, "src": src_tag }),
                     format!("steer interrupted ({why}) — message put back in queue"),
                 ));
                 // Même arm que enqueue_prompt : remise en file pendant
@@ -2690,9 +2699,18 @@ impl Session {
                         let _ = ack_tx.send(Some("context reset".into()));
                         return;
                     }
+                    let src_tag = if peer.is_some() {
+                        "peer"
+                    } else {
+                        match src {
+                            PromptSrc::User | PromptSrc::UserJournaled => "user",
+                            PromptSrc::Peer => "peer",
+                            PromptSrc::Auto => "auto",
+                        }
+                    };
                     s.emit(EventKind::sys(
                         "steer_requeued",
-                        serde_json::json!({ "err": format!("{e}") }),
+                        serde_json::json!({ "err": format!("{e}"), "src": src_tag }),
                         format!("steer refused ({e}) — message put back in queue"),
                     ));
                     // Bulle déjà journalisée à la remise (écriture

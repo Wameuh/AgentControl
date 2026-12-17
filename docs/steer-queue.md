@@ -31,14 +31,14 @@ these hold (`crates/daemon/src/session/prompt.rs`):
 
 1. session `busy` — a turn (or another steer) is in flight;
 2. no **compact hold** (`compacting`) — else `queued_compact`;
-3. no **error hold** (`error_held`) — else `queued_rate_limit`
-   (kind `rate_limit`, auto-retry armed) or `queued_error` (peer
-   path, other kinds). User sends on a non-`rate_limit` hold
-   *clear the hold and deliver immediately* instead of queueing —
-   an explicit send is the unblock action;
+3. no **error hold** (`error_held`) — user path: `queued_rate_limit`
+   (kind `rate_limit`, auto-retry armed); other kinds clear the hold
+   and deliver immediately (an explicit send is the unblock action).
+   Peer path never lifts the hold: `queued_rate_limit` for
+   `rate_limit`, `queued_error` otherwise (#535);
 4. `accepting_prompts()` — agent alive and not mid spawn/load —
-   else the message is queued for the wake (`queued_starting` when a
-   spawn is in flight);
+   else queued for the wake; the user path journals `queued_starting`
+   when a spawn is in flight, the peer path enqueues silently;
 5. text is not a `/compact` command.
 
 If the session is **idle**, `--steer` degrades to a normal immediate
@@ -52,28 +52,35 @@ Once attempted, the concurrent `session/prompt` resolves as:
   steer=true` (user) or `peer_message` journaled at write time
   (#498); the RPC itself returns at end of turn;
 - **refused** — RPC error → sysline `steer_refused` + message
-  requeued (`params.err` classifies: `agent_down`, `rate_limit`,
+  requeued. `params.src` attributes the attempt (`user` / `peer` /
+  `auto`, added by #535 — absent from older journals) and
+  `params.err` classifies the cause (`agent_down`, `rate_limit`,
   `agent_replaced`, `other`);
 - **superseded** — kill/respawn mid-flight → `steer_requeued`
   (manual `queue_steer`) or `steer_refused` ("agent replaced") for
   send-path steers; a `/clear` abandons the message silently (it
   belonged to the old context).
 
-Observed refusal causes on real journals: agent process killed/exited,
-rate-limit 429 surfacing mid-turn, agent replaced. Rate is low
-(~7 % of attempts, see `tools/steer-queue-audit.py`).
+A subtlety for auditing: when the stdin write succeeded, the
+`user_message steer=true` bubble is journaled **before** the RPC
+verdict — a later refusal emits `steer_refused` too, so one attempt
+can produce both events (the message was injected AND requeued).
+`PeerMessage` carries no delivery-mode marker either: a delivered
+peer steer is indistinguishable from a drained peer message in the
+journal.
 
 ## Non-injectable states (everything falls back to queue)
 
 | State | User `--steer` | Peer `--steer` | Journal trace |
 |---|---|---|---|
 | compacting | queued | queued | `queued_compact` |
-| error hold `rate_limit` | queued, auto-retry | queued | `queued_rate_limit` |
-| error hold `quota`/`other` | hold cleared, delivered (retry likely re-fails) | queued | `queued_error` (peer) |
-| asleep / waking / spawning | queued + wake | queued + wake | `queued_starting` (spawn in flight) |
+| error hold `rate_limit` | queued, auto-retry | queued | `queued_rate_limit` (both paths) |
+| error hold `quota`/`other` | hold cleared, delivered (retry likely re-fails) | queued | `queued_error` (peer only) |
+| asleep / waking | queued + wake | queued + wake | — (wake path, no dedicated sysline) |
+| spawning / not ready | queued (+ wake or post-spawn drain) | queued | `queued_starting` (user `h_send` only) |
 | agent dead | queued + respawn wake | queued + wake | — |
 | busy, healthy | **steer attempted** | **steer attempted** | `user_message steer=true` / `peer_message` |
-| idle | normal turn | normal turn | `user_message` |
+| idle | normal turn | normal turn | `user_message` / `peer_message` |
 
 During long rate-limit windows (hours — `rate_limited` sysline carries
 `secs` until reset) **everything** arriving is structurally queued:
@@ -92,6 +99,18 @@ the same steer path **without** cancelling the turn — outcome
 
 `tools/steer-queue-audit.py [sessions_dir]` scans
 `~/.agentcontrol/sessions/*/events.jsonl` and reports, per session and
-globally: delivered/refused/requeued steers (proxy for attempts),
-fallback causes, `queued_*` syslines, error-hold windows and inbound
-messages arriving during them.
+globally: delivered steer bubbles (`user_message steer=true`), steer
+issues by source and cause (`steer_refused`/`steer_requeued` —
+`src`-attributed only in journals written after #535), `queued_*`
+syslines at arrival time, approximate error-hold windows
+(`err_*` → `rate_limit_cleared`), and queue-fallback syslines landing
+inside them.
+
+The counters are **non-additive observations, not an exact rate**:
+a delivered-then-refused steer emits both a bubble and an issue, peer
+steer deliveries are unmarked, wake-path enqueues leave no sysline,
+and hold windows are upper bounds (the retry timer or a user send can
+lift the hold before `rate_limit_cleared`). On the pre-#535 corpus
+the user-steer fallback rate is bounded at roughly **7–8 %** — low;
+the queueing impression is dominated by structural holds and the
+queue-by-default composer preference, not by steer refusals.
