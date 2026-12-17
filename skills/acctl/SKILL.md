@@ -59,16 +59,18 @@ the PR registry.
 
 ## Creating a session — do it right the first time
 
-`new`/`spawn` accept `--model`, `--mode`, `--title`, `--cwd`. The valid
+`new`/`spawn` accept `--model`, `--mode`, `--title`. The valid
 values are **dynamic per agent and per account** — never guess or
 hardcode a model id. The ACP catalog mirrors the *account* (models and
 quotas follow the subscription): a value absent from the catalog is
 rejected or silently falls back.
 
 **Discover exact values** — `acctl agents` prints the full JSON
-including `caps.config_options[]` (`id`, `category` =
-`model`/`mode`/`effort`/`speed`, `options[].value` = the exact string
-to pass to `--model`/`--mode`). Offline equivalent:
+including `caps` (`models[]`/`modes[]` aggregated, plus
+`config_options[]` for finer knobs like `thought_level`/`model_config`
+— match on `id` or `category`, the daemon accepts both).
+`options[].value` / `models[].value` is the exact string to pass to
+`--model`/`--mode`. Offline equivalent:
 `~/.agentcontrol/agent_caps.json` (same shape, keyed by agent id).
 
 ```bash
@@ -77,18 +79,14 @@ acctl agents | python3 -c '
 import json,sys
 for a in json.load(sys.stdin):
     if a["id"]=="devin":
-        for o in (a.get("caps") or {}).get("config_options") or []:
-            if o["category"]=="model":
-                print("\n".join(x["value"] for x in o["options"]))'
+        print("\n".join(m["value"] for m in (a.get("caps") or {}).get("models") or []))'
 
 # modes (e.g. bypass for workers)
 acctl agents | python3 -c '
 import json,sys
 for a in json.load(sys.stdin):
     if a["id"]=="devin":
-        for o in (a.get("caps") or {}).get("config_options") or []:
-            if o["category"]=="mode":
-                print("\n".join(x["value"] for x in o["options"]))'
+        print("\n".join(m["value"] for m in (a.get("caps") or {}).get("modes") or []))'
 ```
 
 Verify the requested value is listed **before** creating the session.
@@ -107,9 +105,11 @@ landed.
 **AgentControl repo work** — never run a worker in the shared
 `/workspace` checkout: give it a dedicated worktree off
 `origin/next_release` (`git worktree add ~/worktrees/ac-<feat> -b
-<feat|fix>/<issue>-<slug> origin/next_release`), pass it via `--cwd`,
-use `--mode bypass` for autonomous workers, and set an explicit
-`--title`. See docs/maintainer.md § Worktrees.
+<feat|fix>/<issue>-<slug> origin/next_release`), set an explicit
+`--title`, use `--mode bypass` for autonomous workers. The cwd goes
+**positionally** on `new` (`acctl new devin /path/to/worktree …`) and
+via `--cwd` on `spawn` — `new` has no `--cwd` flag (an extra `--cwd`
+token would land in the prompt). See docs/maintainer.md § Worktrees.
 
 ## Groups
 
