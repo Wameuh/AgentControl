@@ -153,22 +153,9 @@ fn probe(argv: &[String]) -> Option<CatalogList> {
 /// pas. Un uid = token [a-z0-9._-]+ en tête de ligne indentée.
 fn parse_catalog(out: &str) -> CatalogList {
     let mut list = CatalogList::new();
-    for line in out.lines() {
-        if !line.starts_with(' ') && !line.starts_with('\t') {
-            continue;
-        }
-        let t = line.trim();
-        let mut it = t.split_whitespace();
-        let Some(uid) = it.next() else { continue };
-        if !uid
-            .chars()
-            .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || matches!(c, '.' | '_' | '-'))
-        {
-            continue;
-        }
+    for (uid, rest) in crate::model_probe::model_rows(out) {
         // Nom affiché = reste avant le bracket de détails, sinon le
         // reste brut ; jamais vide (uid seul → label=uid).
-        let rest = t[uid.len()..].trim();
         let label = rest
             .find('[')
             .map(|i| rest[..i].trim())
@@ -204,6 +191,10 @@ Pass a family slug to `--model`.
         assert_eq!(m[0].label, "SWE-2 High");
         assert_eq!(m[1].value, "swe-2-flash-max");
         assert_eq!(m[1].label, "SWE-2 Flash Max");
+        let rows = parse_catalog("unindented\n  BAD\n\tmodel_1.2-x\n  id Name [tier] [Free]");
+        assert_eq!(rows.len(), 2);
+        assert_eq!(rows[0].label, "model_1.2-x");
+        assert_eq!(rows[1].label, "Name");
     }
 
     #[test]

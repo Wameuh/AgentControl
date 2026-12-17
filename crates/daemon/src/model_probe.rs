@@ -53,6 +53,25 @@ pub(crate) fn run(argv: &[String]) -> Option<Vec<u8>> {
     Some(bytes)
 }
 
+/// Lignes indentées de `devin models` : identifiant et reste de la ligne.
+/// Les alias (`aliases:`), titres de famille et instructions sont ignorés.
+pub(crate) fn model_rows(out: &str) -> impl Iterator<Item = (&str, &str)> {
+    out.lines().filter_map(|line| {
+        if !line.starts_with([' ', '\t']) {
+            return None;
+        }
+        let line = line.trim();
+        let uid = line.split_whitespace().next()?;
+        if !uid
+            .chars()
+            .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || matches!(c, '.' | '_' | '-'))
+        {
+            return None;
+        }
+        Some((uid, line[uid.len()..].trim()))
+    })
+}
+
 #[cfg(all(test, unix))]
 mod tests {
     use super::*;

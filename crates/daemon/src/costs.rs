@@ -154,29 +154,17 @@ fn probe(argv: &[String]) -> Option<CostMap> {
 /// pas. Le bracket final porte contexte/prix/free — parsé par `price_of`.
 fn parse_devin_models(out: &str) -> CostMap {
     let mut map = CostMap::new();
-    for line in out.lines() {
-        if !line.starts_with(' ') && !line.starts_with('\t') {
-            continue;
-        }
-        let t = line.trim();
-        let mut it = t.split_whitespace();
-        let Some(uid) = it.next() else { continue };
-        if !uid
-            .chars()
-            .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || matches!(c, '.' | '_' | '-'))
-        {
-            continue; // « aliases: », « Pass a family slug… » & co.
-        }
-        let Some(lb) = t.rfind('[') else { continue };
-        let Some(rb) = t[lb..].rfind(']') else {
+    for (uid, rest) in crate::model_probe::model_rows(out) {
+        let Some(lb) = rest.rfind('[') else { continue };
+        let Some(rb) = rest[lb..].rfind(']') else {
             continue;
         };
-        let detail = t[lb + 1..lb + rb].trim().to_string();
+        let detail = rest[lb + 1..lb + rb].trim().to_string();
         let Some(price) = price_of(&detail) else {
             continue;
         };
-        // Nom humain = entre l'UID et le bracket (« SWE-2.1 Max  […»).
-        let name = t[uid.len()..lb].trim().to_string();
+        // Nom humain = entre l'UID et le bracket (« SWE-2.1 Max  […] »).
+        let name = rest[..lb].trim().to_string();
         map.insert(
             uid.to_string(),
             ModelCost {
@@ -292,6 +280,11 @@ Pass a family slug, alias, or model UID to `--model`.
         assert_eq!(m["fusion-a-sidekick-b"].label, "$4/$20");
         assert_eq!(m.len(), 3);
         assert!(m["swe-2-medium-lightning"].detail.contains("Cached input"));
+        let rows = parse_devin_models(
+            "unindented [Free]\n  BAD [Free]\n  no-price\n\tid Name [tier] [Free]",
+        );
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows["id"].detail, "Free");
     }
 
     /// #556 : tarifs structurés USD/1M + nom humain exposés pour
