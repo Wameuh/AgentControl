@@ -634,6 +634,7 @@ export const de: Record<Key, string> = {
   sys_queued_starting: "Sitzung wird fortgesetzt — Nachricht in der Warteschlange, wird gesendet sobald bereit",
   sys_compact_deferred: "Compact angefordert — am Ende des Durchlaufs eingereiht",
   sys_queued_rate_limit: "Sitzung in Fehler (Rate-Limit) — Nachricht in der Warteschlange, Wiederholung geplant",
+  sys_queued_error: "Sitzung in Fehler — Nachricht in der Warteschlange",
   sys_steer_sent: "Steer → an den laufenden Durchlauf gesendet",
   sys_steer_refused: "Steer abgelehnt ({err}) — Nachricht in der Warteschlange",
   sys_steer_requeued: "Steer abgelehnt ({err}) — Nachricht zurück in die Warteschlange",

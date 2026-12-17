@@ -4066,6 +4066,38 @@ fn test_peer() -> crate::session::PeerDelivery {
     )
 }
 
+/// #535 : un message pair enfilé pendant une retenue d'erreur laissait
+/// seulement un `queue_changed` muet — la cause du queueing était
+/// invisible dans le journal. La sysline `queued_rate_limit` /
+/// `queued_error` documente le hold comme pour le chemin user.
+#[tokio::test]
+async fn peer_queued_during_error_hold_journals_sysline() {
+    let (s, dir) = tmp_session("peer-hold", "native-peer-hold");
+    let sys_code = |code: &str| {
+        Journal::open(&dir)
+            .unwrap()
+            .read_page(&dir, None, 200)
+            .unwrap()
+            .iter()
+            .any(|e| {
+                matches!(&e.kind, EventKind::System { code: c, .. } if c.as_deref() == Some(code))
+            })
+    };
+    s.hold_error("rate_limit", "429 — retry scheduled");
+    s.send_peer_message(test_peer(), false).await.unwrap();
+    assert_eq!(s.prompt_queue.lock().unwrap().len(), 1);
+    assert!(sys_code("queued_rate_limit"), "queued_rate_limit absent du journal");
+    assert!(!sys_code("queued_error"));
+    // Kind non rate_limit : hold conservé (un pair ne lève jamais la
+    // retenue) + sysline générique `queued_error`.
+    s.clear_error();
+    s.hold_error("quota", "usage limit reached");
+    s.send_peer_message(test_peer(), false).await.unwrap();
+    assert_eq!(s.prompt_queue.lock().unwrap().len(), 2);
+    assert!(sys_code("queued_error"), "queued_error absent du journal");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 /// #472 review : un steer PAIR en vol interrompu par un SLEEP
 /// (kill_for_respawn à contexte préservé) est remis en file avec ses
 /// métadonnées — jamais perdu. #498 : le PeerMessage a été journalisé

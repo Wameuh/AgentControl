@@ -631,6 +631,7 @@ export const fr: Record<Key, string> = {
   sys_queued_starting: "Reprise en cours — message en file, envoyé dès que prêt",
   sys_compact_deferred: "Compact demandé — en file pour la fin du tour",
   sys_queued_rate_limit: "Session en erreur (rate limit) — message en file, nouvelle tentative programmée",
+  sys_queued_error: "Session en erreur — message en file",
   sys_steer_sent: "Steer → envoyé au tour en cours",
   sys_steer_refused: "Steer refusé ({err}) — message en file",
   sys_steer_requeued: "Steer refusé ({err}) — message remis en file",

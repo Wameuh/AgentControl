@@ -969,8 +969,29 @@ impl Session {
         }
         // Retenue d'erreur : un peer ne peut pas « réparer » — le
         // message attend la sortie du hold (retry rate_limit ou action
-        // utilisateur), sans lever la retenue.
+        // utilisateur), sans lever la retenue. Même trace que le chemin
+        // user : sans sysline, un pair enfilé pendant un hold long
+        // (rate_limit) est invisible dans le journal jusqu'à sa
+        // remise — indécidable pour un audit steer-vs-queue (#535).
         if self.error_held() {
+            let kind = self
+                .meta_snapshot()
+                .last_error
+                .map(|le| le.kind)
+                .unwrap_or_default();
+            if kind == "rate_limit" {
+                self.emit(EventKind::sys(
+                    "queued_rate_limit",
+                    serde_json::json!({}),
+                    "session in error (rate limit) — message queued, retry scheduled",
+                ));
+            } else {
+                self.emit(EventKind::sys(
+                    "queued_error",
+                    serde_json::json!({ "kind": kind }),
+                    "session in error — message queued",
+                ));
+            }
             self.enqueue_queued_prompt(queued(), false);
             return Ok(false);
         }

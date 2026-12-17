@@ -357,6 +357,7 @@ const NOTABLE = new Set([
   "queued_starting",
   "compact_deferred",
   "queued_rate_limit",
+  "queued_error",
   "steer_sent",
   "steer_refused",
   "steer_requeued",

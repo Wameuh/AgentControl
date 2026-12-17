@@ -634,6 +634,7 @@ export const es: Record<Key, string> = {
   sys_queued_starting: "Sesión en reanudación — mensaje en cola, se envía cuando esté lista",
   sys_compact_deferred: "Compactación solicitada — en cola para el final del turno",
   sys_queued_rate_limit: "Sesión en error (rate limit) — mensaje en cola, reintento programado",
+  sys_queued_error: "Sesión en error — mensaje en cola",
   sys_steer_sent: "Steer → enviado al turno en curso",
   sys_steer_refused: "Steer rechazado ({err}) — mensaje en cola",
   sys_steer_requeued: "Steer rechazado ({err}) — mensaje devuelto a la cola",
