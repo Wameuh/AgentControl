@@ -10,6 +10,7 @@ mod journal;
 mod jsonutil;
 mod logging;
 mod mcp;
+mod model_probe;
 mod procgroup;
 #[cfg(target_os = "linux")]
 mod procstat;
