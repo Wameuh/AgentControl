@@ -51,15 +51,20 @@ Once attempted, the concurrent `session/prompt` resolves as:
 - **delivered** — request written to stdin → `user_message
   steer=true` (user) or `peer_message` journaled at write time
   (#498); the RPC itself returns at end of turn;
-- **refused** — RPC error → sysline `steer_refused` + message
-  requeued. `params.src` attributes the attempt (`user` / `peer` /
-  `auto`, added by #535 — absent from older journals) and
-  `params.err` classifies the cause (`agent_down`, `rate_limit`,
-  `agent_replaced`, `other`);
-- **superseded** — kill/respawn mid-flight → `steer_requeued`
-  (manual `queue_steer`) or `steer_refused` ("agent replaced") for
-  send-path steers; a `/clear` abandons the message silently (it
-  belonged to the old context).
+- **refused** — send-path RPC error → sysline `steer_refused` +
+  message requeued. `params.src` attributes the attempt (`user` /
+  `peer` / `auto`, added by #535 — absent from older journals) and
+  `params.err` carries the **raw** error string — cause
+  classification (`agent_down`, `rate_limit`, …) is a heuristic of
+  the audit tool, not a journaled field;
+- **requeued** — `steer_requeued` covers two cases: a superseded
+  steer resolved after kill/respawn (`resolve_superseded_queued_steer`)
+  and **any RPC error from a manual `queue_steer` promotion**
+  (prompt.rs `steer_refused`-equivalent path for the promotion RPC);
+- **superseded (send path)** — kill/respawn mid-flight →
+  `steer_requeued` for manual `queue_steer`, `steer_refused`
+  ("agent replaced") for send-path steers; a `/clear` abandons the
+  message silently (it belonged to the old context).
 
 A subtlety for auditing: when the stdin write succeeded, the
 `user_message steer=true` bubble is journaled **before** the RPC
@@ -101,16 +106,20 @@ the same steer path **without** cancelling the turn — outcome
 `~/.agentcontrol/sessions/*/events.jsonl` and reports, per session and
 globally: delivered steer bubbles (`user_message steer=true`), steer
 issues by source and cause (`steer_refused`/`steer_requeued` —
-`src`-attributed only in journals written after #535), `queued_*`
-syslines at arrival time, approximate error-hold windows
-(`err_*` → `rate_limit_cleared`), and queue-fallback syslines landing
-inside them.
+`src`-attributed only in journals written after #535), arrival-time
+`queued_*` syslines, `promoted_steer` promotions counted separately,
+approximate error-hold windows (`err_transient`/`err_rate_limit`/
+`err_quota`/`err_other` → `rate_limit_cleared` or journal end), and
+queue-fallback syslines landing inside them.
 
 The counters are **non-additive observations, not an exact rate**:
 a delivered-then-refused steer emits both a bubble and an issue, peer
 steer deliveries are unmarked, wake-path enqueues leave no sysline,
-and hold windows are upper bounds (the retry timer or a user send can
-lift the hold before `rate_limit_cleared`). On the pre-#535 corpus
-the user-steer fallback rate is bounded at roughly **7–8 %** — low;
-the queueing impression is dominated by structural holds and the
+hold windows are upper bounds (the retry timer or a user send can
+lift the hold before `rate_limit_cleared`), and pre-#535 issues carry
+no `src`. The script therefore reports **attribution bounds**: the
+lower bound counts only confirmed `src=user` issues, the upper bound
+additionally attributes every `unknown` issue to the user population
+— on the current corpus that spans roughly **0–7 %**, i.e. the
+queueing impression is dominated by structural holds and the
 queue-by-default composer preference, not by steer refusals.

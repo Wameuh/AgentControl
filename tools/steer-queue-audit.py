@@ -17,16 +17,20 @@ journaux réels, le routage effectif des envois :
                             d'arrivée : les events user_message /
                             peer_message sont journalisés à la
                             REMISE, pas à l'arrivée, et ne datent donc
-                            pas le queueing.
+                            pas le queueing. `promoted_steer` est
+                            rapporté à part : il est émis lors d'une
+                            promotion manuelle ultérieure, pas à
+                            l'arrivée du message.
 
 Limites assumées — les compteurs sont des OBSERVATIONS non additives,
 pas un taux exact :
   - un steer dont l'écriture stdin a réussi PUIS dont le RPC échoue
     produit à la fois un `user_message steer=true` et un
-    `steer_refused` : la bulle et l'issue se recouvrent, impossible
-    à apparier (l'issue ne porte pas le texte) → le taux fallback est
-    rendu en BORNE BASSE (issues / (bulles + issues)) et BORNE HAUTE
-    (issues / max(bulles, issues)) ;
+    `steer_refused`/`steer_requeued` : la bulle et l'issue se
+    recouvrent, impossible à apparier (l'issue ne porte pas le texte).
+    Le taux fallback est donc rendu en bornes d'ATTRIBUTION
+    (issues confirmées src=user vs issues + inconnues), toujours
+    entachées de ce recouvrement — voir `fallback_pct_bounds` ;
   - les steers PAIR aboutis sont indistinguables d'un pair drainé —
     `PeerMessage` ne porte pas de marqueur de mode ; seules leurs
     issues (src="peer", journaux ≥ #535) sont mesurables ;
@@ -53,19 +57,24 @@ from collections import Counter
 from datetime import datetime, timezone
 from pathlib import Path
 
-# Sys codes « file / issue de steer » agrégés pour l'audit.
+# Sys codes « file à l'arrivée » agrégés pour l'audit.
+# `promoted_steer` n'en fait PAS partie : émis lors d'une promotion
+# manuelle (queue_steer) ultérieure à l'arrivée — compté à part.
 QUEUE_CODES = (
     "queued_turn_end",
     "queued_compact",
     "queued_rate_limit",
     "queued_error",
     "queued_starting",
-    "promoted_steer",
 )
 STEER_ISSUE_CODES = ("steer_refused", "steer_requeued")
-# Holds d'erreur : err_* pose la retenue ; rate_limit_cleared n'est
-# qu'une borne approximative de sortie (voir docstring).
-HOLD_OPEN = ("err_rate_limit", "err_quota", "err_other")
+# Holds d'erreur : exhaustif des codes émis par hold_error()
+# (crates/daemon/src/session/mod.rs) — err_transient = reprise
+# auto transitoire bornée, err_rate_limit/err_quota/err_other =
+# holds sans retry ou avec retry au reset fournisseur.
+# rate_limit_cleared n'est qu'une borne approximative de sortie
+# (voir docstring) — take_error_hold() n'émet pas de sysline.
+HOLD_OPEN = ("err_transient", "err_rate_limit", "err_quota", "err_other")
 HOLD_CLOSE = ("rate_limit_cleared",)
 
 
@@ -92,7 +101,7 @@ def audit_file(path):
 
     Retourne (counts, steer_issues, holds) :
       - counts inclut um_steer/um_normal/peer_message/queue_changed,
-        sys_<code> pour tous les codes system, et <code>_during_<kind>
+        sys_<code> pour tous les codes system, et <code>_during_<hold>
         pour les syslines queued_* arrivées pendant une fenêtre err_*
         (approximation documentée — les messages user/peer ne sont
         PAS comptés : journalisés à la remise, pas à l'arrivée) ;
@@ -185,18 +194,27 @@ def main():
         total_holds.extend(holds)
 
     bubbles = totals["um_steer"]
-    user_issues = sum(v for k, v in totals_issues.items()
-                      if k.split(":")[1] == "user")
-    peer_issues = sum(v for k, v in totals_issues.items()
-                      if k.split(":")[1] == "peer")
-    other_issues = sum(v for k, v in totals_issues.items()
-                       if k.split(":")[1] not in ("user", "peer"))
-    # Bornes du taux fallback : `unknown` = journaux d'avant #535 sans
-    # params.src — rattachés à la population user pour la borne (les
-    # issues pair d'avant #535 sont indiscernables, cf. docstring).
-    user_issues_eff = user_issues + other_issues
-    lo = pct(user_issues_eff, bubbles + user_issues_eff)
-    hi = pct(user_issues_eff, max(bubbles, user_issues_eff))
+
+    def issues_src(tag):
+        return sum(v for k, v in totals_issues.items()
+                   if k.split(":")[1] == tag)
+
+    user_issues = issues_src("user")
+    peer_issues = issues_src("peer")
+    auto_issues = issues_src("auto")
+    # unknown = journaux d'avant #535 sans params.src (ou src
+    # inattendu) — indiscernables user/peer/auto.
+    unknown_issues = sum(v for k, v in totals_issues.items()
+                         if k.split(":")[1] not in ("user", "peer", "auto"))
+    # Bornes d'ATTRIBUTION du taux fallback user : on fait varier
+    # l'attribution des issues `unknown` de « toutes pair/auto »
+    # (borne basse) à « toutes user » (borne haute). auto/peer
+    # attribués sont exclus des deux côtés — pas des envois user.
+    # Reste entaché du recouvrement bulle/issue (delivered-then-
+    # refused) documenté dans le docstring : borne, pas mesure.
+    lo = pct(user_issues, bubbles + user_issues)
+    hi = pct(user_issues + unknown_issues,
+             bubbles + user_issues + unknown_issues)
 
     queued_sys = {k: totals[f"sys_{k}"] for k in QUEUE_CODES if totals[f"sys_{k}"]}
     during = {k: v for k, v in totals.items() if "_during_" in k}
@@ -206,14 +224,15 @@ def main():
         "steer_user": {
             "delivered_bubbles": bubbles,
             "issues_src_user": user_issues,
-            "issues_unattributed": other_issues,
-            "issues_for_bounds": user_issues_eff,
+            "issues_src_auto": auto_issues,
+            "issues_unattributed": unknown_issues,
             "fallback_pct_bounds": [lo, hi],
         },
         "steer_peer_issues": peer_issues,
-        "steer_unattributed_issues": other_issues,
+        "steer_unattributed_issues": unknown_issues,
         "steer_issues_detail": dict(totals_issues),
         "queue_syslines": queued_sys,
+        "promoted_steer_syslines": totals["sys_promoted_steer"],
         "queue_events_during_hold_window": during,
         "holds_windows": len(total_holds),
         "queue_changed_events": totals["queue_changed"],
@@ -230,15 +249,16 @@ def main():
     s = r["steer_user"]
     print(f"sessions analysées : {r['sessions']}")
     print(f"steers USER — bulles livrées {s['delivered_bubbles']} · "
-          f"issues {s['issues_for_bounds']} (src=user {s['issues_src_user']} + "
-          f"inconnues {s['issues_unattributed']}) · fallback ≈ "
+          f"issues src=user {s['issues_src_user']} · auto {s['issues_src_auto']} · "
+          f"inconnues {s['issues_unattributed']} · fallback ≈ "
           f"{s['fallback_pct_bounds'][0]}–{s['fallback_pct_bounds'][1]}% "
-          f"(bornes, recouvrement bulle/issue)")
+          f"(bornes d'attribution, recouvrement bulle/issue)")
     print(f"issues steer pair {r['steer_peer_issues']} · "
           f"non attribuées {r['steer_unattributed_issues']}")
     if r["steer_issues_detail"]:
         print("détail issues :", r["steer_issues_detail"])
-    print("syslines de file :", r["queue_syslines"] or "{}")
+    print("syslines de file :", r["queue_syslines"] or "{}",
+          f"· promoted_steer : {r['promoted_steer_syslines']}")
     print(f"fenêtres de hold (approxe.) : {r['holds_windows']} · "
           f"syslines file pendant hold : {r['queue_events_during_hold_window'] or '{}'}")
     print("messages :", r["messages"], f"· queue_changed events : {r['queue_changed_events']}")
