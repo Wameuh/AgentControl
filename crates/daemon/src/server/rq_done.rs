@@ -65,7 +65,7 @@ impl Daemon {
                 // rounds suivants (jamais supprimée ici).
                 if let Some(sid) = sid {
                     let _ = self.h_cancel(sid.clone()).await;
-                    let _ = self.h_sleep_session(sid).await;
+                    let _ = self.h_sleep_session(sid, None).await;
                 }
             }
             self.rq_notify(&by, &self.rq_result_text(&id, to)).await;
@@ -244,7 +244,7 @@ impl Daemon {
         let _ = self.rq.save();
         // Session endormie, CONSERVÉE — le prochain round la réveille.
         if let Some(sid) = &sid {
-            let _ = self.h_sleep_session(sid.clone()).await;
+            let _ = self.h_sleep_session(sid.clone(), None).await;
         }
         let taint_note = if tainted {
             " — TAINTED: a reviewed repo changed during the review"
@@ -286,7 +286,7 @@ impl Daemon {
         };
         let _ = self.rq.save();
         if let Some(sid) = &sid {
-            let _ = self.h_sleep_session(sid.clone()).await;
+            let _ = self.h_sleep_session(sid.clone(), None).await;
         }
         self.rq_notify(&by, &self.rq_result_text(id, ReqState::Failed))
             .await;

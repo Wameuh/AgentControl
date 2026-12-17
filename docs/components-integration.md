@@ -546,13 +546,19 @@ mode    = "agent"   # empty = global `mode`
 
 `components/devin-quota-autopilot/` is a **self-contained, distributable
 plugin**: a stdlib-only Python program installed as a `process`
-component — no daemon or client change. It reads the Devin account
+component. It reads the Devin account
 quota (daemon `rate_limit` snapshot when available, else a direct
 `GetUserStatus` poll via credentials.toml — backlog #522 strategy a+b)
 and drives `set_model` over the
 injected `AGENTCONTROL_TCP` socket to implement per-session model
 chains (premium while quota lasts → free model at a consumed-%
-threshold, hysteresis + reset restore, manual-override disarm). See
+threshold, hysteresis + reset restore, manual-override disarm). A
+chain can also pick `action=stop` (#534): at the threshold the
+session is put to sleep via `sleep_session` (`cancel_waiters` kills
+live ac-wait waiters whose ping would wake it) and a
+`session_notice` RPC posts an explanatory sysline without touching
+the process — both RPCs are additive, so the component degrades
+gracefully on older daemons. See
 `components/devin-quota-autopilot/README.md` for install/config; it is
 the reference shape for future out-of-tree components.
 

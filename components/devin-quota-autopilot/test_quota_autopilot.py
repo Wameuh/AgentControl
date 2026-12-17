@@ -2,8 +2,10 @@
 """Unit tests for quota_autopilot — run: python3 -m unittest -v"""
 
 import json
+import os
 import tempfile
 import unittest
+import unittest.mock
 from pathlib import Path
 
 import quota_autopilot as qa
@@ -14,6 +16,9 @@ class FakeDaemon:
         self.sessions = sessions
         self.infos = infos or {}
         self.calls = []
+        self.sleeps = []
+        self.sleep_cancel_waiters = []
+        self.notices = []
 
     def list_sessions(self):
         return self.sessions
@@ -23,6 +28,16 @@ class FakeDaemon:
         for s in self.sessions:
             if s["id"] == session:
                 s["model"] = model
+
+    def sleep_session(self, session, cancel_waiters=False):
+        self.sleeps.append(session)
+        self.sleep_cancel_waiters.append(cancel_waiters)
+        for s in self.sessions:
+            if s["id"] == session:
+                s["state"] = "asleep"
+
+    def session_notice(self, session, code, text, params=None):
+        self.notices.append((session, code, text, params or {}))
 
     def call(self, req):
         if req.get("req") == "session_info":
@@ -80,6 +95,13 @@ class EngineCase(unittest.TestCase):
     def chains(self, **kw):
         c = {"premium": "claude-fable-5-2-high", "fallback": "swe-2-1-high",
              "at_pct": 90, "state": "armed", "since": 0.0}
+        c.update(kw)
+        return {"s-1": c}
+
+    def stop_chains(self, **kw):
+        c = {"premium": "claude-fable-5-2-high", "fallback": None,
+             "action": "stop", "at_pct": 90, "state": "armed",
+             "since": 0.0}
         c.update(kw)
         return {"s-1": c}
 
@@ -232,6 +254,201 @@ class EngineCase(unittest.TestCase):
         e.tick()
         self.assertEqual(e.daemon.calls, [("s-1", "claude-fable-5-2-high")])
         self.assertEqual(self.saved_chain()["state"], "armed")
+
+    # -- action=stop ---------------------------------------------------------
+
+    def test_stop_at_threshold_sleeps_without_model_switch(self):
+        self.quota[0] = QUOTA_LOW
+        s = session(state="idle")
+        e = self.engine([s], self.stop_chains())
+        e.tick()
+        self.assertEqual(e.daemon.calls, [], "stop must not switch model")
+        self.assertEqual(e.daemon.sleeps, ["s-1"])
+        self.assertEqual(s["state"], "asleep")
+        self.assertEqual(self.saved_chain()["state"], "stopped")
+        codes = [n[1] for n in e.daemon.notices]
+        self.assertIn("quota_autopilot_stop", codes)
+
+    def test_stop_cancels_live_waiters(self):
+        # An ac-wait ping would wake the session and resume the
+        # premium burn — the stop must ask the daemon to kill them.
+        self.quota[0] = QUOTA_LOW
+        e = self.engine([session(state="wait")], self.stop_chains())
+        e.tick()
+        self.assertEqual(e.daemon.sleeps, ["s-1"])
+        self.assertEqual(e.daemon.sleep_cancel_waiters, [True])
+        self.assertEqual(self.saved_chain()["state"], "stopped")
+
+    def test_stop_notice_carries_threshold_params(self):
+        self.quota[0] = QUOTA_LOW  # worst window = daily at 5% remaining
+        e = self.engine([session(state="idle")], self.stop_chains())
+        e.tick()
+        notice = [n for n in e.daemon.notices
+                  if n[1] == "quota_autopilot_stop"]
+        self.assertEqual(len(notice), 1)
+        self.assertEqual(notice[0][3]["window"], "daily")
+        self.assertGreaterEqual(notice[0][3]["consumed"], 90)
+
+    def test_stop_defers_while_working(self):
+        s = session(state="working")
+        self.quota[0] = QUOTA_LOW
+        e = self.engine([s], self.stop_chains())
+        e.tick()
+        self.assertEqual(e.daemon.sleeps, [])
+        self.assertEqual(self.saved_chain()["state"], "armed")
+        s["state"] = "idle"
+        e.tick()
+        self.assertEqual(e.daemon.sleeps, ["s-1"])
+        self.assertEqual(self.saved_chain()["state"], "stopped")
+
+    def test_stopped_stays_put_no_retry(self):
+        e = self._primed_engine(
+            [session(state="asleep")],
+            self.stop_chains(state="stopped", since=0.0))
+        self.quota[0] = QUOTA_LOW
+        e.tick()
+        self.assertEqual(e.daemon.sleeps, [])
+        self.assertEqual(e.daemon.calls, [])
+        self.assertEqual(e.daemon.notices, [])
+        self.assertEqual(self.saved_chain()["state"], "stopped")
+
+    def test_stopped_resumed_session_disarms(self):
+        # User/peer woke the session (idle = a turn already ran) — the
+        # chain must not re-sleep over the override.
+        e = self._primed_engine(
+            [session(state="idle")],
+            self.stop_chains(state="stopped", since=0.0))
+        self.assertEqual(e.daemon.sleeps, [])
+        self.assertEqual(self.saved_chain()["state"], "manual")
+
+    def test_stopped_working_session_disarms(self):
+        e = self._primed_engine(
+            [session(state="working")],
+            self.stop_chains(state="stopped", since=0.0))
+        self.assertEqual(self.saved_chain()["state"], "manual")
+
+    def test_stopped_wait_session_disarms(self):
+        # `wait` = idle + live ac-wait waiter — the serialized form of
+        # a RESUMED session that finished its turn, not a sleeping one
+        # (`wait-asleep` is the asleep variant and stays stopped).
+        e = self._primed_engine(
+            [session(state="wait")],
+            self.stop_chains(state="stopped", since=0.0))
+        self.assertEqual(self.saved_chain()["state"], "manual")
+
+    def test_stopped_wait_asleep_stays_stopped(self):
+        e = self._primed_engine(
+            [session(state="wait-asleep")],
+            self.stop_chains(state="stopped", since=0.0))
+        self.assertEqual(self.saved_chain()["state"], "stopped")
+
+    def test_stopped_lifecycle_states_disarm(self):
+        # dead/error/interrupted are lifecycle events, not a confirmed
+        # sleep — a stopped chain must not claim them (and must not
+        # post "send a message to resume" for a dead session).
+        for st in ("dead", "error", "interrupted", "idle"):
+            with self.subTest(state=st):
+                e = self._primed_engine(
+                    [session(state=st)],
+                    self.stop_chains(state="stopped", since=0.0))
+                self.assertEqual(self.saved_chain()["state"], "manual")
+
+    def test_stopped_model_change_disarms(self):
+        e = self._primed_engine(
+            [session(model="gpt-5", state="asleep")],
+            self.stop_chains(state="stopped", since=0.0))
+        self.assertEqual(self.saved_chain()["state"], "manual")
+
+    def test_stopped_reset_resumes_with_notice(self):
+        e = self._primed_engine(
+            [session(state="asleep")],
+            self.stop_chains(state="stopped", since=0.0))
+        self.quota[0] = QUOTA_RESET
+        e.tick()
+        # Premium already in place → no set_model, just notice + rearm.
+        self.assertEqual(e.daemon.calls, [])
+        self.assertEqual(e.daemon.sleeps, [])
+        codes = [n[1] for n in e.daemon.notices]
+        self.assertIn("quota_autopilot_reset", codes)
+        self.assertEqual(self.saved_chain()["state"], "armed")
+
+    def test_stopped_partial_reset_stays_stopped(self):
+        # Daily rolled but weekly still saturated → no headroom → the
+        # session stays asleep (same hysteresis as the fallback mode).
+        cfg = {"interval_sec": 300, "threshold_pct": 90,
+               "credentials": None, "api_base": None,
+               "chains": self.stop_chains(state="stopped", since=0.0),
+               "state": {"window_resets": {"daily": 1000, "weekly": 2000},
+                         "last_remaining": 5.0}}
+        self.cfg_path.write_text(json.dumps(cfg))
+        self.quota[0] = Q(daily=100.0, weekly=5.0, dr=3000, wr=2000)
+        e = qa.Engine(self.cfg_path,
+                      daemon=FakeDaemon([session(state="asleep")]),
+                      quota_fn=lambda cfg: self.quota[0],
+                      now_fn=lambda: self.now[0])
+        e.tick()
+        self.assertEqual(e.daemon.notices, [])
+        self.assertEqual(self.saved_chain()["state"], "stopped")
+
+    def test_stopped_on_fallback_disarms_then_reset_restores(self):
+        # Edge: a stop chain CAN carry a fallback (chain set accepts
+        # one) — the autopilot never applies it, so finding the
+        # session on it means an outside actor moved the model →
+        # manual; the manual path still restores premium at reset.
+        e = self._primed_engine(
+            [session(model="swe-2-1-high", state="asleep")],
+            self.stop_chains(fallback="swe-2-1-high",
+                             state="stopped", since=0.0))
+        self.assertEqual(self.saved_chain()["state"], "manual")
+        self.quota[0] = QUOTA_RESET
+        e.tick()
+        self.assertEqual(e.daemon.calls,
+                         [("s-1", "claude-fable-5-2-high")])
+        self.assertEqual(self.saved_chain()["state"], "armed")
+
+    def test_notice_failure_does_not_block_stop(self):
+        class NoNoticeDaemon(FakeDaemon):
+            def session_notice(self, *a, **k):
+                raise RuntimeError("unknown variant session_notice")
+        self.quota[0] = QUOTA_LOW
+        cfg = {"interval_sec": 300, "threshold_pct": 90,
+               "credentials": None, "api_base": None,
+               "chains": self.stop_chains(),
+               "state": {"window_resets": {}, "last_remaining": None}}
+        self.cfg_path.write_text(json.dumps(cfg))
+        e = qa.Engine(self.cfg_path,
+                      daemon=NoNoticeDaemon([session(state="idle")]),
+                      quota_fn=lambda cfg: self.quota[0],
+                      now_fn=lambda: self.now[0])
+        e.tick()
+        self.assertEqual(e.daemon.sleeps, ["s-1"])
+        self.assertEqual(self.saved_chain()["state"], "stopped")
+
+    def test_sleep_failure_keeps_armed_for_retry(self):
+        class NoSleepDaemon(FakeDaemon):
+            def sleep_session(self, session, cancel_waiters=False):
+                raise RuntimeError("agent not running")
+        self.quota[0] = QUOTA_LOW
+        cfg = {"interval_sec": 300, "threshold_pct": 90,
+               "credentials": None, "api_base": None,
+               "chains": self.stop_chains(),
+               "state": {"window_resets": {}, "last_remaining": None}}
+        self.cfg_path.write_text(json.dumps(cfg))
+        e = qa.Engine(self.cfg_path,
+                      daemon=NoSleepDaemon([session(state="idle")]),
+                      quota_fn=lambda cfg: self.quota[0],
+                      now_fn=lambda: self.now[0])
+        e.tick()
+        self.assertEqual(self.saved_chain()["state"], "armed")
+
+    def test_fallback_mode_unchanged_without_action_key(self):
+        # Chains written before `action` existed default to fallback.
+        self.quota[0] = QUOTA_LOW
+        e = self.engine([session()], self.chains())
+        e.tick()
+        self.assertEqual(e.daemon.calls, [("s-1", "swe-2-1-high")])
+        self.assertEqual(e.daemon.sleeps, [])
+        self.assertEqual(self.saved_chain()["state"], "fired")
 
     # -- mid-turn deferral ---------------------------------------------------
 
@@ -396,6 +613,51 @@ class EngineCase(unittest.TestCase):
                       quota_fn=lambda cfg: self.quota[0], now_fn=lambda: self.now[0])
         e.tick()
         self.assertEqual(self.saved_chain()["state"], "armed")
+
+
+class CliCase(unittest.TestCase):
+    def setUp(self):
+        # `chain set` probes the daemon (list_sessions + set_model) —
+        # point it at a dead port so tests never touch a real daemon.
+        self._env = unittest.mock.patch.dict(
+            os.environ, {"AGENTCONTROL_TCP": "127.0.0.1:1"})
+        self._env.start()
+
+    def tearDown(self):
+        self._env.stop()
+
+    def _cfg(self, d):
+        return Path(d) / "config.json"
+
+    def test_chain_set_stop_accepts_missing_fallback(self):
+        with tempfile.TemporaryDirectory() as d:
+            cfg = self._cfg(d)
+            rc = qa.main(["--config", str(cfg), "chain", "set", "s-9",
+                          "premium-x", "--action", "stop"])
+            self.assertEqual(rc, 0)
+            c = json.loads(cfg.read_text())["chains"]["s-9"]
+            self.assertEqual(c["action"], "stop")
+            self.assertIsNone(c["fallback"])
+            self.assertEqual(c["premium"], "premium-x")
+
+    def test_chain_set_fallback_requires_fallback_model(self):
+        with tempfile.TemporaryDirectory() as d:
+            cfg = self._cfg(d)
+            rc = qa.main(["--config", str(cfg), "chain", "set", "s-9",
+                          "premium-x"])
+            self.assertEqual(rc, 2)
+            self.assertFalse(cfg.exists() and "s-9" in
+                             json.loads(cfg.read_text()).get("chains", {}))
+
+    def test_chain_set_default_action_is_fallback(self):
+        with tempfile.TemporaryDirectory() as d:
+            cfg = self._cfg(d)
+            rc = qa.main(["--config", str(cfg), "chain", "set", "s-9",
+                          "premium-x", "free-x"])
+            self.assertEqual(rc, 0)
+            c = json.loads(cfg.read_text())["chains"]["s-9"]
+            self.assertEqual(c["action"], "fallback")
+            self.assertEqual(c["fallback"], "free-x")
 
 
 class DecideCase(unittest.TestCase):

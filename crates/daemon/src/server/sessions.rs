@@ -811,8 +811,23 @@ impl Daemon {
 
     /// Endort une session : le process agent est libéré, la session native
     /// reste reprenable — réveil auto au prochain envoi (ou resume).
-    pub(super) async fn h_sleep_session(self: &Arc<Self>, session: String) -> Result<Value> {
+    pub(super) async fn h_sleep_session(
+        self: &Arc<Self>,
+        session: String,
+        cancel_waiters: Option<bool>,
+    ) -> Result<Value> {
         let s = self.get_session(&session).await?;
+        // Un waiter ac-wait survivrait au sommeil et son ping
+        // (`acctl send --steer`) réveillerait la session — pour un
+        // arrêt quota ça recréerait la dépense premium que l'appelant
+        // veut stopper. `cancel_waiters` pose `.cancel` + tue le
+        // worker + `.done` (même geste que la suppression de session,
+        // moins la notification). Placé AVANT le early-return
+        // "already asleep" : une session wait-asleep garde son waiter
+        // sinon, et c'est justement le cas qui demande l'annulation.
+        if cancel_waiters.unwrap_or(false) {
+            super::orch::acwait_cancel_session(&session);
+        }
         if s.meta_snapshot().state == "asleep" {
             return Ok(json!({"session": session, "already": true}));
         }
@@ -1802,6 +1817,53 @@ impl Daemon {
         let s = self.get_session(&session).await?;
         let stored = s.set_reported_cwd(cwd)?;
         Ok(json!({"cwd": stored}))
+    }
+
+    /// Sysline injectée par un composant/outillage de confiance
+    /// (quota-autopilot…) — voir SessionNotice dans proto. Pure
+    /// ligne `system` au journal : ni process, ni état, ni réveil —
+    /// le seul canal pour notifier une session "asleep" sans la
+    /// relancer (send/peer_send la réveilleraient).
+    pub(super) async fn h_session_notice(
+        self: &Arc<Self>,
+        session: String,
+        code: String,
+        text: String,
+        params: Option<Value>,
+    ) -> Result<Value> {
+        // `code` devient la clé i18n `sys_<code>` côté client —
+        // borné à l'alphabet des codes existants pour garder la
+        // clé prévisible ; `text` reste le repli lisible.
+        let code_ok = !code.is_empty()
+            && code.len() <= 100
+            && code
+                .chars()
+                .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '_');
+        if !code_ok {
+            anyhow::bail!("invalid notice code (want [a-z0-9_]{{1,100}})");
+        }
+        if text.trim().is_empty() || text.chars().count() > 1000 {
+            anyhow::bail!("invalid notice text (1..=1000 chars)");
+        }
+        // `params` alimente l'interpolation i18n du client — un objet
+        // JSON modeste suffit ; une charge utile arbitraire serait
+        // persistée telle quelle dans le journal.
+        if let Some(p) = &params {
+            let ok = p.is_object()
+                && serde_json::to_string(p)
+                    .map(|s| s.len() <= 4096)
+                    .unwrap_or(false);
+            if !ok {
+                anyhow::bail!("invalid notice params (object ≤ 4KB)");
+            }
+        }
+        let s = self.get_session(&session).await?;
+        s.emit(EventKind::sys(
+            &code,
+            params.unwrap_or_else(|| json!({})),
+            text,
+        ));
+        Ok(json!({"session": session}))
     }
 
     pub(super) async fn h_queue_list(self: &Arc<Self>, session: String) -> Result<Value> {

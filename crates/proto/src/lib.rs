@@ -1594,6 +1594,23 @@ pub enum ReqKind {
         session: String,
         cwd: Option<String>,
     },
+    /// Sysline injectée sur une session par un composant/outillage de
+    /// confiance (ex. devin-quota-autopilot qui endort une session au
+    /// seuil de quota) : une ligne `system` au journal, SANS toucher
+    /// au process ni à l'état — safe sur une session "asleep", ne la
+    /// réveille pas (contrairement à `send`/`peer_send`).
+    /// `code` = clé i18n stable côté client (`sys_<code>`), `text` =
+    /// repli lisible (vieux clients, recherche, MCP) ; `params`
+    /// optionnel pour l'interpolation.
+    /// Réponse : `{session}`. Extension additive : démons anciens →
+    /// erreur « req inconnue » (le composant dégrade en log).
+    SessionNotice {
+        session: String,
+        code: String,
+        text: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        params: Option<serde_json::Value>,
+    },
     /// Tue l'agent et supprime la session + ses fichiers (journal/blobs).
     DeleteSession {
         session: String,
@@ -1608,8 +1625,17 @@ pub enum ReqKind {
     /// Le prochain prompt (user ou peer) la réveille via session/load ;
     /// un resume explicite la réveille aussi. ≠ KillSession (crash-like :
     /// "dead" + pas de réveil implicite sur envoi user).
+    /// `cancel_waiters` : annule aussi les waiters ac-wait vivants de la
+    /// session — leur ping (`acctl send --steer`) réveillerait la
+    /// session endormie. Pour un arrêt définitif (quota-autopilot
+    /// `action=stop`) ; un sleep ordinaire garde ses waiters
+    /// (`wait-asleep` = le ping la réveille, feature voulue).
+    /// Additif : vieux démons ignorent le champ, vieux clients ne
+    /// l'envoient jamais.
     SleepSession {
         session: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        cancel_waiters: Option<bool>,
     },
     /// Renomme la session (meta local + session/rename chez l'agent si dispo).
     RenameSession {
@@ -2296,6 +2322,7 @@ impl ReqKind {
             Self::SetConfigOption { .. } => "set_config_option",
             Self::SessionSetSteps { .. } => "session_set_steps",
             Self::SessionSetCwd { .. } => "session_set_cwd",
+            Self::SessionNotice { .. } => "session_notice",
             Self::DeleteSession { .. } => "delete_session",
             Self::ClearSession { .. } => "clear_session",
             Self::SleepSession { .. } => "sleep_session",
@@ -2413,6 +2440,7 @@ pub const RPC_METHODS: &[&str] = &[
     "set_config_option",
     "session_set_steps",
     "session_set_cwd",
+    "session_notice",
     "delete_session",
     "clear_session",
     "sleep_session",

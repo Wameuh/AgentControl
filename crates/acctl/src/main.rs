@@ -1062,7 +1062,8 @@ async fn main() -> Result<()> {
         "sleep" => println!(
             "{}",
             c.call(proto::ReqKind::SleepSession {
-                session: args[1].clone()
+                session: args[1].clone(),
+                cancel_waiters: None,
             })
             .await?
         ),

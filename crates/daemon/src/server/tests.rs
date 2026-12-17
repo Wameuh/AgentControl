@@ -2817,3 +2817,82 @@ async fn agents_doctor_diagnostique_les_profils() {
         .expect("serve_conn task")
         .unwrap();
 }
+
+/// `session_notice` (#534) : sysline injectée au journal SANS toucher
+/// au process ni à l'état — le seul canal de notification pour une
+/// session "asleep" (quota-autopilot stop ; send/peer_send la
+/// réveilleraient). Validation code/texte + event `system` code+params
+/// relu via `events`.
+#[tokio::test]
+#[allow(unused_assignments)]
+async fn session_notice_emits_sysline() {
+    let d = daemon_test("notice").await;
+    let mut m = test_meta("s-ntc");
+    m.state = "asleep".into();
+    let dir = crate::session::Session::create_dir(&d.root, &m).unwrap();
+    let s = crate::session::Session::open(dir, &d.compact, Arc::clone(&d.caps)).unwrap();
+    d.sessions.write().await.insert("s-ntc".into(), s);
+
+    let (client, server) = tokio::io::duplex(4 * 1024 * 1024);
+    let mut serve = {
+        let d = Arc::clone(&d);
+        tokio::spawn(async move {
+            d.serve_conn(server, "unix#notice", None, super::conn_meta())
+                .await
+        })
+    };
+    let (rd, mut wr) = tokio::io::split(client);
+    let mut rd = BufReader::new(rd);
+    let mut next_id = 1u64;
+    macro_rules! call {
+        ($body:expr) => {{
+            let id = next_id;
+            next_id += 1;
+            rpc_call(&mut rd, &mut wr, &mut serve, id, $body).await
+        }};
+    }
+
+    // Code/texte invalides → erreur, rien au journal.
+    let (_, bad) =
+        call!(r#""req":"session_notice","session":"s-ntc","code":"Bad Code!","text":"x""#);
+    assert_eq!(bad["ok"], false, "{bad}");
+    let (_, bad2) =
+        call!(r#""req":"session_notice","session":"s-ntc","code":"ok_code","text":"   ""#);
+    assert_eq!(bad2["ok"], false, "{bad2}");
+    // Session inconnue → erreur.
+    let (_, bad3) =
+        call!(r#""req":"session_notice","session":"s-nope","code":"ok_code","text":"x""#);
+    assert_eq!(bad3["ok"], false, "{bad3}");
+
+    // Notice valide → ok, event `system` avec code + params au journal.
+    let (_, ok) = call!(
+        r#""req":"session_notice","session":"s-ntc","code":"quota_autopilot_stop","text":"quota 95% consumed — session put to sleep","params":{"consumed":95,"at":90,"window":"daily"}"#
+    );
+    assert_eq!(ok["ok"], true, "{ok}");
+
+    let (_, ev) = call!(r#""req":"events","session":"s-ntc""#);
+    assert_eq!(ev["ok"], true, "{ev}");
+    let events = ev["result"]["events"].as_array().unwrap();
+    let notice = events
+        .iter()
+        .find(|e| e["type"] == "system" && e["code"] == "quota_autopilot_stop")
+        .unwrap_or_else(|| panic!("sysline absente: {events:?}"));
+    assert_eq!(notice["params"]["consumed"], 95, "{notice}");
+    assert_eq!(notice["params"]["window"], "daily", "{notice}");
+    assert!(
+        notice["text"].as_str().unwrap().contains("put to sleep"),
+        "{notice}"
+    );
+
+    // La session est restée "asleep" — la notice ne l'a pas réveillée.
+    let (_, info) = call!(r#""req":"session_info","session":"s-ntc""#);
+    assert_eq!(info["result"]["meta"]["state"], "asleep", "{info}");
+
+    drop(wr);
+    drop(rd);
+    tokio::time::timeout(std::time::Duration::from_secs(5), serve)
+        .await
+        .expect("serve_conn stuck")
+        .expect("serve_conn task")
+        .unwrap();
+}

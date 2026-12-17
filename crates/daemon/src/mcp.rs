@@ -374,6 +374,7 @@ async fn call_tool(name: &str, args: &Value) -> Result<String, String> {
                 .ok_or("missing 'session' argument")?;
             let v = daemon_call(proto::ReqKind::SleepSession {
                 session: session.into(),
+                cancel_waiters: None,
             })
             .await?;
             Ok(format!(

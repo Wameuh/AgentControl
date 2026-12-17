@@ -1233,7 +1233,10 @@ impl Daemon {
                 fresh,
             } => self.h_resume_session(session, native_id, fresh).await,
             ReqKind::ClearSession { session } => self.h_clear_session(session).await,
-            ReqKind::SleepSession { session } => self.h_sleep_session(session).await,
+            ReqKind::SleepSession {
+                session,
+                cancel_waiters,
+            } => self.h_sleep_session(session, cancel_waiters).await,
             ReqKind::Send {
                 session,
                 text,
@@ -1345,6 +1348,12 @@ impl Daemon {
                 self.h_session_set_steps(session, steps).await
             }
             ReqKind::SessionSetCwd { session, cwd } => self.h_session_set_cwd(session, cwd).await,
+            ReqKind::SessionNotice {
+                session,
+                code,
+                text,
+                params,
+            } => self.h_session_notice(session, code, text, params).await,
             ReqKind::SetConfigOption {
                 session,
                 config_id,
