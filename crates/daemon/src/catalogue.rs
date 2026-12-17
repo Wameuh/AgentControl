@@ -20,7 +20,6 @@ const TTL: Duration = Duration::from_secs(3600);
 /// provider à chaque set_model — une sonde cassée ne doit pas faire
 /// patienter chaque changement de modèle jusqu'au timeout.
 const FAIL_TTL: Duration = Duration::from_secs(60);
-const PROBE_TIMEOUT: Duration = Duration::from_secs(25);
 
 struct Entry {
     at: Instant,
@@ -144,44 +143,8 @@ fn argv_of(cmd: &str) -> Option<Vec<String>> {
     (!argv.is_empty()).then_some(argv)
 }
 
-/// Exécute la commande catalogue avec borne de temps ; stdout lu sur un
-/// thread dédié (un catalogue plus gros que le buffer du pipe bloquerait
-/// l'enfant). stdin null : jamais de session/création implicite.
 fn probe(argv: &[String]) -> Option<CatalogList> {
-    use std::io::Read;
-    use std::process::{Command, Stdio};
-    let mut child = Command::new(&argv[0])
-        .args(&argv[1..])
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::null())
-        .spawn()
-        .ok()?;
-    let mut out = child.stdout.take()?;
-    let reader = std::thread::spawn(move || {
-        let mut b = Vec::new();
-        let _ = out.read_to_end(&mut b);
-        b
-    });
-    let deadline = Instant::now() + PROBE_TIMEOUT;
-    let status = loop {
-        match child.try_wait() {
-            Ok(Some(s)) => break s,
-            Ok(None) if Instant::now() < deadline => {
-                std::thread::sleep(Duration::from_millis(50));
-            }
-            _ => {
-                let _ = child.kill();
-                let _ = child.wait();
-                let _ = reader.join();
-                return None;
-            }
-        }
-    };
-    let bytes = reader.join().unwrap_or_default();
-    if !status.success() {
-        return None;
-    }
+    let bytes = crate::model_probe::run(argv)?;
     Some(parse_catalog(&String::from_utf8_lossy(&bytes)))
 }
 

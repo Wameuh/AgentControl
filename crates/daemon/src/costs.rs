@@ -5,9 +5,7 @@
 //! comportement inchangé).
 
 use std::collections::HashMap;
-use std::io::Read;
 use std::path::Path;
-use std::process::{Command, Stdio};
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
@@ -22,7 +20,6 @@ pub struct ModelCost {
 pub type CostMap = HashMap<String, ModelCost>;
 
 const TTL: Duration = Duration::from_secs(3600);
-const PROBE_TIMEOUT: Duration = Duration::from_secs(25);
 
 struct Entry {
     at: Instant,
@@ -133,43 +130,8 @@ pub fn page_costs(costs: &CostMap, offset: Option<u64>, limit: Option<u32>) -> s
     })
 }
 
-/// Exécute la commande catalogue avec une borne de temps (une CLI qui
-/// attend une auth interactive ne doit pas pendre le handler RPC).
 fn probe(argv: &[String]) -> Option<CostMap> {
-    let mut child = Command::new(&argv[0])
-        .args(&argv[1..])
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::null())
-        .spawn()
-        .ok()?;
-    // stdout lu sur un thread dédié : sans ça un catalogue plus gros
-    // que le buffer du pipe bloquerait l'enfant avant sa sortie.
-    let mut out = child.stdout.take()?;
-    let reader = std::thread::spawn(move || {
-        let mut b = Vec::new();
-        let _ = out.read_to_end(&mut b);
-        b
-    });
-    let deadline = Instant::now() + PROBE_TIMEOUT;
-    let status = loop {
-        match child.try_wait() {
-            Ok(Some(s)) => break s,
-            Ok(None) if Instant::now() < deadline => {
-                std::thread::sleep(Duration::from_millis(50));
-            }
-            _ => {
-                let _ = child.kill();
-                let _ = child.wait();
-                let _ = reader.join();
-                return None;
-            }
-        }
-    };
-    let bytes = reader.join().unwrap_or_default();
-    if !status.success() {
-        return None;
-    }
+    let bytes = crate::model_probe::run(argv)?;
     Some(parse_devin_models(&String::from_utf8_lossy(&bytes)))
 }
 

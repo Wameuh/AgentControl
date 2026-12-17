@@ -1,0 +1,59 @@
+//! Exécution commune aux sondes de catalogue et de tarifs des modèles.
+
+use std::io::Read;
+use std::process::{Command, Stdio};
+use std::time::{Duration, Instant};
+
+const PROBE_TIMEOUT: Duration = Duration::from_secs(25);
+
+/// Appelé dans `spawn_blocking` avec une commande non vide, sans shell.
+pub(crate) fn run(argv: &[String]) -> Option<Vec<u8>> {
+    let mut child = Command::new(&argv[0])
+        .args(&argv[1..])
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .ok()?;
+    // stdout lu sur un thread dédié : sans ça un catalogue plus gros
+    // que le buffer du pipe bloquerait l'enfant avant sa sortie.
+    let mut out = child.stdout.take()?;
+    let reader = std::thread::spawn(move || {
+        let mut b = Vec::new();
+        let _ = out.read_to_end(&mut b);
+        b
+    });
+    let deadline = Instant::now() + PROBE_TIMEOUT;
+    let status = loop {
+        match child.try_wait() {
+            Ok(Some(s)) => break s,
+            Ok(None) if Instant::now() < deadline => {
+                std::thread::sleep(Duration::from_millis(50));
+            }
+            _ => {
+                let _ = child.kill();
+                let _ = child.wait();
+                let _ = reader.join();
+                return None;
+            }
+        }
+    };
+    let bytes = reader.join().unwrap_or_default();
+    if !status.success() {
+        return None;
+    }
+    Some(bytes)
+}
+
+#[cfg(all(test, unix))]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn reads_large_catalogue_and_discards_failed_output() {
+        let run_script = |script: &str| run(&["sh".into(), "-c".into(), script.into()]);
+        let out = run_script("head -c 1048576 /dev/zero").unwrap();
+        assert_eq!(out.len(), 1024 * 1024);
+        assert!(run_script("printf partial; exit 1").is_none());
+    }
+}
