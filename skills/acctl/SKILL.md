@@ -1,6 +1,6 @@
 ---
 name: acctl
-description: Drive the AgentControl daemon — sessions (new/spawn/msg/send/rm), files, PR registry, raw RPC for what acctl doesn't expose (group, rename, file)
+description: Drive the AgentControl daemon — create/manage sessions (new/spawn with --model/--mode/--title/--cwd), msg/send/rm, files, PR registry, raw RPC for what acctl doesn't expose (group, rename, file)
 argument-hint: "<acctl command or raw RPC>"
 allowed-tools:
   - exec
@@ -56,6 +56,60 @@ the PR registry.
 | `acctl respond <session> <request_id> [option_id | --answer JSON]` | answers a pending question/permission |
 | `acctl daemon-update [version]` | daemon self-update (default: acctl's own version) |
 | `acctl pr ls|add|note|rm|sync` | PR ↔ session registry (see the global PR-registry rule) |
+
+## Creating a session — do it right the first time
+
+`new`/`spawn` accept `--model`, `--mode`, `--title`, `--cwd`. The valid
+values are **dynamic per agent and per account** — never guess or
+hardcode a model id. The ACP catalog mirrors the *account* (models and
+quotas follow the subscription): a value absent from the catalog is
+rejected or silently falls back.
+
+**Discover exact values** — `acctl agents` prints the full JSON
+including `caps.config_options[]` (`id`, `category` =
+`model`/`mode`/`effort`/`speed`, `options[].value` = the exact string
+to pass to `--model`/`--mode`). Offline equivalent:
+`~/.agentcontrol/agent_caps.json` (same shape, keyed by agent id).
+
+```bash
+# list devin model values
+acctl agents | python3 -c '
+import json,sys
+for a in json.load(sys.stdin):
+    if a["id"]=="devin":
+        for o in (a.get("caps") or {}).get("config_options") or []:
+            if o["category"]=="model":
+                print("\n".join(x["value"] for x in o["options"]))'
+
+# modes (e.g. bypass for workers)
+acctl agents | python3 -c '
+import json,sys
+for a in json.load(sys.stdin):
+    if a["id"]=="devin":
+        for o in (a.get("caps") or {}).get("config_options") or []:
+            if o["category"]=="mode":
+                print("\n".join(x["value"] for x in o["options"]))'
+```
+
+Verify the requested value is listed **before** creating the session.
+
+**Devin fusion variants** — `fusion-<lead>-<effort>-sidekick-<sidekick>`
+(e.g. `fusion-gpt-6-3-astra-high-sidekick-swe-2-flash-max`): a frontier
+lead model paired with a cost-efficient sidekick; switchable mid-session
+(`/fusion`, `/model` in the devin CLI). The exact encodings vary —
+always pick the literal `options[].value`, never assemble one.
+
+**After creating**, confirm the effective config from the bootstrap
+system events (`acctl events <session>` — lines like
+`Model → …`, `Session Mode: … → bypass`) instead of assuming the flags
+landed.
+
+**AgentControl repo work** — never run a worker in the shared
+`/workspace` checkout: give it a dedicated worktree off
+`origin/next_release` (`git worktree add ~/worktrees/ac-<feat> -b
+<feat|fix>/<issue>-<slug> origin/next_release`), pass it via `--cwd`,
+use `--mode bypass` for autonomous workers, and set an explicit
+`--title`. See docs/maintainer.md § Worktrees.
 
 ## Groups
 
