@@ -4086,7 +4086,10 @@ async fn peer_queued_during_error_hold_journals_sysline() {
     s.hold_error("rate_limit", "429 — retry scheduled");
     s.send_peer_message(test_peer(), false).await.unwrap();
     assert_eq!(s.prompt_queue.lock().unwrap().len(), 1);
-    assert!(sys_code("queued_rate_limit"), "queued_rate_limit absent du journal");
+    assert!(
+        sys_code("queued_rate_limit"),
+        "queued_rate_limit absent du journal"
+    );
     assert!(!sys_code("queued_error"));
     // Kind non rate_limit : hold conservé (un pair ne lève jamais la
     // retenue) + sysline générique `queued_error`.
