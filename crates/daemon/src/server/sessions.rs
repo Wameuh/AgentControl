@@ -1827,7 +1827,7 @@ impl Daemon {
         if !code_ok {
             anyhow::bail!("invalid notice code (want [a-z0-9_]{{1,100}})");
         }
-        if text.trim().is_empty() || text.len() > 1000 {
+        if text.trim().is_empty() || text.chars().count() > 1000 {
             anyhow::bail!("invalid notice text (1..=1000 chars)");
         }
         let s = self.get_session(&session).await?;

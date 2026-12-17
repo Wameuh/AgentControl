@@ -315,6 +315,21 @@ class EngineCase(unittest.TestCase):
             self.stop_chains(state="stopped", since=0.0))
         self.assertEqual(self.saved_chain()["state"], "manual")
 
+    def test_stopped_wait_session_disarms(self):
+        # `wait` = idle + live ac-wait waiter — the serialized form of
+        # a RESUMED session that finished its turn, not a sleeping one
+        # (`wait-asleep` is the asleep variant and stays stopped).
+        e = self._primed_engine(
+            [session(state="wait")],
+            self.stop_chains(state="stopped", since=0.0))
+        self.assertEqual(self.saved_chain()["state"], "manual")
+
+    def test_stopped_wait_asleep_stays_stopped(self):
+        e = self._primed_engine(
+            [session(state="wait-asleep")],
+            self.stop_chains(state="stopped", since=0.0))
+        self.assertEqual(self.saved_chain()["state"], "stopped")
+
     def test_stopped_model_change_disarms(self):
         e = self._primed_engine(
             [session(model="gpt-5", state="asleep")],

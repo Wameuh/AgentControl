@@ -2853,18 +2853,15 @@ async fn session_notice_emits_sysline() {
     }
 
     // Code/texte invalides → erreur, rien au journal.
-    let (_, bad) = call!(
-        r#""req":"session_notice","session":"s-ntc","code":"Bad Code!","text":"x""#
-    );
+    let (_, bad) =
+        call!(r#""req":"session_notice","session":"s-ntc","code":"Bad Code!","text":"x""#);
     assert_eq!(bad["ok"], false, "{bad}");
-    let (_, bad2) = call!(
-        r#""req":"session_notice","session":"s-ntc","code":"ok_code","text":"   ""#
-    );
+    let (_, bad2) =
+        call!(r#""req":"session_notice","session":"s-ntc","code":"ok_code","text":"   ""#);
     assert_eq!(bad2["ok"], false, "{bad2}");
     // Session inconnue → erreur.
-    let (_, bad3) = call!(
-        r#""req":"session_notice","session":"s-nope","code":"ok_code","text":"x""#
-    );
+    let (_, bad3) =
+        call!(r#""req":"session_notice","session":"s-nope","code":"ok_code","text":"x""#);
     assert_eq!(bad3["ok"], false, "{bad3}");
 
     // Notice valide → ok, event `system` avec code + params au journal.

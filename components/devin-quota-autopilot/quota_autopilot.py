@@ -78,10 +78,12 @@ HTTP_TIMEOUT = 20
 # allowlist so new busy states fail safe.
 SAFE_STATES = {"idle", "asleep", "dead", "error", "interrupted",
                "wait", "wait-asleep"}
-# States a `stop` chain still considers "asleep": SAFE_STATES minus
-# `idle` — reaching idle means the session was resumed and ran a turn,
-# which is a user/peer override the chain must not fight (→ manual).
-STOPPED_STATES = SAFE_STATES - {"idle"}
+# States a `stop` chain still considers "asleep": only genuinely
+# sleeping/dead states — `idle` AND `wait` both mean the session was
+# resumed and ran a turn (`wait` = idle + live ac-wait waiter, the
+# serialized form of idle), which is a user/peer override the chain
+# must not fight (→ manual). `wait-asleep` stays: asleep + waiter.
+STOPPED_STATES = {"asleep", "wait-asleep", "dead", "error", "interrupted"}
 
 
 # ---------------------------------------------------------------------------
@@ -717,8 +719,7 @@ class Engine:
                     f"quota autopilot: {consumed:.0f}% of quota consumed "
                     f"(≥ {at:g}%, {win}) — session put to sleep by the "
                     f"autopilot, send a message after the reset to resume",
-                    {"consumed": round(consumed or 0), "at": round(at),
-                     "window": win})
+                    {"consumed": consumed, "at": at, "window": win})
                 mutations[sid] = {"state": "stopped", "since": now}
                 log.info("%s: quota %.0f%% consumed ≥ %s%% — %s put to sleep",
                          sid, consumed or -1, chain.get("at_pct"), sid)
