@@ -5,9 +5,7 @@
 //! comportement inchangé).
 
 use std::collections::HashMap;
-use std::io::Read;
 use std::path::Path;
-use std::process::{Command, Stdio};
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
@@ -22,7 +20,6 @@ pub struct ModelCost {
 pub type CostMap = HashMap<String, ModelCost>;
 
 const TTL: Duration = Duration::from_secs(3600);
-const PROBE_TIMEOUT: Duration = Duration::from_secs(25);
 
 struct Entry {
     at: Instant,
@@ -133,43 +130,8 @@ pub fn page_costs(costs: &CostMap, offset: Option<u64>, limit: Option<u32>) -> s
     })
 }
 
-/// Exécute la commande catalogue avec une borne de temps (une CLI qui
-/// attend une auth interactive ne doit pas pendre le handler RPC).
 fn probe(argv: &[String]) -> Option<CostMap> {
-    let mut child = Command::new(&argv[0])
-        .args(&argv[1..])
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::null())
-        .spawn()
-        .ok()?;
-    // stdout lu sur un thread dédié : sans ça un catalogue plus gros
-    // que le buffer du pipe bloquerait l'enfant avant sa sortie.
-    let mut out = child.stdout.take()?;
-    let reader = std::thread::spawn(move || {
-        let mut b = Vec::new();
-        let _ = out.read_to_end(&mut b);
-        b
-    });
-    let deadline = Instant::now() + PROBE_TIMEOUT;
-    let status = loop {
-        match child.try_wait() {
-            Ok(Some(s)) => break s,
-            Ok(None) if Instant::now() < deadline => {
-                std::thread::sleep(Duration::from_millis(50));
-            }
-            _ => {
-                let _ = child.kill();
-                let _ = child.wait();
-                let _ = reader.join();
-                return None;
-            }
-        }
-    };
-    let bytes = reader.join().unwrap_or_default();
-    if !status.success() {
-        return None;
-    }
+    let bytes = crate::model_probe::run(argv)?;
     Some(parse_devin_models(&String::from_utf8_lossy(&bytes)))
 }
 
@@ -178,24 +140,12 @@ fn probe(argv: &[String]) -> Option<CostMap> {
 /// pas. Le bracket final porte contexte/prix/free — parsé par `price_of`.
 fn parse_devin_models(out: &str) -> CostMap {
     let mut map = CostMap::new();
-    for line in out.lines() {
-        if !line.starts_with(' ') && !line.starts_with('\t') {
-            continue;
-        }
-        let t = line.trim();
-        let mut it = t.split_whitespace();
-        let Some(uid) = it.next() else { continue };
-        if !uid
-            .chars()
-            .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || matches!(c, '.' | '_' | '-'))
-        {
-            continue; // « aliases: », « Pass a family slug… » & co.
-        }
-        let Some(lb) = t.rfind('[') else { continue };
-        let Some(rb) = t[lb..].rfind(']') else {
+    for (uid, rest) in crate::model_probe::model_rows(out) {
+        let Some(lb) = rest.rfind('[') else { continue };
+        let Some(rb) = rest[lb..].rfind(']') else {
             continue;
         };
-        let detail = t[lb + 1..lb + rb].trim().to_string();
+        let detail = rest[lb + 1..lb + rb].trim().to_string();
         let Some(label) = price_of(&detail) else {
             continue;
         };
@@ -263,6 +213,11 @@ Pass a family slug, alias, or model UID to `--model`.
         assert_eq!(m["fusion-a-sidekick-b"].label, "$4/$20");
         assert_eq!(m.len(), 3);
         assert!(m["swe-2-medium-lightning"].detail.contains("Cached input"));
+        let rows = parse_devin_models(
+            "unindented [Free]\n  BAD [Free]\n  no-price\n\tid Name [tier] [Free]",
+        );
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows["id"].detail, "Free");
     }
 
     /// #429 : `model_costs` paginé (proto ≥ COMPONENTS) — chaque page
