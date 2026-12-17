@@ -44,8 +44,10 @@ Golden rule: **if you're about to run `X --watch` or a
    session automatically.
 
 3. **Ping** — `[ac-wait] <name> : OK|TIMEOUT after <duration>` arrives
-   queued + the last output lines of the command. Resume where you left
-   off.
+   as a **steer** (`acctl send --steer`): injected mid-turn when the
+   session can take it, falls back to the queue otherwise (error hold,
+   compact, agent not ready — see docs/steer-queue.md) + the last
+   output lines of the command. Resume where you left off.
 
 The condition is re-evaluated every `--interval` s (default 30) until
 exit 0; `--timeout` (default 2 h) → TIMEOUT message. The message is

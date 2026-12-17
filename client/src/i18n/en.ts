@@ -632,6 +632,7 @@ export const en = {
   sys_queued_starting: "Session resuming — message queued, sent when ready",
   sys_compact_deferred: "Compact requested — queued for end of turn",
   sys_queued_rate_limit: "Session in error (rate limit) — message queued, retry scheduled",
+  sys_queued_error: "Session in error — message queued",
   sys_steer_sent: "Steer → sent to the current turn",
   sys_steer_refused: "Steer refused ({err}) — message queued",
   sys_steer_requeued: "Steer refused ({err}) — message put back in queue",
