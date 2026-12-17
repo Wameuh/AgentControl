@@ -17,6 +17,7 @@ class FakeDaemon:
         self.infos = infos or {}
         self.calls = []
         self.sleeps = []
+        self.sleep_cancel_waiters = []
         self.notices = []
 
     def list_sessions(self):
@@ -28,8 +29,9 @@ class FakeDaemon:
             if s["id"] == session:
                 s["model"] = model
 
-    def sleep_session(self, session):
+    def sleep_session(self, session, cancel_waiters=False):
         self.sleeps.append(session)
+        self.sleep_cancel_waiters.append(cancel_waiters)
         for s in self.sessions:
             if s["id"] == session:
                 s["state"] = "asleep"
@@ -267,6 +269,16 @@ class EngineCase(unittest.TestCase):
         codes = [n[1] for n in e.daemon.notices]
         self.assertIn("quota_autopilot_stop", codes)
 
+    def test_stop_cancels_live_waiters(self):
+        # An ac-wait ping would wake the session and resume the
+        # premium burn — the stop must ask the daemon to kill them.
+        self.quota[0] = QUOTA_LOW
+        e = self.engine([session(state="wait")], self.stop_chains())
+        e.tick()
+        self.assertEqual(e.daemon.sleeps, ["s-1"])
+        self.assertEqual(e.daemon.sleep_cancel_waiters, [True])
+        self.assertEqual(self.saved_chain()["state"], "stopped")
+
     def test_stop_notice_carries_threshold_params(self):
         self.quota[0] = QUOTA_LOW  # worst window = daily at 5% remaining
         e = self.engine([session(state="idle")], self.stop_chains())
@@ -329,6 +341,17 @@ class EngineCase(unittest.TestCase):
             [session(state="wait-asleep")],
             self.stop_chains(state="stopped", since=0.0))
         self.assertEqual(self.saved_chain()["state"], "stopped")
+
+    def test_stopped_lifecycle_states_disarm(self):
+        # dead/error/interrupted are lifecycle events, not a confirmed
+        # sleep — a stopped chain must not claim them (and must not
+        # post "send a message to resume" for a dead session).
+        for st in ("dead", "error", "interrupted", "idle"):
+            with self.subTest(state=st):
+                e = self._primed_engine(
+                    [session(state=st)],
+                    self.stop_chains(state="stopped", since=0.0))
+                self.assertEqual(self.saved_chain()["state"], "manual")
 
     def test_stopped_model_change_disarms(self):
         e = self._primed_engine(
@@ -403,7 +426,7 @@ class EngineCase(unittest.TestCase):
 
     def test_sleep_failure_keeps_armed_for_retry(self):
         class NoSleepDaemon(FakeDaemon):
-            def sleep_session(self, session):
+            def sleep_session(self, session, cancel_waiters=False):
                 raise RuntimeError("agent not running")
         self.quota[0] = QUOTA_LOW
         cfg = {"interval_sec": 300, "threshold_pct": 90,

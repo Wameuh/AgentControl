@@ -1625,8 +1625,17 @@ pub enum ReqKind {
     /// Le prochain prompt (user ou peer) la réveille via session/load ;
     /// un resume explicite la réveille aussi. ≠ KillSession (crash-like :
     /// "dead" + pas de réveil implicite sur envoi user).
+    /// `cancel_waiters` : annule aussi les waiters ac-wait vivants de la
+    /// session — leur ping (`acctl send --steer`) réveillerait la
+    /// session endormie. Pour un arrêt définitif (quota-autopilot
+    /// `action=stop`) ; un sleep ordinaire garde ses waiters
+    /// (`wait-asleep` = le ping la réveille, feature voulue).
+    /// Additif : vieux démons ignorent le champ, vieux clients ne
+    /// l'envoient jamais.
     SleepSession {
         session: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        cancel_waiters: Option<bool>,
     },
     /// Renomme la session (meta local + session/rename chez l'agent si dispo).
     RenameSession {

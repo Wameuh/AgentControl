@@ -66,9 +66,16 @@ the sleep still happens; `fallback` needs nothing beyond `set_model`.
   an explicit `quota_autopilot_stop` sysline ("quota 90% consumed —
   session put to sleep by the autopilot, resume after the reset").
   The chain enters `stopped`: it expects the session asleep and
-  consumes nothing. **Any sign of life disarms it** — a send/peer wake
-  or a manual model change moves the chain to `manual` rather than
-  re-sleeping over the user's choice. On quota reset + headroom the
+  consumes nothing. Live `ac-wait` waiters are **cancelled** at stop
+  time (`sleep_session` `cancel_waiters`) — their ping would wake the
+  session and resume the premium burn. **Any sign of life disarms
+  it** — a send/peer wake, a manual model change, or a lifecycle
+  event (`dead`/`error`/`interrupted`, `idle`/`wait` = a resumed
+  turn) moves the chain to `manual` rather than re-sleeping over the
+  user's choice; only `asleep`/`wait-asleep` count as still stopped.
+  On daemon versions predating `cancel_waiters` the flag is ignored:
+  a surviving waiter can still wake the session, which then disarms
+  the chain — degraded, never silent. On quota reset + headroom the
   chain re-arms and posts a `quota_autopilot_reset` notice inviting a
   manual resume — **no auto-resume** (an automatic "continue" would
   re-burn premium quota without consent). The premium model is never

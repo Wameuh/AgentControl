@@ -1700,7 +1700,7 @@ impl Daemon {
                 .map(|m| m.state.as_str())
                 .unwrap_or("");
             if reviewer_sleep_ok(ostate) {
-                match self.h_sleep_session(owner.clone()).await {
+                match self.h_sleep_session(owner.clone(), None).await {
                     Ok(_) => info!("orchestrator: frozen planner {owner} put to sleep (#{key})"),
                     Err(e) => warn!("orchestrator: sleep frozen planner {owner}: {e:#}"),
                 }
@@ -2624,7 +2624,7 @@ impl Daemon {
         if !reviewer_sleep_ok(state) {
             return false;
         }
-        match self.h_sleep_session(sid.to_string()).await {
+        match self.h_sleep_session(sid.to_string(), None).await {
             Ok(_) => {
                 info!("orchestrator: {sid} asleep");
                 true

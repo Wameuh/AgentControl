@@ -654,7 +654,7 @@ export const es: Record<Key, string> = {
   sys_rate_limited_anytime: "Límite de velocidad alcanzado ({window})",
   sys_rate_limit_cleared: "Límite restablecido — cuota disponible de nuevo",
   sys_quota_autopilot_stop: "Piloto de cuota: {consumed} % de cuota consumida (≥ {at} %, {window}) — sesión en reposo, envía un mensaje tras el restablecimiento para reanudar",
-  sys_quota_autopilot_reset: "Piloto de cuota: ventana de cuota restablecida — modelo premium restaurado, envía un mensaje para reanudar la sesión",
+  sys_quota_autopilot_reset: "Piloto de cuota: ventana de cuota restablecida — modelo premium sigue activo, envía un mensaje para reanudar la sesión",
   sys_wake_interrupted: "Despertar interrumpido — sesión devuelta a reposo",
   sys_daemon_restarted: "Demonio reiniciado tras una parada brusca — reanudando el trabajo…",
   ctx_over_off: "umbral superado — auto-compact desactivado: /compact manual recomendado",

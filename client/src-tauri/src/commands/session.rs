@@ -845,7 +845,10 @@ fn req_from(method: &str, p: Value) -> Result<ReqKind, String> {
         "term_close" => ReqKind::TermClose { term: s("term") },
         "kill_session" => ReqKind::KillSession { session: s("session") },
         "clear_session" => ReqKind::ClearSession { session: s("session") },
-        "sleep_session" => ReqKind::SleepSession { session: s("session") },
+        "sleep_session" => ReqKind::SleepSession {
+            session: s("session"),
+            cancel_waiters: None,
+        },
         "fork_session" => ReqKind::ForkSession { session: s("session") },
         "peer_send" => ReqKind::PeerSend {
             from: s("from"),

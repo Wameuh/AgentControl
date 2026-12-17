@@ -37,8 +37,11 @@ the chain never fights the user; it re-arms only on quota reset, and
 only if the session is still on a chain model. `stopped` (action=stop)
 is the same doctrine applied to the session STATE: a stopped chain
 expects the session asleep — any sign of life (send/peer wake, manual
-model change) disarms it rather than re-sleeping over the user's
-choice. On quota reset the chain re-arms and a notice invites the
+model change, dead/error/interrupted) disarms it rather than
+re-sleeping over the user's choice. Live ac-wait waiters are
+cancelled at stop time (`sleep_session cancel_waiters`) — their ping
+would otherwise wake the session and resume the premium burn the
+stop exists to prevent. On quota reset the chain re-arms and a notice invites the
 user to resume — NO auto-resume in v1 (an automatic "continue" would
 re-burn premium quota without consent); the premium model was never
 switched away, so there is nothing to restore.
@@ -78,12 +81,18 @@ HTTP_TIMEOUT = 20
 # allowlist so new busy states fail safe.
 SAFE_STATES = {"idle", "asleep", "dead", "error", "interrupted",
                "wait", "wait-asleep"}
-# States a `stop` chain still considers "asleep": only genuinely
-# sleeping/dead states — `idle` AND `wait` both mean the session was
-# resumed and ran a turn (`wait` = idle + live ac-wait waiter, the
-# serialized form of idle), which is a user/peer override the chain
-# must not fight (→ manual). `wait-asleep` stays: asleep + waiter.
-STOPPED_STATES = {"asleep", "wait-asleep", "dead", "error", "interrupted"}
+# States a `stop` chain still considers "asleep": genuinely sleeping
+# only — `asleep` or `wait-asleep` (asleep + a waiter armed AFTER the
+# stop, an explicit user act whose ping waking the session is a sign
+# of life → manual on the next tick anyway). `idle`/`wait` mean the
+# session ran a turn (wait = idle + live ac-wait waiter), and
+# `dead`/`error`/`interrupted` are lifecycle events, not a confirmed
+# sleep — all of them are signs of life → manual. Live waiters are
+# cancelled by `sleep_session(cancel_waiters=True)` at stop time, so
+# a surviving `wait-asleep` here can only come from a waiter armed
+# later (or an old daemon ignoring the flag — its ping still wakes
+# the session → manual, the documented fail-safe).
+STOPPED_STATES = {"asleep", "wait-asleep"}
 
 
 # ---------------------------------------------------------------------------
@@ -476,8 +485,14 @@ class Daemon:
     def set_model(self, session: str, model: str):
         return self.call({"req": "set_model", "session": session, "model": model})
 
-    def sleep_session(self, session: str):
-        return self.call({"req": "sleep_session", "session": session})
+    def sleep_session(self, session: str, cancel_waiters: bool = False):
+        # `cancel_waiters` : l'arrêt quota tue les waiters ac-wait
+        # vivants — leur ping réveillerait la session endormie et
+        # relancerait la dépense premium. Additif : un vieux démon
+        # ignore le champ (le réveil par waiter reste alors possible
+        # → la chaîne passe `manual` au prochain tick, fail-safe).
+        return self.call({"req": "sleep_session", "session": session,
+                          "cancel_waiters": cancel_waiters})
 
     def session_notice(self, session: str, code: str, text: str,
                        params: dict | None = None):
@@ -710,7 +725,11 @@ class Engine:
             elif action == "to_stop":
                 # Sleep FIRST, notice second: if the sleep fails the
                 # tick retries silently — no notice spam per poll.
-                self.daemon.sleep_session(sid)
+                # cancel_waiters: an ac-wait ping would wake the
+                # session and resume premium burn — a real stop kills
+                # them (daemon ≥ cancel_waiters; older daemons ignore
+                # the field and the chain disarms on the wake).
+                self.daemon.sleep_session(sid, cancel_waiters=True)
                 consumed = ctx.get("consumed_pct")
                 at = float(chain.get("at_pct", DEFAULT_THRESHOLD_PCT))
                 win = ctx.get("window") or "quota"
@@ -732,10 +751,10 @@ class Engine:
                 self._notice(
                     sid, "quota_autopilot_reset",
                     "quota autopilot: quota window reset — premium model "
-                    "restored, send a message to resume the session")
+                    "still active, send a message to resume the session")
                 mutations[sid] = {"state": "armed", "since": now}
                 log.info("%s: quota reset + headroom — stopped chain "
-                         "re-armed, premium restored (%s)", sid, model)
+                         "re-armed, premium unchanged (%s)", sid, model)
             elif action == "to_premium":
                 self.daemon.set_model(sid, premium)
                 mutations[sid] = {"state": "armed", "since": now}
