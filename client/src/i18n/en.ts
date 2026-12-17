@@ -651,6 +651,8 @@ export const en = {
   sys_rate_limited: "Rate limit reached ({window}) — resets in {d}",
   sys_rate_limited_anytime: "Rate limit reached ({window})",
   sys_rate_limit_cleared: "Rate limit cleared — quota back to normal",
+  sys_quota_autopilot_stop: "Quota autopilot: {consumed}% of quota consumed (≥ {at}%, {window}) — session put to sleep, send a message after the reset to resume",
+  sys_quota_autopilot_reset: "Quota autopilot: quota window reset — premium model restored, send a message to resume the session",
   sys_wake_interrupted: "Wake interrupted — session put back to sleep",
   sys_daemon_restarted: "Daemon restarted after an unclean shutdown — resuming work…",
   ctx_over_off: "threshold exceeded — auto-compact off: run /compact manually",

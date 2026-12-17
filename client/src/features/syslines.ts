@@ -298,6 +298,14 @@ export function sysLineText(ev: AcEvent): string {
     }
     case "rate_limit_cleared":
       return T("sys_rate_limit_cleared");
+    case "quota_autopilot_stop":
+      return T("sys_quota_autopilot_stop", {
+        consumed: fmt(Math.round(num(p, "consumed"))),
+        at: fmt(Math.round(num(p, "at"))),
+        window: str(p, "window") || "quota",
+      });
+    case "quota_autopilot_reset":
+      return T("sys_quota_autopilot_reset");
     case "steer_refused":
     case "steer_requeued":
       return T(`sys_${code}` as Key, { err: str(p, "err") });
@@ -335,6 +343,8 @@ const NOTABLE = new Set([
   "orch_error_escalate",
   "rate_limited",
   "rate_limit_cleared",
+  "quota_autopilot_stop",
+  "quota_autopilot_reset",
   "fork_failed",
   "fork_source_lost",
   "wake_interrupted",

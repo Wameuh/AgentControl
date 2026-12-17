@@ -650,6 +650,8 @@ export const fr: Record<Key, string> = {
   sys_rate_limited: "Limite de débit atteinte ({window}) — réinitialisation dans {d}",
   sys_rate_limited_anytime: "Limite de débit atteinte ({window})",
   sys_rate_limit_cleared: "Limite de débit rétablie — quota de nouveau disponible",
+  sys_quota_autopilot_stop: "Autopilote quota : {consumed} % de quota consommé (≥ {at} %, {window}) — session endormie, envoyez un message après le reset pour reprendre",
+  sys_quota_autopilot_reset: "Autopilote quota : fenêtre de quota réinitialisée — modèle premium restauré, envoyez un message pour reprendre la session",
   sys_wake_interrupted: "Réveil interrompu — session remise en veille",
   sys_daemon_restarted: "Démon redémarré après un arrêt brutal — reprise du travail…",
   ctx_over_off: "seuil dépassé — auto-compact coupé : /compact manuel conseillé",

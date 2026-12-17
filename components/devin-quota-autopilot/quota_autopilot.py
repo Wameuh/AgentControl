@@ -1,10 +1,10 @@
 #!/usr/bin/env python3
 """devin-quota-autopilot — per-session Devin model chains.
 
-Watches the Devin account quota and drives `set_model` on the
-AgentControl daemon so a session burns its premium model while quota
-remains and falls back to a free model before the wall — never a hard
-stop.
+Watches the Devin account quota and drives `set_model`/`sleep_session`
+on the AgentControl daemon so a session burns its premium model while
+quota remains and either falls back to a free model or goes to sleep
+before the wall — the per-chain `action` picks which.
 
 Runs as a daemon-managed `process` component (AGENTCONTROL_TCP /
 AGENTCONTROL_SOCK / AGENTCONTROL_HOME are injected by the supervisor).
@@ -24,14 +24,24 @@ the file is re-read EVERY poll so `chain set/rm/arm/disarm` from the
 CLI take effect without restarting `serve`):
 
     armed  ──consumed >= at_pct──▶ fired ──user changed model──▶ manual
-      ▲                              │                            │
-      │                              └──reset AND headroom────▶ armed│
-      └────────────── set_model(premium) ◀───────────────────────┘
+      ▲         (action=fallback)      │                            │
+      │                                └──reset AND headroom────▶ armed│
+      │ armed  ──consumed >= at_pct──▶ stopped (action=stop)         │
+      │         sleep + notice           │                            │
+      │                                  └──reset AND headroom────▶ armed
+      └────────────── set_model(premium) ◀───────────────────────────┘
                   (only when the session still sits on a chain model)
 
 `manual` = the user moved the model by hand after an automatic switch —
 the chain never fights the user; it re-arms only on quota reset, and
-only if the session is still on a chain model.
+only if the session is still on a chain model. `stopped` (action=stop)
+is the same doctrine applied to the session STATE: a stopped chain
+expects the session asleep — any sign of life (send/peer wake, manual
+model change) disarms it rather than re-sleeping over the user's
+choice. On quota reset the chain re-arms and a notice invites the
+user to resume — NO auto-resume in v1 (an automatic "continue" would
+re-burn premium quota without consent); the premium model was never
+switched away, so there is nothing to restore.
 
 Automatic switches are DEFERRED unless the session sits in a known-safe
 state (`idle`/`asleep`/`dead`/`error`/`interrupted`/`wait*`): a
@@ -68,6 +78,10 @@ HTTP_TIMEOUT = 20
 # allowlist so new busy states fail safe.
 SAFE_STATES = {"idle", "asleep", "dead", "error", "interrupted",
                "wait", "wait-asleep"}
+# States a `stop` chain still considers "asleep": SAFE_STATES minus
+# `idle` — reaching idle means the session was resumed and ran a turn,
+# which is a user/peer override the chain must not fight (→ manual).
+STOPPED_STATES = SAFE_STATES - {"idle"}
 
 
 # ---------------------------------------------------------------------------
@@ -382,9 +396,7 @@ def _is_true(v) -> bool:
 
 def worst_remaining(quota: dict) -> float | None:
     "`windows` → lowest remaining % across all quota windows."
-    vals = [w["remaining"] for w in quota.get("windows", {}).values()
-            if isinstance(w, dict) and w.get("remaining") is not None]
-    return min(vals) if vals else None
+    return worst_window(quota)[1]
 
 
 # ---------------------------------------------------------------------------
@@ -462,6 +474,14 @@ class Daemon:
     def set_model(self, session: str, model: str):
         return self.call({"req": "set_model", "session": session, "model": model})
 
+    def sleep_session(self, session: str):
+        return self.call({"req": "sleep_session", "session": session})
+
+    def session_notice(self, session: str, code: str, text: str,
+                       params: dict | None = None):
+        return self.call({"req": "session_notice", "session": session,
+                          "code": code, "text": text, "params": params or {}})
+
     def close(self):
         for obj in (self._fh, self._sock):
             try:
@@ -479,17 +499,35 @@ class Daemon:
 # concurrent `chain set/rm` is never clobbered.
 # ---------------------------------------------------------------------------
 
+def worst_window(quota: dict) -> tuple[str | None, float | None]:
+    """`windows` → (name, remaining%) of the most consumed window."""
+    best = (None, None)
+    for name, w in quota.get("windows", {}).items():
+        if name.startswith("_") or not isinstance(w, dict):
+            continue
+        rem = w.get("remaining")
+        if rem is None:
+            continue
+        if best[1] is None or rem < best[1]:
+            best = (name, rem)
+    return best
+
+
 def decide(chain: dict, model: str | None, ctx: dict, now: float) -> str | None:
     """Pure decision — returns the action to take or None.
 
     ctx keys: consumed_pct (0-100, None = unknown → never act),
-    reset (bool), now. Actions: 'to_fallback' | 'to_premium' | 'manual' |
-    'rearm'. Restore-to-premium requires headroom: the worst window must
-    be back under the chain threshold, otherwise a partial reset (daily
-    rolled while weekly stays saturated) would yo-yo the model.
+    reset (bool), now, session_state (for `stopped` chains). Actions:
+    'to_fallback' | 'to_premium' | 'to_stop' | 'resume' | 'manual' |
+    'rearm'. Restore-to-premium requires headroom: the worst window
+    must be back under the chain threshold, otherwise a partial reset
+    (daily rolled while weekly stays saturated) would yo-yo the model.
     """
     state = chain.get("state", "armed")
-    premium, fallback = chain["premium"], chain["fallback"]
+    premium = chain["premium"]
+    fallback = chain.get("fallback")
+    action_kind = chain.get("action", "fallback")
+    chain_models = {m for m in (premium, fallback) if m}
     at = float(chain.get("at_pct", DEFAULT_THRESHOLD_PCT))
     consumed = ctx.get("consumed_pct")
     headroom = consumed is not None and consumed < at
@@ -502,7 +540,18 @@ def decide(chain: dict, model: str | None, ctx: dict, now: float) -> str | None:
                 return None
             return "manual"
         if consumed is not None and consumed >= at:
-            return "to_fallback"
+            return "to_fallback" if action_kind == "fallback" else "to_stop"
+        return None
+
+    if state == "stopped":
+        # Stop mode: the session must stay asleep until the quota
+        # resets. Sign of life = resumed by a send/peer or model moved
+        # by hand → user/peer override, disarm rather than re-sleep.
+        if model != premium \
+                or ctx.get("session_state") not in STOPPED_STATES:
+            return "manual"
+        if ctx.get("reset") and headroom:
+            return "resume"
         return None
 
     if state == "fired":
@@ -515,8 +564,8 @@ def decide(chain: dict, model: str | None, ctx: dict, now: float) -> str | None:
     if state == "manual":
         # Re-arm only on reset, and only if the session still sits on
         # a chain model — a third model chosen by hand stays untouched.
-        if ctx.get("reset") and model in (premium, fallback):
-            if model == fallback:
+        if ctx.get("reset") and model and model in chain_models:
+            if fallback is not None and model == fallback:
                 return "to_premium" if headroom else None
             return "rearm"
         return None
@@ -607,8 +656,9 @@ class Engine:
             # `chain set` landing mid-tick is never clobbered.
             self._save_merged(cfg, st, {})
             return
+        win_name, _ = worst_window(quota)
         ctx = {"consumed_pct": None if remaining is None else 100.0 - remaining,
-               "reset": reset, "now": self.now()}
+               "reset": reset, "now": self.now(), "window": win_name}
 
         # sid -> mutation to merge onto the FRESH file at save time
         # (None = drop the chain — session gone).
@@ -622,8 +672,9 @@ class Engine:
             if meta.get("agent") != "devin":
                 continue
             model = meta.get("model")
-            action = decide(chain, model, ctx, self.now())
-            if action in ("to_fallback", "to_premium") \
+            chain_ctx = {**ctx, "session_state": meta.get("state")}
+            action = decide(chain, model, chain_ctx, self.now())
+            if action in ("to_fallback", "to_premium", "to_stop", "resume") \
                     and meta.get("state") not in SAFE_STATES:
                 log.info("%s: %s deferred — session state %s unsafe",
                          sid, action, meta.get("state"))
@@ -633,9 +684,19 @@ class Engine:
 
         self._save_merged(cfg, st, mutations)
 
+    def _notice(self, sid: str, code: str, text: str,
+                params: dict | None = None) -> None:
+        """Best-effort sysline via `session_notice` — an old daemon
+        lacks the RPC: degrade to a log line, never block the chain."""
+        try:
+            self.daemon.session_notice(sid, code, text, params)
+        except Exception as e:
+            log.info("%s: session_notice failed (%s) — %s", sid, e, text)
+
     def _apply(self, sid: str, chain: dict, action: str,
                model: str | None, ctx: dict, mutations: dict) -> None:
-        premium, fallback = chain["premium"], chain["fallback"]
+        premium = chain["premium"]
+        fallback = chain.get("fallback")
         now = self.now()
         try:
             if action == "to_fallback":
@@ -644,6 +705,36 @@ class Engine:
                 log.info("%s: quota %.0f%% consumed ≥ %s%% — %s → %s",
                          sid, ctx["consumed_pct"], chain.get("at_pct"),
                          model, fallback)
+            elif action == "to_stop":
+                # Sleep FIRST, notice second: if the sleep fails the
+                # tick retries silently — no notice spam per poll.
+                self.daemon.sleep_session(sid)
+                consumed = ctx.get("consumed_pct")
+                at = float(chain.get("at_pct", DEFAULT_THRESHOLD_PCT))
+                win = ctx.get("window") or "quota"
+                self._notice(
+                    sid, "quota_autopilot_stop",
+                    f"quota autopilot: {consumed:.0f}% of quota consumed "
+                    f"(≥ {at:g}%, {win}) — session put to sleep by the "
+                    f"autopilot, send a message after the reset to resume",
+                    {"consumed": round(consumed or 0), "at": round(at),
+                     "window": win})
+                mutations[sid] = {"state": "stopped", "since": now}
+                log.info("%s: quota %.0f%% consumed ≥ %s%% — %s put to sleep",
+                         sid, consumed or -1, chain.get("at_pct"), sid)
+            elif action == "resume":
+                # Quota reset + headroom: the session never left the
+                # premium model (stop mode switches nothing) — notify
+                # and re-arm for the MANUAL resume. NO auto-resume:
+                # an automatic "continue" would re-burn premium quota
+                # without consent.
+                self._notice(
+                    sid, "quota_autopilot_reset",
+                    "quota autopilot: quota window reset — premium model "
+                    "restored, send a message to resume the session")
+                mutations[sid] = {"state": "armed", "since": now}
+                log.info("%s: quota reset + headroom — stopped chain "
+                         "re-armed, premium restored (%s)", sid, model)
             elif action == "to_premium":
                 self.daemon.set_model(sid, premium)
                 mutations[sid] = {"state": "armed", "since": now}
@@ -704,16 +795,25 @@ def _chain_set(cfg_path: Path, args) -> int:
     if not (0 < at <= 100):
         print(f"--at must be in (0, 100], got {at}", file=sys.stderr)
         return 2
+    action = args.action
+    fallback = args.fallback
+    if action == "fallback" and not fallback:
+        print("fallback model required — or use --action stop",
+              file=sys.stderr)
+        return 2
     chain = {
         "premium": args.premium,
-        "fallback": args.fallback,
+        "fallback": fallback,
+        "action": action,
         "at_pct": at,
         "state": "armed",
         "since": time.time(),
     }
     cfg["chains"][args.session] = chain
     save_config(cfg_path, cfg)
-    print(f"chain set: {args.session}  {args.premium} --{chain['at_pct']:g}%--> {args.fallback}")
+    target = fallback if action == "fallback" else "SLEEP"
+    print(f"chain set: {args.session}  {args.premium} --{chain['at_pct']:g}%--> "
+          f"{target}  (action={action})")
 
     # Warn early when the session id is unknown — the chain would sit
     # armed forever otherwise. set_model below still runs (staging is
@@ -740,8 +840,10 @@ def _chain_list(cfg_path: Path, _args) -> int:
         print("no chains configured")
         return 0
     for sid, c in sorted(chains.items()):
+        action = c.get("action", "fallback")
+        fb = c.get("fallback") or ("SLEEP" if action == "stop" else "?")
         print(f"{sid}  [{c.get('state','armed')}]  {c['premium']} "
-              f"--{float(c.get('at_pct', 0)):g}%--> {c['fallback']}")
+              f"--{float(c.get('at_pct', 0)):g}%--> {fb}  action={action}")
     return 0
 
 
@@ -792,7 +894,10 @@ def _status(cfg_path: Path, _args) -> int:
                 continue
             print(f"  {name}: {w['remaining']:.0f}% remaining, reset @{w['reset']}")
     for sid, c in sorted(cfg["chains"].items()):
-        print(f"  {sid}  [{c.get('state','armed')}]  {c['premium']} -> {c['fallback']} @ {float(c.get('at_pct', 0)):g}%")
+        action = c.get("action", "fallback")
+        fb = c.get("fallback") or ("SLEEP" if action == "stop" else "?")
+        print(f"  {sid}  [{c.get('state','armed')}]  {c['premium']} -> {fb} "
+              f"@ {float(c.get('at_pct', 0)):g}%  action={action}")
     return 0
 
 
@@ -817,9 +922,16 @@ def main(argv=None) -> int:
     ps = chsub.add_parser("set", help="arm a chain for a session")
     ps.add_argument("session")
     ps.add_argument("premium", help="model uid while quota lasts")
-    ps.add_argument("fallback", help="model uid past the threshold")
+    ps.add_argument("fallback", nargs="?", default=None,
+                    help="model uid past the threshold (required unless "
+                         "--action stop)")
     ps.add_argument("--at", type=float, default=None,
-                    help="consumed %% triggering the fallback (default 90)")
+                    help="consumed %% triggering the action (default 90)")
+    ps.add_argument("--action", choices=["fallback", "stop"],
+                    default="fallback",
+                    help="threshold action: switch to the fallback model "
+                         "(default) or put the session to sleep until the "
+                         "quota reset")
     chsub.add_parser("list", help="list chains")
     pr = chsub.add_parser("rm", help="remove a chain")
     pr.add_argument("session")

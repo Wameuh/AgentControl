@@ -1,17 +1,26 @@
 # devin-quota-autopilot
 
 Per-session **Devin model chains** for AgentControl: burn the premium
-model while the account quota lasts, switch automatically to a free
-model before the wall — never a hard stop.
+model while the account quota lasts, then either switch automatically
+to a free model (`action = "fallback"`, the default) or put the session
+to sleep (`action = "stop"`) before the wall.
 
 ```
-claude-fable-5-2-high  ──≥90% quota consumed──▶  swe-2-1-high
-        ▲                                            │
-        └──────────── quota reset ───────────────────┘
+fallback:  claude-fable-5-2-high  ──≥90%──▶  swe-2-1-high
+                ▲                              │
+                └────────── quota reset ───────┘
+
+stop:      claude-fable-5-2-high  ──≥90%──▶  [asleep]
+                ▲                              │
+                └── quota reset: notice ────────┘
+                   (premium kept, manual resume)
 ```
 
-Standalone installable component (`kind = "process"`) — no daemon or
-client change required. Stdlib-only Python 3, single file.
+Standalone installable component (`kind = "process"`) — stdlib-only
+Python 3, single file. The `stop` action additionally uses the daemon
+`session_notice`/`sleep_session` RPCs (daemon ≥ the `session_notice`
+milestone): on an older daemon the notice degrades to a log line and
+the sleep still happens; `fallback` needs nothing beyond `set_model`.
 
 ## How it works
 
@@ -43,14 +52,27 @@ client change required. Stdlib-only Python 3, single file.
   session still sits on a chain model — a third model chosen by hand
   is left alone.
 - Non-`devin` sessions and sessions without a chain are ignored.
-- **Never interrupts a turn**: automatic switches only fire while the
+- **Never interrupts a turn**: automatic actions only fire while the
   session is in a known-safe state (`idle`, `asleep`, `dead`, `error`,
   `interrupted`, `wait`, `wait-asleep`) — everything else
   (`working`, `running`, `waiting_input`, `starting`, `spawning`,
-  `compacting`, `waking`, unknown) defers the switch. A catalogue
+  `compacting`, `waking`, unknown) defers the action. A catalogue
   model switch recycles the agent process and would kill a live turn,
   so the autopilot waits for a quiet boundary. It protects the quota,
   it never cuts work.
+- **`action = "stop"`** (`chain set … --action stop`, fallback model
+  optional): at the threshold the session is put to `sleep` via
+  `sleep_session` — same safe-state discipline, never mid-turn — with
+  an explicit `quota_autopilot_stop` sysline ("quota 90% consumed —
+  session put to sleep by the autopilot, resume after the reset").
+  The chain enters `stopped`: it expects the session asleep and
+  consumes nothing. **Any sign of life disarms it** — a send/peer wake
+  or a manual model change moves the chain to `manual` rather than
+  re-sleeping over the user's choice. On quota reset + headroom the
+  chain re-arms and posts a `quota_autopilot_reset` notice inviting a
+  manual resume — **no auto-resume** (an automatic "continue" would
+  re-burn premium quota without consent). The premium model is never
+  switched away in stop mode, so there is nothing to restore.
 - **Config is re-read every poll** (default 5 min): `chain set/rm/
   arm/disarm` issued while `serve` runs take effect on the next tick —
   no restart needed.
@@ -93,6 +115,7 @@ Logs: `acctl comp logs devin-quota-autopilot`.
 
 ```bash
 devin-quota-autopilot chain set s-abc123 claude-fable-5-2-high swe-2-1-high --at 90
+devin-quota-autopilot chain set s-def456 claude-fable-5-2-high --at 90 --action stop
 devin-quota-autopilot chain list
 devin-quota-autopilot chain rm s-abc123
 devin-quota-autopilot chain arm|disarm s-abc123
@@ -105,7 +128,10 @@ the next quota reset** if the session still sits on a chain model. For
 a permanent removal use `chain rm`.
 
 `chain set` immediately puts the session on the premium model (live
-`set_model`, or staged for resume when the session sleeps). Model
+`set_model`, or staged for resume when the session sleeps). With
+`--action stop` the fallback positional may be omitted — a stopped
+session keeps its premium model, so no fallback is needed (a fusion
+model works too: `chain set s-x fusion-model --action stop`). Model
 uids come from `devin models list` — e.g. `swe-2-1-high`,
 `claude-fable-5-2-high`, `swe-2-flash-medium`.
 
@@ -121,8 +147,8 @@ Chains and state persist in
   "api_base": null,
   "chains": {
     "s-abc123": {"premium": "claude-fable-5-2-high",
-                 "fallback": "swe-2-1-high", "at_pct": 90,
-                 "state": "armed", "since": 1765812345.0}
+                 "fallback": "swe-2-1-high", "action": "fallback",
+                 "at_pct": 90, "state": "armed", "since": 1765812345.0}
   }
 }
 ```

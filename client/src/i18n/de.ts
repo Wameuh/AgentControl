@@ -653,6 +653,8 @@ export const de: Record<Key, string> = {
   sys_rate_limited: "Rate-Limit erreicht ({window}) — Zurücksetzung in {d}",
   sys_rate_limited_anytime: "Rate-Limit erreicht ({window})",
   sys_rate_limit_cleared: "Rate-Limit aufgehoben — Kontingent wieder verfügbar",
+  sys_quota_autopilot_stop: "Quota-Autopilot: {consumed} % Kontingent verbraucht (≥ {at} %, {window}) — Sitzung in den Ruhezustand versetzt, nach dem Reset eine Nachricht zum Fortsetzen senden",
+  sys_quota_autopilot_reset: "Quota-Autopilot: Kontingent-Fenster zurückgesetzt — Premium-Modell wiederhergestellt, zum Fortsetzen der Sitzung eine Nachricht senden",
   sys_wake_interrupted: "Aufwecken unterbrochen — Sitzung zurück in den Ruhezustand",
   sys_daemon_restarted: "Daemon nach unsauberem Stopp neu gestartet — Arbeit wird fortgesetzt…",
   ctx_over_off: "Schwelle überschritten — Auto-Compact aus: /compact manuell empfohlen",

@@ -1345,6 +1345,12 @@ impl Daemon {
                 self.h_session_set_steps(session, steps).await
             }
             ReqKind::SessionSetCwd { session, cwd } => self.h_session_set_cwd(session, cwd).await,
+            ReqKind::SessionNotice {
+                session,
+                code,
+                text,
+                params,
+            } => self.h_session_notice(session, code, text, params).await,
             ReqKind::SetConfigOption {
                 session,
                 config_id,
