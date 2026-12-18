@@ -868,10 +868,12 @@ trackée n'est jamais exclue).
   model requested at creation is applied via set_config_option
   post-spawn.
 - Codex: no native ACP → `@agentclientprotocol/codex-acp` adapter
-  (Node; zed-industries/codex-acp archived). **Absolute** `CODEX_PATH`
-  required to the standalone codex binary: otherwise the adapter takes
-  its bundled `@openai/codex` npm (optional dep missing on arm64), and
-  via npx `codex` in PATH is the npm wrapper, not the real CLI.
+  (Node; zed-industries/codex-acp archived). The fork bundles
+  `@openai/codex` — `CODEX_PATH` only overrides which codex binary
+  the adapter spawns (unset → the bundled `codex.js`); the standalone
+  `codex` CLI is NOT required by the adapter itself. It stays useful
+  for AgentControl's own auth probe, which shells out to
+  `codex login status` — keep it installed+logged in for the auth UI.
   Context gauge (#539, verified live 2026-12-18): the adapter emits
   ACP `usage_update` {used,size} — daemon `acp::map_update` →
   `EventKind::UsageUpdate` → `meta.context_used/size` → client gauge.

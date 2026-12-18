@@ -131,11 +131,11 @@ pub(crate) const KNOWN_ADAPTERS: &[AdapterSpec] = &[
         name: "Codex CLI",
         commands: &[&["codex-acp"]],
         detect: &["codex"],
-        install_hint: "npm i -g @agentclientprotocol/codex-acp — le \
-             fork maintenu (catalogue modèles à jour + jauge contexte \
-             usage_update) ; @zed-industries/codex-acp est archivé et \
-             peut refuser tous les modèles du compte (model_not_found) \
-             — le CLI `codex` seul n'expose pas ACP",
+        install_hint: "npm i -g @agentclientprotocol/codex-acp — the \
+             maintained fork (current model catalog + context gauge \
+             via usage_update) ; @zed-industries/codex-acp is archived \
+             and may get every model rejected (model_not_found) — the \
+             `codex` CLI alone does not speak ACP",
         // zed-industries/codex-acp est archivé — @agentclientprotocol
         // est l'adaptateur vivant (cf. Known pitfalls docs/maintainer.md) :
         // essayée en premier, la candidate zed reste en repli.
