@@ -1340,7 +1340,20 @@ impl Daemon {
         let slot = if s.is_alive() {
             None
         } else {
-            Some(self.ensure_agent_slot(&meta.agent).await?)
+            // slot_lock unique pour les DEUX réservations : cap a2a
+            // puis place par profil, atomiques comme dans
+            // h_peer_spawn. Une fille a2a morte/interrompue qui
+            // ressuscite (peer_send, resume, wake) n'est plus comptée
+            // par le cap — elle doit reprendre une place, sinon la
+            // récupération « dead » serait contournable (#536 review).
+            // Une endormie, elle, compte DÉJÀ : son réveil ne change
+            // pas le décompte, pas de nouvelle réservation.
+            let guard = self.slot_lock.lock().await;
+            if meta.spawned_by.is_some() && !super::peers::a2a_counts(s) {
+                self.ensure_a2a_spawn_slot().await?;
+            }
+            self.ensure_agent_slot_locked(&meta.agent).await?;
+            Some(guard)
         };
         let was_asleep = s.leave_asleep();
         let profile = self

@@ -16,7 +16,7 @@
 //! `.part` + rename comme `orch_cfg::persist`.
 
 use super::cfg::{
-    agent_confs, a2a_cfg, profile_from_conf, AgentConf, AgentProfile, A2aCfg, CompactPartial,
+    a2a_cfg, agent_confs, profile_from_conf, A2aCfg, AgentConf, AgentProfile, CompactPartial,
     DEFAULT_MAX_INSTANCES,
 };
 use super::Daemon;

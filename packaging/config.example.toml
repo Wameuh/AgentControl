@@ -99,8 +99,12 @@ rate_per_min = 20
 # Max sessions created per minute per creator session
 # (agentcontrol_create_session — 0 = unlimited, like rate_per_min)
 spawn_per_min = 10
-# Max total existing agent→agent sessions (alive or dead) — bounds the
-# recursive fan-out (each child is itself a creator).
+# Max total agent→agent sessions holding a slot — counts live daughters
+# (reachable agent, spawn/wake in flight) and asleep ones (a dormant
+# daughter still holds a reclaimable slot); dead ones free their slot
+# immediately. At the cap, asleep daughters are retired LRU-first
+# (ac-wait waiters protected) to make room — a peer message relaunches
+# them. Hot-reloaded: edit + save, no daemon restart.
 # 0 = agent→agent spawn forbidden.
 spawn_max_sessions = 20
 

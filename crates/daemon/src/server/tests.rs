@@ -2985,7 +2985,15 @@ async fn wait_session_state(d: &Arc<Daemon>, sid: &str, want: &str) {
     }
 }
 
-fn peer_spawn_args() -> (Option<String>, Option<String>, Option<String>, Option<String>, Option<String>, Option<String>, Option<String>) {
+fn peer_spawn_args() -> (
+    Option<String>,
+    Option<String>,
+    Option<String>,
+    Option<String>,
+    Option<String>,
+    Option<String>,
+    Option<String>,
+) {
     (None, None, None, None, None, None, None)
 }
 
@@ -3097,6 +3105,57 @@ async fn peer_spawn_cap_refusal_is_actionable_and_death_frees_slot() {
     wait_session_state(&d, r["session"].as_str().unwrap(), "idle").await;
 }
 
+/// #536 (review) : la résurrection d'une fille morte repasse par le
+/// cap — sinon la récupération « dead » serait contournable. Cap=1 :
+/// B vivante + A morte → respawn(A) refusé ; B meurt → respawn(A)
+/// passe et A redevient vivante.
+#[tokio::test]
+async fn peer_spawn_cap_gates_dead_daughter_resurrection() {
+    let d = daemon_test("a2acapres").await;
+    install_fake_acp(&d, "fakecap").await;
+    *d.a2a.write().unwrap() = super::A2aCfg {
+        spawn_max_sessions: 1,
+        ..Default::default()
+    };
+    let _parent = insert_meta_session(&d, "s-parent", "idle", None).await;
+    async fn spawn_fakecap(d: &Arc<Daemon>) -> String {
+        let (agent, cwd, title, model, mode, prompt, group) = peer_spawn_args();
+        d.h_peer_spawn(
+            "s-parent".into(),
+            agent.or(Some("fakecap".into())),
+            cwd,
+            title,
+            model,
+            mode,
+            prompt,
+            group,
+        )
+        .await
+        .unwrap()["session"]
+            .as_str()
+            .unwrap()
+            .to_string()
+    }
+    // A spawnée puis tuée ; B prend sa place (cap=1 respecté).
+    let a = spawn_fakecap(&d).await;
+    wait_session_state(&d, &a, "idle").await;
+    d.h_kill_session(a.clone()).await.unwrap();
+    wait_session_state(&d, &a, "dead").await;
+    let b = spawn_fakecap(&d).await;
+    wait_session_state(&d, &b, "idle").await;
+    // A morte ne compte plus, mais sa résurrection EST une nouvelle
+    // occupation de place : refus tant que B vit.
+    let sa = d.get_session(&a).await.unwrap();
+    let e = d.respawn(&sa, true).await.unwrap_err();
+    assert!(format!("{e:#}").contains("spawn_max_sessions=1"), "{e:#}");
+    assert_eq!(sa.meta_snapshot().state, "dead");
+    // B meurt → la place se libère → la résurrection passe.
+    d.h_kill_session(b.clone()).await.unwrap();
+    wait_session_state(&d, &b, "dead").await;
+    d.respawn(&sa, true).await.expect("slot freed by B's death");
+    wait_session_state(&d, &a, "idle").await;
+}
+
 /// #536 : `spawn_max_sessions = 0` interdit le spawn — le message ne
 /// suggère pas d'« augmenter » mais de porter la valeur > 0.
 #[tokio::test]
@@ -3135,11 +3194,7 @@ async fn peer_spawn_cap_zero_disables_with_clear_message() {
 async fn a2a_section_hot_reloads_with_config_stamp() {
     let d = daemon_test("a2areload").await;
     let cfg = d.root.join("config.toml");
-    std::fs::write(
-        &cfg,
-        "[a2a]\nspawn_max_sessions = 7\nspawn_per_min = 3\n",
-    )
-    .unwrap();
+    std::fs::write(&cfg, "[a2a]\nspawn_max_sessions = 7\nspawn_per_min = 3\n").unwrap();
     d.reload_agent_profiles().await;
     {
         let a = d.a2a.read().unwrap();

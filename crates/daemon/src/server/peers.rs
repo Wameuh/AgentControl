@@ -331,9 +331,7 @@ impl Daemon {
             q.pop_front();
         }
         if q.len() >= rate_per_min as usize {
-            anyhow::bail!(
-                "a2a rate-limit: {rate_per_min} messages/min exceeded ({from} → {to})"
-            );
+            anyhow::bail!("a2a rate-limit: {rate_per_min} messages/min exceeded ({from} → {to})");
         }
         q.push_back(now);
         Ok(())
@@ -388,7 +386,9 @@ impl Daemon {
     /// de rm : journal et contexte natif survivent). Refus seulement
     /// s'il ne reste aucune endormie récupérable — message actionnable
     /// (clé, fichier, valeur, application à chaud).
-    async fn ensure_a2a_spawn_slot(&self) -> Result<()> {
+    /// `pub(super)` : appelée aussi par `sessions::respawn` — une
+    /// fille a2a morte qui ressuscite reprend une place du cap.
+    pub(super) async fn ensure_a2a_spawn_slot(&self) -> Result<()> {
         let max = self.a2a.read().unwrap().spawn_max_sessions;
         if max == 0 {
             anyhow::bail!(
@@ -416,9 +416,7 @@ impl Daemon {
             })
             .collect();
         let waiting = orch::acwait_live_sids();
-        victims.sort_by_cached_key(|s| {
-            (waiting.contains(&s.meta_snapshot().id), last_event_ts(s))
-        });
+        victims.sort_by_cached_key(|s| (waiting.contains(&s.meta_snapshot().id), last_event_ts(s)));
         let need = counted + 1 - max as usize;
         if victims.len() < need {
             anyhow::bail!("{}", self.a2a_cap_error(counted, max));
@@ -575,7 +573,9 @@ impl Daemon {
 /// (réveillable — sa place est récupérable par le spawn suivant) : oui.
 /// Morte, ou agent mort hors « asleep » : non — le cap borne
 /// l'activité concurrente, pas le cumul historique des spawns (#536).
-fn a2a_counts(s: &Session) -> bool {
+/// `pub(super)` : aussi lue par `sessions::respawn` pour savoir si une
+/// résurrection doit reprendre une place du cap.
+pub(super) fn a2a_counts(s: &Session) -> bool {
     let m = s.meta_snapshot();
     m.spawned_by.is_some()
         && (s.is_alive() || s.is_spawning() || s.is_waking() || m.state == "asleep")

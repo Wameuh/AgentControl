@@ -338,11 +338,7 @@ impl Components {
     /// état de la phase de l'orchestrateur (running/degraded/stopped).
     async fn internal_active(&self, name: &str) -> bool {
         match name {
-            "mcp-serve" => self
-                .a2a
-                .read()
-                .map(|c| c.enabled)
-                .unwrap_or(false),
+            "mcp-serve" => self.a2a.read().map(|c| c.enabled).unwrap_or(false),
             "web-ui" => self.web.read().await.is_some(),
             _ => true,
         }
