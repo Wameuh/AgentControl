@@ -878,7 +878,9 @@ trackée n'est jamais exclue).
   Requires an adapter new enough to map codex `tokenUsage` →
   `usage_update` (zed ≥ 0.9.5, fork 2.x) AND codex-side
   `model_context_window` populated — a model/provider without a known
-  window stays silent by design (the « Contexte — » badge covers it).
+  window stays silent by design: the client shows an honest
+  « Context — » badge (`ctx_none`, #538) until the first
+  `usage_update` with `used` and a positive `size`.
   Stale-catalog caveat: zed codex-acp 0.16.0 advertises gpt-5.x models
   a ChatGPT account rejects wholesale (`model_not_found`,
   `model_not_in_accessible_catalog`) → every turn fails before any
