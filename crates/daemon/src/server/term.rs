@@ -175,7 +175,7 @@ impl Daemon {
         // existe, sinon cwd de session — cf. session/cwd.rs.
         let cwd = s.term_cwd();
         // Comme les agents : acctl/pont A2A utilisables dans le shell.
-        let envs: Vec<(String, String)> = if self.a2a.enabled {
+        let envs: Vec<(String, String)> = if self.a2a.read().unwrap().enabled {
             vec![
                 (
                     "AGENTCONTROL_SOCK".into(),

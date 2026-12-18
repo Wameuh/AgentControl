@@ -16,7 +16,8 @@
 //! `.part` + rename comme `orch_cfg::persist`.
 
 use super::cfg::{
-    agent_confs, profile_from_conf, AgentConf, AgentProfile, CompactPartial, DEFAULT_MAX_INSTANCES,
+    agent_confs, a2a_cfg, profile_from_conf, AgentConf, AgentProfile, A2aCfg, CompactPartial,
+    DEFAULT_MAX_INSTANCES,
 };
 use super::Daemon;
 use anyhow::{Context, Result};
@@ -242,6 +243,33 @@ fn diff_agent_maps(
     }
     out.sort();
     out
+}
+
+/// Lignes de diff `[a2a]` pour le log de hot-reload — une par champ
+/// modifié (`cle: ancien → nouveau`).
+fn diff_a2a_cfg(old: &A2aCfg, new: &A2aCfg) -> Vec<String> {
+    [
+        ("enabled", old.enabled.to_string(), new.enabled.to_string()),
+        (
+            "rate_per_min",
+            old.rate_per_min.to_string(),
+            new.rate_per_min.to_string(),
+        ),
+        (
+            "spawn_per_min",
+            old.spawn_per_min.to_string(),
+            new.spawn_per_min.to_string(),
+        ),
+        (
+            "spawn_max_sessions",
+            old.spawn_max_sessions.to_string(),
+            new.spawn_max_sessions.to_string(),
+        ),
+    ]
+    .into_iter()
+    .filter(|(_, o, n)| o != n)
+    .map(|(k, o, n)| format!("{k}: {o} → {n}"))
+    .collect()
 }
 
 /// Clé d'un param env de profil : `<id>.env.<NAME>` — distincte de la
@@ -785,6 +813,26 @@ impl Daemon {
             .and_then(|m| m.modified().ok().map(|t| (t, m.len())));
         if fresh != Some(stamp) {
             return;
+        }
+        // `[a2a]` partage la même estampille : édité à la main, la
+        // section est rechargée à chaud elle aussi (#536 —
+        // spawn_max_sessions n'exige plus de restart). Placé AVANT
+        // l'early-return « agents inchangés » : une édition [a2a]
+        // seule doit quand même converger. Section mal typée →
+        // a2a_cfg None → config chargée conservée + warn.
+        match a2a_cfg(&text) {
+            Some(new_a2a) => {
+                let mut cur = self.a2a.write().unwrap();
+                if *cur != new_a2a {
+                    for line in diff_a2a_cfg(&cur, &new_a2a) {
+                        tracing::info!("a2a: {line}");
+                    }
+                    *cur = new_a2a;
+                }
+            }
+            None => {
+                tracing::warn!("unreadable [a2a] in config.toml — hot-reload skipped");
+            }
         }
         if *agents == merged {
             return;

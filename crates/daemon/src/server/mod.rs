@@ -463,7 +463,13 @@ pub struct Daemon {
     /// auto-explicable dans daemon.log.
     agent_avail: std::sync::Mutex<HashMap<String, bool>>,
     pub retention: RetentionCfg,
-    pub a2a: A2aCfg,
+    /// Section `[a2a]` vivante —RwLock std car lue dans des contextes
+    /// synchrones (agent_parts/mcp_servers) ; rechargée à chaud par
+    /// `reload_agent_profiles` (agents_cfg.rs) comme `[agents.*]` —
+    /// `spawn_max_sessions` n'exige plus de restart du démon (#536).
+    /// Partagée avec Components (état du composant interne
+    /// `mcp-serve`).
+    pub a2a: Arc<std::sync::RwLock<A2aCfg>>,
     /// Horodatage des envois agent→agent par paire (from,to) — rate-limit.
     peer_rate:
         std::sync::Mutex<HashMap<(String, String), std::collections::VecDeque<std::time::Instant>>>,
@@ -639,6 +645,9 @@ impl Daemon {
         // `agents` + dropdowns `*_agent` de l'orchestrateur — lus à
         // live) — mutabilité à chaud voir agents_cfg.rs.
         let agents = Arc::new(RwLock::new(agents));
+        // [a2a] vivant — hot-reload via reload_agent_profiles, partagé
+        // avec Components pour l'état « mcp-serve ».
+        let a2a = Arc::new(std::sync::RwLock::new(a2a));
         // Catalogues modèles partagés avec Components (dropdowns
         // orchestrateur = metas ∪ caps ∪ extras ∪ catalogue).
         let catalogues = Arc::new(CatalogueCache::default());
@@ -652,7 +661,7 @@ impl Daemon {
             components: Components::open(
                 &root,
                 bind_tcp,
-                a2a.enabled,
+                Arc::clone(&a2a),
                 Arc::clone(&web),
                 Arc::clone(&orch),
                 Arc::clone(&rq),
@@ -988,11 +997,20 @@ impl Daemon {
         agent: &str,
     ) -> Result<tokio::sync::MutexGuard<'_, ()>> {
         let guard = self.slot_lock.lock().await;
+        self.ensure_agent_slot_locked(agent).await?;
+        Ok(guard)
+    }
+
+    /// Corps d'`ensure_agent_slot` une fois `slot_lock` TENU — pour les
+    /// appelants qui chaînent d'autres réservations dans la même
+    /// section critique (h_peer_spawn : cap a2a puis place d'instance)
+    /// sans se bloquer sur le verrou déjà acquis.
+    async fn ensure_agent_slot_locked(&self, agent: &str) -> Result<()> {
         let Some(max) = self.agents.read().await.get(agent).map(|p| p.max_instances) else {
-            return Ok(guard);
+            return Ok(());
         };
         if max == 0 {
-            return Ok(guard);
+            return Ok(());
         }
         let live: Vec<Arc<Session>> = self
             .sessions
@@ -1004,7 +1022,7 @@ impl Daemon {
             .collect();
         let excess = (live.len() + 1).saturating_sub(max as usize);
         if excess == 0 {
-            return Ok(guard);
+            return Ok(());
         }
         let mut idle: Vec<Arc<Session>> = live
             .iter()
@@ -1036,7 +1054,7 @@ impl Daemon {
             info!("{agent} cap ({max}): put to sleep {}", s.meta_snapshot().id);
             s.sleep().await;
         }
-        Ok(guard)
+        Ok(())
     }
 
     // -----------------------------------------------------------------------
@@ -1068,7 +1086,7 @@ impl Daemon {
             .map(|(k, v)| (k.clone(), v.replace("{model}", m).replace("{mode}", md)))
             .filter(|(_, v)| !v.is_empty())
             .collect();
-        if self.a2a.enabled {
+        if self.a2a.read().unwrap().enabled {
             envs.insert(
                 "AGENTCONTROL_SOCK".into(),
                 self.root.join("daemon.sock").display().to_string(),
@@ -1118,7 +1136,7 @@ impl Daemon {
     /// "agentcontrol", subcommand du binaire démon courant (l'agent le
     /// spawn lui-même ; l'env identifie la session appelante).
     fn mcp_servers(&self, session_id: &str) -> Value {
-        if !self.a2a.enabled {
+        if !self.a2a.read().unwrap().enabled {
             return json!([]);
         }
         let exe = std::env::current_exe()

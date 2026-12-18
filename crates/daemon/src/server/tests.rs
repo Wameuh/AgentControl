@@ -2896,3 +2896,266 @@ async fn session_notice_emits_sysline() {
         .expect("serve_conn task")
         .unwrap();
 }
+
+// --- Cap a2a `spawn_max_sessions` (#536) --------------------------------
+
+/// Profil agent factice ACP minimal — même fixture JSON-RPC que
+/// `resume_session_error_restart` : initialize → loadSession annoncé,
+/// session/new → « new-native-1 », session/load → écho, prompt →
+/// end_turn. `max_instances` reste 0 (illimité, via advisor_profile)
+/// pour ne pas mélanger avec le cap de place par agent.
+async fn install_fake_acp(d: &Arc<Daemon>, id: &str) {
+    let dir = d.root.join("fakebin");
+    std::fs::create_dir_all(&dir).unwrap();
+    let script = dir.join(format!("{id}.py"));
+    std::fs::write(
+        &script,
+        r#"import sys, json
+
+def ok(mid, result):
+    print(json.dumps({"jsonrpc": "2.0", "id": mid, "result": result}), flush=True)
+
+def err(mid, message):
+    print(json.dumps({"jsonrpc": "2.0", "id": mid,
+        "error": {"code": -32000, "message": message}}), flush=True)
+
+for line in sys.stdin:
+    line = line.strip()
+    if not line:
+        continue
+    msg = json.loads(line)
+    mid = msg.get("id")
+    method = msg.get("method")
+    params = msg.get("params") or {}
+    if mid is None:
+        continue
+    if method == "initialize":
+        ok(mid, {"protocolVersion": 1,
+                 "agentCapabilities": {"loadSession": True}})
+    elif method == "session/load":
+        ok(mid, {"sessionId": params.get("sessionId")})
+    elif method == "session/new":
+        ok(mid, {"sessionId": "new-native-1"})
+    elif method == "session/prompt":
+        ok(mid, {"stopReason": "end_turn"})
+"#,
+    )
+    .unwrap();
+    let mut profile = advisor_profile(&[]);
+    profile.name = id.into();
+    profile.commands = vec![vec!["python3".into(), script.display().to_string()]];
+    d.agents.write().await.insert(id.into(), profile);
+}
+
+/// Session insérée dans la map avec l'état demandé — pour les
+/// comptages du cap sans spawn réel (les états « asleep »/« dead »
+/// sont préservés par Session::open, contrairement à « idle » que
+/// reconcile_state repasserait en interrupted — non appelé ici de
+/// toute façon hors Daemon::open).
+async fn insert_meta_session(
+    d: &Arc<Daemon>,
+    id: &str,
+    state: &str,
+    spawned_by: Option<&str>,
+) -> Arc<crate::session::Session> {
+    let mut tm = test_meta(id);
+    tm.agent = "fakecap".into();
+    tm.state = state.into();
+    tm.spawned_by = spawned_by.map(str::to_string);
+    let sdir = crate::session::Session::create_dir(&d.root, &tm).unwrap();
+    let s = crate::session::Session::open(sdir, &d.compact, Arc::clone(&d.caps)).unwrap();
+    d.sessions.write().await.insert(id.into(), s.clone());
+    s
+}
+
+/// Attend que la session atteigne l'état voulu (spawn fake ACP ≈
+/// quelques centaines de ms, large marge pour CI chargée).
+async fn wait_session_state(d: &Arc<Daemon>, sid: &str, want: &str) {
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(15);
+    loop {
+        let st = d.get_session(sid).await.unwrap().meta_snapshot().state;
+        if st == want {
+            return;
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "{sid} state={st}, want {want}"
+        );
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    }
+}
+
+fn peer_spawn_args() -> (Option<String>, Option<String>, Option<String>, Option<String>, Option<String>, Option<String>, Option<String>) {
+    (None, None, None, None, None, None, None)
+}
+
+/// #536 : le cap ne compte que les sessions occupées — une fille
+/// morte ne consomme plus de place, et à saturation une fille
+/// endormie est récupérée (passée « dead », journal préservé) au
+/// lieu d'un refus sec.
+#[tokio::test]
+async fn peer_spawn_cap_reclaims_asleep_and_ignores_dead() {
+    let d = daemon_test("a2acap").await;
+    install_fake_acp(&d, "fakecap").await;
+    *d.a2a.write().unwrap() = super::A2aCfg {
+        spawn_max_sessions: 1,
+        ..Default::default()
+    };
+    let _parent = insert_meta_session(&d, "s-parent", "idle", None).await;
+    // Une fille morte ne compte plus dans le cap.
+    let _dead = insert_meta_session(&d, "s-dead", "dead", Some("s-parent")).await;
+    // Une fille endormie occupe une place — mais récupérable.
+    let sleeper = insert_meta_session(&d, "s-sleep", "asleep", Some("s-parent")).await;
+    let (agent, cwd, title, model, mode, prompt, group) = peer_spawn_args();
+    let r = d
+        .h_peer_spawn(
+            "s-parent".into(),
+            agent.or(Some("fakecap".into())),
+            cwd,
+            title,
+            model,
+            mode,
+            prompt,
+            group,
+        )
+        .await
+        .expect("spawn should reclaim the asleep daughter");
+    let sid = r["session"].as_str().unwrap().to_string();
+    // La victime est passée « dead » — pas de rm : son journal et
+    // son contexte natif survivent, un message pair la ressuscite.
+    assert_eq!(sleeper.meta_snapshot().state, "dead");
+    // …et le spawn aboutit réellement (fake ACP → idle).
+    wait_session_state(&d, &sid, "idle").await;
+}
+
+/// #536 : à cap atteint par une session VIVANTE (aucune endormie
+/// récupérable), le refus cite la clé, le fichier, la valeur et la
+/// procédure d'application ; la mort de la fille libère la place.
+#[tokio::test]
+async fn peer_spawn_cap_refusal_is_actionable_and_death_frees_slot() {
+    let d = daemon_test("a2acap2").await;
+    install_fake_acp(&d, "fakecap").await;
+    *d.a2a.write().unwrap() = super::A2aCfg {
+        spawn_max_sessions: 1,
+        ..Default::default()
+    };
+    let _parent = insert_meta_session(&d, "s-parent", "idle", None).await;
+    // Première fille : spawn réel, deviendra vivante.
+    let (agent, cwd, title, model, mode, prompt, group) = peer_spawn_args();
+    let r = d
+        .h_peer_spawn(
+            "s-parent".into(),
+            agent.or(Some("fakecap".into())),
+            cwd,
+            title,
+            model,
+            mode,
+            prompt,
+            group,
+        )
+        .await
+        .unwrap();
+    let sid1 = r["session"].as_str().unwrap().to_string();
+    wait_session_state(&d, &sid1, "idle").await;
+    // Cap atteint par la vivante : aucune endormie récupérable →
+    // refus, message actionnable.
+    let (agent, cwd, title, model, mode, prompt, group) = peer_spawn_args();
+    let e = d
+        .h_peer_spawn(
+            "s-parent".into(),
+            agent.or(Some("fakecap".into())),
+            cwd,
+            title,
+            model,
+            mode,
+            prompt,
+            group,
+        )
+        .await
+        .unwrap_err();
+    let msg = format!("{e:#}");
+    assert!(msg.contains("spawn_max_sessions=1"), "{msg}");
+    assert!(msg.contains("[a2a]"), "{msg}");
+    assert!(msg.contains("config.toml"), "{msg}");
+    // La fille meurt → ne compte plus → le spawn repasse.
+    d.h_kill_session(sid1.clone()).await.unwrap();
+    wait_session_state(&d, &sid1, "dead").await;
+    let (agent, cwd, title, model, mode, prompt, group) = peer_spawn_args();
+    let r = d
+        .h_peer_spawn(
+            "s-parent".into(),
+            agent.or(Some("fakecap".into())),
+            cwd,
+            title,
+            model,
+            mode,
+            prompt,
+            group,
+        )
+        .await
+        .expect("dead daughter frees the slot");
+    wait_session_state(&d, r["session"].as_str().unwrap(), "idle").await;
+}
+
+/// #536 : `spawn_max_sessions = 0` interdit le spawn — le message ne
+/// suggère pas d'« augmenter » mais de porter la valeur > 0.
+#[tokio::test]
+async fn peer_spawn_cap_zero_disables_with_clear_message() {
+    let d = daemon_test("a2acap0").await;
+    install_fake_acp(&d, "fakecap").await;
+    *d.a2a.write().unwrap() = super::A2aCfg {
+        spawn_max_sessions: 0,
+        ..Default::default()
+    };
+    let _parent = insert_meta_session(&d, "s-parent", "idle", None).await;
+    let (agent, cwd, title, model, mode, prompt, group) = peer_spawn_args();
+    let e = d
+        .h_peer_spawn(
+            "s-parent".into(),
+            agent.or(Some("fakecap".into())),
+            cwd,
+            title,
+            model,
+            mode,
+            prompt,
+            group,
+        )
+        .await
+        .unwrap_err();
+    let msg = format!("{e:#}");
+    assert!(msg.contains("spawn_max_sessions = 0"), "{msg}");
+    assert!(msg.contains("config.toml"), "{msg}");
+    assert!(msg.contains("> 0"), "{msg}");
+}
+
+/// #536 : la section `[a2a]` de config.toml est rechargée à chaud par
+/// `reload_agent_profiles` (même estampille que `[agents.*]`) —
+/// section retirée → défauts, table mal typée → config conservée.
+#[tokio::test]
+async fn a2a_section_hot_reloads_with_config_stamp() {
+    let d = daemon_test("a2areload").await;
+    let cfg = d.root.join("config.toml");
+    std::fs::write(
+        &cfg,
+        "[a2a]\nspawn_max_sessions = 7\nspawn_per_min = 3\n",
+    )
+    .unwrap();
+    d.reload_agent_profiles().await;
+    {
+        let a = d.a2a.read().unwrap();
+        assert_eq!(a.spawn_max_sessions, 7);
+        assert_eq!(a.spawn_per_min, 3);
+        assert!(a.enabled);
+    }
+    // Table mal typée → la config chargée est conservée.
+    std::fs::write(&cfg, "a2a = 5\n").unwrap();
+    d.reload_agent_profiles().await;
+    assert_eq!(d.a2a.read().unwrap().spawn_max_sessions, 7);
+    // Section retirée → retour aux défauts (comme au boot).
+    std::fs::write(&cfg, "# plus de section a2a\n").unwrap();
+    d.reload_agent_profiles().await;
+    assert_eq!(
+        d.a2a.read().unwrap().spawn_max_sessions,
+        super::A2aCfg::default().spawn_max_sessions
+    );
+}

@@ -161,6 +161,22 @@ pub fn agent_confs(text: &str) -> Option<HashMap<String, AgentConf>> {
     toml::from_str::<AgentsOnly>(text).ok().map(|c| c.agents)
 }
 
+/// Lit uniquement la table `[a2a]` d'un config.toml — hot-reload
+/// (même estampille mtime+taille que `agent_confs`, voir
+/// `Daemon::reload_agent_profiles`). `None` = TOML invalide ou table
+/// mal typée : l'appelant conserve la config chargée (un config.toml
+/// cassé ne doit pas couper l'a2a à chaud — le parse complet reste
+/// le garde-fou du boot dans main.rs). Section absente → défauts,
+/// comme au boot (`#[serde(default)]` sur `Config::a2a`).
+pub fn a2a_cfg(text: &str) -> Option<A2aCfg> {
+    #[derive(serde::Deserialize)]
+    struct A2aOnly {
+        #[serde(default)]
+        a2a: A2aCfg,
+    }
+    toml::from_str::<A2aOnly>(text).ok().map(|c| c.a2a)
+}
+
 /// `AgentConf` (config.toml) → `AgentProfile` effectif — mapping
 /// unique partagé par le boot (main.rs) et le hot-reload.
 pub fn profile_from_conf(id: &str, c: AgentConf) -> AgentProfile {
@@ -1192,7 +1208,10 @@ impl OrchCfg {
 /// Communication agent↔agent (section [a2a] de config.toml).
 /// Quand activé, chaque session reçoit un serveur MCP "agentcontrol" dans
 /// session/new|load — l'agent peut lister/envoyer/lire les sessions paires.
-#[derive(Debug, Clone, serde::Deserialize)]
+/// Lu au boot ET rechargé à chaud par `reload_agent_profiles` (même
+/// estampille config.toml que `[agents.*]`) — la table vivante est
+/// `Daemon::a2a` (RwLock).
+#[derive(Debug, Clone, PartialEq, serde::Deserialize)]
 pub struct A2aCfg {
     /// Injecte le serveur MCP + l'env AGENTCONTROL_* au spawn (défaut true)
     #[serde(default = "dtrue")]
@@ -1206,11 +1225,12 @@ pub struct A2aCfg {
     /// des tokens par itération. 0 = illimité (comme rate_per_min).
     #[serde(default = "d10")]
     pub spawn_per_min: u32,
-    /// Max sessions agent→agent existantes au total (spawned_by non
-    /// nul, vivantes ou mortes) — borne le fan-out récursif : chaque
-    /// fille étant une créatrice, le seul rate-limit par créatrice
-    /// laisserait l'arbre croître de façon exponentielle.
-    /// 0 = spawn agent→agent interdit.
+    /// Max sessions agent→agent « occupées » au total — comptent les
+    /// filles vivantes (agent joignable, spawn/réveil en vol) et les
+    /// endormies (réveillables : leur place est récupérable par le
+    /// spawn suivant) ; les mortes ne comptent plus (#536). Chaque
+    /// fille étant une créatrice avec son propre budget rate, le cap
+    /// borne le fan-out récursif actif. 0 = spawn agent→agent interdit.
     #[serde(default = "d20")]
     pub spawn_max_sessions: u32,
 }

@@ -122,7 +122,9 @@ pub struct Components {
     /// (`version_argv` pour process/external, `command` pour tool —
     /// absente de la map tant que la sonde n'a rien rapporté).
     versions: RwLock<HashMap<String, String>>,
-    a2a_enabled: bool,
+    /// Section `[a2a]` vivante (partagée avec `Daemon.a2a`) — l'état
+    /// du composant interne `mcp-serve` suit `enabled` à chaud (#536).
+    a2a: Arc<std::sync::RwLock<crate::server::A2aCfg>>,
     /// Surface web du démon (partagé avec `Daemon.web`) — l'état du
     /// composant interne `web-ui` suit la présence du listener.
     web: Arc<RwLock<Option<Value>>>,
@@ -176,7 +178,7 @@ impl Components {
     pub fn open(
         root: &Path,
         bind_tcp: String,
-        a2a_enabled: bool,
+        a2a: Arc<std::sync::RwLock<crate::server::A2aCfg>>,
         web: Arc<RwLock<Option<Value>>>,
         orch: Arc<OrchProbe>,
         rq: Arc<RqProbe>,
@@ -258,7 +260,7 @@ impl Components {
             procs: RwLock::new(HashMap::new()),
             observed: RwLock::new(HashMap::new()),
             versions: RwLock::new(HashMap::new()),
-            a2a_enabled,
+            a2a,
             web,
             down: Arc::new(AtomicBool::new(false)),
             orch,
@@ -336,7 +338,11 @@ impl Components {
     /// état de la phase de l'orchestrateur (running/degraded/stopped).
     async fn internal_active(&self, name: &str) -> bool {
         match name {
-            "mcp-serve" => self.a2a_enabled,
+            "mcp-serve" => self
+                .a2a
+                .read()
+                .map(|c| c.enabled)
+                .unwrap_or(false),
             "web-ui" => self.web.read().await.is_some(),
             _ => true,
         }
