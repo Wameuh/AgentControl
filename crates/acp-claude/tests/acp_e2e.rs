@@ -1344,6 +1344,76 @@ async fn usage_size_survives_subagent_only_modelusage() {
     }
 }
 
+// #538 (revue) : principal sur lane décorée `[…​[1m]` + sous-agent de
+// MÊME base canonique en lane nue — un modelUsage ne contenant que
+// l'entrée nue ne doit pas prouver 200k et régresser le 1M appris.
+// ---------------------------------------------------------------------------
+
+#[tokio::test]
+async fn usage_size_ignores_nude_lane_subagent_when_main_is_decorated() {
+    let asst = |model: &str, input: u64| {
+        json!({"type":"assistant","message":{"role":"assistant","model":model,
+            "content":[{"type":"text","text":"x"}],
+            "usage":{"input_tokens":input,"output_tokens":5,
+                "cache_read_input_tokens":1000,
+                "cache_creation_input_tokens":0}}})
+    };
+    let result = |mu: Value| {
+        json!({"type":"result","subtype":"success","is_error":false,
+            "stop_reason":"end_turn",
+            "usage":{"input_tokens":1,"output_tokens":1},
+            "total_cost_usd":0.0,"modelUsage":mu})
+    };
+    let init_evt = json!({"type":"system","subtype":"init","session_id":"native-1",
+        "permissionMode":"default","model":"claude-opus-9",
+        "betas":["context-1m-2025-08-07"]});
+    // Tour 1 : le principal tourne la lane 1M — sa clé modelUsage est
+    // la forme décorée `claude-opus-9[1m]` (resolvedModel identique).
+    let turn1 = json!([
+        init_evt,
+        asst("claude-opus-9", 1000),
+        result(json!({
+            "claude-opus-9[1m]":{"contextWindow":1000000,
+                "canonicalModel":"claude-opus-9"},
+            "claude-haiku-9":{"contextWindow":200000}}))
+    ]);
+    // Tour 2 : modelUsage SANS l'entrée principale — uniquement un
+    // sous-agent épinglé au même modèle de base hors lane 1M. La clé
+    // nue `claude-opus-9` matcherait stream_model ET canonicalModel :
+    // elle doit être rejetée comme preuve (lane incompatible).
+    let turn2 = json!([
+        asst("claude-opus-9", 2000),
+        result(json!({
+            "claude-opus-9":{"contextWindow":200000,
+                "canonicalModel":"claude-opus-9"}}))
+    ]);
+    let mut scen = init_scenario(json!([turn1, turn2]));
+    scen["init"]["models"] = json!([
+        {"value":"default","displayName":"Default",
+            "resolvedModel":"claude-opus-9[1m]"},
+        {"value":"haiku","displayName":"Haiku",
+            "resolvedModel":"claude-haiku-9"}
+    ]);
+    let (mut c, _d) = start(scen).await;
+    let r = handshake(&mut c).await;
+    let sid = r["sessionId"].as_str().unwrap().to_string();
+
+    send_prompt(&mut c, &sid, "one").await;
+    send_prompt(&mut c, &sid, "two").await;
+
+    let updates: Vec<Value> = c
+        .notes
+        .lock()
+        .unwrap()
+        .iter()
+        .filter_map(|n| update_of(n, "usage_update").cloned())
+        .collect();
+    assert!(!updates.is_empty(), "aucune usage_update");
+    for u in &updates {
+        assert_eq!(u["size"], 1000000, "fenêtre régressée par la lane nue: {u}");
+    }
+}
+
 #[tokio::test]
 async fn usage_size_resets_on_model_switch() {
     // La fenêtre apprise appartient à l'ancien modèle : un

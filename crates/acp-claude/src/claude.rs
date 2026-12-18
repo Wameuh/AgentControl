@@ -1967,15 +1967,19 @@ struct Usage {
 /// courante ; pour chacune, clé exacte puis `canonicalModel` de
 /// l'entrée (les clés peuvent être des alias ou des ids provider).
 ///
-/// La fonction ne rend une fenêtre que sur PREUVE CONSENSUELLE :
-/// toutes les correspondances (clés exactes + canonicalModel) doivent
-/// donner la MÊME contextWindow. Deux issues distinctes = ambiguïté
-/// réelle — typiquement les lanes 200k/1M d'un même modèle
-/// (`claude-opus-5` vs `claude-opus-5[1m]`, canonicalModel commun) où
-/// une clé nue peut désigner l'entrée d'un sous-agent : on retourne
-/// None et le repli dynamique (modèle + tier beta) tient lieu (#538).
+/// La fonction ne rend une fenêtre que sur PREUVE CONSENSUELLE et
+/// LANE-COMPATIBLE : toutes les correspondances admissibles (clé
+/// exacte + canonicalModel) doivent donner la MÊME contextWindow,
+/// et une entrée n'est admissible que si sa clé porte la même
+/// décoration `[…]` que le `resolvedModel` du modèle principal.
+/// Deux issues distinctes = ambiguïté réelle ; une clé nue ou d'une
+/// autre lane peut désigner un sous-agent épinglé au même modèle de
+/// base (`claude-opus-5` 200k pendant que le principal tourne
+/// `claude-opus-5[1m]` 1M) — ni l'une ni l'autre ne doivent écrire
+/// `usage_size` : on retourne None et le repli dynamique (modèle +
+/// tier beta) tient lieu (#538).
 fn main_model_context_window(shared: &Shared, mu: &serde_json::Map<String, Value>) -> Option<u64> {
-    let candidates: Vec<String> = {
+    let (candidates, main_deco) = {
         let i = shared.info.lock().unwrap();
         let resolved = i
             .models
@@ -1983,21 +1987,36 @@ fn main_model_context_window(shared: &Shared, mu: &serde_json::Map<String, Value
             .find(|m| m.value == i.model)
             .map(|m| m.resolved.clone())
             .unwrap_or_default();
-        [resolved, i.stream_model.clone(), i.model.clone()]
+        // Lane attendue du principal : la décoration de sa forme la
+        // plus spécifique (résolu, possiblement `modele[1m]`).
+        let main_deco = resolved
+            .find('[')
+            .map(|p| resolved[p..].to_string())
+            .unwrap_or_default();
+        let cands: Vec<String> = [resolved, i.stream_model.clone(), i.model.clone()]
             .into_iter()
             .filter(|c| !c.is_empty())
-            .collect()
+            .collect();
+        (cands, main_deco)
     };
+    // `deco("")` = pas de décoration ; `deco("claude-opus-5[1m]")` =
+    // "[1m]". Une entrée n'est admissible que si sa clé est sur la
+    // même lane que le principal.
+    fn deco_of(s: &str) -> &str {
+        s.find('[').map(|p| &s[p..]).unwrap_or("")
+    }
     let cw_of = |m: &Value| m.get("contextWindow").and_then(Value::as_u64);
     let mut proofs = std::collections::BTreeSet::new();
     for cand in &candidates {
-        if let Some(cw) = mu.get(cand.as_str()).and_then(cw_of) {
-            proofs.insert(cw);
+        if deco_of(cand) == main_deco {
+            if let Some(cw) = mu.get(cand.as_str()).and_then(cw_of) {
+                proofs.insert(cw);
+            }
         }
-    }
-    for cand in &candidates {
-        for m in mu.values() {
-            if m.get("canonicalModel").and_then(Value::as_str) == Some(cand.as_str()) {
+        for (key, m) in mu {
+            if deco_of(key) == main_deco
+                && m.get("canonicalModel").and_then(Value::as_str) == Some(cand.as_str())
+            {
                 if let Some(cw) = cw_of(m) {
                     proofs.insert(cw);
                 }
