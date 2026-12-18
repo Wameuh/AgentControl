@@ -409,25 +409,27 @@ impl Daemon {
         if !bin.to_lowercase().contains("devin") {
             anyhow::bail!("fork not supported for agent '{}'", meta.agent);
         }
-        // UNE section critique pour toutes les places de l'opération,
-        // en préflight AVANT tout kill/appel TUI : cap a2a si la source
-        // est une fille (le fork clone `spawned_by` — et la restauration
-        // de la source est neutre, sa place était déjà comptée) puis
-        // place par profil. Le guard est tenu jusqu'à la fin de la
-        // fonction : slot_lock n'est JAMAIS réacquis ici (mutex non
-        // réentrant — deadlock), et la fille forkée est marquée
-        // spawning par spawn_fresh avant le lâcher.
-        let _slot = {
-            let g = self.slot_lock.lock().await;
-            if meta.spawned_by.is_some() {
-                self.ensure_a2a_spawn_slot().await?;
-            }
-            self.ensure_agent_slot_locked(&meta.agent).await?;
-            g
-        };
+        // UNE admission TOUT-OU-RIEN pour toutes les places de
+        // l'opération, en préflight AVANT tout kill/appel TUI : cap
+        // a2a si la source est une fille (le fork clone `spawned_by`
+        // — la restauration de la source est neutre, sa place était
+        // déjà comptée) + place par profil. Le guard est tenu
+        // jusqu'à spawn_fresh (qui marque la fille spawning
+        // synchrone) puis libéré AVANT tout reapply catalogue :
+        // reapply → apply_catalogue_model → respawn →
+        // ensure_respawn_slots réacquerrait slot_lock — mutex non
+        // réentrant, deadlock (#536 review).
+        let slot_guard = self
+            .admit_spawn_slots(&meta.agent, meta.spawned_by.is_some())
+            .await?;
         // Le TUI refuse d'ouvrir une session native verrouillée :
         // l'agent acp la tient → kill, puis respawn après le fork.
         let was_alive = s.is_alive();
+        // Reapply catalogue différé : la source restaurée peut
+        // changer de sid natif (session/load → session/new) — le
+        // réappliqué se fait après libération du guard (voir plus
+        // bas / branche d'échec).
+        let mut reapply_src = false;
         if was_alive {
             s.emit(EventKind::sys(
                 "fork_releasing",
@@ -450,8 +452,8 @@ impl Daemon {
                     format!("fork failed: {e:#}"),
                 ));
                 // Restaure la source si on l'avait tuée — places
-                // déjà réservées en préflight (guard `_slot` tenu) :
-                // mark_spawning la recompte avant le lâcher final.
+                // déjà réservées en préflight (guard `slot_guard`
+                // tenu) : mark_spawning la recompte avant le lâcher.
                 if was_alive {
                     s.mark_spawning();
                     let (cmd, envs) = spawn_args(&profile, &meta);
@@ -472,6 +474,12 @@ impl Daemon {
                         .await,
                         Ok(true)
                     ) {
+                        // Guard libéré avant le reapply : il peut
+                        // respawn et réacquerait slot_lock (mort
+                        // certaine — mutex non réentrant). La branche
+                        // retourne juste après, rien d'autre n'en a
+                        // besoin.
+                        drop(slot_guard);
                         self.reapply_catalogue_if_new_sid(&s).await;
                     }
                 }
@@ -486,8 +494,8 @@ impl Daemon {
         // Ré-ouvre la source si elle vivait. Le lock natif peut
         // traîner le temps que le TUI meure → retry sur le cas
         // "already open in another process". Places déjà réservées
-        // en préflight (guard `_slot` tenu) — même admission que la
-        // restauration d'échec ci-dessus.
+        // en préflight (guard `slot_guard` tenu) — même admission que
+        // la restauration d'échec ci-dessus.
         if was_alive {
             s.mark_spawning();
             let (cmd, envs) = spawn_args(&profile, &meta);
@@ -509,7 +517,9 @@ impl Daemon {
                     .await
                 {
                     Ok(true) => {
-                        self.reapply_catalogue_if_new_sid(&s).await;
+                        // Reapply différé : après libération du
+                        // guard (respawn interne → slot_lock).
+                        reapply_src = true;
                         break;
                     }
                     Ok(false) => break,
@@ -572,6 +582,14 @@ impl Daemon {
             meta2.model.clone(),
             FreshDeliver::None,
         );
+        // La fille forkée est marquée spawning (comptée) — le guard
+        // peut tomber. Le reapply catalogue de la source, lui, peut
+        // passer par respawn → ensure_respawn_slots → slot_lock :
+        // il DOIT s'exécuter guard libéré (mutex non réentrant).
+        drop(slot_guard);
+        if reapply_src {
+            self.reapply_catalogue_if_new_sid(&s).await;
+        }
         info!("session forked: {sid2} (source={session}) — spawning in background");
         Ok(json!({ "session": sid2 }))
     }

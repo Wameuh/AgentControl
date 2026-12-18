@@ -3310,6 +3310,78 @@ async fn peer_spawn_cap_excludes_acwait_waiter_from_victims() {
     let _ = std::fs::remove_file(base.with_extension("pid"));
 }
 
+/// #536 (review) : l'admission est TOUT-OU-RIEN — un peer_spawn
+/// refusé APRÈS le plan a2a (place profil saturée, cwd invalide)
+/// ne doit pas avoir tué la fille endormie récupérable : phase plan
+/// sans mutation, commit seulement si tout passe.
+#[tokio::test]
+async fn peer_spawn_refused_keeps_asleep_victim() {
+    let d = daemon_test("a2aatomic").await;
+    install_fake_acp(&d, "fakecap").await;
+    *d.a2a.write().unwrap() = super::A2aCfg {
+        spawn_max_sessions: 1,
+        ..Default::default()
+    };
+    // Place profil saturée et NON récupérable : max_instances=1,
+    // une session fakecap « spawning » (vivante, pas idle) occupe
+    // la place — aucune inactive à endormir → refus à coup sûr.
+    d.agents
+        .write()
+        .await
+        .get_mut("fakecap")
+        .unwrap()
+        .max_instances = 1;
+    let _parent = insert_meta_session(&d, "s-parent", "idle", None).await;
+    let victim = insert_meta_session(&d, "s-victim", "asleep", Some("s-parent")).await;
+    let blocker = insert_meta_session(&d, "s-blocker", "idle", None).await;
+    blocker.mark_spawning();
+    // Cap a2a atteint par la victime récupérable, mais place profil
+    // refusée → AUCUN commit : la fille reste endormie.
+    let (agent, cwd, title, model, mode, prompt, group) = peer_spawn_args();
+    let e = d
+        .h_peer_spawn(
+            "s-parent".into(),
+            agent.or(Some("fakecap".into())),
+            cwd,
+            title,
+            model,
+            mode,
+            prompt,
+            group,
+        )
+        .await
+        .unwrap_err();
+    assert!(format!("{e:#}").contains("instance limit"), "{e:#}");
+    assert_eq!(victim.meta_snapshot().state, "asleep");
+
+    // Variante cwd : place profil redevenue disponible, mais un cwd
+    // inexistant doit être refusé AVANT l'admission — la victime
+    // endormie n'est toujours pas touchée.
+    d.agents
+        .write()
+        .await
+        .get_mut("fakecap")
+        .unwrap()
+        .max_instances = 0;
+    blocker.mark_dead();
+    let (agent, _cwd, title, model, mode, prompt, group) = peer_spawn_args();
+    let e = d
+        .h_peer_spawn(
+            "s-parent".into(),
+            agent.or(Some("fakecap".into())),
+            Some("/nonexistent-dir-536".into()),
+            title,
+            model,
+            mode,
+            prompt,
+            group,
+        )
+        .await
+        .unwrap_err();
+    assert!(format!("{e:#}").contains("nonexistent-dir-536"), "{e:#}");
+    assert_eq!(victim.meta_snapshot().state, "asleep");
+}
+
 /// #536 : `spawn_max_sessions = 0` interdit le spawn — le message ne
 /// suggère pas d'« augmenter » mais de porter la valeur > 0.
 #[tokio::test]

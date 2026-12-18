@@ -1009,11 +1009,26 @@ impl Daemon {
     /// section critique (h_peer_spawn : cap a2a puis place d'instance)
     /// sans se bloquer sur le verrou déjà acquis.
     async fn ensure_agent_slot_locked(&self, agent: &str) -> Result<()> {
+        for s in self.agent_slot_sleep_plan(agent).await? {
+            info!("{agent} cap: put to sleep {}", s.meta_snapshot().id);
+            s.sleep().await;
+        }
+        Ok(())
+    }
+
+    /// Phase PLAN de la place d'instance — `slot_lock` TENU,
+    /// AUCUNE mutation : renvoie les sessions à endormir pour faire
+    /// place (LRU, voir `ensure_agent_slot`), ou vide si aucune
+    /// récupération n'est nécessaire. Refuse si le plafond est
+    /// atteint sans assez d'inactives — avant toute mutation, pour
+    /// que l'admission multi-caps (`admit_spawn_slots`) reste
+    /// tout-ou-rien (#536 review).
+    async fn agent_slot_sleep_plan(&self, agent: &str) -> Result<Vec<Arc<Session>>> {
         let Some(max) = self.agents.read().await.get(agent).map(|p| p.max_instances) else {
-            return Ok(());
+            return Ok(Vec::new());
         };
         if max == 0 {
-            return Ok(());
+            return Ok(Vec::new());
         }
         let live: Vec<Arc<Session>> = self
             .sessions
@@ -1025,7 +1040,7 @@ impl Daemon {
             .collect();
         let excess = (live.len() + 1).saturating_sub(max as usize);
         if excess == 0 {
-            return Ok(());
+            return Ok(Vec::new());
         }
         let mut idle: Vec<Arc<Session>> = live
             .iter()
@@ -1053,24 +1068,56 @@ impl Daemon {
             "instance limit reached for « {agent} » ({}/{max}) — no inactive session to put to sleep",
             live.len()
         );
-        for s in idle.into_iter().take(excess) {
-            info!("{agent} cap ({max}): put to sleep {}", s.meta_snapshot().id);
+        Ok(idle.into_iter().take(excess).collect())
+    }
+
+    /// Admission TOUT-OU-RIEN des places d'un (re)spawn — `slot_lock`
+    /// unique, phase PLAN sans mutation pour CHAQUE cap puis phase
+    /// COMMIT : un refus (cap a2a saturé sans victime, ou place
+    /// d'instance introuvable) ne touche aucune session. Avant, la
+    /// récupération a2a marquait des filles « dead » puis la place
+    /// profil pouvait encore refuser : spawn rejeté avec effet de
+    /// bord destructeur (#536 review). `a2a` = la session à créer ou
+    /// ressusciter comptera-t-elle dans `spawn_max_sessions` ?
+    ///
+    /// Le verrou rendu se garde jusqu'à `mark_spawning` (ou
+    /// équivalent) — la session doit être comptée avant le lâcher,
+    /// sinon un spawn concurrent voit la place libre deux fois.
+    pub(super) async fn admit_spawn_slots(
+        &self,
+        agent: &str,
+        a2a: bool,
+    ) -> Result<tokio::sync::MutexGuard<'_, ()>> {
+        let guard = self.slot_lock.lock().await;
+        // Plans D'ABORD (aucune mutation), commits ENSUITE : le cap
+        // a2a engage des mark_dead, la place profil des sleep — les
+        // deux doivent être validés avant le moindre effet de bord.
+        let (a2a_max, a2a_victims) = if a2a {
+            self.a2a_spawn_plan().await?
+        } else {
+            (0, Vec::new())
+        };
+        let sleep_victims = self.agent_slot_sleep_plan(agent).await?;
+        if a2a {
+            self.a2a_commit_reclaim(a2a_max, a2a_victims).await?;
+        }
+        for s in sleep_victims {
+            info!("{agent} cap: put to sleep {}", s.meta_snapshot().id);
             s.sleep().await;
         }
-        Ok(())
+        Ok(guard)
     }
 
     /// Réservations de place pour le (re)spawn d'une session
     /// EXISTANTE — LE point unique d'admission a2a hors création
-    /// (`h_peer_spawn` fait son admission avant l'insert) : slot_lock
-    /// unique pour cap `spawn_max_sessions` PUIS place par profil,
-    /// atomiques. La fille `spawned_by` déjà comptée (endormie qui se
-    /// réveille, spawn en vol) et les sessions utilisateur ne paient
-    /// que la place profil ; une fille NON comptée (morte,
-    /// interrompue, backend perdu) doit reprendre une place du cap —
-    /// sinon la récupération « dead » serait contournable par tout
-    /// respawn (#536 review). Couvre respawn, /clear, reprise
-    /// post-crash et la restauration de source d'un fork.
+    /// (`h_peer_spawn` et le fork font leur admission avant
+    /// l'insert) : délègue à `admit_spawn_slots`, tout-ou-rien.
+    /// La fille `spawned_by` déjà comptée (endormie qui se réveille,
+    /// spawn en vol) et les sessions utilisateur ne paient que la
+    /// place profil ; une fille NON comptée (morte, interrompue,
+    /// backend perdu) doit reprendre une place du cap — sinon la
+    /// récupération « dead » serait contournable par tout respawn
+    /// (#536 review). Couvre respawn, /clear, reprise post-crash.
     ///
     /// Le verrou rendu se garde jusqu'à `mark_spawning` (ou
     /// équivalent) — la session doit être comptée avant le lâcher,
@@ -1079,13 +1126,9 @@ impl Daemon {
         &self,
         s: &Session,
     ) -> Result<tokio::sync::MutexGuard<'_, ()>> {
-        let guard = self.slot_lock.lock().await;
         let meta = s.meta_snapshot();
-        if meta.spawned_by.is_some() && !peers::a2a_counts(s) {
-            self.ensure_a2a_spawn_slot().await?;
-        }
-        self.ensure_agent_slot_locked(&meta.agent).await?;
-        Ok(guard)
+        let a2a = meta.spawned_by.is_some() && !peers::a2a_counts(s);
+        self.admit_spawn_slots(&meta.agent, a2a).await
     }
 
     // -----------------------------------------------------------------------

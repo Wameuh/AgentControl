@@ -120,38 +120,13 @@ impl Daemon {
         prompt: Option<String>,
         group: Option<String>,
     ) -> Result<Value> {
-        if !self.a2a.read().unwrap().enabled {
-            anyhow::bail!("a2a disabled (config [a2a] enabled)");
-        }
         let creator = self.get_session(&from).await?;
         let cm = creator.meta_snapshot();
         self.spawn_rate_check(&from)?;
         let agent_id = agent.unwrap_or_else(|| cm.agent.clone());
-        // agent_profile AVANT les réservations de place : le
-        // hot-reload doit voir le profil (et son max_instances) avant
-        // que la réservation ne tranche sur un id inconnu — et la
-        // section [a2a] est rechargée au passage (même estampille
-        // config.toml), donc le cap lu ci-dessous est frais.
-        let profile = self
-            .agent_profile(&agent_id)
-            .await
-            .with_context(|| format!("unknown agent: {agent_id}"))?;
-        // Cap a2a et place d'instance sous LE MÊME slot_lock : deux
-        // peer_spawn concurrents ne passent plus le décompte ensemble,
-        // et la récupération d'une fille endormie est atomique
-        // vis-à-vis des autres réservations de place.
-        let _slot = self.slot_lock.lock().await;
-        // Cap global de sessions agent→agent : chaque fille est une
-        // créatrice avec son propre budget rate — sans borne absolue
-        // un arbre de délégation croît de façon exponentielle.
-        // Vérifié AVANT ensure_agent_slot : un refus ne doit pas
-        // endormir des sessions du profil pour rien.
-        self.ensure_a2a_spawn_slot().await?;
-        self.ensure_agent_slot_locked(&agent_id).await?;
-        // Modèle/mode hérités seulement si même agent : leur
-        // vocabulaire est propre à chaque CLI ("bypass" devin ne
-        // veut rien dire pour claude).
-        let same_agent = agent_id == cm.agent;
+        // cwd validé AVANT toute réservation de place : un refus
+        // (dir inexistant) ne doit pas avoir d'effet de bord — la
+        // récupération a2a tue des sessions (#536 review).
         // cwd hérité de la créatrice : déjà résolu — l'expansion
         // ne porte que sur le paramètre explicite (`~/…` admis) —
         // mais l'existence se revérifie (dir supprimé depuis, ou
@@ -166,6 +141,32 @@ impl Daemon {
                 c
             }
         };
+        // agent_profile AVANT les réservations de place : le
+        // hot-reload doit voir le profil (et son max_instances) avant
+        // que la réservation ne tranche sur un id inconnu — et la
+        // section [a2a] est rechargée au passage (même estampille
+        // config.toml), donc le cap lu ci-dessous est frais.
+        let profile = self
+            .agent_profile(&agent_id)
+            .await
+            .with_context(|| format!("unknown agent: {agent_id}"))?;
+        // `enabled` APRÈS le rechargement ci-dessus : un passage à
+        // `enabled = false` est effectif dès le prochain spawn, comme
+        // le documente la config — pas un spawn plus tard.
+        if !self.a2a.read().unwrap().enabled {
+            anyhow::bail!("a2a disabled (config [a2a] enabled)");
+        }
+        // Admission TOUT-OU-RIEN sous LE MÊME slot_lock : cap a2a
+        // (plan sans mutation puis commit) PUIS place d'instance —
+        // un refus n'importe laquelle des deux phases ne touche
+        // aucune session. Deux peer_spawn concurrents ne passent plus
+        // le décompte ensemble, et la récupération d'une fille
+        // endormie est atomique vis-à-vis des autres réservations.
+        let _slot = self.admit_spawn_slots(&agent_id, true).await?;
+        // Modèle/mode hérités seulement si même agent : leur
+        // vocabulaire est propre à chaque CLI ("bypass" devin ne
+        // veut rien dire pour claude).
+        let same_agent = agent_id == cm.agent;
         let prompt = prompt.filter(|p| !p.trim().is_empty());
         let title = title
             .filter(|t| !t.trim().is_empty())
@@ -388,9 +389,19 @@ impl Daemon {
     /// de rm : journal et contexte natif survivent). Refus seulement
     /// s'il ne reste aucune endormie récupérable — message actionnable
     /// (clé, fichier, valeur, application à chaud).
-    /// `pub(super)` : appelée aussi par `sessions::respawn` — une
-    /// fille a2a morte qui ressuscite reprend une place du cap.
-    pub(super) async fn ensure_a2a_spawn_slot(&self) -> Result<()> {
+    ///
+    /// Phase PLAN du cap a2a — `slot_lock` TENU par l'appelant,
+    /// AUCUNE mutation : renvoie `(max, victimes à retirer)` — les
+    /// endormies a2a récupérables, filtrées (waiters ac-wait exclus,
+    /// waking/spawning/queued/override exclus), triées LRU et bornées
+    /// au besoin. Refus (erreur actionnable clé/fichier/valeur/procédure)
+    /// si le cap est saturé sans assez de victimes. La phase COMMIT
+    /// (`a2a_commit_reclaim`) ne s'exécute qu'une fois TOUTES les
+    /// admissions du spawn validées — un peer_spawn refusé sur la
+    /// place profil ou le cwd ne doit pas tuer de fille endormie
+    /// (#536 review).
+    /// `pub(super)` : utilisée aussi par `sessions` (fork, respawn).
+    pub(super) async fn a2a_spawn_plan(&self) -> Result<(u32, Vec<Arc<Session>>)> {
         let max = self.a2a.read().unwrap().spawn_max_sessions;
         if max == 0 {
             anyhow::bail!(
@@ -403,7 +414,7 @@ impl Daemon {
         }
         let (counted, victims) = self.a2a_cap_state().await;
         if counted < max as usize {
-            return Ok(());
+            return Ok((max, Vec::new()));
         }
         // Filtrage des candidates : exclusions puis LRU. Les sessions
         // sous waiter ac-wait vivant sont EXCLUES — pas seulement
@@ -427,12 +438,22 @@ impl Daemon {
         if victims.len() < need {
             anyhow::bail!("{}", self.a2a_cap_error(counted, max));
         }
-        for s in victims.into_iter().take(need) {
+        Ok((max, victims.into_iter().take(need).collect()))
+    }
+
+    /// Phase COMMIT du plan a2a — `slot_lock` TENU : retire les
+    /// victimes planifiées (re-vérif par session : un réveil a pu la
+    /// reprendre entre le tri et ici) puis re-dépouille — le cap reste
+    /// une borne dure, pas une approximation.
+    pub(super) async fn a2a_commit_reclaim(
+        &self,
+        max: u32,
+        victims: Vec<Arc<Session>>,
+    ) -> Result<()> {
+        for s in victims {
             let id = s.meta_snapshot().id;
-            // Re-vérif juste avant : un réveil a pu la reprendre entre
-            // le tri et ici — ne pas tuer une session redevenue active,
-            // et ne pas journaliser une récupération qui n'a pas eu
-            // lieu (l'event suit le mark_dead, pas l'inverse).
+            // L'event suit le mark_dead, pas l'inverse : ne pas
+            // journaliser une récupération qui n'a pas eu lieu.
             if s.meta_snapshot().state == "asleep" && !s.is_waking() && !s.is_spawning() {
                 info!("a2a cap ({max}): retire asleep session {id} to free a spawn slot");
                 s.emit(EventKind::sys(
@@ -445,12 +466,21 @@ impl Daemon {
             }
         }
         // Une endormie a pu se réveiller pendant la récupération :
-        // re-dépouiller avant de laisser passer — le cap reste une
-        // borne dure, pas une approximation.
-        if self.a2a_counted().await >= max as usize {
+        // re-dépouiller avant de laisser passer.
+        let counted = self.a2a_counted().await;
+        if counted >= max as usize {
             anyhow::bail!("{}", self.a2a_cap_error(counted, max));
         }
         Ok(())
+    }
+
+    /// Admission cap a2a seule (plan + commit immédiat) — pour les
+    /// chemins qui ne réservent QUE le cap a2a (watchdog respawn) :
+    /// l'atomicité multi-caps n'y est pas en jeu.
+    /// `pub(super)` : appelée aussi par `sessions::watchdog_respawn`.
+    pub(super) async fn ensure_a2a_spawn_slot(&self) -> Result<()> {
+        let (max, victims) = self.a2a_spawn_plan().await?;
+        self.a2a_commit_reclaim(max, victims).await
     }
 
     /// Nombre de filles agent→agent comptées par le cap
