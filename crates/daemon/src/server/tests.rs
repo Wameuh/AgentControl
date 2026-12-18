@@ -2899,18 +2899,10 @@ async fn session_notice_emits_sysline() {
 
 // --- Cap a2a `spawn_max_sessions` (#536) --------------------------------
 
-/// Profil agent factice ACP minimal — même fixture JSON-RPC que
-/// `resume_session_error_restart` : initialize → loadSession annoncé,
-/// session/new → « new-native-1 », session/load → écho, prompt →
-/// end_turn. `max_instances` reste 0 (illimité, via advisor_profile)
-/// pour ne pas mélanger avec le cap de place par agent.
-async fn install_fake_acp(d: &Arc<Daemon>, id: &str) {
-    let dir = d.root.join("fakebin");
-    std::fs::create_dir_all(&dir).unwrap();
-    let script = dir.join(format!("{id}.py"));
-    std::fs::write(
-        &script,
-        r#"import sys, json
+/// Fixture JSON-RPC de l'agent ACP factice — initialize →
+/// loadSession annoncé, session/new → « new-native-1 »,
+/// session/load → écho, prompt → end_turn.
+const FAKE_ACP_PY: &str = r#"import sys, json
 
 def ok(mid, result):
     print(json.dumps({"jsonrpc": "2.0", "id": mid, "result": result}), flush=True)
@@ -2938,13 +2930,48 @@ for line in sys.stdin:
         ok(mid, {"sessionId": "new-native-1"})
     elif method == "session/prompt":
         ok(mid, {"stopReason": "end_turn"})
-"#,
-    )
-    .unwrap();
+"#;
+
+/// Profil agent factice ACP minimal — même fixture JSON-RPC que
+/// `resume_session_error_restart` : initialize → loadSession annoncé,
+/// session/new → « new-native-1 », session/load → écho, prompt →
+/// end_turn. `max_instances` reste 0 (illimité, via advisor_profile)
+/// pour ne pas mélanger avec le cap de place par agent.
+async fn install_fake_acp(d: &Arc<Daemon>, id: &str) {
+    let dir = d.root.join("fakebin");
+    std::fs::create_dir_all(&dir).unwrap();
+    let script = dir.join(format!("{id}.py"));
+    std::fs::write(&script, FAKE_ACP_PY).unwrap();
     let mut profile = advisor_profile(&[]);
     profile.name = id.into();
     profile.commands = vec![vec!["python3".into(), script.display().to_string()]];
     d.agents.write().await.insert(id.into(), profile);
+}
+
+/// Variante « devin » spawnable : `h_fork_session` exige "devin"
+/// dans le binaire ET un spawn réel passe par le même wrapper
+/// exécutable (shell → python3 fixture ACP). `max_instances`
+/// configurable pour tester la place profil.
+async fn install_fake_devin_acp(d: &Arc<Daemon>, max_instances: u32) {
+    let dir = d.root.join("fakebin");
+    std::fs::create_dir_all(&dir).unwrap();
+    let acp = dir.join("devin-acp.py");
+    std::fs::write(&acp, FAKE_ACP_PY).unwrap();
+    let wrap = dir.join("devin-fake");
+    std::fs::write(
+        &wrap,
+        format!("#!/bin/sh\nexec python3 {} \"$@\"\n", acp.display()),
+    )
+    .unwrap();
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&wrap, std::fs::Permissions::from_mode(0o755)).unwrap();
+    }
+    let mut profile = advisor_profile(&[]);
+    profile.name = "devin-fake".into();
+    profile.commands = vec![vec![wrap.display().to_string()]];
+    profile.max_instances = max_instances;
+    d.agents.write().await.insert("devin-fake".into(), profile);
 }
 
 /// Session insérée dans la map avec l'état demandé — pour les
@@ -3717,4 +3744,47 @@ async fn peer_spawn_cap_fork_asleep_source_sacrifices_other_victim() {
     assert!(!format!("{e:#}").contains("spawn_max_sessions"), "{e:#}");
     assert_eq!(src.meta_snapshot().state, "asleep", "source préservée");
     assert_eq!(victim.meta_snapshot().state, "dead", "victime récupérée");
+}
+
+/// #536 (review) : le fork ne doit pas sacrifier sa source non plus
+/// sur la place PROFIL — `max_instances = 1`, source idle seule du
+/// profil : l'ancienne sélection l'endormait pour libérer la place,
+/// puis la restaurait après le TUI → source + fille vivaient à 2
+/// instances pour un plafond de 1. Désormais la source est exclue
+/// des victims : le fork est refusé proprement, la source reste
+/// « idle » (ni endormie ni tuée).
+#[tokio::test]
+async fn peer_spawn_cap_fork_at_max_instances_refuses_and_preserves_source() {
+    let d = daemon_test("a2aforkmi").await;
+    install_fake_devin_acp(&d, 1).await;
+    *d.a2a.write().unwrap() = super::A2aCfg {
+        spawn_max_sessions: 20,
+        ..Default::default()
+    };
+    let _parent = insert_meta_session(&d, "s-parent", "idle", None).await;
+    // Source : fille a2a vivante, SEULE instance du profil (max=1).
+    let (agent, cwd, title, model, mode, prompt, group) = peer_spawn_args();
+    let r = d
+        .h_peer_spawn(
+            "s-parent".into(),
+            agent.or(Some("devin-fake".into())),
+            cwd,
+            title,
+            model,
+            mode,
+            prompt,
+            group,
+        )
+        .await
+        .unwrap();
+    let src = r["session"].as_str().unwrap().to_string();
+    wait_session_state(&d, &src, "idle").await;
+    // Fork refusé : pas de victime hors source → « instance limit »,
+    // avant tout kill/TUI — la source reste idle.
+    let e = d.h_fork_session(src.clone()).await.unwrap_err();
+    assert!(format!("{e:#}").contains("instance limit"), "{e:#}");
+    assert_eq!(
+        d.get_session(&src).await.unwrap().meta_snapshot().state,
+        "idle"
+    );
 }

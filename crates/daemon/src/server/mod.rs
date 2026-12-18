@@ -1025,7 +1025,7 @@ impl Daemon {
     /// section critique (h_peer_spawn : cap a2a puis place d'instance)
     /// sans se bloquer sur le verrou déjà acquis.
     async fn ensure_agent_slot_locked(&self, agent: &str) -> Result<()> {
-        for s in self.agent_slot_sleep_plan(agent).await? {
+        for s in self.agent_slot_sleep_plan(agent, None).await? {
             info!("{agent} cap: put to sleep {}", s.meta_snapshot().id);
             s.sleep().await;
         }
@@ -1039,7 +1039,16 @@ impl Daemon {
     /// atteint sans assez d'inactives — avant toute mutation, pour
     /// que l'admission multi-caps (`admit_spawn_slots`) reste
     /// tout-ou-rien (#536 review).
-    async fn agent_slot_sleep_plan(&self, agent: &str) -> Result<Vec<Arc<Session>>> {
+    /// `exclude` : sid exclu des victims (endormies) mais toujours
+    /// compté dans `live` — le fork d'une session idle ne doit pas
+    /// endormir sa propre source pour lui voler sa place, sinon la
+    /// restauration post-TUI la fait cohabiter avec la fille au-delà
+    /// de `max_instances` (#536 review).
+    async fn agent_slot_sleep_plan(
+        &self,
+        agent: &str,
+        exclude: Option<&str>,
+    ) -> Result<Vec<Arc<Session>>> {
         // Profil absent (retiré par hot-reload pendant que la session
         // vivait) : refus ICI, avant tout plan/commit — sinon le cap
         // a2a pourrait être commité (fille endormie tuée) pour un
@@ -1067,10 +1076,12 @@ impl Daemon {
         let mut idle: Vec<Arc<Session>> = live
             .iter()
             .filter(|s| {
-                s.meta_snapshot().state == "idle"
+                let m = s.meta_snapshot();
+                m.state == "idle"
                     && !s.has_queued()
                     && !s.is_spawning()
                     && !s.is_waking()
+                    && Some(m.id.as_str()) != exclude
             })
             .cloned()
             .collect();
@@ -1108,15 +1119,17 @@ impl Daemon {
     /// la voit libre — et un appel externe long (fork TUI) ne doit
     /// JAMAIS se faire sous ce mutex, qui bloque toutes les
     /// admissions du démon (#536 review).
-    /// `a2a_exclude` : sid exclu des victims a2a — le fork d'une
-    /// session endormie ne doit jamais la choisir elle-même
-    /// (#536 review). Inutilisé pour `SlotNeed::Respawn` (une
-    /// session non comptée n'est jamais candidate endormie).
+    /// `exclude` : sid exclu des victims de récupération (cap a2a
+    /// ET place profil) — le fork d'une session endormie/idle ne
+    /// doit jamais la choisir elle-même : le fork doit être refusé
+    /// proprement plutôt que sacrifier sa source (#536 review).
+    /// Inutilisé pour `SlotNeed::Respawn` (une session non comptée
+    /// n'est jamais candidate endormie).
     pub(super) async fn admit_spawn_slots(
         &self,
         agent: &str,
         need: SlotNeed<'_>,
-        a2a_exclude: Option<&str>,
+        exclude: Option<&str>,
     ) -> Result<tokio::sync::MutexGuard<'_, ()>> {
         let guard = self.slot_lock.lock().await;
         // Décisions SOUS le verrou — jamais avant.
@@ -1134,12 +1147,12 @@ impl Daemon {
         // a2a engage des mark_dead, la place profil des sleep — les
         // deux doivent être validés avant le moindre effet de bord.
         let (a2a_max, a2a_victims) = if a2a_req {
-            self.a2a_spawn_plan(a2a_exclude).await?
+            self.a2a_spawn_plan(exclude).await?
         } else {
             (0, Vec::new())
         };
         let sleep_victims = if agent_req {
-            self.agent_slot_sleep_plan(agent).await?
+            self.agent_slot_sleep_plan(agent, exclude).await?
         } else {
             Vec::new()
         };

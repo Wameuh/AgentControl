@@ -625,6 +625,11 @@ impl Daemon {
                 anyhow::bail!("fresh and native_id are mutually exclusive");
             }
             s.force_new_context();
+            // Place réservée AVANT le kill : sans guard, la session
+            // sortirait du décompte entre kill_for_respawn et le
+            // mark_spawning du respawn — un spawn concurrent
+            // prendrait sa place a2a/profil (#536 review).
+            let slot = self.ensure_respawn_slots(&s).await?;
             // Avorte un spawn/session/load en vol : le kill
             // invalide la génération — l'essai courant se solde
             // « supplanté » et libère le spawn_lock.
@@ -638,7 +643,7 @@ impl Daemon {
                 "native context dropped — session restarted on a fresh context",
             ));
             // respawn gère la transition asleep → starting → idle.
-            self.respawn(&s, true).await?;
+            self.respawn_with_slot(&s, true, slot).await?;
             info!("session resumed (fresh context): {session}");
             return Ok(json!({"session": session, "fresh": true}));
         }
@@ -655,8 +660,11 @@ impl Daemon {
         // succès du spawn solde l'erreur (take_error_hold +
         // clear_last_error + idle dans spawn_agent).
         if native_id.is_none() && s.meta_snapshot().state == "error" {
+            // Même continuité de place que resume --fresh : guard
+            // avant le kill, tenu jusqu'au mark_spawning (#536).
+            let slot = self.ensure_respawn_slots(&s).await?;
             s.kill_for_respawn().await;
-            self.respawn(&s, true).await?;
+            self.respawn_with_slot(&s, true, slot).await?;
             info!("session resumed (error restart): {session}");
             return Ok(json!({"session": session, "restarted": true}));
         }
@@ -670,6 +678,12 @@ impl Daemon {
             Some(nid) => s.meta_snapshot().native_session_id.as_deref() != Some(nid.as_str()),
             None => false,
         };
+        // Garde de slot pour le rebind : acquise AVANT le kill et
+        // tenue jusqu'au mark_spawning du respawn — la fenêtre
+        // kill → reset journal → respawn est la plus longue des
+        // reprises, une place a2a/profil volée entre-temps ferait
+        // échouer le respawn final (#536 review).
+        let mut slot = None;
         if rebind {
             // Le journal va repartir à zéro : les steers en vol
             // capturés avant le rebind appartiennent à l'ancienne
@@ -691,6 +705,7 @@ impl Daemon {
             // bayer l'essai — sinon la garde anti-doublon de
             // spawn_agent sauterait le respawn et la session
             // resterait sur l'ancienne session native.
+            slot = Some(self.ensure_respawn_slots(&s).await?);
             s.kill_for_respawn().await;
             // Comme clear_context : l'event de contrôle part
             // dans l'ancienne numérotation, avant le reset.
@@ -716,7 +731,10 @@ impl Daemon {
         }
         // respawn gère la transition asleep → starting → idle
         // (resume explicite = réveil d'une session endormie).
-        self.respawn(&s, !rebind).await?;
+        match slot {
+            Some(g) => self.respawn_with_slot(&s, !rebind, g).await?,
+            None => self.respawn(&s, !rebind).await?,
+        }
         info!("session resumed: {session}");
         Ok(json!({"session": session}))
     }
@@ -1426,15 +1444,29 @@ impl Daemon {
         s: &Arc<Session>,
         skip_replay: bool,
     ) -> Result<()> {
+        let slot = self.ensure_respawn_slots(s).await?;
+        self.respawn_with_slot(s, skip_replay, slot).await
+    }
+
+    /// `respawn` avec la réservation de places DÉJÀ tenue par
+    /// l'appelant — pour les chemins qui tuent AVANT de respawnner
+    /// (resume --fresh, reprise d'erreur, rebind, changement
+    /// d'advisor) : l'appelant prend `ensure_respawn_slots` avant
+    /// son kill et garde le guard à travers toute la fenêtre —
+    /// sinon la session sort du décompte entre kill_for_respawn et
+    /// mark_spawning et un spawn concurrent prend sa place
+    /// (#536 review). Le guard n'est jamais réentrant : ne pas
+    /// appeler `respawn`/`ensure_respawn_slots` pendant qu'il est
+    /// tenu.
+    pub(super) async fn respawn_with_slot(
+        self: &Arc<Self>,
+        s: &Arc<Session>,
+        skip_replay: bool,
+        slot: tokio::sync::MutexGuard<'_, ()>,
+    ) -> Result<()> {
         let meta = s.meta_snapshot();
         // Avant leave_asleep : un refus laisse la session endormie/morte,
-        // pas bloquée en « starting ». La décision « place déjà détenue ? »
-        // est prise SOUS slot_lock (admit_spawn_slots → SlotNeed::Respawn)
-        // — jamais sur un is_alive() lu avant le verrou, qui resterait
-        // périmé face à un spawn concurrent (#536 review). Le guard
-        // reste tenu jusqu'au mark_spawning plus bas : la session est
-        // comptée avant le lâcher.
-        let slot = self.ensure_respawn_slots(s).await?;
+        // pas bloquée en « starting ».
         let was_asleep = s.leave_asleep();
         let profile = self
             .agents
@@ -2263,8 +2295,11 @@ impl Daemon {
         }
         s.set_advisor_meta((!advisor.is_empty()).then_some(advisor.clone()));
         if s.is_alive() || s.is_spawning() {
+            // Guard avant le kill — continuité de place pendant la
+            // fenêtre kill → respawn (#536 review).
+            let slot = self.ensure_respawn_slots(&s).await?;
             s.kill_for_respawn().await;
-            self.respawn(&s, true).await?;
+            self.respawn_with_slot(&s, true, slot).await?;
         }
         let shown = if advisor.is_empty() {
             "default"
