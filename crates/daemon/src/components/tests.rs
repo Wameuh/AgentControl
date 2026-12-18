@@ -195,7 +195,7 @@ async fn spec_d_un_catalogue_disparu_reste_un_composant() {
     let c = Components::open(
         &root,
         "127.0.0.1:0".into(),
-        false,
+        Arc::new(std::sync::RwLock::new(crate::server::A2aCfg::default())),
         web,
         Arc::new(crate::server::OrchProbe::open(
             crate::server::OrchCfg::default(),

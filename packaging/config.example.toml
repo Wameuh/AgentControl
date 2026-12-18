@@ -99,8 +99,14 @@ rate_per_min = 20
 # Max sessions created per minute per creator session
 # (agentcontrol_create_session — 0 = unlimited, like rate_per_min)
 spawn_per_min = 10
-# Max total existing agent→agent sessions (alive or dead) — bounds the
-# recursive fan-out (each child is itself a creator).
+# Max total agent→agent sessions holding a slot — counts live daughters
+# (reachable agent, spawn in flight) and asleep ones (a dormant
+# daughter still holds a reclaimable slot); dead ones free their slot
+# immediately. A wake in flight does not count by itself: an asleep
+# daughter stays counted via its state, a dead one must win a slot
+# before respawning. At the cap, asleep daughters are retired LRU-first
+# (ac-wait waiters protected) to make room — a peer message relaunches
+# them. Hot-reloaded: edit + save, no daemon restart.
 # 0 = agent→agent spawn forbidden.
 spawn_max_sessions = 20
 
@@ -151,8 +157,9 @@ spawn_max_sessions = 20
 # or removed in this file converges at the next list_agents /
 # daemon_status / spawn — and within ~60 s via the periodic rescan —
 # without restarting the daemon. Hand-edited [[forges]] sections are
-# hot-reloaded the same way (first use + periodic rescan). The other
-# config sections are still only read at startup.
+# hot-reloaded the same way (first use + periodic rescan), and so is
+# the whole [a2a] section (same config.toml stamp). The other config
+# sections are still only read at startup.
 # ---------------------------------------------------------------------------
 
 [agents.devin]

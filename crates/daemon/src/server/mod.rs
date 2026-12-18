@@ -440,6 +440,22 @@ fn last_event_ts(s: &Arc<Session>) -> String {
 /// livré comme un envoi utilisateur (journalisé, visible dans le chat).
 const AUTO_RESUME_PROMPT: &str = "continue please";
 
+/// Ce dont l'admission de places doit tenir compte — la décision « la
+/// session tient-elle déjà une place ? » est TOUJOURS prise sous
+/// `slot_lock` : l'évaluer avant le verrou laisse deux respawns
+/// concurrents lire le même état périmé (le premier marque
+/// `spawning`, le second entre avec une décision obsolète — #536).
+pub(super) enum SlotNeed<'a> {
+    /// Nouvelle session (peer_spawn, fille de fork) : +1 place
+    /// profil, +1 place a2a si `a2a`.
+    New { a2a: bool },
+    /// Session existante (respawn, /clear, reprise) : places
+    /// seulement là où elle n'est pas déjà comptée — a2a si
+    /// `spawned_by` et hors décompte, profil si ni vivante ni
+    /// spawning (une endormie ne tient pas d'instance d'agent).
+    Respawn(&'a Session),
+}
+
 pub struct Daemon {
     pub root: PathBuf,
     pub sessions: RwLock<HashMap<String, Arc<Session>>>,
@@ -463,7 +479,13 @@ pub struct Daemon {
     /// auto-explicable dans daemon.log.
     agent_avail: std::sync::Mutex<HashMap<String, bool>>,
     pub retention: RetentionCfg,
-    pub a2a: A2aCfg,
+    /// Section `[a2a]` vivante —RwLock std car lue dans des contextes
+    /// synchrones (agent_parts/mcp_servers) ; rechargée à chaud par
+    /// `reload_agent_profiles` (agents_cfg.rs) comme `[agents.*]` —
+    /// `spawn_max_sessions` n'exige plus de restart du démon (#536).
+    /// Partagée avec Components (état du composant interne
+    /// `mcp-serve`).
+    pub a2a: Arc<std::sync::RwLock<A2aCfg>>,
     /// Horodatage des envois agent→agent par paire (from,to) — rate-limit.
     peer_rate:
         std::sync::Mutex<HashMap<(String, String), std::collections::VecDeque<std::time::Instant>>>,
@@ -639,6 +661,9 @@ impl Daemon {
         // `agents` + dropdowns `*_agent` de l'orchestrateur — lus à
         // live) — mutabilité à chaud voir agents_cfg.rs.
         let agents = Arc::new(RwLock::new(agents));
+        // [a2a] vivant — hot-reload via reload_agent_profiles, partagé
+        // avec Components pour l'état « mcp-serve ».
+        let a2a = Arc::new(std::sync::RwLock::new(a2a));
         // Catalogues modèles partagés avec Components (dropdowns
         // orchestrateur = metas ∪ caps ∪ extras ∪ catalogue).
         let catalogues = Arc::new(CatalogueCache::default());
@@ -652,7 +677,7 @@ impl Daemon {
             components: Components::open(
                 &root,
                 bind_tcp,
-                a2a.enabled,
+                Arc::clone(&a2a),
                 Arc::clone(&web),
                 Arc::clone(&orch),
                 Arc::clone(&rq),
@@ -859,7 +884,10 @@ impl Daemon {
             return;
         }
         if !s.is_alive() {
-            let _slot = match self.ensure_agent_slot(&meta.agent).await {
+            // Cap a2a + place profil sous slot_lock (une fille
+            // spawned_by interrompue au crash doit reprendre une
+            // place — #536) ; guard tenu jusqu'au mark_spawning.
+            let _slot = match self.ensure_respawn_slots(&s).await {
                 Ok(g) => g,
                 Err(e) => {
                     warn!("{sid}: auto resume refused: {e:#}");
@@ -988,11 +1016,50 @@ impl Daemon {
         agent: &str,
     ) -> Result<tokio::sync::MutexGuard<'_, ()>> {
         let guard = self.slot_lock.lock().await;
+        self.ensure_agent_slot_locked(agent).await?;
+        Ok(guard)
+    }
+
+    /// Corps d'`ensure_agent_slot` une fois `slot_lock` TENU — pour les
+    /// appelants qui chaînent d'autres réservations dans la même
+    /// section critique (h_peer_spawn : cap a2a puis place d'instance)
+    /// sans se bloquer sur le verrou déjà acquis.
+    async fn ensure_agent_slot_locked(&self, agent: &str) -> Result<()> {
+        for s in self.agent_slot_sleep_plan(agent, None).await? {
+            info!("{agent} cap: put to sleep {}", s.meta_snapshot().id);
+            s.sleep().await;
+        }
+        Ok(())
+    }
+
+    /// Phase PLAN de la place d'instance — `slot_lock` TENU,
+    /// AUCUNE mutation : renvoie les sessions à endormir pour faire
+    /// place (LRU, voir `ensure_agent_slot`), ou vide si aucune
+    /// récupération n'est nécessaire. Refuse si le plafond est
+    /// atteint sans assez d'inactives — avant toute mutation, pour
+    /// que l'admission multi-caps (`admit_spawn_slots`) reste
+    /// tout-ou-rien (#536 review).
+    /// `exclude` : sid exclu des victims (endormies) mais toujours
+    /// compté dans `live` — le fork d'une session idle ne doit pas
+    /// endormir sa propre source pour lui voler sa place, sinon la
+    /// restauration post-TUI la fait cohabiter avec la fille au-delà
+    /// de `max_instances` (#536 review).
+    async fn agent_slot_sleep_plan(
+        &self,
+        agent: &str,
+        exclude: Option<&str>,
+    ) -> Result<Vec<Arc<Session>>> {
+        // Profil absent (retiré par hot-reload pendant que la session
+        // vivait) : refus ICI, avant tout plan/commit — sinon le cap
+        // a2a pourrait être commité (fille endormie tuée) pour un
+        // spawn qui échouera de toute façon sur « unknown agent »
+        // (#536 review). Le plan est la phase sans mutation : un
+        // refus n'y touche aucune session.
         let Some(max) = self.agents.read().await.get(agent).map(|p| p.max_instances) else {
-            return Ok(guard);
+            anyhow::bail!("unknown agent: {agent}");
         };
         if max == 0 {
-            return Ok(guard);
+            return Ok(Vec::new());
         }
         let live: Vec<Arc<Session>> = self
             .sessions
@@ -1004,15 +1071,17 @@ impl Daemon {
             .collect();
         let excess = (live.len() + 1).saturating_sub(max as usize);
         if excess == 0 {
-            return Ok(guard);
+            return Ok(Vec::new());
         }
         let mut idle: Vec<Arc<Session>> = live
             .iter()
             .filter(|s| {
-                s.meta_snapshot().state == "idle"
+                let m = s.meta_snapshot();
+                m.state == "idle"
                     && !s.has_queued()
                     && !s.is_spawning()
                     && !s.is_waking()
+                    && Some(m.id.as_str()) != exclude
             })
             .cloned()
             .collect();
@@ -1032,11 +1101,92 @@ impl Daemon {
             "instance limit reached for « {agent} » ({}/{max}) — no inactive session to put to sleep",
             live.len()
         );
-        for s in idle.into_iter().take(excess) {
-            info!("{agent} cap ({max}): put to sleep {}", s.meta_snapshot().id);
+        Ok(idle.into_iter().take(excess).collect())
+    }
+
+    /// Admission TOUT-OU-RIEN des places d'un (re)spawn — `slot_lock`
+    /// unique, phase PLAN sans mutation pour CHAQUE cap puis phase
+    /// COMMIT : un refus (cap a2a saturé sans victime, ou place
+    /// d'instance introuvable) ne touche aucune session. Avant, la
+    /// récupération a2a marquait des filles « dead » puis la place
+    /// profil pouvait encore refuser : spawn rejeté avec effet de
+    /// bord destructeur (#536 review).
+    ///
+    /// Le verrou rendu se garde jusqu'à `mark_spawning` (ou
+    /// équivalent — pour un fork, la fille est insérée et marquée
+    /// `spawning` pendant que le guard est tenu) : la place doit
+    /// être matérialisée avant le lâcher, sinon un spawn concurrent
+    /// la voit libre — et un appel externe long (fork TUI) ne doit
+    /// JAMAIS se faire sous ce mutex, qui bloque toutes les
+    /// admissions du démon (#536 review).
+    /// `exclude` : sid exclu des victims de récupération (cap a2a
+    /// ET place profil) — le fork d'une session endormie/idle ne
+    /// doit jamais la choisir elle-même : le fork doit être refusé
+    /// proprement plutôt que sacrifier sa source (#536 review).
+    /// Inutilisé pour `SlotNeed::Respawn` (une session non comptée
+    /// n'est jamais candidate endormie).
+    pub(super) async fn admit_spawn_slots(
+        &self,
+        agent: &str,
+        need: SlotNeed<'_>,
+        exclude: Option<&str>,
+    ) -> Result<tokio::sync::MutexGuard<'_, ()>> {
+        let guard = self.slot_lock.lock().await;
+        // Décisions SOUS le verrou — jamais avant.
+        let (a2a_req, agent_req) = match need {
+            SlotNeed::New { a2a } => (a2a, true),
+            SlotNeed::Respawn(s) => {
+                let m = s.meta_snapshot();
+                (
+                    m.spawned_by.is_some() && !peers::a2a_counts(s),
+                    !(s.is_alive() || s.is_spawning()),
+                )
+            }
+        };
+        // Plans D'ABORD (aucune mutation), commits ENSUITE : le cap
+        // a2a engage des mark_dead, la place profil des sleep — les
+        // deux doivent être validés avant le moindre effet de bord.
+        let (a2a_max, a2a_victims) = if a2a_req {
+            self.a2a_spawn_plan(exclude).await?
+        } else {
+            (0, Vec::new())
+        };
+        let sleep_victims = if agent_req {
+            self.agent_slot_sleep_plan(agent, exclude).await?
+        } else {
+            Vec::new()
+        };
+        if a2a_req {
+            self.a2a_commit_reclaim(a2a_max, a2a_victims).await?;
+        }
+        for s in sleep_victims {
+            info!("{agent} cap: put to sleep {}", s.meta_snapshot().id);
             s.sleep().await;
         }
         Ok(guard)
+    }
+
+    /// Réservations de place pour le (re)spawn d'une session
+    /// EXISTANTE — LE point unique d'admission a2a hors création
+    /// (`h_peer_spawn` et le fork font leur admission avant
+    /// l'insert) : délègue à `admit_spawn_slots`, tout-ou-rien.
+    /// `a2a_counts` exclut `is_waking` : un réveil armé par
+    /// wake_begin avant ce respawn ne doit ni faire passer une
+    /// fille morte pour « déjà comptée » (contournement du cap),
+    /// ni la compter dans son propre plan (auto-refus à place
+    /// libre — #536 review). Couvre respawn, /clear, reprise
+    /// post-crash.
+    ///
+    /// Le verrou rendu se garde jusqu'à `mark_spawning` (ou
+    /// équivalent) — la session doit être comptée avant le lâcher,
+    /// sinon un spawn concurrent voit la place libre deux fois.
+    pub(super) async fn ensure_respawn_slots(
+        &self,
+        s: &Session,
+    ) -> Result<tokio::sync::MutexGuard<'_, ()>> {
+        let meta = s.meta_snapshot();
+        self.admit_spawn_slots(&meta.agent, SlotNeed::Respawn(s), Some(&meta.id))
+            .await
     }
 
     // -----------------------------------------------------------------------
@@ -1068,7 +1218,7 @@ impl Daemon {
             .map(|(k, v)| (k.clone(), v.replace("{model}", m).replace("{mode}", md)))
             .filter(|(_, v)| !v.is_empty())
             .collect();
-        if self.a2a.enabled {
+        if self.a2a.read().unwrap().enabled {
             envs.insert(
                 "AGENTCONTROL_SOCK".into(),
                 self.root.join("daemon.sock").display().to_string(),
@@ -1118,7 +1268,7 @@ impl Daemon {
     /// "agentcontrol", subcommand du binaire démon courant (l'agent le
     /// spawn lui-même ; l'env identifie la session appelante).
     fn mcp_servers(&self, session_id: &str) -> Value {
-        if !self.a2a.enabled {
+        if !self.a2a.read().unwrap().enabled {
             return json!([]);
         }
         let exe = std::env::current_exe()
