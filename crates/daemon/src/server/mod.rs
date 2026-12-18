@@ -1024,8 +1024,14 @@ impl Daemon {
     /// que l'admission multi-caps (`admit_spawn_slots`) reste
     /// tout-ou-rien (#536 review).
     async fn agent_slot_sleep_plan(&self, agent: &str) -> Result<Vec<Arc<Session>>> {
+        // Profil absent (retiré par hot-reload pendant que la session
+        // vivait) : refus ICI, avant tout plan/commit — sinon le cap
+        // a2a pourrait être commité (fille endormie tuée) pour un
+        // spawn qui échouera de toute façon sur « unknown agent »
+        // (#536 review). Le plan est la phase sans mutation : un
+        // refus n'y touche aucune session.
         let Some(max) = self.agents.read().await.get(agent).map(|p| p.max_instances) else {
-            return Ok(Vec::new());
+            anyhow::bail!("unknown agent: {agent}");
         };
         if max == 0 {
             return Ok(Vec::new());
@@ -1127,7 +1133,11 @@ impl Daemon {
         s: &Session,
     ) -> Result<tokio::sync::MutexGuard<'_, ()>> {
         let meta = s.meta_snapshot();
-        let a2a = meta.spawned_by.is_some() && !peers::a2a_counts(s);
+        // `a2a_slot_held`, pas `a2a_counts` : un `waking` armé par le
+        // réveil en cours (wake_begin avant respawn) ne doit pas faire
+        // passer une fille morte pour « déjà comptée » — sinon tout
+        // réveil pair/utilisateur contournerait spawn_max_sessions.
+        let a2a = meta.spawned_by.is_some() && !peers::a2a_slot_held(s);
         self.admit_spawn_slots(&meta.agent, a2a).await
     }
 

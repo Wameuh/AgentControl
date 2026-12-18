@@ -450,11 +450,23 @@ impl Daemon {
         max: u32,
         victims: Vec<Arc<Session>>,
     ) -> Result<()> {
+        // Mêmes exclusions que le plan, re-vérifiées par victime :
+        // plan et commit sont séparés par des .await (place profil
+        // entre les deux) — une endormie a pu être reprise, enfiler
+        // un message, passer sous override catalogue ou gagner un
+        // waiter ac-wait entre-temps.
+        let waiting = orch::acwait_live_sids();
         for s in victims {
             let id = s.meta_snapshot().id;
             // L'event suit le mark_dead, pas l'inverse : ne pas
             // journaliser une récupération qui n'a pas eu lieu.
-            if s.meta_snapshot().state == "asleep" && !s.is_waking() && !s.is_spawning() {
+            if s.meta_snapshot().state == "asleep"
+                && !s.is_waking()
+                && !s.is_spawning()
+                && !s.has_queued()
+                && !s.catalogue_override_active()
+                && !waiting.contains(&id)
+            {
                 info!("a2a cap ({max}): retire asleep session {id} to free a spawn slot");
                 s.emit(EventKind::sys(
                     "a2a_cap_reclaim",
@@ -617,4 +629,17 @@ pub(super) fn a2a_counts(s: &Session) -> bool {
     let m = s.meta_snapshot();
     m.spawned_by.is_some()
         && (s.is_alive() || s.is_spawning() || s.is_waking() || m.state == "asleep")
+}
+
+/// La session TIENT-ELLE déjà une place du cap ? Sert à décider si un
+/// (re)spawn doit reprendre une place — PAS à compter (`a2a_counts`
+/// borne le fan-out et inclut `is_waking` à juste titre). Un `waking`
+/// armé par le réveil EN COURS ne prouve rien : `wake_begin` est posé
+/// AVANT `respawn`, donc une fille morte ou interrompue — jamais
+/// comptée — semblait « déjà placée » et contournait
+/// `spawn_max_sessions` (#536 review). Seuls alive / spawning /
+/// asleep matérialisent une place détenue.
+pub(super) fn a2a_slot_held(s: &Session) -> bool {
+    let m = s.meta_snapshot();
+    m.spawned_by.is_some() && (s.is_alive() || s.is_spawning() || m.state == "asleep")
 }

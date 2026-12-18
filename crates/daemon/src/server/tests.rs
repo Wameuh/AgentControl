@@ -3382,6 +3382,85 @@ async fn peer_spawn_refused_keeps_asleep_victim() {
     assert_eq!(victim.meta_snapshot().state, "asleep");
 }
 
+/// #536 (review) : le réveil pair (`spawn_wake` → wake_begin →
+/// respawn) ne doit PAS contourner le cap — `waking` armé avant
+/// l'admission ne prouve pas que la place est déjà détenue. Cap=1,
+/// B vivante, A morte : la relance de A est refusée, A reste morte.
+#[tokio::test]
+async fn peer_spawn_cap_gates_wake_of_dead_daughter() {
+    let d = daemon_test("a2awake").await;
+    install_fake_acp(&d, "fakecap").await;
+    *d.a2a.write().unwrap() = super::A2aCfg {
+        spawn_max_sessions: 1,
+        ..Default::default()
+    };
+    let _parent = insert_meta_session(&d, "s-parent", "idle", None).await;
+    // A : fille morte — hors décompte, mais sa résurrection doit
+    // passer par le cap.
+    let a = insert_meta_session(&d, "s-a", "dead", Some("s-parent")).await;
+    // B : seule place du cap, occupée par une fille vivante.
+    let (agent, cwd, title, model, mode, prompt, group) = peer_spawn_args();
+    let r = d
+        .h_peer_spawn(
+            "s-parent".into(),
+            agent.or(Some("fakecap".into())),
+            cwd,
+            title,
+            model,
+            mode,
+            prompt,
+            group,
+        )
+        .await
+        .unwrap();
+    let b = r["session"].as_str().unwrap().to_string();
+    wait_session_state(&d, &b, "idle").await;
+    // Chemin de réveil RÉEL : wake_begin arme `waking` AVANT
+    // respawn — sans a2a_slot_held, ensure_respawn_slots lisait
+    // is_waking comme « déjà comptée » et laissait passer.
+    d.spawn_wake(&a, "s-a");
+    // Laisse wake_begin s'armer puis attend la fin du réveil
+    // (wake_done relâche le flag), avec une grâce large : sur le
+    // code buggé la résurrection passerait par spawn_agent (fake
+    // ACP ≈ quelques centaines de ms) et deviendrait visible.
+    tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(15);
+    while a.is_waking() {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "wake of dead daughter never finished"
+        );
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    }
+    tokio::time::sleep(std::time::Duration::from_millis(700)).await;
+    assert!(!a.is_alive());
+    assert_eq!(a.meta_snapshot().state, "dead");
+}
+
+/// #536 (review) : un profil agent retiré par hot-reload ne doit pas
+/// laisser le cap a2a commiter sa récupération — l'admission refuse
+/// « unknown agent » en phase PLAN, avant tout mark_dead : la fille
+/// endormie récupérable survit au respawn refusé.
+#[tokio::test]
+async fn peer_spawn_cap_unknown_agent_preserves_victim() {
+    let d = daemon_test("a2aunknown").await;
+    install_fake_acp(&d, "fakecap").await;
+    *d.a2a.write().unwrap() = super::A2aCfg {
+        spawn_max_sessions: 1,
+        ..Default::default()
+    };
+    let _parent = insert_meta_session(&d, "s-parent", "idle", None).await;
+    let victim = insert_meta_session(&d, "s-victim", "asleep", Some("s-parent")).await;
+    let a = insert_meta_session(&d, "s-a", "dead", Some("s-parent")).await;
+    // Le profil disparaît (hot-reload simulé) pendant que les
+    // sessions vivent.
+    d.agents.write().await.remove("fakecap");
+    let e = d.respawn(&a, true).await.unwrap_err();
+    assert!(format!("{e:#}").contains("unknown agent"), "{e:#}");
+    assert_eq!(a.meta_snapshot().state, "dead");
+    assert_eq!(victim.meta_snapshot().state, "asleep");
+}
+
 /// #536 : `spawn_max_sessions = 0` interdit le spawn — le message ne
 /// suggère pas d'« augmenter » mais de porter la valeur > 0.
 #[tokio::test]
