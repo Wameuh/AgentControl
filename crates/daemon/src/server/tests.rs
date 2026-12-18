@@ -3499,6 +3499,62 @@ async fn peer_spawn_cap_unknown_agent_preserves_victim() {
     assert_eq!(victim.meta_snapshot().state, "asleep");
 }
 
+/// #536 (review) : `/clear` d'une fille VIVANTE ne doit pas ouvrir
+/// de trou dans le décompte — slot_lock couvre toute la fenêtre
+/// kill → spawn et mark_spawning recompte avant le lâcher : un
+/// peer_spawn concurrent est refusé (cap=1), la place reste détenue.
+#[tokio::test]
+async fn peer_spawn_cap_clear_keeps_slot_during_respawn() {
+    let d = daemon_test("a2aclear").await;
+    install_fake_acp(&d, "fakecap").await;
+    *d.a2a.write().unwrap() = super::A2aCfg {
+        spawn_max_sessions: 1,
+        ..Default::default()
+    };
+    let _parent = insert_meta_session(&d, "s-parent", "idle", None).await;
+    // A : fille vivante occupant la seule place du cap.
+    let (agent, cwd, title, model, mode, prompt, group) = peer_spawn_args();
+    let r = d
+        .h_peer_spawn(
+            "s-parent".into(),
+            agent.or(Some("fakecap".into())),
+            cwd,
+            title,
+            model,
+            mode,
+            prompt,
+            group,
+        )
+        .await
+        .unwrap();
+    let a = r["session"].as_str().unwrap().to_string();
+    wait_session_state(&d, &a, "idle").await;
+    // Clear en tâche de fond : pendant la fenêtre kill → respawn,
+    // A doit rester comptée — le spawn concurrent est refusé.
+    let d2 = Arc::clone(&d);
+    let aid = a.clone();
+    let clear = tokio::spawn(async move { d2.h_clear_session(aid).await });
+    let (agent, cwd, title, model, mode, prompt, group) = peer_spawn_args();
+    let e = d
+        .h_peer_spawn(
+            "s-parent".into(),
+            agent.or(Some("fakecap".into())),
+            cwd,
+            title,
+            model,
+            mode,
+            prompt,
+            group,
+        )
+        .await
+        .unwrap_err();
+    assert!(format!("{e:#}").contains("spawn_max_sessions=1"), "{e:#}");
+    // Le clear lui-même aboutit : A revient idle, toujours seule
+    // place comptée.
+    clear.await.unwrap().expect("clear completes");
+    wait_session_state(&d, &a, "idle").await;
+}
+
 /// #536 : `spawn_max_sessions = 0` interdit le spawn — le message ne
 /// suggère pas d'« augmenter » mais de porter la valeur > 0.
 #[tokio::test]

@@ -100,9 +100,11 @@ rate_per_min = 20
 # (agentcontrol_create_session — 0 = unlimited, like rate_per_min)
 spawn_per_min = 10
 # Max total agent→agent sessions holding a slot — counts live daughters
-# (reachable agent, spawn/wake in flight) and asleep ones (a dormant
+# (reachable agent, spawn in flight) and asleep ones (a dormant
 # daughter still holds a reclaimable slot); dead ones free their slot
-# immediately. At the cap, asleep daughters are retired LRU-first
+# immediately. A wake in flight does not count by itself: an asleep
+# daughter stays counted via its state, a dead one must win a slot
+# before respawning. At the cap, asleep daughters are retired LRU-first
 # (ac-wait waiters protected) to make room — a peer message relaunches
 # them. Hot-reloaded: edit + save, no daemon restart.
 # 0 = agent→agent spawn forbidden.

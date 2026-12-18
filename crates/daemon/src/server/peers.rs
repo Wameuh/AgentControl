@@ -371,7 +371,7 @@ impl Daemon {
     /// opération sérialisée.
     ///
     /// Comptent les filles `spawned_by` VIVANTES (agent joignable, ou
-    /// spawn/réveil en vol) et ENDORMIES : une dormante ne consomme
+    /// spawn en vol) et ENDORMIES : une dormante ne consomme
     /// rien mais peut se réveiller et regonfler le fan-out — sa place
     /// est donc récupérable, pas gratuite. Les mortes (dead, agent
     /// mort hors « asleep ») ne comptent plus : le cap borne

@@ -1227,9 +1227,11 @@ pub struct A2aCfg {
     #[serde(default = "d10")]
     pub spawn_per_min: u32,
     /// Max sessions agent→agent « occupées » au total — comptent les
-    /// filles vivantes (agent joignable, spawn/réveil en vol) et les
+    /// filles vivantes (agent joignable, spawn en vol) et les
     /// endormies (réveillables : leur place est récupérable par le
-    /// spawn suivant) ; les mortes ne comptent plus (#536). Chaque
+    /// spawn suivant) ; les mortes ne comptent plus (#536). Un réveil
+    /// en vol ne compte pas en soi — une endormie reste comptée via
+    /// son état, une morte doit gagner une place avant de respawn. Chaque
     /// fille étant une créatrice avec son propre budget rate, le cap
     /// borne le fan-out récursif actif. 0 = spawn agent→agent interdit.
     #[serde(default = "d20")]
