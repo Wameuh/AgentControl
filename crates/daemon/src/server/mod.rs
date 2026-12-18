@@ -1133,11 +1133,12 @@ impl Daemon {
         s: &Session,
     ) -> Result<tokio::sync::MutexGuard<'_, ()>> {
         let meta = s.meta_snapshot();
-        // `a2a_slot_held`, pas `a2a_counts` : un `waking` armé par le
-        // réveil en cours (wake_begin avant respawn) ne doit pas faire
-        // passer une fille morte pour « déjà comptée » — sinon tout
-        // réveil pair/utilisateur contournerait spawn_max_sessions.
-        let a2a = meta.spawned_by.is_some() && !peers::a2a_slot_held(s);
+        // `a2a_counts` exclut `is_waking` : un réveil armé par
+        // wake_begin avant ce respawn ne doit ni faire passer une
+        // fille morte pour « déjà comptée » (contournement du cap),
+        // ni la compter dans son propre plan (auto-refus à place
+        // libre — #536 review).
+        let a2a = meta.spawned_by.is_some() && !peers::a2a_counts(s);
         self.admit_spawn_slots(&meta.agent, a2a).await
     }
 

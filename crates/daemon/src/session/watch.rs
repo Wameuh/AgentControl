@@ -333,6 +333,19 @@ impl Session {
         self.dead_respawn_fails.fetch_add(1, Ordering::SeqCst) + 1
     }
 
+    /// Annule la tentative comptée par `note_dead_respawn_attempt` —
+    /// pour les refus qui n'ont JAMAIS lancé de spawn (cap a2a
+    /// saturé, #536 review) : DEAD_RESPAWN_MAX ne doit payer que les
+    /// vraies tentatives, sinon quelques refus externes épuisaient le
+    /// budget et coupaient l'auto-respawn définitivement.
+    pub fn undo_dead_respawn_attempt(&self) {
+        let _ = self
+            .dead_respawn_fails
+            .try_update(Ordering::SeqCst, Ordering::SeqCst, |n| {
+                Some(n.saturating_sub(1))
+            });
+    }
+
     /// Le respawn « backend mort » est-il encore justifié ?
     /// Revalidation juste avant kill_for_respawn (même discipline
     /// que respawn_warranted) : entre la pose de la demande et le

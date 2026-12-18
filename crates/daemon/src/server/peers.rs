@@ -619,27 +619,20 @@ impl Daemon {
 }
 
 /// La fille agent→agent compte-t-elle dans le cap `spawn_max_sessions` ?
-/// Vivante (agent joignable, ou spawn/réveil en vol) ou endormie
+/// Vivante (agent joignable, ou spawn en vol) ou endormie
 /// (réveillable — sa place est récupérable par le spawn suivant) : oui.
 /// Morte, ou agent mort hors « asleep » : non — le cap borne
 /// l'activité concurrente, pas le cumul historique des spawns (#536).
-/// `pub(super)` : aussi lue par `sessions::respawn` pour savoir si une
-/// résurrection doit reprendre une place du cap.
+/// `is_waking` n'entre PAS dans le décompte : `wake_begin` est armé
+/// AVANT l'admission du respawn — une fille morte ou interrompue en
+/// train de se réveiller se serait comptée elle-même et aurait bloqué
+/// (voire fait tuer une endormie pour) sa propre résurrection, une
+/// place libre restant invisible (#536 review). Une endormie qui se
+/// réveille reste comptée via son état « asleep » — sa place est
+/// détenue en continu, sans trou dans le décompte.
+/// `pub(super)` : lue aussi par `sessions` (respawn, watchdog) pour
+/// savoir si une résurrection doit reprendre une place du cap.
 pub(super) fn a2a_counts(s: &Session) -> bool {
-    let m = s.meta_snapshot();
-    m.spawned_by.is_some()
-        && (s.is_alive() || s.is_spawning() || s.is_waking() || m.state == "asleep")
-}
-
-/// La session TIENT-ELLE déjà une place du cap ? Sert à décider si un
-/// (re)spawn doit reprendre une place — PAS à compter (`a2a_counts`
-/// borne le fan-out et inclut `is_waking` à juste titre). Un `waking`
-/// armé par le réveil EN COURS ne prouve rien : `wake_begin` est posé
-/// AVANT `respawn`, donc une fille morte ou interrompue — jamais
-/// comptée — semblait « déjà placée » et contournait
-/// `spawn_max_sessions` (#536 review). Seuls alive / spawning /
-/// asleep matérialisent une place détenue.
-pub(super) fn a2a_slot_held(s: &Session) -> bool {
     let m = s.meta_snapshot();
     m.spawned_by.is_some() && (s.is_alive() || s.is_spawning() || m.state == "asleep")
 }

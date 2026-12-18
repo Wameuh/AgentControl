@@ -1058,6 +1058,12 @@ impl Daemon {
                     s.emit(EventKind::Error {
                         message: format!("watchdog respawn: {e:#}"),
                     });
+                    // Refus externe (cap) : aucun spawn n'a été
+                    // tenté — la tentative comptée plus haut ne doit
+                    // pas consommer DEAD_RESPAWN_MAX.
+                    if why == RespawnWhy::DeadBackend {
+                        s.undo_dead_respawn_attempt();
+                    }
                     if why == RespawnWhy::DeadBackend && s.agent_dead() {
                         s.note_dead_respawn_failed();
                     } else {

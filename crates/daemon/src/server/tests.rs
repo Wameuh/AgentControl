@@ -3416,8 +3416,9 @@ async fn peer_spawn_cap_gates_wake_of_dead_daughter() {
     let b = r["session"].as_str().unwrap().to_string();
     wait_session_state(&d, &b, "idle").await;
     // Chemin de réveil RÉEL : wake_begin arme `waking` AVANT
-    // respawn — sans a2a_slot_held, ensure_respawn_slots lisait
-    // is_waking comme « déjà comptée » et laissait passer.
+    // respawn — is_waking ne doit ni valoir « déjà comptée » (cap
+    // contourné) ni entrer dans le décompte de son propre plan
+    // (auto-refus à place libre).
     d.spawn_wake(&a, "s-a");
     // Laisse wake_begin s'armer puis attend la fin du réveil
     // (wake_done relâche le flag), avec une grâce large : sur le
@@ -3435,6 +3436,43 @@ async fn peer_spawn_cap_gates_wake_of_dead_daughter() {
     tokio::time::sleep(std::time::Duration::from_millis(700)).await;
     assert!(!a.is_alive());
     assert_eq!(a.meta_snapshot().state, "dead");
+}
+
+/// #536 (review) : le symétrique du refus — cap=2, B vivante (1/2),
+/// A morte réveillée par le VRAI chemin pair : `waking` armé ne doit
+/// pas la compter dans son propre plan (sinon 2/2 → auto-refus et
+/// possible sacrifice d'une endormie à place libre). La
+/// résurrection aboutit, A redevient idle.
+#[tokio::test]
+async fn peer_spawn_cap_wake_dead_daughter_with_free_slot() {
+    let d = daemon_test("a2awakeok").await;
+    install_fake_acp(&d, "fakecap").await;
+    *d.a2a.write().unwrap() = super::A2aCfg {
+        spawn_max_sessions: 2,
+        ..Default::default()
+    };
+    let _parent = insert_meta_session(&d, "s-parent", "idle", None).await;
+    let a = insert_meta_session(&d, "s-a", "dead", Some("s-parent")).await;
+    let (agent, cwd, title, model, mode, prompt, group) = peer_spawn_args();
+    let r = d
+        .h_peer_spawn(
+            "s-parent".into(),
+            agent.or(Some("fakecap".into())),
+            cwd,
+            title,
+            model,
+            mode,
+            prompt,
+            group,
+        )
+        .await
+        .unwrap();
+    let b = r["session"].as_str().unwrap().to_string();
+    wait_session_state(&d, &b, "idle").await;
+    // Une place libre (1/2) : la résurrection de A doit passer.
+    d.spawn_wake(&a, "s-a");
+    wait_session_state(&d, "s-a", "idle").await;
+    assert!(a.is_alive());
 }
 
 /// #536 (review) : un profil agent retiré par hot-reload ne doit pas
