@@ -56,6 +56,13 @@ pub struct Info {
     /// d'un assistant hors sidechain) — candidat privilégié pour
     /// choisir l'entrée `modelUsage` du modèle principal (#508).
     pub stream_model: String,
+    /// Id de modèle RÉSOLU rapporté par `system/init.model` — même
+    /// namespace que les clés `result.modelUsage`. Référence de lane
+    /// principale pour `usage_size` (avec `resolvedModel` et
+    /// `stream_model`) : le sélecteur `i.model` peut être décoré
+    /// `fable[1m]` alors que les clés restent nues, et inversement
+    /// (#538 revue).
+    pub init_model: String,
     /// Tier long-contexte actif : beta `context-1m*` vue dans
     /// `betas` de system/init — conditionne le repli de fenêtre tant
     /// que modelUsage n'a pas parlé (#508).
@@ -404,6 +411,16 @@ impl Shared {
         {
             let mut i = self.info.lock().unwrap();
             i.model = model.to_string();
+            // Fenêtre apprise = propriété de l'ANCIEN modèle : la
+            // réinitialiser laisse le repli modèle+beta tenir lieu
+            // jusqu'à la prochaine preuve modelUsage, et stream_model
+            // (dernier vu sur le stream) est périmé par définition —
+            // le prochain message assistant le repeuplera (#538).
+            i.usage_size = 0;
+            i.stream_model.clear();
+            // init_model = modèle résolu de l'ANCIENNE sélection :
+            // périmé aussi — le prochain system/init le repeuplera.
+            i.init_model.clear();
         }
         self.emit_config_options();
     }
@@ -535,7 +552,9 @@ impl Shared {
     /// usage_update {used,size,cost} — carburant de la jauge contexte
     /// et du seuil d'auto-compact côté démon.
     pub fn emit_usage(&self, used: u64, size: u64, cost: f64) {
-        if used == 0 && size == 0 {
+        // Snapshot vide : rien à jauger — un used=0 ferait chuter la
+        // jauge à 0 % puis remonter au prochain vrai snapshot (#538).
+        if used == 0 {
             return;
         }
         // Canari : une jauge impossible (used > fenêtre) doit être
@@ -790,6 +809,7 @@ pub async fn spawn(
             effort: String::new(),
             usage_size: 0,
             stream_model: String::new(),
+            init_model: String::new(),
             has_1m_beta: false,
             context_used: 0,
             cost_total: 0.0,
@@ -1080,11 +1100,32 @@ async fn handle_system(shared: &Arc<Shared>, v: &Value) {
             // et « opus » → claude-opus-5-5), réaligner écraserait le
             // choix explicite à chaque system/init (#496).
             if let Some(resolved) = v.get("model").and_then(Value::as_str) {
+                // Changement de modèle RÉSOLU constaté à la re-init —
+                // catalogué ou non (full id, variante, extra_model) :
+                // la fenêtre apprise et stream_model appartiennent à
+                // l'ancien modèle → même reset que set_model (#538).
+                // init_model vide = premier init → rien à réinitialiser.
+                if !i.init_model.is_empty() && i.init_model != resolved {
+                    i.usage_size = 0;
+                    i.stream_model.clear();
+                }
+                // Forme RÉSOLUE rapportée par claude — même namespace
+                // que les clés modelUsage : référence de lane pour
+                // usage_size (#538 revue).
+                i.init_model = resolved.to_string();
                 let cur_ok = i
                     .models
                     .iter()
                     .any(|m| m.value == i.model && m.resolved == resolved);
                 if !cur_ok {
+                    // Realignement sur l'alias catalogue uniquement —
+                    // JAMAIS sur la forme résolue brute : i.model est
+                    // le currentValue annoncé (persisté par le démon,
+                    // réaffirmé au respawn) et doit rester la valeur
+                    // demandée (`fable[1m]`), pas `claude-fable-5`.
+                    // Hors catalogue, i.model reste tel quel et le
+                    // matching modelUsage l'exclut comme périmé (#538
+                    // revue r6/r7).
                     if let Some(m) = i.models.iter().find(|m| m.resolved == resolved) {
                         i.model = m.value.clone();
                     }
@@ -1362,9 +1403,15 @@ async fn handle_assistant(shared: &Arc<Shared>, v: &Value) {
         }
         if let Some(u) = usage_of(msg.get("usage")) {
             let (used, size) = context_usage(shared, &u);
-            shared.info.lock().unwrap().context_used = used;
-            let cost = shared.info.lock().unwrap().cost_total;
-            shared.emit_usage(used, size, cost);
+            // Snapshot vide (usage présente mais tous compteurs à 0 —
+            // frames parasites sans appel API) : ne pas émettre un
+            // used=0 qui ferait chuter la jauge puis remonter au
+            // prochain vrai snapshot (#538).
+            if used > 0 {
+                shared.info.lock().unwrap().context_used = used;
+                let cost = shared.info.lock().unwrap().cost_total;
+                shared.emit_usage(used, size, cost);
+            }
         }
         // Activité main-chain postérieure à une fin armée : un seul
         // prompt en vol → c'est la continuation de son tour (Stop
@@ -1507,7 +1554,13 @@ async fn handle_result(shared: &Arc<Shared>, v: &Value) {
     // l'emit, sinon le premier usage_update du process rapporte le
     // repli. La map est indexée par modèle (principal + sous-agents +
     // appels secondaires) — itérer et écraser faisait osciller size
-    // 200k↔1M dans une même session (#508).
+    // 200k↔1M dans une même session (#508). Seule une preuve
+    // CONSENSUELLE du modèle principal écrit usage_size : le repli
+    // « max de la map » n'a vu que les modèles du tour — un result à
+    // sous-agents seuls (haiku 200k) régresserait le 1M appris, et un
+    // seed faible installerait la fenêtre d'un sous-agent de façon
+    // persistante (#538). Preuve ambiguë (lanes 200k/1M d'un même
+    // modèle) → on n'écrit rien, le repli dynamique tient lieu.
     if let Some(mu) = v.get("modelUsage").and_then(Value::as_object) {
         if let Some(cw) = main_model_context_window(shared, mu) {
             shared.info.lock().unwrap().usage_size = cw;
@@ -1935,15 +1988,34 @@ struct Usage {
 /// Choisit dans `result.modelUsage` l'entrée du modèle PRINCIPAL —
 /// sa `contextWindow` seule devient `usage_size` ; les sous-agents
 /// (Task) et appels secondaires ont leur propre fenêtre et ne doivent
-/// pas l'écraser (#508). Candidates dans l'ordre : dernier modèle du
-/// stream principal (`message.model` hors sidechain), résolu du
-/// modèle courant, valeur courante ; pour chacune, clé exacte puis
-/// `canonicalModel` de l'entrée (les clés peuvent être des alias ou
-/// des ids provider). Repli : plus grande contextWindow de la map —
-/// le principal domine en pratique, et quand toutes les entrées
-/// valent 200k le choix est indifférent.
+/// pas l'écraser (#508). Candidates : résolu du modèle courant (forme
+/// la plus spécifique, possiblement décorée `[1m]`), dernier modèle
+/// du stream principal (`message.model` hors sidechain), valeur
+/// courante ; pour chacune, clé exacte puis `canonicalModel` de
+/// l'entrée (les clés peuvent être des alias ou des ids provider).
+///
+/// La fonction ne rend une fenêtre que sur PREUVE CONSENSUELLE et
+/// LANE-COMPATIBLE : toutes les correspondances admissibles (clé
+/// exacte + canonicalModel) doivent donner la MÊME contextWindow,
+/// et une entrée n'est admissible que si sa clé porte la même
+/// décoration `[…]` que la lane du modèle principal. La lane est
+/// dérivée des seules formes RÉSOLUES — `system/init.model` (conservé
+/// dans `init_model`, même namespace que les clés), `resolvedModel`
+/// du catalogue, dernier modèle du stream ; le sélecteur `i.model`
+/// n'y participe JAMAIS : `fable[1m]` demandé peut être rapporté nu
+/// (`claude-fable-5`) aussi bien que suffixé selon le preset, et
+/// c'est la forme résolue qui fixe la décoration des clés. Deux
+/// décorations distinctes = lane incertaine → aucune preuve
+/// admissible. Une clé d'une autre lane peut désigner un sous-agent
+/// épinglé au même modèle de base (`claude-opus-5` 200k pendant que
+/// le principal tourne `claude-opus-5[1m]` 1M) — ni l'une ni l'autre
+/// ne doivent écrire `usage_size` : on retourne None et le repli
+/// dynamique (modèle + tier beta) tient lieu (#538).
 fn main_model_context_window(shared: &Shared, mu: &serde_json::Map<String, Value>) -> Option<u64> {
-    let candidates: Vec<String> = {
+    fn deco_of(s: &str) -> &str {
+        s.find('[').map(|p| &s[p..]).unwrap_or("")
+    }
+    let (candidates, lane) = {
         let i = shared.info.lock().unwrap();
         let resolved = i
             .models
@@ -1951,32 +2023,88 @@ fn main_model_context_window(shared: &Shared, mu: &serde_json::Map<String, Value
             .find(|m| m.value == i.model)
             .map(|m| m.resolved.clone())
             .unwrap_or_default();
-        [i.stream_model.clone(), resolved, i.model.clone()]
-            .into_iter()
-            .filter(|c| !c.is_empty())
-            .collect()
-    };
-    for cand in &candidates {
-        if let Some(cw) = mu
-            .get(cand.as_str())
-            .and_then(|m| m.get("contextWindow"))
-            .and_then(Value::as_u64)
-        {
-            return Some(cw);
+        // Le resolvedModel du catalogue n'est fiable que s'il
+        // correspond à la forme résolue réellement rapportée : après
+        // une bascule hors catalogue (full id, variante, extra_model
+        // sans init.realign), i.model pointe encore l'ANCIEN alias et
+        // ce resolved serait un candidat périmé — l'ancien modèle
+        // réapparaîtrait via ses sous-agents dans modelUsage (#538
+        // revue r5). Init pas encore vu → on garde resolved, seule
+        // source de forme résolue.
+        let resolved_trusted =
+            resolved.is_empty() || i.init_model.is_empty() || i.init_model == resolved;
+        // Formes résolues = candidates au matching ET références de
+        // lane ; le sélecteur i.model n'est candidat qu'au matching.
+        let resolved_forms: Vec<String> = [
+            i.init_model.clone(),
+            if resolved_trusted {
+                resolved
+            } else {
+                String::new()
+            },
+            i.stream_model.clone(),
+        ]
+        .into_iter()
+        .filter(|c| !c.is_empty())
+        .collect();
+        let mut cands = resolved_forms.clone();
+        // Le sélecteur i.model n'est candidat que s'il correspond à la
+        // forme résolue rapportée : égal à init_model (full id
+        // sélectionné), alias catalogue qui résout vers init_model,
+        // ou init pas encore vu. Sinon il est PÉRIMÉ (bascule hors
+        // catalogue sans realign) et sa clé exacte ré-apprendrait la
+        // fenêtre de l'ancien modèle (#538 revue r6/r7). On ne le
+        // réécrit jamais : c'est le currentValue annoncé.
+        let selector_trusted = i.init_model.is_empty()
+            || i.model == i.init_model
+            || i.models
+                .iter()
+                .any(|m| m.value == i.model && m.resolved == i.init_model);
+        if selector_trusted && !i.model.is_empty() {
+            cands.push(i.model.clone());
         }
-    }
+        // Lane attendue : la décoration […] de la première forme
+        // résolue qui en porte une. Deux décorations distinctes =
+        // lane incertaine → None.
+        let mut deco = String::new();
+        let mut conflict = false;
+        for c in &resolved_forms {
+            let d = deco_of(c);
+            if d.is_empty() {
+                continue;
+            }
+            if deco.is_empty() {
+                deco = d.to_string();
+            } else if deco != d {
+                conflict = true;
+            }
+        }
+        (cands, (!conflict).then_some(deco))
+    };
+    let main_deco = lane?;
+    let cw_of = |m: &Value| m.get("contextWindow").and_then(Value::as_u64);
+    let mut proofs = std::collections::BTreeSet::new();
     for cand in &candidates {
-        for m in mu.values() {
-            if m.get("canonicalModel").and_then(Value::as_str) == Some(cand.as_str()) {
-                if let Some(cw) = m.get("contextWindow").and_then(Value::as_u64) {
-                    return Some(cw);
+        if deco_of(cand) == main_deco {
+            if let Some(cw) = mu.get(cand.as_str()).and_then(cw_of) {
+                proofs.insert(cw);
+            }
+        }
+        for (key, m) in mu {
+            if deco_of(key) == main_deco
+                && m.get("canonicalModel").and_then(Value::as_str) == Some(cand.as_str())
+            {
+                if let Some(cw) = cw_of(m) {
+                    proofs.insert(cw);
                 }
             }
         }
     }
-    mu.values()
-        .filter_map(|m| m.get("contextWindow").and_then(Value::as_u64))
-        .max()
+    if proofs.len() == 1 {
+        proofs.iter().next().copied()
+    } else {
+        None
+    }
 }
 
 /// Fenêtre de contexte de repli quand modelUsage n'a pas encore

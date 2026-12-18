@@ -1012,9 +1012,23 @@ export class ChatView {
     const used = app.current?.context_used;
     const size = app.current?.context_size;
     if (used == null || !size) {
-      el.hidden = true;
+      // Aucun usage rapporté (agent sans usage_update — vieil
+      // adaptateur codex, providers tiers) : pastille honnête
+      // « non rapporté » plutôt que rien ou une valeur inventée (#538).
+      // .ctx-na n'est pas masqué par les paliers container (contrairement
+      // à .ctx-pct).
+      if (!app.current) {
+        el.hidden = true;
+        return;
+      }
+      el.hidden = false;
+      el.classList.add("ctx-na");
+      el.classList.remove("ctx-hot");
+      el.innerHTML = `<span class="ctx-na-txt">${esc(t("ctx_none"))}</span>`;
+      el.title = t("ctx_none_title");
       return;
     }
+    el.classList.remove("ctx-na");
     const pct = Math.round((used / size) * 100);
     el.hidden = false;
     el.innerHTML =
