@@ -92,6 +92,7 @@ impl Daemon {
                     // jusqu'à expiration du cache (review #592).
                     command_path_flush();
                     self.reload_agent_profiles().await;
+                    self.kick_caps_probe(&agent);
                     return Ok(v);
                 }
                 Err(e) => {
@@ -105,6 +106,7 @@ impl Daemon {
                                 Ok(v) => {
                                     command_path_flush();
                                     self.reload_agent_profiles().await;
+                                    self.kick_caps_probe(&agent);
                                     return Ok(v);
                                 }
                                 Err(e2) => last_err = format!("{e}\n--prefix user : {e2}"),
@@ -115,6 +117,26 @@ impl Daemon {
             }
         }
         bail!("installing adapter \"{agent}\" failed — {last_err}")
+    }
+
+    /// Sonde caps en tâche de fond après une install réussie (#537) :
+    /// le sweep périodique (1 profil / 30 min) laissait une fenêtre où
+    /// l'agent fraîchement installé n'avait aucune annonce — la
+    /// création de session retombait sur la saisie libre, pile au
+    /// moment où l'utilisateur en crée une (« la première fois »).
+    /// L'install vient de finir, l'utilisateur est en attente : c'est
+    /// le moment naturel. Échec non bloquant — le sweep rattrapera,
+    /// probe_lock sérialise avec un refresh explicite.
+    fn kick_caps_probe(self: &Arc<Self>, agent: &str) {
+        let this = Arc::clone(self);
+        let agent = agent.to_string();
+        tokio::spawn(async move {
+            if let Err(e) = this.probe_agent_caps(&agent).await {
+                tracing::warn!(
+                    "post-install caps probe for \"{agent}\" failed (sweep will retry): {e:#}"
+                );
+            }
+        });
     }
 }
 
