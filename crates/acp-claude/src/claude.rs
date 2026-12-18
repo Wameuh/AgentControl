@@ -56,6 +56,12 @@ pub struct Info {
     /// d'un assistant hors sidechain) — candidat privilégié pour
     /// choisir l'entrée `modelUsage` du modèle principal (#508).
     pub stream_model: String,
+    /// Id de modèle RÉSOLU rapporté par `system/init.model` — même
+    /// namespace que les clés `result.modelUsage` (lui seul fait foi
+    /// pour la lane `[…]` : le sélecteur `i.model` peut être décoré
+    /// `fable[1m]` alors que les clés restent nues, et inversement
+    /// #538 revue).
+    pub init_model: String,
     /// Tier long-contexte actif : beta `context-1m*` vue dans
     /// `betas` de system/init — conditionne le repli de fenêtre tant
     /// que modelUsage n'a pas parlé (#508).
@@ -411,6 +417,9 @@ impl Shared {
             // le prochain message assistant le repeuplera (#538).
             i.usage_size = 0;
             i.stream_model.clear();
+            // init_model = modèle résolu de l'ANCIENNE sélection :
+            // périmé aussi — le prochain system/init le repeuplera.
+            i.init_model.clear();
         }
         self.emit_config_options();
     }
@@ -799,6 +808,7 @@ pub async fn spawn(
             effort: String::new(),
             usage_size: 0,
             stream_model: String::new(),
+            init_model: String::new(),
             has_1m_beta: false,
             context_used: 0,
             cost_total: 0.0,
@@ -1089,6 +1099,10 @@ async fn handle_system(shared: &Arc<Shared>, v: &Value) {
             // et « opus » → claude-opus-5-5), réaligner écraserait le
             // choix explicite à chaque system/init (#496).
             if let Some(resolved) = v.get("model").and_then(Value::as_str) {
+                // Forme RÉSOLUE rapportée par claude — même namespace
+                // que les clés modelUsage : référence de lane pour
+                // usage_size (#538 revue).
+                i.init_model = resolved.to_string();
                 let cur_ok = i
                     .models
                     .iter()
@@ -1972,17 +1986,18 @@ struct Usage {
 /// exacte + canonicalModel) doivent donner la MÊME contextWindow,
 /// et une entrée n'est admissible que si sa clé porte la même
 /// décoration `[…]` que la lane du modèle principal. La lane est
-/// dérivée du premier candidat qui en porte une — `resolvedModel`
-/// (souvent décoré `modele[1m]`), la valeur modèle courante (les
-/// `extra_models` décorés comme `fable[1m]` ne figurent pas dans
-/// `i.models` : leur `resolved` est vide) ou le dernier modèle du
-/// stream ; deux décorations distinctes = lane incertaine → aucune
-/// preuve n'est admissible. Une clé nue ou d'une autre lane peut
-/// désigner un sous-agent épinglé au même modèle de base
-/// (`claude-opus-5` 200k pendant que le principal tourne
-/// `claude-opus-5[1m]` 1M) — ni l'une ni l'autre ne doivent écrire
-/// `usage_size` : on retourne None et le repli dynamique (modèle +
-/// tier beta) tient lieu (#538).
+/// dérivée des seules formes RÉSOLUES — `system/init.model` (conservé
+/// dans `init_model`, même namespace que les clés), `resolvedModel`
+/// du catalogue, dernier modèle du stream ; le sélecteur `i.model`
+/// n'y participe JAMAIS : `fable[1m]` demandé peut être rapporté nu
+/// (`claude-fable-5`) aussi bien que suffixé selon le preset, et
+/// c'est la forme résolue qui fixe la décoration des clés. Deux
+/// décorations distinctes = lane incertaine → aucune preuve
+/// admissible. Une clé d'une autre lane peut désigner un sous-agent
+/// épinglé au même modèle de base (`claude-opus-5` 200k pendant que
+/// le principal tourne `claude-opus-5[1m]` 1M) — ni l'une ni l'autre
+/// ne doivent écrire `usage_size` : on retourne None et le repli
+/// dynamique (modèle + tier beta) tient lieu (#538).
 fn main_model_context_window(shared: &Shared, mu: &serde_json::Map<String, Value>) -> Option<u64> {
     fn deco_of(s: &str) -> &str {
         s.find('[').map(|p| &s[p..]).unwrap_or("")
@@ -1995,15 +2010,22 @@ fn main_model_context_window(shared: &Shared, mu: &serde_json::Map<String, Value
             .find(|m| m.value == i.model)
             .map(|m| m.resolved.clone())
             .unwrap_or_default();
-        let cands: Vec<String> = [resolved, i.stream_model.clone(), i.model.clone()]
+        // Formes résolues = candidates au matching ET références de
+        // lane ; le sélecteur i.model n'est candidat qu'au matching.
+        let resolved_forms: Vec<String> = [i.init_model.clone(), resolved, i.stream_model.clone()]
             .into_iter()
             .filter(|c| !c.is_empty())
             .collect();
-        // Lane attendue : la décoration […] du candidat qui en porte
-        // une. Deux décorations distinctes = lane incertaine → None.
+        let mut cands = resolved_forms.clone();
+        if !i.model.is_empty() {
+            cands.push(i.model.clone());
+        }
+        // Lane attendue : la décoration […] de la première forme
+        // résolue qui en porte une. Deux décorations distinctes =
+        // lane incertaine → None.
         let mut deco = String::new();
         let mut conflict = false;
-        for c in &cands {
+        for c in &resolved_forms {
             let d = deco_of(c);
             if d.is_empty() {
                 continue;

@@ -1364,8 +1364,10 @@ async fn usage_size_ignores_nude_lane_subagent_when_main_is_decorated() {
             "usage":{"input_tokens":1,"output_tokens":1},
             "total_cost_usd":0.0,"modelUsage":mu})
     };
+    // system/init.model = forme RÉSOLUE (même namespace que les clés
+    // modelUsage) : décorée ici, comme les clés du tour 1.
     let init_evt = json!({"type":"system","subtype":"init","session_id":"native-1",
-        "permissionMode":"default","model":"claude-opus-9",
+        "permissionMode":"default","model":"claude-opus-9[1m]",
         "betas":["context-1m-2025-08-07"]});
     // Tour 1 : le principal tourne la lane 1M — sa clé modelUsage est
     // la forme décorée `claude-opus-9[1m]` (resolvedModel identique).
@@ -1414,15 +1416,17 @@ async fn usage_size_ignores_nude_lane_subagent_when_main_is_decorated() {
     }
 }
 
-// #538 (revue round 3) : modèle décoré `fable[1m]` passé par
-// session/set_model SANS figurer dans les modèles d'initialize
-// (extra_models) — resolvedModel est vide, la lane doit être dérivée
-// de la valeur modèle elle-même, sinon la clé nue d'un sous-agent de
-// même base fait encore régresser la fenêtre.
+// #538 (revue round 4) : le SÉLECTEUR peut être décoré (`fable[1m]`
+// via extra_models/set_model, absent du catalogue initialize) alors
+// que la forme RÉSOLUE — system/init.model et les clés modelUsage —
+// reste nue (comportement réel constaté : la décoration [1m] des
+// clés dépend du preset, pas du sélecteur). La lane doit suivre la
+// forme résolue : la clé nue principale prouve 1M, la clé décorée
+// d'un sous-agent est rejetée.
 // ---------------------------------------------------------------------------
 
 #[tokio::test]
-async fn usage_size_lane_from_decorated_model_value_without_resolved() {
+async fn usage_size_lane_follows_resolved_form_not_selector() {
     let asst = |model: &str, input: u64| {
         json!({"type":"assistant","message":{"role":"assistant","model":model,
             "content":[{"type":"text","text":"x"}],
@@ -1436,32 +1440,35 @@ async fn usage_size_lane_from_decorated_model_value_without_resolved() {
             "usage":{"input_tokens":1,"output_tokens":1},
             "total_cost_usd":0.0,"modelUsage":mu})
     };
+    // init.model = forme résolue NUE (clés modelUsage nues aussi),
+    // alors que le sélecteur demandé sera `fable[1m]`.
     let init_evt = json!({"type":"system","subtype":"init","session_id":"native-1",
         "permissionMode":"default","model":"claude-fable-5",
         "betas":["context-1m-2025-08-07"]});
-    // Tour 1 : principal lane 1M (clé décorée) + sous-agent même base
-    // lane nue — le principal est le SEUL à pouvoir prouver 1M.
+    // Tour 1 : principal = clé NUE `claude-fable-5` à 1M ; le sous-agent
+    // décoré `claude-fable-5[1m]` à 200k doit être rejeté (lane nue).
     let turn1 = json!([
         init_evt,
         asst("claude-fable-5", 1000),
         result(json!({
-            "claude-fable-5[1m]":{"contextWindow":1000000,
+            "claude-fable-5":{"contextWindow":1000000,
                 "canonicalModel":"claude-fable-5"},
-            "claude-fable-5":{"contextWindow":200000,
+            "claude-fable-5[1m]":{"contextWindow":200000,
                 "canonicalModel":"claude-fable-5"}}))
     ]);
-    // Tour 2 : modelUsage SANS l'entrée principale — uniquement le
-    // sous-agent nu. Il ne doit rien prouver.
+    // Tour 2 : modelUsage SANS l'entrée principale — uniquement la clé
+    // décorée du sous-agent. Elle ne doit rien prouver.
     let turn2 = json!([
         asst("claude-fable-5", 2000),
         result(json!({
-            "claude-fable-5":{"contextWindow":200000,
+            "claude-fable-5[1m]":{"contextWindow":200000,
                 "canonicalModel":"claude-fable-5"}}))
     ]);
     let (mut c, _d) = start(init_scenario(json!([turn1, turn2]))).await;
     let r = handshake(&mut c).await;
     let sid = r["sessionId"].as_str().unwrap().to_string();
-    // Valeur décorée absente du catalogue initialize (extra_models).
+    // Sélecteur décoré absent du catalogue initialize (extra_models) —
+    // il ne doit PAS imposer la lane [1m] aux clés.
     c.call(
         "session/set_model",
         json!({"sessionId":sid,"modelId":"fable[1m]"}),
@@ -1481,7 +1488,7 @@ async fn usage_size_lane_from_decorated_model_value_without_resolved() {
         .collect();
     // Le 1er snapshot du tour 1 ignore le repli (fable inconnu → 200k) ;
     // dès la preuve modelUsage et pour tout le tour 2 : 1M — jamais
-    // les 200k de la lane nue.
+    // les 200k de la lane décorée.
     assert_eq!(
         sizes,
         vec![200_000, 1_000_000, 1_000_000, 1_000_000],
