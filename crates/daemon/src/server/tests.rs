@@ -3915,3 +3915,58 @@ for line in sys.stdin:
     assert!(a.agent_dead());
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+/// #536 (review) : un `resume --fresh` REFUSÉ par le cap ne doit
+/// laisser aucune mutation latente — `force_new_context` n'est armé
+/// qu'après l'admission. Sinon la reprise normale suivante
+/// repartirait en session/new et perdrait le contexte natif.
+#[tokio::test]
+async fn peer_spawn_cap_refused_fresh_keeps_native_context() {
+    let d = daemon_test("a2afresh").await;
+    install_fake_acp(&d, "fakecap").await;
+    *d.a2a.write().unwrap() = super::A2aCfg {
+        spawn_max_sessions: 1,
+        ..Default::default()
+    };
+    let _parent = insert_meta_session(&d, "s-parent", "idle", None).await;
+    // B : fille VIVANTE occupant la seule place du cap — non
+    // récupérable (idle, pas endormie).
+    let (agent, cwd, title, model, mode, prompt, group) = peer_spawn_args();
+    let r = d
+        .h_peer_spawn(
+            "s-parent".into(),
+            agent.or(Some("fakecap".into())),
+            cwd,
+            title,
+            model,
+            mode,
+            prompt,
+            group,
+        )
+        .await
+        .unwrap();
+    let b = r["session"].as_str().unwrap().to_string();
+    wait_session_state(&d, &b, "idle").await;
+    // A : fille MORTE (hors décompte) — sa résurrection a besoin
+    // d'une place que B occupe sans victime éligible → refus.
+    let a = insert_meta_session(&d, "s-fresh-a", "dead", Some("s-parent")).await;
+    let e = d
+        .h_resume_session("s-fresh-a".into(), None, true)
+        .await
+        .unwrap_err();
+    assert!(format!("{e:#}").contains("spawn_max_sessions=1"), "{e:#}");
+    assert_eq!(a.meta_snapshot().state, "dead");
+    // Cap libéré (hot-reload) : la reprise NORMALE doit repartir
+    // en session/load sur le MÊME contexte natif — pas de
+    // session/new « new-native-1 ».
+    d.a2a.write().unwrap().spawn_max_sessions = 2;
+    d.h_resume_session("s-fresh-a".into(), None, false)
+        .await
+        .unwrap();
+    wait_session_state(&d, "s-fresh-a", "idle").await;
+    assert_eq!(
+        a.meta_snapshot().native_session_id.as_deref(),
+        Some("native-s-fresh-a"),
+        "le flag force_new_context ne doit pas survivre au refus"
+    );
+}

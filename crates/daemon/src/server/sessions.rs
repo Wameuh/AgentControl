@@ -617,19 +617,25 @@ impl Daemon {
         }
         // Abandon du contexte natif (« resume --fresh », bouton
         // client pendant un long chargement) : le prochain spawn
-        // part en session/new — journal local conservé. Le flag
-        // force_new_context couvre aussi un spawn déjà en file
-        // derrière le spawn_lock qui aurait capturé l'ancien id.
+        // part en session/new — journal local conservé.
         if fresh {
             if native_id.is_some() {
                 anyhow::bail!("fresh and native_id are mutually exclusive");
             }
-            s.force_new_context();
             // Place réservée AVANT le kill : sans guard, la session
             // sortirait du décompte entre kill_for_respawn et le
             // mark_spawning du respawn — un spawn concurrent
-            // prendrait sa place a2a/profil (#536 review).
+            // prendrait sa place a2a/profil (#536 review). Le flag
+            // n'est armé qu'APRÈS l'admission : un refus ne doit
+            // laisser aucune mutation latente (sinon le prochain
+            // spawn normal perdrait le contexte natif pour rien).
             let slot = self.ensure_respawn_slots(&s).await?;
+            // Abandon du contexte natif (« resume --fresh », bouton
+            // client pendant un long chargement) : le prochain spawn
+            // part en session/new — journal local conservé. Le flag
+            // force_new_context couvre aussi un spawn déjà en file
+            // derrière le spawn_lock qui aurait capturé l'ancien id.
+            s.force_new_context();
             // Avorte un spawn/session/load en vol : le kill
             // invalide la génération — l'essai courant se solde
             // « supplanté » et libère le spawn_lock.
@@ -685,6 +691,11 @@ impl Daemon {
         // échouer le respawn final (#536 review).
         let mut slot = None;
         if rebind {
+            // Garde de slot AVANT toute mutation : un refus
+            // d'admission ne doit ni tuer ni stamper — la marque
+            // de reset survivrait au refus et de futurs steers
+            // seraient classés « contexte reset » sans reset réel.
+            slot = Some(self.ensure_respawn_slots(&s).await?);
             // Le journal va repartir à zéro : les steers en vol
             // capturés avant le rebind appartiennent à l'ancienne
             // conversation — stamp AVANT le kill pour que leur tâche
@@ -705,7 +716,6 @@ impl Daemon {
             // bayer l'essai — sinon la garde anti-doublon de
             // spawn_agent sauterait le respawn et la session
             // resterait sur l'ancienne session native.
-            slot = Some(self.ensure_respawn_slots(&s).await?);
             s.kill_for_respawn().await;
             // Comme clear_context : l'event de contrôle part
             // dans l'ancienne numérotation, avant le reset.
