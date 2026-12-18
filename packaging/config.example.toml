@@ -234,6 +234,11 @@ DEVIN_MODEL = "{model}"
 # CODEX_PATH must point to the installed codex binary: without it the
 # adapter runs its bundled @openai/codex npm package (and under npx,
 # "codex" in PATH would be the npm wrapper, not the real CLI).
+# Context gauge: the adapter must emit ACP `usage_update` (zed ≥0.9.5,
+# fork 2.x) AND codex must know the model's context window —
+# otherwise the client gauge stays « — » by design. The archived zed
+# adapter's catalog goes stale (ChatGPT accounts get model_not_found
+# on every advertised model) — keep the @agentclientprotocol fork.
 [agents.codex]
 name = "Codex CLI"
 command = ["codex-acp"]

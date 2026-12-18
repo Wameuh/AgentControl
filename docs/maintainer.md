@@ -872,6 +872,18 @@ trackée n'est jamais exclue).
   required to the standalone codex binary: otherwise the adapter takes
   its bundled `@openai/codex` npm (optional dep missing on arm64), and
   via npx `codex` in PATH is the npm wrapper, not the real CLI.
+  Context gauge (#539, verified live 2026-12-18): the adapter emits
+  ACP `usage_update` {used,size} — daemon `acp::map_update` →
+  `EventKind::UsageUpdate` → `meta.context_used/size` → client gauge.
+  Requires an adapter new enough to map codex `tokenUsage` →
+  `usage_update` (zed ≥ 0.9.5, fork 2.x) AND codex-side
+  `model_context_window` populated — a model/provider without a known
+  window stays silent by design (the « Contexte — » badge covers it).
+  Stale-catalog caveat: zed codex-acp 0.16.0 advertises gpt-5.x models
+  a ChatGPT account rejects wholesale (`model_not_found`,
+  `model_not_in_accessible_catalog`) → every turn fails before any
+  usage_update; the maintained fork's catalog tracks codex releases
+  (gpt-6-luna…). Prefer the fork — `install` already tries it first.
 - Claude: `acp-claude` (in-house, #280, sole automatic adapter since
   #285) spawns the real `claude` CLI
   (`-p --input-format stream-json`) → the CLI must be installed
