@@ -1629,6 +1629,77 @@ async fn usage_size_resets_on_uncatalogued_model_reinit() {
     );
 }
 
+// #538 (revue round 6) : même scénario que ci-dessus mais le modèle
+// initial est un FULL ID sélectionné (valeur resolved_extras /
+// extra_models, pas l'alias catalogue) — i.model appartient alors au
+// namespace des ids résolus et ne doit pas rester un candidat périmé
+// après la re-init hors catalogue : il est réaligné sur
+// system/init.model.
+// ---------------------------------------------------------------------------
+
+#[tokio::test]
+async fn usage_size_resets_on_reinit_after_full_id_model() {
+    let asst = |model: &str, input: u64| {
+        json!({"type":"assistant","message":{"role":"assistant","model":model,
+            "content":[{"type":"text","text":"x"}],
+            "usage":{"input_tokens":input,"output_tokens":5,
+                "cache_read_input_tokens":1000,
+                "cache_creation_input_tokens":0}}})
+    };
+    let result = |mu: Value| {
+        json!({"type":"result","subtype":"success","is_error":false,
+            "stop_reason":"end_turn",
+            "usage":{"input_tokens":1,"output_tokens":1},
+            "total_cost_usd":0.0,"modelUsage":mu})
+    };
+    let init_evt = |model: &str| {
+        json!({"type":"system","subtype":"init","session_id":"native-1",
+            "permissionMode":"default","model":model,
+            "betas":["context-1m-2025-08-07"]})
+    };
+    // Tour 1 : full id `claude-opus-9-x1` (hors catalogue) — sa clé
+    // modelUsage homonyme prouve 1M.
+    let turn1 = json!([
+        init_evt("claude-opus-9-x1"),
+        asst("claude-opus-9-x1", 1000),
+        result(json!({"claude-opus-9-x1":{"contextWindow":1000000}}))
+    ]);
+    // Tour 2 : re-init vers un autre id hors catalogue ; modelUsage ne
+    // contient que l'entrée de l'ANCIEN modèle (sous-agent). Si i.model
+    // restait `claude-opus-9-x1`, la clé exacte ré-apprendrait 1M.
+    let turn2 = json!([
+        init_evt("claude-haiku-4-5-20251001"),
+        asst("claude-haiku-4-5-20251001", 500),
+        result(json!({"claude-opus-9-x1":{"contextWindow":1000000}}))
+    ]);
+    let (mut c, _d) = start(init_scenario(json!([turn1, turn2]))).await;
+    let r = handshake(&mut c).await;
+    let sid = r["sessionId"].as_str().unwrap().to_string();
+    // Sélection par full id (chemin resolved_extras / extra_models).
+    c.call(
+        "session/set_model",
+        json!({"sessionId":sid,"modelId":"claude-opus-9-x1"}),
+    )
+    .await;
+
+    send_prompt(&mut c, &sid, "one").await;
+    send_prompt(&mut c, &sid, "two").await;
+
+    let sizes: Vec<u64> = c
+        .notes
+        .lock()
+        .unwrap()
+        .iter()
+        .filter_map(|n| update_of(n, "usage_update"))
+        .filter_map(|u| u["size"].as_u64())
+        .collect();
+    assert_eq!(
+        sizes,
+        vec![1_000_000, 1_000_000, 200_000, 200_000],
+        "séquence de tailles inattendue: {sizes:?}"
+    );
+}
+
 #[tokio::test]
 async fn load_replays_transcript_in_order() {
     let (mut c, dir) = start(init_scenario(json!([]))).await;

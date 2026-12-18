@@ -1120,6 +1120,14 @@ async fn handle_system(shared: &Arc<Shared>, v: &Value) {
                 if !cur_ok {
                     if let Some(m) = i.models.iter().find(|m| m.resolved == resolved) {
                         i.model = m.value.clone();
+                    } else {
+                        // Hors catalogue (full id, variante, modèle
+                        // sélectionné par son id résolu) : i.model
+                        // devient la forme résolue RÉELLE — sinon le
+                        // sélecteur resterait l'ANCIEN id et servirait
+                        // de candidat périmé à modelUsage (#538 revue
+                        // r6).
+                        i.model = resolved.to_string();
                     }
                 }
             }
