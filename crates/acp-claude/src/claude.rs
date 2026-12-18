@@ -1118,16 +1118,16 @@ async fn handle_system(shared: &Arc<Shared>, v: &Value) {
                     .iter()
                     .any(|m| m.value == i.model && m.resolved == resolved);
                 if !cur_ok {
+                    // Realignement sur l'alias catalogue uniquement —
+                    // JAMAIS sur la forme résolue brute : i.model est
+                    // le currentValue annoncé (persisté par le démon,
+                    // réaffirmé au respawn) et doit rester la valeur
+                    // demandée (`fable[1m]`), pas `claude-fable-5`.
+                    // Hors catalogue, i.model reste tel quel et le
+                    // matching modelUsage l'exclut comme périmé (#538
+                    // revue r6/r7).
                     if let Some(m) = i.models.iter().find(|m| m.resolved == resolved) {
                         i.model = m.value.clone();
-                    } else {
-                        // Hors catalogue (full id, variante, modèle
-                        // sélectionné par son id résolu) : i.model
-                        // devient la forme résolue RÉELLE — sinon le
-                        // sélecteur resterait l'ANCIEN id et servirait
-                        // de candidat périmé à modelUsage (#538 revue
-                        // r6).
-                        i.model = resolved.to_string();
                     }
                 }
             }
@@ -2048,7 +2048,19 @@ fn main_model_context_window(shared: &Shared, mu: &serde_json::Map<String, Value
         .filter(|c| !c.is_empty())
         .collect();
         let mut cands = resolved_forms.clone();
-        if !i.model.is_empty() {
+        // Le sélecteur i.model n'est candidat que s'il correspond à la
+        // forme résolue rapportée : égal à init_model (full id
+        // sélectionné), alias catalogue qui résout vers init_model,
+        // ou init pas encore vu. Sinon il est PÉRIMÉ (bascule hors
+        // catalogue sans realign) et sa clé exacte ré-apprendrait la
+        // fenêtre de l'ancien modèle (#538 revue r6/r7). On ne le
+        // réécrit jamais : c'est le currentValue annoncé.
+        let selector_trusted = i.init_model.is_empty()
+            || i.model == i.init_model
+            || i.models
+                .iter()
+                .any(|m| m.value == i.model && m.resolved == i.init_model);
+        if selector_trusted && !i.model.is_empty() {
             cands.push(i.model.clone());
         }
         // Lane attendue : la décoration […] de la première forme

@@ -1494,6 +1494,30 @@ async fn usage_size_lane_follows_resolved_form_not_selector() {
         vec![200_000, 1_000_000, 1_000_000, 1_000_000],
         "séquence de tailles inattendue: {sizes:?}"
     );
+    // ... et le sélecteur demandé reste annoncé tel quel : i.model
+    // est le currentValue persisté par le démon (respawn/reconcile) —
+    // il ne doit JAMAIS être réécrit en forme résolue nue (#538 r7).
+    let model_value = c
+        .notes
+        .lock()
+        .unwrap()
+        .iter()
+        .filter_map(|n| update_of(n, "config_option_update"))
+        .filter_map(|u| {
+            u["configOptions"]
+                .as_array()?
+                .iter()
+                .find(|o| o["id"] == "model")?
+                .get("currentValue")?
+                .as_str()
+                .map(str::to_string)
+        })
+        .last();
+    assert_eq!(
+        model_value.as_deref(),
+        Some("fable[1m]"),
+        "currentValue modèle ne doit pas être réécrit en forme résolue"
+    );
 }
 
 #[tokio::test]
