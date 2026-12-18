@@ -2958,8 +2958,18 @@ async fn insert_meta_session(
     state: &str,
     spawned_by: Option<&str>,
 ) -> Arc<crate::session::Session> {
+    insert_meta_session_agent(d, id, state, spawned_by, "fakecap").await
+}
+
+async fn insert_meta_session_agent(
+    d: &Arc<Daemon>,
+    id: &str,
+    state: &str,
+    spawned_by: Option<&str>,
+    agent: &str,
+) -> Arc<crate::session::Session> {
     let mut tm = test_meta(id);
-    tm.agent = "fakecap".into();
+    tm.agent = agent.into();
     tm.state = state.into();
     tm.spawned_by = spawned_by.map(str::to_string);
     // native_session_id factice : requis par resume_after_crash
@@ -3637,7 +3647,7 @@ async fn peer_spawn_cap_commit_rollback_restores_victims() {
     let b = insert_meta_session(&d, "s-b", "asleep", Some("s-parent")).await;
     // section critique réelle : slot_lock tenu comme en admission.
     let guard = d.slot_lock.lock().await;
-    let (max, victims) = d.a2a_spawn_plan().await.unwrap();
+    let (max, victims) = d.a2a_spawn_plan(None).await.unwrap();
     assert_eq!(victims.len(), 2, "les deux endormies sont des victimes");
     // Entre plan et commit, B est reprise (spawn en vol) : elle
     // devient inéligible au sacrifice — A seule serait tuée et le
@@ -3649,4 +3659,62 @@ async fn peer_spawn_cap_commit_rollback_restores_victims() {
     // Rollback : A restaurée endormie — pas de meurtres partiels.
     assert_eq!(a.meta_snapshot().state, "asleep");
     assert_eq!(b.meta_snapshot().state, "asleep");
+}
+
+/// Profil « devin » factice pour les tests de fork : `h_fork_session`
+/// exige un binaire contenant "devin" — jamais exécuté dans ces
+/// tests (refus cap avant le TUI, ou ENOENT immédiat après).
+async fn install_fake_devin(d: &Arc<Daemon>) {
+    let mut profile = advisor_profile(&[]);
+    profile.name = "devin-fake".into();
+    profile.commands = vec![vec!["devin-fake".into()]];
+    d.agents.write().await.insert("devin-fake".into(), profile);
+}
+
+/// #536 (review) : forker une fille endormie à cap saturé ne doit
+/// PAS choisir la source elle-même comme victime — la source est
+/// exclue du lot : à cap=1 le fork est refusé proprement et la
+/// source reste « asleep » (pas de dégradation silencieuse en
+/// « dead », qui n'est pas réveillable par un simple envoi).
+#[tokio::test]
+async fn peer_spawn_cap_fork_asleep_source_refuses_at_saturated_cap() {
+    let d = daemon_test("a2afork1").await;
+    install_fake_devin(&d).await;
+    *d.a2a.write().unwrap() = super::A2aCfg {
+        spawn_max_sessions: 1,
+        ..Default::default()
+    };
+    let _parent = insert_meta_session(&d, "s-parent", "idle", None).await;
+    let src =
+        insert_meta_session_agent(&d, "s-src", "asleep", Some("s-parent"), "devin-fake").await;
+    let e = d.h_fork_session("s-src".into()).await.unwrap_err();
+    assert!(format!("{e:#}").contains("spawn_max_sessions=1"), "{e:#}");
+    // Source intacte : toujours endormie, pas sacrifiée.
+    assert_eq!(src.meta_snapshot().state, "asleep");
+}
+
+/// #536 (review) : même scénario à cap=2 avec une AUTRE endormie
+/// récupérable — c'est elle la victime, jamais la source du fork.
+/// Le TUI échoue ensuite (binaire factice inexistant) : le fork
+/// retourne une erreur, mais la source reste « asleep » et la
+/// victime « dead » — le sacrifice était justifié par le cap.
+#[tokio::test]
+async fn peer_spawn_cap_fork_asleep_source_sacrifices_other_victim() {
+    let d = daemon_test("a2afork2").await;
+    install_fake_devin(&d).await;
+    *d.a2a.write().unwrap() = super::A2aCfg {
+        spawn_max_sessions: 2,
+        ..Default::default()
+    };
+    let _parent = insert_meta_session(&d, "s-parent", "idle", None).await;
+    let src =
+        insert_meta_session_agent(&d, "s-src", "asleep", Some("s-parent"), "devin-fake").await;
+    let victim =
+        insert_meta_session_agent(&d, "s-vic", "asleep", Some("s-parent"), "devin-fake").await;
+    // Admission OK (victime = s-vic), puis échec TUI attendu :
+    // « devin-fake » n'existe pas — erreur fork, pas erreur cap.
+    let e = d.h_fork_session("s-src".into()).await.unwrap_err();
+    assert!(!format!("{e:#}").contains("spawn_max_sessions"), "{e:#}");
+    assert_eq!(src.meta_snapshot().state, "asleep", "source préservée");
+    assert_eq!(victim.meta_snapshot().state, "dead", "victime récupérée");
 }

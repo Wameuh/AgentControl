@@ -1108,10 +1108,15 @@ impl Daemon {
     /// la voit libre — et un appel externe long (fork TUI) ne doit
     /// JAMAIS se faire sous ce mutex, qui bloque toutes les
     /// admissions du démon (#536 review).
+    /// `a2a_exclude` : sid exclu des victims a2a — le fork d'une
+    /// session endormie ne doit jamais la choisir elle-même
+    /// (#536 review). Inutilisé pour `SlotNeed::Respawn` (une
+    /// session non comptée n'est jamais candidate endormie).
     pub(super) async fn admit_spawn_slots(
         &self,
         agent: &str,
         need: SlotNeed<'_>,
+        a2a_exclude: Option<&str>,
     ) -> Result<tokio::sync::MutexGuard<'_, ()>> {
         let guard = self.slot_lock.lock().await;
         // Décisions SOUS le verrou — jamais avant.
@@ -1129,7 +1134,7 @@ impl Daemon {
         // a2a engage des mark_dead, la place profil des sleep — les
         // deux doivent être validés avant le moindre effet de bord.
         let (a2a_max, a2a_victims) = if a2a_req {
-            self.a2a_spawn_plan().await?
+            self.a2a_spawn_plan(a2a_exclude).await?
         } else {
             (0, Vec::new())
         };
@@ -1166,8 +1171,9 @@ impl Daemon {
         &self,
         s: &Session,
     ) -> Result<tokio::sync::MutexGuard<'_, ()>> {
-        let agent = s.meta_snapshot().agent;
-        self.admit_spawn_slots(&agent, SlotNeed::Respawn(s)).await
+        let meta = s.meta_snapshot();
+        self.admit_spawn_slots(&meta.agent, SlotNeed::Respawn(s), Some(&meta.id))
+            .await
     }
 
     // -----------------------------------------------------------------------

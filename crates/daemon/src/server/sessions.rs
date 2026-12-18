@@ -420,12 +420,16 @@ impl Daemon {
         // tout l'appel via les flags (#536 review).
         let was_alive = s.is_alive();
         let (session2, sid2, meta2) = {
+            // `session` exclu des victims a2a : forker une fille
+            // endormie à cap saturé ne doit pas la passer à dead —
+            // le refus propre prime (#536 review).
             let slot_guard = self
                 .admit_spawn_slots(
                     &meta.agent,
                     SlotNeed::New {
                         a2a: meta.spawned_by.is_some(),
                     },
+                    Some(session.as_str()),
                 )
                 .await?;
             // Session AgentControl pour le fork : clone du meta

@@ -156,8 +156,10 @@ impl Daemon {
             anyhow::bail!("a2a disabled (config [a2a] enabled)");
         }
         // Rate-limit APRÈS hot-reload + enabled : les spawns refusés
-        // (désactivé, agent inconnu, cap) ne consomment pas le budget
-        // et voient la valeur fraîche de spawn_per_min (#536 review).
+        // en amont (désactivé, agent inconnu, cwd) ne consomment pas
+        // le budget et voient la valeur fraîche de spawn_per_min.
+        // Un refus de CAP, lui, le consomme — volontairement : ça
+        // borne les boucles de retry contre un cap saturé (#536).
         self.spawn_rate_check(&from)?;
         // Admission TOUT-OU-RIEN sous LE MÊME slot_lock : cap a2a
         // (plan sans mutation puis commit) PUIS place d'instance —
@@ -166,7 +168,7 @@ impl Daemon {
         // le décompte ensemble, et la récupération d'une fille
         // endormie est atomique vis-à-vis des autres réservations.
         let _slot = self
-            .admit_spawn_slots(&agent_id, SlotNeed::New { a2a: true })
+            .admit_spawn_slots(&agent_id, SlotNeed::New { a2a: true }, None)
             .await?;
         // Modèle/mode hérités seulement si même agent : leur
         // vocabulaire est propre à chaque CLI ("bypass" devin ne
@@ -406,7 +408,14 @@ impl Daemon {
     /// place profil ou le cwd ne doit pas tuer de fille endormie
     /// (#536 review).
     /// `pub(super)` : utilisée aussi par `sessions` (fork, respawn).
-    pub(super) async fn a2a_spawn_plan(&self) -> Result<(u32, Vec<Arc<Session>>)> {
+    /// `exclude` : sid à ne JAMAIS choisir comme victime — le fork
+    /// d'une session endormie passerait sinon sa propre source au
+    /// `mark_dead` alors que l'opération doit la préserver (voire
+    /// la refuser proprement à cap saturé — #536 review).
+    pub(super) async fn a2a_spawn_plan(
+        &self,
+        exclude: Option<&str>,
+    ) -> Result<(u32, Vec<Arc<Session>>)> {
         let max = self.a2a.read().unwrap().spawn_max_sessions;
         if max == 0 {
             anyhow::bail!(
@@ -417,7 +426,7 @@ impl Daemon {
                 self.config_path().display()
             );
         }
-        let (counted, victims) = self.a2a_cap_state().await;
+        let (counted, victims) = self.a2a_cap_state(exclude).await;
         if counted < max as usize {
             return Ok((max, Vec::new()));
         }
@@ -512,7 +521,7 @@ impl Daemon {
     /// l'atomicité multi-caps n'y est pas en jeu.
     /// `pub(super)` : appelée aussi par `sessions::watchdog_respawn`.
     pub(super) async fn ensure_a2a_spawn_slot(&self) -> Result<()> {
-        let (max, victims) = self.a2a_spawn_plan().await?;
+        let (max, victims) = self.a2a_spawn_plan(None).await?;
         self.a2a_commit_reclaim(max, victims).await
     }
 
@@ -529,19 +538,21 @@ impl Daemon {
 
     /// Décompte du cap + candidates endormies (`spawned_by` posé
     /// obligatoirement — une session utilisateur endormie n'est JAMAIS
-    /// une victime) — `slot_lock` tenu par l'appelant.
-    async fn a2a_cap_state(&self) -> (usize, Vec<Arc<Session>>) {
+    /// une victime ; `exclude` sort la source d'un fork du lot sans
+    /// la sortir du décompte) — `slot_lock` tenu par l'appelant.
+    async fn a2a_cap_state(&self, exclude: Option<&str>) -> (usize, Vec<Arc<Session>>) {
         let sessions = self.sessions.read().await;
         let mut counted = 0usize;
         let mut asleep = Vec::new();
         for s in sessions.values() {
-            if s.meta_snapshot().spawned_by.is_none() {
+            let m = s.meta_snapshot();
+            if m.spawned_by.is_none() {
                 continue;
             }
             if a2a_counts(s) {
                 counted += 1;
             }
-            if s.meta_snapshot().state == "asleep" {
+            if m.state == "asleep" && Some(m.id.as_str()) != exclude {
                 asleep.push(Arc::clone(s));
             }
         }
