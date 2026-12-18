@@ -133,7 +133,7 @@ pub(crate) const KNOWN_ADAPTERS: &[AdapterSpec] = &[
         detect: &["codex"],
         install_hint: "npm i -g @agentclientprotocol/codex-acp — the \
              maintained fork (current model catalog + context gauge \
-             via usage_update) ; @zed-industries/codex-acp is archived \
+             via usage_update); @zed-industries/codex-acp is archived \
              and may get every model rejected (model_not_found) — the \
              `codex` CLI alone does not speak ACP",
         // zed-industries/codex-acp est archivé — @agentclientprotocol

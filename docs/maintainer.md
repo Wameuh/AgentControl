@@ -879,9 +879,10 @@ trackée n'est jamais exclue).
   `EventKind::UsageUpdate` → `meta.context_used/size` → client gauge.
   Requires an adapter new enough to map codex `tokenUsage` →
   `usage_update` (zed ≥ 0.9.5, fork 2.x) AND codex-side
-  `model_context_window` populated — a model/provider without a known
-  window stays silent by design: the client shows an honest
-  « Context — » badge (`ctx_none`, #538) until the first
+  `model_context_window` populated (for a model codex doesn't know,
+  set `model_context_window` in codex `config.toml`) — a model/provider
+  without a known window stays silent by design: the client shows an
+  honest « Context — » badge (`ctx_none`, #538) until the first
   `usage_update` with `used` and a positive `size`.
   Stale-catalog caveat: zed codex-acp 0.16.0 advertises gpt-5.x models
   a ChatGPT account rejects wholesale (`model_not_found`,
