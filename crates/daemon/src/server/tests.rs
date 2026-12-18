@@ -2989,7 +2989,9 @@ async fn wait_session_state(d: &Arc<Daemon>, sid: &str, want: &str) {
     }
 }
 
-fn peer_spawn_args() -> (
+/// Args de `h_peer_spawn` tous `None` — déstructurée puis seul
+/// `agent` est injecté (`fakecap`) dans les tests du cap.
+type PeerSpawnArgs = (
     Option<String>,
     Option<String>,
     Option<String>,
@@ -2997,7 +2999,9 @@ fn peer_spawn_args() -> (
     Option<String>,
     Option<String>,
     Option<String>,
-) {
+);
+
+fn peer_spawn_args() -> PeerSpawnArgs {
     (None, None, None, None, None, None, None)
 }
 

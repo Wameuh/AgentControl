@@ -438,7 +438,7 @@ impl Daemon {
                     && !s.catalogue_override_active()
             })
             .collect();
-        victims.sort_by_cached_key(|s| last_event_ts(s));
+        victims.sort_by_cached_key(last_event_ts);
         let need = counted + 1 - max as usize;
         if victims.len() < need {
             anyhow::bail!("{}", self.a2a_cap_error(counted, max));

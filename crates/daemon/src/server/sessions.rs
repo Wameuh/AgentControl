@@ -1048,7 +1048,7 @@ impl Daemon {
         // session hors décompte pourrait dépasser spawn_max_sessions.
         // Refus = même traitement qu'un échec de spawn (retry borné
         // pour DeadBackend, dead sinon).
-        if meta.spawned_by.is_some() && !peers::a2a_counts(&s) {
+        if meta.spawned_by.is_some() && !peers::a2a_counts(s) {
             if let Err(e) = self.ensure_a2a_spawn_slot().await {
                 warn!("[{sid}] watchdog respawn refused by a2a cap: {e:#}");
                 s.emit(EventKind::Error {
