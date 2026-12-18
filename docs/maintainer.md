@@ -334,7 +334,12 @@ HOME the command gets `--prefix ~/.npm-global` (already in
 `agent_path_dirs`), with the same fallback on EACCES; an already
 resolvable adapter is a `{already:true}` no-op and candidates are
 tried in order until a `commands` binary resolves. Success triggers
-`reload_agent_profiles` → `available:true` without restart.
+`reload_agent_profiles` → `available:true` without restart, then a
+background `probe_agent_caps` for the profile (#537 — the 30 min
+caps sweep would otherwise leave a window with no announcement
+right when the user creates the first session); the new-session
+dialog polls `agent_caps` until the snapshot lands and patches the
+agent entry in place.
 `daemon_status.agent_install` advertises the capability.
 
 **Agent profile per role** (`backlog_orchestrator` params, hot-settable

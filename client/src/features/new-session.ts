@@ -314,13 +314,20 @@ export class NewSessionDialog {
   /** install_agent_adapter (npm i -g déclaré par le registre, #277)
    *  puis rechargement de la liste — l'install peut dépasser le
    *  timeout RPC 60 s (gros paquet) : on recharge QUAND MÊME après
-   *  une erreur, le binaire a pu atterrir entre-temps. */
+   *  une erreur, le binaire a pu atterrir entre-temps. Le probe caps
+   *  post-install tourne côté démon en tâche de fond (plusieurs
+   *  secondes) : pollAgentCaps racole les caps à leur arrivée pour
+   *  que la « première session » ne garde pas la saisie libre. */
   private async installAgent(agent: string) {
     if (this.installing.has(agent)) return;
     this.installing.add(agent);
     this.renderMissingAgents();
     dlgErr("f-err", null);
-    const conn = ($("f-conn") as HTMLSelectElement).value || undefined;
+    // Conn figée pour tout l'install : le RPC peut durer ~60 s+ et
+    // l'utilisateur peut changer de serveur entre-temps — le probe
+    // caps doit suivre la conn qui a reçu l'install, pas la nouvelle.
+    const connKey = this.dlgConn();
+    const conn = connKey || undefined;
     try {
       await call("install_agent_adapter", {
         agent,
@@ -330,7 +337,68 @@ export class NewSessionDialog {
       dlgErr("f-err", String(e));
     }
     this.installing.delete(agent);
-    this.loadAgents(($("f-conn") as HTMLSelectElement).value);
+    this.loadAgents(connKey);
+    void this.pollAgentCaps(agent, connKey);
+  }
+
+  /** Sonde `agent_caps` jusqu'à ce que le probe post-install ait
+   *  écrit le snapshot (borné ~80 s, silencieux) — puis patch l'entrée
+   *  agents en place et re-rend le dialogue. Sans ça, la liste
+   *  rechargée juste après l'install figeait `caps` absent : le
+   *  dialogue restait en saisie libre jusqu'à fermeture/réouverture
+   *  (#537 revue). Un probe en échec laisse le sweep périodique
+   *  finir le travail — on ne poll pas indéfiniment. */
+  private async pollAgentCaps(agent: string, conn: string) {
+    // Caps déjà connues (re-install, snapshot pré-existant) → rien à faire.
+    const known = this.agentsCache.get(conn)?.find((a) => a.id === agent)?.caps;
+    if (known) return;
+    for (let i = 0; i < 20; i++) {
+      await new Promise((r) => setTimeout(r, 4000));
+      if (!($("dlg-new") as HTMLDialogElement).open) return;
+      try {
+        const d = await call<{
+          caps?: AgentCaps | null;
+          caps_bounded?: boolean;
+        }>("agent_caps", {
+          agent,
+          ...(conn ? { conn } : {}),
+        });
+        if (!d?.caps) continue;
+        this.patchAgentCaps(agent, conn, d.caps, d.caps_bounded);
+        return;
+      } catch {
+        // Vieux démon sans agent_caps ou profil retiré entre-temps :
+        // la saisie libre reste le repli prévu — on arrête de poller.
+        return;
+      }
+    }
+  }
+
+  /** Injecte des caps fraîchement sondées dans le cache de LA
+   *  connexion ciblée et dans la liste affichée — re-render des
+   *  selects seulement si le dialogue montre encore cette conn
+   *  (sinon this.agents est la liste d'une autre connexion, où un
+   *  même id d'agent capterait des caps étrangères). */
+  private patchAgentCaps(
+    agent: string,
+    conn: string,
+    caps: AgentCaps,
+    capsBounded?: boolean,
+  ) {
+    const cached = this.agentsCache.get(conn)?.find((a) => a.id === agent);
+    if (cached) {
+      cached.caps = caps;
+      cached.caps_bounded = capsBounded || undefined;
+    }
+    if (this.dlgConn() !== conn) return;
+    const cur = this.agents.find((a) => a.id === agent);
+    if (cur) {
+      cur.caps = caps;
+      cur.caps_bounded = capsBounded || undefined;
+    }
+    if (!($("dlg-new") as HTMLDialogElement).open) return;
+    this.applyAgentCaps();
+    this.renderModelList();
   }
 
   /** Remplit le select agent : cache de la connexion d'abord
