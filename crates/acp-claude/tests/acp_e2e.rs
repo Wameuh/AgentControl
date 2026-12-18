@@ -1560,6 +1560,75 @@ async fn usage_size_resets_on_model_switch() {
     );
 }
 
+// #538 (revue round 5) : la bascule de modèle peut aussi arriver par
+// une RE-INIT vers un id hors catalogue (full id, variante, /model
+// interne) — pas seulement par session/set_model. Le reset doit
+// jouer sur le changement de system/init.model, et le resolvedModel
+// de l'ANCIEN alias catalogue ne doit plus servir de candidat :
+// sinon l'entrée modelUsage de l'ancien modèle (sous-agent opus)
+// ré-apprendrait la fenêtre périmée.
+// ---------------------------------------------------------------------------
+
+#[tokio::test]
+async fn usage_size_resets_on_uncatalogued_model_reinit() {
+    let asst = |model: &str, input: u64| {
+        json!({"type":"assistant","message":{"role":"assistant","model":model,
+            "content":[{"type":"text","text":"x"}],
+            "usage":{"input_tokens":input,"output_tokens":5,
+                "cache_read_input_tokens":1000,
+                "cache_creation_input_tokens":0}}})
+    };
+    let result = |mu: Value| {
+        json!({"type":"result","subtype":"success","is_error":false,
+            "stop_reason":"end_turn",
+            "usage":{"input_tokens":1,"output_tokens":1},
+            "total_cost_usd":0.0,"modelUsage":mu})
+    };
+    let init_evt = |model: &str| {
+        json!({"type":"system","subtype":"init","session_id":"native-1",
+            "permissionMode":"default","model":model,
+            "betas":["context-1m-2025-08-07"]})
+    };
+    // Tour 1 : opus (catalogué via alias default) apprend 1M.
+    let turn1 = json!([
+        init_evt("claude-opus-9"),
+        asst("claude-opus-9", 1000),
+        result(json!({"claude-opus-9":{"contextWindow":1000000}}))
+    ]);
+    // Tour 2 : RE-INIT vers un full id haiku ABSENT du catalogue —
+    // i.model reste « default » (resolved claude-opus-9, périmé) ;
+    // modelUsage ne contient que l'entrée de l'ancien modèle (sous-
+    // agent opus). Sans reset ni exclusion du resolved périmé, la
+    // fenêtre 1M serait ré-apprise.
+    let turn2 = json!([
+        init_evt("claude-haiku-4-5-20251001"),
+        asst("claude-haiku-4-5-20251001", 500),
+        result(json!({"claude-opus-9":{"contextWindow":1000000}}))
+    ]);
+    let (mut c, _d) = start(init_scenario(json!([turn1, turn2]))).await;
+    let r = handshake(&mut c).await;
+    let sid = r["sessionId"].as_str().unwrap().to_string();
+
+    send_prompt(&mut c, &sid, "one").await;
+    send_prompt(&mut c, &sid, "two").await;
+
+    let sizes: Vec<u64> = c
+        .notes
+        .lock()
+        .unwrap()
+        .iter()
+        .filter_map(|n| update_of(n, "usage_update"))
+        .filter_map(|u| u["size"].as_u64())
+        .collect();
+    // [1M, 1M] tour 1 ; tour 2 : repli haiku 200k — jamais le 1M de
+    // l'ancien modèle.
+    assert_eq!(
+        sizes,
+        vec![1_000_000, 1_000_000, 200_000, 200_000],
+        "séquence de tailles inattendue: {sizes:?}"
+    );
+}
+
 #[tokio::test]
 async fn load_replays_transcript_in_order() {
     let (mut c, dir) = start(init_scenario(json!([]))).await;

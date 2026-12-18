@@ -57,10 +57,11 @@ pub struct Info {
     /// choisir l'entrée `modelUsage` du modèle principal (#508).
     pub stream_model: String,
     /// Id de modèle RÉSOLU rapporté par `system/init.model` — même
-    /// namespace que les clés `result.modelUsage` (lui seul fait foi
-    /// pour la lane `[…]` : le sélecteur `i.model` peut être décoré
+    /// namespace que les clés `result.modelUsage`. Référence de lane
+    /// principale pour `usage_size` (avec `resolvedModel` et
+    /// `stream_model`) : le sélecteur `i.model` peut être décoré
     /// `fable[1m]` alors que les clés restent nues, et inversement
-    /// #538 revue).
+    /// (#538 revue).
     pub init_model: String,
     /// Tier long-contexte actif : beta `context-1m*` vue dans
     /// `betas` de system/init — conditionne le repli de fenêtre tant
@@ -1099,6 +1100,15 @@ async fn handle_system(shared: &Arc<Shared>, v: &Value) {
             // et « opus » → claude-opus-5-5), réaligner écraserait le
             // choix explicite à chaque system/init (#496).
             if let Some(resolved) = v.get("model").and_then(Value::as_str) {
+                // Changement de modèle RÉSOLU constaté à la re-init —
+                // catalogué ou non (full id, variante, extra_model) :
+                // la fenêtre apprise et stream_model appartiennent à
+                // l'ancien modèle → même reset que set_model (#538).
+                // init_model vide = premier init → rien à réinitialiser.
+                if !i.init_model.is_empty() && i.init_model != resolved {
+                    i.usage_size = 0;
+                    i.stream_model.clear();
+                }
                 // Forme RÉSOLUE rapportée par claude — même namespace
                 // que les clés modelUsage : référence de lane pour
                 // usage_size (#538 revue).
@@ -1109,12 +1119,7 @@ async fn handle_system(shared: &Arc<Shared>, v: &Value) {
                     .any(|m| m.value == i.model && m.resolved == resolved);
                 if !cur_ok {
                     if let Some(m) = i.models.iter().find(|m| m.resolved == resolved) {
-                        // Changement de modèle constaté à l'init :
-                        // fenêtre apprise + stream_model appartiennent
-                        // à l'ancien — même reset que set_model (#538).
                         i.model = m.value.clone();
-                        i.usage_size = 0;
-                        i.stream_model.clear();
                     }
                 }
             }
@@ -2010,12 +2015,30 @@ fn main_model_context_window(shared: &Shared, mu: &serde_json::Map<String, Value
             .find(|m| m.value == i.model)
             .map(|m| m.resolved.clone())
             .unwrap_or_default();
+        // Le resolvedModel du catalogue n'est fiable que s'il
+        // correspond à la forme résolue réellement rapportée : après
+        // une bascule hors catalogue (full id, variante, extra_model
+        // sans init.realign), i.model pointe encore l'ANCIEN alias et
+        // ce resolved serait un candidat périmé — l'ancien modèle
+        // réapparaîtrait via ses sous-agents dans modelUsage (#538
+        // revue r5). Init pas encore vu → on garde resolved, seule
+        // source de forme résolue.
+        let resolved_trusted =
+            resolved.is_empty() || i.init_model.is_empty() || i.init_model == resolved;
         // Formes résolues = candidates au matching ET références de
         // lane ; le sélecteur i.model n'est candidat qu'au matching.
-        let resolved_forms: Vec<String> = [i.init_model.clone(), resolved, i.stream_model.clone()]
-            .into_iter()
-            .filter(|c| !c.is_empty())
-            .collect();
+        let resolved_forms: Vec<String> = [
+            i.init_model.clone(),
+            if resolved_trusted {
+                resolved
+            } else {
+                String::new()
+            },
+            i.stream_model.clone(),
+        ]
+        .into_iter()
+        .filter(|c| !c.is_empty())
+        .collect();
         let mut cands = resolved_forms.clone();
         if !i.model.is_empty() {
             cands.push(i.model.clone());
