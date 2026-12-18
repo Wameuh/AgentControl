@@ -1397,17 +1397,14 @@ async fn usage_size_resets_on_model_switch() {
         .filter_map(|n| update_of(n, "usage_update"))
         .filter_map(|u| u["size"].as_u64())
         .collect();
-    assert!(!sizes.is_empty(), "aucune usage_update");
-    // Toutes les émissions du tour 2 doivent être à 200k — jamais le
-    // 1M de l'ancien modèle.
-    let pos = sizes
-        .iter()
-        .position(|&s| s == 200_000)
-        .unwrap_or(usize::MAX);
-    assert!(pos < sizes.len(), "200k jamais atteint: {sizes:?}");
-    assert!(
-        sizes[pos..].iter().all(|&s| s == 200_000),
-        "1M de l'ancien modèle persisté après set_model: {sizes:?}"
+    // Séquence EXACTE attendue : chaque tour émet le snapshot assistant
+    // puis la ré-émission du result — [1M, 1M] avant set_model puis
+    // [200k, 200k] après. Sans le reset, le snapshot du tour 2 lirait
+    // encore l'ancienne fenêtre → [1M, 1M, 1M, 200k] fautif.
+    assert_eq!(
+        sizes,
+        vec![1_000_000, 1_000_000, 200_000, 200_000],
+        "séquence de tailles inattendue: {sizes:?}"
     );
 }
 

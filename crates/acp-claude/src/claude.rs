@@ -1527,21 +1527,16 @@ async fn handle_result(shared: &Arc<Shared>, v: &Value) {
     // l'emit, sinon le premier usage_update du process rapporte le
     // repli. La map est indexée par modèle (principal + sous-agents +
     // appels secondaires) — itérer et écraser faisait osciller size
-    // 200k↔1M dans une même session (#508). Seule une correspondance
-    // EXACTE du modèle principal écrit usage_size : le repli « max de
-    // la map » n'a vu que les modèles du tour — un result à sous-agents
-    // seuls (haiku 200k) régresserait le 1M appris (#538).
+    // 200k↔1M dans une même session (#508). Seule une preuve
+    // CONSENSUELLE du modèle principal écrit usage_size : le repli
+    // « max de la map » n'a vu que les modèles du tour — un result à
+    // sous-agents seuls (haiku 200k) régresserait le 1M appris, et un
+    // seed faible installerait la fenêtre d'un sous-agent de façon
+    // persistante (#538). Preuve ambiguë (lanes 200k/1M d'un même
+    // modèle) → on n'écrit rien, le repli dynamique tient lieu.
     if let Some(mu) = v.get("modelUsage").and_then(Value::as_object) {
-        if let Some((cw, strong)) = main_model_context_window(shared, mu) {
-            let mut i = shared.info.lock().unwrap();
-            if strong {
-                i.usage_size = cw;
-            } else if i.usage_size == 0 {
-                // Seed unique : jamais sous le repli modèle+beta, qui
-                // connaît le tier 1M que la map partielle ignore.
-                let floor = fallback_context_window(i.window_model(), i.has_1m_beta);
-                i.usage_size = cw.max(floor);
-            }
+        if let Some(cw) = main_model_context_window(shared, mu) {
+            shared.info.lock().unwrap().usage_size = cw;
         }
     }
     // result.usage est un AGRÉGAT du tour (somme des appels API,
@@ -1966,23 +1961,20 @@ struct Usage {
 /// Choisit dans `result.modelUsage` l'entrée du modèle PRINCIPAL —
 /// sa `contextWindow` seule devient `usage_size` ; les sous-agents
 /// (Task) et appels secondaires ont leur propre fenêtre et ne doivent
-/// pas l'écraser (#508). Candidates dans l'ordre : dernier modèle du
-/// stream principal (`message.model` hors sidechain), résolu du
-/// modèle courant, valeur courante ; pour chacune, clé exacte puis
-/// `canonicalModel` de l'entrée (les clés peuvent être des alias ou
-/// des ids provider).
+/// pas l'écraser (#508). Candidates : résolu du modèle courant (forme
+/// la plus spécifique, possiblement décorée `[1m]`), dernier modèle
+/// du stream principal (`message.model` hors sidechain), valeur
+/// courante ; pour chacune, clé exacte puis `canonicalModel` de
+/// l'entrée (les clés peuvent être des alias ou des ids provider).
 ///
-/// Retourne `(window, strong)` : `strong` = correspondance exacte du
-/// modèle principal (clé ou canonicalModel) — la SEULE preuve qui
-/// peut réécrire une fenêtre déjà apprise. `strong = false` = repli
-/// « plus grande contextWindow de la map » : la map d'un tour ne
-/// contient que les modèles de ce tour, donc ce max peut être la
-/// fenêtre d'un sous-agent — il ne sert qu'à amorcer `usage_size`
-/// quand rien n'est encore appris (#538).
-fn main_model_context_window(
-    shared: &Shared,
-    mu: &serde_json::Map<String, Value>,
-) -> Option<(u64, bool)> {
+/// La fonction ne rend une fenêtre que sur PREUVE CONSENSUELLE :
+/// toutes les correspondances (clés exactes + canonicalModel) doivent
+/// donner la MÊME contextWindow. Deux issues distinctes = ambiguïté
+/// réelle — typiquement les lanes 200k/1M d'un même modèle
+/// (`claude-opus-5` vs `claude-opus-5[1m]`, canonicalModel commun) où
+/// une clé nue peut désigner l'entrée d'un sous-agent : on retourne
+/// None et le repli dynamique (modèle + tier beta) tient lieu (#538).
+fn main_model_context_window(shared: &Shared, mu: &serde_json::Map<String, Value>) -> Option<u64> {
     let candidates: Vec<String> = {
         let i = shared.info.lock().unwrap();
         let resolved = i
@@ -1991,33 +1983,32 @@ fn main_model_context_window(
             .find(|m| m.value == i.model)
             .map(|m| m.resolved.clone())
             .unwrap_or_default();
-        [i.stream_model.clone(), resolved, i.model.clone()]
+        [resolved, i.stream_model.clone(), i.model.clone()]
             .into_iter()
             .filter(|c| !c.is_empty())
             .collect()
     };
+    let cw_of = |m: &Value| m.get("contextWindow").and_then(Value::as_u64);
+    let mut proofs = std::collections::BTreeSet::new();
     for cand in &candidates {
-        if let Some(cw) = mu
-            .get(cand.as_str())
-            .and_then(|m| m.get("contextWindow"))
-            .and_then(Value::as_u64)
-        {
-            return Some((cw, true));
+        if let Some(cw) = mu.get(cand.as_str()).and_then(cw_of) {
+            proofs.insert(cw);
         }
     }
     for cand in &candidates {
         for m in mu.values() {
             if m.get("canonicalModel").and_then(Value::as_str) == Some(cand.as_str()) {
-                if let Some(cw) = m.get("contextWindow").and_then(Value::as_u64) {
-                    return Some((cw, true));
+                if let Some(cw) = cw_of(m) {
+                    proofs.insert(cw);
                 }
             }
         }
     }
-    mu.values()
-        .filter_map(|m| m.get("contextWindow").and_then(Value::as_u64))
-        .max()
-        .map(|cw| (cw, false))
+    if proofs.len() == 1 {
+        proofs.iter().next().copied()
+    } else {
+        None
+    }
 }
 
 /// Fenêtre de contexte de repli quand modelUsage n'a pas encore
