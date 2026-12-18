@@ -516,15 +516,6 @@ impl Daemon {
         Ok(())
     }
 
-    /// Admission cap a2a seule (plan + commit immédiat) — pour les
-    /// chemins qui ne réservent QUE le cap a2a (watchdog respawn) :
-    /// l'atomicité multi-caps n'y est pas en jeu.
-    /// `pub(super)` : appelée aussi par `sessions::watchdog_respawn`.
-    pub(super) async fn ensure_a2a_spawn_slot(&self) -> Result<()> {
-        let (max, victims) = self.a2a_spawn_plan(None).await?;
-        self.a2a_commit_reclaim(max, victims).await
-    }
-
     /// Nombre de filles agent→agent comptées par le cap
     /// (`a2a_counts`) — relecture après récupération.
     async fn a2a_counted(&self) -> usize {

@@ -3788,3 +3788,130 @@ async fn peer_spawn_cap_fork_at_max_instances_refuses_and_preserves_source() {
         "idle"
     );
 }
+
+/// #536 (review) : `watchdog_respawn` passe par l'admission
+/// COMPLÈTE — un backend mort (`agent_dead` → `is_alive()` faux)
+/// sort du décompte `max_instances` : sa place peut être reprise
+/// entre-temps. Avec `max_instances = 1` et B ayant pris la place,
+/// le respawn DeadBackend d'A doit endormir B (victime éligible)
+/// pour faire place — jamais deux instances vivantes.
+#[tokio::test]
+async fn watchdog_respawn_admits_agent_slot() {
+    let d = daemon_test("a2awdslot").await;
+    let dir = std::env::temp_dir().join(format!("ac-a2awdslot-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    // Backend qui ne meurt QUE pour session/load « native-dead » :
+    // A meurt à coup sûr, B (session/new) vit — même profil.
+    let script = dir.join("fake-wdslot.py");
+    std::fs::write(
+        &script,
+        r#"import sys, json
+
+def ok(mid, result):
+    print(json.dumps({"jsonrpc": "2.0", "id": mid, "result": result}), flush=True)
+
+def err(mid, message):
+    print(json.dumps({"jsonrpc": "2.0", "id": mid,
+        "error": {"code": -32000, "message": message}}), flush=True)
+
+def update(sid, upd):
+    print(json.dumps({"jsonrpc": "2.0", "method": "session/update",
+        "params": {"sessionId": sid, "update": upd}}), flush=True)
+
+for line in sys.stdin:
+    line = line.strip()
+    if not line:
+        continue
+    msg = json.loads(line)
+    mid = msg.get("id")
+    method = msg.get("method")
+    params = msg.get("params") or {}
+    if mid is None:
+        continue
+    if method == "initialize":
+        ok(mid, {"protocolVersion": 1,
+                 "agentCapabilities": {"loadSession": True}})
+    elif method == "session/load":
+        sid = params.get("sessionId")
+        if sid == "native-dead":
+            update(sid, {"sessionUpdate": "agent_process_exited",
+                         "message": "backend died"})
+            err(mid, "process exited during session/load")
+        else:
+            ok(mid, {"sessionId": sid})
+    elif method == "session/new":
+        ok(mid, {"sessionId": "new-native-1"})
+    elif method == "session/prompt":
+        ok(mid, {"stopReason": "end_turn"})
+"#,
+    )
+    .unwrap();
+    let mut profile = advisor_profile(&[]);
+    profile.name = "fakewdslot".into();
+    profile.commands = vec![vec!["python3".into(), script.display().to_string()]];
+    profile.max_instances = 1;
+    d.agents.write().await.insert("fakewdslot".into(), profile);
+    let cmd = vec!["python3".to_string(), script.display().to_string()];
+    let spawn = |s: &Arc<crate::session::Session>, native: Option<String>| {
+        let cmd = cmd.clone();
+        let s = Arc::clone(s);
+        async move {
+            s.spawn_agent(
+                &cmd,
+                &Default::default(),
+                native,
+                true,
+                serde_json::json!([]),
+                None,
+                crate::session::SpawnHints::default(),
+            )
+            .await
+        }
+    };
+    // A : backend mort — spawn session/load « native-dead » échoue
+    // avec notice agent_process_exited → agent_dead posé.
+    let mut tm = test_meta("s-wda");
+    tm.agent = "fakewdslot".into();
+    tm.state = "error".into();
+    tm.spawned_by = Some("s-parent".into());
+    tm.native_session_id = Some("native-dead".into());
+    tm.last_error = Some(proto::LastError {
+        message: "process exited".into(),
+        kind: "dead".into(),
+        at: proto::now_iso(),
+        count: 1,
+        retry_at: None,
+    });
+    let sdir = crate::session::Session::create_dir(&d.root, &tm).unwrap();
+    let a = crate::session::Session::open(sdir, &d.compact, Arc::clone(&d.caps)).unwrap();
+    d.sessions.write().await.insert("s-wda".into(), a.clone());
+    assert!(spawn(&a, Some("native-dead".into())).await.is_err());
+    assert!(a.agent_dead());
+    assert!(a.take_dead_respawn_request());
+    // B : session SAINE du même profil (session/new → idle) —
+    // occupe la seule place max_instances.
+    let mut tb = test_meta("s-wdb");
+    tb.agent = "fakewdslot".into();
+    tb.state = "idle".into();
+    tb.native_session_id = Some("native-b".into());
+    let bdir = crate::session::Session::create_dir(&d.root, &tb).unwrap();
+    let b = crate::session::Session::open(bdir, &d.compact, Arc::clone(&d.caps)).unwrap();
+    d.sessions.write().await.insert("s-wdb".into(), b.clone());
+    spawn(&b, None).await.expect("B spawn");
+    wait_session_state(&d, "s-wdb", "idle").await;
+    assert!(b.is_alive());
+    // Watchdog DeadBackend sur A : l'admission profil doit endormir
+    // B (seule victime idle éligible) — A retente son load et
+    // retombe en error, JAMAIS deux instances vivantes.
+    d.watchdog_respawn(&a, super::sessions::RespawnWhy::DeadBackend)
+        .await;
+    assert_eq!(
+        b.meta_snapshot().state,
+        "asleep",
+        "B doit être endormie par l'admission profil"
+    );
+    assert_eq!(a.meta_snapshot().state, "error");
+    assert!(a.agent_dead());
+    let _ = std::fs::remove_dir_all(&dir);
+}

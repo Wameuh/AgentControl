@@ -1048,14 +1048,16 @@ impl Daemon {
         };
         s.emit(EventKind::sys("watchdog_respawn", params, text));
         warn!("[{sid}] watchdog: respawn ({why:?})");
-        // Profil et places AVANT le kill (#536) : le guard couvre
-        // toute la fenêtre kill → spawn — une fille qui détient déjà
-        // sa place (vivante mais wedged) ne la perd pas dans le
-        // décompte entre kill_for_respawn et spawn_agent, et une
-        // fille hors décompte (morte, interrompue) reprend sa place
-        // a2a sans jamais doubler le cap. Le refus tue quand même la
-        // session (issue identique à l'ancien ordre : kill puis
-        // dead/note_failed).
+        // Admission COMPLÈTE et places AVANT le kill (#536) : le
+        // guard couvre toute la fenêtre kill → spawn — une session
+        // qui détient déjà ses places (vivante mais wedged) ne les
+        // perd pas dans le décompte entre kill_for_respawn et
+        // spawn_agent, et une session hors décompte (morte,
+        // interrompue, backend agent_dead — is_alive() faux donc hors
+        // max_instances) reprend ses places a2a ET profil sans
+        // jamais doubler un cap. Le refus tue quand même la session
+        // (issue identique à l'ancien ordre : kill puis
+        // dead/note_failed) et ne consomme pas DEAD_RESPAWN_MAX.
         let meta = s.meta_snapshot();
         let profile = match self.agents.read().await.get(&meta.agent).cloned() {
             Some(p) => p,
@@ -1064,24 +1066,21 @@ impl Daemon {
                 return;
             }
         };
-        let _slot_guard = self.slot_lock.lock().await;
-        // Admission cap a2a : ce chemin ressuscite une fille
-        // spawned_by SANS passer par respawn — sans réservation une
-        // session hors décompte pourrait dépasser spawn_max_sessions.
-        // Refus = même traitement qu'un échec de spawn (retry borné
-        // pour DeadBackend, dead sinon).
-        if meta.spawned_by.is_some() && !peers::a2a_counts(s) {
-            if let Err(e) = self.ensure_a2a_spawn_slot().await {
-                warn!("[{sid}] watchdog respawn refused by a2a cap: {e:#}");
+        // Admission COMPLÈTE (cap a2a + place profil) sous
+        // slot_lock : un backend mort (agent_dead) sort is_alive()
+        // donc du décompte max_instances — sans place profil, une
+        // session dont la place a été reprise entre-temps dépasserait
+        // max_instances à son respawn (#536 review). Refus = même
+        // traitement qu'un échec de spawn (kill puis
+        // dead/note_failed), sans consommer DEAD_RESPAWN_MAX.
+        let slot_guard = match self.ensure_respawn_slots(&s).await {
+            Ok(g) => g,
+            Err(e) => {
+                warn!("[{sid}] watchdog respawn refused by slot admission: {e:#}");
                 s.emit(EventKind::Error {
                     message: format!("watchdog respawn: {e:#}"),
                 });
-                // Même sort qu'un refus après kill : la session ne
-                // survivrait pas à un respawn de toute façon.
                 s.kill_for_respawn().await;
-                // Refus externe (cap) : aucun spawn n'a été tenté —
-                // la tentative comptée plus haut ne doit pas consommer
-                // DEAD_RESPAWN_MAX.
                 if why == RespawnWhy::DeadBackend {
                     s.undo_dead_respawn_attempt();
                 }
@@ -1092,7 +1091,7 @@ impl Daemon {
                 }
                 return;
             }
-        }
+        };
         // Solde les RPC en vol et invalide la génération — le
         // on_agent_exit du vieux reader se tait, la retenue d'erreur
         // (« claude process killed ») tombe avec le cycle.
@@ -1105,7 +1104,7 @@ impl Daemon {
         // le guard : la session est recomptée pendant que les autres
         // admissions restent bloquées.
         s.mark_spawning();
-        drop(_slot_guard);
+        drop(slot_guard);
         if let Err(e) = s
             .spawn_agent(
                 &cmd,
