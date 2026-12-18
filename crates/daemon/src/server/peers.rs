@@ -429,16 +429,18 @@ impl Daemon {
         }
         for s in victims.into_iter().take(need) {
             let id = s.meta_snapshot().id;
-            info!("a2a cap ({max}): retire asleep session {id} to free a spawn slot");
-            s.emit(EventKind::sys(
-                "a2a_cap_reclaim",
-                serde_json::json!({ "spawn_max_sessions": max }),
-                "session retired to free an agent→agent spawn slot — \
-                 a peer message will relaunch it",
-            ));
             // Re-vérif juste avant : un réveil a pu la reprendre entre
-            // le tri et ici — ne pas tuer une session redevenue active.
+            // le tri et ici — ne pas tuer une session redevenue active,
+            // et ne pas journaliser une récupération qui n'a pas eu
+            // lieu (l'event suit le mark_dead, pas l'inverse).
             if s.meta_snapshot().state == "asleep" && !s.is_waking() && !s.is_spawning() {
+                info!("a2a cap ({max}): retire asleep session {id} to free a spawn slot");
+                s.emit(EventKind::sys(
+                    "a2a_cap_reclaim",
+                    serde_json::json!({ "spawn_max_sessions": max }),
+                    "session retired to free an agent→agent spawn slot — \
+                     a peer message will relaunch it",
+                ));
                 s.mark_dead();
             }
         }

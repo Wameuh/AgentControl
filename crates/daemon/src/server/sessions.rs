@@ -390,7 +390,6 @@ impl Daemon {
             anyhow::bail!("catalogue override in progress — try again in a moment");
         }
         let meta = s.meta_snapshot();
-        let _slot = self.ensure_agent_slot(&meta.agent).await?;
         let native = meta
             .native_session_id
             .clone()
@@ -410,6 +409,22 @@ impl Daemon {
         if !bin.to_lowercase().contains("devin") {
             anyhow::bail!("fork not supported for agent '{}'", meta.agent);
         }
+        // UNE section critique pour toutes les places de l'opération,
+        // en préflight AVANT tout kill/appel TUI : cap a2a si la source
+        // est une fille (le fork clone `spawned_by` — et la restauration
+        // de la source est neutre, sa place était déjà comptée) puis
+        // place par profil. Le guard est tenu jusqu'à la fin de la
+        // fonction : slot_lock n'est JAMAIS réacquis ici (mutex non
+        // réentrant — deadlock), et la fille forkée est marquée
+        // spawning par spawn_fresh avant le lâcher.
+        let _slot = {
+            let g = self.slot_lock.lock().await;
+            if meta.spawned_by.is_some() {
+                self.ensure_a2a_spawn_slot().await?;
+            }
+            self.ensure_agent_slot_locked(&meta.agent).await?;
+            g
+        };
         // Le TUI refuse d'ouvrir une session native verrouillée :
         // l'agent acp la tient → kill, puis respawn après le fork.
         let was_alive = s.is_alive();
@@ -435,23 +450,10 @@ impl Daemon {
                     format!("fork failed: {e:#}"),
                 ));
                 // Restaure la source si on l'avait tuée — places
-                // comprises : cap a2a (fille non comptée) + profil,
-                // guard lâché après mark_spawning (session comptée).
+                // déjà réservées en préflight (guard `_slot` tenu) :
+                // mark_spawning la recompte avant le lâcher final.
                 if was_alive {
-                    {
-                        let _g = match self.ensure_respawn_slots(&s).await {
-                            Ok(g) => g,
-                            Err(e2) => {
-                                s.emit(EventKind::sys(
-                                    "fork_restore_refused",
-                                    serde_json::json!({ "err": format!("{e2:#}") }),
-                                    format!("fork failed: {e:#} — source not restored ({e2:#})"),
-                                ));
-                                return Err(e.context("fork via the agent's TUI"));
-                            }
-                        };
-                        s.mark_spawning();
-                    }
+                    s.mark_spawning();
                     let (cmd, envs) = spawn_args(&profile, &meta);
                     if matches!(
                         s.spawn_agent(
@@ -483,24 +485,11 @@ impl Daemon {
         ));
         // Ré-ouvre la source si elle vivait. Le lock natif peut
         // traîner le temps que le TUI meure → retry sur le cas
-        // "already open in another process". Places d'abord : cap
-        // a2a (fille non comptée) + profil — même admission que la
+        // "already open in another process". Places déjà réservées
+        // en préflight (guard `_slot` tenu) — même admission que la
         // restauration d'échec ci-dessus.
         if was_alive {
-            {
-                let _g = match self.ensure_respawn_slots(&s).await {
-                    Ok(g) => g,
-                    Err(e) => {
-                        s.emit(EventKind::sys(
-                            "fork_source_lost",
-                            serde_json::json!({ "err": format!("{e:#}") }),
-                            format!("source not restored ({e:#}) — resume available"),
-                        ));
-                        return Err(e.context("fork via the agent's TUI"));
-                    }
-                };
-                s.mark_spawning();
-            }
+            s.mark_spawning();
             let (cmd, envs) = spawn_args(&profile, &meta);
             for attempt in 0..8 {
                 match s
@@ -556,17 +545,10 @@ impl Daemon {
         meta2.consumption = None;
         // Une fille forkée d'une session a2a reste une fille a2a :
         // le clone du meta garde spawned_by → elle comptera dans le
-        // cap spawn_max_sessions sans jamais être passée par
-        // h_peer_spawn. Admission AVANT l'insert, comme peer_spawn ;
-        // le guard reste tenu jusqu'au mark_spawning synchrone de
-        // spawn_fresh (la session est comptée avant le lâcher).
-        let _a2a_slot = if meta2.spawned_by.is_some() {
-            let g = self.slot_lock.lock().await;
-            self.ensure_a2a_spawn_slot().await?;
-            Some(g)
-        } else {
-            None
-        };
+        // cap spawn_max_sessions. L'admission a2a a été faite en
+        // préflight (guard `_slot` toujours tenu) — jamais après le
+        // fork natif, qui laisserait un fork orphelin côté provider
+        // si le cap refusait (#536 review).
         let dir = Session::create_dir(&self.root, &meta2)?;
         let session2 = Session::open(dir, &self.compact, Arc::clone(&self.caps))?;
         let sid2 = meta2.id.clone();
