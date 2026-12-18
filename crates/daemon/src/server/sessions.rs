@@ -411,25 +411,65 @@ impl Daemon {
         }
         // UNE admission TOUT-OU-RIEN pour toutes les places de
         // l'opération, en préflight AVANT tout kill/appel TUI : cap
-        // a2a si la source est une fille (le fork clone `spawned_by`
-        // — la restauration de la source est neutre, sa place était
-        // déjà comptée) + place par profil. Le guard est tenu
-        // jusqu'à spawn_fresh (qui marque la fille spawning
-        // synchrone) puis libéré AVANT tout reapply catalogue :
-        // reapply → apply_catalogue_model → respawn →
-        // ensure_respawn_slots réacquerrait slot_lock — mutex non
-        // réentrant, deadlock (#536 review).
-        let slot_guard = self
-            .admit_spawn_slots(&meta.agent, meta.spawned_by.is_some())
-            .await?;
+        // a2a si la source est une fille (le fork clone `spawned_by`)
+        // + place par profil. La réservation est MATÉRIALISÉE sous
+        // slot_lock — la fille est insérée et marquée `spawning`, la
+        // source vivante aussi — puis le guard tombe AVANT le TUI :
+        // fork_via_tui peut durer ~2 min et ne doit jamais geler les
+        // admissions du démon ; les places restent comptées pendant
+        // tout l'appel via les flags (#536 review).
+        let was_alive = s.is_alive();
+        let (session2, sid2, meta2) = {
+            let slot_guard = self
+                .admit_spawn_slots(
+                    &meta.agent,
+                    SlotNeed::New {
+                        a2a: meta.spawned_by.is_some(),
+                    },
+                )
+                .await?;
+            // Session AgentControl pour le fork : clone du meta
+            // source (même groupe, agent, cwd, mode/model), id/titre
+            // remplacés — le sid natif n'existe qu'après le TUI, il
+            // est posé par set_native_id plus bas. Histoire rejouée
+            // (skip_replay=false au spawn_fresh).
+            let mut meta2 = meta.clone();
+            meta2.id = proto::new_id("s");
+            meta2.title = format!("{}_fork", meta.title);
+            meta2.native_session_id = None;
+            meta2.created_at = proto::now_iso();
+            meta2.state = "starting".into();
+            meta2.state_since = Some(proto::now_unix());
+            meta2.pending_config.clear();
+            meta2.context_used = None;
+            meta2.context_size = None;
+            // Le fork ouvre un nouveau cycle de consommation (#520) —
+            // le cumul de la source ne se reporte pas.
+            meta2.consumption = None;
+            // Une fille forkée d'une session a2a reste une fille a2a :
+            // le clone du meta garde spawned_by → elle comptera dans
+            // le cap spawn_max_sessions (place réservée ci-dessus).
+            let dir = Session::create_dir(&self.root, &meta2)?;
+            let session2 = Session::open(dir, &self.compact, Arc::clone(&self.caps))?;
+            let sid2 = meta2.id.clone();
+            self.watch_prs(&session2);
+            self.sessions
+                .write()
+                .await
+                .insert(sid2.clone(), session2.clone());
+            session2.mark_spawning();
+            // Continuité de place de la source : marquée spawning,
+            // elle reste comptée (a2a via is_spawning, profil via
+            // live) à travers kill → restore — sa place n'est jamais
+            // observable comme libre, aucune ré-admission requise.
+            if was_alive {
+                s.mark_spawning();
+            }
+            drop(slot_guard);
+            (session2, sid2, meta2)
+        };
         // Le TUI refuse d'ouvrir une session native verrouillée :
         // l'agent acp la tient → kill, puis respawn après le fork.
-        let was_alive = s.is_alive();
-        // Reapply catalogue différé : la source restaurée peut
-        // changer de sid natif (session/load → session/new) — le
-        // réappliqué se fait après libération du guard (voir plus
-        // bas / branche d'échec).
-        let mut reapply_src = false;
         if was_alive {
             s.emit(EventKind::sys(
                 "fork_releasing",
@@ -451,11 +491,20 @@ impl Daemon {
                     serde_json::json!({ "err": format!("{e:#}") }),
                     format!("fork failed: {e:#}"),
                 ));
-                // Restaure la source si on l'avait tuée — places
-                // déjà réservées en préflight (guard `slot_guard`
-                // tenu) : mark_spawning la recompte avant le lâcher.
+                // Placeholder retiré : jamais spawné, on le sort du
+                // registre et on supprime son dossier — sinon il
+                // resterait « spawning » à jamais et compterait une
+                // place pour rien.
+                session2.mark_dead();
+                session2.emit_ephemeral(proto::EventKind::SessionDeleted {});
+                self.sessions.write().await.remove(&sid2);
+                if let Err(e2) = std::fs::remove_dir_all(&session2.dir) {
+                    warn!("fork placeholder {sid2}: remove_dir_all: {e2}");
+                }
+                // Restaure la source si on l'avait tuée — sa place
+                // est restée comptée (mark_spawning en section
+                // critique), spawn_agent la reprend directement.
                 if was_alive {
-                    s.mark_spawning();
                     let (cmd, envs) = spawn_args(&profile, &meta);
                     if matches!(
                         s.spawn_agent(
@@ -474,30 +523,23 @@ impl Daemon {
                         .await,
                         Ok(true)
                     ) {
-                        // Guard libéré avant le reapply : il peut
-                        // respawn et réacquerait slot_lock (mort
-                        // certaine — mutex non réentrant). La branche
-                        // retourne juste après, rien d'autre n'en a
-                        // besoin.
-                        drop(slot_guard);
                         self.reapply_catalogue_if_new_sid(&s).await;
                     }
                 }
                 return Err(e.context("fork via the agent's TUI"));
             }
         };
+        session2.set_native_id(&new_native);
         s.emit(EventKind::sys(
             "fork_done",
-            serde_json::json!({ "sid": new_native }),
+            serde_json::json!({ "sid": new_native.clone() }),
             format!("native session forked → {new_native}"),
         ));
         // Ré-ouvre la source si elle vivait. Le lock natif peut
         // traîner le temps que le TUI meure → retry sur le cas
-        // "already open in another process". Places déjà réservées
-        // en préflight (guard `slot_guard` tenu) — même admission que
-        // la restauration d'échec ci-dessus.
+        // "already open in another process". Place déjà comptée
+        // (mark_spawning en section critique) — pas de slot_lock ici.
         if was_alive {
-            s.mark_spawning();
             let (cmd, envs) = spawn_args(&profile, &meta);
             for attempt in 0..8 {
                 match s
@@ -517,9 +559,7 @@ impl Daemon {
                     .await
                 {
                     Ok(true) => {
-                        // Reapply différé : après libération du
-                        // guard (respawn interne → slot_lock).
-                        reapply_src = true;
+                        self.reapply_catalogue_if_new_sid(&s).await;
                         break;
                     }
                     Ok(false) => break,
@@ -537,36 +577,6 @@ impl Daemon {
                 }
             }
         }
-        // Session AgentControl pour le fork : clone du meta source
-        // (même groupe, agent, cwd, mode/model), id/titre/natif
-        // remplacés, historique rejoué (skip_replay=false).
-        let mut meta2 = meta.clone();
-        meta2.id = proto::new_id("s");
-        meta2.title = format!("{}_fork", meta.title);
-        meta2.native_session_id = Some(new_native);
-        meta2.created_at = proto::now_iso();
-        meta2.state = "starting".into();
-        meta2.state_since = Some(proto::now_unix());
-        meta2.pending_config.clear();
-        meta2.context_used = None;
-        meta2.context_size = None;
-        // Le fork ouvre un nouveau cycle de consommation (#520) —
-        // le cumul de la source ne se reporte pas.
-        meta2.consumption = None;
-        // Une fille forkée d'une session a2a reste une fille a2a :
-        // le clone du meta garde spawned_by → elle comptera dans le
-        // cap spawn_max_sessions. L'admission a2a a été faite en
-        // préflight (guard `_slot` toujours tenu) — jamais après le
-        // fork natif, qui laisserait un fork orphelin côté provider
-        // si le cap refusait (#536 review).
-        let dir = Session::create_dir(&self.root, &meta2)?;
-        let session2 = Session::open(dir, &self.compact, Arc::clone(&self.caps))?;
-        let sid2 = meta2.id.clone();
-        self.watch_prs(&session2);
-        self.sessions
-            .write()
-            .await
-            .insert(sid2.clone(), session2.clone());
         let (cmd2, envs2) = spawn_args(&profile, &meta2);
         // Même traitement async que new/attach : la session
         // forkée apparaît en "starting" tout de suite, l'attache
@@ -576,20 +586,12 @@ impl Daemon {
             &session2,
             cmd2,
             envs2,
-            meta2.native_session_id.clone(),
+            Some(new_native),
             false,
             meta2.mode.clone(),
             meta2.model.clone(),
             FreshDeliver::None,
         );
-        // La fille forkée est marquée spawning (comptée) — le guard
-        // peut tomber. Le reapply catalogue de la source, lui, peut
-        // passer par respawn → ensure_respawn_slots → slot_lock :
-        // il DOIT s'exécuter guard libéré (mutex non réentrant).
-        drop(slot_guard);
-        if reapply_src {
-            self.reapply_catalogue_if_new_sid(&s).await;
-        }
         info!("session forked: {sid2} (source={session}) — spawning in background");
         Ok(json!({ "session": sid2 }))
     }
@@ -723,20 +725,16 @@ impl Daemon {
         if s.catalogue_override_active() {
             anyhow::bail!("catalogue override in progress — try again in a moment");
         }
-        // slot_lock pour TOUTE la fenêtre kill → spawn (#536) : une
-        // session qui détient déjà sa place (vivante) n'a pas
-        // d'admission à refaire, mais sans guard un spawn concurrent
-        // verrait la place libre entre kill_for_respawn et le
-        // marquage spawning — et la prendrait (cap dépassé). Une
-        // session sans place (morte, fille a2a non comptée) passe
-        // par l'admission complète (ensure_respawn_slots). Le guard
-        // ne tombe qu'après mark_spawning : la session est recomptée
-        // avant que quiconque observe le décompte.
-        let slot = if s.is_alive() {
-            self.slot_lock.lock().await
-        } else {
-            self.ensure_respawn_slots(&s).await?
-        };
+        // slot_lock pour TOUTE la fenêtre kill → spawn (#536), avec
+        // la décision « place déjà détenue ? » prise SOUS le verrou
+        // (ensure_respawn_slots → admit_spawn_slots) : une session
+        // vivante n'a pas d'admission à refaire mais sans guard un
+        // spawn concurrent verrait la place libre entre
+        // kill_for_respawn et le marquage spawning — et la
+        // prendrait (cap dépassé). Le guard ne tombe qu'après
+        // mark_spawning : la session est recomptée avant que
+        // quiconque observe le décompte.
+        let slot = self.ensure_respawn_slots(&s).await?;
         // Kill silencieux (gen invalidée) puis journal vidé — les
         // events de mort du vieux process n'atterrissent nulle part.
         s.kill_for_respawn().await;
@@ -1426,18 +1424,13 @@ impl Daemon {
     ) -> Result<()> {
         let meta = s.meta_snapshot();
         // Avant leave_asleep : un refus laisse la session endormie/morte,
-        // pas bloquée en « starting ». Une session déjà vivante ne compte
-        // pas de nouvelle instance.
-        let slot = if s.is_alive() {
-            None
-        } else {
-            // slot_lock unique pour les DEUX réservations (cap a2a
-            // pour une fille non comptée + place par profil) —
-            // ensure_respawn_slots. Le guard reste tenu jusqu'au
-            // mark_spawning plus bas : la session est comptée avant
-            // le lâcher.
-            Some(self.ensure_respawn_slots(s).await?)
-        };
+        // pas bloquée en « starting ». La décision « place déjà détenue ? »
+        // est prise SOUS slot_lock (admit_spawn_slots → SlotNeed::Respawn)
+        // — jamais sur un is_alive() lu avant le verrou, qui resterait
+        // périmé face à un spawn concurrent (#536 review). Le guard
+        // reste tenu jusqu'au mark_spawning plus bas : la session est
+        // comptée avant le lâcher.
+        let slot = self.ensure_respawn_slots(s).await?;
         let was_asleep = s.leave_asleep();
         let profile = self
             .agents
@@ -1452,9 +1445,7 @@ impl Daemon {
             meta.mode.as_deref(),
             &meta.id,
         );
-        if slot.is_some() {
-            s.mark_spawning();
-        }
+        s.mark_spawning();
         drop(slot);
         // Backend mort mais adaptateur zombie (#518) : kill_for_respawn
         // solde les acp_pending et tue le cadavre AVANT le spawn —

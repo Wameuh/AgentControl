@@ -122,7 +122,6 @@ impl Daemon {
     ) -> Result<Value> {
         let creator = self.get_session(&from).await?;
         let cm = creator.meta_snapshot();
-        self.spawn_rate_check(&from)?;
         let agent_id = agent.unwrap_or_else(|| cm.agent.clone());
         // cwd validé AVANT toute réservation de place : un refus
         // (dir inexistant) ne doit pas avoir d'effet de bord — la
@@ -156,13 +155,19 @@ impl Daemon {
         if !self.a2a.read().unwrap().enabled {
             anyhow::bail!("a2a disabled (config [a2a] enabled)");
         }
+        // Rate-limit APRÈS hot-reload + enabled : les spawns refusés
+        // (désactivé, agent inconnu, cap) ne consomment pas le budget
+        // et voient la valeur fraîche de spawn_per_min (#536 review).
+        self.spawn_rate_check(&from)?;
         // Admission TOUT-OU-RIEN sous LE MÊME slot_lock : cap a2a
         // (plan sans mutation puis commit) PUIS place d'instance —
         // un refus n'importe laquelle des deux phases ne touche
         // aucune session. Deux peer_spawn concurrents ne passent plus
         // le décompte ensemble, et la récupération d'une fille
         // endormie est atomique vis-à-vis des autres réservations.
-        let _slot = self.admit_spawn_slots(&agent_id, true).await?;
+        let _slot = self
+            .admit_spawn_slots(&agent_id, SlotNeed::New { a2a: true })
+            .await?;
         // Modèle/mode hérités seulement si même agent : leur
         // vocabulaire est propre à chaque CLI ("bypass" devin ne
         // veut rien dire pour claude).
@@ -456,10 +461,14 @@ impl Daemon {
         // un message, passer sous override catalogue ou gagner un
         // waiter ac-wait entre-temps.
         let waiting = orch::acwait_live_sids();
+        let mut retired = Vec::new();
         for s in victims {
             let id = s.meta_snapshot().id;
-            // L'event suit le mark_dead, pas l'inverse : ne pas
-            // journaliser une récupération qui n'a pas eu lieu.
+            // Mêmes exclusions que le plan, re-vérifiées par victime :
+            // plan et commit sont séparés par des .await (place profil
+            // entre les deux) — une endormie a pu être reprise, enfiler
+            // un message, passer sous override catalogue ou gagner un
+            // waiter ac-wait entre-temps.
             if s.meta_snapshot().state == "asleep"
                 && !s.is_waking()
                 && !s.is_spawning()
@@ -468,19 +477,31 @@ impl Daemon {
                 && !waiting.contains(&id)
             {
                 info!("a2a cap ({max}): retire asleep session {id} to free a spawn slot");
+                s.mark_dead();
                 s.emit(EventKind::sys(
                     "a2a_cap_reclaim",
                     serde_json::json!({ "spawn_max_sessions": max }),
                     "session retired to free an agent→agent spawn slot — \
                      a peer message will relaunch it",
                 ));
-                s.mark_dead();
+                retired.push(s);
             }
         }
         // Une endormie a pu se réveiller pendant la récupération :
-        // re-dépouiller avant de laisser passer.
+        // re-dépouiller avant de laisser passer. Si le compte reste
+        // saturé (trop de candidates devenues inéligibles entre plan
+        // et commit — hot-reload abaissant le cap, need > 1), le
+        // refus doit rester SANS EFFET : rollback des victimes encore
+        // mortes et non reprises vers « asleep » — jamais une session
+        // qu'un pair aurait ressuscitée entre-temps (#536 review).
         let counted = self.a2a_counted().await;
         if counted >= max as usize {
+            for s in retired {
+                let m = s.meta_snapshot();
+                if m.state == "dead" && !s.is_spawning() && !s.is_waking() {
+                    s.mark_asleep();
+                }
+            }
             anyhow::bail!("{}", self.a2a_cap_error(counted, max));
         }
         Ok(())

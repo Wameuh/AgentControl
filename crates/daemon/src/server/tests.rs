@@ -3613,3 +3613,36 @@ async fn a2a_section_hot_reloads_with_config_stamp() {
         super::A2aCfg::default().spawn_max_sessions
     );
 }
+
+/// #536 (review) : le commit a2a n'est pas destructeur — si des
+/// candidates deviennent inéligibles entre plan et commit (ici
+/// simulé par un mark_spawning sur l'une d'elles), le compte reste
+/// saturé → refus AVEC rollback : les victimes déjà tuées reviennent
+/// « asleep », aucune endormie n'est perdue pour rien.
+#[tokio::test]
+async fn peer_spawn_cap_commit_rollback_restores_victims() {
+    let d = daemon_test("a2acaprb").await;
+    install_fake_acp(&d, "fakecap").await;
+    *d.a2a.write().unwrap() = super::A2aCfg {
+        spawn_max_sessions: 1,
+        ..Default::default()
+    };
+    let _parent = insert_meta_session(&d, "s-parent", "idle", None).await;
+    // Deux filles endormies comptées (cap=1 → saturé, need=2).
+    let a = insert_meta_session(&d, "s-a", "asleep", Some("s-parent")).await;
+    let b = insert_meta_session(&d, "s-b", "asleep", Some("s-parent")).await;
+    // section critique réelle : slot_lock tenu comme en admission.
+    let guard = d.slot_lock.lock().await;
+    let (max, victims) = d.a2a_spawn_plan().await.unwrap();
+    assert_eq!(victims.len(), 2, "les deux endormies sont des victimes");
+    // Entre plan et commit, B est reprise (spawn en vol) : elle
+    // devient inéligible au sacrifice — A seule serait tuée et le
+    // compte resterait saturé (B toujours comptée via son état).
+    b.mark_spawning();
+    let r = d.a2a_commit_reclaim(max, victims).await;
+    drop(guard);
+    assert!(r.is_err(), "cap toujours saturé → refus attendu");
+    // Rollback : A restaurée endormie — pas de meurtres partiels.
+    assert_eq!(a.meta_snapshot().state, "asleep");
+    assert_eq!(b.meta_snapshot().state, "asleep");
+}

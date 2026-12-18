@@ -440,6 +440,22 @@ fn last_event_ts(s: &Arc<Session>) -> String {
 /// livré comme un envoi utilisateur (journalisé, visible dans le chat).
 const AUTO_RESUME_PROMPT: &str = "continue please";
 
+/// Ce dont l'admission de places doit tenir compte — la décision « la
+/// session tient-elle déjà une place ? » est TOUJOURS prise sous
+/// `slot_lock` : l'évaluer avant le verrou laisse deux respawns
+/// concurrents lire le même état périmé (le premier marque
+/// `spawning`, le second entre avec une décision obsolète — #536).
+pub(super) enum SlotNeed<'a> {
+    /// Nouvelle session (peer_spawn, fille de fork) : +1 place
+    /// profil, +1 place a2a si `a2a`.
+    New { a2a: bool },
+    /// Session existante (respawn, /clear, reprise) : places
+    /// seulement là où elle n'est pas déjà comptée — a2a si
+    /// `spawned_by` et hors décompte, profil si ni vivante ni
+    /// spawning (une endormie ne tient pas d'instance d'agent).
+    Respawn(&'a Session),
+}
+
 pub struct Daemon {
     pub root: PathBuf,
     pub sessions: RwLock<HashMap<String, Arc<Session>>>,
@@ -1083,28 +1099,46 @@ impl Daemon {
     /// d'instance introuvable) ne touche aucune session. Avant, la
     /// récupération a2a marquait des filles « dead » puis la place
     /// profil pouvait encore refuser : spawn rejeté avec effet de
-    /// bord destructeur (#536 review). `a2a` = la session à créer ou
-    /// ressusciter comptera-t-elle dans `spawn_max_sessions` ?
+    /// bord destructeur (#536 review).
     ///
     /// Le verrou rendu se garde jusqu'à `mark_spawning` (ou
-    /// équivalent) — la session doit être comptée avant le lâcher,
-    /// sinon un spawn concurrent voit la place libre deux fois.
+    /// équivalent — pour un fork, la fille est insérée et marquée
+    /// `spawning` pendant que le guard est tenu) : la place doit
+    /// être matérialisée avant le lâcher, sinon un spawn concurrent
+    /// la voit libre — et un appel externe long (fork TUI) ne doit
+    /// JAMAIS se faire sous ce mutex, qui bloque toutes les
+    /// admissions du démon (#536 review).
     pub(super) async fn admit_spawn_slots(
         &self,
         agent: &str,
-        a2a: bool,
+        need: SlotNeed<'_>,
     ) -> Result<tokio::sync::MutexGuard<'_, ()>> {
         let guard = self.slot_lock.lock().await;
+        // Décisions SOUS le verrou — jamais avant.
+        let (a2a_req, agent_req) = match need {
+            SlotNeed::New { a2a } => (a2a, true),
+            SlotNeed::Respawn(s) => {
+                let m = s.meta_snapshot();
+                (
+                    m.spawned_by.is_some() && !peers::a2a_counts(s),
+                    !(s.is_alive() || s.is_spawning()),
+                )
+            }
+        };
         // Plans D'ABORD (aucune mutation), commits ENSUITE : le cap
         // a2a engage des mark_dead, la place profil des sleep — les
         // deux doivent être validés avant le moindre effet de bord.
-        let (a2a_max, a2a_victims) = if a2a {
+        let (a2a_max, a2a_victims) = if a2a_req {
             self.a2a_spawn_plan().await?
         } else {
             (0, Vec::new())
         };
-        let sleep_victims = self.agent_slot_sleep_plan(agent).await?;
-        if a2a {
+        let sleep_victims = if agent_req {
+            self.agent_slot_sleep_plan(agent).await?
+        } else {
+            Vec::new()
+        };
+        if a2a_req {
             self.a2a_commit_reclaim(a2a_max, a2a_victims).await?;
         }
         for s in sleep_victims {
@@ -1118,12 +1152,12 @@ impl Daemon {
     /// EXISTANTE — LE point unique d'admission a2a hors création
     /// (`h_peer_spawn` et le fork font leur admission avant
     /// l'insert) : délègue à `admit_spawn_slots`, tout-ou-rien.
-    /// La fille `spawned_by` déjà comptée (endormie qui se réveille,
-    /// spawn en vol) et les sessions utilisateur ne paient que la
-    /// place profil ; une fille NON comptée (morte, interrompue,
-    /// backend perdu) doit reprendre une place du cap — sinon la
-    /// récupération « dead » serait contournable par tout respawn
-    /// (#536 review). Couvre respawn, /clear, reprise post-crash.
+    /// `a2a_counts` exclut `is_waking` : un réveil armé par
+    /// wake_begin avant ce respawn ne doit ni faire passer une
+    /// fille morte pour « déjà comptée » (contournement du cap),
+    /// ni la compter dans son propre plan (auto-refus à place
+    /// libre — #536 review). Couvre respawn, /clear, reprise
+    /// post-crash.
     ///
     /// Le verrou rendu se garde jusqu'à `mark_spawning` (ou
     /// équivalent) — la session doit être comptée avant le lâcher,
@@ -1132,14 +1166,8 @@ impl Daemon {
         &self,
         s: &Session,
     ) -> Result<tokio::sync::MutexGuard<'_, ()>> {
-        let meta = s.meta_snapshot();
-        // `a2a_counts` exclut `is_waking` : un réveil armé par
-        // wake_begin avant ce respawn ne doit ni faire passer une
-        // fille morte pour « déjà comptée » (contournement du cap),
-        // ni la compter dans son propre plan (auto-refus à place
-        // libre — #536 review).
-        let a2a = meta.spawned_by.is_some() && !peers::a2a_counts(s);
-        self.admit_spawn_slots(&meta.agent, a2a).await
+        let agent = s.meta_snapshot().agent;
+        self.admit_spawn_slots(&agent, SlotNeed::Respawn(s)).await
     }
 
     // -----------------------------------------------------------------------
