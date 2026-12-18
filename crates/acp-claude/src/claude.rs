@@ -2081,9 +2081,7 @@ fn main_model_context_window(shared: &Shared, mu: &serde_json::Map<String, Value
         }
         (cands, (!conflict).then_some(deco))
     };
-    let Some(main_deco) = lane else {
-        return None;
-    };
+    let main_deco = lane?;
     let cw_of = |m: &Value| m.get("contextWindow").and_then(Value::as_u64);
     let mut proofs = std::collections::BTreeSet::new();
     for cand in &candidates {

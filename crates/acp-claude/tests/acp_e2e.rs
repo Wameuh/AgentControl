@@ -1512,7 +1512,7 @@ async fn usage_size_lane_follows_resolved_form_not_selector() {
                 .as_str()
                 .map(str::to_string)
         })
-        .last();
+        .next_back();
     assert_eq!(
         model_value.as_deref(),
         Some("fable[1m]"),
