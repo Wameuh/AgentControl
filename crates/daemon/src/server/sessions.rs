@@ -1073,7 +1073,7 @@ impl Daemon {
         // max_instances à son respawn (#536 review). Refus = même
         // traitement qu'un échec de spawn (kill puis
         // dead/note_failed), sans consommer DEAD_RESPAWN_MAX.
-        let slot_guard = match self.ensure_respawn_slots(&s).await {
+        let slot_guard = match self.ensure_respawn_slots(s).await {
             Ok(g) => g,
             Err(e) => {
                 warn!("[{sid}] watchdog respawn refused by slot admission: {e:#}");
