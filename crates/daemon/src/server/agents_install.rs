@@ -64,6 +64,14 @@ impl Daemon {
             // un miss frais à list_agents — flush pour que le client
             // voie l'état réel au rechargement qui suit (review #592).
             command_path_flush();
+            // No-op côté install, mais caps absentes = même fenêtre
+            // sans annonce que post-install (adaptateur posé hors
+            // bande, snapshot jamais moissonné — revue #600) : probe
+            // borné au seul cas utile, les appels répétés sur un
+            // profil déjà sondé ne spawnent rien.
+            if self.caps.get(&agent).is_none() {
+                self.kick_caps_probe(&agent);
+            }
             return Ok(json!({
                 "agent": agent,
                 "installed": false,
@@ -92,6 +100,7 @@ impl Daemon {
                     // jusqu'à expiration du cache (review #592).
                     command_path_flush();
                     self.reload_agent_profiles().await;
+                    self.kick_caps_probe(&agent);
                     return Ok(v);
                 }
                 Err(e) => {
@@ -105,6 +114,7 @@ impl Daemon {
                                 Ok(v) => {
                                     command_path_flush();
                                     self.reload_agent_profiles().await;
+                                    self.kick_caps_probe(&agent);
                                     return Ok(v);
                                 }
                                 Err(e2) => last_err = format!("{e}\n--prefix user : {e2}"),
@@ -115,6 +125,27 @@ impl Daemon {
             }
         }
         bail!("installing adapter \"{agent}\" failed — {last_err}")
+    }
+
+    /// Sonde caps en tâche de fond après un install abouti (#537) :
+    /// install réelle, ou no-op `already` quand le snapshot manque.
+    /// Le sweep périodique (1 profil / 30 min) laissait une fenêtre
+    /// où l'agent n'avait aucune annonce — la création de session
+    /// retombait sur la saisie libre, pile au moment où l'utilisateur
+    /// en crée une (« la première fois »). L'install vient de finir,
+    /// l'utilisateur est en attente : c'est le moment naturel.
+    /// Échec non bloquant — le sweep rattrapera, probe_lock sérialise
+    /// avec un refresh explicite.
+    fn kick_caps_probe(self: &Arc<Self>, agent: &str) {
+        let this = Arc::clone(self);
+        let agent = agent.to_string();
+        tokio::spawn(async move {
+            if let Err(e) = this.probe_agent_caps(&agent).await {
+                tracing::warn!(
+                    "post-install caps probe for \"{agent}\" failed (sweep will retry): {e:#}"
+                );
+            }
+        });
     }
 }
 

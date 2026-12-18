@@ -271,6 +271,9 @@ export class NewSessionDialog {
     if (!agents.length) this.agentPlaceholder(t("agents_failed"));
     if (keep && [...sel.options].some((o) => o.value === keep)) sel.value = keep;
     this.applyAgentCaps();
+    // L'agent affiché a pu changer sans événement `change` (keep d'un
+    // refresh ou ref.agent) — le datalist suit la sélection effective.
+    this.renderModelList();
     this.renderMissingAgents();
   }
 
@@ -311,13 +314,20 @@ export class NewSessionDialog {
   /** install_agent_adapter (npm i -g déclaré par le registre, #277)
    *  puis rechargement de la liste — l'install peut dépasser le
    *  timeout RPC 60 s (gros paquet) : on recharge QUAND MÊME après
-   *  une erreur, le binaire a pu atterrir entre-temps. */
+   *  une erreur, le binaire a pu atterrir entre-temps. Le probe caps
+   *  post-install tourne côté démon en tâche de fond (plusieurs
+   *  secondes) : pollAgentCaps racole les caps à leur arrivée pour
+   *  que la « première session » ne garde pas la saisie libre. */
   private async installAgent(agent: string) {
     if (this.installing.has(agent)) return;
     this.installing.add(agent);
     this.renderMissingAgents();
     dlgErr("f-err", null);
-    const conn = ($("f-conn") as HTMLSelectElement).value || undefined;
+    // Conn figée pour tout l'install : le RPC peut durer ~60 s+ et
+    // l'utilisateur peut changer de serveur entre-temps — le probe
+    // caps doit suivre la conn qui a reçu l'install, pas la nouvelle.
+    const connKey = this.dlgConn();
+    const conn = connKey || undefined;
     try {
       await call("install_agent_adapter", {
         agent,
@@ -327,7 +337,93 @@ export class NewSessionDialog {
       dlgErr("f-err", String(e));
     }
     this.installing.delete(agent);
-    this.loadAgents(($("f-conn") as HTMLSelectElement).value);
+    // L'utilisateur a pu changer de serveur pendant l'install (RPC
+    // long) : ne JAMAIS laisser le rechargement de la conn d'origine
+    // prendre le contrôle d'une UI qui montre une autre connexion —
+    // loadAgents volterait agentsReq et rendrait les agents de A
+    // pendant que f-conn affiche B (revue #600). On ne rend la liste
+    // que si le dialogue montre encore connKey ; sinon on rafraîchit
+    // le cache de connKey en arrière-plan (le prochain affichage de
+    // cette connexion le verra frais).
+    if (this.dlgConn() === connKey) {
+      this.loadAgents(connKey);
+    } else {
+      void this.refreshAgentsCache(connKey);
+    }
+    void this.pollAgentCaps(agent, connKey);
+  }
+
+  /** Recharge `agentsCache[conn]` en tâche de fond SANS toucher au
+   *  select affiché — utilisé quand une opération partie sur `conn`
+   *  (install d'adaptateur) se termine alors que le dialogue montre
+   *  une autre connexion. */
+  private async refreshAgentsCache(conn: string) {
+    try {
+      this.agentsCache.set(conn, await this.listAgents(conn));
+    } catch {
+      // Cache périmé conservé — le prochain affichage de cette conn
+      // refera un fetch normal de toute façon.
+    }
+  }
+
+  /** Sonde `agent_caps` jusqu'à ce que le probe post-install ait
+   *  écrit le snapshot (borné ~80 s, silencieux) — puis patch l'entrée
+   *  agents en place et re-rend le dialogue. Sans ça, la liste
+   *  rechargée juste après l'install figeait `caps` absent : le
+   *  dialogue restait en saisie libre jusqu'à fermeture/réouverture
+   *  (#537 revue). Un probe en échec laisse le sweep périodique
+   *  finir le travail — on ne poll pas indéfiniment. */
+  private async pollAgentCaps(agent: string, conn: string) {
+    // Caps déjà connues (re-install, snapshot pré-existant) → rien à faire.
+    const known = this.agentsCache.get(conn)?.find((a) => a.id === agent)?.caps;
+    if (known) return;
+    for (let i = 0; i < 20; i++) {
+      await new Promise((r) => setTimeout(r, 4000));
+      if (!($("dlg-new") as HTMLDialogElement).open) return;
+      try {
+        const d = await call<{
+          caps?: AgentCaps | null;
+          caps_bounded?: boolean;
+        }>("agent_caps", {
+          agent,
+          ...(conn ? { conn } : {}),
+        });
+        if (!d?.caps) continue;
+        this.patchAgentCaps(agent, conn, d.caps, d.caps_bounded);
+        return;
+      } catch {
+        // Vieux démon sans agent_caps ou profil retiré entre-temps :
+        // la saisie libre reste le repli prévu — on arrête de poller.
+        return;
+      }
+    }
+  }
+
+  /** Injecte des caps fraîchement sondées dans le cache de LA
+   *  connexion ciblée et dans la liste affichée — re-render des
+   *  selects seulement si le dialogue montre encore cette conn
+   *  (sinon this.agents est la liste d'une autre connexion, où un
+   *  même id d'agent capterait des caps étrangères). */
+  private patchAgentCaps(
+    agent: string,
+    conn: string,
+    caps: AgentCaps,
+    capsBounded?: boolean,
+  ) {
+    const cached = this.agentsCache.get(conn)?.find((a) => a.id === agent);
+    if (cached) {
+      cached.caps = caps;
+      cached.caps_bounded = capsBounded || undefined;
+    }
+    if (this.dlgConn() !== conn) return;
+    const cur = this.agents.find((a) => a.id === agent);
+    if (cur) {
+      cur.caps = caps;
+      cur.caps_bounded = capsBounded || undefined;
+    }
+    if (!($("dlg-new") as HTMLDialogElement).open) return;
+    this.applyAgentCaps();
+    this.renderModelList();
   }
 
   /** Remplit le select agent : cache de la connexion d'abord
@@ -412,6 +508,7 @@ export class NewSessionDialog {
     const dlg = $("dlg-new") as HTMLDialogElement;
     if (!dlg.open) dlg.showModal();
     const effConn = cs.disabled ? (conn ?? "") : cs.value;
+    this.forcedConn = cs.disabled ? effConn : null;
     this.loadAgents(effConn, ref?.agent);
     // Suggestions de modèles : union des config_options connues des
     // sessions — le datalist se remplit à l'arrivée, sans bloquer.
@@ -427,15 +524,34 @@ export class NewSessionDialog {
    *  config_options « model »), mémorisées pour renderModelList. */
   private modelSessions: SessionMeta[] = [];
 
+  /** Conn imposée à l'ouverture (select f-conn désactivé par le « + »
+   *  d'un groupe) : cs.value peut alors afficher un repli sans rapport
+   *  avec la conn ciblée — le filtrage des suggestions doit suivre la
+   *  conn effective, pas la valeur affichée. Null = select libre. */
+  private forcedConn: string | null = null;
+
+  /** Conn effective du dialogue : select, ou conn forcée quand il est
+   *  désactivé — même résolution que loadAgents/new_session. */
+  private dlgConn(): string {
+    return this.forcedConn ?? ($("f-conn") as HTMLSelectElement).value;
+  }
+
   /** Remplit le datalist #model-list : dédup par valeur, libellé
    *  « nom · coût » quand le catalogue du profil de la session source
-   *  est connu (model_costs). Re-rendu à l'arrivée des coûts. */
+   *  est connu (model_costs). Re-rendu à l'arrivée des coûts.
+   *  Suggestions strictement filtrées sur l'agent et la connexion du
+   *  dialogue (#537) : le vocabulaire des modèles est propre à chaque
+   *  CLI (cf. peers.rs) — proposer les modèles d'un autre agent
+   *  (ex. devin pour une session codex) était le bug. */
   private renderModelList() {
     const dl = $("model-list");
     dl.innerHTML = "";
     const seen = new Set<string>();
     const pairs = new Set<string>();
+    const agent = ($("f-agent") as HTMLSelectElement).value;
+    const conn = this.dlgConn();
     for (const s of this.modelSessions) {
+      if (s.agent !== agent || (s.conn ?? "") !== conn) continue;
       for (const co of s.config_options ?? []) {
         if (co.id !== "model" && co.category !== "model") continue;
         for (const o of co.options) {
@@ -525,9 +641,13 @@ export class NewSessionDialog {
     $("f-conn").addEventListener("change", () => {
       this.loadAgents(($("f-conn") as HTMLSelectElement).value);
       this.syncTarget();
+      this.renderModelList();
     });
 
-    $("f-agent").addEventListener("change", () => this.applyAgentCaps());
+    $("f-agent").addEventListener("change", () => {
+      this.applyAgentCaps();
+      this.renderModelList();
+    });
     for (const kind of ["mode", "model"] as const) {
       ($(`f-${kind}-sel`) as HTMLSelectElement).onchange = (e) => {
         const sel = e.target as HTMLSelectElement;
