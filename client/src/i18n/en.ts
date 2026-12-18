@@ -533,6 +533,8 @@ export const en = {
   ctx_dissolve_armed: "ungroup {n} session(s)?",
   ctx_title: "context: {used} / {size} tokens ({pct}%)",
   ctx_pct: "Context {pct} %",
+  ctx_none: "Context —",
+  ctx_none_title: "context usage not reported by this agent",
   rl_badge: "Rate limit {pct}%",
   rl_reset_in: "reset in {d}",
   rl_overage: "overage in use",

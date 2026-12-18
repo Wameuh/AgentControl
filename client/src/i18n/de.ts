@@ -536,6 +536,8 @@ export const de: Record<Key, string> = {
   ctx_dissolve_armed: "{n} Sitzung(en) aus Gruppe lösen?",
   ctx_title: "Kontext: {used} / {size} Tokens ({pct} %)",
   ctx_pct: "Kontext {pct} %",
+  ctx_none: "Kontext —",
+  ctx_none_title: "Kontextnutzung von diesem Agenten nicht gemeldet",
   rl_badge: "Rate-Limit {pct} %",
   rl_reset_in: "Reset in {d}",
   rl_overage: "Overage aktiv",

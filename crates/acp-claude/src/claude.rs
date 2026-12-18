@@ -404,6 +404,13 @@ impl Shared {
         {
             let mut i = self.info.lock().unwrap();
             i.model = model.to_string();
+            // Fenêtre apprise = propriété de l'ANCIEN modèle : la
+            // réinitialiser laisse le repli modèle+beta tenir lieu
+            // jusqu'à la prochaine preuve modelUsage, et stream_model
+            // (dernier vu sur le stream) est périmé par définition —
+            // le prochain message assistant le repeuplera (#538).
+            i.usage_size = 0;
+            i.stream_model.clear();
         }
         self.emit_config_options();
     }
@@ -535,7 +542,9 @@ impl Shared {
     /// usage_update {used,size,cost} — carburant de la jauge contexte
     /// et du seuil d'auto-compact côté démon.
     pub fn emit_usage(&self, used: u64, size: u64, cost: f64) {
-        if used == 0 && size == 0 {
+        // Snapshot vide : rien à jauger — un used=0 ferait chuter la
+        // jauge à 0 % puis remonter au prochain vrai snapshot (#538).
+        if used == 0 {
             return;
         }
         // Canari : une jauge impossible (used > fenêtre) doit être
@@ -1086,7 +1095,12 @@ async fn handle_system(shared: &Arc<Shared>, v: &Value) {
                     .any(|m| m.value == i.model && m.resolved == resolved);
                 if !cur_ok {
                     if let Some(m) = i.models.iter().find(|m| m.resolved == resolved) {
+                        // Changement de modèle constaté à l'init :
+                        // fenêtre apprise + stream_model appartiennent
+                        // à l'ancien — même reset que set_model (#538).
                         i.model = m.value.clone();
+                        i.usage_size = 0;
+                        i.stream_model.clear();
                     }
                 }
             }
@@ -1362,9 +1376,15 @@ async fn handle_assistant(shared: &Arc<Shared>, v: &Value) {
         }
         if let Some(u) = usage_of(msg.get("usage")) {
             let (used, size) = context_usage(shared, &u);
-            shared.info.lock().unwrap().context_used = used;
-            let cost = shared.info.lock().unwrap().cost_total;
-            shared.emit_usage(used, size, cost);
+            // Snapshot vide (usage présente mais tous compteurs à 0 —
+            // frames parasites sans appel API) : ne pas émettre un
+            // used=0 qui ferait chuter la jauge puis remonter au
+            // prochain vrai snapshot (#538).
+            if used > 0 {
+                shared.info.lock().unwrap().context_used = used;
+                let cost = shared.info.lock().unwrap().cost_total;
+                shared.emit_usage(used, size, cost);
+            }
         }
         // Activité main-chain postérieure à une fin armée : un seul
         // prompt en vol → c'est la continuation de son tour (Stop
@@ -1507,10 +1527,21 @@ async fn handle_result(shared: &Arc<Shared>, v: &Value) {
     // l'emit, sinon le premier usage_update du process rapporte le
     // repli. La map est indexée par modèle (principal + sous-agents +
     // appels secondaires) — itérer et écraser faisait osciller size
-    // 200k↔1M dans une même session (#508).
+    // 200k↔1M dans une même session (#508). Seule une correspondance
+    // EXACTE du modèle principal écrit usage_size : le repli « max de
+    // la map » n'a vu que les modèles du tour — un result à sous-agents
+    // seuls (haiku 200k) régresserait le 1M appris (#538).
     if let Some(mu) = v.get("modelUsage").and_then(Value::as_object) {
-        if let Some(cw) = main_model_context_window(shared, mu) {
-            shared.info.lock().unwrap().usage_size = cw;
+        if let Some((cw, strong)) = main_model_context_window(shared, mu) {
+            let mut i = shared.info.lock().unwrap();
+            if strong {
+                i.usage_size = cw;
+            } else if i.usage_size == 0 {
+                // Seed unique : jamais sous le repli modèle+beta, qui
+                // connaît le tier 1M que la map partielle ignore.
+                let floor = fallback_context_window(i.window_model(), i.has_1m_beta);
+                i.usage_size = cw.max(floor);
+            }
         }
     }
     // result.usage est un AGRÉGAT du tour (somme des appels API,
@@ -1939,10 +1970,19 @@ struct Usage {
 /// stream principal (`message.model` hors sidechain), résolu du
 /// modèle courant, valeur courante ; pour chacune, clé exacte puis
 /// `canonicalModel` de l'entrée (les clés peuvent être des alias ou
-/// des ids provider). Repli : plus grande contextWindow de la map —
-/// le principal domine en pratique, et quand toutes les entrées
-/// valent 200k le choix est indifférent.
-fn main_model_context_window(shared: &Shared, mu: &serde_json::Map<String, Value>) -> Option<u64> {
+/// des ids provider).
+///
+/// Retourne `(window, strong)` : `strong` = correspondance exacte du
+/// modèle principal (clé ou canonicalModel) — la SEULE preuve qui
+/// peut réécrire une fenêtre déjà apprise. `strong = false` = repli
+/// « plus grande contextWindow de la map » : la map d'un tour ne
+/// contient que les modèles de ce tour, donc ce max peut être la
+/// fenêtre d'un sous-agent — il ne sert qu'à amorcer `usage_size`
+/// quand rien n'est encore appris (#538).
+fn main_model_context_window(
+    shared: &Shared,
+    mu: &serde_json::Map<String, Value>,
+) -> Option<(u64, bool)> {
     let candidates: Vec<String> = {
         let i = shared.info.lock().unwrap();
         let resolved = i
@@ -1962,14 +2002,14 @@ fn main_model_context_window(shared: &Shared, mu: &serde_json::Map<String, Value
             .and_then(|m| m.get("contextWindow"))
             .and_then(Value::as_u64)
         {
-            return Some(cw);
+            return Some((cw, true));
         }
     }
     for cand in &candidates {
         for m in mu.values() {
             if m.get("canonicalModel").and_then(Value::as_str) == Some(cand.as_str()) {
                 if let Some(cw) = m.get("contextWindow").and_then(Value::as_u64) {
-                    return Some(cw);
+                    return Some((cw, true));
                 }
             }
         }
@@ -1977,6 +2017,7 @@ fn main_model_context_window(shared: &Shared, mu: &serde_json::Map<String, Value
     mu.values()
         .filter_map(|m| m.get("contextWindow").and_then(Value::as_u64))
         .max()
+        .map(|cw| (cw, false))
 }
 
 /// Fenêtre de contexte de repli quand modelUsage n'a pas encore

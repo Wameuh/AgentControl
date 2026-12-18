@@ -1211,6 +1211,10 @@ select option { background: var(--panel-solid); color: var(--ink); }
 #chat-ctx .ctx-bar i { display: block; height: 100%; background: var(--accent); border-radius: 3px; }
 #chat-ctx.ctx-hot .ctx-bar i { background: var(--err); }
 #chat-ctx .ctx-tok { display: none; }
+/* Jauge « non rapporté » (#538) : agent sans usage_update — pastille
+   atténuée, libellé jamais masqué par les paliers container. */
+#chat-ctx.ctx-na { opacity: .55; }
+#chat-ctx.ctx-na .ctx-na-txt { font-family: inherit; min-width: 0; }
 /* Pastille rate limit provider (#460) — même langage que la jauge
    contexte : libellé i18n + mini-barre, warn quand ça coince. */
 #chat-rl { cursor: default; flex: none; display: inline-flex; align-items: center; gap: 7px; }

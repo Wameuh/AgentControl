@@ -1271,6 +1271,146 @@ async fn usage_size_fallback_respects_1m_beta() {
     );
 }
 
+// ---------------------------------------------------------------------------
+// #538 : un result dont modelUsage ne contient QUE des sous-agents (pas
+// d'entrée du modèle principal) ne doit JAMAIS régresser la fenêtre
+// apprise — c'est l'oscillation 200k↔1M observée en prod (jauge à 177 %).
+// ---------------------------------------------------------------------------
+
+#[tokio::test]
+async fn usage_size_survives_subagent_only_modelusage() {
+    let asst = |model: &str, sidechain: bool, input: u64, cache_read: u64| {
+        let mut e = json!({"type":"assistant","message":{"role":"assistant","model":model,
+            "content":[{"type":"text","text":"x"}],
+            "usage":{"input_tokens":input,"output_tokens":5,
+                "cache_read_input_tokens":cache_read,
+                "cache_creation_input_tokens":0}}});
+        if sidechain {
+            e["parent_tool_use_id"] = json!("toolu_sub");
+        }
+        e
+    };
+    let result = |mu: Value| {
+        json!({"type":"result","subtype":"success","is_error":false,
+            "stop_reason":"end_turn",
+            "usage":{"input_tokens":1,"output_tokens":1},
+            "total_cost_usd":0.0,"modelUsage":mu})
+    };
+    let init_evt = json!({"type":"system","subtype":"init","session_id":"native-1",
+        "permissionMode":"default","model":"claude-opus-9",
+        "betas":["context-1m-2025-08-07"]});
+    // Tour 1 : principal opus (1M) + sous-agent haiku — preuve forte.
+    let turn1 = json!([
+        init_evt,
+        asst("claude-opus-9", false, 1000, 50000),
+        result(json!({
+            "claude-opus-9":{"contextWindow":1000000},
+            "claude-haiku-9":{"contextWindow":200000}}))
+    ]);
+    // Tour 2 : modelUsage SANS entrée du principal — uniquement le
+    // sous-agent haiku. L'ancien repli « max de la map » écrivait
+    // 200k par-dessus le 1M appris → oscillation.
+    let turn2 = json!([
+        asst("claude-opus-9", false, 2000, 51000),
+        asst("claude-haiku-9", true, 10, 1000),
+        result(json!({"claude-haiku-9":{"contextWindow":200000}}))
+    ]);
+    // Tour 3 : snapshot usage tout à zéro (frame parasite) puis result
+    // sans modelUsage — ne doit émettre ni used=0 ni changer la taille.
+    let mut zero_usage = asst("claude-opus-9", false, 0, 0);
+    zero_usage["message"]["usage"] = json!({
+        "input_tokens":0,"output_tokens":0,
+        "cache_read_input_tokens":0,"cache_creation_input_tokens":0});
+    let turn3 = json!([zero_usage, result(json!({}))]);
+    let (mut c, _d) = start(init_scenario(json!([turn1, turn2, turn3]))).await;
+    let r = handshake(&mut c).await;
+    let sid = r["sessionId"].as_str().unwrap().to_string();
+
+    send_prompt(&mut c, &sid, "one").await;
+    send_prompt(&mut c, &sid, "two").await;
+    send_prompt(&mut c, &sid, "three").await;
+
+    let updates: Vec<Value> = c
+        .notes
+        .lock()
+        .unwrap()
+        .iter()
+        .filter_map(|n| update_of(n, "usage_update").cloned())
+        .collect();
+    assert!(!updates.is_empty(), "aucune usage_update");
+    for u in &updates {
+        assert_eq!(u["size"], 1000000, "taille régressée: {u}");
+        assert!(u["used"].as_u64().unwrap_or(0) > 0, "used=0 parasite: {u}");
+    }
+}
+
+#[tokio::test]
+async fn usage_size_resets_on_model_switch() {
+    // La fenêtre apprise appartient à l'ancien modèle : un
+    // session/set_model doit la réinitialiser (repli modèle+beta) jusqu'à
+    // la prochaine preuve modelUsage — sinon la jauge garde la fenêtre
+    // de l'ancien modèle (#538).
+    let asst = |model: &str, input: u64| {
+        json!({"type":"assistant","message":{"role":"assistant","model":model,
+            "content":[{"type":"text","text":"x"}],
+            "usage":{"input_tokens":input,"output_tokens":5,
+                "cache_read_input_tokens":1000,
+                "cache_creation_input_tokens":0}}})
+    };
+    let result = |mu: Value| {
+        json!({"type":"result","subtype":"success","is_error":false,
+            "stop_reason":"end_turn",
+            "usage":{"input_tokens":1,"output_tokens":1},
+            "total_cost_usd":0.0,"modelUsage":mu})
+    };
+    let init_evt = json!({"type":"system","subtype":"init","session_id":"native-1",
+        "permissionMode":"default","model":"claude-opus-9",
+        "betas":["context-1m-2025-08-07"]});
+    let turn1 = json!([
+        init_evt,
+        asst("claude-opus-9", 1000),
+        result(json!({"claude-opus-9":{"contextWindow":1000000}}))
+    ]);
+    // Tour 2 après bascule sur haiku : preuve forte 200k.
+    let turn2 = json!([
+        asst("claude-haiku-9", 500),
+        result(json!({"claude-haiku-9":{"contextWindow":200000}}))
+    ]);
+    let (mut c, _d) = start(init_scenario(json!([turn1, turn2]))).await;
+    let r = handshake(&mut c).await;
+    let sid = r["sessionId"].as_str().unwrap().to_string();
+
+    send_prompt(&mut c, &sid, "one").await;
+    // Bascule modèle : l'alias « haiku » résout claude-haiku-9.
+    c.call(
+        "session/set_model",
+        json!({"sessionId":sid,"modelId":"haiku"}),
+    )
+    .await;
+    send_prompt(&mut c, &sid, "two").await;
+
+    let sizes: Vec<u64> = c
+        .notes
+        .lock()
+        .unwrap()
+        .iter()
+        .filter_map(|n| update_of(n, "usage_update"))
+        .filter_map(|u| u["size"].as_u64())
+        .collect();
+    assert!(!sizes.is_empty(), "aucune usage_update");
+    // Toutes les émissions du tour 2 doivent être à 200k — jamais le
+    // 1M de l'ancien modèle.
+    let pos = sizes
+        .iter()
+        .position(|&s| s == 200_000)
+        .unwrap_or(usize::MAX);
+    assert!(pos < sizes.len(), "200k jamais atteint: {sizes:?}");
+    assert!(
+        sizes[pos..].iter().all(|&s| s == 200_000),
+        "1M de l'ancien modèle persisté après set_model: {sizes:?}"
+    );
+}
+
 #[tokio::test]
 async fn load_replays_transcript_in_order() {
     let (mut c, dir) = start(init_scenario(json!([]))).await;

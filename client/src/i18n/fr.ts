@@ -533,6 +533,8 @@ export const fr: Record<Key, string> = {
   ctx_dissolve_armed: "dégrouper {n} session(s) ?",
   ctx_title: "contexte : {used} / {size} tokens ({pct} %)",
   ctx_pct: "Contexte {pct} %",
+  ctx_none: "Contexte —",
+  ctx_none_title: "usage du contexte non rapporté par cet agent",
   rl_badge: "Limite {pct} %",
   rl_reset_in: "reset dans {d}",
   rl_overage: "overage en cours",
