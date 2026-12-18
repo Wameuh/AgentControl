@@ -3239,8 +3239,12 @@ async fn peer_spawn_cap_gates_clear_session() {
         .unwrap_err();
     assert!(format!("{e:#}").contains("spawn_max_sessions=1"), "{e:#}");
     assert_eq!(a.meta_snapshot().state, "dead");
-    // B meurt → la place se libère → le clear aboutit.
-    d.h_kill_session(b).await.unwrap();
+    // B meurt → la place se libère → le clear aboutit. Attente de
+    // la mort effective : h_kill_session rend la main avant que le
+    // reader n'ait consommé l'exit — is_alive() resterait vrai un
+    // instant et le cap compterait encore B.
+    d.h_kill_session(b.clone()).await.unwrap();
+    wait_session_state(&d, &b, "dead").await;
     d.h_clear_session(a.meta_snapshot().id.clone())
         .await
         .expect("slot freed by B's death");
