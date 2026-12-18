@@ -868,7 +868,10 @@ impl Daemon {
             return;
         }
         if !s.is_alive() {
-            let _slot = match self.ensure_agent_slot(&meta.agent).await {
+            // Cap a2a + place profil sous slot_lock (une fille
+            // spawned_by interrompue au crash doit reprendre une
+            // place — #536) ; guard tenu jusqu'au mark_spawning.
+            let _slot = match self.ensure_respawn_slots(&s).await {
                 Ok(g) => g,
                 Err(e) => {
                     warn!("{sid}: auto resume refused: {e:#}");
@@ -1055,6 +1058,34 @@ impl Daemon {
             s.sleep().await;
         }
         Ok(())
+    }
+
+    /// Réservations de place pour le (re)spawn d'une session
+    /// EXISTANTE — LE point unique d'admission a2a hors création
+    /// (`h_peer_spawn` fait son admission avant l'insert) : slot_lock
+    /// unique pour cap `spawn_max_sessions` PUIS place par profil,
+    /// atomiques. La fille `spawned_by` déjà comptée (endormie qui se
+    /// réveille, spawn en vol) et les sessions utilisateur ne paient
+    /// que la place profil ; une fille NON comptée (morte,
+    /// interrompue, backend perdu) doit reprendre une place du cap —
+    /// sinon la récupération « dead » serait contournable par tout
+    /// respawn (#536 review). Couvre respawn, /clear, reprise
+    /// post-crash et la restauration de source d'un fork.
+    ///
+    /// Le verrou rendu se garde jusqu'à `mark_spawning` (ou
+    /// équivalent) — la session doit être comptée avant le lâcher,
+    /// sinon un spawn concurrent voit la place libre deux fois.
+    pub(super) async fn ensure_respawn_slots(
+        &self,
+        s: &Session,
+    ) -> Result<tokio::sync::MutexGuard<'_, ()>> {
+        let guard = self.slot_lock.lock().await;
+        let meta = s.meta_snapshot();
+        if meta.spawned_by.is_some() && !peers::a2a_counts(s) {
+            self.ensure_a2a_spawn_slot().await?;
+        }
+        self.ensure_agent_slot_locked(&meta.agent).await?;
+        Ok(guard)
     }
 
     // -----------------------------------------------------------------------

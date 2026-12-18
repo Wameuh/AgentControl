@@ -155,8 +155,9 @@ spawn_max_sessions = 20
 # or removed in this file converges at the next list_agents /
 # daemon_status / spawn — and within ~60 s via the periodic rescan —
 # without restarting the daemon. Hand-edited [[forges]] sections are
-# hot-reloaded the same way (first use + periodic rescan). The other
-# config sections are still only read at startup.
+# hot-reloaded the same way (first use + periodic rescan), and so is
+# the whole [a2a] section (same config.toml stamp). The other config
+# sections are still only read at startup.
 # ---------------------------------------------------------------------------
 
 [agents.devin]

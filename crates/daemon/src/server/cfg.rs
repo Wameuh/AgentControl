@@ -147,8 +147,9 @@ pub struct AgentConf {
 }
 
 /// Lit uniquement la table `[agents]` d'un config.toml — le hot-reload
-/// n'a pas besoin du reste de la config (rétention, a2a, orchestrateur
-/// restent boot-only). `None` = TOML invalide : l'appelant conserve les
+/// n'a pas besoin du reste de la config (rétention, orchestrateur
+/// restent boot-only ; `[a2a]` est rechargé par le même mécanisme via
+/// `a2a_cfg`, #536). `None` = TOML invalide : l'appelant conserve les
 /// profils déjà chargés (un config.toml cassé ne doit ni vider la table
 /// ni empêcher le démarrage — le parse complet reste le garde-fou du
 /// boot dans main.rs). Section absente → table vide.

@@ -2962,6 +2962,10 @@ async fn insert_meta_session(
     tm.agent = "fakecap".into();
     tm.state = state.into();
     tm.spawned_by = spawned_by.map(str::to_string);
+    // native_session_id factice : requis par resume_after_crash
+    // (session/load) — sans lui la reprise sort tôt « rien à
+    // recharger » et le test ne verrait jamais le cap.
+    tm.native_session_id = Some(format!("native-{id}"));
     let sdir = crate::session::Session::create_dir(&d.root, &tm).unwrap();
     let s = crate::session::Session::open(sdir, &d.compact, Arc::clone(&d.caps)).unwrap();
     d.sessions.write().await.insert(id.into(), s.clone());
@@ -3154,6 +3158,156 @@ async fn peer_spawn_cap_gates_dead_daughter_resurrection() {
     wait_session_state(&d, &b, "dead").await;
     d.respawn(&sa, true).await.expect("slot freed by B's death");
     wait_session_state(&d, &a, "idle").await;
+}
+
+/// #536 (review) : `/clear` sur une fille morte est un autre chemin
+/// de résurrection — il passe par ensure_respawn_slots comme respawn.
+/// Cap=1, B vivante → clear(A morte) refusé ; B meurt → clear passe
+/// et A est relancée.
+#[tokio::test]
+async fn peer_spawn_cap_gates_clear_session() {
+    let d = daemon_test("a2acapclear").await;
+    install_fake_acp(&d, "fakecap").await;
+    *d.a2a.write().unwrap() = super::A2aCfg {
+        spawn_max_sessions: 1,
+        ..Default::default()
+    };
+    let _parent = insert_meta_session(&d, "s-parent", "idle", None).await;
+    let a = insert_meta_session(&d, "s-a", "dead", Some("s-parent")).await;
+    // B occupe la seule place (spawn réel → vivante).
+    let (agent, cwd, title, model, mode, prompt, group) = peer_spawn_args();
+    let r = d
+        .h_peer_spawn(
+            "s-parent".into(),
+            agent.or(Some("fakecap".into())),
+            cwd,
+            title,
+            model,
+            mode,
+            prompt,
+            group,
+        )
+        .await
+        .unwrap();
+    let b = r["session"].as_str().unwrap().to_string();
+    wait_session_state(&d, &b, "idle").await;
+    // Clear de la fille morte = résurrection → refus tant que B vit.
+    let e = d
+        .h_clear_session(a.meta_snapshot().id.clone())
+        .await
+        .unwrap_err();
+    assert!(format!("{e:#}").contains("spawn_max_sessions=1"), "{e:#}");
+    assert_eq!(a.meta_snapshot().state, "dead");
+    // B meurt → la place se libère → le clear aboutit.
+    d.h_kill_session(b).await.unwrap();
+    d.h_clear_session(a.meta_snapshot().id.clone())
+        .await
+        .expect("slot freed by B's death");
+    wait_session_state(&d, &a.meta_snapshot().id, "idle").await;
+}
+
+/// #536 (review) : la reprise post-crash (`resume_after_crash`) d'une
+/// fille interrompue passe par la même admission — cap=1 saturé par
+/// B → refus silencieux (event Error, session inchangée) ; B meurt →
+/// la reprise aboutit.
+#[tokio::test]
+async fn peer_spawn_cap_gates_auto_resume_after_crash() {
+    let d = daemon_test("a2acapresume").await;
+    install_fake_acp(&d, "fakecap").await;
+    *d.a2a.write().unwrap() = super::A2aCfg {
+        spawn_max_sessions: 1,
+        ..Default::default()
+    };
+    let _parent = insert_meta_session(&d, "s-parent", "idle", None).await;
+    // Fille « interrompue » par le crash : ni vivante ni endormie →
+    // hors décompte, mais sa reprise comptera.
+    let a = insert_meta_session(&d, "s-a", "interrupted", Some("s-parent")).await;
+    let (agent, cwd, title, model, mode, prompt, group) = peer_spawn_args();
+    let r = d
+        .h_peer_spawn(
+            "s-parent".into(),
+            agent.or(Some("fakecap".into())),
+            cwd,
+            title,
+            model,
+            mode,
+            prompt,
+            group,
+        )
+        .await
+        .unwrap();
+    let b = r["session"].as_str().unwrap().to_string();
+    wait_session_state(&d, &b, "idle").await;
+    // Reprise refusée par le cap : pas de spawn, état inchangé.
+    d.resume_after_crash(&a.meta_snapshot().id).await;
+    tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+    assert!(!a.is_alive());
+    assert_eq!(a.meta_snapshot().state, "interrupted");
+    // Place libérée → la reprise passe et la fille revient.
+    d.h_kill_session(b.clone()).await.unwrap();
+    wait_session_state(&d, &b, "dead").await;
+    d.resume_after_crash(&a.meta_snapshot().id).await;
+    wait_session_state(&d, &a.meta_snapshot().id, "idle").await;
+}
+
+/// #536 (review) : une fille endormie sous waiter ac-wait vivant est
+/// PROTÉGÉE — exclue des victimes (son ping de retour serait refusé
+/// sur « dead »). Cap=1 → spawn refusé, l'endormie reste endormie.
+#[tokio::test]
+async fn peer_spawn_cap_excludes_acwait_waiter_from_victims() {
+    let d = daemon_test("a2awaiter").await;
+    install_fake_acp(&d, "fakecap").await;
+    *d.a2a.write().unwrap() = super::A2aCfg {
+        spawn_max_sessions: 1,
+        ..Default::default()
+    };
+    let _parent = insert_meta_session(&d, "s-parent", "idle", None).await;
+    let w = insert_meta_session(&d, "s-waiter", "asleep", Some("s-parent")).await;
+    // Waiter ac-wait vivant pour s-waiter : `.meta` (session, started
+    // frais, timeout large) + `.pid` du process de test (vivant) —
+    // pas de `.done`/`.cancel`. Répertoire réel ~/.local/state/ac-wait
+    // (acwait_state_dir) ; sid de test → aucune session réelle
+    // concernée, fichiers retirés en fin de test.
+    let state_home = std::env::var("XDG_STATE_HOME")
+        .map(std::path::PathBuf::from)
+        .unwrap_or_else(|_| {
+            std::path::PathBuf::from(std::env::var("HOME").unwrap())
+                .join(".local")
+                .join("state")
+        });
+    let dir = state_home.join("ac-wait");
+    std::fs::create_dir_all(&dir).unwrap();
+    let base = dir.join(format!("testwait-{}-s-waiter", std::process::id()));
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_secs_f64();
+    std::fs::write(
+        base.with_extension("meta"),
+        format!("session=s-waiter\nstarted={now}\ntimeout=600\nname=test\n"),
+    )
+    .unwrap();
+    std::fs::write(base.with_extension("pid"), std::process::id().to_string()).unwrap();
+    // Cap atteint par l'endormie protégée : aucune victime
+    // récupérable → refus, et la session reste endormie.
+    let (agent, cwd, title, model, mode, prompt, group) = peer_spawn_args();
+    let e = d
+        .h_peer_spawn(
+            "s-parent".into(),
+            agent.or(Some("fakecap".into())),
+            cwd,
+            title,
+            model,
+            mode,
+            prompt,
+            group,
+        )
+        .await
+        .unwrap_err();
+    assert!(format!("{e:#}").contains("spawn_max_sessions=1"), "{e:#}");
+    assert_eq!(w.meta_snapshot().state, "asleep");
+    let _ = std::fs::remove_file(base.with_extension("meta"));
+    let _ = std::fs::remove_file(base.with_extension("pid"));
 }
 
 /// #536 : `spawn_max_sessions = 0` interdit le spawn — le message ne

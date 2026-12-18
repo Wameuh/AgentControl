@@ -380,9 +380,11 @@ impl Daemon {
     /// À saturation, récupération avant refus : les filles endormies
     /// sont candidates au sacrifice — elles ne perdent que leur veille,
     /// un message pair les ressuscite (`resume_and_deliver`). Victimes
-    /// LRU comme `ensure_agent_slot`, sessions sous waiter ac-wait
-    /// vivant en dernier (#181), file non vide / réveil ou spawn en vol
-    /// / override catalogue exclus. « Stop » = passage à « dead » (pas
+    /// LRU comme `ensure_agent_slot`, mais les sessions sous waiter
+    /// ac-wait vivant sont EXCLUES (#181 — leur ping de retour est
+    /// refusé sur « dead », les tuer garantirait l'échec du waiter),
+    /// file non vide / réveil ou spawn en vol / override catalogue
+    /// exclus aussi. « Stop » = passage à « dead » (pas
     /// de rm : journal et contexte natif survivent). Refus seulement
     /// s'il ne reste aucune endormie récupérable — message actionnable
     /// (clé, fichier, valeur, application à chaud).
@@ -403,20 +405,24 @@ impl Daemon {
         if counted < max as usize {
             return Ok(());
         }
-        // Filtrage + tri des candidates : exclusions puis LRU, les
-        // sessions sous waiter ac-wait vivant en dernier (miroir
-        // ensure_agent_slot — leur retour est planifié).
+        // Filtrage des candidates : exclusions puis LRU. Les sessions
+        // sous waiter ac-wait vivant sont EXCLUES — pas seulement
+        // dépriorisées : les tuer couperait silencieusement leur retour
+        // planifié (le ping `acctl send --steer` est refusé sur une
+        // session « dead », h_send), exactement ce que la protection
+        // #181 cherche à éviter. Mieux vaut refuser le spawn.
+        let waiting = orch::acwait_live_sids();
         let mut victims: Vec<Arc<Session>> = victims
             .into_iter()
             .filter(|s| {
-                !s.is_waking()
+                !waiting.contains(&s.meta_snapshot().id)
+                    && !s.is_waking()
                     && !s.is_spawning()
                     && !s.has_queued()
                     && !s.catalogue_override_active()
             })
             .collect();
-        let waiting = orch::acwait_live_sids();
-        victims.sort_by_cached_key(|s| (waiting.contains(&s.meta_snapshot().id), last_event_ts(s)));
+        victims.sort_by_cached_key(|s| last_event_ts(s));
         let need = counted + 1 - max as usize;
         if victims.len() < need {
             anyhow::bail!("{}", self.a2a_cap_error(counted, max));

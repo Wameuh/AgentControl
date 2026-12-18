@@ -434,8 +434,24 @@ impl Daemon {
                     serde_json::json!({ "err": format!("{e:#}") }),
                     format!("fork failed: {e:#}"),
                 ));
-                // Restaure la source si on l'avait tuée.
+                // Restaure la source si on l'avait tuée — places
+                // comprises : cap a2a (fille non comptée) + profil,
+                // guard lâché après mark_spawning (session comptée).
                 if was_alive {
+                    {
+                        let _g = match self.ensure_respawn_slots(&s).await {
+                            Ok(g) => g,
+                            Err(e2) => {
+                                s.emit(EventKind::sys(
+                                    "fork_restore_refused",
+                                    serde_json::json!({ "err": format!("{e2:#}") }),
+                                    format!("fork failed: {e:#} — source not restored ({e2:#})"),
+                                ));
+                                return Err(e.context("fork via the agent's TUI"));
+                            }
+                        };
+                        s.mark_spawning();
+                    }
                     let (cmd, envs) = spawn_args(&profile, &meta);
                     if matches!(
                         s.spawn_agent(
@@ -467,8 +483,24 @@ impl Daemon {
         ));
         // Ré-ouvre la source si elle vivait. Le lock natif peut
         // traîner le temps que le TUI meure → retry sur le cas
-        // "already open in another process".
+        // "already open in another process". Places d'abord : cap
+        // a2a (fille non comptée) + profil — même admission que la
+        // restauration d'échec ci-dessus.
         if was_alive {
+            {
+                let _g = match self.ensure_respawn_slots(&s).await {
+                    Ok(g) => g,
+                    Err(e) => {
+                        s.emit(EventKind::sys(
+                            "fork_source_lost",
+                            serde_json::json!({ "err": format!("{e:#}") }),
+                            format!("source not restored ({e:#}) — resume available"),
+                        ));
+                        return Err(e.context("fork via the agent's TUI"));
+                    }
+                };
+                s.mark_spawning();
+            }
             let (cmd, envs) = spawn_args(&profile, &meta);
             for attempt in 0..8 {
                 match s
@@ -522,6 +554,19 @@ impl Daemon {
         // Le fork ouvre un nouveau cycle de consommation (#520) —
         // le cumul de la source ne se reporte pas.
         meta2.consumption = None;
+        // Une fille forkée d'une session a2a reste une fille a2a :
+        // le clone du meta garde spawned_by → elle comptera dans le
+        // cap spawn_max_sessions sans jamais être passée par
+        // h_peer_spawn. Admission AVANT l'insert, comme peer_spawn ;
+        // le guard reste tenu jusqu'au mark_spawning synchrone de
+        // spawn_fresh (la session est comptée avant le lâcher).
+        let _a2a_slot = if meta2.spawned_by.is_some() {
+            let g = self.slot_lock.lock().await;
+            self.ensure_a2a_spawn_slot().await?;
+            Some(g)
+        } else {
+            None
+        };
         let dir = Session::create_dir(&self.root, &meta2)?;
         let session2 = Session::open(dir, &self.compact, Arc::clone(&self.caps))?;
         let sid2 = meta2.id.clone();
@@ -679,11 +724,13 @@ impl Daemon {
             anyhow::bail!("catalogue override in progress — try again in a moment");
         }
         // Session endormie/morte : le clear relance un agent, donc
-        // il faut une place (une session vivante la garde déjà).
+        // il faut une place (une session vivante la garde déjà) —
+        // et pour une fille a2a non comptée, une place du cap
+        // spawn_max_sessions (ensure_respawn_slots, #536).
         let slot = if s.is_alive() {
             None
         } else {
-            Some(self.ensure_agent_slot(&s.meta_snapshot().agent).await?)
+            Some(self.ensure_respawn_slots(&s).await?)
         };
         // Kill silencieux (gen invalidée) puis journal vidé — les
         // events de mort du vieux process n'atterrissent nulle part.
@@ -995,6 +1042,32 @@ impl Daemon {
         // native_session_id → session/load : le contexte natif est
         // repris (≠ /clear qui repart en session/new). skip_replay
         // comme aux autres respawns.
+        //
+        // Admission cap a2a (#536) : ce chemin ressuscite une fille
+        // spawned_by SANS passer par respawn — sans réservation une
+        // session hors décompte (backend mort, interrompue) pourrait
+        // dépasser spawn_max_sessions. slot_lock tenu jusqu'au
+        // mark_spawning : la session est comptée avant le lâcher.
+        // Refus = même traitement qu'un échec de spawn (retry borné
+        // pour DeadBackend, dead sinon).
+        if !s.is_alive() {
+            let _g = self.slot_lock.lock().await;
+            if s.meta_snapshot().spawned_by.is_some() && !peers::a2a_counts(s) {
+                if let Err(e) = self.ensure_a2a_spawn_slot().await {
+                    warn!("[{sid}] watchdog respawn refused by a2a cap: {e:#}");
+                    s.emit(EventKind::Error {
+                        message: format!("watchdog respawn: {e:#}"),
+                    });
+                    if why == RespawnWhy::DeadBackend && s.agent_dead() {
+                        s.note_dead_respawn_failed();
+                    } else {
+                        s.mark_dead();
+                    }
+                    return;
+                }
+            }
+            s.mark_spawning();
+        }
         if let Err(e) = s
             .spawn_agent(
                 &cmd,
@@ -1340,20 +1413,12 @@ impl Daemon {
         let slot = if s.is_alive() {
             None
         } else {
-            // slot_lock unique pour les DEUX réservations : cap a2a
-            // puis place par profil, atomiques comme dans
-            // h_peer_spawn. Une fille a2a morte/interrompue qui
-            // ressuscite (peer_send, resume, wake) n'est plus comptée
-            // par le cap — elle doit reprendre une place, sinon la
-            // récupération « dead » serait contournable (#536 review).
-            // Une endormie, elle, compte DÉJÀ : son réveil ne change
-            // pas le décompte, pas de nouvelle réservation.
-            let guard = self.slot_lock.lock().await;
-            if meta.spawned_by.is_some() && !super::peers::a2a_counts(s) {
-                self.ensure_a2a_spawn_slot().await?;
-            }
-            self.ensure_agent_slot_locked(&meta.agent).await?;
-            Some(guard)
+            // slot_lock unique pour les DEUX réservations (cap a2a
+            // pour une fille non comptée + place par profil) —
+            // ensure_respawn_slots. Le guard reste tenu jusqu'au
+            // mark_spawning plus bas : la session est comptée avant
+            // le lâcher.
+            Some(self.ensure_respawn_slots(s).await?)
         };
         let was_asleep = s.leave_asleep();
         let profile = self
