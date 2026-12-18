@@ -1971,15 +1971,23 @@ struct Usage {
 /// LANE-COMPATIBLE : toutes les correspondances admissibles (clé
 /// exacte + canonicalModel) doivent donner la MÊME contextWindow,
 /// et une entrée n'est admissible que si sa clé porte la même
-/// décoration `[…]` que le `resolvedModel` du modèle principal.
-/// Deux issues distinctes = ambiguïté réelle ; une clé nue ou d'une
-/// autre lane peut désigner un sous-agent épinglé au même modèle de
-/// base (`claude-opus-5` 200k pendant que le principal tourne
+/// décoration `[…]` que la lane du modèle principal. La lane est
+/// dérivée du premier candidat qui en porte une — `resolvedModel`
+/// (souvent décoré `modele[1m]`), la valeur modèle courante (les
+/// `extra_models` décorés comme `fable[1m]` ne figurent pas dans
+/// `i.models` : leur `resolved` est vide) ou le dernier modèle du
+/// stream ; deux décorations distinctes = lane incertaine → aucune
+/// preuve n'est admissible. Une clé nue ou d'une autre lane peut
+/// désigner un sous-agent épinglé au même modèle de base
+/// (`claude-opus-5` 200k pendant que le principal tourne
 /// `claude-opus-5[1m]` 1M) — ni l'une ni l'autre ne doivent écrire
 /// `usage_size` : on retourne None et le repli dynamique (modèle +
 /// tier beta) tient lieu (#538).
 fn main_model_context_window(shared: &Shared, mu: &serde_json::Map<String, Value>) -> Option<u64> {
-    let (candidates, main_deco) = {
+    fn deco_of(s: &str) -> &str {
+        s.find('[').map(|p| &s[p..]).unwrap_or("")
+    }
+    let (candidates, lane) = {
         let i = shared.info.lock().unwrap();
         let resolved = i
             .models
@@ -1987,24 +1995,30 @@ fn main_model_context_window(shared: &Shared, mu: &serde_json::Map<String, Value
             .find(|m| m.value == i.model)
             .map(|m| m.resolved.clone())
             .unwrap_or_default();
-        // Lane attendue du principal : la décoration de sa forme la
-        // plus spécifique (résolu, possiblement `modele[1m]`).
-        let main_deco = resolved
-            .find('[')
-            .map(|p| resolved[p..].to_string())
-            .unwrap_or_default();
         let cands: Vec<String> = [resolved, i.stream_model.clone(), i.model.clone()]
             .into_iter()
             .filter(|c| !c.is_empty())
             .collect();
-        (cands, main_deco)
+        // Lane attendue : la décoration […] du candidat qui en porte
+        // une. Deux décorations distinctes = lane incertaine → None.
+        let mut deco = String::new();
+        let mut conflict = false;
+        for c in &cands {
+            let d = deco_of(c);
+            if d.is_empty() {
+                continue;
+            }
+            if deco.is_empty() {
+                deco = d.to_string();
+            } else if deco != d {
+                conflict = true;
+            }
+        }
+        (cands, (!conflict).then_some(deco))
     };
-    // `deco("")` = pas de décoration ; `deco("claude-opus-5[1m]")` =
-    // "[1m]". Une entrée n'est admissible que si sa clé est sur la
-    // même lane que le principal.
-    fn deco_of(s: &str) -> &str {
-        s.find('[').map(|p| &s[p..]).unwrap_or("")
-    }
+    let Some(main_deco) = lane else {
+        return None;
+    };
     let cw_of = |m: &Value| m.get("contextWindow").and_then(Value::as_u64);
     let mut proofs = std::collections::BTreeSet::new();
     for cand in &candidates {

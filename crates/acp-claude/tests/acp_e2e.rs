@@ -1414,6 +1414,81 @@ async fn usage_size_ignores_nude_lane_subagent_when_main_is_decorated() {
     }
 }
 
+// #538 (revue round 3) : modèle décoré `fable[1m]` passé par
+// session/set_model SANS figurer dans les modèles d'initialize
+// (extra_models) — resolvedModel est vide, la lane doit être dérivée
+// de la valeur modèle elle-même, sinon la clé nue d'un sous-agent de
+// même base fait encore régresser la fenêtre.
+// ---------------------------------------------------------------------------
+
+#[tokio::test]
+async fn usage_size_lane_from_decorated_model_value_without_resolved() {
+    let asst = |model: &str, input: u64| {
+        json!({"type":"assistant","message":{"role":"assistant","model":model,
+            "content":[{"type":"text","text":"x"}],
+            "usage":{"input_tokens":input,"output_tokens":5,
+                "cache_read_input_tokens":1000,
+                "cache_creation_input_tokens":0}}})
+    };
+    let result = |mu: Value| {
+        json!({"type":"result","subtype":"success","is_error":false,
+            "stop_reason":"end_turn",
+            "usage":{"input_tokens":1,"output_tokens":1},
+            "total_cost_usd":0.0,"modelUsage":mu})
+    };
+    let init_evt = json!({"type":"system","subtype":"init","session_id":"native-1",
+        "permissionMode":"default","model":"claude-fable-5",
+        "betas":["context-1m-2025-08-07"]});
+    // Tour 1 : principal lane 1M (clé décorée) + sous-agent même base
+    // lane nue — le principal est le SEUL à pouvoir prouver 1M.
+    let turn1 = json!([
+        init_evt,
+        asst("claude-fable-5", 1000),
+        result(json!({
+            "claude-fable-5[1m]":{"contextWindow":1000000,
+                "canonicalModel":"claude-fable-5"},
+            "claude-fable-5":{"contextWindow":200000,
+                "canonicalModel":"claude-fable-5"}}))
+    ]);
+    // Tour 2 : modelUsage SANS l'entrée principale — uniquement le
+    // sous-agent nu. Il ne doit rien prouver.
+    let turn2 = json!([
+        asst("claude-fable-5", 2000),
+        result(json!({
+            "claude-fable-5":{"contextWindow":200000,
+                "canonicalModel":"claude-fable-5"}}))
+    ]);
+    let (mut c, _d) = start(init_scenario(json!([turn1, turn2]))).await;
+    let r = handshake(&mut c).await;
+    let sid = r["sessionId"].as_str().unwrap().to_string();
+    // Valeur décorée absente du catalogue initialize (extra_models).
+    c.call(
+        "session/set_model",
+        json!({"sessionId":sid,"modelId":"fable[1m]"}),
+    )
+    .await;
+
+    send_prompt(&mut c, &sid, "one").await;
+    send_prompt(&mut c, &sid, "two").await;
+
+    let sizes: Vec<u64> = c
+        .notes
+        .lock()
+        .unwrap()
+        .iter()
+        .filter_map(|n| update_of(n, "usage_update"))
+        .filter_map(|u| u["size"].as_u64())
+        .collect();
+    // Le 1er snapshot du tour 1 ignore le repli (fable inconnu → 200k) ;
+    // dès la preuve modelUsage et pour tout le tour 2 : 1M — jamais
+    // les 200k de la lane nue.
+    assert_eq!(
+        sizes,
+        vec![200_000, 1_000_000, 1_000_000, 1_000_000],
+        "séquence de tailles inattendue: {sizes:?}"
+    );
+}
+
 #[tokio::test]
 async fn usage_size_resets_on_model_switch() {
     // La fenêtre apprise appartient à l'ancien modèle : un
