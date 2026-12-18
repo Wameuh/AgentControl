@@ -231,15 +231,23 @@ DEVIN_MODEL = "{model}"
 # (name/env/max_instances…). Requires node on the daemon's PATH
 # (ensure_agent_path covers the usual agent directories:
 # ~/.local/bin, ~/.npm-global/bin, mise shims, cargo, nvm…).
-# CODEX_PATH must point to the installed codex binary: without it the
-# adapter runs its bundled @openai/codex npm package (and under npx,
-# "codex" in PATH would be the npm wrapper, not the real CLI).
+# CODEX_PATH optionally points the adapter at a specific codex binary —
+# unset, the fork spawns its bundled @openai/codex. The standalone
+# `codex` CLI is still worth installing: AgentControl's auth probe runs
+# `codex login status` (auth UI), independent of the adapter.
+# Context gauge: the adapter must emit ACP `usage_update` (zed ≥0.9.5,
+# fork 2.x) AND codex must know the model's context window — for a
+# model codex doesn't recognize, set `model_context_window` in the
+# codex config.toml. Otherwise the client shows the « Context — »
+# (not reported) badge until the first report. The archived zed
+# adapter's catalog goes stale (ChatGPT accounts get model_not_found
+# on every advertised model) — keep the @agentclientprotocol fork.
 [agents.codex]
 name = "Codex CLI"
 command = ["codex-acp"]
 
 [agents.codex.env]
-# CODEX_PATH = "/absolute/path/to/codex" # adapter: absolute path of the standalone codex
+# CODEX_PATH = "/absolute/path/to/codex" # optional override — adapter uses its bundled codex otherwise
 
 # Claude — in-house `acp-claude` adapter, shipped in the tarball next
 # to the daemon (and laid down by daemon-update): no npm required, the
