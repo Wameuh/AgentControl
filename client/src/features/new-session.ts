@@ -337,8 +337,33 @@ export class NewSessionDialog {
       dlgErr("f-err", String(e));
     }
     this.installing.delete(agent);
-    this.loadAgents(connKey);
+    // L'utilisateur a pu changer de serveur pendant l'install (RPC
+    // long) : ne JAMAIS laisser le rechargement de la conn d'origine
+    // prendre le contrôle d'une UI qui montre une autre connexion —
+    // loadAgents volterait agentsReq et rendrait les agents de A
+    // pendant que f-conn affiche B (revue #600). On ne rend la liste
+    // que si le dialogue montre encore connKey ; sinon on rafraîchit
+    // le cache de connKey en arrière-plan (le prochain affichage de
+    // cette connexion le verra frais).
+    if (this.dlgConn() === connKey) {
+      this.loadAgents(connKey);
+    } else {
+      void this.refreshAgentsCache(connKey);
+    }
     void this.pollAgentCaps(agent, connKey);
+  }
+
+  /** Recharge `agentsCache[conn]` en tâche de fond SANS toucher au
+   *  select affiché — utilisé quand une opération partie sur `conn`
+   *  (install d'adaptateur) se termine alors que le dialogue montre
+   *  une autre connexion. */
+  private async refreshAgentsCache(conn: string) {
+    try {
+      this.agentsCache.set(conn, await this.listAgents(conn));
+    } catch {
+      // Cache périmé conservé — le prochain affichage de cette conn
+      // refera un fetch normal de toute façon.
+    }
   }
 
   /** Sonde `agent_caps` jusqu'à ce que le probe post-install ait

@@ -64,6 +64,14 @@ impl Daemon {
             // un miss frais à list_agents — flush pour que le client
             // voie l'état réel au rechargement qui suit (review #592).
             command_path_flush();
+            // No-op côté install, mais caps absentes = même fenêtre
+            // sans annonce que post-install (adaptateur posé hors
+            // bande, snapshot jamais moissonné — revue #600) : probe
+            // borné au seul cas utile, les appels répétés sur un
+            // profil déjà sondé ne spawnent rien.
+            if self.caps.get(&agent).is_none() {
+                self.kick_caps_probe(&agent);
+            }
             return Ok(json!({
                 "agent": agent,
                 "installed": false,
@@ -119,14 +127,15 @@ impl Daemon {
         bail!("installing adapter \"{agent}\" failed — {last_err}")
     }
 
-    /// Sonde caps en tâche de fond après une install réussie (#537) :
-    /// le sweep périodique (1 profil / 30 min) laissait une fenêtre où
-    /// l'agent fraîchement installé n'avait aucune annonce — la
-    /// création de session retombait sur la saisie libre, pile au
-    /// moment où l'utilisateur en crée une (« la première fois »).
-    /// L'install vient de finir, l'utilisateur est en attente : c'est
-    /// le moment naturel. Échec non bloquant — le sweep rattrapera,
-    /// probe_lock sérialise avec un refresh explicite.
+    /// Sonde caps en tâche de fond après un install abouti (#537) :
+    /// install réelle, ou no-op `already` quand le snapshot manque.
+    /// Le sweep périodique (1 profil / 30 min) laissait une fenêtre
+    /// où l'agent n'avait aucune annonce — la création de session
+    /// retombait sur la saisie libre, pile au moment où l'utilisateur
+    /// en crée une (« la première fois »). L'install vient de finir,
+    /// l'utilisateur est en attente : c'est le moment naturel.
+    /// Échec non bloquant — le sweep rattrapera, probe_lock sérialise
+    /// avec un refresh explicite.
     fn kick_caps_probe(self: &Arc<Self>, agent: &str) {
         let this = Arc::clone(self);
         let agent = agent.to_string();
