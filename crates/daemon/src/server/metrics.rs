@@ -270,6 +270,30 @@ fn read_samples(path: &Path) -> (Vec<Value>, u64) {
     (out, corrupt)
 }
 
+/// Répartition d'une série complète en fenêtres courante/précédente :
+/// courante = `ts >= since` (None = tout) ; précédente =
+/// `[prev_since, since[` — la borne haute est exclusive (un sample à
+/// `since` ne compte que dans la courante, pas de double comptage).
+/// `prev_since` None → pas de fenêtre précédente.
+fn split_windows(
+    all: Vec<Value>,
+    since: Option<f64>,
+    prev_since: Option<f64>,
+) -> (Vec<Value>, Vec<Value>) {
+    let mut cur = Vec::new();
+    let mut prev = Vec::new();
+    for v in all {
+        // `ts` est garanti par read_samples (sinon ligne corrompue).
+        let t = v.get("ts").and_then(Value::as_f64).unwrap_or(f64::NAN);
+        if since.is_none_or(|s| t >= s) {
+            cur.push(v);
+        } else if prev_since.is_some_and(|p| t >= p) {
+            prev.push(v);
+        }
+    }
+    (cur, prev)
+}
+
 /// Série servie par `backlog_metrics` : décimée par pas constant pour
 /// rester sous ~40 Kio sérialisés — la frame NDJSON doit passer sous
 /// `proto::MAX_FRAME_BYTES` (#429 : la fenêtre « all » sur ~30 j de
@@ -428,17 +452,7 @@ impl Daemon {
         // double comptage d'un sample exactement à `since`.
         let prev_since = since.zip(span).map(|(s, sp)| s - sp);
         let (all, corrupt) = read_samples(&mpath);
-        let mut samples = Vec::new();
-        let mut prev_samples = Vec::new();
-        for v in all {
-            // `ts` est garanti par read_samples (sinon ligne corrompue).
-            let t = v.get("ts").and_then(Value::as_f64).unwrap_or(f64::NAN);
-            if since.is_none_or(|s| t >= s) {
-                samples.push(v);
-            } else if prev_since.is_some_and(|p| t >= p) {
-                prev_samples.push(v);
-            }
-        }
+        let (samples, prev_samples) = split_windows(all, since, prev_since);
         // Items = source des agrégats lead-time/attente — best-effort :
         // binaire non résolvable ou --list en échec → agrégats null.
         let items = match self.orch_agentbacklog_bin().await {
@@ -652,6 +666,27 @@ mod tests {
         assert_eq!(s["by_repo"]["AgentControl"]["pending"], 2);
         assert_eq!(s["by_repo"]["AgentControl"]["wip"], 1);
         assert!(s["ts"].as_f64().unwrap() > 0.0);
+    }
+
+    #[test]
+    fn split_windows_bounds() {
+        let samples = vec![
+            json!({"ts": 0.0}),
+            json!({"ts": 30.0}),
+            json!({"ts": 50.0}),
+            json!({"ts": 100.0}),
+            json!({"ts": 200.0}),
+        ];
+        // since=100, prev=[50,100[ : 50→prev, 100→cur (borne haute
+        // exclusive), 30 et 0 hors des deux fenêtres.
+        let (cur, prev) = split_windows(samples.clone(), Some(100.0), Some(50.0));
+        let ts = |v: &Value| v["ts"].as_f64().unwrap() as i64;
+        assert_eq!(cur.iter().map(ts).collect::<Vec<_>>(), vec![100, 200]);
+        assert_eq!(prev.iter().map(ts).collect::<Vec<_>>(), vec![50]);
+        // Fenêtre « all » : tout en courant, pas de précédente.
+        let (cur, prev) = split_windows(samples, None, None);
+        assert_eq!(cur.len(), 5);
+        assert!(prev.is_empty());
     }
 
     #[test]
