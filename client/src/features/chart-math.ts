@@ -1,8 +1,27 @@
 // ---------------------------------------------------------------------------
 // Maths de chart pures (sans DOM) — interpolation cubique monotone
-// (Fritsch-Carlson) pour les courbes canvas maison. Abscisses uniformes
-// (index du point) : les séries journalières du client sont à pas constant.
+// (Fritsch-Carlson) pour les courbes canvas maison et échelle « nice »
+// des compteurs, partagée par backlog-chart et usage-chart (#541/#542).
+// Abscisses uniformes (index du point) : les séries journalières du
+// client sont à pas constant.
 // ---------------------------------------------------------------------------
+
+/** Échelle « nice » pour compteurs : pas ∈ {1,2,2.5,5}×10ⁿ giving ≥4
+ *  graduations ; labels entiers tant que max ≤ 20 (pas de « 0,25 »
+ *  sur des compteurs). Partagée backlog/usage — même besoin, même règle. */
+export function countAxisScale(maxV: number): { top: number; step: number } {
+  const m = Math.max(maxV, 1);
+  let step: number;
+  if (m <= 20) {
+    step = Math.max(1, Math.ceil(m / 4));
+  } else {
+    const mag = 10 ** Math.floor(Math.log10(m / 4));
+    const n = (m / 4) / mag;
+    step = (n <= 1 ? 1 : n <= 2 ? 2 : n <= 2.5 ? 2.5 : n <= 5 ? 5 : 10) * mag;
+  }
+  const top = Math.max(step, Math.ceil(m / step) * step);
+  return { top, step };
+}
 
 /** Pentes de tangente garantissant une interpolation cubique monotone
  *  (pas d'overshoot au-delà des valeurs réelles). `values` = ordonnées,

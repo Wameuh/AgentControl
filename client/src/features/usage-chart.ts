@@ -9,7 +9,7 @@
 import { esc } from "../core/escape";
 import { themeRgb } from "../core/chrome";
 import { getLang, t } from "../i18n";
-import { monotoneTangents } from "./chart-math";
+import { countAxisScale, monotoneTangents } from "./chart-math";
 import { usageDayLabel, usageDayLabelFull } from "./chart-dates";
 
 /** Jour de la série calendaire (zéros synthétisés par l'appelant). */
@@ -56,21 +56,6 @@ function timeScale(maxSecs: number): Scale {
   return { top: Math.max(step, Math.ceil(m / step) * step), step };
 }
 
-/** Échelle « nice » pour compteurs de messages : pas ∈ {1,2,2.5,5}×10ⁿ,
- *  labels entiers tant que max ≤ 20. */
-function countScale(maxV: number): Scale {
-  const m = Math.max(maxV, 1);
-  let step: number;
-  if (m <= 20) {
-    step = Math.max(1, Math.ceil(m / 4));
-  } else {
-    const mag = 10 ** Math.floor(Math.log10(m / 4));
-    const n = (m / 4) / mag;
-    step = (n <= 1 ? 1 : n <= 2 ? 2 : n <= 2.5 ? 2.5 : n <= 5 ? 5 : 10) * mag;
-  }
-  return { top: Math.max(step, Math.ceil(m / step) * step), step };
-}
-
 function chartGeom(canvas: HTMLCanvasElement, days: UsageChartDay[]): Geom | null {
   if (!days.length) return null;
   const w = canvas.clientWidth || canvas.parentElement?.clientWidth || 320;
@@ -82,7 +67,7 @@ function chartGeom(canvas: HTMLCanvasElement, days: UsageChartDay[]): Geom | nul
     maxM = Math.max(maxM, d.user_messages + d.agent_messages);
   }
   const scaleL = maxA > 0 ? timeScale(maxA) : null;
-  const scaleR = maxM > 0 ? countScale(maxM) : null;
+  const scaleR = maxM > 0 ? countAxisScale(maxM) : null;
   const padL = scaleL ? 48 : 10;
   const padR = scaleR ? 40 : 10;
   const padT = 16;
