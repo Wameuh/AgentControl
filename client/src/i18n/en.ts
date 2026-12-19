@@ -750,6 +750,10 @@ export const en = {
   bl_m_orch_err: "Orchestrator update failed",
   bl_m_hint:
     "Applied at the next orchestrator tick — lowering the cap lets live workers finish their item first",
+  bl_m_items: "items",
+  bl_m_expand: "Expand chart",
+  bl_m_prev: "vs previous window",
+  bl_m_series: "Show/hide series",
   pr_loading: "Loading PRs…",
   pr_unassigned: "Unassigned",
   pr_done: "Done",

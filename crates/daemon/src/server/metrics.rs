@@ -241,9 +241,10 @@ fn window_secs(w: Option<&str>) -> Result<(Option<f64>, String)> {
     Ok((Some(secs), w))
 }
 
-/// Série du journal `path` bornée à `since` (None = toute la série) —
-/// (samples, lignes corrompues ignorées). Fichier absent → vide.
-fn read_samples(path: &Path, since: Option<f64>) -> (Vec<Value>, u64) {
+/// Série du journal `path` bornée à `[since, until]` (None = non borné
+/// de ce côté) — (samples, lignes corrompues ignorées). Fichier absent
+/// → vide.
+fn read_samples(path: &Path, since: Option<f64>, until: Option<f64>) -> (Vec<Value>, u64) {
     let Ok(txt) = std::fs::read_to_string(path) else {
         return (Vec::new(), 0);
     };
@@ -258,7 +259,12 @@ fn read_samples(path: &Path, since: Option<f64>) -> (Vec<Value>, u64) {
                 // Pas de `ts` exploitable → inutilisable : comptée
                 // corrompue, symétrique de `compact` qui la droppe.
                 None => corrupt += 1,
-                Some(ts) if since.is_none_or(|s| ts >= s) => out.push(v),
+                Some(ts)
+                    if since.is_none_or(|s| ts >= s)
+                        && until.is_none_or(|u| ts <= u) =>
+                {
+                    out.push(v)
+                }
                 Some(_) => {}
             },
             Err(_) => corrupt += 1,
@@ -323,9 +329,11 @@ fn median(v: &mut [f64]) -> Option<f64> {
 /// Agrégats calculés à la volée :
 /// - lead time / attente file : timestamps des items (l'événement
 ///   — done / started — borne l'appartenance à la fenêtre, pas
-///   l'item) ; les durées s'expriment en secondes ;
+///   l'item) ; les durées s'expriment en secondes. `until` borne le
+///   haut de la fenêtre (None = jusqu'à maintenant) — utilisé pour la
+///   fenêtre PRÉCÉDENTE (`aggregates_prev`, tendance des cartes) ;
 /// - items terminés/jour : fenêtre bornée → count/fenêtre ; « all » →
-///   étendue réelle [premier done, maintenant], plancher 1 h pour ne
+///   étendue réelle [premier done, `now`], plancher 1 h pour ne
 ///   pas extrapoler une rafale instantanée ;
 /// - pic de workers : max `workers_alive` de la série.
 fn aggregates(
@@ -333,6 +341,7 @@ fn aggregates(
     samples: &[Value],
     since: Option<f64>,
     span: Option<f64>,
+    until: Option<f64>,
     now: f64,
 ) -> Value {
     let mut lead: Vec<f64> = Vec::new();
@@ -354,7 +363,7 @@ fn aggregates(
             // dans la fenêtre ; `created_at` ne conditionne que la durée
             // — un item sans created_at compte toujours au throughput.
             if let Some(d) = done {
-                if since.is_none_or(|s| d >= s) {
+                if since.is_none_or(|s| d >= s) && until.is_none_or(|u| d <= u) {
                     done_ts.push(d);
                     if let Some(c) = created {
                         lead.push(d - c);
@@ -362,7 +371,7 @@ fn aggregates(
                 }
             }
             if let Some(s0) = started {
-                if since.is_none_or(|s| s0 >= s) {
+                if since.is_none_or(|s| s0 >= s) && until.is_none_or(|u| s0 <= u) {
                     started_n += 1;
                     if let Some(c) = created {
                         wait.push(s0 - c);
@@ -416,7 +425,7 @@ impl Daemon {
         let now = now_secs();
         let since = span.map(|s| now - s);
         let mpath = metrics_path(&self.orch.cfg.read().unwrap());
-        let (samples, corrupt) = read_samples(&mpath, since);
+        let (samples, corrupt) = read_samples(&mpath, since, None);
         // Items = source des agrégats lead-time/attente — best-effort :
         // binaire non résolvable ou --list en échec → agrégats null.
         let items = match self.orch_agentbacklog_bin().await {
@@ -430,7 +439,29 @@ impl Daemon {
         // client est décimé sous le cap de frame (#429 : ~1 Mo de
         // JSONL → « response too large »). Le tracé n'a besoin que
         // de la forme (~800 points côté client).
-        let aggregates = aggregates(items.as_deref(), &samples, since, span, now);
+        let agg = aggregates(items.as_deref(), &samples, since, span, None, now);
+        // Fenêtre PRÉCÉDENTE de même durée → `aggregates_prev` alimente
+        // les tendances des cartes (▲/▼). Fenêtre « all » non bornée ou
+        // `since` absent → pas de base de comparaison (null). Les
+        // items sont réutilisés tels quels : `aggregates` filtre sur
+        // l'horodatage de l'événement, borne haute `until` = début de
+        // la fenêtre courante.
+        let aggregates_prev = match (since, span) {
+            (Some(cur_since), Some(sp)) => {
+                let prev_since = cur_since - sp;
+                let (prev_samples, _) =
+                    read_samples(&mpath, Some(prev_since), Some(cur_since));
+                Some(aggregates(
+                    items.as_deref(),
+                    &prev_samples,
+                    Some(prev_since),
+                    Some(sp),
+                    Some(cur_since),
+                    cur_since,
+                ))
+            }
+            _ => None,
+        };
         Ok(json!({
             "window": label,
             "since": since,
@@ -439,7 +470,8 @@ impl Daemon {
             "sample_count": samples.len(),
             "corrupt_lines": corrupt,
             "samples": bound_samples(&samples),
-            "aggregates": aggregates,
+            "aggregates": agg,
+            "aggregates_prev": aggregates_prev,
         }))
     }
 
@@ -642,6 +674,7 @@ mod tests {
             &samples,
             Some(since_7d),
             Some(7.0 * 86_400.0),
+            None,
             now,
         );
         assert_eq!(v["items_done"], 2);
@@ -658,12 +691,36 @@ mod tests {
         assert_eq!(v["workers_peak"], 4);
         // Fenêtre « all » : l'item de septembre rentre (done 60 j) —
         // span réel ~60 j → done_per_day = 3 / 60.
-        let v_all = aggregates(Some(&items), &samples, None, None, now);
+        let v_all = aggregates(Some(&items), &samples, None, None, None, now);
         assert_eq!(v_all["items_done"], 3);
         let dpd = v_all["done_per_day"].as_f64().unwrap();
         assert!((dpd - 3.0 / 60.0).abs() < 0.01);
+        // Fenêtre PRÉCÉDENTE (10-17 → 10-24, `until` = début de la
+        // fenêtre courante) : aucun done dans cette bande — seul le
+        // started de l'item 2 (10-22) compte → attente 2 j, lead vide.
+        let prev_since = since_7d - 7.0 * 86_400.0;
+        let v_prev = aggregates(
+            Some(&items),
+            &[],
+            Some(prev_since),
+            Some(7.0 * 86_400.0),
+            Some(since_7d),
+            since_7d,
+        );
+        assert_eq!(v_prev["items_done"], 0);
+        assert_eq!(v_prev["items_started"], 1);
+        assert_eq!(v_prev["queue_wait_avg_s"], 2.0 * 86_400.0);
+        assert!(v_prev["lead_time_avg_s"].is_null());
+        assert!(v_prev["workers_peak"].is_null());
         // Sans items : agrégats null mais la réponse reste formée.
-        let v_none = aggregates(None, &samples, Some(since_7d), Some(7.0 * 86_400.0), now);
+        let v_none = aggregates(
+            None,
+            &samples,
+            Some(since_7d),
+            Some(7.0 * 86_400.0),
+            None,
+            now,
+        );
         assert_eq!(v_none["items_available"], false);
         assert!(v_none["lead_time_avg_s"].is_null());
         assert_eq!(v_none["workers_peak"], 4);

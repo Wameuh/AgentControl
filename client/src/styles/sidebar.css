@@ -588,6 +588,62 @@ button:disabled { opacity: .5; cursor: default; }
   padding: 2px 1px 4px; font-size: 11px; color: var(--gold);
 }
 .bl-m-err .ic { width: 12px; height: 12px; flex: none; }
+/* Wrapper du canvas : positionnement du tooltip crosshair
+   (.bl-m-tip absolu, ajouté par bindChartHover). */
+.bl-m-chart { position: relative; }
+#bl-mcanvas { cursor: crosshair; }
+.bl-m-tip {
+  position: absolute; z-index: 6; pointer-events: none;
+  background: var(--panel-solid); border: 1px solid var(--line-strong);
+  border-radius: 8px; padding: 6px 8px; font-size: 11px;
+  color: var(--ink); box-shadow: 0 6px 18px rgba(0, 0, 0, .35);
+  white-space: nowrap;
+}
+.bl-m-tip-t { color: var(--dim); font-size: 10px; margin-bottom: 3px; }
+.bl-m-tip-row {
+  display: flex; align-items: center; gap: 6px; line-height: 1.5;
+}
+.bl-m-tip-l { color: var(--dim); }
+.bl-m-tip-v { margin-left: auto; padding-left: 10px; font-weight: 600; }
+/* Chips de légende = interrupteurs de séries (#541) — `off` = masquée. */
+.bl-m-chip { cursor: pointer; }
+.bl-m-chip:hover { color: var(--fg); }
+.bl-m-chip.off { opacity: .38; }
+.bl-m-chip.off .bl-m-dot { outline: 1px dashed var(--dim); outline-offset: 1px; }
+/* Bouton « agrandir » à droite du sélecteur de fenêtre. */
+.bl-m-expand {
+  margin-left: auto; flex: none;
+  display: inline-flex; align-items: center; justify-content: center;
+  width: 24px; height: 24px; padding: 0;
+  border: 1px solid var(--line); border-radius: 6px;
+  background: none; color: var(--dim); cursor: pointer;
+}
+.bl-m-expand:hover { border-color: var(--accent); color: var(--accent-ink); }
+.bl-m-expand .ic { width: 13px; height: 13px; }
+/* Pastille de tendance des cartes (vs fenêtre précédente). */
+.bl-m-delta { font-size: 10px; font-weight: 500; margin-left: 5px; }
+.bl-m-delta.good { color: var(--ok); }
+.bl-m-delta.bad { color: var(--err); }
+.bl-m-delta.flat { color: var(--dim); }
+/* Overlay « grand » du graphe — <dialog> natif (backdrop + Échap
+   natifs, garde modale du client). */
+dialog.bl-m-overlay {
+  width: min(880px, calc(100vw - 24px));
+  max-width: none; min-width: 0; padding: 14px 16px 12px;
+}
+dialog.bl-m-overlay .bl-m-overlay-card { display: flex; flex-direction: column; gap: 4px; }
+.bl-m-overlay-head { display: flex; align-items: center; gap: 8px; }
+.bl-m-overlay-title { flex: 1; font-size: 12px; font-weight: 600; color: var(--ink); }
+.bl-m-overlay-x {
+  display: inline-flex; align-items: center; justify-content: center;
+  width: 26px; height: 26px; padding: 0; flex: none;
+  border: 1px solid var(--line); border-radius: 7px;
+  background: none; color: var(--dim); cursor: pointer;
+}
+.bl-m-overlay-x:hover { border-color: var(--accent); color: var(--accent-ink); }
+.bl-m-overlay-x .ic { width: 14px; height: 14px; }
+.bl-m-chart-lg canvas { display: block; width: 100%; height: 320px; }
+.bl-m-overlay .bl-m-legend { padding-top: 4px; }
 
 /* Bannière « démon obsolète » (#421) — sous la barre connexion :
    protocole pré-cap détecté via daemon_status.frame_cap absent.

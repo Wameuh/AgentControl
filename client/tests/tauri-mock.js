@@ -312,11 +312,14 @@
           { length: n },
           (_, i) => ({
             ts: now - win + (i / (n - 1)) * win,
-            pending: 3 + Math.round(2 * Math.sin(i / 6)),
-            poppable: 2,
-            wip: 1 + (i % 7 === 0 ? 1 : 0),
-            workers_alive: 2 + (i % 5 === 0 ? 1 : 0),
-            by_repo: { AgentControl: { pending: 3, wip: 1 } },
+            // Ordres de grandeur volontairement disjoints (file ~20
+            // items vs ~3 workers) — exerce la double échelle Y.
+            pending: 6 + Math.round(14 * (0.5 + 0.5 * Math.sin(i / 6))),
+            poppable: 4,
+            wip: 2 + Math.round(6 * (0.5 + 0.5 * Math.sin(i / 9 + 1))),
+            workers_alive: 2 + (i % 6 === 0 ? 2 : 0) + (i % 11 === 0 ? 1 : 0),
+            working: 1 + (i % 4 === 0 ? 2 : 0),
+            by_repo: { AgentControl: { pending: 12, wip: 4 } },
           }),
         );
         return {
@@ -334,6 +337,16 @@
             lead_time_avg_s: 60300, lead_time_median_s: 54000,
             queue_wait_avg_s: 7400, queue_wait_median_s: 6900,
             workers_peak: 3,
+          },
+          // Fenêtre précédente — alimente les pastilles de tendance
+          // des cartes (▲/▼ vs agrégats).
+          aggregates_prev: {
+            items_available: true,
+            items_total: 9, items_done: 3, items_started: 5,
+            done_per_day: 0.43,
+            lead_time_avg_s: 72000, lead_time_median_s: 68000,
+            queue_wait_avg_s: 9000, queue_wait_median_s: 8400,
+            workers_peak: 2,
           },
         };
       }

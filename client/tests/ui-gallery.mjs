@@ -257,6 +257,29 @@ const SCREENS = [
     await c.clickText(".fnode", "README"); await sleep(600); } },
   { id: "repos", title: "Onglet Repos (PR)", views: D, run: async (c) => { await c.hclick("sv-repos"); } },
   { id: "backlog", title: "Onglet Backlog", views: D, run: async (c) => { await c.hclick("sv-backlog"); } },
+  // Section « Activité » (#541) : le graphe est en bas de la file —
+  // scroll du conteneur puis survol au ~62 % → crosshair + tooltip.
+  { id: "backlog-graphe", title: "Backlog — activité (axes, survol)", views: D, run: async (c) => {
+    await c.hclick("sv-backlog");
+    await c.p.waitForSelector("#bl-mcanvas", { timeout: 9000 });
+    await c.p.evaluate(() => {
+      const el = document.querySelector("#backlog-list");
+      el.scrollTop = el.scrollHeight;
+    });
+    await sleep(400);
+    const box = await c.p.evaluate(() => {
+      const r = document.querySelector("#bl-mcanvas").getBoundingClientRect();
+      return { x: r.left + r.width * 0.62, y: r.top + r.height / 2 };
+    });
+    await c.p.mouse.move(box.x, box.y);
+    await sleep(300);
+  } },
+  { id: "backlog-graphe-grand", title: "Backlog — activité agrandie", views: ["desktop", "narrow"], run: async (c) => {
+    await c.hclick("sv-backlog");
+    await c.p.waitForSelector("#bl-m-expand", { timeout: 9000 });
+    await c.p.click("#bl-m-expand");
+    await sleep(500);
+  } },
   { id: "diagramme", title: "Diagramme", views: D, run: async (c) => { await c.hclick("sv-map"); await sleep(600); } },
   { id: "parametres", title: "Paramètres — Général", views: ["desktop"], run: async (c) => { await c.hclick("tb-settings"); } },
   { id: "parametres-alertes", title: "Paramètres — Notifications", views: ["desktop"], run: async (c) => {
@@ -309,6 +332,22 @@ const SCREENS = [
   { id: "m-connexion", title: "Feuille connexion", views: A, run: async (c) => { await c.tap("#m-conn"); } },
   { id: "m-repos", title: "Dépôts", views: A, run: async (c) => { await c.hclick("sv-repos"); } },
   { id: "m-backlog", title: "Backlog", views: A, run: async (c) => { await c.hclick("sv-backlog"); } },
+  // Tap tactile sur le canvas → même tooltip que le survol souris.
+  { id: "m-backlog-tip", title: "Backlog — activité (tap)", views: A, run: async (c) => {
+    await c.hclick("sv-backlog");
+    await c.p.waitForSelector("#bl-mcanvas", { timeout: 9000 });
+    await c.p.evaluate(() => {
+      const el = document.querySelector("#backlog-list");
+      el.scrollTop = el.scrollHeight;
+    });
+    await sleep(400);
+    const box = await c.p.evaluate(() => {
+      const r = document.querySelector("#bl-mcanvas").getBoundingClientRect();
+      return { x: r.left + r.width * 0.62, y: r.top + r.height / 2 };
+    });
+    await c.p.touchscreen.tap(box.x, box.y);
+    await sleep(300);
+  } },
   { id: "m-diagramme", title: "Diagramme", views: A, run: async (c) => { await c.hclick("sv-map"); await sleep(600); } },
   { id: "m-fichiers", title: "Fichiers", views: A, agents: true, run: async (c) => {
     await c.open(c.s.main); await c.tap("#m-sbar-title");
