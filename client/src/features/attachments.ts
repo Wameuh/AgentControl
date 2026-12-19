@@ -50,7 +50,7 @@ type Status = "up" | "ok" | "err";
  *  de session) — distingue l'annulation d'un vrai échec RPC. */
 const ABORT = Symbol("att-abort");
 
-interface Att {
+export interface Att {
   /** Nom affiché (sanitizé : basename + caractères sûrs). */
   name: string;
   size: number;
@@ -72,6 +72,15 @@ interface Att {
   sent: number;
   /** Retrait demandé : la boucle d'upload s'arrête au prochain tour. */
   aborted: boolean;
+  /** Boucle d'upload en cours — retry() attend sa fin réelle avant de
+   *  réinitialiser sent/rel/abs (deux boucles concurrentes sur le même
+   *  Att écriraient le même fichier à des offsets croisés). */
+  running: boolean;
+  /** Génération d'abandon : incrémentée à chaque abandon (✕, discard,
+   *  dropSession) et à chaque reprise — un retry() en attente la
+   *  compare après son sleep pour ne pas relancer une pièce que
+   *  l'utilisateur a abandonnée entre-temps. */
+  gen: number;
   /** Progression figée au clic ✕ pendant l'upload — le chip passe en
    *  « annulation… » sans que la barre continue d'avancer. */
   cancelPct?: number;
@@ -90,16 +99,30 @@ export class Attachments {
    *  continuent : chaque Att épingle sid+conn, la boucle n'a pas besoin
    *  de l'affichage pour finir. */
   private parked = new Map<string, Att[]>();
+  /** Notifié à chaque mutation (progression, statut, chips) — le
+   *  composer s'en sert pour la zone outbox (progression + flush). */
+  onChange: (() => void) | null = null;
   /** Compteur dragenter/dragleave — évite le clignotement en traversant
    *  les enfants de #chat. */
   private dragDepth = 0;
 
+  private emit() {
+    this.onChange?.();
+  }
+
   // ---- API consommée par le composer ----
 
-  /** Uploads encore en vol — sendInput refuse tant que des chemins
-   *  manquent (sinon le message partirait sans ses pièces). */
+  /** Uploads encore en vol — sendInput dévie alors l'envoi vers
+   *  l'outbox (les chemins manquent encore pour le message). */
   pending(): boolean {
     return this.items.some((a) => a.status === "up");
+  }
+
+  /** Une pièce affichée est en échec — sans upload en vol, pending()
+   *  ne la voit pas mais elle ne doit pas être perdue au send :
+   *  sendInput la dévie vers l'outbox (état bloqué + choix). */
+  failed(): boolean {
+    return this.items.some((a) => a.status === "err");
   }
 
   /** Pièces prêtes : {name, path absolu} pour le message à l'agent. */
@@ -120,6 +143,80 @@ export class Attachments {
     } else {
       this.parked.delete(sid);
     }
+  }
+
+  // ---- Revendication par l'outbox du composer ----
+  // Un message accepté pendant l'upload « réclame » les chips de la
+  // session affichée : ils sortent de la barre (leur progression vit
+  // dans la zone de file) mais les Att continuent leur upload — chacun
+  // épingle sid+conn, la boucle n'a pas besoin de l'affichage.
+
+  /** Tous les chips de la session affichée, retirés de la barre et
+   *  remis à l'appelant. */
+  claim(): Att[] {
+    const out = this.items;
+    this.items = [];
+    this.render();
+    return out;
+  }
+
+  /** Pièces revendiquées rendues à leur session (annulation d'une
+   *  entrée outbox, envoi refusé) : le routing suit a.sid — affichée →
+   *  barre, sinon garée comme un chip de session non visible. */
+  release(atts: Att[]) {
+    for (const a of atts) {
+      if (a.sid === this.sid) {
+        this.items.push(a);
+      } else {
+        const list = this.parked.get(a.sid) ?? [];
+        list.push(a);
+        this.parked.set(a.sid, list);
+      }
+    }
+    this.render();
+  }
+
+  /** Pièces revendiquées à jeter (entrée supprimée, session morte,
+   *  envoi sans les pièces en échec) : upload en vol avorté, fichier
+   *  déjà posé effacé — rien d'orphelin dans .ac-uploads. */
+  discard(atts: Att[]) {
+    for (const a of atts) {
+      a.aborted = true;
+      a.gen++;
+      if (a.status !== "up") this.removeRemote(a);
+    }
+    this.emit();
+  }
+
+  /** Re-upload d'une pièce en échec (choix « réessayer » de l'outbox).
+   *  Retourne true si la reprise a réellement démarré. Si la boucle
+   *  précédente n'est pas encore sortie (tranche RPC en vol au moment
+   *  de l'abort), on attend sa fin : elle partage sent/rel/abs, deux
+   *  boucles concurrentes corrompraient le fichier ou s'effaceraient
+   *  mutuellement le delete_path. La génération est capturée à l'entrée
+   *  et revérifiée après l'attente : un abandon (discard/dropSession/✕)
+   *  ou une autre reprise pendant l'attente invalide ce retry — sinon
+   *  il recréerait un upload orphelin pour une pièce déjà jetée. */
+  async retry(a: Att): Promise<boolean> {
+    const gen = a.gen;
+    while (a.running) await new Promise((r) => setTimeout(r, 50));
+    if (
+      a.gen !== gen ||
+      a.status === "ok" ||
+      (a.status === "up" && !a.aborted)
+    ) {
+      return false;
+    }
+    a.sent = 0;
+    a.status = "up";
+    a.rel = "";
+    a.abs = "";
+    a.aborted = false;
+    a.cancelPct = undefined;
+    a.gen++;
+    this.emit();
+    void this.runUpload(a);
+    return true;
   }
 
   /** La session affichée a changé : ses chips sont garés sous son id
@@ -299,6 +396,7 @@ export class Attachments {
     const kill = (items: Att[]) => {
       for (const a of items) {
         a.aborted = true;
+        a.gen++;
         if (a.status !== "up") this.removeRemote(a);
       }
     };
@@ -312,6 +410,7 @@ export class Attachments {
       this.parked.delete(id);
       kill(items);
     }
+    this.emit();
   }
 
   /** Action-sheet du « + » sur Android : trois entrées, chacune délègue
@@ -479,11 +578,20 @@ export class Attachments {
       status: "up",
       sent: 0,
       aborted: false,
+      running: false,
+      gen: 0,
       el: document.createElement("div"),
     };
     this.items.push(a);
     this.render();
+    await this.runUpload(a);
+  }
+
+  /** Boucle d'upload d'une pièce — partagée par l'ajout (chip dans la
+   *  barre) et la reprise outbox (pièce revendiquée, hors barre). */
+  private async runUpload(a: Att) {
     const conn = a.conn;
+    a.running = true;
     try {
       // ✕ cliqué pendant l'attente du chip : ne rien créer du tout.
       if (a.aborted) throw ABORT;
@@ -496,7 +604,10 @@ export class Attachments {
           session: a.sid,
           path: d,
           dir: true,
-          conn,
+          // "" = défaut explicite : conn undefined laisserait call()
+          // injecter la conn AFFICHÉE — l'upload doit rester épinglé
+          // à la session du chip (arrière-plan, changement de session).
+          conn: conn ?? "",
         }).catch((e) => {
           if (!isExistsError(e)) throw e;
         });
@@ -511,7 +622,7 @@ export class Attachments {
           const r = await call<{ path: string }>("create_path", {
             session: a.sid,
             path: rel,
-            conn,
+            conn: conn ?? "",
           });
           a.rel = rel;
           a.abs = r.path;
@@ -535,7 +646,7 @@ export class Attachments {
         await call("write_file", {
           session: a.sid,
           path: a.rel,
-          conn,
+          conn: conn ?? "",
           offset: a.sent,
           delete_len: 0,
           data: b64(buf),
@@ -555,7 +666,13 @@ export class Attachments {
           );
         }
         this.paintChip(a);
+        this.emit();
       }
+      // Abort arrivé pendant la dernière tranche — ou, pour un fichier
+      // vide, pendant create_path : sans ce test la boucle sortirait
+      // en « ok » et le fichier complet resterait orphelin dans
+      // .ac-uploads (l'entrée outbox qui l'a réclamé ne le référence plus).
+      if (a.aborted) throw ABORT;
       a.status = "ok";
     } catch (e) {
       if (e === ABORT || a.aborted) {
@@ -563,6 +680,7 @@ export class Attachments {
         // reliquat, pas de toast (action voulue).
         this.removeRemote(a);
         this.dropChip(a);
+        a.running = false;
         return;
       }
       a.status = "err";
@@ -570,6 +688,8 @@ export class Attachments {
       this.removeRemote(a); // reliquat partiel : inutilisable par l'agent
     }
     this.paintChip(a);
+    this.emit();
+    a.running = false;
   }
 
   /** Suppression distante best-effort (reliquat ou pièce retirée) — un
@@ -580,7 +700,7 @@ export class Attachments {
     void call("delete_path", {
       session: a.sid,
       path: a.rel,
-      conn: a.conn,
+      conn: a.conn ?? "",
     }).catch(() => {});
   }
 
@@ -606,6 +726,7 @@ export class Attachments {
    *  fichier déjà posé est supprimé — rien d'orphelin dans .ac-uploads). */
   private removeChip(a: Att) {
     a.aborted = true;
+    a.gen++;
     if (a.status === "up") {
       // Feedback immédiat : l'abort n'agit qu'à la fin de la tranche
       // en vol — sans repère visuel le clic ✕ semble inerte et
@@ -630,6 +751,7 @@ export class Attachments {
       this.paintChip(a);
     }
     bar.hidden = !this.items.length;
+    this.emit();
   }
 
   private paintChip(a: Att) {

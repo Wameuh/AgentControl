@@ -352,6 +352,7 @@ export class Sidebar {
       }
     }
     app.lastSessions = list;
+    this.onSessionsListed?.(list);
     // La vue backlog résout agent_id → titre de session : snapshot frais.
     this.backlogView.noteSessions();
     // Canaux d'alerte (sons, notifs OS) : diff d'états partagé — la liste
@@ -766,6 +767,15 @@ export class Sidebar {
   /** Accueil mobile (N3) : notifié à chaque re-rendu effectif de
    *  #session-list — la vue « par état » s'y synchronise. */
   onListRendered?: (list: SessionMeta[]) => void;
+  /** Liste fusionnée fraîchement chargée (toutes conns, offline
+   *  réinjectées) — hook de réconciliation pour les structures
+   *  clientes indexées par session (outbox du composer). */
+  onSessionsListed?: (list: SessionMeta[]) => void;
+  /** delete_session local abouti — le ménage composer (brouillon,
+   *  outbox, pièces garées) ne peut pas compter sur l'event
+   *  session_deleted : la subscription live ne couvre que la session
+   *  affichée, une session de fond n'en émet jamais ici. */
+  onSessionDeleted?: (id: string) => void;
   /** Accueil mobile (N3) : notifié des bascules vue/onglet/map —
    *  `true` = onglet Agents visible (hors diagramme). */
   onViewChanged?: (agentsHome: boolean) => void;
@@ -1493,6 +1503,10 @@ export class Sidebar {
     app.spawnWatch.delete(s.id);
     try {
       await call("delete_session", { session: s.id, conn: s.conn });
+      // Ménage composer local : l'event session_deleted ne sera pas
+      // reçu pour une session de fond (subscription live = affichée
+      // seule) — sans ce hook, brouillon/outbox/pièces garées fuiraient.
+      this.onSessionDeleted?.(s.id);
     } catch (er) {
       this.pendingDel.delete(s.id);
       // Échec → la session existe encore : la réinjecter dans le

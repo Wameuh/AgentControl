@@ -11,11 +11,12 @@ import { call, callBg, isConnLost } from "../core/rpc";
 import { app } from "../core/state";
 import { isAndroid } from "../core/chrome";
 import { engineCaps, debugNoFs } from "../core/engine";
-import type { CmdInfo, SendMode } from "../core/types";
+import type { CmdInfo, SendMode, SessionMeta } from "../core/types";
 import { t } from "../i18n";
 import { cmdDesc, cmdHint, cmdName, modelLabel, noteAppliedModel } from "./modelbar";
 import { sendPref } from "./settings";
 import { Attachments } from "./attachments";
+import { Outbox } from "./outbox";
 import { SttMic } from "./stt-mic";
 import { syncSendMic } from "../mobile/composer-mobile";
 import { tick } from "../mobile/haptics";
@@ -97,6 +98,18 @@ export class Composer {
   private drafts = new Map<string, string>();
   /** Session propriétaire du texte actuellement dans #input. */
   private draftSid: string | null = null;
+  /** Outbox par session (module features/outbox.ts) : messages
+   *  acceptés pendant l'upload des pièces, flushés FIFO à la fin.
+   *  Dépendances injectées — champ, brouillons et file du démon
+   *  restent ici. */
+  private outbox = new Outbox({
+    attach: this.attach,
+    clearInput: () => this.setInput(""),
+    restoreDraft: (sid, txt) => this.restoreDraft(sid, txt),
+    refreshQueue: () => void this.refreshQueue(),
+    showQueuePanel: () => this.showQueuePanel(),
+    syncChrome: () => this.syncQueueChrome(),
+  });
   /** Dictée vocale on-device : bouton mic + injection live des partials
    *  dans #input (Android only, no-op ailleurs). */
   readonly mic = new SttMic();
@@ -832,7 +845,11 @@ export class Composer {
       this.qSnapshot = r.queue;
       this.qTrunc = Array.isArray(r.queue_trunc) ? r.queue_trunc : [];
       this.qSteers = Array.isArray(r.steer_pending) ? r.steer_pending : [];
-      if (!r.queue.length && !this.qSteers.length) {
+      if (
+        !r.queue.length &&
+        !this.qSteers.length &&
+        !this.outbox.has(sid)
+      ) {
         bar.hidden = true;
         this.closeQueuePanel();
         return;
@@ -850,8 +867,15 @@ export class Composer {
       // Transitoire conn : garder le dernier état connu de la file — le
       // prochain refresh (retour conn, nouvelle action) re-synchronisera.
       if (isConnLost(e, app.current?.conn ?? "")) return;
-      bar.hidden = true;
-      this.closeQueuePanel();
+      // Outbox locale : la bande reste même si la file du démon est
+      // illisible (transitoire) — les entrées attendent leurs uploads.
+      if (!this.outbox.has(app.current?.id)) {
+        bar.hidden = true;
+        this.closeQueuePanel();
+      } else {
+        this.renderQueueBar();
+        this.renderQueuePanel();
+      }
     }
   }
 
@@ -868,9 +892,11 @@ export class Composer {
     const open = qIco("clock", t("queue_inspect"));
     open.id = "queue-open";
     open.classList.toggle("on", this.qOpen);
-    // Compteur = file + steers en vol : tout message pas encore remis
-    // à l'agent relève de la même zone d'attente (#469).
-    const pending = queue.length + this.qSteers.length;
+    // Compteur = file + steers en vol + outbox locale : tout message
+    // pas encore remis à l'agent relève de la même zone d'attente
+    // (#469, #540).
+    const pending =
+      queue.length + this.qSteers.length + this.outbox.count(app.current?.id);
     open.insertAdjacentHTML("beforeend", `<span class="n">${pending}</span>`);
     open.onclick = () => this.toggleQueuePanel();
     bar.appendChild(open);
@@ -880,7 +906,8 @@ export class Composer {
       // feuille basse #queue-panel, pas dans une rangée de chips.
       // Panneau ouvert (desktop) : idem — le panneau liste déjà tout.
       open.classList.add("q-chip");
-      const first = queue[0] ?? this.qSteers[0];
+      const first =
+        queue[0] ?? this.qSteers[0] ?? this.outbox.preview(app.current?.id);
       open.innerHTML =
         `${icon("clock")}<b>${esc(t("queue_chip", { n: pending }))}</b>` +
         `<span class="q-ex">${first ? `· ${esc(first)}` : ""}</span>`;
@@ -889,6 +916,11 @@ export class Composer {
     const showPanel = () => {
       if (!this.qOpen) this.toggleQueuePanel();
     };
+    // Outbox : messages acceptés pendant l'upload — chips distinctes
+    // (pointillé, progression agrégée), actions dans le panneau.
+    for (const chip of this.outbox.chips(app.current?.id)) {
+      bar.appendChild(chip);
+    }
     queue.forEach((txt) => {
       const d = document.createElement("div");
       d.className = "q-item q-sum";
@@ -943,7 +975,12 @@ export class Composer {
    *  le composer. */
   private renderQueuePanel() {
     const panel = $("queue-panel");
-    if (!this.qOpen || (!this.qSnapshot.length && !this.qSteers.length) || !app.current) {
+    const obCount = this.outbox.count(app.current?.id);
+    if (
+      !this.qOpen ||
+      (!this.qSnapshot.length && !this.qSteers.length && !obCount) ||
+      !app.current
+    ) {
       panel.hidden = true;
       return;
     }
@@ -952,7 +989,9 @@ export class Composer {
     const connKey = conn ?? "default";
     const queue = this.qSnapshot;
     panel.hidden = false;
-    $("qp-count").textContent = String(queue.length + this.qSteers.length);
+    $("qp-count").textContent = String(
+      queue.length + this.qSteers.length + obCount,
+    );
     // « Tout vider » : masqué sur les démons sans queue_clear ET
     // quand la file est vide — les steers en vol ne sont pas dans
     // prompt_queue, queue_clear ne peut pas les retirer (#469).
@@ -974,6 +1013,11 @@ export class Composer {
     this.qRebuilding = true;
     list.innerHTML = "";
     this.qRebuilding = false;
+    // Outbox en tête de liste : messages acceptés pendant l'upload —
+    // progression agrégée, échec → feuille de choix, retrait = brouillon.
+    for (const r of this.outbox.rows(sid)) {
+      list.appendChild(r);
+    }
     const broken = this.qEditBroken.has(connKey);
     queue.forEach((txt, i) => {
       const row = document.createElement("div");
@@ -1297,7 +1341,12 @@ export class Composer {
   private toggleQueuePanel() {
     if (this.qOpen) {
       this.closeQueuePanel();
-    } else if ((this.qSnapshot.length || this.qSteers.length) && app.current) {
+    } else if (
+      (this.qSnapshot.length ||
+        this.qSteers.length ||
+        this.outbox.has(app.current?.id)) &&
+      app.current
+    ) {
       this.qOpen = true;
       nav.push("queue");
       if (isAndroid()) nav.showScrim("queue");
@@ -1379,10 +1428,26 @@ export class Composer {
       this.chat.sysline(t("cmd_unknown", { cmd: bm[1] }), "warn");
       return;
     }
-    // Pièces jointes : envoyer maintenant perdrait les chemins des
-    // uploads en vol — avertir plutôt que tronquer le message.
-    if (this.attach.pending()) {
-      notify("warn", t("att_wait"));
+    const sid = app.current.id;
+    // Pièces jointes en upload, en échec ou outbox non vide pour cette
+    // session : l'envoi est accepté en outbox — il ne partira réellement
+    // qu'une fois les pièces de toutes les entrées précédentes uploadées
+    // (les chemins .ac-uploads ne sont connus qu'à la fin ; FIFO strict).
+    // Une pièce err sans upload en vol serait sinon perdue : ready()
+    // ignore les échecs et sent() efface tous les chips après succès.
+    if (
+      this.attach.pending() ||
+      this.attach.failed() ||
+      this.outbox.has(sid)
+    ) {
+      this.outbox.enqueue(
+        sid,
+        app.current.conn,
+        txt,
+        mode,
+        app.current.native_session_id,
+      );
+      this.syncQueueChrome();
       return;
     }
     const files = this.attach.ready();
@@ -1397,7 +1462,6 @@ export class Composer {
         ? `${txt}\n\n${atLines}`
         : txt
       : atLines;
-    const sid = app.current.id; // peut changer pendant l'await
     this.setInput("");
     // Pas d'écho optimiste : le user_message n'apparaît dans le fil
     // qu'à la remise effective à l'agent (journal du démon, #469). En
@@ -1440,15 +1504,7 @@ export class Composer {
       // le texte à SA session (champ, ou draft garé si l'utilisateur a
       // changé de session entre-temps), fusionné à une frappe plus
       // récente. Pas de regare sous une session qui n'existe plus.
-      if (app.current?.id === sid) {
-        const v = ($("input") as HTMLTextAreaElement).value;
-        this.setInput([v, txt].filter(Boolean).join("\n"));
-      } else if (txt && app.lastSessions.some((s) => s.id === sid)) {
-        this.drafts.set(
-          sid,
-          [this.drafts.get(sid), txt].filter(Boolean).join("\n"),
-        );
-      }
+      this.restoreDraft(sid, txt);
     }
     // Commande slash non-builtin : l'agent l'applique au prochain tour (ex.
     // /compact → "context compacted" n'arrive qu'au message suivant) → hint.
@@ -1464,6 +1520,43 @@ export class Composer {
    *  par le bouton principal ni le bouton alternatif. */
   sendWith(mode: SendMode) {
     void this.sendInput(mode);
+  }
+
+  // L'outbox vit dans features/outbox.ts — restoreDraft reste car
+  // sendInput s'en sert aussi pour un envoi refusé.
+
+  /** La bande de file reste visible tant qu'il reste quelque chose à
+   *  attendre : file du démon, steers en vol ou outbox locale. */
+  private syncQueueChrome() {
+    const busy =
+      this.qSnapshot.length +
+        this.qSteers.length +
+        this.outbox.count(app.current?.id) >
+      0;
+    $("queue-bar").hidden = !busy;
+    if (!busy) this.closeQueuePanel();
+    this.renderQueueBar();
+    this.renderQueuePanel();
+  }
+
+  /** Ouvre le panneau d'inspection (chip outbox cliquée) — injecté
+   *  comme dep de l'outbox. */
+  private showQueuePanel() {
+    if (!this.qOpen) this.toggleQueuePanel();
+    else this.renderQueuePanel();
+  }
+
+  /** Le texte d'un envoi refusé/repris revient au brouillon de SA
+   *  session — champ si affichée, map sinon (fusion avec une frappe
+   *  plus récente). Pas de retour sous une session qui n'existe plus. */
+  private restoreDraft(sid: string, txt: string) {
+    if (!txt) return;
+    if (app.current?.id === sid) {
+      const v = ($("input") as HTMLTextAreaElement).value;
+      this.setInput([v, txt].filter(Boolean).join("\n"));
+    } else if (app.lastSessions.some((s) => s.id === sid)) {
+      this.drafts.set(sid, [this.drafts.get(sid), txt].filter(Boolean).join("\n"));
+    }
   }
 
   // ---- Autocomplete des slash-commands ----
@@ -1642,6 +1735,10 @@ export class Composer {
       this.setInput(next, { skipUndo: true });
     }
     this.attach.onSessionChanged();
+    // L'outbox est propre à chaque session : la bande/panneau de la
+    // session affichée reflètent SES entrées (les autres continuent de
+    // flusher en tâche de fond — leurs Att épinglent sid+conn).
+    this.syncQueueChrome();
     this.syncComposerEnabled();
   }
 
@@ -1651,6 +1748,9 @@ export class Composer {
    *  session visée est encore affichée, son texte est jeté du champ. */
   dropSession(id: string) {
     this.drafts.delete(id);
+    // Outbox de la session morte : entrées purgées avec elle — les
+    // uploads en vol sont avortés et les fichiers posés effacés.
+    this.outbox.dropSession(id);
     if (this.draftSid === id) {
       this.draftSid = null;
       // Le texte affiché appartenait à la session supprimée — sa pile
@@ -1659,6 +1759,30 @@ export class Composer {
       this.setInput("", { skipUndo: true });
     }
     this.attach.dropSession(id);
+    this.syncQueueChrome();
+  }
+
+  /** Journal vidé côté démon (/clear, /new, rebind — session_cleared,
+   *  local ou distant) : les prompts en outbox appartiennent au
+   *  contexte effacé — même sort que la file serveur, purgés avec
+   *  leurs pièces revendiquées. Le brouillon, lui, survit au clear. */
+  purgeOutbox(id: string) {
+    this.outbox.dropSession(id);
+    this.syncQueueChrome();
+  }
+
+  /** Réconciliation liste↔outbox : les events session_* ne sont
+   *  reçus que pour la session affichée — une session supprimée (ou
+   *  disparue d'un snapshot) pendant qu'une autre est affichée
+   *  laisserait ses entrées invisibles et leurs uploads aveugles.
+   *  Appelée à chaque liste rafraîchie ; liste vide = snapshot pas
+   *  encore chargé, on ne tranche pas. L'absence est confirmée par
+   *  session_info avant purge — la liste paginée peut sauter une
+   *  session vivante transitoirement. */
+  reconcileSessions(list: SessionMeta[]) {
+    if (!list.length) return;
+    const known = new Set(list.map((s) => s.id));
+    void this.outbox.dropMissing(known).then(() => this.syncQueueChrome());
   }
 
   /** Capacité « fichiers » du démon courant (injecté depuis conns.cap)
@@ -1695,6 +1819,13 @@ export class Composer {
   }
 
   init() {
+    this.attach.onChange = () => this.outbox.onAttachChange();
+    // Menu de choix d'une entrée outbox bloquée (#obctx) : clic dehors
+    // ou Échap le referme — même pattern que les menus fichiers/session.
+    window.addEventListener("click", () => this.outbox.hideChoices());
+    window.addEventListener("keydown", (e) => {
+      if (e.key === "Escape") this.outbox.hideChoices();
+    });
     this.attach.init();
     this.draftSid = app.current?.id ?? null;
     this.lastKnown = this.snapshot();
