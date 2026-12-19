@@ -1,5 +1,5 @@
 #!/bin/sh
-# ac-pair-version: 4
+# ac-pair-version: 5
 # ~/.agentcontrol/pair.sh <nonce> <rport>
 #
 # Forced command posée par authorized_keys via une ligne :
@@ -110,6 +110,14 @@ remove_k_line() {
     command -v restorecon >/dev/null 2>&1 && restorecon "$AK" 2>/dev/null
     return 0
 }
+
+# --selftest : preuve d'exécution pour l'install (le kernel a résolu
+# le shebang, le script est chargé) — aucune action métier, pas de
+# verrou, pas d'accès à authorized_keys.
+if [ "${1:-}" = "--selftest" ]; then
+    [ -n "${HOME:-}" ] || exit 1
+    exit 0
+fi
 
 # =====================================================================
 # --sweep : ménage périodique (cron user ou hook d'install) — lignes K
@@ -271,3 +279,4 @@ log "pair-ok $FP $LABEL"
 lock_drop
 echo "pair-ok:$FP"
 exit 0
+# ac-pair-eof

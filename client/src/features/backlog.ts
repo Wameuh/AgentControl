@@ -1,9 +1,12 @@
 // ---------------------------------------------------------------------------
 // Vue « Backlog » de la sidebar (onglet sv-backlog → #backlog-list) : file
-// AgentBacklog exposée par le composant démon `agentbacklog`. Le client
-// n'appelle JAMAIS le CLI directement — il demande `component_query
-// {name:"agentbacklog", query:"list"}` : l'argv audité vit dans la spec
-// déclarée (components.toml → spec.queries.list), exécuté borné côté démon.
+// AgentBacklog exposée par un composant démon déclarant la query `list`.
+// Le client n'appelle JAMAIS le CLI directement — il demande
+// `component_query {name:<composant découvert>, query:"list"}` : l'argv
+// audité vit dans la spec déclarée (components.toml → spec.queries.list),
+// exécuté borné côté démon. Le composant est DÉCOUVERT dans
+// `list_components` par sa query `list`, pas par son nom : un spec
+// tiers (components.toml) portant le même contrat fonctionne tel quel.
 //
 // Refresh (spec #35) : fetch à l'ouverture de l'onglet + intervalle court
 // (~4 s) tant que l'onglet est actif + invalidation debouncée sur
@@ -22,18 +25,28 @@
 import { $, esc, q } from "../core/dom";
 import { app } from "../core/state";
 import { call, callBg, isConnLost } from "../core/rpc";
-import { b64decode } from "../core/encoding";
-import { themeRgb } from "../core/chrome";
+import { componentQueryAll } from "../core/filefetch";
 import { icon } from "../ui/icons";
+import {
+  bindChartHover,
+  drawChart,
+  legendChipsHtml,
+  MetricsOverlay,
+  type ChartSample,
+  type SeriesKey,
+} from "./backlog-chart";
 import { nav } from "../ui/nav";
-import { t, type Key } from "../i18n";
-import type { CompItem } from "../core/types";
+import { bindHScroll } from "../mobile/hscroll";
+import { getLang, t, type Key } from "../i18n";
+import type { CompItem, ComponentItem } from "../core/types";
 
-const COMP = "agentbacklog";
+/** Nom canonique du composant file dans le catalogue embarqué —
+ *  utilisé pour l'installation (recette upstream) et comme préférence
+ *  de découverte ; jamais comme nom de spec interrogée. */
+const CANONICAL = "agentbacklog";
 const ORCH_COMP = "backlog-orchestrator";
 /** `origin` posé au spawn d'un Manager — constante partagée avec le
- *  démon (orch.rs `MANAGER_ORIGIN`), comme `COMP` pour le nom du
- *  composant. */
+ *  démon (orch.rs `MANAGER_ORIGIN`). */
 const MGR_ORIGIN = "feature:backlog-manager";
 const QUERY = "list";
 const POLL_MS = 4000;
@@ -62,13 +75,20 @@ const M_WINDOWS: [string, string][] = [
   ["30d", "30 j"],
 ];
 
-/** Sample du journal orch (1 point par tick) — séries du graphe. */
-interface MetricsSample {
-  ts?: number;
-  pending?: number;
-  wip?: number;
-  workers_alive?: number;
-  working?: number;
+/** Agrégats `backlog_metrics` — valeurs null quand agentbacklog est
+ *  indisponible ; `aggregates_prev` = même chose sur la fenêtre
+ *  PRÉCÉDENTE (tendances des cartes, null sur « all » / vieux démon). */
+interface MetricsAgg {
+  items_available?: boolean;
+  items_total?: number;
+  items_done?: number;
+  items_started?: number;
+  done_per_day?: number | null;
+  lead_time_avg_s?: number | null;
+  lead_time_median_s?: number | null;
+  queue_wait_avg_s?: number | null;
+  queue_wait_median_s?: number | null;
+  workers_peak?: number | null;
 }
 
 /** Réponse `backlog_metrics` — agrégats calculés côté démon ; les
@@ -76,14 +96,9 @@ interface MetricsSample {
 interface MetricsResp {
   window?: string;
   sample_count?: number;
-  samples?: MetricsSample[];
-  aggregates?: {
-    items_available?: boolean;
-    done_per_day?: number | null;
-    lead_time_avg_s?: number | null;
-    queue_wait_avg_s?: number | null;
-    workers_peak?: number | null;
-  };
+  samples?: ChartSample[];
+  aggregates?: MetricsAgg;
+  aggregates_prev?: MetricsAgg | null;
 }
 
 export interface BacklogDeps {
@@ -111,16 +126,6 @@ interface BacklogItem {
    *  taggé (legacy) : pas de badge affiché, un libellé inventé genre
    *  « défaut » induirait en erreur (aucun défaut n'est connu). */
   repo?: string | null;
-}
-
-interface QueryResp {
-  code: number | null;
-  /** stdout borné, base64. */
-  data: string;
-  size?: number;
-  truncated?: boolean;
-  /** stderr bornée, base64 — présente seulement si non vide. */
-  stderr?: string;
 }
 
 type State =
@@ -168,12 +173,42 @@ export class BacklogView {
   private metricsWin = localStorage.getItem("ac-bl-metrics-win") || "7d";
   private metricsOpen = localStorage.getItem("ac-bl-metrics-open") !== "0";
   private metricsRo: ResizeObserver | null = null;
-  /** Params orchestrateur lus dans `list_components` (spec.params de
-   *  l'item backlog-orchestrator = valeurs courtes `params_values`) —
-   *  alimentent les steppers max_workers / reviews PR. Reset au
+  /** Séries masquées via la légende (persistées) + position du
+   *  crosshair — pilote drawChart, pas de re-render au survol. */
+  private metricsHidden = new Set<SeriesKey>(
+    ((): SeriesKey[] => {
+      try {
+        const v = JSON.parse(
+          localStorage.getItem("ac-bl-metrics-series") ?? "[]",
+        ) as unknown;
+        return Array.isArray(v)
+          ? v.filter(
+              (x): x is SeriesKey =>
+                x === "pending" ||
+                x === "wip" ||
+                x === "workers_alive" ||
+                x === "working",
+            )
+          : [];
+      } catch {
+        return [];
+      }
+    })(),
+  );
+  private metricsHoverX: number | null = null;
+  private chartUnbind: (() => void) | null = null;
+  /** Overlay « grand » du graphe (<dialog>) — créé à la demande,
+   *  survit aux re-renders de la sidebar (hors #backlog-list). */
+  private overlay: MetricsOverlay | null = null;
+  /** Params orchestrateur lus via `component_info` (les items
+   *  allégés proto≥3 n'ont plus `spec.params` — la spec complète se
+   *  lit à la demande, cadencée ~20 s pour ne pas alourdir le poll)
+   *  — alimentent les steppers max_workers / reviews PR. Reset au
    *  changement de conn comme le reste de l'état par-démon. */
   private orchParams: Record<string, string> = {};
   private orchConn: string | null = null;
+  private orchInfoConn: string | null = null;
+  private orchInfoAt = 0;
   private orchCtlBusy = new Set<string>();
   private orchErr: string | null = null;
 
@@ -247,6 +282,8 @@ export class BacklogView {
     if (conn !== this.orchConn) {
       this.orchConn = conn;
       this.orchParams = {};
+      this.orchInfoConn = null;
+      this.orchInfoAt = 0;
       this.orchCtlBusy.clear();
       this.orchErr = null;
     }
@@ -271,16 +308,53 @@ export class BacklogView {
       this.render();
       return;
     }
-    const comp = comps.find((c) => c.name === COMP);
+    // Découverte : tout composant déclarant la query `list` fournit la
+    // file (un spec components.toml tiers nomme librement sa section).
+    // Le nom canonique prime en cas d'ambiguïté ; un `agentbacklog`
+    // déclaré SANS la query conserve le diagnostic « noquery » (spec
+    // cassée) plutôt que « absent ». Deux formes d'item : allégée
+    // proto≥3 (`queries` = noms) et legacy (`spec.queries` record).
+    const hasList = (c: CompItem) => {
+      if (c.queries) return c.queries.includes(QUERY);
+      const q = (c.spec?.queries ?? {}) as Record<string, string[]>;
+      return !!q[QUERY]?.length;
+    };
+    const comp =
+      comps.find((c) => c.name === CANONICAL && hasList(c)) ??
+      comps.find(hasList) ??
+      comps.find((c) => c.name === CANONICAL);
     // Surface « Manager » : workspaces routés exposés par
     // l'orchestrateur actif (status.workspaces) — détection voulue
-    // = composant agentbacklog déclaré + orchestrateur actif.
+    // = composant file découvert + orchestrateur actif.
     const orchItem = comps.find((c) => c.name === ORCH_COMP);
     const orch = orchItem?.orchestrator;
-    this.orchParams = (orchItem?.spec?.params ?? {}) as Record<
-      string,
-      string
-    >;
+    if (orchItem?.spec) {
+      // Vieux démon : spec embarquée dans la liste.
+      this.orchParams = (orchItem.spec.params ?? {}) as Record<
+        string,
+        string
+      >;
+    } else if (
+      orchItem &&
+      (this.orchInfoConn !== conn || Date.now() - this.orchInfoAt > 20_000)
+    ) {
+      // Item allégé : params via component_info, cadencé (~20 s) —
+      // le poll 4 s ne paie pas une spec de ~30 Ko à chaque tick.
+      this.orchInfoConn = conn;
+      this.orchInfoAt = Date.now();
+      void callBg<ComponentItem>("component_info", {
+        name: ORCH_COMP,
+        conn,
+      })
+        .then((info) => {
+          this.orchParams = (info?.spec?.params ?? {}) as Record<
+            string,
+            string
+          >;
+          this.render();
+        })
+        .catch(() => {});
+    }
     this.mgrWs =
       comp && orch?.enabled
         ? (orch.workspaces ?? [])
@@ -298,26 +372,23 @@ export class BacklogView {
       this.render();
       return;
     }
-    const qs = (comp.spec?.queries ?? {}) as Record<string, string[]>;
-    if (!qs[QUERY]?.length) {
+    if (!hasList(comp)) {
       this.state = { kind: "noquery" };
       this.render();
       return;
     }
-    const r = await callBg<QueryResp>("component_query", {
-      conn,
-      name: COMP,
-      query: QUERY,
-    }).catch((e: unknown) => ({ err: String(e) }));
+    // component_query paginé côté client (tranches bornées par le cap
+    // frame #415) — stdout complet décodé, stderr déjà en texte.
+    const r = await componentQueryAll(conn, comp.name, QUERY).catch(
+      (e: unknown) => ({ err: String(e) }),
+    );
     if ("err" in r) {
       this.state = { kind: "err", msg: r.err };
       this.render();
       return;
     }
     if (r.code !== 0) {
-      const tail = r.stderr
-        ? new TextDecoder().decode(b64decode(r.stderr)).trim()
-        : "";
+      const tail = r.stderr.trim();
       this.state = {
         kind: "err",
         msg: `${t("bl_q_err")} (code ${r.code ?? "?"})${tail ? ` — ${tail.slice(0, 140)}` : ""}`,
@@ -327,8 +398,7 @@ export class BacklogView {
     }
     let items: BacklogItem[] = [];
     try {
-      const raw = new TextDecoder().decode(b64decode(r.data ?? ""));
-      const parsed: unknown = JSON.parse(raw);
+      const parsed: unknown = JSON.parse(r.data);
       if (Array.isArray(parsed)) items = parsed as BacklogItem[];
     } catch {
       // Sortie tronquée côté démon (>512 Kio) → JSON cassé : message dédié.
@@ -354,6 +424,7 @@ export class BacklogView {
       this.metricsConn = conn;
       this.metrics = null;
       this.metricsAvail = true;
+      this.overlay?.close(); // les données changent de démon
     }
     if (!this.metricsAvail) return;
     const win = this.metricsWin;
@@ -388,7 +459,10 @@ export class BacklogView {
     this.installing = true;
     this.render();
     const conn = this.deps.conn();
-    const err = await call("component_install", { conn, name: COMP }).then(
+    const err = await call("component_install", {
+      conn,
+      name: CANONICAL,
+    }).then(
       () => null,
       (e: unknown) => String(e),
     );
@@ -440,16 +514,29 @@ export class BacklogView {
       // chaque poll — count + dernier ts + agrégats suffisent à
       // détecter un nouveau point ou une nouvelle fenêtre.
       `${this.metricsAvail}|${this.metricsOpen}|${this.metricsWin}|` +
+      JSON.stringify([...this.metricsHidden].sort()) +
       (this.metrics
-        ? `${this.metrics.sample_count}|${this.metrics.samples?.at(-1)?.ts}|${JSON.stringify(this.metrics.aggregates)}`
+        ? `${this.metrics.sample_count}|${this.metrics.samples?.at(-1)?.ts}|${JSON.stringify(this.metrics.aggregates)}|${JSON.stringify(this.metrics.aggregates_prev)}`
         : "null") +
       // Steppers : seules les valeurs affichées comptent (le reste de
       // params_values est stable et inutile à sérialiser à chaque poll).
       `|${this.orchParams.max_workers}|${this.orchParams.pr_review_max_parallel}` +
       JSON.stringify([...this.orchCtlBusy]) +
+      // Armement des steppers : sans lui dans la signature, le premier
+      // tap n'afficherait jamais l'état « armé » (le rendu sortirait
+      // sur sig inchangée). Le timer est exclu volontairement.
+      JSON.stringify(
+        this.stepArm
+          ? [this.stepArm.param, this.stepArm.delta, this.stepArm.next]
+          : null,
+      ) +
       this.orchErr;
     if (sig === this.lastSig) return;
     this.lastSig = sig;
+    // Le canvas est reconstruit avec le DOM — un hoverX périmé
+    // dessinerait un crosshair fantôme en attendant le prochain
+    // pointermove.
+    this.metricsHoverX = null;
 
     const badge = $("sv-bcount");
     if (st.kind === "ok") {
@@ -460,9 +547,15 @@ export class BacklogView {
       badge.hidden = true;
     }
 
-    const mgr = this.mgrHtml() + this.metricsHtml();
+    // Sections fixes en tête (Managers + non routés), file ensuite,
+    // section « Activité » EN DERNIER : les métriques prenaient toute
+    // la hauteur de la sidebar et la file (badge « 3 ») restait hors
+    // de vue — l'activité est consultable mais ne doit plus primer sur
+    // les items eux-mêmes.
+    const mgr = this.mgrHtml();
+    const actHtml = this.metricsHtml();
     if (st.kind !== "ok") {
-      this.renderState(el, st, mgr);
+      this.renderState(el, st, mgr + actHtml);
       return;
     }
     const items = st.items;
@@ -534,12 +627,14 @@ export class BacklogView {
     }
     if (!wv.length && !pv.length && !dv.length) {
       el.innerHTML =
-        html + `<div class="sess-none">${esc(t("bl_none_filt"))}</div>`;
+        html +
+        `<div class="sess-none">${esc(t("bl_none_filt"))}</div>` +
+        actHtml;
     } else {
       if (wv.length) html += this.section("bl_wip", wv, "wip");
       if (pv.length) html += this.section("bl_pending", pv, "pend");
       if (dv.length) html += this.section("bl_done", dv, "done");
-      el.innerHTML = html;
+      el.innerHTML = html + actHtml;
     }
     el.querySelector<HTMLSelectElement>("#bl-repo-sel")?.addEventListener(
       "change",
@@ -691,25 +786,28 @@ export class BacklogView {
     const open = this.metricsOpen;
     let body = "";
     if (open) {
+      const m = this.metrics;
+      // Bouton « agrandir » : la sidebar fait ~240 px — l'overlay
+      // <dialog> donne une vue large pour lire axes et tooltip (audit
+      // #541). Rendue seulement quand il y a une série à tracer.
+      const expandBtn = m?.samples?.length
+        ? `<button type="button" class="bl-m-expand" id="bl-m-expand" ` +
+          `title="${q(esc(t("bl_m_expand")))}">${icon("external")}</button>`
+        : "";
       const sel =
+        `<div class="bl-m-win"><span class="bl-m-win-l">${esc(t("bl_m_window"))}</span>` +
         `<select id="bl-mw" title="${q(esc(t("bl_m_window")))}">` +
         M_WINDOWS.map(
           ([v, l]) =>
             `<option value="${v}"${v === this.metricsWin ? " selected" : ""}>${l}</option>`,
         ).join("") +
-        `</select>`;
-      const m = this.metrics;
+        `</select>${expandBtn}</div>`;
       if (!m) {
         body = `<div class="sess-none">${icon("loader")} ${esc(t("bl_m_loading"))}</div>`;
       } else if (m.samples?.length) {
         body =
-          `<canvas id="bl-mcanvas"></canvas>` +
-          `<div class="bl-m-legend">` +
-          `<span><i class="bl-m-dot" style="background:var(--warn)"></i>${esc(t("bl_pending"))}</span>` +
-          `<span><i class="bl-m-dot" style="background:var(--accent)"></i>${esc(t("bl_wip"))}</span>` +
-          `<span><i class="bl-m-dot" style="background:var(--ok)"></i>${esc(t("bl_m_workers"))}</span>` +
-          `<span><i class="bl-m-dot" style="background:var(--violet)"></i>${esc(t("bl_m_working"))}</span>` +
-          `</div>` +
+          `<div class="bl-m-chart"><canvas id="bl-mcanvas"></canvas></div>` +
+          `<div class="bl-m-legend">${legendChipsHtml(this.metricsHidden)}</div>` +
           this.cardsHtml(m);
       } else {
         // Journal vide (orch off / jamais échantillonné) : les
@@ -729,25 +827,58 @@ export class BacklogView {
   }
 
   /** Cartes stats — valeurs toutes issues des agrégats de la RPC,
-   *  jamais recalculées côté client (spec) ; null → « — ». */
+   *  jamais recalculées côté client (spec) ; null → « — ». La pastille
+   *  ▲/▼ compare à la fenêtre PRÉCÉDENTE (`aggregates_prev`, null sur
+   *  « all » ou vieux démon → pas de pastille). */
   private cardsHtml(m: MetricsResp): string {
     const a = m.aggregates;
-    const card = (k: Key, v: string) =>
-      `<div class="bl-m-card"><div class="bl-m-v">${esc(v)}</div>` +
+    const p = m.aggregates_prev;
+    const card = (k: Key, v: string, delta = "") =>
+      `<div class="bl-m-card"><div class="bl-m-v">${esc(v)}${delta}</div>` +
       `<div class="bl-m-k">${esc(t(k))}</div></div>`;
     const dur = (s: number | null | undefined) =>
       s == null ? "—" : fmtDur(s);
     const num = (x: number | null | undefined) =>
-      x == null ? "—" : String(Math.round(x * 10) / 10);
+      x == null ? "—" : new Intl.NumberFormat(getLang(), { maximumFractionDigits: 1 }).format(x);
     return (
       `<div class="bl-m-cards">` +
-      card("bl_m_lead", dur(a?.lead_time_avg_s)) +
-      card("bl_m_wait", dur(a?.queue_wait_avg_s)) +
-      card("bl_m_day", num(a?.done_per_day)) +
-      card("bl_m_peak", a?.workers_peak == null ? "—" : String(a.workers_peak)) +
+      card("bl_m_lead", dur(a?.lead_time_avg_s), this.deltaHtml(a?.lead_time_avg_s, p?.lead_time_avg_s, false)) +
+      card("bl_m_wait", dur(a?.queue_wait_avg_s), this.deltaHtml(a?.queue_wait_avg_s, p?.queue_wait_avg_s, false)) +
+      card("bl_m_day", num(a?.done_per_day), this.deltaHtml(a?.done_per_day, p?.done_per_day, true)) +
+      card("bl_m_peak", a?.workers_peak == null ? "—" : String(a.workers_peak), this.deltaHtml(a?.workers_peak, p?.workers_peak, null)) +
       `</div>`
     );
   }
+
+  /** Pastille de tendance vs fenêtre précédente — flèche + écart en %
+   *  (flèche seule quand la fenêtre d'avant valait 0). `goodUp` =
+   *  « la hausse est-elle une bonne nouvelle » : true pour le débit
+   *  (terminés/jour), false pour les durées (lead/attente), null =
+   *  indicateur neutre (pic de workers — ni bon ni mauvais en soi). */
+  private deltaHtml(
+    cur: number | null | undefined,
+    prev: number | null | undefined,
+    goodUp: boolean | null,
+  ): string {
+    if (cur == null || prev == null) return "";
+    const arrow = cur > prev ? "▲" : cur < prev ? "▼" : "→";
+    const pct =
+      prev !== 0 ? ` ${Math.abs(Math.round(((cur - prev) / prev) * 100))} %` : "";
+    const cls =
+      goodUp === null || cur === prev
+        ? "flat"
+        : (cur > prev) === goodUp
+          ? "good"
+          : "bad";
+    return `<span class="bl-m-delta ${cls}" title="${q(esc(t("bl_m_prev")))}">${arrow}${pct}</span>`;
+  }
+
+  /** Armement d'un stepper (revue galerie M-22) : un tap isolé ne doit
+   *  pas pouvoir changer le nombre de workers du parc — le premier tap
+   *  arme la direction (valeur suivante affichée), le second dans les
+   *  3 s applique ; un tap ailleurs ou l'expiration désarme. */
+  private stepArm: { param: string; delta: number; next: number; timer: number } | null =
+    null;
 
   /** Rangée de steppers orchestrateur — un par param de ORCH_STEPS
    *  présent dans spec.params (démon exposant les params éditables ;
@@ -762,18 +893,55 @@ export class BacklogView {
       if (!Number.isFinite(cur)) continue;
       const hi = Math.max(cfg.max, cur); // valeur hors borne : seul − agit
       const busy = this.orchCtlBusy.has(param);
+      const arm = this.stepArm?.param === param ? this.stepArm : null;
+      // Armé : la cellule de valeur montre la cible « cur → next » pour
+      // que le second tap soit une confirmation éclairée, pas un saut.
+      const val = arm
+        ? `${cur} → ${arm.next}`
+        : String(cur);
+      const armedCls = (d: number) =>
+        arm && arm.delta === d ? " armed" : "";
       rows +=
-        `<div class="bl-m-ctl" title="${q(esc(t("bl_m_hint")))}">` +
+        `<div class="bl-m-ctl${arm ? " armed" : ""}" title="${q(esc(t("bl_m_hint")))}">` +
         `<span class="bl-m-ctl-l">${esc(t(cfg.key))}</span>` +
-        `<button class="bl-m-step" data-orch-step="${param}:-1"${busy || cur <= 0 ? " disabled" : ""}>−</button>` +
-        `<span class="bl-m-step-v">${cur}</span>` +
-        `<button class="bl-m-step" data-orch-step="${param}:+1"${busy || cur >= hi ? " disabled" : ""}>+</button>` +
+        `<button class="bl-m-step${armedCls(-1)}" data-orch-step="${param}:-1"${busy || cur <= 0 ? " disabled" : ""}>−</button>` +
+        `<span class="bl-m-step-v">${esc(val)}</span>` +
+        `<button class="bl-m-step${armedCls(1)}" data-orch-step="${param}:+1"${busy || cur >= hi ? " disabled" : ""}>+</button>` +
         `</div>`;
     }
     if (this.orchErr) {
       rows += `<div class="bl-m-err">${icon("warn")} ${esc(this.orchErr)}</div>`;
     }
     return rows;
+  }
+
+  /** Tap stepper : même direction armée → applique ; sinon (ré)arme.
+   *  L'armement est par (param, direction) — un tap sur l'autre sens
+   *  réarme dans ce sens (le « → » affiché reste la cible réelle). */
+  private stepOrch(param: string, delta: number) {
+    const cur = parseInt(this.orchParams[param] ?? "", 10);
+    const bound = ORCH_STEPS[param]?.max ?? 20;
+    if (!Number.isFinite(cur)) return;
+    const next = Math.min(Math.max(cur + delta, 0), Math.max(bound, cur));
+    if (next === cur) return;
+    const a = this.stepArm;
+    if (a && a.param === param && a.delta === delta) {
+      this.clearStepArm();
+      void this.setOrchParam(param, delta);
+      return;
+    }
+    this.clearStepArm();
+    const timer = window.setTimeout(() => {
+      this.stepArm = null;
+      this.render();
+    }, 3000);
+    this.stepArm = { param, delta, next, timer };
+    this.render();
+  }
+
+  private clearStepArm() {
+    if (this.stepArm) window.clearTimeout(this.stepArm.timer);
+    this.stepArm = null;
   }
 
   /** Stepper → `component_set_params` (patch partiel — le démon merge
@@ -840,13 +1008,83 @@ export class BacklogView {
     el.querySelectorAll<HTMLElement>("[data-orch-step]").forEach((b) => {
       b.onclick = () => {
         const [param, d] = (b.dataset.orchStep ?? "").split(":");
-        void this.setOrchParam(param, d === "-1" ? -1 : 1);
+        this.stepOrch(param, d === "-1" ? -1 : 1);
       };
     });
+    // Chips de légende = interrupteurs de séries (pending/wip à gauche,
+    // workers à droite — masque l'échelle de l'axe si plus rien ne
+    // l'utilise, cf. chartGeom).
+    el.querySelectorAll<HTMLElement>(".bl-m-chip[data-series]").forEach((ch) => {
+      const key = ch.dataset.series as SeriesKey;
+      ch.onclick = () => this.toggleSeries(key);
+      ch.onkeydown = (e) => {
+        if (e.key === "Enter" || e.key === " ") {
+          e.preventDefault();
+          this.toggleSeries(key);
+        }
+      };
+    });
+    el.querySelector<HTMLElement>("#bl-m-expand")?.addEventListener(
+      "click",
+      () => this.ensureOverlay().open(),
+    );
+    // Survol/tap du canvas → crosshair + tooltip (dessin direct, sans
+    // re-render — la signature ne bouge pas).
+    this.chartUnbind?.();
+    this.chartUnbind = null;
+    const cv = $("bl-mcanvas") as HTMLCanvasElement | null;
+    if (cv) {
+      this.chartUnbind = bindChartHover(
+        cv,
+        () => this.metrics?.samples,
+        () => this.metricsHidden,
+        (x) => {
+          this.metricsHoverX = x;
+          this.drawMainChart();
+        },
+      );
+    }
+    // Bande KPI à défilement horizontal (Android) : fondu de bord tant
+    // que des cartes restent à droite (revue galerie M-23).
+    const cards = el.querySelector<HTMLElement>(".bl-m-cards");
+    if (cards) {
+      cards.classList.add("hscroll");
+      bindHScroll(cards);
+    }
   }
 
-  /** Redessine quand la sidebar change de largeur — le canvas suit
-   *  `width:100%` en CSS, seul le backing store DPR est à recaler. */
+  /** Interrupteur de série (chip de légende) — état persisté, partagé
+   *  avec l'overlay ; le re-render repeint axes et légende. */
+  private toggleSeries(k: SeriesKey) {
+    if (this.metricsHidden.has(k)) this.metricsHidden.delete(k);
+    else this.metricsHidden.add(k);
+    localStorage.setItem(
+      "ac-bl-metrics-series",
+      JSON.stringify([...this.metricsHidden]),
+    );
+    this.render();
+    this.overlay?.refresh();
+  }
+
+  /** Overlay « grand » — instancié une fois, ses callbacks lisent
+   *  l'état courant (échantillons, séries masquées, fenêtre). */
+  private ensureOverlay(): MetricsOverlay {
+    if (!this.overlay) {
+      this.overlay = new MetricsOverlay({
+        title: () =>
+          `${t("bl_metrics")} — ${M_WINDOWS.find(([v]) => v === this.metricsWin)?.[1] ?? this.metricsWin}`,
+        samples: () => this.metrics?.samples,
+        hidden: () => this.metricsHidden,
+        onToggle: (k) => this.toggleSeries(k),
+        onClosed: () => {},
+      });
+    }
+    return this.overlay;
+  }
+
+  /** Redessine quand le canvas change de taille (panneau plein #chat,
+   *  sidebar Android, resize fenêtre) — `width:100%` en CSS, seul le
+   *  backing store DPR est à recaler. */
   private watchMetrics() {
     this.metricsRo?.disconnect();
     this.metricsRo = null;
@@ -856,100 +1094,24 @@ export class BacklogView {
     this.metricsRo.observe(c);
   }
 
-  /** Courbes pending / wip / workers_alive — canvas maison (le client
-   *  n'a pas de lib de chart, style mesh-bg : backing store ×DPR,
-   *  couleurs = vars thème résolues → lisible clair et sombre). Les
-   *  samples sont triés par ts et décimés au-delà de ~800 points. */
+  /** Tracé de la vue réduite + de l'overlay si ouvert — appelé après
+   *  chaque render et resize. Le survol n'y passe pas (drawMainChart
+   *  seul, signature inchangée). */
   private drawMetrics() {
+    this.drawMainChart();
+    this.overlay?.draw();
+  }
+
+  /** Graphe « Activité » — tout le rendu vit dans backlog-chart.ts
+   *  (axes gradués double échelle, ticks temporels, crosshair/tooltip,
+   *  séries masquables) ; ici ne reste que le branchement état → canvas. */
+  private drawMainChart() {
     const c = $("bl-mcanvas") as HTMLCanvasElement | null;
-    const samples = this.metrics?.samples;
-    if (!c || !samples?.length) return;
-    // Taille affichée = CSS (width:100% du content-box parent — le
-    // padding de .bl-m-body ne déborde pas), backing store ×DPR.
-    const w = c.clientWidth || 240;
-    const h = c.clientHeight || 120;
-    const dpr = window.devicePixelRatio || 1;
-    c.width = Math.round(w * dpr);
-    c.height = Math.round(h * dpr);
-    const ctx = c.getContext("2d");
-    if (!ctx) return;
-    ctx.scale(dpr, dpr);
-
-    const pts = [...samples].sort((a, b) => (a.ts ?? 0) - (b.ts ?? 0));
-    const stride = Math.max(1, Math.ceil(pts.length / 800));
-    const t0 = pts[0].ts ?? 0;
-    const span = Math.max(1e-9, (pts[pts.length - 1].ts ?? t0) - t0);
-    const padL = 24, padR = 8, padT = 8, padB = 15;
-    const iw = w - padL - padR;
-    const ih = h - padT - padB;
-    // Pas de spread : ~100 k samples possibles (30 j à tick 10 s) —
-    // Math.max(...pts) dépasserait la limite d'arguments de JSC.
-    let maxV = 1;
-    for (const s of pts) {
-      maxV = Math.max(
-        maxV,
-        s.pending ?? 0,
-        s.wip ?? 0,
-        s.workers_alive ?? 0,
-        s.working ?? 0,
-      );
-    }
-
-    const dim = themeRgb("--dim") ?? "#888";
-    ctx.font = "9px ui-monospace, SFMono-Regular, monospace";
-    ctx.strokeStyle = dim;
-    ctx.globalAlpha = 0.3;
-    for (const g of [0.5, 1]) {
-      const y = padT + ih * g;
-      ctx.beginPath();
-      ctx.moveTo(padL, y);
-      ctx.lineTo(w - padR, y);
-      ctx.stroke();
-    }
-    ctx.globalAlpha = 1;
-    ctx.fillStyle = dim;
-    ctx.textAlign = "left";
-    ctx.fillText(String(maxV), 2, padT + 8);
-    const wl =
-      M_WINDOWS.find(([v]) => v === this.metricsWin)?.[1] ?? this.metricsWin;
-    ctx.fillText(`−${wl}`, padL, h - 4);
-    ctx.textAlign = "right";
-    ctx.fillText(t("bl_now"), w - padR, h - 4);
-
-    const series: [keyof MetricsSample, string][] = [
-      ["pending", "--warn"],
-      ["wip", "--accent"],
-      ["workers_alive", "--ok"],
-      ["working", "--violet"],
-    ];
-    for (const [k, varName] of series) {
-      const col = themeRgb(varName) ?? dim;
-      ctx.strokeStyle = col;
-      ctx.fillStyle = col;
-      ctx.lineWidth = 1.6;
-      ctx.beginPath();
-      let first = true;
-      pts.forEach((s, i) => {
-        // Décimation régulière + dernier point toujours tracé.
-        if (i % stride && i !== pts.length - 1) return;
-        const x = padL + (((s.ts ?? t0) - t0) / span) * iw;
-        const y = padT + ih - ((s[k] ?? 0) / maxV) * ih;
-        if (first) {
-          ctx.moveTo(x, y);
-          first = false;
-        } else {
-          ctx.lineTo(x, y);
-        }
-      });
-      ctx.stroke();
-      if (pts.length === 1) {
-        // Une seule mesure : pas de ligne — marqueur visible.
-        const y = padT + ih - ((pts[0][k] ?? 0) / maxV) * ih;
-        ctx.beginPath();
-        ctx.arc(padL, y, 2.5, 0, 7);
-        ctx.fill();
-      }
-    }
+    if (!c) return;
+    drawChart(c, this.metrics?.samples, {
+      hidden: this.metricsHidden,
+      hoverX: this.metricsHoverX,
+    });
   }
 
   /** CTA « Créer » : `manager_spawn` démon (idempotent côté démon —
@@ -1022,7 +1184,7 @@ export class BacklogView {
           : "") +
         `<span class="bl-title">${this.deps.hl(i.title ?? "")}</span>` +
         (blocked
-          ? `<span class="bl-blocked" title="${q(esc(t("bl_blocked", { id: String(i.depends_on) })))}">${icon("lock")}</span>`
+          ? `<span class="bl-blocked" data-dep="${esc(String(i.depends_on))}" title="${q(esc(t("bl_blocked", { id: String(i.depends_on) })))}">${icon("lock")}<span class="bl-dep">#${esc(String(i.depends_on))}</span></span>`
           : "") +
         this.agentHtml(i) +
         (when
@@ -1040,10 +1202,12 @@ function shortId(id: string): string {
 }
 
 /** Durée en secondes → « 42 s », « 23 m », « 5,5 h », « 3,2 j » —
- *  compact façon `rel`, une décimale sous 10 unités, entier au-delà. */
+ *  compact façon `rel`, une décimale sous 10 unités, entier au-delà.
+ *  Séparateur décimal localisé (virgule en fr/es/de, point en en). */
 function fmtDur(sec: number): string {
+  const nf = new Intl.NumberFormat(getLang(), { maximumFractionDigits: 1 });
   const r = (v: number, u: string) =>
-    `${v < 10 ? Math.round(v * 10) / 10 : Math.round(v)} ${u}`;
+    `${nf.format(v < 10 ? Math.round(v * 10) / 10 : Math.round(v))} ${u}`;
   if (sec < 90) return r(sec, "s");
   if (sec < 5400) return r(sec / 60, "m");
   if (sec < 129600) return r(sec / 3600, "h");

@@ -1,1 +1,33 @@
-<manifest xmlns:android="http://schemas.android.com/apk/res/android" />
+<manifest xmlns:android="http://schemas.android.com/apk/res/android">
+  <!-- Update APK : l'app télécharge + vérifie l'artefact release
+       elle-même (update_client → fetch_apk, I1) puis passe par une
+       session PackageInstaller : USER_ACTION_NOT_REQUIRED après le
+       premier grant « installer des applications inconnues » (API 31+),
+       sinon le PendingIntent de confirmation système — repli intent
+       VIEW + FileProvider pour les anciens Android. -->
+  <uses-permission android:name="android.permission.REQUEST_INSTALL_PACKAGES" />
+  <!-- Permission normale (accordée à l'installation) : condition du
+       self-update silencieux Android 12+. -->
+  <uses-permission android:name="android.permission.UPDATE_PACKAGES_WITHOUT_USER_ACTION" />
+  <!-- Notification de secours « APK prêt » (PendingIntent) — redondante
+       avec tauri-plugin-notification mais le plugin doit se suffire. -->
+  <uses-permission android:name="android.permission.POST_NOTIFICATIONS" />
+  <application>
+    <provider
+      android:name="dev.agentcontrol.device.AcDeviceFileProvider"
+      android:authorities="${applicationId}.acdevice"
+      android:exported="false"
+      android:grantUriPermissions="true">
+      <meta-data
+        android:name="android.support.FILE_PROVIDER_PATHS"
+        android:resource="@xml/ac_device_paths" />
+    </provider>
+    <receiver
+      android:name="dev.agentcontrol.device.InstallStatusReceiver"
+      android:exported="false">
+      <intent-filter>
+        <action android:name="dev.agentcontrol.device.INSTALL_STATUS" />
+      </intent-filter>
+    </receiver>
+  </application>
+</manifest>

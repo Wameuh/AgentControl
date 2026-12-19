@@ -44,6 +44,33 @@ export function costFor(
   return fresh(ckey(c, a))?.[model];
 }
 
+interface CostsPage {
+  models?: CostMap;
+  next_offset?: number | null;
+  total?: number;
+}
+
+/** `model_costs` complet : suit `next_offset` tant que le démon
+ *  pagine (proto ≥ COMPONENTS) — borne de pages comme les autres
+ *  variantes paginées du client. */
+async function modelCostsAll(conn: string, agent: string): Promise<CostMap> {
+  const all: CostMap = {};
+  let offset = 0;
+  for (let i = 0; i < 20; i++) {
+    const r = await callBg<CostsPage>("model_costs", {
+      agent,
+      offset,
+      limit: 400,
+      ...(conn ? { conn } : {}),
+    });
+    Object.assign(all, r?.models ?? {});
+    const next = r?.next_offset;
+    if (typeof next === "number" && next > offset) offset = next;
+    else return all;
+  }
+  return all;
+}
+
 /** Charge les coûts du profil `agent` sur `conn` si absents/périmés.
  *  `onReady` est appelé à chaque arrivée de données non vides (permet
  *  un re-render du select après le premier affichage sans coût). */
@@ -59,12 +86,12 @@ export function ensureCosts(conn: string, agent: string, onReady?: () => void) {
   const st = { waiters: new Set<() => void>() };
   if (onReady) st.waiters.add(onReady);
   inflight.set(k, st);
-  callBg<{ models: CostMap }>("model_costs", {
-    agent,
-    ...(conn ? { conn } : {}),
-  })
-    .then((r) => {
-      cache.set(k, { at: Date.now(), ttl: TTL, data: r?.models ?? {} });
+  // proto ≥ COMPONENTS : réponse paginée {models, next_offset, total}
+  // (un catalogue ~1000 modèles ≈ 200 Ko — #429) ; un vieux démon
+  // renvoie la map complète sans next_offset → une page suffit.
+  modelCostsAll(conn, agent)
+    .then((data) => {
+      cache.set(k, { at: Date.now(), ttl: TTL, data });
     })
     .catch(() => {
       // Échec transitoire : TTL court — retenté vite sans marteler

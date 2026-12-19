@@ -95,9 +95,48 @@ pub(crate) fn live_others() -> Vec<serde_json::Value> {
                 "version": v.get("version").cloned().unwrap_or_default(),
                 "conn": v.get("conn").cloned().unwrap_or_default(),
                 "started_ms": v.get("started_ms").cloned().unwrap_or_default(),
+                "log": v.get("log").cloned().unwrap_or_default(),
             })
         })
         .collect()
+}
+
+/// Scopes de logs pour le sélecteur du panneau Logs : cette instance
+/// d'abord (toujours listée, même si le registre a échoué), puis les
+/// autres instances vivantes ayant un flux dédié (`log` = base
+/// `client-<pid>-<ms>` — les versions antérieures sans champ `log`
+/// écrivent encore le client.log partagé, couvert par le scope « all »).
+pub(crate) fn log_scopes(cli_conn: Option<&str>) -> Vec<serde_json::Value> {
+    let sys = refresh_sys();
+    let pid = std::process::id();
+    let mut me = json!({
+        "pid": pid,
+        "version": crate::commands::system::app_version(),
+        "conn": cli_conn,
+        "log": client_core::log_base(),
+        "self": true,
+    });
+    // started_ms/ppid/exe réels si le fichier registre est déjà écrit.
+    if let Some(dir) = instance_dir() {
+        if let Ok(txt) = std::fs::read_to_string(dir.join(format!("{pid}.json"))) {
+            if let Ok(v) = serde_json::from_str::<serde_json::Value>(&txt) {
+                for k in ["started_ms", "ppid", "exe"] {
+                    me[k] = v.get(k).cloned().unwrap_or_default();
+                }
+            }
+        }
+    }
+    let mut out = vec![me];
+    out.extend(
+        scan_others(&sys, pid)
+            .into_iter()
+            .filter(|v| {
+                v.get("log")
+                    .and_then(|x| x.as_str())
+                    .is_some_and(|s| !s.is_empty())
+            }),
+    );
+    out
 }
 
 /// Enregistre cette instance puis journalise les autres vivantes.
@@ -123,6 +162,10 @@ pub(crate) fn init(cli_conn: Option<&str>) {
         "exe": exe,
         "conn": cli_conn,
         "started_ms": started,
+        // Base du fichier de log de ce process — le sélecteur de scope
+        // du panneau Logs s'en sert pour adresser le flux de chaque
+        // instance (absent chez les versions antérieures).
+        "log": client_core::log_base(),
     });
     let mine = dir.join(format!("{pid}.json"));
     let tmp = dir.join(format!(".{pid}.tmp"));
@@ -138,6 +181,16 @@ pub(crate) fn init(cli_conn: Option<&str>) {
     );
 
     let others = scan_others(&sys, pid);
+    // Rétention des flux par instance : jamais ceux des vivants,
+    // 3 plus récentes bases mortes conservées (client.log* partagé
+    // et les outils one-shot ne sont pas concernés).
+    let mut live_logs = vec![client_core::log_base()];
+    live_logs.extend(
+        others
+            .iter()
+            .filter_map(|v| v.get("log").and_then(|x| x.as_str()).map(String::from)),
+    );
+    client_core::prune_instance_logs(&live_logs, 3);
     if others.is_empty() {
         client_core::log(Level::Info, "aucune autre instance client vivante");
         return;

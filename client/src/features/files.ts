@@ -10,7 +10,7 @@ import { invoke, isWeb, listen } from "../core/bridge";
 import { wsClient } from "../core/wsclient";
 import { save } from "@tauri-apps/plugin-dialog";
 import { appDataDir, downloadDir } from "@tauri-apps/api/path";
-import { $, copyText, esc, showErr } from "../core/dom";
+import { $, copyText, esc, notify, showErr } from "../core/dom";
 import { fmtSize, highlight, IMG_MIME, VID_MIME } from "../core/format";
 import {
   b64decode,
@@ -24,9 +24,12 @@ import {
   type Encoding,
 } from "../core/encoding";
 import { call, callBg } from "../core/rpc";
+import { readFileBytes } from "../core/filefetch";
 import { app } from "../core/state";
 import { pushRecentFile, recentsId } from "../core/recent-files";
+import { cwdRelPath, relUnderRoot } from "../core/paths";
 import { isAndroid, isWindows } from "../core/chrome";
+import { setFileTitle, renderRecents } from "../mobile/files-head";
 import type { DirEntry } from "../core/types";
 import { t } from "../i18n";
 import { icon, type IconName } from "../ui/icons";
@@ -34,6 +37,7 @@ import { MdView } from "./md-view";
 import { PdfView } from "./pdf-view";
 import { bindCtx, hideMenu, menuBtn, placeMenu } from "../ui/ctxmenu";
 import { nav } from "../ui/nav";
+import { TreeFloat } from "./tree-float";
 
 /** URL du schéma custom acvideo — forme imposée par plateforme :
  *  http://acvideo.localhost sous Windows/Android, acvideo:// ailleurs.
@@ -63,6 +67,15 @@ const PAGE = 256 * 1024;
 const HL_MAX = 1500 * 1024;
 /** Gouttière de numéros : recomptée à la frappe — capée pour la perf. */
 const NUMS_MAX = 300_000;
+/** Plancher de largeur du fil quand le panneau fichiers est docké
+ *  (#485) : en dessous, le composer redevient inutilisable (champ
+ *  ~80 px, « Envoyer » déformé) — la discussion passe avant
+ *  l'explorateur. */
+const CHAT_MIN_W = 400;
+/** Sous CHAT_MIN_W + FP_MIN_W de place disponible, docker le panneau
+ *  ne laisserait ni fil ni explorateur lisibles → il passe en overlay
+ *  flottant (classe .fp-overlay, styles/files.css). */
+const FP_MIN_W = 300;
 
 // ---- Undo/redo de l'éditeur : pile custom d'états (même mécanisme que
 // le composer, #223/#304). Chaque état = valeur + sélection complètes :
@@ -107,12 +120,14 @@ interface CurFile {
   crlf: boolean;            // fins de ligne CRLF → ré-écrites à la sauvegarde
   size: number;             // taille disque à la dernière tranche lue
   mtimeMs: number;          // mtime disque à la dernière tranche lue (garde)
+  ogen: number;             // génération d'ouverture (garde noteResolvedPath)
   loaded: number;           // octets du fichier chargés (curseur read)
   decoder: ((b: Uint8Array, last?: boolean) => string) | null;
   chunks: string[];         // texte décodé par tranche (jamais re-joint)
   binary: boolean;          // sniffé binaire → vue seule, pas d'édition
   fetching: boolean;        // tranche réseau en vol
   done: boolean;            // loaded >= size
+  failed: boolean;          // erreur de lecture → pas d'auto-édition
   gen: number;              // ++ à chaque save → tranches en vol invalidées
 }
 
@@ -133,7 +148,29 @@ export class FileExplorer {
   /** cwd absolu de la session (rempli par loadTreeRoot) — sert à
    *  reconstruire le chemin absolu des résultats de recherche. */
   private treeRootDir = "";
+  /** Révélation arbre du fichier ouvert (#474) : `openRel` = chemin
+   *  relatif au cwd (null = hors workspace), `openAbs` = chemin absolu
+   *  candidat — recalé sur le chemin renvoyé par le démon dès qu'il
+   *  arrive (cur.abs, readFileBytes, pdf). `openRelTrusted` = openRel
+   *  issu d'un argument RELATIF : faisant foi dans l'espace des rels
+   *  de l'arree, un chemin absolu non canonique ne doit pas
+   *  l'écraser (le `path` du démon est un cwd.join non canonicalisé). */
+  private openRel: string | null = null;
+  private openAbs: string | null = null;
+  private openRelTrusted = false;
+  /** Génération d'ouverture : les résolutions asynchrones (1re tranche,
+   *  readFileBytes, pdf) ne sont admises que pour l'ouverture qui les
+   *  a demandées — une réponse tardive d'avant un switch de session
+   *  ou un nouvel openFilePanel est ignorée. */
+  private openGen = 0;
+  /** Sérialise les révélations (expandTo concurrents → .fchildren en
+   *  double) et invalide une révélation dépassée par une plus récente. */
+  private revealSeq = 0;
+  private revealChain: Promise<void> = Promise.resolve();
   private cur: CurFile | null = null;
+  /** Chemin complet affiché par #fv-path (et copié au clic) — le chemin
+   *  résolu par le démon quand il est connu, sinon le chemin demandé. */
+  private viewPath = "";
   private editOn = false;
   private dirty = false;
   /** Pile d'undo / redo de l'éditeur (états {valeur, sélection}). */
@@ -160,11 +197,21 @@ export class FileExplorer {
   });
   private cleanRes: ((ok: boolean) => void) | null = null;
   private saving = false;
+  /** Colonne arborescence détachable en fenêtre flottante (#ft-float) —
+   *  desktop seulement ; géométrie et mode persistés par TreeFloat. */
+  private float = new TreeFloat({
+    dock: () => this.setTreeFloat(false),
+    hide: () => this.setTreeVisible(false),
+  });
   private hlTimer: ReturnType<typeof setTimeout> | undefined;
   private numsTimer: ReturnType<typeof setTimeout> | undefined;
   private deps = {
     /** Ligne de progression de téléchargement dans le fil. */
     sysline: (_text: string, _ic?: IconName): HTMLElement => document.createElement("div"),
+    /** Ouverture d'un fichier = navigation : les vues plein #chat
+     *  (Dépôts/Backlog desktop) doivent céder — sinon le panneau
+     *  fichiers (overlay ou docké) s'ouvrirait sous elles. */
+    onFileNav: () => {},
   };
 
   bind(d: Partial<typeof this.deps>) {
@@ -184,6 +231,14 @@ export class FileExplorer {
     // panneau est masqué (reconnexion : ils sont morts côté démon de
     // toute façon, l'unwatch tombe alors à 0, sans effet).
     this.unwatchAll();
+    // L'arbre change de workspace : le fichier affiché (figé sur
+    // l'ancienne session) n'a plus de rel pertinent ici — et une
+    // révélation en vol ne doit pas sélectionner dans le nouvel arbre.
+    this.openRel = null;
+    this.openAbs = null;
+    this.openRelTrusted = false;
+    this.revealSeq++;
+    this.openGen++;
     if (this.treeOpen) {
       this.clearSearch();
       this.treeReady = this.loadTreeRoot();
@@ -193,6 +248,7 @@ export class FileExplorer {
   async openFilePanel(path: string, opts?: { edit?: boolean; enc?: Encoding }) {
     if (!app.current) return;
     if (!(await this.ensureClean())) return;
+    this.deps.onFileNav();
     this.resetView();
     // Ouverture réelle (la garde dirty est passée) → tête des récents
     // de la palette quick-open. Chemins relatifs et absolus enregistrés.
@@ -200,10 +256,17 @@ export class FileExplorer {
     if ($("file-panel").hidden) {
       $("file-panel").hidden = false;
       nav.push("files");
+      this.syncFilePanelLayout();
       // Ré-ouverture : les watches ont été lâchés à la fermeture et
       // l'arbre affiché peut être périmé — reload si la colonne est on.
-      if (this.treeOpen) this.treeReady = this.loadTreeRoot();
+      // Exception : arbre dans le flottant détaché — ses watches sont
+      // restées actives à la fermeture du panneau → pas périmé, et un
+      // reload détruirait les dossiers dépliés à chaque fichier ouvert.
+      if (this.treeOpen && $("ft-float").hidden) {
+        this.treeReady = this.loadTreeRoot();
+      }
     }
+    this.setViewPath(this.displayPath(path));
     // Android : le viewer glisse par-dessus la liste (navigation plein écran).
     if (isAndroid()) {
       $("file-viewer").classList.add("open");
@@ -214,14 +277,19 @@ export class FileExplorer {
     $("file-path").title = path;
     stopVideo();
     $("file-view").textContent = "…";
-    // Marque le noeud de l'arborescence correspondant
-    for (const n of $("file-tree").querySelectorAll<HTMLElement>(".fnode")) {
-      n.classList.toggle("sel", n.dataset.rel === path);
-    }
+    // Révélation arbre du fichier ouvert (#474) — fire-and-forget,
+    // remplace l'ancienne boucle .sel (rel/abs + ancêtres dépliés).
+    this.noteOpenedFile(path);
+    // Génération courante pour les résolutions asynchrones ci-dessous
+    // (readFileBytes image, pdf, première tranche texte via cur.ogen).
+    const ogen = this.openGen;
     const ext = /\.([a-zA-Z0-9]+)$/.exec(path)?.[1]?.toLowerCase() ?? "";
     if (ext === "pdf") {
       // Rendu canvas pdf.js — module dédié (hors pipeline texte/image).
-      await this.pdf.open(path);
+      await this.pdf.open(path, (p) => {
+        this.setViewPath(p);
+        this.noteResolvedPath(p, ogen);
+      });
       return;
     }
     if (VID_MIME[ext]) {
@@ -245,24 +313,22 @@ export class FileExplorer {
     }
     try {
       if (IMG_MIME[ext]) {
-        const r = await callBg<{
-          data?: string; size?: number; truncated?: boolean;
-          content?: string; path: string;
-        }>("read_file", { session: app.current.id, path, binary: true });
-        $("file-path").title = r.path;
-        if (r.data != null) {
-          // Propriétés DOM — r.data (démon distant) jamais injecté en markup.
+        // Lecture par tranches : le démon borne chaque frame sous le
+        // cap protocole (#415) — l'ancienne réponse unitaire ~2 Mio
+        // n'existe plus. Plafond client = l'ancien CAP binaire (1,5 Mio).
+        const r = await readFileBytes(app.current.id, app.current.conn, path, 1536 * 1024);
+        $("file-path").title = r.path || path;
+        this.setViewPath(r.path || path);
+        if (r.path) this.noteResolvedPath(r.path, ogen);
+        if (!r.truncated && r.bytes.length) {
+          // Propriétés DOM — jamais injecté en markup.
           const img = document.createElement("img");
           img.className = "fv-img";
-          img.src = `data:${IMG_MIME[ext]};base64,${r.data}`;
+          img.src = `data:${IMG_MIME[ext]};base64,${b64encode(r.bytes)}`;
           img.alt = path;
           const view = $("file-view");
           view.innerHTML = "";
           view.appendChild(img);
-        } else if (r.content != null) {
-          // Vieux démon sans mode binaire → affichage texte historique.
-          $("file-view").innerHTML =
-            highlight(r.content, ext) + (r.truncated ? "\n… (tronqué)" : "");
         } else {
           $("file-view").innerHTML =
             `<div class="fv-msg">${esc(t("img_too_big", { size: fmtSize(r.size ?? 0) }))}</div>`;
@@ -276,24 +342,57 @@ export class FileExplorer {
         sid: app.current.id, conn: app.current.conn,
         enc: opts?.enc ?? defaultEncoding(),
         bom: false, crlf: false, size: 0, mtimeMs: 0, loaded: 0,
+        ogen,
         decoder: null, chunks: [], binary: false,
-        fetching: false, done: false, gen: 0,
+        fetching: false, done: false, failed: false, gen: 0,
       };
       this.cur = cur;
       this.mdView.attach(path, ext);
       this.syncEncSelect();
       this.updateStatus();
       await this.fetchChunk(cur);
-      if (opts?.edit && this.cur === cur && this.editable()) this.enterEdit();
+      // Édition directe : tout fichier texte non-markdown éditable
+      // s'ouvre dans l'éditeur (le contenu affiché EST le textarea) —
+      // fini le bouton « Éditer » à chercher. Le md garde son flux
+      // explicite (split source/aperçu live). Sans focus forcé : un
+      // clic dans la zone pose le caret, la sélection/copier reste
+      // libre et aucun caractère ne part à l'ouverture (clavier
+      // virtuel Android épargné aussi).
+      const direct =
+        this.cur === cur && !cur.failed && !this.mdView.isMd;
+      if (this.cur === cur && this.editable() && (opts?.edit || direct)) {
+        this.enterEdit(!!opts?.edit);
+      }
     } catch (e) {
       this.mdView.detach();
       $("file-view").textContent = String(e);
     }
   }
 
+  /** `path` demandé → chemin complet pour #fv-path : les chemins
+   *  relatifs (arbre, .flink md, récents relatifs) sont raccrochés à la
+   *  racine du workspace quand elle est connue ; le chemin résolu par
+   *  le démon prend le relais dès la première réponse (setViewPath). */
+  private displayPath(path: string): string {
+    if (/^(\/|~|\\\\|[a-zA-Z]:[\\/])/.test(path)) return path;
+    return this.treeRootDir ? `${this.treeRootDir}/${path}` : path;
+  }
+
+  /** Affiche/copie #fv-path : texte = chemin complet, title = chemin
+   *  entier + hint (l'ellipsis CSS masque le début des longs paths). */
+  private setViewPath(p: string) {
+    this.viewPath = p;
+    const el = $("fv-path");
+    el.textContent = p;
+    el.title = `${p}\n${t("fv_copy_path")}`;
+    el.hidden = !p;
+  }
+
   /** Ramène viewer + état d'édition à zéro (changement de fichier). */
   private resetView() {
     this.cur = null;
+    this.viewPath = "";
+    $("fv-path").hidden = true;
     this.editOn = false;
     this.dirty = false;
     this.clearEditHistory();
@@ -346,6 +445,10 @@ export class FileExplorer {
         // Première tranche : chemin résolu + BOM (vide → rien à sniffer).
         cur.abs = r.path;
         $("file-path").title = r.path;
+        if (r.path) {
+          this.setViewPath(r.path);
+          this.noteResolvedPath(r.path, cur.ogen);
+        }
         const bomEnc = sniffBom(bytes);
         cur.bom = bomEnc != null;
         if (bomEnc) cur.enc = bomEnc;
@@ -374,6 +477,7 @@ export class FileExplorer {
       this.updateStatus();
     } catch (e) {
       cur.done = true;
+      cur.failed = true;
       if (this.cur === cur) {
         // En mode rendu, #file-view est masqué → l'erreur serait invisible
         // (« … » éternel ou document tronqué en silence) : retomber en vue
@@ -448,13 +552,17 @@ export class FileExplorer {
     if (this.dirty) {
       st.textContent = `● ${t("fv_dirty")}`;
     } else if (!cur.done && !cur.binary) {
-      st.textContent = `${fmtSize(cur.loaded)} / ${fmtSize(cur.size)}`;
+      // Chargement en cours : spinner + progression — « 0 B/0 B » nu
+      // laissait croire le viewer gelé (revue m-5).
+      st.innerHTML =
+        `${icon("loader")} ${esc(fmtSize(cur.loaded))} / ${esc(fmtSize(cur.size))}`;
     } else {
       st.textContent = fmtSize(cur.size);
     }
     ($("fv-save") as HTMLButtonElement).disabled = !this.dirty;
     $("fv-edit").hidden = !(this.editOn || this.editable());
     $("fv-loadall").hidden = cur.done || cur.binary;
+    this.syncFvBarFade();
   }
 
   private syncEncSelect() {
@@ -466,11 +574,14 @@ export class FileExplorer {
   // Éditeur : textarea transparente sur overlay coloré + gouttière
   // ------------------------------------------------------------------
 
-  private enterEdit() {
+  /** `focus` : l'entrée explicite (bouton, menu ctx, nouveau fichier)
+   *  place le caret ; l'auto-édition à l'ouverture laisse la zone
+   *  cliquable — le premier clic/tap y pose le curseur. */
+  private enterEdit(focus = true) {
     const cur = this.cur;
     // `abs` vide = première tranche pas encore arrivée → on attend
     // (éditer un buffer vide sur un fichier existant = insertion en tête).
-    if (!cur || !this.editable() || !cur.abs) return;
+    if (!cur || this.editOn || !this.editable() || !cur.abs) return;
     this.editOn = true;
     const ta = $("file-edit") as HTMLTextAreaElement;
     ta.value = cur.chunks.join("");
@@ -491,7 +602,7 @@ export class FileExplorer {
     this.updateSplitLayout();
     // Aperçu md live : force le re-rendu sur le buffer courant.
     this.mdView.changed();
-    ta.focus();
+    if (focus) ta.focus();
   }
 
   private exitEdit() {
@@ -675,6 +786,81 @@ export class FileExplorer {
     const both = this.editOn && this.mdView.rendered;
     main.classList.toggle("fv-split", both);
     main.classList.toggle("fv-row", both && $("file-viewer").clientWidth >= SPLIT_ROW_MIN);
+    this.syncFvBarFade();
+  }
+
+  // ---- Layout dock ↔ overlay du panneau (#485) ----
+  // Le panneau est un item flex à largeur fixe : sans borne, il peut
+  // comprimer le fil jusqu'à rendre le composer inutilisable (narrow
+  // 1100 px → ~245 px de chat). Deux garde-fous : en mode docké sa
+  // largeur est plafonnée pour laisser CHAT_MIN_W au fil ; sous le
+  // seuil FP_MIN_W de place, il passe en overlay flottant au-dessus du
+  // chat (la sidebar reste visible, le panneau garde sa poignée).
+
+  /** Largeur disponible pour fil + panneau = fenêtre − sidebar. */
+  private filePanelAvail(): number {
+    return window.innerWidth - ($("sidebar").offsetWidth || 0);
+  }
+
+  private filePanelOverlay(): boolean {
+    return !isAndroid() && this.filePanelAvail() < CHAT_MIN_W + FP_MIN_W;
+  }
+
+  /** Borne haute de largeur du panneau dans le mode courant. Docké :
+   *  tout ce qui dépasse du plancher du fil. Overlay : toute la place
+   *  moins un filet pour la sidebar — le panneau est modal, le fil
+   *  réapparaît intact dès sa fermeture. */
+  private filePanelMaxW(): number {
+    if (isAndroid()) return Number.POSITIVE_INFINITY;
+    return this.filePanelOverlay()
+      ? Math.max(260, this.filePanelAvail() - 8)
+      : Math.max(240, this.filePanelAvail() - CHAT_MIN_W);
+  }
+
+  /** Largeur « voulue » du panneau : préférence persistée par le drag,
+   *  défaut 700 px (à 620 l'explorateur + le viewer laissaient ~350 px
+   *  de preview — trop étroit pour lire un fichier, revue m-9).
+   *  Source unique du dimensionnement :
+   *  le plafond du mode courant borne l'AFFICHAGE, jamais la
+   *  préférence — ré-agrandissement = restauration (#485 review). */
+  private fpWantedW(): number {
+    const saved = Number(localStorage.getItem("ac-filepanel-w"));
+    // 700 px par défaut : à 620 l'explorateur + le viewer laissaient
+    // ~350 px de preview — trop étroit pour lire un fichier (revue m-9).
+    return saved > 0 ? saved : 700;
+  }
+
+  /** Applique le mode (dock ↔ overlay) et la largeur = préférence
+   *  « voulue » bornée par le mode courant. Ne touche JAMAIS
+   *  localStorage : le re-plafonnement passif ne doit pas écraser la
+   *  largeur choisie — seul le drag la persiste. */
+  private syncFilePanelLayout() {
+    if (isAndroid()) return;
+    const p = $("file-panel");
+    if (p.hidden) return;
+    const overlay = this.filePanelOverlay();
+    const w = Math.round(Math.min(this.fpWantedW(), this.filePanelMaxW()));
+    const changed = p.classList.contains("fp-overlay") !== overlay
+      || Math.abs((parseFloat(p.style.width) || 0) - w) > 0.5;
+    p.classList.toggle("fp-overlay", overlay);
+    p.style.width = `${w}px`;
+    // Largeur/mode réellement changés → les mesures qui en dépendent
+    // (orientation du split md, fondu fv-bar) se rejouent sur la
+    // nouvelle géométrie (#485 review).
+    if (changed) this.updateSplitLayout();
+  }
+
+  /** Indice de débordement de #fv-bar (m-45) : la barre défile en
+   *  horizontal quand le panneau est étroit et sa scrollbar est masquée
+   *  — sans indice, les actions de droite (éditer/enregistrer)
+   *  semblent coupées sans recours. Le fondu .fv-more marque qu'il reste
+   *  du contenu à révéler. */
+  private syncFvBarFade() {
+    const bar = $("fv-bar");
+    bar.classList.toggle(
+      "fv-more",
+      bar.scrollLeft + bar.clientWidth < bar.scrollWidth - 1,
+    );
   }
 
   /** Re-coloration debouncée : highlight() est un regex global O(n) —
@@ -770,7 +956,8 @@ export class FileExplorer {
       $("fv-conflict").hidden = true;
       saved = true;
     } catch (e) {
-      if (String(e).includes("conflit:")) {
+      const msg = String(e);
+      if (msg.includes("conflict:") || msg.includes("conflit:")) {
         $("fv-conflict").hidden = false;
       } else {
         showErr(String(e));
@@ -821,6 +1008,18 @@ export class FileExplorer {
     r?.(ok);
   }
 
+  /** Panneau flottant (.fp-overlay — fenêtre trop étroite pour docker)
+   *  ouvert : à fermer quand un panneau plein #chat (Dépôts/Backlog)
+   *  prend la zone — son z-index 30 le garde au premier plan, il
+   *  recouvrirait la vue demandée. Le mode docké n'est pas concerné :
+   *  il occupe sa colonne à droite, hors #chat. */
+  closeOverlay() {
+    const p = $("file-panel");
+    if (!p.hidden && p.classList.contains("fp-overlay")) {
+      void this.closeFilePanel();
+    }
+  }
+
   private closeFilePanel() {
     void (async () => {
       if (!(await this.ensureClean())) return;
@@ -834,8 +1033,14 @@ export class FileExplorer {
       nav.close("files");
       $("file-panel").hidden = true;
       this.clearSearch();
-      // Panneau fermé : aucun dossier affiché → zéro watch.
-      this.unwatchAll();
+      // Panneau fermé : aucun dossier affiché → zéro watch — sauf si
+      // l'arbre vit dans le flottant détaché, toujours visible (ses
+      // watches FS doivent continuer de le rafraîchir).
+      if ($("ft-float").hidden) this.unwatchAll();
+      // Le panneau se cache : si l'arbre n'est plus visible (pas de
+      // flottant), une révélation en vol est annulée — rejouée à la
+      // prochaine ouverture.
+      this.revealOpened();
     })();
   }
 
@@ -944,7 +1149,10 @@ export class FileExplorer {
    *  à l'affichage couvre la staleness (dirty sans travail pour rien). */
   private onDirChanged(m: { session?: string; path?: string }) {
     if (!app.current || m.session !== app.current.id) return;
-    if (!this.treeOpen || $("file-panel").hidden) return;
+    if (!this.treeOpen) return;
+    // Arbre visible : panneau fichiers ouvert (mode docké) ou flottant
+    // affiché (mode détaché — le panneau peut être fermé).
+    if ($("file-panel").hidden && $("ft-float").hidden) return;
     const rel = m.path ?? "";
     const box = rel === "" ? $("file-tree") : this.expandedBox(rel);
     if (!box) return;
@@ -1048,8 +1256,10 @@ export class FileExplorer {
   }
 
   /** Charge les enfants d'un dossier (lazy) et renvoie la boîte `.fchildren`
-   *  — ou celle déjà ouverte. null si le nœud a été détaché entre-temps. */
-  private async expandDir(el: HTMLElement): Promise<HTMLElement | null> {
+   *  — ou celle déjà ouverte. null si le nœud a été détaché entre-temps
+   *  ou si `valid` devient faux pendant le list_dir (révélation dépassée
+   *  → ni boîte ni watch insérés dans un arbre qui n'en veut plus). */
+  private async expandDir(el: HTMLElement, valid?: () => boolean): Promise<HTMLElement | null> {
     const next = el.nextElementSibling;
     if (next?.classList.contains("fchildren")) return next as HTMLElement;
     const arrow = el.querySelector<HTMLElement>(".farrow")!;
@@ -1076,7 +1286,13 @@ export class FileExplorer {
     } catch (e) {
       box.innerHTML = `<div class="ferr">${esc(String(e))}</div>`;
     }
-    if (!el.isConnected) return null;
+    if (!el.isConnected || (valid && !valid())) return null;
+    // Un expandDir concurrent (clic manuel, quick-open, recherche,
+    // révélation auto — revealChain ne sérialise que cette dernière)
+    // a pu insérer sa boîte pendant notre list_dir : réutiliser celle-ci
+    // plutôt qu'empiler un doublon (.fchildren jumeaux + double watch).
+    const raced = el.nextElementSibling;
+    if (raced?.classList.contains("fchildren")) return raced as HTMLElement;
     el.after(box);
     arrow.textContent = "\u25be";
     // Dossier désormais affiché → watch FS (silencieux si non suivi).
@@ -1104,6 +1320,10 @@ export class FileExplorer {
       hd.innerHTML = `<span class="fico">${icon("folder")}</span><span class="fname">${esc(r.dir)}</span>`;
       hd.title = r.dir;
       this.treeRootDir = r.dir;
+      if (isAndroid() && app.current) {
+        setFileTitle(r.dir);
+        renderRecents(app.current.id, app.current.conn, (p) => void this.openFilePanel(p));
+      }
       bindCtx(hd, (x, y) => this.openFileCtx(x, y, hd));
       tree.appendChild(hd);
       for (const en of r.entries) {
@@ -1117,20 +1337,71 @@ export class FileExplorer {
     } catch (e) {
       tree.innerHTML = `<div class="ferr">${esc(String(e))}</div>`;
     }
+    // Racine (re)chargée : treeRootDir canonique frais — recalcul du rel
+    // du fichier ouvert puis révélation dans l'arbre reconstruit (couvre
+    // aussi la première ouverture de la colonne après un openFilePanel).
+    this.refreshOpenRel();
+    this.revealOpened();
   }
 
   private setTreeVisible(v: boolean) {
     this.treeOpen = v;
     $("ft-side").hidden = !v;
     $("btn-tree-refresh").hidden = !v;
+    this.syncFloat();
     this.clearSearch();
-    if (v && !$("file-panel").hidden) this.treeReady = this.loadTreeRoot();
+    // Le chargement ne dépend plus du panneau : en mode détaché l'arbre
+    // vit dans le flottant, visible même panneau fichiers fermé.
+    if (v && (!$("file-panel").hidden || this.float.isDetached())) {
+      this.treeReady = this.loadTreeRoot();
+    }
     // Arbre masqué : plus aucun dossier affiché → zéro watch (dirty
     // sans travail ; le re-affichage recharge de toute façon).
     if (!v) this.unwatchAll();
     // La colonne arborescence prend/restitue de la largeur → le split
     // md (côte-à-côte ↔ empilé) se ré-évalue.
     this.updateSplitLayout();
+    // Visibilité de l'arbre changée : (re)tente la révélation du
+    // fichier ouvert — différée tant que l'arbre n'était pas visible.
+    this.revealOpened();
+  }
+
+  /** Visibilité du flottant = arbre affiché ET mode détaché. Le bouton
+   *  pop-out reflète le mode (état actif). */
+  private syncFloat() {
+    $("ft-float").hidden = !(this.treeOpen && this.float.isDetached());
+    $("btn-tree-pop").classList.toggle("on", this.float.isDetached());
+  }
+
+  /** Bascule colonne dockée ↔ fenêtre flottante. Activer implique
+   *  l'arbre visible ; le contenu déjà chargé n'est pas re-fetché. */
+  private setTreeFloat(on: boolean) {
+    if (isAndroid()) return;
+    if (on === this.float.isDetached()) {
+      // Déjà dans le mode demandé : n'agir que si l'arbre est masqué
+      // (setTreeVisible(true) sur un arbre déjà ouvert rechargerait
+      // l'arbre et perdrait les dossiers dépliés).
+      if (on && !this.treeOpen) this.setTreeVisible(true);
+      return;
+    }
+    if (on) {
+      const wasOpen = this.treeOpen;
+      const panelHidden = $("file-panel").hidden;
+      if (!wasOpen) this.setTreeVisible(true);
+      this.float.attach();
+      // Arbre affiché pour la première fois panneau fermé : le
+      // setTreeVisible ci-dessus n'a pas pu charger (ni panneau ni
+      // flottant visible à ce moment) → chargement maintenant.
+      if (!wasOpen && panelHidden) this.treeReady = this.loadTreeRoot();
+    } else {
+      this.float.dock();
+    }
+    this.syncFloat();
+    // La colonne change de place → le split md se ré-évalue.
+    this.updateSplitLayout();
+    // Le flottant attache/détache change la visibilité effective de
+    // l'arbre → (re)tente la révélation du fichier ouvert.
+    this.revealOpened();
   }
 
   /** Palette quick-open : révèle un dossier dans l'arbre — panneau et
@@ -1250,12 +1521,123 @@ export class FileExplorer {
     }
   }
 
+  // -- Révélation du fichier ouvert dans l'arbre (#474) -----------------
+
+  /** `abs` ramené au cwd de l'arbre ('/'-rel) — null si hors workspace
+   *  ou racine inconnue. Deux bases : treeRootDir (cwd canonique,
+   *  prioritaire) et le cwd BRUT de session — les chemins observés
+   *  (liens .flink, `path` du démon = cwd.join non canonicalisé) sont
+   *  exprimés dans l'espace du cwd saisi, symlink éventuel compris ;
+   *  comparer canonique-à-brut ratait le cas `/lien/ws` → `/real/ws`.
+   *  rootSegs/relUnderRoot gèrent '\', verbatim Windows et la casse. */
+  private absToTreeRel(abs: string): string | null {
+    const ci = isWindows();
+    for (const root of [this.treeRootDir, app.current?.cwd ?? ""]) {
+      const rel = relUnderRoot(abs, root, ci);
+      if (rel !== null) return rel;
+    }
+    return null;
+  }
+
+  /** Mémorise le fichier ouvert et tente la révélation immédiate.
+   *  `path` = argument d'openFilePanel : relatif au cwd → rel direct
+   *  (faisant foi) ; absolu → comparé aux racines (ci-dessus) ;
+   *  '~' → en attente du chemin résolu du démon. */
+  private noteOpenedFile(path: string) {
+    this.openGen++;
+    this.openAbs = null;
+    this.openRel = null;
+    this.openRelTrusted = false;
+    if (path.startsWith("~")) {
+      // Home du démon inconnu côté client → hors workspace jusqu'à ce
+      // que le chemin résolu du démon arrive (noteResolvedPath).
+    } else if (/^(\/|\\\\|[a-zA-Z]:[\\/])/.test(path)) {
+      this.openAbs = path;
+      this.openRel = this.absToTreeRel(path);
+    } else {
+      this.openRel = cwdRelPath(path);
+      this.openRelTrusted = true;
+    }
+    this.revealOpened();
+  }
+
+  /** Le démon a renvoyé le chemin absolu du fichier ouvert (read_file,
+   *  readFileBytes, pdf — cwd.join côté serveur, PAS canonicalisé) :
+   *  il fait foi quand il tombe dans le workspace (utile pour '~'
+   *  expandé), mais un résultat « hors workspace » peut être un faux
+   *  négatif (cwd via symlink ≠ treeRootDir canonique) → ne jamais
+   *  écraser un openRel issu d'un argument relatif. `gen` attache la
+   *  réponse à son ouverture : une résolution partie avant un switch
+   *  de session ou un nouvel openFilePanel est ignorée. */
+  private noteResolvedPath(abs: string, gen: number) {
+    if (!abs || gen !== this.openGen) return;
+    this.openAbs = abs;
+    const rel = this.absToTreeRel(abs);
+    const prev = this.openRel;
+    if (rel !== null || !this.openRelTrusted) this.openRel = rel;
+    if (this.openRel !== prev) this.revealOpened();
+  }
+
+  /** Recalcule openRel depuis openAbs avec la racine courante — appelé
+   *  après chaque loadTreeRoot (treeRootDir canonique fraîche). Un
+   *  openRel issu d'un argument relatif est conservé tel quel. */
+  private refreshOpenRel() {
+    if (this.openAbs && !this.openRelTrusted) {
+      this.openRel = this.absToTreeRel(this.openAbs);
+    }
+  }
+
+  /** Arbre effectivement visible : colonne affichée ET (panneau
+   *  fichiers ouvert OU flottant détaché affiché) — même critère que
+   *  onDirChanged. Déplier un arbre masqué créerait des watches pour
+   *  rien (le cycle de vie veut zéro watch arbre caché) → la
+   *  révélation est différée, rejouée aux transitions de visibilité
+   *  (setTreeVisible/setTreeFloat/closeFilePanel/loadTreeRoot). */
+  private treeVisible(): boolean {
+    return this.treeOpen && (!$("file-panel").hidden || !$("ft-float").hidden);
+  }
+
+  /** Révèle le fichier ouvert dans l'arbre — fire-and-forget : attend le
+   *  chargement racine en vol (treeReady), déplie les ancêtres,
+   *  sélectionne et scroll. Arbre/colonne fermés : aucune navigation
+   *  forcée et aucun watch — l'état (openRel) est conservé et la
+   *  révélation rejouée à la prochaine visibilité. Hors workspace
+   *  (openRel null) : retire le .sel mensonger. Une recherche active
+   *  est vidée par revealDir. */
+  private revealOpened() {
+    const rel = this.openRel;
+    const seq = ++this.revealSeq;
+    for (const n of $("file-tree").querySelectorAll<HTMLElement>(".fnode.sel")) {
+      n.classList.remove("sel");
+    }
+    if (rel == null) return;
+    this.revealChain = this.revealChain
+      .then(async () => {
+        if (seq !== this.revealSeq) return;
+        await this.treeReady;
+        if (seq !== this.revealSeq || this.openRel !== rel) return;
+        if (!this.treeVisible()) return;
+        // `valid` propage l'invalidation DANS expandTo : une révélation
+        // dépassée (autre fichier ouvert, panneau masqué, session
+        // changée) avorte avant chaque niveau et avant le .sel final.
+        await this.revealDir(rel, () =>
+          seq === this.revealSeq &&
+          this.openRel === rel &&
+          this.treeVisible());
+      })
+      .catch(() => {});
+  }
+
   /** Déplie les ancêtres de `rel` dans l'arbre (chargement lazy niveau
-   *  par niveau), sélectionne le nœud et le rend visible. */
-  private async revealDir(rel: string) {
+   *  par niveau), sélectionne le nœud et le rend visible. `valid` est
+   *  revalidé après chaque attente et avant le .sel — une révélation
+   *  dépassée ne laisse ni sélection ni expansion en vol. */
+  private async revealDir(rel: string, valid?: () => boolean) {
+    const node = await this.expandTo(rel, valid);
+    if (!node || (valid && !valid())) return;
+    // La recherche ne couvre que la vue arbre : vidée une fois la
+    // révélation acquise — un expandTo avorté n'y touche pas.
     this.clearSearch();
-    const node = await this.expandTo(rel);
-    if (!node) return;
     for (const n of $("file-tree").querySelectorAll<HTMLElement>(".fnode.sel")) {
       n.classList.remove("sel");
     }
@@ -1264,12 +1646,14 @@ export class FileExplorer {
   }
 
   /** Déplie les ancêtres de `rel` et renvoie son nœud — null si un
-   *  segment a disparu entre-temps ou n'est pas un dossier. */
-  private async expandTo(rel: string): Promise<HTMLElement | null> {
+   *  segment a disparu entre-temps, n'est pas un dossier, ou si `valid`
+   *  devient faux en cours de route (révélation dépassée). */
+  private async expandTo(rel: string, valid?: () => boolean): Promise<HTMLElement | null> {
     const segs = rel.split("/");
     let container: HTMLElement = $("file-tree");
     let node: HTMLElement | null = null;
     for (let i = 0; i < segs.length; i++) {
+      if (valid && !valid()) return null;
       const cur = segs.slice(0, i + 1).join("/");
       node = null;
       for (const ch of Array.from(container.children)) {
@@ -1282,8 +1666,8 @@ export class FileExplorer {
       if (!node) return null;
       if (i < segs.length - 1) {
         if (!node.classList.contains("is-dir")) return null;
-        const box = await this.expandDir(node);
-        if (!box) return null;
+        const box = await this.expandDir(node, valid);
+        if (!box || (valid && !valid())) return null;
         container = box;
       }
     }
@@ -1329,8 +1713,9 @@ export class FileExplorer {
       });
       menuBtn(this.ctx, t("ctx_copy"), "", () => {
         this.hideFileCtx();
-        void call<{ content: string }>("read_file", { session: app.current!.id, path: rel })
-          .then((r) => copyText(r.content))
+        // Lecture par tranches (cap frame #415) — 512 Kio comme avant.
+        void readFileBytes(app.current!.id, app.current!.conn, rel, 512 * 1024)
+          .then((r) => copyText(new TextDecoder().decode(r.bytes)))
           .catch((e) => showErr(String(e)));
       });
     }
@@ -1662,6 +2047,10 @@ export class FileExplorer {
         }
       } else if (e.key === "Escape") {
         e.preventDefault();
+        // Scoper la touche : un Échap remontant à window fermerait
+        // aussi l'overlay du panneau (#485) — même garde que l'éditeur
+        // de file du composer.
+        e.stopPropagation();
         this.exitEdit();
       }
     });
@@ -1717,6 +2106,12 @@ export class FileExplorer {
       nav.close("fileview");
       $("file-viewer").classList.remove("open");
     };
+    // Chemin du fichier ouvert dans la barre du viewer : clic = copie
+    // du chemin complet (même geste que le menu contextuel « copier »).
+    $("fv-path").onclick = () => {
+      if (!this.viewPath) return;
+      void copyText(this.viewPath).then(() => notify("success", t("copied")));
+    };
     // Redimensionnement du panneau par son bord gauche
     const panel = $("file-panel");
     const hd = $("file-resize");
@@ -1728,12 +2123,15 @@ export class FileExplorer {
           up();
           return;
         }
-        const w = Math.min(
+        // « Voulu » = distance au bord droit, NON plafonné : le
+        // plafond du mode courant borne l'affichage, la préférence
+        // survit au ré-agrandissement (#485 review).
+        const wanted = Math.min(
           Math.max(window.innerWidth - ev.clientX, 240),
-          window.innerWidth - 120,
+          window.innerWidth - 8,
         );
-        panel.style.width = `${w}px`;
-        localStorage.setItem("ac-filepanel-w", String(w));
+        panel.style.width = `${Math.min(wanted, this.filePanelMaxW())}px`;
+        localStorage.setItem("ac-filepanel-w", String(wanted));
         // Le split md (côte-à-côte ↔ empilé) dépend de la largeur.
         this.updateSplitLayout();
       };
@@ -1749,9 +2147,10 @@ export class FileExplorer {
 
     // Splitter explorateur ↔ preview (#ft-side / #file-viewer) : drag
     // borné (≥ FT_SIDE_MIN côté arbre, ≥ FT_VIEW_MIN côté preview),
-    // largeur persistée, dbl-clic = retour au 44 % par défaut, flèches
-    // ←/→ quand la poignée a le focus. Masqué par CSS quand #ft-side
-    // est caché ou sous body.android (layout empilé, pas de split).
+    // largeur persistée, dbl-clic = retour à la largeur CSS par défaut
+    // (clamp docké / 44 % overlay), flèches ←/→ quand la poignée a le
+    // focus. Masqué par CSS quand #ft-side est caché ou sous
+    // body.android (layout empilé, pas de split).
     const side = $("ft-side");
     const sd = $("ft-split");
     sd.setAttribute("aria-label", sd.title);
@@ -1801,8 +2200,43 @@ export class FileExplorer {
     const savedFt = Number(localStorage.getItem(FT_W_KEY));
     if (savedFt > 0) side.style.width = `${savedFt}px`;
     // Redimensionnement fenêtre (rotation mobile, split desktop) :
-    // l'orientation du split md suit la place disponible.
-    window.addEventListener("resize", () => this.updateSplitLayout());
+    // le panneau re-bascule dock ↔ overlay et re-plafonne sa largeur
+    // D'ABORD (#485 — syncFilePanelLayout rejoue les mesures dépendantes
+    // quand il change quelque chose), puis le split md se ré-évalue.
+    const onViewportChange = () => {
+      this.syncFilePanelLayout();
+      this.updateSplitLayout();
+    };
+    window.addEventListener("resize", onViewportChange);
+    // La sidebar est redimensionnable sans event resize fenêtre : sa
+    // largeur entre dans le calcul dock/overlay → on l'observe.
+    new ResizeObserver(onViewportChange).observe($("sidebar"));
+    // Débordement de la barre du viewer → fondu indicateur (m-45).
+    $("fv-bar").addEventListener("scroll", () => this.syncFvBarFade(), { passive: true });
+    // Le contenu de la barre change sans scroll ni resize (boutons zoom
+    // PDF affichés/masqués, bascule encodage…) → le fondu se recalcule
+    // aussi sur mutation, sinon .fv-more peut manquer à l'ouverture.
+    new MutationObserver(() => this.syncFvBarFade()).observe($("fv-bar"), {
+      childList: true, subtree: true, attributes: true,
+      attributeFilter: ["hidden", "class", "style"],
+    });
+    // Panneau en overlay (#485) : mode modal — Échap le referme pour
+    // rendre le fil d'une frappe (le ✕ passe par closeFilePanel, garde
+    // dirty comprise). Docké : Échap ne fait rien, panneau persistant.
+    // Hiérarchie : defaultPrevented = touche déjà consommée (éditeur,
+    // recherche…) ; hors panneau, seuls les vrais champs éditables
+    // (composer, inputs…) gardent leur Échap — boutons, liens et focus
+    // body restent neutres et referment l'overlay.
+    window.addEventListener("keydown", (e) => {
+      const p = $("file-panel");
+      if (e.key !== "Escape" || e.defaultPrevented || p.hidden
+          || !p.classList.contains("fp-overlay")
+          || document.querySelector("dialog[open]")) return;
+      const t = e.target as HTMLElement | null;
+      if (t instanceof HTMLElement && !t.closest("#file-panel")
+          && t.closest("input, textarea, select, [contenteditable]")) return;
+      this.closeFilePanel();
+    });
 
     // Chemins de fichiers cliquables dans les messages → panneau latéral.
     $("events").addEventListener("click", (e) => {
@@ -1821,19 +2255,27 @@ export class FileExplorer {
       if (opening) {
         p.hidden = false;
         nav.push("files");
-        // L'arbre + le viewer ont besoin de largeur (desktop seulement :
-        // sur Android le panneau est fixe plein écran, pas de width inline).
-        if (!isAndroid()) {
-          const w = Math.max(Number(p.style.width.replace("px", "")) || 0, 620);
-          p.style.width = `${Math.min(w, window.innerWidth - 120)}px`;
-        }
-        this.setTreeVisible(true);
+        // Largeur = préférence « voulue » bornée par le mode courant +
+        // bascule dock ↔ overlay selon la place réelle (sync gère les
+        // deux — desktop seulement, no-op Android).
+        this.syncFilePanelLayout();
+        // Arbre déjà affiché dans le flottant détaché : setTreeVisible
+        // rechargerait l'arbre (watches actives → pas périmé) et
+        // viderait la recherche — on saute.
+        if ($("ft-float").hidden || !this.treeOpen) this.setTreeVisible(true);
       } else {
         this.closeFilePanel();
       }
     };
     // 🗂 dans le panneau : bascule juste la colonne arborescence
     $("btn-tree").onclick = () => this.setTreeVisible($("ft-side").hidden);
+    // ⇱ pop-out : la colonne vit dans une fenêtre flottante (desktop ;
+    // bouton masqué sur Android, setTreeFloat gardé aussi).
+    $("btn-tree-pop").onclick = () => this.setTreeFloat(!this.float.isDetached());
+    this.float.init();
+    // Mode détaché restauré au boot : synchronise visibilité/bouton
+    // (l'arbre reste masqué tant que l'utilisateur ne l'ouvre pas).
+    this.syncFloat();
     $("btn-tree-refresh").onclick = () => {
       this.treeReady = this.loadTreeRoot();
     };

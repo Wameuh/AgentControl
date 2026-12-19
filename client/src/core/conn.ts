@@ -20,7 +20,12 @@ export function connKeyOf(cfg: Record<string, unknown>, isAndroid = false) {
 }
 
 /// Params ensure_daemon — forward les champs ssh de la cfg (natif ou CLI).
-export function daemonParams(cfg: Record<string, unknown>, tag: string) {
+/// `allowManaged` = l'utilisateur a confirmé « installer quand même »
+/// après une réponse `managed:*` de la sonde (garde « managé ailleurs »).
+export function daemonParams(
+  cfg: Record<string, unknown>, tag: string, allowManaged = false,
+  allowDowngrade = false,
+) {
   return {
     host: cfg.host,
     args: cfg.args ?? [],
@@ -32,6 +37,8 @@ export function daemonParams(cfg: Record<string, unknown>, tag: string) {
     key: cfg.key ?? null,
     native: cfg.native ?? null,
     hostKeys: cfg.host_keys ?? null,
+    allowManaged,
+    allowDowngrade,
   };
 }
 
@@ -52,6 +59,17 @@ function vParts(v: string): { n: number[]; pre?: string[] } {
     n: core.split(".").map((x) => parseInt(x, 10) || 0),
     pre: i < 0 ? undefined : noBuild.slice(i + 1).split("."),
   };
+}
+
+/// Même cœur semver X.Y.Z — le `versionCode` Android en est dérivé
+/// (major*1e6 + minor*1e3 + patch) : deux versions du même X.Y.Z
+/// partagent le même code et PackageInstaller accepte l'install
+/// par-dessus ; un X.Y.Z différent plus ancien a un code plus bas →
+/// INSTALL_FAILED_VERSION_DOWNGRADE.
+export function sameVerCore(a: string, b: string): boolean {
+  const pa = vParts(a);
+  const pb = vParts(b);
+  return pa.n[0] === pb.n[0] && pa.n[1] === pb.n[1] && pa.n[2] === pb.n[2];
 }
 
 /// Compare semver : pré-release < stable de même X.Y.Z, et dans les

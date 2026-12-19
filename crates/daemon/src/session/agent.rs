@@ -16,6 +16,44 @@ use tracing::{debug, error, info, warn};
 use crate::acp;
 use crate::journal;
 
+/// Issue d'une entrée `pending_config` soldée par
+/// `settle_pending_entry` : `Done` = appliquée ou refus définitif
+/// soldé (la paire sort de pending_config) ; `Retry` = échec
+/// transitoire (la garder pour le prochain spawn — le settle final
+/// de `spawn_agent` la retente une fois dans la même fenêtre).
+enum PendingSettle {
+    Done,
+    Retry,
+}
+
+/// Ligne en file vers le stdin de l'agent + rappel « remise
+/// effective » (#498) invoqué par la writer task APRÈS un
+/// write_all+flush réussi — jamais si l'écriture échoue (process
+/// mort, pipe brisé, file purgée) : le steer n'est alors pas
+/// « delivered » et son requeue se fait en « non journalisé ». Le
+/// canal est FIFO : les remises sont constatées dans l'ordre réel
+/// des écritures.
+pub(super) struct StdinLine {
+    pub line: String,
+    pub on_written: Option<Box<dyn FnOnce() + Send>>,
+    /// Accusé « sort de l'écriture tranché » : résolu par la writer
+    /// task APRÈS on_written (succès) ; droppé avec la ligne si elle
+    /// ne part jamais (envoi impossible, file purgée au break, écriture
+    /// en échec) — le receiver voit Err dans les deux cas. La
+    /// continuation steer DOIT l'attendre avant de lire `delivered` :
+    /// sans ça le verdict RPC peut être interprété pendant que le
+    /// callback n'a pas encore armé le flag (#498 review).
+    pub settled: Option<oneshot::Sender<()>>,
+}
+
+/// Rappel d'écriture + accusé pour `acp_request_on_written`.
+pub(crate) struct WriteHook {
+    /// Invoqué après write_all+flush réussi sur stdin.
+    pub on_written: Box<dyn FnOnce() + Send>,
+    /// Voir `StdinLine::settled`.
+    pub settled: oneshot::Sender<()>,
+}
+
 /// Taille max d'une sortie inline dans un event — au-delà, le contenu
 /// part en blob sur disque et l'event ne garde qu'un extrait.
 const MAX_INLINE: usize = 32 * 1024;
@@ -27,10 +65,18 @@ const EXCERPT: usize = 4 * 1024;
 /// le handshake en était (ni côté log ni côté client). Dépassé → même
 /// traitement qu'un refus : kill du process + erreur nommant l'étape,
 /// rejouée par spawn_attempts puis visible via spawn_fresh.
-const HANDSHAKE_INIT_TIMEOUT: std::time::Duration =
-    std::time::Duration::from_secs(60);
-const HANDSHAKE_SESSION_TIMEOUT: std::time::Duration =
-    std::time::Duration::from_secs(180);
+const HANDSHAKE_INIT_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(60);
+const HANDSHAKE_SESSION_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(180);
+/// session/load d'une très longue session native : le replay ACP peut
+/// durer plusieurs minutes en émettant des session/update en continu.
+/// L'attente devient GLISSANTE — chaque ligne reçue de l'agent
+/// (note_agent_event → watch.last_event) la prolonge — avec un plafond
+/// total : un agent muet > IDLE ou un load > MAX reste borné (#269).
+/// Le plafond est large (30 min) : un journal de ~400 Mo / ~85k events
+/// rejoués peut mettre plusieurs minutes à 10 — la progression est
+/// visible via les syslines « N events rejoués » (#271).
+const HANDSHAKE_SESSION_IDLE: std::time::Duration = std::time::Duration::from_secs(90);
+const HANDSHAKE_SESSION_MAX: std::time::Duration = std::time::Duration::from_secs(1800);
 
 impl Session {
     // -----------------------------------------------------------------------
@@ -51,6 +97,7 @@ impl Session {
     /// Retour : Ok(true) spawn livré, Ok(false) supplanté en douceur — un
     /// kill/rebind a invalidé la génération après le handshake : la session
     /// appartient à un nouveau cycle (ni config, ni livraison, ni état).
+    #[allow(clippy::too_many_arguments)]
     pub async fn spawn_agent(
         self: &Arc<Self>,
         command: &[String],
@@ -67,11 +114,14 @@ impl Session {
         // s'exécuteraient en parallèle (handshakes ACP écrits dans le
         // stdin l'un de l'autre, stdin_tx/child en last-writer-wins).
         let _guard = self.spawn_lock.lock().await;
+        // Binaire agent pour la sonde de consommation (#520 —
+        // « devin » → sessions.db ACU/credits).
+        self.note_agent_bin(command);
         // Override catalogue en vol : le `devin -r` tourne pendant que
         // le process acp est mort — un spawn ici créerait un acp
         // concurrent, exactement ce que le side-channel interdit.
         if self.catalogue_override_active() {
-            return Err(anyhow::anyhow!("override catalogue en cours"));
+            return Err(anyhow::anyhow!("catalogue override in progress"));
         }
         // Le spawn attendu derrière le lock a livré un agent vivant :
         // respawner par-dessus le tuerait pour rien (deuxième réveil,
@@ -91,15 +141,71 @@ impl Session {
         self.take_compact_hold();
         self.usage_seen.store(false, Ordering::SeqCst);
         self.busy.store(false, Ordering::SeqCst);
+        // Nouveau process : aucune compaction native ne peut être « en
+        // vol » d'un ancien cycle — le flag repart à zéro comme busy.
+        self.agent_compacting.store(false, Ordering::SeqCst);
         // Nouveau process : aucun tool call ne peut être « en vol »
         // d'un ancien cycle — le watchdog ne doit pas lire une
         // attente fantôme.
         self.tool_inflight.lock().unwrap().clear();
+        // Idem pour les marques watchdog : un cancel/respawn d'un
+        // cycle mort ne doit pas armer le suivant (#501).
+        {
+            let mut w = self.watch.lock().unwrap();
+            w.cancel_sent = false;
+            w.respawn_req = false;
+        }
         // Fenêtre "pas encore prêt" : stdin posé tôt mais session/load pas
         // terminé — drain_queue/envois directs doivent rester en file.
         self.spawning.store(true, Ordering::SeqCst);
+        // Nouvelles intentions externes de config pour CE spawn.
+        self.spawn_user_cfg.lock().unwrap().clear();
+        // Baseline de fraîcheur des annonces config_options pour le
+        // settle final (spawn_agent) — même rôle que cfg_gen0 par
+        // tentative dans spawn_agent_once.
+        let cfg_gen0_spawn = self.config_gen.load(Ordering::SeqCst);
+        // Skills agents embarqués : sync gérée des répertoires scannés
+        // par le provider AVANT le process — le premier scan de skills
+        // de l'agent doit déjà les voir. Best-effort : warn seulement,
+        // jamais bloquant pour le spawn (skills.rs).
+        crate::skills::sync(&hints.skills_roots);
+        // Abandon du contexte natif demandé (« resume --fresh », bouton
+        // client) : tout spawn repart en session/new — y compris un
+        // spawn qui n'aurait capturé que plus tard l'ancien
+        // native_session_id (file derrière le spawn_lock). Consommé
+        // ici, sous le lock : une seule transition par demande.
+        let resume_native_id = if self.force_new_context.swap(false, Ordering::SeqCst) {
+            None
+        } else {
+            resume_native_id
+        };
+        // L'opt-in compact (#504) pilote AUSSI la compaction native de
+        // l'adaptateur (#525) : acp-claude lit ACPD_AUTO_COMPACT à
+        // chaque spawn — la politique courante (session > agent >
+        // global) s'applique donc à chaque (re)spawn du process.
+        // Sans effet sur les autres adaptateurs (→ None).
+        let envs_owned;
+        let envs = match compact::native_compact_env(command.first(), self.compact_policy().enabled)
+        {
+            Some((k, v)) => {
+                envs_owned = {
+                    let mut e = envs.clone();
+                    e.insert(k.to_string(), v.to_string());
+                    e
+                };
+                &envs_owned
+            }
+            None => envs,
+        };
         let r = self
-            .spawn_attempts(command, envs, resume_native_id, skip_replay, mcp_servers, hints)
+            .spawn_attempts(
+                command,
+                envs,
+                resume_native_id,
+                skip_replay,
+                mcp_servers,
+                hints,
+            )
             .await;
         // Config de création APPLIQUÉE sous le flag spawning : le drain
         // post-spawn (lancé juste après) et les envois extérieurs restent
@@ -107,24 +213,30 @@ impl Session {
         // sous le mode par défaut devant la config demandée.
         if matches!(r, Ok(true)) {
             if let Some(cfg) = &spawn_cfg {
-                self.apply_spawn_config(
-                    cfg.mode.as_deref(),
-                    cfg.model.as_deref(),
-                    cfg.quiet,
-                )
-                .await;
-                // Le set model final fait retomber les options
-                // PAR-MODÈLE (thought_level…) à leur défaut chez certains
-                // agents — vérifié par sonde, même à valeur identique —
-                // ce qui écraserait le niveau rejoué par le drain
-                // pending_config plus haut. Les repousser après la
-                // valeur modèle finale.
-                if cfg.model.as_deref().is_some_and(|m| !m.is_empty()) {
-                    self.replay_model_scoped_config().await;
-                }
+                self.apply_spawn_config(cfg.mode.as_deref(), cfg.model.as_deref(), cfg.quiet)
+                    .await;
             }
+            // Solde les demandes de config EXTERNES parquées pendant
+            // la fenêtre de spawn qui sont arrivées APRÈS le drain du
+            // handshake (attentes RPC d'apply_spawn_config, entrée
+            // tardive) — toutes les clés, ordre model → mode →
+            // options, puis re-affirmation des options par-modèle.
+            self.settle_spawn_window_config(cfg_gen0_spawn).await;
+            // Timeline config (#447) : une passe post-settle émet les
+            // valeurs effectives initiales (annonce handshake) et les
+            // diffs accumulés pendant le rejeu pending_config — les
+            // push intermédiaires ont déjà émis les leurs.
+            self.note_config_timeline();
         }
         self.spawning.store(false, Ordering::SeqCst);
+        // Dérive de modèle annoncée PENDANT la fenêtre de spawn (le
+        // settle ne couvre que les paires pending non tentées et un
+        // seul passage de replay par itération) : solder le rejeu
+        // d'options par-modèle armé — avant le drain, donc avant tout
+        // prompt (#496).
+        if matches!(r, Ok(true)) {
+            self.flush_pending_config_replay().await;
+        }
         // Drain post-spawn ici, flag retombé : lancé depuis
         // spawn_attempts (avant le store) la tâche pouvait casser sur
         // "spawn en vol" et les prompts en file n'étaient jamais livrés
@@ -162,11 +274,11 @@ impl Session {
             // pour les reprises (session/load) : un /clear sur session
             // endormie doit repartir sur un contexte neuf.
             if resume_native_id.is_some() && self.meta_snapshot().state == "asleep" {
-                return Err(anyhow::anyhow!("session endormie pendant le spawn"));
+                return Err(anyhow::anyhow!("session went to sleep during spawn"));
             }
             expect += 1;
             if self.spawn_gen.load(Ordering::SeqCst) >= expect {
-                return Err(anyhow::anyhow!("spawn supplanté par un kill/rebind"));
+                return Err(anyhow::anyhow!("spawn superseded by a kill/rebind"));
             }
             match self
                 .spawn_agent_once(
@@ -181,25 +293,25 @@ impl Session {
             {
                 Ok(delivered) => return Ok(delivered),
                 Err(e) => {
-                    warn!("[{sid}] spawn échoué (essai {}): {e:#}", attempt + 1);
+                    warn!("[{sid}] spawn failed (attempt {}): {e:#}", attempt + 1);
                     last = e;
                     if attempt == 0 {
                         // Endormie pendant l'essai : pas de ligne "retry"
                         // trompeuse ni d'attente pour un arrêt volontaire.
                         if self.meta_snapshot().state == "asleep" {
-                            return Err(anyhow::anyhow!(
-                                "session endormie pendant le spawn"
-                            ));
+                            return Err(anyhow::anyhow!("session went to sleep during spawn"));
                         }
-                        self.emit(EventKind::System {
-                            text: format!("agent exited au init — retry ({last:#})"),
-                        });
+                        self.emit(EventKind::sys(
+                            "agent_init_retry",
+                            serde_json::json!({ "err": format!("{last:#}") }),
+                            format!("agent exited during init — retry ({last:#})"),
+                        ));
                         tokio::time::sleep(std::time::Duration::from_millis(800)).await;
                     }
                 }
             }
         }
-        error!("[{sid}] spawn abandonné après 2 essais: {last:#}");
+        error!("[{sid}] spawn aborted after 2 attempts: {last:#}");
         Err(last)
     }
 
@@ -286,15 +398,48 @@ impl Session {
         // Nouvelle génération : tout reader d'un process précédent devient
         // périmé — son on_agent_exit ne touchera plus l'état partagé.
         let gen = self.spawn_gen.fetch_add(1, Ordering::SeqCst) + 1;
+        // Nouveau process = cycle propre : une mort annoncée par un
+        // kill() antérieur (fork, delete, sleep, ou le kill_failed_spawn
+        // de l'essai précédent — son exit sort de on_agent_exit AVANT
+        // le swap et ne consommerait jamais le flag) ne doit pas
+        // déteindre le crash éventuel de CE process. Reset PAR
+        // TENTATIVE (spawn_attempts boucle jusqu'à 2 essais) : le flag
+        // d'un kill en vol ne doit pas survivre au process suivant.
+        self.expected_exit.store(false, Ordering::SeqCst);
+        // Backend mort signalé par l'ancien cycle (adaptateur zombie,
+        // #518) : le nouveau process est censé être vivant — les flags
+        // repartent à zéro PAR TENTATIVE comme expected_exit. Une mort
+        // du NOUVEAU backend (notice pendant le handshake) les
+        // re-posera après ce point.
+        self.agent_dead.store(false, Ordering::SeqCst);
+        self.dead_respawn_req.store(false, Ordering::SeqCst);
+        // Le token longue durée (setup-token #480) peut arriver via le
+        // profil OU l'env du démon lui-même — dans les deux cas le
+        // process n'utilise plus le fichier credentials : le flag
+        // mémorise l'env effectif du spawn pour auth_race_risk.
+        self.oauth_token_env.store(
+            envs.get("CLAUDE_CODE_OAUTH_TOKEN")
+                .map(|v| !v.is_empty())
+                .unwrap_or(false)
+                || std::env::var("CLAUDE_CODE_OAUTH_TOKEN")
+                    .map(|v| !v.is_empty())
+                    .unwrap_or(false),
+            Ordering::SeqCst,
+        );
         // Baseline des annonces config_options : une liste jugée
         // « fraîche » au replay pending_config doit avoir été écrite
         // APRÈS ce point (réponse handshake ou event de ce spawn).
         let cfg_gen0 = self.config_gen.load(Ordering::SeqCst);
         // Un load tué en vol laisserait le flag vrai → les updates de la
-        // session suivante seraient ignorées comme du replay.
+        // session suivante seraient ignorées comme du replay. Idem pour
+        // load_active (compteur + debounce meta) — un load avorté ne doit
+        // pas laisser la session en mode « load » pour le spawn suivant.
         self.loading_replay.store(false, Ordering::SeqCst);
+        self.load_active.store(false, Ordering::SeqCst);
+        self.flush_meta_save();
+        self.caps.resume_persist();
         let meta = self.meta_snapshot();
-        let (cmd, args) = command.split_first().context("commande agent vide")?;
+        let (cmd, args) = command.split_first().context("empty agent command")?;
         // argv[0] résolu à chaud (PATH effectif + dossiers usuels) : le
         // spawn emprunte le même binaire que celui qu'`available` a
         // validé — un agent installé après le boot, ou un argv[0] figé
@@ -322,17 +467,29 @@ impl Session {
         let stderr = child.stderr.take().context("stderr")?;
 
         // Writer task
-        let (tx, mut rx) = mpsc::unbounded_channel::<String>();
+        let (tx, mut rx) = mpsc::unbounded_channel::<StdinLine>();
         {
             let mut stdin = stdin;
             tokio::spawn(async move {
-                while let Some(line) = rx.recv().await {
-                    if stdin.write_all(line.as_bytes()).await.is_err()
-                        || stdin.write_all(b"\n").await.is_err()
-                    {
+                while let Some(msg) = rx.recv().await {
+                    let written = stdin.write_all(msg.line.as_bytes()).await.is_ok()
+                        && stdin.write_all(b"\n").await.is_ok();
+                    if !written {
                         break;
                     }
                     let _ = stdin.flush().await;
+                    // Remise effective (#498) : la ligne est dans le
+                    // pipe de l'agent — le callback (bulle + delivered)
+                    // passe AVANT l'accusé : une fois `settled` résolu,
+                    // `delivered` fait foi. Les lignes non écrites
+                    // (file abandonnée au break) voient leur sender
+                    // droppé → le receiver se résout en Err.
+                    if let Some(f) = msg.on_written {
+                        f();
+                    }
+                    if let Some(tx) = msg.settled {
+                        let _ = tx.send(());
+                    }
                 }
             });
         }
@@ -354,11 +511,8 @@ impl Session {
             let session = Arc::clone(self);
             tokio::spawn(async move {
                 let mut lines = BufReader::new(stdout).lines();
-                loop {
-                    match lines.next_line().await {
-                        Ok(Some(line)) => session.handle_agent_line(&line, gen).await,
-                        _ => break,
-                    }
+                while let Ok(Some(line)) = lines.next_line().await {
+                    session.handle_agent_line(&line, gen).await;
                 }
                 session.on_agent_exit(gen).await;
             });
@@ -372,16 +526,18 @@ impl Session {
         // génération en tête).
         if self.spawn_gen.load(Ordering::SeqCst) != gen {
             self.kill_for_respawn().await;
-            bail!("spawn supplanté (kill pendant le spawn)");
+            bail!("spawn superseded (kill during spawn)");
         }
 
         // Progression visible côté client : entre le spawn et
         // « agent started » il peut s'écouler des dizaines de secondes
         // (initialize + session/new) — sans cette ligne le chat semble
         // figé pendant le handshake.
-        self.emit(EventKind::System {
-            text: "agent lancé — handshake ACP…".into(),
-        });
+        self.emit(EventKind::sys(
+            "agent_launch",
+            serde_json::json!({}),
+            "agent launched — ACP handshake…",
+        ));
         // ACP handshake : initialize puis session/new|load. Un échec ne
         // doit pas laisser le process vivant — sinon is_alive() ment
         // (agent initialisé mais sans session liée : les envois
@@ -519,15 +675,13 @@ impl Session {
                         _ => {}
                     }
                 }
-                m.config_options = parsed;
+                m.config_options = parsed.clone();
                 // Source catalogue : current_value rapporte la valeur
                 // clampée — aligner sur l'uid catalogue pour que le
                 // client voie la valeur réellement demandée.
                 if m.model_source.as_deref() == Some("catalogue") {
                     if let Some(want) = m.model.clone() {
-                        if let Some(o) =
-                            m.config_options.iter_mut().find(|o| o.id == "model")
-                        {
+                        if let Some(o) = m.config_options.iter_mut().find(|o| o.id == "model") {
                             o.current_value = want;
                         }
                     }
@@ -538,7 +692,18 @@ impl Session {
                 // réellement réécrite : une annonce vide ne doit pas
                 // valider la liste persistée).
                 self.config_gen.fetch_add(1, Ordering::SeqCst);
+                // #471 — annonce agent : alimente la source « rapporté »
+                // utilisée par expire_config_verify (jamais les
+                // écritures optimistes de meta.config_options).
+                *self.config_reported.lock().unwrap() = parsed.clone();
+                self.config_reported_gen.fetch_add(1, Ordering::SeqCst);
             }
+            // #471 — cette annonce départage les valeurs modèle
+            // demandées dont l'application n'a pas été confirmée
+            // (set_model sans read-back, set_config_option sans
+            // configOptions en réponse) : rapporté ≠ demandé →
+            // sysline config_mismatch, rapporté = demandé → soldé.
+            self.check_config_verify(&parsed);
         }
         // Une annonce fraîche peut rendre résoluble une valeur soldée
         // comme refus définitif → la marque tombe, la clé repassera
@@ -558,15 +723,49 @@ impl Session {
         if self.spawn_gen.load(Ordering::SeqCst) != gen {
             return Ok(false);
         }
-        self.emit(EventKind::System {
-            text: match (resume_native_id.is_some(), fell_back) {
-                (_, true) => "agent respawned (session native perdue — contexte neuf)".into(),
-                (true, false) => {
-                    format!("agent respawned (session/load={}, resumed)", supports_load)
+        if fell_back {
+            // session/load perdu → session/new : nouveau contexte
+            // natif — la consommation repart à zéro (#520), sinon la
+            // pastille garderait le coût de l'ancienne conversation
+            // tant que la nouvelle ne rapporte rien.
+            self.reset_consumption();
+        }
+        // Sonde consommation post-handshake (#520) : une session
+        // reprise/rebound affiche son cumul sans attendre le prochain
+        // tour — le TTL a été réarmé par reset_consumption le cas
+        // échéant ; no-op hors devin ou sous le TTL.
+        self.maybe_probe_consumption(false);
+        let (code, params, text) = match (resume_native_id.is_some(), fell_back) {
+            (_, true) => (
+                "agent_respawned_fresh",
+                serde_json::json!({}),
+                "agent respawned (native session lost — fresh context)".to_string(),
+            ),
+            (true, false) => {
+                let n = self.replay_seen.load(Ordering::SeqCst);
+                if n > 0 {
+                    (
+                        "agent_respawned",
+                        serde_json::json!({ "n": n, "load": supports_load }),
+                        format!(
+                            "agent respawned (session/load={supports_load}, resumed — {n} events replayed)"
+                        ),
+                    )
+                } else {
+                    (
+                        "agent_respawned",
+                        serde_json::json!({ "load": supports_load }),
+                        format!("agent respawned (session/load={supports_load}, resumed)"),
+                    )
                 }
-                (false, _) => "agent started".into(),
-            },
-        });
+            }
+            (false, _) => (
+                "agent_started",
+                serde_json::json!({}),
+                "agent started".to_string(),
+            ),
+        };
+        self.emit(EventKind::sys(code, params, text));
         // Config demandée pendant que l'agent était mort : rejouer maintenant
         // (modèle/mode choisis hors-ligne appliqués au resume).
         // Réconciliation post-handshake : la valeur DEMANDÉE (snapshot
@@ -592,6 +791,7 @@ impl Session {
                 if !want.is_empty()
                     && m.mode.as_deref() != Some(want.as_str())
                     && !self.config_rejected_has("mode", &want)
+                    && !m.pending_config.contains_key("mode")
                 {
                     m.pending_config.insert("mode".into(), want.clone());
                     m.mode = Some(want);
@@ -607,6 +807,7 @@ impl Session {
                     && m.model_source.as_deref() != Some("catalogue")
                     && m.model.as_deref() != Some(want.as_str())
                     && !self.config_rejected_has("model", &want)
+                    && !m.pending_config.contains_key("model")
                 {
                     m.pending_config.insert("model".into(), want.clone());
                     m.model = Some(want);
@@ -653,51 +854,114 @@ impl Session {
             self.save_meta(); // persiste la map vidée même si les appels échouent
         }
         for (k, v) in pending {
-            let r = match k.as_str() {
-                // model/mode : d'abord la config_option annoncée, puis le
-                // setter dédié en repli. Le repli n'a pas toujours de
-                // garde-fou (set_mode envoie la valeur brute) — un refus
-                // de résolution au 1er essai sur liste fraîche reste
-                // définitif même si le repli échoue pour une autre raison.
-                id @ ("model" | "mode") => {
-                    match self.set_config_option(id, &v).await {
-                        Ok(()) => Ok(()),
-                        Err(e1) => {
-                            let e1_res =
-                                config::is_resolution_error(&format!("{e1:#}"));
-                            let fb = if id == "model" {
-                                self.set_model(&v).await.map(|_| ())
-                            } else {
-                                self.set_mode(&v).await
-                            };
-                            match fb {
-                                Ok(()) => Ok(()),
-                                Err(e2) => {
-                                    let fresh =
-                                        self.config_gen.load(Ordering::SeqCst) != cfg_gen0;
-                                    if fresh && e1_res {
-                                        Err(e1)
-                                    } else {
-                                        Err(e2)
-                                    }
+            // Retry = échec transitoire : la paire retourne en
+            // pending_config — retentée une fois par le settle final
+            // de spawn_agent dans la même fenêtre de spawn.
+            if matches!(
+                self.settle_pending_entry(&k, &v, cfg_gen0).await,
+                PendingSettle::Retry
+            ) {
+                // Une intention plus récente a pu parquer pour la même
+                // clé pendant le RPC : ne pas l'écraser avec l'ancienne
+                // valeur — la nouvelle sera soldée par le settle final.
+                self.meta
+                    .lock()
+                    .unwrap()
+                    .pending_config
+                    .entry(k)
+                    .or_insert(v);
+            }
+        }
+        if !self.meta.lock().unwrap().pending_config.is_empty() {
+            self.save_meta();
+        }
+        // Reset de cycle : un spawn réussi solde la trace d'erreur
+        // d'un éventuel cycle précédent (respawn, /clear, réveil) et
+        // lève la retenue — le drain post-spawn livrera la file.
+        self.take_error_hold();
+        // Backend mort PENDANT le handshake (ex. claude meurt en plein
+        // replay session/load, #518) : le spawn ne doit PAS être soldé
+        // comme un succès — sinon la session finirait « idle » avec
+        // last_error effacé et dead_respawn_req peut-être déjà
+        // consommé par un tick watchdog pendant la fenêtre spawning
+        // (demande définitivement perdue). On ré-affirme la mort :
+        // req ré-armée pour le prochain tick, last_error dead
+        // restauré après le clear, état error au lieu d'idle.
+        if self.agent_dead.load(Ordering::SeqCst) {
+            self.clear_last_error();
+            self.note_agent_dead("agent backend exited during spawn");
+            self.set_state("error");
+            return Ok(true);
+        }
+        self.clear_last_error();
+        self.set_state("idle");
+        Ok(true)
+    }
+
+    /// Solde une entrée `pending_config` `(k, v)` : applique la valeur
+    /// via le canal idoine (config_option annoncée puis setter dédié
+    /// pour model/mode) et classe l'issue — `Done` (appliquée, ou
+    /// refus DÉFINITIF soldé : la valeur est absente de la liste
+    /// fraîchement annoncée ce spawn, la re-pendre bouclerait le warn
+    /// à chaque spawn) ; `Retry` (transitoire : agent pas prêt,
+    /// transport, rate-limit — l'appelant la garde en pending_config
+    /// pour le prochain spawn). N'émet jamais l'Error brut de
+    /// set_config_option : l'échec est soldé ici avec son propre
+    /// compte-rendu.
+    async fn settle_pending_entry(
+        self: &Arc<Self>,
+        k: &str,
+        v: &str,
+        cfg_gen0: u64,
+    ) -> PendingSettle {
+        let r = match k {
+            // model/mode : d'abord la config_option annoncée, puis le
+            // setter dédié en repli. Le repli n'a pas toujours de
+            // garde-fou (set_mode envoie la valeur brute) — un refus
+            // de résolution au 1er essai sur liste fraîche reste
+            // définitif même si le repli échoue pour une autre raison.
+            id @ ("model" | "mode") => {
+                // Essai silencieux : l'échec du 1er essai est enchaîné
+                // par le setter dédié — un agent sans
+                // session/set_config_option (claude-code-acp) ne doit
+                // pas laisser d'erreur rouge quand le repli réussit.
+                match self.set_config_option_quiet(id, v).await {
+                    Ok(()) => Ok(()),
+                    Err(e1) => {
+                        let e1_res = config::is_resolution_error(&format!("{e1:#}"));
+                        let fb = if id == "model" {
+                            self.set_model_live(v).await.map(|_| ())
+                        } else {
+                            self.set_mode_live(v).await
+                        };
+                        match fb {
+                            Ok(()) => Ok(()),
+                            Err(e2) => {
+                                let fresh = self.config_gen.load(Ordering::SeqCst) != cfg_gen0;
+                                if fresh && e1_res {
+                                    Err(e1)
+                                } else {
+                                    Err(e2)
                                 }
                             }
                         }
                     }
                 }
-                _ => self.set_config_option(&k, &v).await,
-            };
-            if let Err(e) = r {
-                // Deux classes d'échec : un refus DÉFINITIF (la valeur
-                // est absente de la liste que l'agent vient d'annoncer
-                // pendant ce spawn — erreur de résolution du garde-fou,
-                // pas un Invalid params ACP) est soldé : re-pendre
-                // bouclerait le warn à chaque spawn à vie. Le transitoire
-                // (agent pas prêt, transport, rate-limit, liste périmée
-                // non rafraîchie ce spawn) garde le re-pending.
+            }
+            // Rejeu interne : silencieux — l'échec est soldé par le
+            // bloc Err ci-dessous (re-pend ou refus définitif) avec
+            // son propre event ; l'Error de set_config_option serait
+            // un doublon.
+            _ => self.set_config_option_quiet(k, v).await,
+        };
+        match r {
+            Ok(()) => {
+                self.config_rejected.lock().unwrap().remove(k);
+                PendingSettle::Done
+            }
+            Err(e) => {
                 let fresh = self.config_gen.load(Ordering::SeqCst) != cfg_gen0;
-                let definitive =
-                    fresh && config::is_resolution_error(&format!("{e:#}"));
+                let definitive = fresh && config::is_resolution_error(&format!("{e:#}"));
                 if definitive {
                     // meta.mode/model reflètent la valeur DEMANDÉE (le
                     // reconcile la restaure) — resynchroniser sur le
@@ -721,39 +985,171 @@ impl Session {
                         }
                     }
                     self.save_meta();
+                    self.note_config_timeline();
                     let mut rej = self.config_rejected.lock().unwrap();
-                    if rej.get(&k).map(String::as_str) != Some(v.as_str()) {
-                        rej.insert(k.clone(), v.clone());
+                    if rej.get(k).map(String::as_str) != Some(v) {
+                        rej.insert(k.to_string(), v.to_string());
                         drop(rej);
-                        self.emit(EventKind::System {
-                            text: format!(
-                                "config {k}={v} abandonnée — refus définitif de l'agent \
-                                 (valeur hors liste annoncée) : {e:#}"
+                        self.emit(EventKind::sys(
+                            "config_dropped",
+                            serde_json::json!({
+                                "id": k, "value": v, "err": format!("{e:#}"),
+                            }),
+                            format!(
+                                "config {k}={v} dropped — definitive agent refusal \
+                                 (value outside announced list): {e:#}"
                             ),
-                        });
+                        ));
                     }
+                    PendingSettle::Done
                 } else {
                     self.emit(EventKind::Error {
-                        message: format!("config différée {k}={v}: {e:#}"),
+                        message: format!("deferred config {k}={v}: {e:#}"),
                     });
-                    // Re-mise en pending : un échec transitoire ne doit pas
-                    // perdre la condition voulue — retentée au prochain spawn.
-                    self.meta.lock().unwrap().pending_config.insert(k, v);
+                    PendingSettle::Retry
                 }
-            } else {
-                self.config_rejected.lock().unwrap().remove(&k);
+            }
+        }
+    }
+
+    /// Solde les demandes de config EXTERNES parquées pendant la
+    /// fenêtre de spawn (`config_parked` → pending_config) qui sont
+    /// arrivées APRÈS le drain du handshake — pendant les RPC
+    /// d'apply_spawn_config, entre deux entries du drain, ou pendant
+    /// un replay. `spawning` est encore vrai : les nouveaux appels
+    /// continuent de parquer et chaque passe les reprend tant qu'elles
+    /// ne sont pas déjà tentées (une paire en échec transitoire n'est
+    /// PAS retentée — elle attend le prochain spawn). Le replay des
+    /// options par-modèle est DANS la boucle : un set model de la
+    /// passe les a remises à leur défaut, et ses propres RPC peuvent
+    /// laisser parquer de nouvelles demandes — on ne sort que quand
+    /// une passe complète (settle + replay) ne révèle plus de paire
+    /// non tentée, ce qui synchronise la fin du settle avec le
+    /// relâchement du flag `spawning` par l'appelant.
+    async fn settle_spawn_window_config(self: &Arc<Self>, cfg_gen0: u64) {
+        let mut attempted: std::collections::HashSet<(String, String)> =
+            std::collections::HashSet::new();
+        loop {
+            // Ordre de rejeu : modèle D'ABORD (les options par-modèle
+            // sont évaluées contre lui), mode, puis le reste — même
+            // tri que le drain du handshake.
+            let batch: Vec<(String, String)> = {
+                let m = self.meta.lock().unwrap();
+                let mut v: Vec<(String, String)> = m
+                    .pending_config
+                    .iter()
+                    .map(|(k, x)| (k.clone(), x.clone()))
+                    .filter(|p| !attempted.contains(p))
+                    .collect();
+                v.sort_by_key(|(k, _)| match k.as_str() {
+                    "model" => 0,
+                    "mode" => 1,
+                    _ => 2,
+                });
+                v
+            };
+            for (k, v) in batch {
+                attempted.insert((k.clone(), v.clone()));
+                // Remplacée par une demande plus récente entre la
+                // lecture et l'application → l'ancienne est sautée,
+                // la nouvelle sera prise à la passe suivante.
+                let current = self.meta.lock().unwrap().pending_config.get(&k).cloned();
+                if current.as_deref() != Some(v.as_str()) {
+                    continue;
+                }
+                if matches!(
+                    self.settle_pending_entry(&k, &v, cfg_gen0).await,
+                    PendingSettle::Done
+                ) {
+                    let mut m = self.meta.lock().unwrap();
+                    if m.pending_config.get(&k).map(String::as_str) == Some(v.as_str()) {
+                        m.pending_config.remove(&k);
+                    }
+                }
+            }
+            // Le replay émet des RPC pendant que `spawning` est vrai :
+            // une demande externe peut parquer pendant l'attente —
+            // revérifier APRÈS et reprendre tant qu'il reste des paires
+            // non tentées (une paire en échec transitoire, déjà tentée,
+            // attend le prochain spawn). Sans ça une demande arrivée
+            // pendant le DERNIER replay restait pendante jusqu'au
+            // prochain spawn alors que le 1er prompt pouvait partir.
+            self.replay_model_scoped_config().await;
+            let pending_left = {
+                let m = self.meta.lock().unwrap();
+                m.pending_config
+                    .iter()
+                    .map(|(k, x)| (k.clone(), x.clone()))
+                    .any(|p| !attempted.contains(&p))
+            };
+            if !pending_left {
+                break;
             }
         }
         if !self.meta.lock().unwrap().pending_config.is_empty() {
             self.save_meta();
         }
-        // Reset de cycle : un spawn réussi solde la trace d'erreur
-        // d'un éventuel cycle précédent (respawn, /clear, réveil) et
-        // lève la retenue — le drain post-spawn livrera la file.
-        self.take_error_hold();
-        self.clear_last_error();
-        self.set_state("idle");
-        Ok(true)
+    }
+
+    /// Fin du session/load (succès, erreur ou kill) : sort du mode
+    /// replay + load, puis solde les meta sales accumulées pendant le
+    /// load — une seule écriture meta.json finale au lieu d'une par
+    /// event méta rejoué (#271).
+    /// Un load « refill » (skip_replay=false — fork/rebind :
+    /// le journal a été reconstruit depuis le replay, ses events
+    /// n'ayant PAS été broadcastés, #300) se termine par le marqueur
+    /// `history_replayed` : les clients abonnés rechargent la queue
+    /// du journal au lieu d'avoir rendu le transcript au fil de l'eau.
+    pub(super) fn end_load_replay(&self) {
+        // Refill = load actif SANS skip_replay : le journal a été
+        // rempli par le replay (capturé AVANT de lever les flags).
+        let refill =
+            self.load_active.load(Ordering::SeqCst) && !self.loading_replay.load(Ordering::SeqCst);
+        // Flush du texte rejoué tamponné PENDANT que la suppression
+        // broadcast est encore active : il est journalisé mais pas
+        // poussé — le client le récupère via la queue rechargée au
+        // marqueur (sinon ce dernier chunk Live arriverait juste
+        // avant le reload).
+        self.flush_text();
+        self.load_active.store(false, Ordering::SeqCst);
+        self.loading_replay.store(false, Ordering::SeqCst);
+        self.flush_meta_save();
+        self.caps.resume_persist();
+        if refill {
+            let n = self.replay_seen.load(Ordering::SeqCst);
+            self.emit(EventKind::HistoryReplayed { events: n });
+        }
+    }
+
+    /// Un update session/update de plus pendant le load : progression
+    /// visible côté utilisateur — sysline « … N events rejoués » toutes
+    /// les ~10 s. L'état « starting » seul ne dit rien pendant un
+    /// chargement de plusieurs minutes ; l'utilisateur doit voir que ça
+    /// avance (et pouvoir choisir d'abandonner le contexte natif,
+    /// #271).
+    pub(super) fn note_load_progress(&self) {
+        let n = self.replay_seen.fetch_add(1, Ordering::SeqCst) + 1;
+        let mut at = self.replay_report_at.lock().unwrap();
+        if at.elapsed() < std::time::Duration::from_secs(10) {
+            return;
+        }
+        *at = std::time::Instant::now();
+        drop(at);
+        // emit_live : pendant un replay « refill » le contenu est
+        // journal-only (#300) mais la progression, elle, reste visible.
+        self.emit_live(EventKind::sys(
+            "load_long",
+            serde_json::json!({ "n": n }),
+            format!("very long native session — loading context… {n} events replayed"),
+        ));
+    }
+
+    /// Abandon du contexte natif demandé (« resume --fresh », bouton
+    /// client) : le prochain spawn_agent repart en session/new quoi
+    /// qu'il arrive — y compris un spawn déjà en file derrière le
+    /// spawn_lock qui aurait capturé l'ancien native_session_id.
+    pub fn force_new_context(&self) {
+        self.force_new_context.store(true, Ordering::SeqCst);
     }
 
     /// Handshake ACP d'un process frais : `initialize`, puis
@@ -797,7 +1193,7 @@ impl Session {
             .await
             .context("initialize")?;
         info!(
-            "[{}] handshake: initialize ok en {} ms",
+            "[{}] handshake: initialize ok in {} ms",
             meta.id,
             t0.elapsed().as_millis()
         );
@@ -809,38 +1205,72 @@ impl Session {
 
         if let (Some(native), true) = (resume_native_id, supports_load) {
             self.loading_replay.store(skip_replay, Ordering::SeqCst);
+            // Load en vol : progression comptée + meta saves différées
+            // (end_load_replay les solde — une seule écriture finale).
+            self.load_active.store(true, Ordering::SeqCst);
+            self.replay_seen.store(0, Ordering::SeqCst);
+            self.caps.pause_persist();
+            *self.replay_report_at.lock().unwrap() = std::time::Instant::now();
             info!("[{}] handshake: session/load…", meta.id);
+            // Progression visible : un load long ne doit pas laisser le
+            // chat figé sur « starting » pendant des minutes (#269) —
+            // le compteur d'updates rejoués (#271) précise l'avancement.
+            // emit_live : elle doit passer même en replay « refill »
+            // (le contenu, lui, est journal-only — #300).
+            self.emit_live(EventKind::sys(
+                "load_resume",
+                serde_json::json!({}),
+                "resuming the native session — loading context…",
+            ));
             let t0 = std::time::Instant::now();
             let r = self
-                .acp_request_bounded(
+                .acp_request_active(
                     "session/load",
                     acp::session_load_params(&native, &meta.cwd, mcp_servers.clone(), acp_meta),
-                    HANDSHAKE_SESSION_TIMEOUT,
+                    HANDSHAKE_SESSION_IDLE,
+                    HANDSHAKE_SESSION_MAX,
                 )
                 .await;
-            self.loading_replay.store(false, Ordering::SeqCst);
+            self.end_load_replay();
             match r {
                 Ok(v) => {
+                    // replay_seen = updates session/update reçues pendant
+                    // le load ; last_seq = taille du journal local —
+                    // le couple documente la corrélation coût/taille
+                    // pour le diagnostic session/load (#507).
                     info!(
-                        "[{}] handshake: session/load ok en {} ms",
+                        "[{}] handshake: session/load ok in {} ms ({} updates rejouées, journal {} events)",
                         meta.id,
-                        t0.elapsed().as_millis()
+                        t0.elapsed().as_millis(),
+                        self.replay_seen.load(Ordering::SeqCst),
+                        self.journal.last_seq()
                     );
                     Ok((v, supports_load, false))
                 }
                 Err(e) => {
+                    // Backend mort pendant le load (#518) : la notice
+                    // agent_process_exited a posé agent_dead — replier
+                    // sur session/new perdrait le contexte natif et le
+                    // backend « frais » recréé dans le même adaptateur
+                    // zombie serait condamné par le garde-fou
+                    // post-handshake. Propager : le spawn échoue,
+                    // dead_respawn_req reste armée, le respawn borné
+                    // retente le load avec le même native_session_id.
+                    if self.agent_dead() {
+                        return Err(e).context("session/load (backend dead)");
+                    }
                     if load_err_keeps_native(&format!("{e:#}")) {
                         return Err(e).context("session/load");
                     }
                     warn!(
-                        "[{}] session/load impossible ({e:#}) — repli session/new",
+                        "[{}] session/load impossible ({e:#}) — falling back to session/new",
                         meta.id
                     );
-                    self.emit(EventKind::System {
-                        text: format!(
-                            "session native perdue ({e}) — agent relancé sur un contexte neuf"
-                        ),
-                    });
+                    self.emit(EventKind::sys(
+                        "native_lost_fresh",
+                        serde_json::json!({ "err": format!("{e}") }),
+                        format!("native session lost ({e}) — agent relaunched on a fresh context"),
+                    ));
                     info!("[{}] handshake: session/new (repli)…", meta.id);
                     let t0 = std::time::Instant::now();
                     let v = self
@@ -850,9 +1280,9 @@ impl Session {
                             HANDSHAKE_SESSION_TIMEOUT,
                         )
                         .await
-                        .context("session/new (repli après session/load)")?;
+                        .context("session/new (fallback after session/load)")?;
                     info!(
-                        "[{}] handshake: session/new ok en {} ms",
+                        "[{}] handshake: session/new ok in {} ms",
                         meta.id,
                         t0.elapsed().as_millis()
                     );
@@ -871,7 +1301,7 @@ impl Session {
                 .await
                 .context("session/new")?;
             info!(
-                "[{}] handshake: session/new ok en {} ms",
+                "[{}] handshake: session/new ok in {} ms",
                 meta.id,
                 t0.elapsed().as_millis()
             );
@@ -879,7 +1309,7 @@ impl Session {
         }
         .map(|(v, sl, fb)| {
             info!(
-                "[{}] handshake terminé en {} ms",
+                "[{}] handshake done in {} ms",
                 meta.id,
                 t_all.elapsed().as_millis()
             );
@@ -965,7 +1395,7 @@ impl Session {
             .is_ok()
         {
             info!(
-                "[{}] process de handshake raté tué (gen {gen})",
+                "[{}] failed handshake process killed (gen {gen})",
                 self.meta_snapshot().id
             );
             return;
@@ -975,16 +1405,59 @@ impl Session {
         self.take_error_hold();
         self.set_state("dead");
         info!("[{}] agent process exited", self.meta_snapshot().id);
-        self.emit(EventKind::System {
-            text: "agent process exited".into(),
-        });
+        // Crash non sollicité (kill() non passé par ici — kill_for_respawn
+        // et consorts sont filtrés par la génération plus haut) :
+        // laisser une trace last_error — « dead » seul ne dit pas si
+        // l'adaptateur est mort de lui-même (OOM, panic, auth qui
+        // suicide le process) ou tué volontairement.
+        if !self.expected_exit.swap(false, Ordering::SeqCst) {
+            let count = {
+                let m = self.meta.lock().unwrap();
+                match &m.last_error {
+                    Some(le) if le.kind == "other" => le.count + 1,
+                    _ => 1,
+                }
+            };
+            self.set_last_error("other", "agent process exited", count, None);
+        }
+        self.emit(EventKind::sys(
+            "agent_exited",
+            serde_json::json!({}),
+            "agent process exited",
+        ));
     }
 
     pub(super) fn write_line(&self, v: &Value) -> Result<()> {
+        self.write_line_raw(serde_json::to_string(v)?, None, None)
+    }
+
+    /// write_line + rappel « remise effective » et accusé d'écriture
+    /// transportés jusqu'à la writer task : le rappel n'est invoqué
+    /// qu'après l'écriture réelle sur stdin, jamais si l'empilement
+    /// ou l'écriture échoue ; l'accusé se résout (ou est droppé) dans
+    /// tous les cas pour que la continuation steer puisse trancher
+    /// `delivered` sans course (#498).
+    fn write_line_raw(
+        &self,
+        line: String,
+        on_written: Option<Box<dyn FnOnce() + Send>>,
+        settled: Option<oneshot::Sender<()>>,
+    ) -> Result<()> {
         let guard = self.stdin_tx.lock().unwrap();
         match guard.as_ref() {
             Some(tx) => {
-                tx.send(serde_json::to_string(v)?)?;
+                // SendError<StdinLine> n'est pas Sync (le rappel
+                // FnOnce) — erreur convertie à la main.
+                if tx
+                    .send(StdinLine {
+                        line,
+                        on_written,
+                        settled,
+                    })
+                    .is_err()
+                {
+                    bail!("agent stdin closed");
+                }
                 Ok(())
             }
             None => bail!("agent not running"),
@@ -993,7 +1466,26 @@ impl Session {
 
     /// Envoie une requête JSON-RPC à l'agent et attend la réponse.
     pub async fn acp_request(&self, method: &str, params: Value) -> Result<Value> {
-        self.acp_request_inner(method, params, None).await
+        self.acp_request_inner(method, params, None, None).await
+    }
+
+    /// acp_request + rappel invoqué juste après l'écriture réussie de la
+    /// requête sur le stdin de l'agent — la « remise effective » pour
+    /// les steers (#498) : la bulle est journalisée et `steer_pending`
+    /// soldé en plein tour, sans attendre le verdict du RPC qui ne
+    /// revient qu'en fin de tour pour un steer accepté. `hook.settled`
+    /// est résolu après le rappel (ou droppé si la ligne ne part
+    /// jamais) — la continuation DOIT l'attendre avant de lire
+    /// `delivered`, sinon le verdict peut être interprété pendant que
+    /// le callback n'a pas encore armé le flag.
+    pub async fn acp_request_on_written(
+        &self,
+        method: &str,
+        params: Value,
+        hook: WriteHook,
+    ) -> Result<Value> {
+        self.acp_request_inner(method, params, None, Some(hook))
+            .await
     }
 
     /// acp_request bornée — réservée au handshake : `session/prompt`
@@ -1007,7 +1499,74 @@ impl Session {
         params: Value,
         timeout: std::time::Duration,
     ) -> Result<Value> {
-        self.acp_request_inner(method, params, Some(timeout)).await
+        self.acp_request_inner(method, params, Some(timeout), None)
+            .await
+    }
+
+    /// Requête ACP à attente GLISSANTE : le délai court (`idle`) est
+    /// recalé à chaque ligne reçue de l'agent (watch.last_event, alimenté
+    /// par note_agent_event), plafonné à `max` au total. Réservée au
+    /// session/load : une très longue session native rejoue son
+    /// historique en notifications continues — une borne fixe tuait le
+    /// spawn en pleine progression alors que le flux était vivant
+    /// (#269). Un agent réellement muet échoue toujours sur `idle`, un
+    /// load infini sur `max`.
+    async fn acp_request_active(
+        &self,
+        method: &str,
+        params: Value,
+        idle: std::time::Duration,
+        max: std::time::Duration,
+    ) -> Result<Value> {
+        let id = self.acp_next_id.fetch_add(1, Ordering::SeqCst);
+        let (tx, mut rx) = oneshot::channel();
+        self.acp_pending.lock().unwrap().insert(id, tx);
+        let msg = acp::request(id, method, params);
+        if let Err(e) = self.write_line(&msg) {
+            self.acp_pending.lock().unwrap().remove(&id);
+            return Err(e);
+        }
+        let start = std::time::Instant::now();
+        let res = loop {
+            let last = self.watch.lock().unwrap().last_event;
+            let slice = idle
+                .saturating_sub(last.elapsed())
+                .min(max.saturating_sub(start.elapsed()))
+                .min(std::time::Duration::from_secs(5));
+            if slice.is_zero() {
+                break Err(());
+            }
+            match tokio::time::timeout(slice, &mut rx).await {
+                Ok(r) => break Ok(r),
+                Err(_) => {
+                    if start.elapsed() >= max {
+                        break Err(());
+                    }
+                    if self.watch.lock().unwrap().last_event.elapsed() >= idle {
+                        break Err(());
+                    }
+                }
+            }
+        };
+        let res = match res {
+            Ok(r) => r,
+            Err(()) => {
+                self.acp_pending.lock().unwrap().remove(&id);
+                // « timeout » en tête : load_err_keeps_native classe le
+                // message comme empêchement TRANSITOIRE — le sid natif
+                // est conservé pour une tentative ultérieure.
+                bail!(
+                    "acp {method}: timeout — {} s without agent activity (max {} s)",
+                    idle.as_secs(),
+                    max.as_secs()
+                );
+            }
+        };
+        match res {
+            Ok(Ok(v)) => Ok(v),
+            Ok(Err(e)) => bail!("acp {method}: {e}"),
+            Err(_) => bail!("acp {method}: channel closed"),
+        }
     }
 
     async fn acp_request_inner(
@@ -1015,12 +1574,22 @@ impl Session {
         method: &str,
         params: Value,
         timeout: Option<std::time::Duration>,
+        hook: Option<WriteHook>,
     ) -> Result<Value> {
         let id = self.acp_next_id.fetch_add(1, Ordering::SeqCst);
         let (tx, rx) = oneshot::channel();
         self.acp_pending.lock().unwrap().insert(id, tx);
         let msg = acp::request(id, method, params);
-        if let Err(e) = self.write_line(&msg) {
+        // Le rappel on_written et l'accusé settled voyagent dans la
+        // ligne : invoqué qu'après l'écriture RÉELLE sur stdin par la
+        // writer task — la « remise effective » du steer (#498), pas
+        // le simple empilement dans le canal. Si l'envoi échoue, le
+        // hook est droppé avec la ligne → settled se résout en Err.
+        let (on_written, settled) = match hook {
+            Some(h) => (Some(h.on_written), Some(h.settled)),
+            None => (None, None),
+        };
+        if let Err(e) = self.write_line_raw(serde_json::to_string(&msg)?, on_written, settled) {
             self.acp_pending.lock().unwrap().remove(&id);
             return Err(e);
         }
@@ -1033,7 +1602,10 @@ impl Session {
                     // le message comme empêchement TRANSITOIRE — un
                     // session/load lent garde le sid natif (repli
                     // session/new = perte de contexte sinon).
-                    bail!("acp {method}: timeout — aucune réponse après {} s", t.as_secs());
+                    bail!(
+                        "acp {method}: timeout — no response after {} s",
+                        t.as_secs()
+                    );
                 }
             },
             None => rx.await,
@@ -1049,7 +1621,7 @@ impl Session {
     // Dispatch des lignes sortantes de l'agent
     // -----------------------------------------------------------------------
 
-    async fn handle_agent_line(self: &Arc<Self>, line: &str, gen: u64) {
+    pub(super) async fn handle_agent_line(self: &Arc<Self>, line: &str, gen: u64) {
         // Ligne d'un process remplacé (clear/rebind) : ses updates et
         // requêtes n'ont plus de sens — et ses réponses n'ont plus
         // d'attendant (acp_pending soldé au kill).
@@ -1060,16 +1632,40 @@ impl Session {
             Ok(v) => v,
             Err(_) => return,
         };
-        // Toute ligne valide = signe de vie pour le watchdog « tour
-        // silencieux » (watch.rs) — réponses, notifications et
+        let method = v.get("method").and_then(Value::as_str).unwrap_or("");
+        let has_id = v.get("id").is_some();
+        // Notices watchdog synthétiques de l'adaptateur (silence
+        // stdout avec prompt en vol) : émises PAR l'absence
+        // d'activité qu'elles dénonce — les compter comme signe de
+        // vie réarmerait last_event et l'escalade [watchdog]
+        // n'arriverait jamais à échéance (#501).
+        let synthetic_notice = !has_id
+            && method == "session/update"
+            && v.pointer("/params/update/watchdog")
+                .and_then(Value::as_bool)
+                == Some(true);
+        // Session déjà en erreur : l'erreur principale est visible et
+        // le « interrupt to recover » de la notice est sans objet —
+        // les notices « silent » répétées n'y sont que du bruit
+        // (waiters orphelins des vieux CLI sans corrélation uuid,
+        // #515). Arbitre assumé : un prompt encore légitimement en
+        // vol (steer non consommé) qui se figerait ne serait plus
+        // signalé — rare, et l'erreur reste de toute façon affichée.
+        if synthetic_notice && self.meta_snapshot().state == "error" {
+            return;
+        }
+        // Toute autre ligne valide = signe de vie pour le watchdog
+        // « tour silencieux » (watch.rs) — réponses, notifications et
         // requêtes agent→client comptent pareil.
-        self.note_agent_event();
+        if !synthetic_notice {
+            self.note_agent_event();
+        }
         // Réponse à une de nos requêtes ?
         if v.get("method").is_none() && v.get("id").is_some() {
             let id = v["id"].as_u64().unwrap_or(0);
             if let Some(tx) = self.acp_pending.lock().unwrap().remove(&id) {
                 let r = if let Some(err) = v.get("error") {
-                    Err(err.get("message").and_then(Value::as_str).unwrap_or("error").to_string())
+                    Err(acp::acp_error_string(err))
                 } else {
                     Ok(v.get("result").cloned().unwrap_or(Value::Null))
                 };
@@ -1077,8 +1673,6 @@ impl Session {
             }
             return;
         }
-        let method = v.get("method").and_then(Value::as_str).unwrap_or("");
-        let has_id = v.get("id").is_some();
         if !has_id {
             // Notification agent -> client
             if method == "session/update" {
@@ -1138,6 +1732,43 @@ impl Session {
             Some(u) => u,
             None => return,
         };
+        // Mort du backend signalée par l'adaptateur (claude CLI mort
+        // sous acp-claude — zombie, #518) : interceptée AVANT le
+        // filtre replay — une mort en vol de session/load reste un
+        // événement réel, pas du bruit d'historique.
+        if update.get("sessionUpdate").and_then(Value::as_str) == Some("agent_process_exited") {
+            let msg = update
+                .get("message")
+                .and_then(Value::as_str)
+                .unwrap_or("agent backend exited");
+            self.note_agent_dead(msg);
+            return;
+        }
+        if self.load_active.load(Ordering::SeqCst) {
+            self.note_load_progress();
+            // Rejeu ignoré (skip_replay) : seuls les updates à effet de
+            // bord méta (mode, config, usage, commandes) justifient le
+            // mapping complet — chunks, tool calls, plans et notices
+            // sont sautés AVANT map_update (extraction de texte, diffs,
+            // allocs) : sur ~85k updates rejoués le traitement ligne à
+            // ligne reste cheap et n'étrangle pas l'executor partagé
+            // (#271).
+            if self.loading_replay.load(Ordering::SeqCst) {
+                let su = update
+                    .get("sessionUpdate")
+                    .and_then(Value::as_str)
+                    .unwrap_or("");
+                if !matches!(
+                    su,
+                    "current_mode_update"
+                        | "config_option_update"
+                        | "usage_update"
+                        | "available_commands_update"
+                ) {
+                    return;
+                }
+            }
+        }
         match acp::map_update(update) {
             acp::Mapped::Chunk(kind, text) => {
                 if !self.loading_replay.load(Ordering::SeqCst) {
@@ -1153,6 +1784,7 @@ impl Session {
                 // et un `plan` rejoué dupliquerait un message entier).
                 let replaying = self.loading_replay.load(Ordering::SeqCst);
                 let mut compact_done = false;
+                let mut agent_compact_done = false;
                 let mut auto_compact: Option<(u64, u64)> = None;
                 match &kind {
                     EventKind::ModeChanged { mode } => {
@@ -1163,6 +1795,18 @@ impl Session {
                         m.mode = Some(mode.clone());
                         drop(m);
                         self.save_meta();
+                        // mode_changed est déjà journalisé par l'event
+                        // lui-même — pré-enregistrer la valeur pour que
+                        // la passe n'émette que l'écart des AUTRES clés
+                        // (#447 ; sinon chaque current_mode_update
+                        // produirait deux lignes « mode »).
+                        self.config_timeline
+                            .lock()
+                            .unwrap()
+                            .insert("mode".into(), mode.clone());
+                        if !replaying {
+                            self.note_config_timeline();
+                        }
                     }
                     EventKind::CommandsAvailable { commands } => {
                         {
@@ -1171,8 +1815,33 @@ impl Session {
                         self.save_meta();
                     }
                     EventKind::ConfigOptions { options } => {
-                        let agent = {
+                        let (agent, model_drift) = {
                             let mut m = self.meta.lock().unwrap();
+                            // Modèle rapporté différent de la dernière
+                            // annonce : bascule côté agent (re-résolution
+                            // au 1er tour, UI…) — les options
+                            // par-modèle ont pu retomber à leur défaut.
+                            // Même dualité id|category « model » que
+                            // is_model_config_id (codex/devin
+                            // n'annoncent le modèle que par catégorie).
+                            let is_model_opt =
+                                |o: &&proto::ConfigOption| o.id == "model" || o.category == "model";
+                            let prev_model = m
+                                .config_options
+                                .iter()
+                                .find(is_model_opt)
+                                .map(|o| o.current_value.clone());
+                            let new_model = options
+                                .iter()
+                                .find(is_model_opt)
+                                .map(|o| o.current_value.clone());
+                            let model_drift = prev_model.is_some()
+                                && new_model.is_some()
+                                && prev_model != new_model
+                                && (!m.desired_config.is_empty()
+                                    || m.pending_config
+                                        .keys()
+                                        .any(|k| k != "model" && k != "mode"));
                             m.config_options = options.clone();
                             // sync mode/model courants pour compat UI
                             for o in options {
@@ -1181,8 +1850,7 @@ impl Session {
                                     // Idem handshake : ne pas écraser
                                     // l'uid catalogue par la valeur
                                     // clampée rapportée par l'agent.
-                                    "model" if m.model_source.as_deref()
-                                        == Some("catalogue") => {}
+                                    "model" if m.model_source.as_deref() == Some("catalogue") => {}
                                     "model" => m.model = Some(o.current_value.clone()),
                                     _ => {}
                                 }
@@ -1191,25 +1859,59 @@ impl Session {
                             // aligner sur l'uid catalogue demandé.
                             if m.model_source.as_deref() == Some("catalogue") {
                                 if let Some(want) = m.model.clone() {
-                                    if let Some(o) = m
-                                        .config_options
-                                        .iter_mut()
-                                        .find(|o| o.id == "model")
+                                    if let Some(o) =
+                                        m.config_options.iter_mut().find(|o| o.id == "model")
                                     {
                                         o.current_value = want;
                                     }
                                 }
                             }
-                            m.agent.clone()
+                            (m.agent.clone(), model_drift)
                         };
                         self.config_gen.fetch_add(1, Ordering::SeqCst);
+                        // #471 — idem handshake : la liste live est un
+                        // compte-rendu agent pour expire_config_verify.
+                        *self.config_reported.lock().unwrap() = options.clone();
+                        self.config_reported_gen.fetch_add(1, Ordering::SeqCst);
+                        // #471 — annonce live : départage les valeurs
+                        // modèle demandées en attente de vérification
+                        // (même règle que le handshake ci-dessus).
+                        self.check_config_verify(options);
                         self.revive_rejected_config();
                         self.save_meta();
                         // Le cache profil suit le flux live — addition,
                         // pas remplacement (le probe reste la voie refresh).
                         self.caps.update_options(&agent, options);
+                        // Timeline config : l'annonce peut porter des
+                        // current_value différents (clamps, options
+                        // par-modèle) — seuls les écarts sont émis (#447).
+                        if !replaying {
+                            self.note_config_timeline();
+                        }
+                        // Bascule de modèle annoncée par l'agent : les
+                        // options par-modèle ont pu retomber à leur
+                        // défaut — desired_config est rejoué au prochain
+                        // point sûr (#496). Pendant le spawn le settle
+                        // couvre ; le flag reste armé pour le flush
+                        // post-spawn (agent.rs spawn_agent). Le replay
+                        // de load n'est pas une dérive : ses annonces
+                        // sont l'historique, pas un changement réel.
+                        if model_drift && !replaying {
+                            self.note_model_scoped_drift();
+                        }
                     }
-                    EventKind::UsageUpdate { used, size, .. } => {
+                    EventKind::UsageUpdate {
+                        used,
+                        size,
+                        cost,
+                        currency,
+                    } => {
+                        // Consommation cumulée (#520) — AVANT la dédup
+                        // jauge : un cost peut bouger à used/size
+                        // identiques. Le cost alimente aussi
+                        // usage_stats via le journal (inchangé).
+                        self.note_acp_consumption(cost.as_ref(), currency.as_deref(), replaying);
+                        self.maybe_probe_consumption(replaying);
                         let mut m = self.meta.lock().unwrap();
                         if m.context_used == Some(*used) && m.context_size == Some(*size) {
                             return; // déduplique (replay, heartbeat à l'identique)
@@ -1219,6 +1921,10 @@ impl Session {
                         m.context_size = Some(*size);
                         drop(m);
                         self.save_meta();
+                        // Fenêtre de mesure du garde anti-boucle compact :
+                        // le min de jauge depuis le dernier armement AUTO
+                        // jugera son efficacité au prochain franchissement.
+                        self.note_compact_used(*used);
                         // Fin de compact : l'occupation contexte est
                         // passée sous la valeur relevée au lancement.
                         if self
@@ -1231,6 +1937,14 @@ impl Session {
                         {
                             compact_done = true;
                         }
+                        // Filet compaction native (#525) : le terminal
+                        // ACP peut manquer (ancien adaptateur, frame
+                        // perdue) — une chute de jauge pendant une
+                        // compaction native est le signal de fin le
+                        // plus fiable (le contexte est réellement réduit).
+                        agent_compact_done = !replaying
+                            && self.agent_compacting.load(Ordering::SeqCst)
+                            && prev_used.is_some_and(|u| *used < u);
                         // Compact auto au seuil : déclenché au
                         // FRANCHISSEMENT (prev sous seuil → now au-dessus)
                         // — un usage qui reste haut après un compact
@@ -1242,11 +1956,16 @@ impl Session {
                         // « chaude » (le replay ne nourrit pas `was`).
                         if !replaying {
                             let pol = self.compact_policy();
-                            let over = pol.exceeds(*used, *size);
+                            // Franchissement = franchissement du SEUIL,
+                            // indépendamment de `enabled` : auto-compact
+                            // coupé, la traversée remonte quand même à
+                            // request_auto_compact qui signale la zone à
+                            // risque sans enrôler /compact (#423).
+                            let over = pol.over_threshold(*used, *size);
                             let seen = self.usage_seen.swap(true, Ordering::SeqCst);
                             let was = seen
                                 && prev_used.is_some_and(|u| {
-                                    pol.exceeds(u, prev_size.unwrap_or(*size))
+                                    pol.over_threshold(u, prev_size.unwrap_or(*size))
                                 });
                             if over && !was {
                                 auto_compact = Some((*used, *size));
@@ -1259,7 +1978,13 @@ impl Session {
                     self.emit(kind);
                 }
                 if compact_done {
-                    self.end_compact("contexte réduit", false);
+                    self.end_compact("context compacted", false);
+                }
+                // Filet compaction native (#525) : soldée aussi par la
+                // chute de jauge si le terminal ACP n'est jamais arrivé
+                // — une jauge qui tombe est une compaction réussie.
+                if agent_compact_done {
+                    self.note_agent_compact_end(true);
                 }
                 if let Some((u, s)) = auto_compact {
                     self.request_auto_compact(u, s);
@@ -1282,6 +2007,64 @@ impl Session {
                     );
                 }
             }
+            acp::Mapped::Compaction {
+                text,
+                cancelled,
+                failed,
+            } => {
+                // compaction_update terminal : le texte reste journalisé
+                // en System (contrat historique) ET la retenue compact est
+                // soldée tout de suite — signal de fin explicite de
+                // l'agent, sans attendre l'usage réduit ni le timeout
+                // (#412). Sans hold armé (compact initié par l'agent
+                // lui-même) end_compact est un no-op.
+                if !self.loading_replay.load(Ordering::SeqCst) {
+                    let outcome = if cancelled {
+                        "cancelled"
+                    } else if failed {
+                        "failed"
+                    } else {
+                        "done"
+                    };
+                    self.emit(EventKind::sys(
+                        "compact_agent",
+                        serde_json::json!({ "outcome": outcome }),
+                        text,
+                    ));
+                    let reason = if cancelled {
+                        "cancelled"
+                    } else if failed {
+                        "compaction failed"
+                    } else {
+                        "context compacted"
+                    };
+                    // Seule l'annulation explicite empêche la relance :
+                    // un échec laisse repartir « continue your task »
+                    // (comme le timeout) — le garde anti-boucle borne
+                    // les réessais si le compact ne réduit rien.
+                    self.end_compact(reason, cancelled);
+                    // Compaction native terminée : l'état « compacting »
+                    // posé par l'in_progress est rendu (#525). Succès
+                    // seul → purge des /compact auto en file (double
+                    // compaction) ; échec/annulation → filet daemon.
+                    self.note_agent_compact_end(!cancelled && !failed);
+                }
+            }
+            acp::Mapped::CompactionProgress => {
+                // Début d'une compaction initiée par l'agent (#525) :
+                // l'état « compacting » la rend visible là où seuls les
+                // terminaux étaient journalisés. Le replay de load est
+                // ignoré comme les autres updates d'historique.
+                if !self.loading_replay.load(Ordering::SeqCst) {
+                    self.note_agent_compact_start();
+                }
+            }
+            acp::Mapped::RateLimit(info) => {
+                // État provider, pas un message : stocké pour
+                // session_info + event dédupliqué aux changements
+                // significatifs (ratelimit.rs, #460).
+                self.note_rate_limit(info);
+            }
             acp::Mapped::Ignore => {}
         }
     }
@@ -1290,6 +2073,7 @@ impl Session {
     /// Met aussi à jour `tool_inflight` (statuts Pending/Running = en
     /// vol, Done/Failed = terminé) — le watchdog s'en sert pour
     /// distinguer un long outil de la normale d'un stall d'inférence.
+    #[allow(clippy::too_many_arguments)]
     pub(super) fn apply_tool_update(
         &self,
         call_id: String,
@@ -1308,7 +2092,7 @@ impl Session {
                     ti.remove(call_id.as_str());
                 }
                 _ => {
-                    ti.insert(call_id.clone());
+                    ti.insert(call_id.clone(), std::time::Instant::now());
                 }
             }
         }
@@ -1330,10 +2114,32 @@ impl Session {
                     Some(text.chars().take(EXCERPT).collect()),
                     Some(text.len() as u64),
                 ),
-                Err(_) => (None, Some(text.chars().take(EXCERPT).collect()), Some(text.len() as u64)),
+                Err(_) => (
+                    None,
+                    Some(text.chars().take(EXCERPT).collect()),
+                    Some(text.len() as u64),
+                ),
             }
         } else {
             (None, if text.is_empty() { None } else { Some(text) }, None)
+        };
+
+        // Même politique pour le diff : un Write/Edit d'un gros fichier
+        // produit un diff de plusieurs Mo — journalisé ET poussé tel quel,
+        // il monopolisait le fil NDJSON (head-of-line blocking de tous les
+        // RPC, #302). Au-delà de MAX_INLINE le diff part en blob
+        // `{call_id}.diff` et l'event ne garde qu'un extrait ; le complet
+        // reste récupérable via get_blob (pas de troncature sèche).
+        let (diff, diff_blob, diff_size) = match diff {
+            Some(d) if d.len() > MAX_INLINE => {
+                let excerpt: String = d.chars().take(EXCERPT).collect();
+                let size = d.len() as u64;
+                match journal::write_blob(&self.dir, &format!("{call_id}.diff"), d.as_bytes()) {
+                    Ok(rel) => (Some(excerpt), Some(rel), Some(size)),
+                    Err(_) => (Some(excerpt), None, Some(size)),
+                }
+            }
+            other => (other, None, None),
         };
 
         if is_new {
@@ -1343,7 +2149,12 @@ impl Session {
                 .unwrap()
                 .get(&call_id)
                 .cloned()
-                .unwrap_or_else(|| (title.unwrap_or_else(|| "tool call".into()), kind.unwrap_or_else(|| "other".into())));
+                .unwrap_or_else(|| {
+                    (
+                        title.unwrap_or_else(|| "tool call".into()),
+                        kind.unwrap_or_else(|| "other".into()),
+                    )
+                });
             self.emit(EventKind::ToolCall {
                 call_id,
                 title: t,
@@ -1353,6 +2164,8 @@ impl Session {
                 excerpt,
                 size,
                 diff,
+                diff_blob,
+                diff_size,
                 locations,
                 input,
             });
@@ -1364,11 +2177,16 @@ impl Session {
                 blob,
                 size,
                 diff,
+                diff_blob,
+                diff_size,
             });
         }
     }
 
     pub async fn kill(&self) {
+        // Mort annoncée : l'exit qui suit n'est pas un crash —
+        // on_agent_exit n'y posera pas de last_error.
+        self.expected_exit.store(true, Ordering::SeqCst);
         let c = { self.child.lock().unwrap().take() };
         if let Some(mut c) = c {
             let _ = c.kill().await;
@@ -1381,7 +2199,7 @@ impl Session {
     /// Les requêtes ACP en vol sont soldées en erreur, sinon leurs
     /// appelants resteraient suspendus indéfiniment.
     pub async fn kill_for_respawn(&self) {
-        debug!("[{}] kill pour respawn", self.meta_snapshot().id);
+        debug!("[{}] kill for respawn", self.meta_snapshot().id);
         // supplant_mark = génération invalidée : un spawn concurrent la
         // compare à sa génération de départ — > départ = kill/rebind
         // intervenu PENDANT son spawn (signal typé, indépendant des
@@ -1443,7 +2261,8 @@ impl Session {
     /// l'ancienne tâche le libère aussi — double relâchement croisé).
     pub async fn sleep(&self) {
         self.sleep_inner(
-            "session endormie — l'agent sera relancé au prochain message",
+            "session_asleep",
+            "session put to sleep — the agent will be relaunched on the next message",
         )
         .await;
     }
@@ -1452,15 +2271,19 @@ impl Session {
     /// (override → respawn dans la même opération) — le message
     /// « relancé au prochain message » de sleep() serait trompeur.
     pub async fn sleep_for_override(&self) {
-        self.sleep_inner("session suspendue — application du modèle catalogue…").await;
+        self.sleep_inner(
+            "session_asleep_override",
+            "session suspended — applying catalogue model…",
+        )
+        .await;
     }
 
-    async fn sleep_inner(&self, msg: &'static str) {
+    async fn sleep_inner(&self, code: &'static str, msg: &'static str) {
         self.set_state("asleep");
         self.take_compact_hold();
         self.kill_for_respawn().await;
         self.flush_text();
-        self.emit(EventKind::System { text: msg.into() });
+        self.emit(EventKind::sys(code, serde_json::json!({}), msg));
     }
 
     /// Sort de l'état "asleep" avant un spawn légitime (réveil auto ou
@@ -1475,8 +2298,119 @@ impl Session {
         false
     }
 
+    /// Process agent joignable ET backend vivant : stdin posé et pas
+    /// de mort interne signalée (agent_dead — l'adaptateur peut être
+    /// un zombie, #518). « Vivant » = un prompt écrit dessus a une
+    /// chance d'être traité.
     pub fn is_alive(&self) -> bool {
-        self.stdin_tx.lock().unwrap().is_some()
+        self.stdin_tx.lock().unwrap().is_some() && !self.agent_dead.load(Ordering::SeqCst)
+    }
+
+    /// Backend rapporté mort (notification `agent_process_exited`
+    /// ou échec « process not running »/« process exited ») —
+    /// l'adaptateur peut être un zombie : distinct de la mort du
+    /// process adaptateur lui-même (state « dead »).
+    pub fn agent_dead(&self) -> bool {
+        self.agent_dead.load(Ordering::SeqCst)
+    }
+
+    /// Surface la mort du backend agent (#518) : l'adaptateur reste
+    /// vivant (process zombie) mais plus rien ne peut être livré —
+    /// sans ce signal la session restait en error-hold comme si
+    /// l'agent était vivant et le retry programmé tombait sur
+    /// « process not running » classé « other » terminal.
+    ///
+    /// - `agent_dead` → is_alive() faux : envois sur le chemin de
+    ///   réveil/respawn, plus de hold_error (l'agent ne peut pas
+    ///   échouer « à l'identique » — il n'existe plus).
+    /// - `dead_respawn_req` → la boucle watchdog exécute le même
+    ///   kill+session/load que le backstop #501 (contexte préservé,
+    ///   file conservée).
+    /// - last_error kind `dead` (réparable — jamais un « other »
+    ///   terminal) + sysline `agent_process_exited` : la mort
+    ///   devient visible dans le journal et pour l'orchestrateur.
+    ///
+    ///   Idempotent : seul le premier signal journalise la sysline ;
+    ///   `last_error`/`state` sont en revanche RÉAFFIRMÉS à chaque
+    ///   appel (la réponse d'erreur du prompt arrive après la notice
+    ///   et peut avoir effacé la trace entre-temps).
+    pub(super) fn note_agent_dead(&self, msg: &str) {
+        let first = !self.agent_dead.swap(true, Ordering::SeqCst);
+        self.dead_respawn_req.store(true, Ordering::SeqCst);
+        // Mort déjà arbitrée par la voie « agent process exited »
+        // (adaptateur mort → state dead, on_agent_exit porte le
+        // récit) : les flags suffisent — pas de double sysline ni
+        // de last_error « dead » par-dessus le crash constaté.
+        if self.meta_snapshot().state == "dead" {
+            return;
+        }
+        // last_error `dead` : posée au premier signal et RÉTABLIE à
+        // chaque appel tant que le backend reste mort. L'adaptateur
+        // émet la notice AVANT de solder les waiters (FIFO) : la
+        // réponse d'erreur du prompt arrive ensuite, son
+        // clear_last_error(produced) et le re-départ « idle » de
+        // prompt_rpc ne doivent pas faire perdre la trace ni
+        // l'éligibilité orchestrateur (#518 review). Pas de
+        // doublon : si le kind est déjà `dead`, on ne retouche ni
+        // compte ni message.
+        let has_dead_err = self
+            .meta
+            .lock()
+            .unwrap()
+            .last_error
+            .as_ref()
+            .is_some_and(|le| le.kind == "dead");
+        if !has_dead_err {
+            self.set_last_error("dead", msg, 1, None);
+        }
+        // « error » plutôt que « dead » : la session reste
+        // relançable (respawn watchdog ou envoi utilisateur),
+        // dead est réservé au kill volontaire.
+        let st = self.meta_snapshot().state;
+        if !matches!(st.as_str(), "asleep" | "starting") && !self.is_spawning() {
+            self.set_state("error");
+        }
+        if first {
+            self.emit(EventKind::sys(
+                "agent_process_exited",
+                serde_json::json!({ "msg": msg }),
+                format!("agent backend exited — respawn required ({msg})"),
+            ));
+            info!("[{}] agent backend dead: {msg}", self.meta_snapshot().id);
+        }
+    }
+
+    /// Échec d'un respawn DeadBackend alors que le backend est
+    /// toujours mort (#518) : NE PAS mark_dead — l'état « dead »
+    /// exclut la session de dead_respawn_warranted et de
+    /// l'orchestrateur, ce qui court-circuiterait la ladder bornée
+    /// (DEAD_RESPAWN_MAX) et agent_respawn_gave_up. On ré-affirme
+    /// last_error `dead` + état « error » et ré-arme
+    /// dead_respawn_req : le prochain tick watchdog retente.
+    /// No-op si le backend n'est plus mort (vrai mark_dead à la
+    /// charge de l'appelant).
+    pub fn note_dead_respawn_failed(&self) {
+        if !self.agent_dead.load(Ordering::SeqCst) {
+            return;
+        }
+        self.dead_respawn_req.store(true, Ordering::SeqCst);
+        let has_dead_err = self
+            .meta
+            .lock()
+            .unwrap()
+            .last_error
+            .as_ref()
+            .is_some_and(|le| le.kind == "dead");
+        if !has_dead_err {
+            self.set_last_error("dead", "agent backend exited — respawn failed", 1, None);
+        }
+        // « starting » possible si l'échec a frappé en plein
+        // handshake : dead_respawn_warranted l'exclut aussi —
+        // forcer « error » garde la session dans la ladder.
+        let st = self.meta_snapshot().state;
+        if !matches!(st.as_str(), "dead" | "asleep") {
+            self.set_state("error");
+        }
     }
 
     /// Génération courante des spawns — comparée avant/après une
@@ -1512,6 +2446,7 @@ impl Session {
             match m.state.as_str() {
                 "running" | "working" | "waiting_input" | "idle" | "starting" | "compacting" => {
                     m.state = "interrupted".into();
+                    m.state_since = Some(proto::now_unix());
                     true
                 }
                 "error" => {
@@ -1521,6 +2456,7 @@ impl Session {
                     // orch/acctl bloqueraient toute relance) alors que
                     // rien n'est réellement retenu.
                     m.state = "interrupted".into();
+                    m.state_since = Some(proto::now_unix());
                     m.last_error = None;
                     true
                 }
@@ -1555,441 +2491,16 @@ fn load_err_keeps_native(msg: &str) -> bool {
         "timeout",
         "timed out",
         "unavailable",
+        // Mort du backend en plein load (#518) : transitoire côté
+        // démon — le respawn borné retente le load sur un process
+        // frais ; replier sur session/new perdrait le contexte natif.
+        "process exited",
+        "process not running",
+        "agent exited",
     ]
     .iter()
     .any(|k| m.contains(k))
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::journal::Journal;
-    use crate::server::CompactSrc;
-    use proto::SessionMeta;
-    use serde_json::json;
-    use std::path::PathBuf;
-
-    fn test_compact_src() -> CompactSrc {
-        CompactSrc {
-            global: crate::server::CompactCfg::default(),
-            by_agent: Default::default(),
-        }
-    }
-
-    fn tmp_session(tag: &str, native_id: &str) -> (Arc<Session>, PathBuf) {
-        tmp_session_cfg(tag, native_id, None, None)
-    }
-
-    fn tmp_session_cfg(
-        tag: &str,
-        native_id: &str,
-        mode: Option<&str>,
-        model: Option<&str>,
-    ) -> (Arc<Session>, PathBuf) {
-        let dir =
-            std::env::temp_dir().join(format!("ac-spawn-test-{}-{}", std::process::id(), tag));
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).unwrap();
-        let meta = SessionMeta {
-            id: "s-test".into(),
-            agent: "test".into(),
-            title: "t".into(),
-            cwd: "/tmp".into(),
-            created_at: proto::now_iso(),
-            native_session_id: Some(native_id.to_string()),
-            mode: mode.map(String::from),
-            model: model.map(String::from),
-            model_source: None,
-            model_override_sid: None,
-            supports_load: None,
-            available_modes: vec![],
-            available_commands: vec![],
-            available_models: vec![],
-            advisor: None,
-            advisor_models: vec![],
-            config_options: vec![],
-            pending_config: Default::default(),
-            desired_config: Default::default(),
-            state: "interrupted".into(),
-            group: None,
-            spawned_by: None,
-            origin: None,
-            context_used: None,
-            context_size: None,
-            last_error: None,
-            wait: None,
-        };
-        std::fs::write(
-            dir.join("meta.json"),
-            serde_json::to_string_pretty(&meta).unwrap(),
-        )
-        .unwrap();
-        (
-            Session::open(dir.clone(), &test_compact_src(), CapsRegistry::in_memory()).unwrap(),
-            dir,
-        )
-    }
-
-    /// Faux agent ACP en python : initialize → loadSession annoncé ;
-    /// session/load sur « gone-native » → « Session not found », sinon
-    /// écho de l'id ; session/new → « new-native-1 » (ou l'échec du
-    /// mode `fail_new`)；session/prompt → end_turn, sauf « live-native »
-    /// dont la session a disparu en pleine vie (« Session not found »).
-    /// `fail_new` couvre le cas où le repli lui-même échoue (agent cassé).
-    fn fake_agent(dir: &PathBuf, fail_new: bool) -> PathBuf {
-        let script = dir.join("fake-agent.py");
-        let new_branch = if fail_new {
-            r#"err(mid, "session/new refused")"#
-        } else {
-            r#"ok(mid, {"sessionId": "new-native-1"})"#
-        };
-        std::fs::write(
-            &script,
-            format!(
-                r#"import sys, json
-
-def ok(mid, result):
-    print(json.dumps({{"jsonrpc": "2.0", "id": mid, "result": result}}), flush=True)
-
-def err(mid, message):
-    print(json.dumps({{"jsonrpc": "2.0", "id": mid,
-        "error": {{"code": -32000, "message": message}}}}), flush=True)
-
-for line in sys.stdin:
-    line = line.strip()
-    if not line:
-        continue
-    msg = json.loads(line)
-    mid = msg.get("id")
-    method = msg.get("method")
-    params = msg.get("params") or {{}}
-    if mid is None:
-        continue
-    if method == "initialize":
-        ok(mid, {{"protocolVersion": 1,
-                 "agentCapabilities": {{"loadSession": True}}}})
-    elif method == "session/load":
-        if params.get("sessionId") == "gone-native":
-            err(mid, "Session not found")
-        else:
-            ok(mid, {{"sessionId": params.get("sessionId")}})
-    elif method == "session/new":
-        {new_branch}
-    elif method == "session/prompt":
-        if params.get("sessionId") == "live-native":
-            err(mid, "Session not found")
-        else:
-            ok(mid, {{"stopReason": "end_turn"}})
-"#
-            ),
-        )
-        .unwrap();
-        script
-    }
-
-    /// Variante : chaque requête est loguée dans `req.log` (method +
-    /// params, une ligne JSON) et session/load rapporte le mode persisté
-    /// côté agent (« default ») — pas celui demandé — via configOptions,
-    /// comme le fait Devin au resume.
-    fn fake_agent_mode_report(dir: &PathBuf) -> PathBuf {
-        let script = dir.join("fake-agent-mode.py");
-        let log = dir.join("req.log");
-        std::fs::write(
-            &script,
-            format!(
-                r#"import sys, json
-
-LOG = {log:?}
-
-def ok(mid, result):
-    print(json.dumps({{"jsonrpc": "2.0", "id": mid, "result": result}}), flush=True)
-
-for line in sys.stdin:
-    line = line.strip()
-    if not line:
-        continue
-    msg = json.loads(line)
-    mid = msg.get("id")
-    method = msg.get("method")
-    params = msg.get("params") or {{}}
-    if mid is None:
-        continue
-    with open(LOG, "a") as f:
-        f.write(json.dumps({{"method": method, "params": params}}) + "\n")
-    if method == "initialize":
-        ok(mid, {{"protocolVersion": 1,
-                 "agentCapabilities": {{"loadSession": True}}}})
-    elif method == "session/load":
-        ok(mid, {{"sessionId": params.get("sessionId"),
-                 "configOptions": [
-                     {{"id": "mode", "currentValue": "default",
-                       "options": [{{"value": "default"}},
-                                   {{"value": "bypass"}}]}}]}})
-    elif method == "session/new":
-        ok(mid, {{"sessionId": "new-native-1"}})
-    elif method in ("session/set_config_option", "session/set_mode",
-                    "session/set_model"):
-        ok(mid, {{}})
-    elif method == "session/prompt":
-        ok(mid, {{"stopReason": "end_turn"}})
-"#,
-                log = log.display().to_string()
-            ),
-        )
-        .unwrap();
-        script
-    }
-
-    fn script_texts(dir: &PathBuf) -> Vec<String> {
-        let j = Journal::open(dir).unwrap();
-        j.read_page(dir, None, 200)
-            .unwrap()
-            .iter()
-            .filter_map(|e| match &e.kind {
-                EventKind::System { text } | EventKind::Error { message: text } => {
-                    Some(text.clone())
-                }
-                _ => None,
-            })
-            .collect()
-    }
-
-    /// Un python disponible ? Sans lui le faux agent ne peut pas
-    /// tourner — le test s'auto-skip plutôt que d'échouer sur un env.
-    fn python() -> Option<String> {
-        for c in ["python3", "python"] {
-            if std::process::Command::new(c)
-                .arg("--version")
-                .output()
-                .map(|o| o.status.success())
-                .unwrap_or(false)
-            {
-                return Some(c.to_string());
-            }
-        }
-        None
-    }
-
-    #[test]
-    fn load_err_classification() {
-        // Session verrouillée/transitoire → pas de repli.
-        for m in [
-            "acp session/load: already open in another process",
-            "resource is busy",
-            "timed out waiting for session lock",
-            "Session LOCKED by tui",
-        ] {
-            assert!(load_err_keeps_native(m), "{m}");
-        }
-        // Session définitivement perdue → repli session/new.
-        for m in [
-            "acp session/load: Session not found",
-            "No such session",
-            "unknown session id",
-            "internal error",
-            "EOF",
-        ] {
-            assert!(!load_err_keeps_native(m), "{m}");
-        }
-    }
-
-    /// Bug remonté : restart démon → session/load « Session not found »
-    /// → session coincée à vie. Le spawn doit dégrader en session/new
-    /// sur le même process : session utilisable, journal conservé,
-    /// ligne système explicative, native_session_id remplacé.
-    #[tokio::test]
-    async fn spawn_load_falls_back_to_new() {
-        let Some(py) = python() else {
-            eprintln!("python absent — test ignoré");
-            return;
-        };
-        let (s, dir) = tmp_session("fallback", "gone-native");
-        let agent = fake_agent(&dir, false);
-        let cmd = vec![py, agent.display().to_string()];
-        let ok = s
-            .spawn_agent(
-                &cmd,
-                &Default::default(),
-                Some("gone-native".into()),
-                true,
-                json!([]),
-                None,
-                SpawnHints::default(),
-            )
-            .await
-            .unwrap();
-        assert!(ok);
-        assert!(s.is_alive());
-        // L'id natif a été remplacé par celui de la session/new.
-        assert_eq!(
-            s.meta_snapshot().native_session_id.as_deref(),
-            Some("new-native-1")
-        );
-        let texts = script_texts(&dir);
-        assert!(
-            texts.iter().any(|t| t.contains("session native perdue")),
-            "sysline de repli absente: {texts:?}"
-        );
-        // La session reste utilisable : un prompt part, aucun
-        // « prompt failed » ne retombe (le faux agent répond end_turn).
-        s.send_prompt("ping", false, false).await.unwrap();
-        tokio::time::sleep(std::time::Duration::from_millis(400)).await;
-        let texts = script_texts(&dir);
-        assert!(
-            !texts.iter().any(|t| t.contains("prompt failed")),
-            "prompt en échec après repli: {texts:?}"
-        );
-        s.kill().await;
-        let _ = std::fs::remove_dir_all(&dir);
-    }
-
-    /// Bug remonté : sleep d'une session bypass → session/load rapporte
-    /// le mode persisté côté agent (« default ») qui écrasait meta.mode
-    /// sans rien re-pousser → l'agent restait en mode par défaut. Le
-    /// reconcile post-handshake doit envoyer session/set_config_option
-    /// « mode »=bypass et garder meta.mode sur la valeur demandée.
-    #[tokio::test]
-    async fn load_mode_mismatch_is_repushed() {
-        let Some(py) = python() else {
-            eprintln!("python absent — test ignoré");
-            return;
-        };
-        let (s, dir) = tmp_session_cfg("modefix", "native-mode", Some("bypass"), None);
-        let agent = fake_agent_mode_report(&dir);
-        let cmd = vec![py, agent.display().to_string()];
-        let ok = s
-            .spawn_agent(
-                &cmd,
-                &Default::default(),
-                Some("native-mode".into()),
-                true,
-                json!([]),
-                None,
-                SpawnHints::default(),
-            )
-            .await
-            .unwrap();
-        assert!(ok && s.is_alive());
-        // meta.mode reste sur la valeur demandée — pas le « default »
-        // rapporté (sinon spawn_args/env repartent faux au prochain
-        // réveil).
-        assert_eq!(s.meta_snapshot().mode.as_deref(), Some("bypass"));
-        // Le mode a été re-poussé vers l'agent : set_config_option ou
-        // set_mode avec « bypass » doit apparaître dans req.log.
-        let log = std::fs::read_to_string(dir.join("req.log")).unwrap();
-        assert!(
-            log.contains("\"session/set_config_option\"") && log.contains("\"bypass\"")
-                || log.contains("\"session/set_mode\"") && log.contains("\"bypass\""),
-            "mode non re-poussé: {log}"
-        );
-        s.kill().await;
-        let _ = std::fs::remove_dir_all(&dir);
-    }
-
-    /// session/load échoue ET session/new aussi → spawn en échec, mais
-    /// le process ne doit pas rester zombie : is_alive faux (sinon
-    /// « already » au resume et « working » au send, tous deux en
-    /// échec « Session not found » — l'état mensonger remonté).
-    #[tokio::test]
-    async fn failed_handshake_leaves_no_zombie() {
-        let Some(py) = python() else {
-            eprintln!("python absent — test ignoré");
-            return;
-        };
-        let (s, dir) = tmp_session("zombie", "gone-native");
-        let agent = fake_agent(&dir, true);
-        let cmd = vec![py, agent.display().to_string()];
-        let r = s
-            .spawn_agent(
-                &cmd,
-                &Default::default(),
-                Some("gone-native".into()),
-                true,
-                json!([]),
-                None,
-                SpawnHints::default(),
-            )
-            .await;
-        assert!(r.is_err());
-        // Pas de process survivant → resume/send pourront retenter.
-        assert!(!s.is_alive());
-        // Laisser le reader digérer l'exit : l'exit du process tué par
-        // le handshake ne doit produire ni « agent process exited » ni
-        // dead — l'état appartient à l'appelant (ici : interrupted).
-        tokio::time::sleep(std::time::Duration::from_millis(400)).await;
-        assert_eq!(s.meta_snapshot().state, "interrupted");
-        let texts = script_texts(&dir);
-        assert!(
-            !texts.iter().any(|t| t.contains("agent process exited")),
-            "exit non supprimé: {texts:?}"
-        );
-        let _ = std::fs::remove_dir_all(&dir);
-    }
-
-    /// Liaison morte en pleine vie : l'agent était bound (« live-native »
-    /// chargé au spawn) puis session/prompt répond « Session not found »
-    /// — le process ne peut plus rien servir pour cette session. Le
-    /// tuer rend is_alive faux → resume/« already » débloqués ; l'exit
-    /// normal (dead + « agent process exited ») s'applique : honnête.
-    #[tokio::test]
-    async fn lost_binding_kills_process() {
-        let Some(py) = python() else {
-            eprintln!("python absent — test ignoré");
-            return;
-        };
-        let (s, dir) = tmp_session("binding", "live-native");
-        let agent = fake_agent(&dir, false);
-        let cmd = vec![py, agent.display().to_string()];
-        let ok = s
-            .spawn_agent(
-                &cmd,
-                &Default::default(),
-                Some("live-native".into()),
-                true,
-                json!([]),
-                None,
-                SpawnHints::default(),
-            )
-            .await
-            .unwrap();
-        assert!(ok && s.is_alive());
-        s.send_prompt("ping", false, false).await.unwrap();
-        tokio::time::sleep(std::time::Duration::from_millis(500)).await;
-        assert!(!s.is_alive());
-        assert_eq!(s.meta_snapshot().state, "dead");
-        let texts = script_texts(&dir);
-        assert!(
-            texts.iter().any(|t| t.contains("prompt failed")),
-            "échec du prompt non journalisé: {texts:?}"
-        );
-        let _ = std::fs::remove_dir_all(&dir);
-    }
-
-    #[test]
-    fn binding_lost_classification() {
-        use crate::session::prompt::session_binding_lost;
-        for m in [
-            "acp session/prompt: Session not found",
-            "acp session/load: unknown session",
-            "no such session abc",
-            "la session est introuvable",
-            "acp session/prompt: session does not exist",
-            "Session not found",
-        ] {
-            assert!(session_binding_lost(m), "{m}");
-        }
-        // Erreurs non-liaison — y compris wrappées sous le préfixe
-        // « acp session/prompt: » (qui contient « session » : il ne doit
-        // pas activer la classification à lui seul).
-        for m in [
-            "file not found",
-            "acp session/prompt: file not found",
-            "acp session/prompt: unknown tool",
-            "acp session/prompt: model does not exist",
-            "acp session/prompt: tool call failed",
-            "network error",
-        ] {
-            assert!(!session_binding_lost(m), "{m}");
-        }
-    }
-}
+mod tests;
