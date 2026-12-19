@@ -10,6 +10,7 @@ import { esc } from "../core/escape";
 import { themeRgb } from "../core/chrome";
 import { getLang, t } from "../i18n";
 import { monotoneTangents } from "./chart-math";
+import { usageDayLabel, usageDayLabelFull } from "./chart-dates";
 
 /** Jour de la série calendaire (zéros synthétisés par l'appelant). */
 export interface UsageChartDay {
@@ -122,32 +123,34 @@ function nearestIndex(g: Geom, cssX: number): number {
 }
 
 function dateLabel(date: string, withYear: boolean): string {
-  const d = new Date(`${date}T00:00:00Z`);
-  return d.toLocaleDateString(getLang(), {
-    day: "numeric",
-    month: "short",
-    ...(withYear ? { year: "numeric" as const } : {}),
-  });
+  return usageDayLabel(date, getLang(), withYear);
 }
 
 function dateLabelFull(date: string): string {
-  return new Date(`${date}T00:00:00Z`).toLocaleDateString(getLang(), {
-    weekday: "short",
-    day: "numeric",
-    month: "short",
-    year: "numeric",
-  });
+  return usageDayLabelFull(date, getLang());
 }
 
-/** Indices de ticks X : ~1 tick / 42 px, jamais collés, dernier jour
- *  ajouté seulement s'il reste de la place. */
-function xTickIdx(g: Geom): number[] {
-  const maxTicks = Math.max(2, Math.floor(g.iw / 42));
-  const step = Math.max(1, Math.ceil(g.n / maxTicks));
+/** Indices de ticks X : cadence régulière calée sur la largeur RÉELLE
+ *  du plus long libellé (mesurée au ctx — « 19 déc. 2026 » ne tient pas
+ *  dans 42 px). Le dernier jour n'est ajouté que si l'écart en pixels
+ *  entre son centre et le tick précédent le permet vraiment. */
+function xTickIdx(
+  g: Geom,
+  ctx: CanvasRenderingContext2D,
+  withYear: boolean,
+): number[] {
+  let maxW = 0;
+  for (const d of g.days) {
+    maxW = Math.max(maxW, ctx.measureText(dateLabel(d.date, withYear)).width);
+  }
+  const minGap = Math.ceil(maxW) + 8;
+  const step = Math.max(1, Math.ceil(minGap / g.slot));
   const out: number[] = [];
   for (let i = 0; i < g.n; i += step) out.push(i);
   const last = out[out.length - 1];
-  if (g.n - 1 - last >= step / 2) out.push(g.n - 1);
+  if (g.n - 1 > last && (g.n - 1 - last) * g.slot >= minGap) {
+    out.push(g.n - 1);
+  }
   return out;
 }
 
@@ -252,7 +255,7 @@ export function drawUsageChart(
   ctx.textAlign = "center";
   ctx.strokeStyle = dim;
   ctx.globalAlpha = 0.4;
-  for (const i of xTickIdx(g)) {
+  for (const i of xTickIdx(g, ctx, withYear)) {
     const x = xCenter(g, i);
     ctx.beginPath();
     ctx.moveTo(x, g.baseline);
