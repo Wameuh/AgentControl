@@ -76,6 +76,11 @@ export interface Att {
    *  réinitialiser sent/rel/abs (deux boucles concurrentes sur le même
    *  Att écriraient le même fichier à des offsets croisés). */
   running: boolean;
+  /** Génération d'abandon : incrémentée à chaque abandon (✕, discard,
+   *  dropSession) et à chaque reprise — un retry() en attente la
+   *  compare après son sleep pour ne pas relancer une pièce que
+   *  l'utilisateur a abandonnée entre-temps. */
+  gen: number;
   /** Progression figée au clic ✕ pendant l'upload — le chip passe en
    *  « annulation… » sans que la barre continue d'avancer. */
   cancelPct?: number;
@@ -177,31 +182,41 @@ export class Attachments {
   discard(atts: Att[]) {
     for (const a of atts) {
       a.aborted = true;
+      a.gen++;
       if (a.status !== "up") this.removeRemote(a);
     }
     this.emit();
   }
 
-  /** Re-upload d'une pièce en échec (choix « réessayer » de l'outbox) :
-   *  compteurs remis à zéro, pipeline relancé — rel/abs sont re-négociés
-   *  (l'éventuel fichier partiel avait été supprimé à l'échec). Si la
-   *  boucle précédente n'est pas encore sortie (tranche RPC en vol au
-   *  moment de l'abort), on attend sa fin : elle partage sent/rel/abs,
-   *  deux boucles concurrentes corrompraient le fichier ou
-   *  s'effaceraient mutuellement le delete_path. */
-  async retry(a: Att) {
+  /** Re-upload d'une pièce en échec (choix « réessayer » de l'outbox).
+   *  Retourne true si la reprise a réellement démarré. Si la boucle
+   *  précédente n'est pas encore sortie (tranche RPC en vol au moment
+   *  de l'abort), on attend sa fin : elle partage sent/rel/abs, deux
+   *  boucles concurrentes corrompraient le fichier ou s'effaceraient
+   *  mutuellement le delete_path. La génération est capturée à l'entrée
+   *  et revérifiée après l'attente : un abandon (discard/dropSession/✕)
+   *  ou une autre reprise pendant l'attente invalide ce retry — sinon
+   *  il recréerait un upload orphelin pour une pièce déjà jetée. */
+  async retry(a: Att): Promise<boolean> {
+    const gen = a.gen;
     while (a.running) await new Promise((r) => setTimeout(r, 50));
-    // Après l'attente, un autre retry a pu déjà repartir la pièce —
-    // ne pas lancer une seconde boucle par-dessus (fichier orphelin).
-    if (a.status === "ok" || (a.status === "up" && !a.aborted)) return;
+    if (
+      a.gen !== gen ||
+      a.status === "ok" ||
+      (a.status === "up" && !a.aborted)
+    ) {
+      return false;
+    }
     a.sent = 0;
     a.status = "up";
     a.rel = "";
     a.abs = "";
     a.aborted = false;
     a.cancelPct = undefined;
+    a.gen++;
     this.emit();
-    await this.runUpload(a);
+    void this.runUpload(a);
+    return true;
   }
 
   /** La session affichée a changé : ses chips sont garés sous son id
@@ -381,6 +396,7 @@ export class Attachments {
     const kill = (items: Att[]) => {
       for (const a of items) {
         a.aborted = true;
+        a.gen++;
         if (a.status !== "up") this.removeRemote(a);
       }
     };
@@ -563,6 +579,7 @@ export class Attachments {
       sent: 0,
       aborted: false,
       running: false,
+      gen: 0,
       el: document.createElement("div"),
     };
     this.items.push(a);
@@ -709,6 +726,7 @@ export class Attachments {
    *  fichier déjà posé est supprimé — rien d'orphelin dans .ac-uploads). */
   private removeChip(a: Att) {
     a.aborted = true;
+    a.gen++;
     if (a.status === "up") {
       // Feedback immédiat : l'abort n'agit qu'à la fin de la tranche
       // en vol — sans repère visuel le clic ✕ semble inerte et

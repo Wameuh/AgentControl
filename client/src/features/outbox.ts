@@ -40,6 +40,11 @@ interface OutboxEntry {
   blocked: boolean;
   /** Le toast de choix a déjà été montré une fois. */
   choiceShown: boolean;
+  /** « Réessayer » choisi : les attach.retry attendent la fin des
+   *  boucles d'abandon — l'entrée RESTE bloquée (le event terminal de
+   *  l'ancienne boucle la re-marquerait sinon) jusqu'au démarrage réel
+   *  des reprises. */
+  retrying: boolean;
   /** Envoi RPC en cours — le retrait est refusé (trop tard). */
   sending: boolean;
 }
@@ -109,6 +114,7 @@ export class Outbox {
       atts,
       blocked: false,
       choiceShown: false,
+      retrying: false,
       sending: false,
     };
     const list = this.entries.get(sid) ?? [];
@@ -138,8 +144,16 @@ export class Outbox {
     return Math.round((sent / total) * 100);
   }
 
+  /** Vrai si l'entrée attend un choix utilisateur — pas pendant une
+   *  reprise déjà lancée (l'upload repart, l'état redeviendra éligible
+   *  au flush ou re-bloqué si la pièce rechute). */
+  private awaitingChoice(e: OutboxEntry): boolean {
+    return e.blocked && !e.retrying;
+  }
+
   /** Libellé d'état court d'une entrée (puce de la bande). */
   private state(e: OutboxEntry): string {
+    if (e.retrying) return t("outbox_uploading");
     if (e.blocked) return t("outbox_err_short");
     if (e.sending) return t("outbox_sending");
     if (e.atts.some((a) => a.status === "up")) return `${this.pct(e)} %`;
@@ -148,6 +162,7 @@ export class Outbox {
 
   /** Libellé détaillé d'une entrée (panneau d'inspection). */
   private detail(e: OutboxEntry): string {
+    if (e.retrying) return t("outbox_uploading");
     if (e.blocked) {
       const bad = e.atts
         .filter((a) => a.status === "err" || a.aborted)
@@ -169,11 +184,12 @@ export class Outbox {
   }
 
   private chip(e: OutboxEntry): HTMLElement {
+    const bad = this.awaitingChoice(e);
     const d = document.createElement("div");
     // q-sum : même affordance cliquable que les puces file (curseur,
     // survol, focus clavier) — le chip porte son propre onclick.
-    d.className = "q-item q-outbox q-sum" + (e.blocked ? " q-blocked" : "");
-    d.title = e.blocked ? t("outbox_failed") : t("outbox_wait");
+    d.className = "q-item q-outbox q-sum" + (bad ? " q-blocked" : "");
+    d.title = bad ? t("outbox_failed") : t("outbox_wait");
     d.setAttribute("role", "button");
     d.tabIndex = 0;
     const open = () => this.deps.showQueuePanel();
@@ -185,8 +201,8 @@ export class Outbox {
       }
     };
     const ic = document.createElement("span");
-    ic.className = "q-steer-ic" + (e.blocked ? " q-blocked-ic" : "");
-    ic.innerHTML = icon(e.blocked ? "warn" : "up");
+    ic.className = "q-steer-ic" + (bad ? " q-blocked-ic" : "");
+    ic.innerHTML = icon(bad ? "warn" : "up");
     const sp = document.createElement("span");
     sp.className = "q-txt";
     sp.textContent = e.text || e.atts.map((a) => a.name).join(", ") || "…";
@@ -211,11 +227,12 @@ export class Outbox {
   }
 
   private row(e: OutboxEntry): HTMLElement {
+    const bad = this.awaitingChoice(e);
     const row = document.createElement("div");
-    row.className = "qp-item qp-outbox" + (e.blocked ? " qp-blocked" : "");
+    row.className = "qp-item qp-outbox" + (bad ? " qp-blocked" : "");
     const idx = document.createElement("span");
     idx.className = "qp-idx";
-    idx.innerHTML = icon(e.blocked ? "warn" : "up");
+    idx.innerHTML = icon(bad ? "warn" : "up");
     row.appendChild(idx);
     const body = document.createElement("span");
     body.className = "qp-ob-body";
@@ -229,7 +246,7 @@ export class Outbox {
     row.appendChild(body);
     const acts = document.createElement("span");
     acts.className = "qp-acts";
-    if (e.blocked) {
+    if (bad) {
       const ch = document.createElement("button");
       ch.type = "button";
       ch.innerHTML = icon("more");
@@ -391,16 +408,40 @@ export class Outbox {
     if (dead.length) this.deps.attach.discard(dead);
   }
 
-  /** Choix « réessayer » : les pièces en échec sont relancées —
-   *  l'entrée redevient éligible au flush dès que tout est ok. */
+  /** Choix « réessayer » : les pièces en échec sont relancées — mais
+   *  SANS débloquer l'entrée tout de suite. attach.retry attend la fin
+   *  des boucles d'abandon ; le event terminal de l'ancienne boucle
+   *  (aborted encore vrai) re-marquerait blocked si on l'avait levé —
+   *  on reste bloqué (retrying) jusqu'au démarrage réel des reprises,
+   *  puis l'entrée redevient éligible au flush. Si l'entrée a été
+   *  retirée entre-temps, les retries sont invalidés par génération
+   *  côté Attachments et rien ne repart. */
   private retry(e: OutboxEntry) {
-    if (e.sending) return;
-    e.blocked = false;
+    if (e.sending || e.retrying) return;
+    e.retrying = true;
     e.choiceShown = false;
-    for (const a of e.atts) {
-      if (a.status === "err" || a.aborted) void this.deps.attach.retry(a);
+    const bad = e.atts.filter((a) => a.status === "err" || a.aborted);
+    if (!bad.length) {
+      e.blocked = false;
+      e.retrying = false;
+      this.deps.syncChrome();
+      void this.pump();
+      return;
     }
-    void this.pump();
+    void Promise.all(bad.map((a) => this.deps.attach.retry(a))).then(
+      (started) => {
+        e.retrying = false;
+        // Entrée retirée entre-temps (brouillon/suppression/session) :
+        // les retries invalidés n'ont rien relancé — ne rien débloquer.
+        if (!this.entries.get(e.sid)?.includes(e)) return;
+        if (started.some(Boolean)) {
+          e.blocked = false;
+          e.choiceShown = false;
+        }
+        this.deps.syncChrome();
+        void this.pump();
+      },
+    );
   }
 
   /** Choix « envoyer sans les pièces en échec » : les mortes sont
