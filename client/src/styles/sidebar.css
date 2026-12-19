@@ -591,6 +591,11 @@ button:disabled { opacity: .5; cursor: default; }
 /* Wrapper du canvas : positionnement du tooltip crosshair
    (.bl-m-tip absolu, ajouté par bindChartHover). */
 .bl-m-chart { position: relative; }
+/* pan-y : le scroll vertical de la sidebar reste possible, les
+   mouvements horizontaux arrivent en pointermove (drag tactile =
+   balayage du graphe) au lieu d'être volés par le scroll → pas de
+   pointercancel intempestif. */
+.bl-m-chart canvas { touch-action: pan-y; }
 #bl-mcanvas { cursor: crosshair; }
 .bl-m-tip {
   position: absolute; z-index: 6; pointer-events: none;

@@ -533,6 +533,10 @@ export class BacklogView {
       this.orchErr;
     if (sig === this.lastSig) return;
     this.lastSig = sig;
+    // Le canvas est reconstruit avec le DOM — un hoverX périmé
+    // dessinerait un crosshair fantôme en attendant le prochain
+    // pointermove.
+    this.metricsHoverX = null;
 
     const badge = $("sv-bcount");
     if (st.kind === "ok") {

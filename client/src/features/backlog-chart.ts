@@ -9,6 +9,7 @@
 // ---------------------------------------------------------------------------
 
 import { esc } from "../core/dom";
+import { q } from "../core/escape";
 import { themeRgb } from "../core/chrome";
 import { icon } from "../ui/icons";
 import { getLang, t, type Key } from "../i18n";
@@ -367,7 +368,7 @@ export function legendChipsHtml(hidden: ReadonlySet<SeriesKey>): string {
     (d) =>
       `<span class="bl-m-chip${hidden.has(d.key) ? " off" : ""}" ` +
       `data-series="${d.key}" role="button" tabindex="0" ` +
-      `title="${esc(t("bl_m_series"))}">` +
+      `title="${q(esc(t("bl_m_series")))}">` +
       `<i class="bl-m-dot" style="background:var(${d.cssVar})"></i>` +
       `${esc(t(d.labelKey))}</span>`,
   ).join("");
@@ -405,10 +406,27 @@ export function bindChartHover(
     tipEl.hidden = true;
     onHover(null);
   };
+  // Tap tactile : le pointeur disparaît juste après pointerup
+  // (pointerleave immédiat, spec Pointer Events) — le tooltip est
+  // épinglé (`sticky`) jusqu'au prochain appui hors graphe ou à un
+  // timeout court, sinon il ne ferait que flasher.
+  let sticky = false;
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  const clearTimer = () => {
+    if (timer !== undefined) {
+      clearTimeout(timer);
+      timer = undefined;
+    }
+  };
+  const dismiss = () => {
+    sticky = false;
+    clearTimer();
+    hide();
+  };
   const move = (e: PointerEvent) => {
     const g = geom();
     if (!g) {
-      hide();
+      dismiss();
       return;
     }
     const rect = canvas.getBoundingClientRect();
@@ -416,17 +434,38 @@ export function bindChartHover(
     const idx = nearestIndex(g, x);
     showTip(g, getHidden(), tipEl, wrap, idx);
     onHover(x);
+    if (e.pointerType === "touch") {
+      sticky = true;
+      clearTimer();
+      timer = setTimeout(dismiss, 4000);
+    } else {
+      sticky = false;
+      clearTimer();
+    }
+  };
+  // leave/cancel : souris → toujours masquer ; tactile → masquer
+  // seulement si rien n'est épinglé (le tap laisse sticky=true,
+  // un pointercancel de scroll ne doit pas effacer la lecture).
+  const leave = (e: PointerEvent) => {
+    if (e.pointerType === "touch" && sticky) return;
+    dismiss();
+  };
+  // Appui en dehors du graphe → referme l'infobulle épinglée.
+  const docDown = (e: PointerEvent) => {
+    if (sticky && !wrap.contains(e.target as Node | null)) dismiss();
   };
   canvas.addEventListener("pointermove", move);
-  // Tap tactile : pointerdown = même traitement qu'un survol souris.
   canvas.addEventListener("pointerdown", move);
-  canvas.addEventListener("pointerleave", hide);
-  canvas.addEventListener("pointercancel", hide);
+  canvas.addEventListener("pointerleave", leave);
+  canvas.addEventListener("pointercancel", leave);
+  document.addEventListener("pointerdown", docDown);
   return () => {
     canvas.removeEventListener("pointermove", move);
     canvas.removeEventListener("pointerdown", move);
-    canvas.removeEventListener("pointerleave", hide);
-    canvas.removeEventListener("pointercancel", hide);
+    canvas.removeEventListener("pointerleave", leave);
+    canvas.removeEventListener("pointercancel", leave);
+    document.removeEventListener("pointerdown", docDown);
+    clearTimer();
   };
 }
 
@@ -505,7 +544,7 @@ export class MetricsOverlay {
       `<div class="bl-m-overlay-card">` +
       `<div class="bl-m-overlay-head">` +
       `<span class="bl-m-overlay-title"></span>` +
-      `<button type="button" class="bl-m-overlay-x" title="${esc(t("close"))}">${icon("close")}</button>` +
+      `<button type="button" class="bl-m-overlay-x" title="${q(esc(t("close")))}">${icon("close")}</button>` +
       `</div>` +
       `<div class="bl-m-chart bl-m-chart-lg"><canvas></canvas></div>` +
       `<div class="bl-m-legend"></div>` +
