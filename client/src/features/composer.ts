@@ -11,7 +11,7 @@ import { call, callBg, isConnLost } from "../core/rpc";
 import { app } from "../core/state";
 import { isAndroid } from "../core/chrome";
 import { engineCaps, debugNoFs } from "../core/engine";
-import type { CmdInfo, SendMode } from "../core/types";
+import type { CmdInfo, SendMode, SessionMeta } from "../core/types";
 import { t } from "../i18n";
 import { cmdDesc, cmdHint, cmdName, modelLabel, noteAppliedModel } from "./modelbar";
 import { sendPref } from "./settings";
@@ -1440,7 +1440,13 @@ export class Composer {
       this.attach.failed() ||
       this.outbox.has(sid)
     ) {
-      this.outbox.enqueue(sid, app.current.conn, txt, mode);
+      this.outbox.enqueue(
+        sid,
+        app.current.conn,
+        txt,
+        mode,
+        app.current.native_session_id,
+      );
       this.syncQueueChrome();
       return;
     }
@@ -1762,6 +1768,21 @@ export class Composer {
    *  leurs pièces revendiquées. Le brouillon, lui, survit au clear. */
   purgeOutbox(id: string) {
     this.outbox.dropSession(id);
+    this.syncQueueChrome();
+  }
+
+  /** Réconciliation liste↔outbox : les events session_* ne sont
+   *  reçus que pour la session affichée — une session supprimée (ou
+   *  disparue d'un snapshot) pendant qu'une autre est affichée
+   *  laisserait ses entrées invisibles et leurs uploads aveugles.
+   *  Appelée à chaque liste rafraîchie ; liste vide = snapshot pas
+   *  encore chargé, on ne tranche pas. */
+  reconcileSessions(list: SessionMeta[]) {
+    if (!list.length) return;
+    const known = new Set(list.map((s) => s.id));
+    for (const sid of this.outbox.sids()) {
+      if (!known.has(sid)) this.outbox.dropSession(sid);
+    }
     this.syncQueueChrome();
   }
 

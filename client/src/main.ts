@@ -346,6 +346,11 @@ sidebar.onOpenView = () => {
   search.close();
   files.closeOverlay();
 };
+// Ménage composer hors subscription live : suppression locale d'une
+// session de fond (l'event ne revient pas) et réconciliation de
+// l'outbox à chaque liste de sessions rafraîchie.
+sidebar.onSessionDeleted = (id) => composer.dropSession(id);
+sidebar.onSessionsListed = (list) => composer.reconcileSessions(list);
 composer.bind(chat);
 composer.refresh = () => sidebar.refresh();
 // Hint « modèle absent » du bouton mic → ouvre les settings directement

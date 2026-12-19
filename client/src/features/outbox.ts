@@ -45,6 +45,10 @@ interface OutboxEntry {
    *  l'ancienne boucle la re-marquerait sinon) jusqu'au démarrage réel
    *  des reprises. */
   retrying: boolean;
+  /** sid natif de l'agent à l'envoi — /clear, /new, rebind le
+   *  renouvellent (session/new) : un flush après reset enverrait le
+   *  prompt de l'ancien contexte dans le neuf. Revérifié avant envoi. */
+  nativeSid?: string;
   /** Envoi RPC en cours — le retrait est refusé (trop tard). */
   sending: boolean;
 }
@@ -86,6 +90,12 @@ export class Outbox {
     return this.count(sid) > 0;
   }
 
+  /** Sessions ayant au moins une entrée — pour la réconciliation
+   *  avec la liste des sessions connue du client. */
+  sids(): string[] {
+    return [...this.entries.keys()];
+  }
+
   /** Aperçu du 1er message en attente (puce résumé mobile/panneau
    *  ouvert) — texte tapé, sinon les noms des pièces jointes. */
   preview(sid: string | null | undefined): string | undefined {
@@ -98,7 +108,13 @@ export class Outbox {
    *  la progression vit dans la zone de file). Une file outbox non
    *  vide suffit à différer les envois suivants : FIFO, jamais de
    *  réordonnancement. */
-  enqueue(sid: string, conn: string | undefined, txt: string, mode: SendMode) {
+  enqueue(
+    sid: string,
+    conn: string | undefined,
+    txt: string,
+    mode: SendMode,
+    nativeSid?: string,
+  ) {
     // Toutes les chips sont revendiquées, y compris celles déjà en
     // échec : les filtrer les perdrait silencieusement (le message
     // partirait sans la pièce, sans choix utilisateur). Une pièce err
@@ -115,6 +131,7 @@ export class Outbox {
       blocked: false,
       choiceShown: false,
       retrying: false,
+      nativeSid,
       sending: false,
     };
     const list = this.entries.get(sid) ?? [];
@@ -284,19 +301,25 @@ export class Outbox {
     // serait du churn pur (panneau ouvert, édition inline).
     if (!this.entries.size) return;
     for (const list of this.entries.values()) {
-      for (const e of list) {
-        if (e.blocked || e.sending) continue;
-        if (e.atts.some((a) => a.status === "err" || a.aborted)) {
-          e.blocked = true;
-          if (!e.choiceShown) {
-            e.choiceShown = true;
-            notify("warn", t("outbox_failed"));
-          }
-        }
-      }
+      for (const e of list) this.markBlocked(e);
     }
     this.deps.syncChrome();
     void this.pump();
+  }
+
+  /** Marque une entrée bloquée + notifie une fois — appelé par
+   *  onAttachChange (events uploads) et par la fin d'un retry pour
+   *  rattraper un échec survenu pendant l'attente des boucles
+   *  d'abandon (son event terminal est passé pendant que blocked
+   *  masquait encore le marquage). */
+  private markBlocked(e: OutboxEntry) {
+    if (e.blocked || e.sending || e.retrying) return;
+    if (!e.atts.some((a) => a.status === "err" || a.aborted)) return;
+    e.blocked = true;
+    if (!e.choiceShown) {
+      e.choiceShown = true;
+      notify("warn", t("outbox_failed"));
+    }
   }
 
   /** Flush : chaque session dans l'ordre d'envoi, tête de file
@@ -332,6 +355,26 @@ export class Outbox {
   private async flush(e: OutboxEntry) {
     const list = this.entries.get(e.sid);
     if (!list || list[0] !== e) return;
+    // Génération de contexte : /clear, /new, rebind (session/new côté
+    // démon) remettent native_session_id à None puis à un nouvel id —
+    // un prompt de l'ancien cycle ne doit pas partir dans le neuf,
+    // même si l'event session_cleared n'a pas été reçu (session en
+    // arrière-plan, hors subscription live). Même sort que la purge :
+    // ni brouillon ni envoi, pièces revendiquées détruites. Info
+    // illisible → on tente quand même : le send échouera proprement
+    // si la session est vraiment morte.
+    if (e.nativeSid) {
+      const info = await call<{ meta?: { native_session_id?: string } }>(
+        "session_info",
+        { session: e.sid, conn: e.conn ?? "" },
+      ).catch(() => null);
+      if (info?.meta && info.meta.native_session_id !== e.nativeSid) {
+        this.drop(e.sid, e);
+        this.deps.attach.discard(e.atts);
+        this.deps.refreshQueue();
+        return;
+      }
+    }
     e.sending = true;
     const files = e.atts
       .filter((a) => a.status === "ok" && a.abs)
@@ -428,20 +471,21 @@ export class Outbox {
       void this.pump();
       return;
     }
-    void Promise.all(bad.map((a) => this.deps.attach.retry(a))).then(
-      (started) => {
-        e.retrying = false;
-        // Entrée retirée entre-temps (brouillon/suppression/session) :
-        // les retries invalidés n'ont rien relancé — ne rien débloquer.
-        if (!this.entries.get(e.sid)?.includes(e)) return;
-        if (started.some(Boolean)) {
-          e.blocked = false;
-          e.choiceShown = false;
-        }
-        this.deps.syncChrome();
-        void this.pump();
-      },
-    );
+    void Promise.all(bad.map((a) => this.deps.attach.retry(a))).then(() => {
+      e.retrying = false;
+      // Entrée retirée entre-temps (brouillon/suppression/session) :
+      // les retries invalidés n'ont rien relancé — ne rien débloquer.
+      if (!this.entries.get(e.sid)?.includes(e)) return;
+      // Recalculer l'état réel : une reprise a pu échouer avant cette
+      // continuation — son event terminal est passé pendant que
+      // blocked/retrying masquaient le marquage. Sans ce passage
+      // l'entrée resterait « en file » sans jamais flush ni choix.
+      e.blocked = false;
+      e.choiceShown = false;
+      this.markBlocked(e);
+      this.deps.syncChrome();
+      void this.pump();
+    });
   }
 
   /** Choix « envoyer sans les pièces en échec » : les mortes sont
