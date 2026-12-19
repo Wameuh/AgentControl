@@ -50,7 +50,7 @@ type Status = "up" | "ok" | "err";
  *  de session) — distingue l'annulation d'un vrai échec RPC. */
 const ABORT = Symbol("att-abort");
 
-interface Att {
+export interface Att {
   /** Nom affiché (sanitizé : basename + caractères sûrs). */
   name: string;
   size: number;
@@ -90,14 +90,21 @@ export class Attachments {
    *  continuent : chaque Att épingle sid+conn, la boucle n'a pas besoin
    *  de l'affichage pour finir. */
   private parked = new Map<string, Att[]>();
+  /** Notifié à chaque mutation (progression, statut, chips) — le
+   *  composer s'en sert pour la zone outbox (progression + flush). */
+  onChange: (() => void) | null = null;
   /** Compteur dragenter/dragleave — évite le clignotement en traversant
    *  les enfants de #chat. */
   private dragDepth = 0;
 
+  private emit() {
+    this.onChange?.();
+  }
+
   // ---- API consommée par le composer ----
 
-  /** Uploads encore en vol — sendInput refuse tant que des chemins
-   *  manquent (sinon le message partirait sans ses pièces). */
+  /** Uploads encore en vol — sendInput dévie alors l'envoi vers
+   *  l'outbox (les chemins manquent encore pour le message). */
   pending(): boolean {
     return this.items.some((a) => a.status === "up");
   }
@@ -120,6 +127,62 @@ export class Attachments {
     } else {
       this.parked.delete(sid);
     }
+  }
+
+  // ---- Revendication par l'outbox du composer ----
+  // Un message accepté pendant l'upload « réclame » les chips de la
+  // session affichée : ils sortent de la barre (leur progression vit
+  // dans la zone de file) mais les Att continuent leur upload — chacun
+  // épingle sid+conn, la boucle n'a pas besoin de l'affichage.
+
+  /** Tous les chips de la session affichée, retirés de la barre et
+   *  remis à l'appelant. */
+  claim(): Att[] {
+    const out = this.items;
+    this.items = [];
+    this.render();
+    return out;
+  }
+
+  /** Pièces revendiquées rendues à leur session (annulation d'une
+   *  entrée outbox, envoi refusé) : le routing suit a.sid — affichée →
+   *  barre, sinon garée comme un chip de session non visible. */
+  release(atts: Att[]) {
+    for (const a of atts) {
+      if (a.sid === this.sid) {
+        this.items.push(a);
+      } else {
+        const list = this.parked.get(a.sid) ?? [];
+        list.push(a);
+        this.parked.set(a.sid, list);
+      }
+    }
+    this.render();
+  }
+
+  /** Pièces revendiquées à jeter (entrée supprimée, session morte,
+   *  envoi sans les pièces en échec) : upload en vol avorté, fichier
+   *  déjà posé effacé — rien d'orphelin dans .ac-uploads. */
+  discard(atts: Att[]) {
+    for (const a of atts) {
+      a.aborted = true;
+      if (a.status !== "up") this.removeRemote(a);
+    }
+    this.emit();
+  }
+
+  /** Re-upload d'une pièce en échec (choix « réessayer » de l'outbox) :
+   *  compteurs remis à zéro, pipeline relancé — rel/abs sont re-négociés
+   *  (l'éventuel fichier partiel avait été supprimé à l'échec). */
+  async retry(a: Att) {
+    a.sent = 0;
+    a.status = "up";
+    a.rel = "";
+    a.abs = "";
+    a.aborted = false;
+    a.cancelPct = undefined;
+    this.emit();
+    await this.runUpload(a);
   }
 
   /** La session affichée a changé : ses chips sont garés sous son id
@@ -312,6 +375,7 @@ export class Attachments {
       this.parked.delete(id);
       kill(items);
     }
+    this.emit();
   }
 
   /** Action-sheet du « + » sur Android : trois entrées, chacune délègue
@@ -483,6 +547,12 @@ export class Attachments {
     };
     this.items.push(a);
     this.render();
+    await this.runUpload(a);
+  }
+
+  /** Boucle d'upload d'une pièce — partagée par l'ajout (chip dans la
+   *  barre) et la reprise outbox (pièce revendiquée, hors barre). */
+  private async runUpload(a: Att) {
     const conn = a.conn;
     try {
       // ✕ cliqué pendant l'attente du chip : ne rien créer du tout.
@@ -555,6 +625,7 @@ export class Attachments {
           );
         }
         this.paintChip(a);
+        this.emit();
       }
       a.status = "ok";
     } catch (e) {
@@ -570,6 +641,7 @@ export class Attachments {
       this.removeRemote(a); // reliquat partiel : inutilisable par l'agent
     }
     this.paintChip(a);
+    this.emit();
   }
 
   /** Suppression distante best-effort (reliquat ou pièce retirée) — un
@@ -630,6 +702,7 @@ export class Attachments {
       this.paintChip(a);
     }
     bar.hidden = !this.items.length;
+    this.emit();
   }
 
   private paintChip(a: Att) {

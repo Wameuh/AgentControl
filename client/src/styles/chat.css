@@ -1493,6 +1493,28 @@ html.nocv #events > .ev {
 .qp-sendnow { display: inline-flex; align-items: center; gap: 3px; }
 .qp-sendnow .ic { width: 11px; height: 11px; display: block; }
 
+/* Outbox : messages acceptés pendant l'upload des pièces jointes —
+   pointillé comme les steers (état local, pas encore dans
+   prompt_queue) mais icône « up » et progression agrégée. */
+.q-item.q-outbox, .qp-item.qp-outbox { border-style: dashed; }
+.q-item.q-outbox .q-steer-ic, .qp-outbox .qp-idx { color: var(--accent-ink); }
+.q-item.q-outbox.q-blocked, .qp-item.qp-outbox.qp-blocked {
+  border-color: color-mix(in srgb, var(--err) 55%, transparent);
+}
+.q-item.q-outbox.q-blocked .q-steer-ic, .qp-outbox.qp-blocked .qp-idx { color: var(--err); }
+.q-ob-state {
+  flex: none; color: var(--dim); font-size: 10.5px;
+  font-variant-numeric: tabular-nums;
+}
+.qp-ob-body {
+  flex: 1; min-width: 0; display: flex; flex-direction: column; gap: 2px;
+}
+.qp-ob-meta { color: var(--dim); font-size: 10.5px; }
+.qp-outbox.qp-blocked .qp-ob-meta { color: var(--err); }
+/* .qp-txt est flex:1 en ligne — dans la colonne texte/méta de
+   l'outbox il ne doit pas absorber la hauteur. */
+.qp-ob-body .qp-txt { flex: none; }
+
 /* Panneau d'inspection de la file : messages complets + édition inline.
    Dans le flux comme #term-panel — flex-shrink:0 + cap de hauteur, la
    liste scrolle en interne. */

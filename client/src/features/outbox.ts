@@ -1,0 +1,422 @@
+// ---------------------------------------------------------------------------
+// Outbox du composer : messages acceptés pendant l'upload des pièces
+// jointes. Le texte et le mode sont figés à l'envoi, les pièces
+// revendiquées gardent leur upload en vol (progression agrégée visible
+// dans la zone de file) et le payload `[fichier joint: …]` n'est composé
+// qu'au flush — les chemins .ac-uploads ne sont connus qu'à la fin de
+// l'upload. FIFO strict par session (même scoping que les brouillons),
+// mode d'envoi conservé. Volatile : un reload perd l'outbox.
+// ---------------------------------------------------------------------------
+
+import { notify, showErr } from "../core/dom";
+import { icon } from "../ui/icons";
+import { nav } from "../ui/nav";
+import { call } from "../core/rpc";
+import { t } from "../i18n";
+import { tick } from "../mobile/haptics";
+import type { SendMode } from "../core/types";
+import type { Att, Attachments } from "./attachments";
+
+/** Bouton « Retirer » textuel des entrées de file/outbox — le ✕
+ *  icône-seul reste réservé à fermer. `tip` porte l'infobulle. */
+function queueDropBtn(tip: string): HTMLButtonElement {
+  const b = document.createElement("button");
+  b.type = "button";
+  b.className = "q-drop";
+  b.textContent = t("queue_drop");
+  b.title = tip;
+  return b;
+}
+
+/** Message accepté pendant l'upload : voir l'en-tête de fichier. */
+interface OutboxEntry {
+  sid: string;
+  conn: string | undefined;
+  text: string;
+  mode: SendMode;
+  atts: Att[];
+  /** Échec/annulation d'upload détecté — choix utilisateur en attente
+   *  (réessai / sans les pièces / brouillon / suppression). */
+  blocked: boolean;
+  /** Le toast de choix a déjà été montré une fois. */
+  choiceShown: boolean;
+  /** Envoi RPC en cours — le retrait est refusé (trop tard). */
+  sending: boolean;
+}
+
+/** Dépendances côté composer : champ de saisie, brouillons, file du
+ *  démon et rendu de la zone de file restent sa responsabilité. */
+export interface OutboxDeps {
+  attach: Attachments;
+  /** Vide le champ de saisie après acceptation de l'envoi. */
+  clearInput: () => void;
+  /** Le texte d'un envoi refusé/repris revient au brouillon de SA
+   *  session (champ si affichée, map sinon). */
+  restoreDraft: (sid: string, text: string) => void;
+  /** Relecture de la file du démon après un envoi flush raté. */
+  refreshQueue: () => void;
+  /** Ouvre le panneau d'inspection (chip cliquée). */
+  showQueuePanel: () => void;
+  /** Re-rend la zone de file (bande + panneau) — appelé à chaque
+   *  mutation visible : progression d'upload, flush, blocage. */
+  syncChrome: () => void;
+}
+
+export class Outbox {
+  /** Entrées par session — FIFO strict à l'intérieur de chaque file. */
+  private entries = new Map<string, OutboxEntry[]>();
+  /** Flush en cours — les events attach sont fréquents (une tranche
+   *  par ~300 ms), une seule pompe à la fois. */
+  private flushing = false;
+
+  constructor(private deps: OutboxDeps) {}
+
+  /** Nombre d'entrées outbox d'une session (0 si aucune). */
+  count(sid: string | null | undefined): number {
+    return (sid && this.entries.get(sid)?.length) || 0;
+  }
+
+  /** Vrai si la session a des envois en attente d'upload. */
+  has(sid: string | null | undefined): boolean {
+    return this.count(sid) > 0;
+  }
+
+  /** Aperçu du 1er message en attente (puce résumé mobile/panneau
+   *  ouvert) — texte tapé, sinon les noms des pièces jointes. */
+  preview(sid: string | null | undefined): string | undefined {
+    const e = this.list(sid)[0];
+    return e?.text || e?.atts.map((a) => a.name).join(", ") || undefined;
+  }
+
+  /** Envoi différé : le texte et le mode sont figés, les pièces
+   *  jointes affichées sont revendiquées (leurs uploads continuent —
+   *  la progression vit dans la zone de file). Une file outbox non
+   *  vide suffit à différer les envois suivants : FIFO, jamais de
+   *  réordonnancement. */
+  enqueue(sid: string, conn: string | undefined, txt: string, mode: SendMode) {
+    const atts = this.deps.attach.claim().filter((a) => a.status !== "err");
+    if (!txt && !atts.length) return;
+    const entry: OutboxEntry = {
+      sid,
+      conn,
+      text: txt,
+      mode,
+      atts,
+      blocked: false,
+      choiceShown: false,
+      sending: false,
+    };
+    const list = this.entries.get(sid) ?? [];
+    list.push(entry);
+    this.entries.set(sid, list);
+    this.deps.clearInput();
+    void this.pump();
+  }
+
+  /** Session supprimée : ses entrées partent avec elle — uploads en
+   *  vol avortés, fichiers posés effacés. */
+  dropSession(sid: string) {
+    const list = this.entries.get(sid);
+    if (!list) return;
+    this.entries.delete(sid);
+    for (const e of list) this.deps.attach.discard(e.atts);
+  }
+
+  /** Progression/statut d'une pièce revendiquée : agrégée sur les
+   *  pièces de l'entrée (les ok comptent complètes). */
+  private pct(e: OutboxEntry): number {
+    const total = e.atts.reduce((n, a) => n + (a.size || 0), 0);
+    if (!total) return 100;
+    const sent = e.atts.reduce((n, a) => n + Math.min(a.sent, a.size || 0), 0);
+    return Math.round((sent / total) * 100);
+  }
+
+  /** Libellé d'état court d'une entrée (puce de la bande). */
+  private state(e: OutboxEntry): string {
+    if (e.blocked) return t("outbox_err_short");
+    if (e.sending) return t("outbox_sending");
+    if (e.atts.some((a) => a.status === "up")) return `${this.pct(e)} %`;
+    return t("outbox_queued");
+  }
+
+  /** Libellé détaillé d'une entrée (panneau d'inspection). */
+  private detail(e: OutboxEntry): string {
+    if (e.blocked) {
+      const bad = e.atts
+        .filter((a) => a.status === "err" || a.aborted)
+        .map((a) => a.name);
+      return `${t("outbox_failed")} — ${bad.join(", ")}`;
+    }
+    if (e.sending) return t("outbox_sending");
+    if (e.atts.some((a) => a.status === "up")) {
+      return `${t("outbox_uploading")} ${this.pct(e)} %`;
+    }
+    return t("outbox_queued");
+  }
+
+  /** Puces d'une session pour la bande de file : texte + état
+   *  (progression agrégée / échec / envoi) — clic = panneau,
+   *  « Retirer » = retour au brouillon. */
+  chips(sid: string | null | undefined): HTMLElement[] {
+    return this.list(sid).map((e) => this.chip(e));
+  }
+
+  private chip(e: OutboxEntry): HTMLElement {
+    const d = document.createElement("div");
+    // q-sum : même affordance cliquable que les puces file (curseur,
+    // survol, focus clavier) — le chip porte son propre onclick.
+    d.className = "q-item q-outbox q-sum" + (e.blocked ? " q-blocked" : "");
+    d.title = e.blocked ? t("outbox_failed") : t("outbox_wait");
+    d.setAttribute("role", "button");
+    d.tabIndex = 0;
+    const open = () => this.deps.showQueuePanel();
+    d.onclick = open;
+    d.onkeydown = (ev) => {
+      if (ev.key === "Enter" || ev.key === " ") {
+        ev.preventDefault();
+        open();
+      }
+    };
+    const ic = document.createElement("span");
+    ic.className = "q-steer-ic" + (e.blocked ? " q-blocked-ic" : "");
+    ic.innerHTML = icon(e.blocked ? "warn" : "up");
+    const sp = document.createElement("span");
+    sp.className = "q-txt";
+    sp.textContent = e.text || e.atts.map((a) => a.name).join(", ") || "…";
+    const st = document.createElement("span");
+    st.className = "q-ob-state";
+    st.textContent = this.state(e);
+    d.append(ic, sp, st);
+    const x = queueDropBtn(t("outbox_retract"));
+    x.onclick = (ev) => {
+      ev.stopPropagation();
+      this.cancel(e);
+    };
+    d.appendChild(x);
+    return d;
+  }
+
+  /** Lignes d'une session pour le panneau d'inspection : texte intégral
+   *  + état détaillé ; bloquée → feuille de choix, sinon « Retirer » =
+   *  retour au brouillon. */
+  rows(sid: string | null | undefined): HTMLElement[] {
+    return this.list(sid).map((e) => this.row(e));
+  }
+
+  private row(e: OutboxEntry): HTMLElement {
+    const row = document.createElement("div");
+    row.className = "qp-item qp-outbox" + (e.blocked ? " qp-blocked" : "");
+    const idx = document.createElement("span");
+    idx.className = "qp-idx";
+    idx.innerHTML = icon(e.blocked ? "warn" : "up");
+    row.appendChild(idx);
+    const body = document.createElement("span");
+    body.className = "qp-ob-body";
+    const tx = document.createElement("span");
+    tx.className = "qp-txt";
+    tx.textContent = e.text || e.atts.map((a) => a.name).join(", ");
+    const meta = document.createElement("span");
+    meta.className = "qp-ob-meta";
+    meta.textContent = this.detail(e);
+    body.append(tx, meta);
+    row.appendChild(body);
+    const acts = document.createElement("span");
+    acts.className = "qp-acts";
+    if (e.blocked) {
+      const ch = document.createElement("button");
+      ch.type = "button";
+      ch.innerHTML = icon("more");
+      ch.title = t("outbox_choices");
+      ch.setAttribute("aria-label", t("outbox_choices"));
+      ch.onclick = () => this.showChoices(e);
+      acts.appendChild(ch);
+    }
+    const x = queueDropBtn(t("outbox_retract"));
+    x.onclick = () => this.cancel(e);
+    acts.appendChild(x);
+    for (const b of acts.querySelectorAll<HTMLButtonElement>("button")) {
+      b.onmousedown = (ev) => ev.preventDefault();
+    }
+    row.appendChild(acts);
+    return row;
+  }
+
+  private list(sid: string | null | undefined): OutboxEntry[] {
+    return (sid && this.entries.get(sid)) || [];
+  }
+
+  /** Upload d'une pièce revendiquée : échec ou annulation → entrée
+   *  bloquée (choix utilisateur, jamais de perte silencieuse) ; sinon
+   *  une tête prête est flushée. Appelé par l'attach.onChange du
+   *  composer à chaque mutation. */
+  onAttachChange() {
+    for (const list of this.entries.values()) {
+      for (const e of list) {
+        if (e.blocked || e.sending) continue;
+        if (e.atts.some((a) => a.status === "err" || a.aborted)) {
+          e.blocked = true;
+          if (!e.choiceShown) {
+            e.choiceShown = true;
+            notify("warn", t("outbox_failed"));
+          }
+        }
+      }
+    }
+    this.deps.syncChrome();
+    void this.pump();
+  }
+
+  /** Flush : chaque session dans l'ordre d'envoi, tête de file
+   *  seulement — une entrée qui attend ses uploads ne retarde pas les
+   *  autres sessions, mais une entrée prête ne double jamais une
+   *  précédente de SA session (FIFO strict). */
+  private async pump() {
+    if (this.flushing) return;
+    this.flushing = true;
+    try {
+      let progress = true;
+      while (progress) {
+        progress = false;
+        for (const list of this.entries.values()) {
+          const head = list[0];
+          if (!head || head.blocked || head.sending) continue;
+          if (!head.atts.every((a) => a.status === "ok" && a.abs && !a.aborted))
+            continue;
+          await this.flush(head);
+          progress = true;
+          break; // re-scan : la nouvelle tête peut être déjà prête
+        }
+      }
+    } finally {
+      this.flushing = false;
+      this.deps.syncChrome();
+    }
+  }
+
+  /** Envoie la tête d'outbox prête : le payload `[fichier joint:]` est
+   *  composé ICI — les chemins .ac-uploads ne sont connus qu'une fois
+   *  l'upload terminé. Succès ou échec, l'entrée sort de la file. */
+  private async flush(e: OutboxEntry) {
+    const list = this.entries.get(e.sid);
+    if (!list || list[0] !== e) return;
+    e.sending = true;
+    const files = e.atts
+      .filter((a) => a.status === "ok" && a.abs)
+      .map((a) => ({ name: a.name, path: a.abs }));
+    const atLines = files
+      .map((f) => `[fichier joint: ${f.name} → ${f.path}]`)
+      .join("\n");
+    const payload = e.text
+      ? atLines
+        ? `${e.text}\n\n${atLines}`
+        : e.text
+      : atLines;
+    try {
+      if (payload.trim()) {
+        await call("send", {
+          session: e.sid,
+          text: payload,
+          force: e.mode === "force",
+          steer: e.mode === "steer",
+          // La session peut être affichée nulle part — conn figée à
+          // l'envoi ("" = défaut, jamais la conn de la vue courante).
+          conn: e.conn ?? "",
+        });
+        tick("send");
+      }
+      this.drop(e.sid, e);
+    } catch (err) {
+      showErr(String(err));
+      // Envoi refusé : rien n'est parti — texte au brouillon de sa
+      // session, pièces ok/vivantes rendues aux chips.
+      this.drop(e.sid, e);
+      this.deps.restoreDraft(e.sid, e.text);
+      this.releaseAtts(e);
+      this.deps.refreshQueue();
+    } finally {
+      e.sending = false;
+    }
+  }
+
+  private drop(sid: string, e: OutboxEntry) {
+    const list = this.entries.get(sid);
+    if (!list) return;
+    const i = list.indexOf(e);
+    if (i >= 0) list.splice(i, 1);
+    if (!list.length) this.entries.delete(sid);
+  }
+
+  /** Retrait d'une entrée : le texte revient au brouillon de sa
+   *  session et les pièces encore vivantes aux chips — rien perdu. */
+  private cancel(e: OutboxEntry) {
+    if (e.sending) {
+      notify("info", t("outbox_sending"));
+      return;
+    }
+    this.drop(e.sid, e);
+    this.deps.restoreDraft(e.sid, e.text);
+    this.releaseAtts(e);
+    void this.pump();
+  }
+
+  /** Pièces d'une entrée abandonnée : ok et uploads vivants repassent
+   *  dans les chips (l'upload continue), les mortes sont jetées. */
+  private releaseAtts(e: OutboxEntry) {
+    const live: Att[] = [];
+    const dead: Att[] = [];
+    for (const a of e.atts) {
+      (a.status === "err" || a.aborted ? dead : live).push(a);
+    }
+    if (live.length) this.deps.attach.release(live);
+    if (dead.length) this.deps.attach.discard(dead);
+  }
+
+  /** Choix « réessayer » : les pièces en échec sont relancées —
+   *  l'entrée redevient éligible au flush dès que tout est ok. */
+  private retry(e: OutboxEntry) {
+    if (e.sending) return;
+    e.blocked = false;
+    e.choiceShown = false;
+    for (const a of e.atts) {
+      if (a.status === "err" || a.aborted) void this.deps.attach.retry(a);
+    }
+    void this.pump();
+  }
+
+  /** Choix « envoyer sans les pièces en échec » : les mortes sont
+   *  jetées, le message partira avec les pièces réussies. */
+  private dropFailed(e: OutboxEntry) {
+    if (e.sending) return;
+    const bad = e.atts.filter((a) => a.status === "err" || a.aborted);
+    if (bad.length) {
+      e.atts = e.atts.filter((a) => !bad.includes(a));
+      this.deps.attach.discard(bad);
+    }
+    e.blocked = false;
+    e.choiceShown = false;
+    void this.pump();
+  }
+
+  /** Choix « supprimer » : message et pièces abandonnés — les fichiers
+   *  déjà posés sont effacés, rien ne revient au brouillon. */
+  private delete(e: OutboxEntry) {
+    if (e.sending) return;
+    this.drop(e.sid, e);
+    this.deps.attach.discard(e.atts);
+    void this.pump();
+  }
+
+  /** Feuille de choix d'une entrée bloquée : le message ne peut pas
+   *  partir complet — chaque issue est explicite, rien de silencieux. */
+  private showChoices(e: OutboxEntry) {
+    nav.sheet(
+      [
+        { icon: "refresh", label: t("outbox_retry"), fn: () => this.retry(e) },
+        { icon: "file", label: t("outbox_without"), fn: () => this.dropFailed(e) },
+        { icon: "undo", label: t("outbox_draft"), fn: () => this.cancel(e) },
+        { icon: "trash", label: t("outbox_delete"), danger: true, fn: () => this.delete(e) },
+      ],
+      t("outbox_choices"),
+    );
+  }
+}
