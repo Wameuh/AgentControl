@@ -72,6 +72,10 @@ export interface Att {
   sent: number;
   /** Retrait demandé : la boucle d'upload s'arrête au prochain tour. */
   aborted: boolean;
+  /** Boucle d'upload en cours — retry() attend sa fin réelle avant de
+   *  réinitialiser sent/rel/abs (deux boucles concurrentes sur le même
+   *  Att écriraient le même fichier à des offsets croisés). */
+  running: boolean;
   /** Progression figée au clic ✕ pendant l'upload — le chip passe en
    *  « annulation… » sans que la barre continue d'avancer. */
   cancelPct?: number;
@@ -107,6 +111,13 @@ export class Attachments {
    *  l'outbox (les chemins manquent encore pour le message). */
   pending(): boolean {
     return this.items.some((a) => a.status === "up");
+  }
+
+  /** Une pièce affichée est en échec — sans upload en vol, pending()
+   *  ne la voit pas mais elle ne doit pas être perdue au send :
+   *  sendInput la dévie vers l'outbox (état bloqué + choix). */
+  failed(): boolean {
+    return this.items.some((a) => a.status === "err");
   }
 
   /** Pièces prêtes : {name, path absolu} pour le message à l'agent. */
@@ -173,8 +184,16 @@ export class Attachments {
 
   /** Re-upload d'une pièce en échec (choix « réessayer » de l'outbox) :
    *  compteurs remis à zéro, pipeline relancé — rel/abs sont re-négociés
-   *  (l'éventuel fichier partiel avait été supprimé à l'échec). */
+   *  (l'éventuel fichier partiel avait été supprimé à l'échec). Si la
+   *  boucle précédente n'est pas encore sortie (tranche RPC en vol au
+   *  moment de l'abort), on attend sa fin : elle partage sent/rel/abs,
+   *  deux boucles concurrentes corrompraient le fichier ou
+   *  s'effaceraient mutuellement le delete_path. */
   async retry(a: Att) {
+    while (a.running) await new Promise((r) => setTimeout(r, 50));
+    // Après l'attente, un autre retry a pu déjà repartir la pièce —
+    // ne pas lancer une seconde boucle par-dessus (fichier orphelin).
+    if (a.status === "ok" || (a.status === "up" && !a.aborted)) return;
     a.sent = 0;
     a.status = "up";
     a.rel = "";
@@ -543,6 +562,7 @@ export class Attachments {
       status: "up",
       sent: 0,
       aborted: false,
+      running: false,
       el: document.createElement("div"),
     };
     this.items.push(a);
@@ -554,6 +574,7 @@ export class Attachments {
    *  barre) et la reprise outbox (pièce revendiquée, hors barre). */
   private async runUpload(a: Att) {
     const conn = a.conn;
+    a.running = true;
     try {
       // ✕ cliqué pendant l'attente du chip : ne rien créer du tout.
       if (a.aborted) throw ABORT;
@@ -637,6 +658,7 @@ export class Attachments {
         // reliquat, pas de toast (action voulue).
         this.removeRemote(a);
         this.dropChip(a);
+        a.running = false;
         return;
       }
       a.status = "err";
@@ -645,6 +667,7 @@ export class Attachments {
     }
     this.paintChip(a);
     this.emit();
+    a.running = false;
   }
 
   /** Suppression distante best-effort (reliquat ou pièce retirée) — un

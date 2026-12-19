@@ -84,6 +84,7 @@ export const es: Record<Key, string> = {
   outbox_draft: "Volver al borrador",
   outbox_delete: "Eliminar el mensaje",
   outbox_retract: "Retirar — el texto vuelve al borrador",
+  outbox_empty: "Nada más que enviar — el mensaje se ha retirado",
   model_free_ph: "modelo…", model_free_title: "Nombre del modelo (Intro para aplicar)",
   effort_title: "Nivel de esfuerzo", thought_label: "Pensamiento", delete: "Eliminar", delete_confirm: "¿elim?",
   title_dblclick: "Doble clic para renombrar",

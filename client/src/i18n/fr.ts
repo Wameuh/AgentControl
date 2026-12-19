@@ -83,6 +83,7 @@ export const fr: Record<Key, string> = {
   outbox_draft: "Remettre en brouillon",
   outbox_delete: "Supprimer le message",
   outbox_retract: "Retirer — le texte revient au brouillon",
+  outbox_empty: "Plus rien à envoyer — le message a été retiré",
   model_free_ph: "modèle…", model_free_title: "Nom du modèle (Entrée pour appliquer)",
   effort_title: "Niveau d'effort", thought_label: "Réflexion", delete: "Supprimer", delete_confirm: "suppr ?",
   title_dblclick: "Double-clic pour renommer",

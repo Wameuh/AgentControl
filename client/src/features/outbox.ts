@@ -8,9 +8,9 @@
 // mode d'envoi conservé. Volatile : un reload perd l'outbox.
 // ---------------------------------------------------------------------------
 
-import { notify, showErr } from "../core/dom";
+import { $, notify, showErr } from "../core/dom";
 import { icon } from "../ui/icons";
-import { nav } from "../ui/nav";
+import { hideMenu, menuBtn, placeMenu } from "../ui/ctxmenu";
 import { call } from "../core/rpc";
 import { t } from "../i18n";
 import { tick } from "../mobile/haptics";
@@ -235,7 +235,12 @@ export class Outbox {
       ch.innerHTML = icon("more");
       ch.title = t("outbox_choices");
       ch.setAttribute("aria-label", t("outbox_choices"));
-      ch.onclick = () => this.showChoices(e);
+      // stopPropagation : le clic ⋮ remonterait à window où le handler
+      // de fermeture du menu (clic dehors) le refermerait aussitôt.
+      ch.onclick = (ev) => {
+        ev.stopPropagation();
+        this.showChoices(e, ch);
+      };
       acts.appendChild(ch);
     }
     const x = queueDropBtn(t("outbox_retract"));
@@ -257,6 +262,10 @@ export class Outbox {
    *  une tête prête est flushée. Appelé par l'attach.onChange du
    *  composer à chaque mutation. */
   onAttachChange() {
+    // Rien en outbox : la progression des chips vit dans leur propre
+    // barre — re-rendre la zone de file à chaque tranche (~300 ms)
+    // serait du churn pur (panneau ouvert, édition inline).
+    if (!this.entries.size) return;
     for (const list of this.entries.values()) {
       for (const e of list) {
         if (e.blocked || e.sending) continue;
@@ -403,6 +412,16 @@ export class Outbox {
       e.atts = e.atts.filter((a) => !bad.includes(a));
       this.deps.attach.discard(bad);
     }
+    // Rien à envoyer sans les pièces mortes (ni texte ni pièce ok) :
+    // le message ne peut pas partir vide — on le dit et on le retire.
+    if (
+      !e.text.trim() &&
+      !e.atts.some((a) => a.status === "ok" && a.abs)
+    ) {
+      notify("warn", t("outbox_empty"));
+      this.delete(e);
+      return;
+    }
     e.blocked = false;
     e.choiceShown = false;
     void this.pump();
@@ -418,16 +437,32 @@ export class Outbox {
   }
 
   /** Feuille de choix d'une entrée bloquée : le message ne peut pas
-   *  partir complet — chaque issue est explicite, rien de silencieux. */
-  private showChoices(e: OutboxEntry) {
-    nav.sheet(
-      [
-        { icon: "refresh", label: t("outbox_retry"), fn: () => this.retry(e) },
-        { icon: "file", label: t("outbox_without"), fn: () => this.dropFailed(e) },
-        { icon: "undo", label: t("outbox_draft"), fn: () => this.cancel(e) },
-        { icon: "trash", label: t("outbox_delete"), danger: true, fn: () => this.delete(e) },
-      ],
-      t("outbox_choices"),
-    );
+   *  partir complet — chaque issue est explicite, rien de silencieux.
+   *  Menu contextuel #obctx (même pattern que fichiers/sessions) :
+   *  popover ancré sur desktop, action-sheet en bas sous Android —
+   *  nav.sheet n'est stylée que pour Android. */
+  private showChoices(e: OutboxEntry, anchor: HTMLElement) {
+    const menu = $("obctx");
+    menu.innerHTML = "";
+    const head = document.createElement("div");
+    head.className = "fctx-path";
+    head.textContent = e.text || e.atts.map((a) => a.name).join(", ");
+    menu.appendChild(head);
+    const act = (fn: () => void) => () => {
+      hideMenu(menu, "obctx");
+      fn();
+    };
+    menuBtn(menu, t("outbox_retry"), "", act(() => this.retry(e)));
+    menuBtn(menu, t("outbox_without"), "", act(() => this.dropFailed(e)));
+    menuBtn(menu, t("outbox_draft"), "", act(() => this.cancel(e)));
+    menuBtn(menu, t("outbox_delete"), "danger", act(() => this.delete(e)));
+    const r = anchor.getBoundingClientRect();
+    placeMenu(menu, "obctx", r.left, r.bottom + 4);
+  }
+
+  /** Referme le menu de choix (clic dehors / Échap — câblé par le
+   *  composer à l'init, même pattern que hideFileCtx/hideSessCtx). */
+  hideChoices() {
+    hideMenu($("obctx"), "obctx");
   }
 }

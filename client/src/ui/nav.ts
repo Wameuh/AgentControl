@@ -163,11 +163,12 @@ export class OverlayNav {
     if (id === "session") {
       // Rien à fermer : homeSync() a déjà fait revenir l'accueil — la
       // conversation reste montée en mémoire pour une réouverture.
-    } else if (id === "sheet" || id === "fctx" || id === "sctx" || id === "evctx") {
+    } else if (id === "sheet" || id === "fctx" || id === "sctx" || id === "evctx" || id === "obctx") {
       this.omenu.hidden = true;
       $("fctx").hidden = true;
       $("sctx").hidden = true;
       $("evctx").hidden = true;
+      $("obctx").hidden = true;
       this.scrimOff("sheet");
     } else if (id === "fileview") {
       $("file-viewer").classList.remove("open");

@@ -84,6 +84,7 @@ export const de: Record<Key, string> = {
   outbox_draft: "Zurück zum Entwurf",
   outbox_delete: "Nachricht löschen",
   outbox_retract: "Zurückziehen — der Text kehrt in den Entwurf zurück",
+  outbox_empty: "Nichts mehr zu senden — die Nachricht wurde entfernt",
   model_free_ph: "Modell…", model_free_title: "Modellname (Eingabe zum Übernehmen)",
   effort_title: "Effort-Stufe", thought_label: "Denken", delete: "Löschen", delete_confirm: "löschen?",
   title_dblclick: "Doppelklick zum Umbenennen",

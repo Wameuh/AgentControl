@@ -1429,11 +1429,17 @@ export class Composer {
       return;
     }
     const sid = app.current.id;
-    // Pièces jointes en upload OU outbox non vide pour cette session :
-    // l'envoi est accepté en outbox — il ne partira réellement qu'une
-    // fois les pièces de toutes les entrées précédentes uploadées (les
-    // chemins .ac-uploads ne sont connus qu'à la fin ; FIFO strict).
-    if (this.attach.pending() || this.outbox.has(sid)) {
+    // Pièces jointes en upload, en échec ou outbox non vide pour cette
+    // session : l'envoi est accepté en outbox — il ne partira réellement
+    // qu'une fois les pièces de toutes les entrées précédentes uploadées
+    // (les chemins .ac-uploads ne sont connus qu'à la fin ; FIFO strict).
+    // Une pièce err sans upload en vol serait sinon perdue : ready()
+    // ignore les échecs et sent() efface tous les chips après succès.
+    if (
+      this.attach.pending() ||
+      this.attach.failed() ||
+      this.outbox.has(sid)
+    ) {
       this.outbox.enqueue(sid, app.current.conn, txt, mode);
       this.syncQueueChrome();
       return;
@@ -1785,6 +1791,12 @@ export class Composer {
 
   init() {
     this.attach.onChange = () => this.outbox.onAttachChange();
+    // Menu de choix d'une entrée outbox bloquée (#obctx) : clic dehors
+    // ou Échap le referme — même pattern que les menus fichiers/session.
+    window.addEventListener("click", () => this.outbox.hideChoices());
+    window.addEventListener("keydown", (e) => {
+      if (e.key === "Escape") this.outbox.hideChoices();
+    });
     this.attach.init();
     this.draftSid = app.current?.id ?? null;
     this.lastKnown = this.snapshot();

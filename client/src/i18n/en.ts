@@ -81,6 +81,7 @@ export const en = {
   outbox_draft: "Back to draft",
   outbox_delete: "Delete the message",
   outbox_retract: "Retract — the text goes back to the draft",
+  outbox_empty: "Nothing left to send — the message was removed",
   model_free_ph: "model…", model_free_title: "Model name (Enter to apply)",
   effort_title: "Effort level", thought_label: "Thinking", delete: "Delete", delete_confirm: "del?",
   title_dblclick: "Double-click to rename",
