@@ -1756,6 +1756,15 @@ export class Composer {
     this.syncQueueChrome();
   }
 
+  /** Journal vidé côté démon (/clear, /new, rebind — session_cleared,
+   *  local ou distant) : les prompts en outbox appartiennent au
+   *  contexte effacé — même sort que la file serveur, purgés avec
+   *  leurs pièces revendiquées. Le brouillon, lui, survit au clear. */
+  purgeOutbox(id: string) {
+    this.outbox.dropSession(id);
+    this.syncQueueChrome();
+  }
+
   /** Capacité « fichiers » du démon courant (injecté depuis conns.cap)
    *  — le + est masqué si le démon ignore write_file/create_path. */
   bindAttachCapable(capable: (conn: string | undefined) => boolean) {

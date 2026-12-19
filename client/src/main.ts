@@ -610,6 +610,9 @@ await listen<{ session: string; event: AcEvent }>("session-event", (msg) => {
   // d'un autre cycle — tout jeter, le nouveau cycle suit derrière.
   if (event.type === "session_cleared") {
     chat.dropConv(session);
+    // Les prompts acceptés en outbox visaient l'ancien contexte — le
+    // démon vide sa file pour la même raison, l'outbox client suit.
+    composer.purgeOutbox(session);
     if (app.current && session === app.current.id) void chat.convCleared();
     return;
   }
