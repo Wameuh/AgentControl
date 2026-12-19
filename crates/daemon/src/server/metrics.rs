@@ -243,13 +243,11 @@ fn window_secs(w: Option<&str>) -> Result<(Option<f64>, String)> {
     Ok((Some(secs), w))
 }
 
-/// Série complète du journal `path` — (samples, lignes corrompues
-/// ignorées). Fichier absent → vide. Le découpage en fenêtres
-/// (courante / précédente) se fait en mémoire côté appelant : une
-/// seule lecture+parse par RPC — le journal peut atteindre ~100 k
-/// lignes et `backlog_metrics` est interrogée en continu par le
-/// client (~4 s).
-fn read_samples(path: &Path) -> (Vec<Value>, u64) {
+/// Série du journal `path` au-dessus de `floor` (None = tout) —
+/// (samples, lignes corrompues ignorées). Les lignes sous `floor`
+/// ne sont pas materialisées : l'appelant ne descend jamais plus
+/// bas que le début de la fenêtre précédente. Fichier absent → vide.
+fn read_samples(path: &Path, floor: Option<f64>) -> (Vec<Value>, u64) {
     let Ok(txt) = std::fs::read_to_string(path) else {
         return (Vec::new(), 0);
     };
@@ -264,7 +262,8 @@ fn read_samples(path: &Path) -> (Vec<Value>, u64) {
                 // Pas de `ts` exploitable → inutilisable : comptée
                 // corrompue, symétrique de `compact` qui la droppe.
                 None => corrupt += 1,
-                Some(_) => out.push(v),
+                Some(ts) if floor.is_none_or(|f| ts >= f) => out.push(v),
+                Some(_) => {}
             },
             Err(_) => corrupt += 1,
         }
@@ -272,7 +271,8 @@ fn read_samples(path: &Path) -> (Vec<Value>, u64) {
     (out, corrupt)
 }
 
-/// Répartition d'une série complète en fenêtres courante/précédente :
+/// Répartition d'une série (bornée au plancher `prev_since` par
+/// `read_samples`) en fenêtres courante/précédente :
 /// courante = `ts >= since` (None = tout) ; précédente =
 /// `[prev_since, since[` — la borne haute est exclusive (un sample à
 /// `since` ne compte que dans la courante, pas de double comptage).
@@ -353,8 +353,9 @@ fn median(v: &mut [f64]) -> Option<f64> {
 /// - lead time / attente file : timestamps des items (l'événement
 ///   — done / started — borne l'appartenance à la fenêtre, pas
 ///   l'item) ; les durées s'expriment en secondes. `until` borne le
-///   haut de la fenêtre (None = jusqu'à maintenant) — utilisé pour la
-///   fenêtre PRÉCÉDENTE (`aggregates_prev`, tendance des cartes) ;
+///   haut de la fenêtre de façon EXCLUSIVE (None = sans borne) —
+///   utilisé pour la fenêtre PRÉCÉDENTE (`aggregates_prev`, tendance
+///   des cartes), rendant les deux fenêtres strictement disjointes ;
 /// - items terminés/jour : fenêtre bornée → count/fenêtre ; « all » →
 ///   étendue réelle [premier done, `now`], plancher 1 h pour ne
 ///   pas extrapoler une rafale instantanée ;
@@ -386,7 +387,7 @@ fn aggregates(
             // dans la fenêtre ; `created_at` ne conditionne que la durée
             // — un item sans created_at compte toujours au throughput.
             if let Some(d) = done {
-                if since.is_none_or(|s| d >= s) && until.is_none_or(|u| d <= u) {
+                if since.is_none_or(|s| d >= s) && until.is_none_or(|u| d < u) {
                     done_ts.push(d);
                     if let Some(c) = created {
                         lead.push(d - c);
@@ -394,7 +395,7 @@ fn aggregates(
                 }
             }
             if let Some(s0) = started {
-                if since.is_none_or(|s| s0 >= s) && until.is_none_or(|u| s0 <= u) {
+                if since.is_none_or(|s| s0 >= s) && until.is_none_or(|u| s0 < u) {
                     started_n += 1;
                     if let Some(c) = created {
                         wait.push(s0 - c);
@@ -448,16 +449,14 @@ impl Daemon {
         let now = now_secs();
         let since = span.map(|s| now - s);
         let mpath = metrics_path(&self.orch.cfg.read().unwrap());
-        // Lecture unique du journal puis répartition en mémoire :
-        // fenêtre courante = `ts >= since` ; précédente =
-        // `[since - span, since[` — borne haute EXCLUSIVE pour les
-        // samples (un point à `since` ne compte que dans la courante,
-        // pas de double comptage). Côté items, `aggregates` garde son
-        // `<= until` historique — un événement exactement à `since`
-        // compterait dans les deux fenêtres, cas négligeable sur des
-        // timestamps flottants.
+        // Lecture unique du journal (plancher = début de la fenêtre
+        // précédente — rien de plus vieux n'est jamais utilisé) puis
+        // répartition en mémoire : fenêtre courante = `ts >= since` ;
+        // précédente = `[since - span, since[` — borne haute
+        // EXCLUSIVE pour les samples (un point à `since` ne compte
+        // que dans la courante, pas de double comptage).
         let prev_since = since.zip(span).map(|(s, sp)| s - sp);
-        let (all, corrupt) = read_samples(&mpath);
+        let (all, corrupt) = read_samples(&mpath, prev_since);
         let (samples, prev_samples) = split_windows(all, since, prev_since);
         // Items = source des agrégats lead-time/attente — best-effort :
         // binaire non résolvable ou --list en échec → agrégats null.
