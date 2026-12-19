@@ -752,6 +752,10 @@ export const es: Record<Key, string> = {
   bl_m_orch_err: "Error al actualizar el orquestador",
   bl_m_hint:
     "Se aplica en el próximo tick del orquestador — al reducirlo, los workers activos terminan primero su tarea",
+  bl_m_items: "ítems",
+  bl_m_expand: "Ampliar gráfica",
+  bl_m_prev: "vs ventana anterior",
+  bl_m_series: "Mostrar/ocultar serie",
   pr_loading: "Cargando PR…",
   pr_unassigned: "Sin asignar",
   pr_done: "Terminadas",

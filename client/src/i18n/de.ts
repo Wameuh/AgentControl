@@ -752,6 +752,10 @@ export const de: Record<Key, string> = {
   bl_m_orch_err: "Orchestrator-Update fehlgeschlagen",
   bl_m_hint:
     "Wird beim nächsten Orchestrator-Tick übernommen — bei Verkleinerung beenden laufende Worker zuerst ihren Eintrag",
+  bl_m_items: "Einträge",
+  bl_m_expand: "Diagramm vergrößern",
+  bl_m_prev: "vs. vorheriges Fenster",
+  bl_m_series: "Reihe ein-/ausblenden",
   pr_loading: "PRs laden…",
   pr_unassigned: "Nicht zugewiesen",
   pr_done: "Erledigt",

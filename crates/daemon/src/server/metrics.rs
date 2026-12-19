@@ -21,9 +21,11 @@
 //! vide — jamais d'erreur sur le journal) et calcule les agrégats à la
 //! volée sur les timestamps des items AgentBacklog
 //! (`--list --all` : created/started/done → lead time, attente file,
-//! items terminés/jour) + le pic de workers de la série. Un
-//! agentbacklog indisponible ne prive pas la réponse de la série
-//! (`items_available:false`, champs items → null).
+//! items terminés/jour) + le pic de workers de la série. Les mêmes
+//! agrégats sont calculés sur la fenêtre PRÉCÉDENTE de même durée
+//! (`aggregates_prev`, `null` pour « all ») pour les tendances des
+//! cartes. Un agentbacklog indisponible ne prive pas la réponse de la
+//! série (`items_available:false`, champs items → null).
 
 use super::orch::{
     acwait_live_sids, counts_as_working, now_secs, task_poppable, task_status, OrchProbe, Task,
@@ -241,9 +243,11 @@ fn window_secs(w: Option<&str>) -> Result<(Option<f64>, String)> {
     Ok((Some(secs), w))
 }
 
-/// Série du journal `path` bornée à `since` (None = toute la série) —
-/// (samples, lignes corrompues ignorées). Fichier absent → vide.
-fn read_samples(path: &Path, since: Option<f64>) -> (Vec<Value>, u64) {
+/// Série du journal `path` au-dessus de `floor` (None = tout) —
+/// (samples, lignes corrompues ignorées). Les lignes sous `floor`
+/// ne sont pas materialisées : l'appelant ne descend jamais plus
+/// bas que le début de la fenêtre précédente. Fichier absent → vide.
+fn read_samples(path: &Path, floor: Option<f64>) -> (Vec<Value>, u64) {
     let Ok(txt) = std::fs::read_to_string(path) else {
         return (Vec::new(), 0);
     };
@@ -258,13 +262,38 @@ fn read_samples(path: &Path, since: Option<f64>) -> (Vec<Value>, u64) {
                 // Pas de `ts` exploitable → inutilisable : comptée
                 // corrompue, symétrique de `compact` qui la droppe.
                 None => corrupt += 1,
-                Some(ts) if since.is_none_or(|s| ts >= s) => out.push(v),
+                Some(ts) if floor.is_none_or(|f| ts >= f) => out.push(v),
                 Some(_) => {}
             },
             Err(_) => corrupt += 1,
         }
     }
     (out, corrupt)
+}
+
+/// Répartition d'une série (bornée au plancher `prev_since` par
+/// `read_samples`) en fenêtres courante/précédente :
+/// courante = `ts >= since` (None = tout) ; précédente =
+/// `[prev_since, since[` — la borne haute est exclusive (un sample à
+/// `since` ne compte que dans la courante, pas de double comptage).
+/// `prev_since` None → pas de fenêtre précédente.
+fn split_windows(
+    all: Vec<Value>,
+    since: Option<f64>,
+    prev_since: Option<f64>,
+) -> (Vec<Value>, Vec<Value>) {
+    let mut cur = Vec::new();
+    let mut prev = Vec::new();
+    for v in all {
+        // `ts` est garanti par read_samples (sinon ligne corrompue).
+        let t = v.get("ts").and_then(Value::as_f64).unwrap_or(f64::NAN);
+        if since.is_none_or(|s| t >= s) {
+            cur.push(v);
+        } else if prev_since.is_some_and(|p| t >= p) {
+            prev.push(v);
+        }
+    }
+    (cur, prev)
 }
 
 /// Série servie par `backlog_metrics` : décimée par pas constant pour
@@ -323,9 +352,12 @@ fn median(v: &mut [f64]) -> Option<f64> {
 /// Agrégats calculés à la volée :
 /// - lead time / attente file : timestamps des items (l'événement
 ///   — done / started — borne l'appartenance à la fenêtre, pas
-///   l'item) ; les durées s'expriment en secondes ;
+///   l'item) ; les durées s'expriment en secondes. `until` borne le
+///   haut de la fenêtre de façon EXCLUSIVE (None = sans borne) —
+///   utilisé pour la fenêtre PRÉCÉDENTE (`aggregates_prev`, tendance
+///   des cartes), rendant les deux fenêtres strictement disjointes ;
 /// - items terminés/jour : fenêtre bornée → count/fenêtre ; « all » →
-///   étendue réelle [premier done, maintenant], plancher 1 h pour ne
+///   étendue réelle [premier done, `now`], plancher 1 h pour ne
 ///   pas extrapoler une rafale instantanée ;
 /// - pic de workers : max `workers_alive` de la série.
 fn aggregates(
@@ -333,6 +365,7 @@ fn aggregates(
     samples: &[Value],
     since: Option<f64>,
     span: Option<f64>,
+    until: Option<f64>,
     now: f64,
 ) -> Value {
     let mut lead: Vec<f64> = Vec::new();
@@ -354,7 +387,7 @@ fn aggregates(
             // dans la fenêtre ; `created_at` ne conditionne que la durée
             // — un item sans created_at compte toujours au throughput.
             if let Some(d) = done {
-                if since.is_none_or(|s| d >= s) {
+                if since.is_none_or(|s| d >= s) && until.is_none_or(|u| d < u) {
                     done_ts.push(d);
                     if let Some(c) = created {
                         lead.push(d - c);
@@ -362,7 +395,7 @@ fn aggregates(
                 }
             }
             if let Some(s0) = started {
-                if since.is_none_or(|s| s0 >= s) {
+                if since.is_none_or(|s| s0 >= s) && until.is_none_or(|u| s0 < u) {
                     started_n += 1;
                     if let Some(c) = created {
                         wait.push(s0 - c);
@@ -416,7 +449,15 @@ impl Daemon {
         let now = now_secs();
         let since = span.map(|s| now - s);
         let mpath = metrics_path(&self.orch.cfg.read().unwrap());
-        let (samples, corrupt) = read_samples(&mpath, since);
+        // Lecture unique du journal (plancher = début de la fenêtre
+        // précédente — rien de plus vieux n'est jamais utilisé) puis
+        // répartition en mémoire : fenêtre courante = `ts >= since` ;
+        // précédente = `[since - span, since[` — borne haute
+        // EXCLUSIVE pour les samples (un point à `since` ne compte
+        // que dans la courante, pas de double comptage).
+        let prev_since = since.zip(span).map(|(s, sp)| s - sp);
+        let (all, corrupt) = read_samples(&mpath, prev_since);
+        let (samples, prev_samples) = split_windows(all, since, prev_since);
         // Items = source des agrégats lead-time/attente — best-effort :
         // binaire non résolvable ou --list en échec → agrégats null.
         let items = match self.orch_agentbacklog_bin().await {
@@ -430,7 +471,24 @@ impl Daemon {
         // client est décimé sous le cap de frame (#429 : ~1 Mo de
         // JSONL → « response too large »). Le tracé n'a besoin que
         // de la forme (~800 points côté client).
-        let aggregates = aggregates(items.as_deref(), &samples, since, span, now);
+        let agg = aggregates(items.as_deref(), &samples, since, span, None, now);
+        // Fenêtre PRÉCÉDENTE de même durée → `aggregates_prev` alimente
+        // les tendances des cartes (▲/▼). Fenêtre « all » non bornée →
+        // pas de base de comparaison (null). Les items sont réutilisés
+        // tels quels : `aggregates` filtre sur l'horodatage de
+        // l'événement, borne haute `until` = début de la fenêtre
+        // courante.
+        let aggregates_prev = match (since, span) {
+            (Some(cur_since), Some(sp)) => Some(aggregates(
+                items.as_deref(),
+                &prev_samples,
+                Some(cur_since - sp),
+                Some(sp),
+                Some(cur_since),
+                cur_since,
+            )),
+            _ => None,
+        };
         Ok(json!({
             "window": label,
             "since": since,
@@ -439,7 +497,8 @@ impl Daemon {
             "sample_count": samples.len(),
             "corrupt_lines": corrupt,
             "samples": bound_samples(&samples),
-            "aggregates": aggregates,
+            "aggregates": agg,
+            "aggregates_prev": aggregates_prev,
         }))
     }
 
@@ -615,6 +674,27 @@ mod tests {
     }
 
     #[test]
+    fn split_windows_bounds() {
+        let samples = vec![
+            json!({"ts": 0.0}),
+            json!({"ts": 30.0}),
+            json!({"ts": 50.0}),
+            json!({"ts": 100.0}),
+            json!({"ts": 200.0}),
+        ];
+        // since=100, prev=[50,100[ : 50→prev, 100→cur (borne haute
+        // exclusive), 30 et 0 hors des deux fenêtres.
+        let (cur, prev) = split_windows(samples.clone(), Some(100.0), Some(50.0));
+        let ts = |v: &Value| v["ts"].as_f64().unwrap() as i64;
+        assert_eq!(cur.iter().map(ts).collect::<Vec<_>>(), vec![100, 200]);
+        assert_eq!(prev.iter().map(ts).collect::<Vec<_>>(), vec![50]);
+        // Fenêtre « all » : tout en courant, pas de précédente.
+        let (cur, prev) = split_windows(samples, None, None);
+        assert_eq!(cur.len(), 5);
+        assert!(prev.is_empty());
+    }
+
+    #[test]
     fn aggregate_math() {
         let now = iso_epoch("2026-10-31T00:00:00Z").unwrap();
         // Item 1 : créé il y a 2 j, attente 1 h, lead 1 j → done hier.
@@ -642,6 +722,7 @@ mod tests {
             &samples,
             Some(since_7d),
             Some(7.0 * 86_400.0),
+            None,
             now,
         );
         assert_eq!(v["items_done"], 2);
@@ -658,12 +739,36 @@ mod tests {
         assert_eq!(v["workers_peak"], 4);
         // Fenêtre « all » : l'item de septembre rentre (done 60 j) —
         // span réel ~60 j → done_per_day = 3 / 60.
-        let v_all = aggregates(Some(&items), &samples, None, None, now);
+        let v_all = aggregates(Some(&items), &samples, None, None, None, now);
         assert_eq!(v_all["items_done"], 3);
         let dpd = v_all["done_per_day"].as_f64().unwrap();
         assert!((dpd - 3.0 / 60.0).abs() < 0.01);
+        // Fenêtre PRÉCÉDENTE (10-17 → 10-24, `until` = début de la
+        // fenêtre courante) : aucun done dans cette bande — seul le
+        // started de l'item 2 (10-22) compte → attente 2 j, lead vide.
+        let prev_since = since_7d - 7.0 * 86_400.0;
+        let v_prev = aggregates(
+            Some(&items),
+            &[],
+            Some(prev_since),
+            Some(7.0 * 86_400.0),
+            Some(since_7d),
+            since_7d,
+        );
+        assert_eq!(v_prev["items_done"], 0);
+        assert_eq!(v_prev["items_started"], 1);
+        assert_eq!(v_prev["queue_wait_avg_s"], 2.0 * 86_400.0);
+        assert!(v_prev["lead_time_avg_s"].is_null());
+        assert!(v_prev["workers_peak"].is_null());
         // Sans items : agrégats null mais la réponse reste formée.
-        let v_none = aggregates(None, &samples, Some(since_7d), Some(7.0 * 86_400.0), now);
+        let v_none = aggregates(
+            None,
+            &samples,
+            Some(since_7d),
+            Some(7.0 * 86_400.0),
+            None,
+            now,
+        );
         assert_eq!(v_none["items_available"], false);
         assert!(v_none["lead_time_avg_s"].is_null());
         assert_eq!(v_none["workers_peak"], 4);

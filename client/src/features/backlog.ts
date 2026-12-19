@@ -26,8 +26,15 @@ import { $, esc, q } from "../core/dom";
 import { app } from "../core/state";
 import { call, callBg, isConnLost } from "../core/rpc";
 import { componentQueryAll } from "../core/filefetch";
-import { themeRgb } from "../core/chrome";
 import { icon } from "../ui/icons";
+import {
+  bindChartHover,
+  drawChart,
+  legendChipsHtml,
+  MetricsOverlay,
+  type ChartSample,
+  type SeriesKey,
+} from "./backlog-chart";
 import { nav } from "../ui/nav";
 import { bindHScroll } from "../mobile/hscroll";
 import { getLang, t, type Key } from "../i18n";
@@ -68,13 +75,20 @@ const M_WINDOWS: [string, string][] = [
   ["30d", "30 j"],
 ];
 
-/** Sample du journal orch (1 point par tick) — séries du graphe. */
-interface MetricsSample {
-  ts?: number;
-  pending?: number;
-  wip?: number;
-  workers_alive?: number;
-  working?: number;
+/** Agrégats `backlog_metrics` — valeurs null quand agentbacklog est
+ *  indisponible ; `aggregates_prev` = même chose sur la fenêtre
+ *  PRÉCÉDENTE (tendances des cartes, null sur « all » / vieux démon). */
+interface MetricsAgg {
+  items_available?: boolean;
+  items_total?: number;
+  items_done?: number;
+  items_started?: number;
+  done_per_day?: number | null;
+  lead_time_avg_s?: number | null;
+  lead_time_median_s?: number | null;
+  queue_wait_avg_s?: number | null;
+  queue_wait_median_s?: number | null;
+  workers_peak?: number | null;
 }
 
 /** Réponse `backlog_metrics` — agrégats calculés côté démon ; les
@@ -82,14 +96,9 @@ interface MetricsSample {
 interface MetricsResp {
   window?: string;
   sample_count?: number;
-  samples?: MetricsSample[];
-  aggregates?: {
-    items_available?: boolean;
-    done_per_day?: number | null;
-    lead_time_avg_s?: number | null;
-    queue_wait_avg_s?: number | null;
-    workers_peak?: number | null;
-  };
+  samples?: ChartSample[];
+  aggregates?: MetricsAgg;
+  aggregates_prev?: MetricsAgg | null;
 }
 
 export interface BacklogDeps {
@@ -164,6 +173,33 @@ export class BacklogView {
   private metricsWin = localStorage.getItem("ac-bl-metrics-win") || "7d";
   private metricsOpen = localStorage.getItem("ac-bl-metrics-open") !== "0";
   private metricsRo: ResizeObserver | null = null;
+  /** Séries masquées via la légende (persistées) + position du
+   *  crosshair — pilote drawChart, pas de re-render au survol. */
+  private metricsHidden = new Set<SeriesKey>(
+    ((): SeriesKey[] => {
+      try {
+        const v = JSON.parse(
+          localStorage.getItem("ac-bl-metrics-series") ?? "[]",
+        ) as unknown;
+        return Array.isArray(v)
+          ? v.filter(
+              (x): x is SeriesKey =>
+                x === "pending" ||
+                x === "wip" ||
+                x === "workers_alive" ||
+                x === "working",
+            )
+          : [];
+      } catch {
+        return [];
+      }
+    })(),
+  );
+  private metricsHoverX: number | null = null;
+  private chartUnbind: (() => void) | null = null;
+  /** Overlay « grand » du graphe (<dialog>) — créé à la demande,
+   *  survit aux re-renders de la sidebar (hors #backlog-list). */
+  private overlay: MetricsOverlay | null = null;
   /** Params orchestrateur lus via `component_info` (les items
    *  allégés proto≥3 n'ont plus `spec.params` — la spec complète se
    *  lit à la demande, cadencée ~20 s pour ne pas alourdir le poll)
@@ -388,6 +424,7 @@ export class BacklogView {
       this.metricsConn = conn;
       this.metrics = null;
       this.metricsAvail = true;
+      this.overlay?.close(); // les données changent de démon
     }
     if (!this.metricsAvail) return;
     const win = this.metricsWin;
@@ -477,8 +514,9 @@ export class BacklogView {
       // chaque poll — count + dernier ts + agrégats suffisent à
       // détecter un nouveau point ou une nouvelle fenêtre.
       `${this.metricsAvail}|${this.metricsOpen}|${this.metricsWin}|` +
+      JSON.stringify([...this.metricsHidden].sort()) +
       (this.metrics
-        ? `${this.metrics.sample_count}|${this.metrics.samples?.at(-1)?.ts}|${JSON.stringify(this.metrics.aggregates)}`
+        ? `${this.metrics.sample_count}|${this.metrics.samples?.at(-1)?.ts}|${JSON.stringify(this.metrics.aggregates)}|${JSON.stringify(this.metrics.aggregates_prev)}`
         : "null") +
       // Steppers : seules les valeurs affichées comptent (le reste de
       // params_values est stable et inutile à sérialiser à chaque poll).
@@ -495,6 +533,10 @@ export class BacklogView {
       this.orchErr;
     if (sig === this.lastSig) return;
     this.lastSig = sig;
+    // Le canvas est reconstruit avec le DOM — un hoverX périmé
+    // dessinerait un crosshair fantôme en attendant le prochain
+    // pointermove.
+    this.metricsHoverX = null;
 
     const badge = $("sv-bcount");
     if (st.kind === "ok") {
@@ -744,6 +786,14 @@ export class BacklogView {
     const open = this.metricsOpen;
     let body = "";
     if (open) {
+      const m = this.metrics;
+      // Bouton « agrandir » : la sidebar fait ~240 px — l'overlay
+      // <dialog> donne une vue large pour lire axes et tooltip (audit
+      // #541). Rendue seulement quand il y a une série à tracer.
+      const expandBtn = m?.samples?.length
+        ? `<button type="button" class="bl-m-expand" id="bl-m-expand" ` +
+          `title="${q(esc(t("bl_m_expand")))}">${icon("external")}</button>`
+        : "";
       const sel =
         `<div class="bl-m-win"><span class="bl-m-win-l">${esc(t("bl_m_window"))}</span>` +
         `<select id="bl-mw" title="${q(esc(t("bl_m_window")))}">` +
@@ -751,19 +801,13 @@ export class BacklogView {
           ([v, l]) =>
             `<option value="${v}"${v === this.metricsWin ? " selected" : ""}>${l}</option>`,
         ).join("") +
-        `</select></div>`;
-      const m = this.metrics;
+        `</select>${expandBtn}</div>`;
       if (!m) {
         body = `<div class="sess-none">${icon("loader")} ${esc(t("bl_m_loading"))}</div>`;
       } else if (m.samples?.length) {
         body =
-          `<canvas id="bl-mcanvas"></canvas>` +
-          `<div class="bl-m-legend">` +
-          `<span><i class="bl-m-dot" style="background:var(--st-wait)"></i>${esc(t("bl_pending"))}</span>` +
-          `<span><i class="bl-m-dot" style="background:var(--st-busy)"></i>${esc(t("bl_wip"))}</span>` +
-          `<span><i class="bl-m-dot" style="background:var(--ok)"></i>${esc(t("bl_m_workers"))}</span>` +
-          `<span><i class="bl-m-dot" style="background:var(--st-compact)"></i>${esc(t("bl_m_working"))}</span>` +
-          `</div>` +
+          `<div class="bl-m-chart"><canvas id="bl-mcanvas"></canvas></div>` +
+          `<div class="bl-m-legend">${legendChipsHtml(this.metricsHidden)}</div>` +
           this.cardsHtml(m);
       } else {
         // Journal vide (orch off / jamais échantillonné) : les
@@ -783,11 +827,14 @@ export class BacklogView {
   }
 
   /** Cartes stats — valeurs toutes issues des agrégats de la RPC,
-   *  jamais recalculées côté client (spec) ; null → « — ». */
+   *  jamais recalculées côté client (spec) ; null → « — ». La pastille
+   *  ▲/▼ compare à la fenêtre PRÉCÉDENTE (`aggregates_prev`, null sur
+   *  « all » ou vieux démon → pas de pastille). */
   private cardsHtml(m: MetricsResp): string {
     const a = m.aggregates;
-    const card = (k: Key, v: string) =>
-      `<div class="bl-m-card"><div class="bl-m-v">${esc(v)}</div>` +
+    const p = m.aggregates_prev;
+    const card = (k: Key, v: string, delta = "") =>
+      `<div class="bl-m-card"><div class="bl-m-v">${esc(v)}${delta}</div>` +
       `<div class="bl-m-k">${esc(t(k))}</div></div>`;
     const dur = (s: number | null | undefined) =>
       s == null ? "—" : fmtDur(s);
@@ -795,12 +842,35 @@ export class BacklogView {
       x == null ? "—" : new Intl.NumberFormat(getLang(), { maximumFractionDigits: 1 }).format(x);
     return (
       `<div class="bl-m-cards">` +
-      card("bl_m_lead", dur(a?.lead_time_avg_s)) +
-      card("bl_m_wait", dur(a?.queue_wait_avg_s)) +
-      card("bl_m_day", num(a?.done_per_day)) +
-      card("bl_m_peak", a?.workers_peak == null ? "—" : String(a.workers_peak)) +
+      card("bl_m_lead", dur(a?.lead_time_avg_s), this.deltaHtml(a?.lead_time_avg_s, p?.lead_time_avg_s, false)) +
+      card("bl_m_wait", dur(a?.queue_wait_avg_s), this.deltaHtml(a?.queue_wait_avg_s, p?.queue_wait_avg_s, false)) +
+      card("bl_m_day", num(a?.done_per_day), this.deltaHtml(a?.done_per_day, p?.done_per_day, true)) +
+      card("bl_m_peak", a?.workers_peak == null ? "—" : String(a.workers_peak), this.deltaHtml(a?.workers_peak, p?.workers_peak, null)) +
       `</div>`
     );
+  }
+
+  /** Pastille de tendance vs fenêtre précédente — flèche + écart en %
+   *  (flèche seule quand la fenêtre d'avant valait 0). `goodUp` =
+   *  « la hausse est-elle une bonne nouvelle » : true pour le débit
+   *  (terminés/jour), false pour les durées (lead/attente), null =
+   *  indicateur neutre (pic de workers — ni bon ni mauvais en soi). */
+  private deltaHtml(
+    cur: number | null | undefined,
+    prev: number | null | undefined,
+    goodUp: boolean | null,
+  ): string {
+    if (cur == null || prev == null) return "";
+    const arrow = cur > prev ? "▲" : cur < prev ? "▼" : "→";
+    const pct =
+      prev !== 0 ? ` ${Math.abs(Math.round(((cur - prev) / prev) * 100))} %` : "";
+    const cls =
+      goodUp === null || cur === prev
+        ? "flat"
+        : (cur > prev) === goodUp
+          ? "good"
+          : "bad";
+    return `<span class="bl-m-delta ${cls}" title="${q(esc(t("bl_m_prev")))}">${arrow}${pct}</span>`;
   }
 
   /** Armement d'un stepper (revue galerie M-22) : un tap isolé ne doit
@@ -941,6 +1011,39 @@ export class BacklogView {
         this.stepOrch(param, d === "-1" ? -1 : 1);
       };
     });
+    // Chips de légende = interrupteurs de séries (pending/wip à gauche,
+    // workers à droite — masque l'échelle de l'axe si plus rien ne
+    // l'utilise, cf. chartGeom).
+    el.querySelectorAll<HTMLElement>(".bl-m-chip[data-series]").forEach((ch) => {
+      const key = ch.dataset.series as SeriesKey;
+      ch.onclick = () => this.toggleSeries(key);
+      ch.onkeydown = (e) => {
+        if (e.key === "Enter" || e.key === " ") {
+          e.preventDefault();
+          this.toggleSeries(key);
+        }
+      };
+    });
+    el.querySelector<HTMLElement>("#bl-m-expand")?.addEventListener(
+      "click",
+      () => this.ensureOverlay().open(),
+    );
+    // Survol/tap du canvas → crosshair + tooltip (dessin direct, sans
+    // re-render — la signature ne bouge pas).
+    this.chartUnbind?.();
+    this.chartUnbind = null;
+    const cv = $("bl-mcanvas") as HTMLCanvasElement | null;
+    if (cv) {
+      this.chartUnbind = bindChartHover(
+        cv,
+        () => this.metrics?.samples,
+        () => this.metricsHidden,
+        (x) => {
+          this.metricsHoverX = x;
+          this.drawMainChart();
+        },
+      );
+    }
     // Bande KPI à défilement horizontal (Android) : fondu de bord tant
     // que des cartes restent à droite (revue galerie M-23).
     const cards = el.querySelector<HTMLElement>(".bl-m-cards");
@@ -948,6 +1051,35 @@ export class BacklogView {
       cards.classList.add("hscroll");
       bindHScroll(cards);
     }
+  }
+
+  /** Interrupteur de série (chip de légende) — état persisté, partagé
+   *  avec l'overlay ; le re-render repeint axes et légende. */
+  private toggleSeries(k: SeriesKey) {
+    if (this.metricsHidden.has(k)) this.metricsHidden.delete(k);
+    else this.metricsHidden.add(k);
+    localStorage.setItem(
+      "ac-bl-metrics-series",
+      JSON.stringify([...this.metricsHidden]),
+    );
+    this.render();
+    this.overlay?.refresh();
+  }
+
+  /** Overlay « grand » — instancié une fois, ses callbacks lisent
+   *  l'état courant (échantillons, séries masquées, fenêtre). */
+  private ensureOverlay(): MetricsOverlay {
+    if (!this.overlay) {
+      this.overlay = new MetricsOverlay({
+        title: () =>
+          `${t("bl_metrics")} — ${M_WINDOWS.find(([v]) => v === this.metricsWin)?.[1] ?? this.metricsWin}`,
+        samples: () => this.metrics?.samples,
+        hidden: () => this.metricsHidden,
+        onToggle: (k) => this.toggleSeries(k),
+        onClosed: () => {},
+      });
+    }
+    return this.overlay;
   }
 
   /** Redessine quand le canvas change de taille (panneau plein #chat,
@@ -962,105 +1094,24 @@ export class BacklogView {
     this.metricsRo.observe(c);
   }
 
-  /** Courbes pending / wip / workers_alive — canvas maison (le client
-   *  n'a pas de lib de chart, style mesh-bg : backing store ×DPR,
-   *  couleurs = vars thème résolues → lisible clair et sombre). Les
-   *  samples sont triés par ts et décimés au-delà de ~800 points. */
+  /** Tracé de la vue réduite + de l'overlay si ouvert — appelé après
+   *  chaque render et resize. Le survol n'y passe pas (drawMainChart
+   *  seul, signature inchangée). */
   private drawMetrics() {
+    this.drawMainChart();
+    this.overlay?.draw();
+  }
+
+  /** Graphe « Activité » — tout le rendu vit dans backlog-chart.ts
+   *  (axes gradués double échelle, ticks temporels, crosshair/tooltip,
+   *  séries masquables) ; ici ne reste que le branchement état → canvas. */
+  private drawMainChart() {
     const c = $("bl-mcanvas") as HTMLCanvasElement | null;
-    const samples = this.metrics?.samples;
-    if (!c || !samples?.length) return;
-    // Taille affichée = CSS (width:100% du content-box parent — le
-    // padding de .bl-m-body ne déborde pas), backing store ×DPR.
-    const w = c.clientWidth || 240;
-    const h = c.clientHeight || 120;
-    const dpr = window.devicePixelRatio || 1;
-    c.width = Math.round(w * dpr);
-    c.height = Math.round(h * dpr);
-    const ctx = c.getContext("2d");
-    if (!ctx) return;
-    ctx.scale(dpr, dpr);
-
-    const pts = [...samples].sort((a, b) => (a.ts ?? 0) - (b.ts ?? 0));
-    const stride = Math.max(1, Math.ceil(pts.length / 800));
-    const t0 = pts[0].ts ?? 0;
-    const span = Math.max(1e-9, (pts[pts.length - 1].ts ?? t0) - t0);
-    const padL = 24, padR = 8, padT = 8, padB = 15;
-    const iw = w - padL - padR;
-    const ih = h - padT - padB;
-    // Pas de spread : ~100 k samples possibles (30 j à tick 10 s) —
-    // Math.max(...pts) dépasserait la limite d'arguments de JSC.
-    let maxV = 1;
-    for (const s of pts) {
-      maxV = Math.max(
-        maxV,
-        s.pending ?? 0,
-        s.wip ?? 0,
-        s.workers_alive ?? 0,
-        s.working ?? 0,
-      );
-    }
-
-    const dim = themeRgb("--dim") ?? "#888";
-    ctx.font = "9px ui-monospace, SFMono-Regular, monospace";
-    ctx.strokeStyle = dim;
-    ctx.globalAlpha = 0.3;
-    for (const g of [0.5, 1]) {
-      const y = padT + ih * g;
-      ctx.beginPath();
-      ctx.moveTo(padL, y);
-      ctx.lineTo(w - padR, y);
-      ctx.stroke();
-    }
-    ctx.globalAlpha = 1;
-    ctx.fillStyle = dim;
-    ctx.textAlign = "left";
-    ctx.fillText(String(maxV), 2, padT + 8);
-    const wl =
-      M_WINDOWS.find(([v]) => v === this.metricsWin)?.[1] ?? this.metricsWin;
-    ctx.fillText(`−${wl}`, padL, h - 4);
-    ctx.textAlign = "right";
-    ctx.fillText(t("bl_now"), w - padR, h - 4);
-
-    // Séries = palette d'états --st-* uniquement (pas d'alias d'accent
-    // utilisateur : --accent devient --violet sous l'accent violet et
-    // recollerait wip sur working — revue). pending (file d'attente)
-    // en sarcelle « wait », wip à l'or « busy », workers en ok,
-    // working en violet — teintes disjointes dans les deux thèmes.
-    const series: [keyof MetricsSample, string][] = [
-      ["pending", "--st-wait"],
-      ["wip", "--st-busy"],
-      ["workers_alive", "--ok"],
-      ["working", "--st-compact"],
-    ];
-    for (const [k, varName] of series) {
-      const col = themeRgb(varName) ?? dim;
-      ctx.strokeStyle = col;
-      ctx.fillStyle = col;
-      ctx.lineWidth = 1.6;
-      ctx.beginPath();
-      let first = true;
-      pts.forEach((s, i) => {
-        // Décimation régulière + dernier point toujours tracé.
-        if (i % stride && i !== pts.length - 1) return;
-        const x = padL + (((s.ts ?? t0) - t0) / span) * iw;
-        const y = padT + ih - ((s[k] ?? 0) / maxV) * ih;
-        if (first) {
-          ctx.moveTo(x, y);
-          first = false;
-        } else {
-          ctx.lineTo(x, y);
-        }
-      });
-      ctx.stroke();
-      if (pts.length === 1) {
-        // Une seule mesure : pas de ligne — marqueur visible.
-        const y = padT + ih - ((pts[0][k] ?? 0) / maxV) * ih;
-        ctx.beginPath();
-        ctx.arc(padL, y, 2.5, 0, 7);
-        ctx.fill();
-      }
-    }
+    if (!c) return;
+    drawChart(c, this.metrics?.samples, {
+      hidden: this.metricsHidden,
+      hoverX: this.metricsHoverX,
+    });
   }
 
   /** CTA « Créer » : `manager_spawn` démon (idempotent côté démon —

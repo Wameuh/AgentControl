@@ -52,13 +52,25 @@ try {
     return false;
   });
   ok(painted, "canvas réellement tracé (pixels non vides)");
+  // firstChild = valeur seule — la pastille de tendance (.bl-m-delta)
+  // vit dans le même .bl-m-v depuis #541.
   const cards = await p1.evaluate(() =>
-    [...document.querySelectorAll(".bl-m-card .bl-m-v")].map((x) => x.textContent.trim()));
+    [...document.querySelectorAll(".bl-m-card .bl-m-v")].map((x) =>
+      x.firstChild.textContent.trim()));
   ok(cards.length === 4, "4 cartes stats rendues");
-  // lead_time_avg_s = 60300 s → « 16,8 h » ; done_per_day 0.86 → « 0.9 » ;
+  // lead_time_avg_s = 60300 s → « 17 h » ; done_per_day 0.86 → « 0.9 » ;
   // workers_peak 3 → « 3 » — signe que les agrégats RPC traversent.
   ok(cards[0].endsWith("h") && cards[3] === "3",
     `agrégats RPC affichés (${cards.join(" | ")})`);
+  // Tendances vs fenêtre précédente (aggregates_prev du mock) : une
+  // pastille par carte, classes good/bad/flat cohérentes — lead time
+  // en baisse = good, done/jour en hausse = good, pic workers = flat.
+  const deltas = await p1.evaluate(() =>
+    [...document.querySelectorAll(".bl-m-delta")].map((x) => x.className));
+  ok(deltas.length === 4 &&
+     deltas[0].includes("good") && deltas[2].includes("good") &&
+     deltas[3].includes("flat"),
+    `pastilles de tendance (${deltas.join(" | ")})`);
   const legend = await p1.evaluate(() => document.querySelectorAll(".bl-m-legend span").length);
   ok(legend >= 3, `légende des séries tracées (${legend})`);
   // Steppers orchestrateur : valeurs lues dans spec.params de

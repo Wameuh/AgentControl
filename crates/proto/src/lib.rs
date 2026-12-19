@@ -1968,10 +1968,13 @@ pub enum ReqKind {
     /// de l'orchestrateur natif (`~/.agentbacklog/metrics.jsonl`) +
     /// agrégats calculés à la volée sur les timestamps des items
     /// AgentBacklog. `window` : "24h"|"7d"|"30d"|"all" (défaut "7d").
-    /// Réponse : `{window, since, generated_at, samples, aggregates}`
-    /// — lead time moyen/médian, attente file, items terminés/jour,
-    /// pic de workers. Extension additive : démons anciens → erreur
-    /// « req inconnue », pas de coupure protocole.
+    /// Réponse : `{window, since, generated_at, samples, aggregates,
+    /// aggregates_prev, sample_count, corrupt_lines}` — lead time
+    /// moyen/médian, attente file, items terminés/jour, pic de
+    /// workers ; `aggregates_prev` = mêmes agrégats sur la fenêtre
+    /// précédente de même durée (null pour "all") — sert aux
+    /// tendances des cartes. Extension additive : démons anciens →
+    /// erreur « req inconnue », pas de coupure protocole.
     BacklogMetrics {
         #[serde(default)]
         window: Option<String>,

@@ -440,10 +440,12 @@ series lives with the orch — there is no standalone collector.
 default `7d`) serves the series plus on-the-fly aggregates computed
 from the item timestamps (`agentbacklog --list --all`):
 mean/median lead time (created→done) and queue wait (created→started),
-items done/day, peak workers. A missing/corrupt journal yields an
-empty clean series; an unavailable agentbacklog still serves the
-series (`items_available:false`, item aggregates `null`). Additive
-request — no protocol breakage.
+items done/day, peak workers. The same aggregates are also computed
+on the previous window of equal length (`aggregates_prev`, `null`
+for `all`) to feed the client-side trend pills. A missing/corrupt
+journal yields an empty clean series; an unavailable agentbacklog
+still serves the series (`items_available:false`, item aggregates
+`null`). Additive request — no protocol breakage.
 
 ### 2.11 Plan→review→implementation pipeline — `plan_review` opt-in
 

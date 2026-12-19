@@ -749,6 +749,10 @@ export const fr: Record<Key, string> = {
   bl_m_orch_err: "Échec de la mise à jour orchestrateur",
   bl_m_hint:
     "Appliqué au prochain tick de l'orchestrateur — en baisse, les workers vivants finissent d'abord leur item",
+  bl_m_items: "items",
+  bl_m_expand: "Agrandir le graphe",
+  bl_m_prev: "vs fenêtre précédente",
+  bl_m_series: "Afficher/masquer la série",
   pr_loading: "Chargement des PR…",
   pr_unassigned: "Non attribuées",
   pr_done: "Terminées",
