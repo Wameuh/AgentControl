@@ -94,7 +94,12 @@ export class Outbox {
    *  vide suffit à différer les envois suivants : FIFO, jamais de
    *  réordonnancement. */
   enqueue(sid: string, conn: string | undefined, txt: string, mode: SendMode) {
-    const atts = this.deps.attach.claim().filter((a) => a.status !== "err");
+    // Toutes les chips sont revendiquées, y compris celles déjà en
+    // échec : les filtrer les perdrait silencieusement (le message
+    // partirait sans la pièce, sans choix utilisateur). Une pièce err
+    // au moment de l'envoi bloque l'entrée comme un échec survenu
+    // après — onAttachChange pose le même état blocked + toast.
+    const atts = this.deps.attach.claim();
     if (!txt && !atts.length) return;
     const entry: OutboxEntry = {
       sid,
@@ -110,7 +115,9 @@ export class Outbox {
     list.push(entry);
     this.entries.set(sid, list);
     this.deps.clearInput();
-    void this.pump();
+    // Marque blocked + notifie si une pièce est déjà en échec, puis
+    // tente le flush — onAttachChange couvre les deux (et re-rend).
+    this.onAttachChange();
   }
 
   /** Session supprimée : ses entrées partent avec elle — uploads en
@@ -325,6 +332,10 @@ export class Outbox {
         tick("send");
       }
       this.drop(e.sid, e);
+      // Resync de la zone : le chemin direct affiche une entrée
+      // optimiste le temps du RPC — ici on dépend des events démon,
+      // ce rattrapage évite le trou visuel en attendant queue_changed.
+      this.deps.refreshQueue();
     } catch (err) {
       showErr(String(err));
       // Envoi refusé : rien n'est parti — texte au brouillon de sa

@@ -566,7 +566,10 @@ export class Attachments {
           session: a.sid,
           path: d,
           dir: true,
-          conn,
+          // "" = défaut explicite : conn undefined laisserait call()
+          // injecter la conn AFFICHÉE — l'upload doit rester épinglé
+          // à la session du chip (arrière-plan, changement de session).
+          conn: conn ?? "",
         }).catch((e) => {
           if (!isExistsError(e)) throw e;
         });
@@ -581,7 +584,7 @@ export class Attachments {
           const r = await call<{ path: string }>("create_path", {
             session: a.sid,
             path: rel,
-            conn,
+            conn: conn ?? "",
           });
           a.rel = rel;
           a.abs = r.path;
@@ -605,7 +608,7 @@ export class Attachments {
         await call("write_file", {
           session: a.sid,
           path: a.rel,
-          conn,
+          conn: conn ?? "",
           offset: a.sent,
           delete_len: 0,
           data: b64(buf),
@@ -652,7 +655,7 @@ export class Attachments {
     void call("delete_path", {
       session: a.sid,
       path: a.rel,
-      conn: a.conn,
+      conn: a.conn ?? "",
     }).catch(() => {});
   }
 

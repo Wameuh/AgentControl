@@ -61,7 +61,6 @@ export const fr: Record<Key, string> = {
   queue_chip: "{n} en file",
   att_add: "Joindre un fichier (choisir, coller ou déposer)", att_drop: "Déposer les fichiers pour les joindre",
   att_remove: "Retirer cette pièce jointe", att_err: "échec",
-  att_wait: "Envoi des pièces jointes en cours…",
   att_cancel: "annulation…",
   att_fail: "Échec de l'envoi de la pièce jointe : {name}",
   att_too_big: "{name} : trop lourd pour une pièce jointe (max {max})",
