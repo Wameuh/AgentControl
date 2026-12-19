@@ -198,6 +198,21 @@ try {
   ok(s.days === 1, `jour rendu via methods (${s.days})`);
   ok(s.noteHidden === true, "note masquée quand capable");
   ok(s.err === null, "pas d'erreur");
+  // Survol du graphe : crosshair + tooltip avec les valeurs exactes.
+  await p4.waitForSelector("#stats-chart", { visible: true, timeout: 9000 });
+  const box = await p4.$eval("#stats-chart", (el) => {
+    const r = el.getBoundingClientRect();
+    return { x: r.left, y: r.top, w: r.width, h: r.height };
+  });
+  await p4.mouse.move(box.x + box.w * 0.4, box.y + box.h * 0.45);
+  await sleep(250);
+  const tip = await p4.evaluate(() => ({
+    hidden: document.querySelector(".stats-tip")?.hidden ?? true,
+    text: document.querySelector(".stats-tip")?.textContent ?? "",
+  }));
+  ok(tip.hidden === false, "survol → tooltip visible");
+  ok(/User/.test(tip.text) && /Agent/.test(tip.text),
+    `tooltip = date + user/agent (${tip.text.slice(0, 80)})`);
 } catch (e) {
   ok(false, `scénario methods+ok: ${e.message}`);
 }

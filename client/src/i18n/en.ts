@@ -953,7 +953,7 @@ export const en = {
   stats_top_agent: "Top agent", stats_top_model: "Top model",
   stats_dist_agents: "By agent", stats_dist_models: "By model",
   stats_chart_title: "Daily activity", stats_legend_active: "Active time",
-  stats_legend_msgs: "Messages", stats_chart_note: "each series on its own scale",
+  stats_legend_msgs: "Messages", stats_chart_note: "left axis: active time — right: messages",
   stats_others: "Others / unattributed",
   comp_view: "Open view",
   pv_unsupported: "Plugin views need a recent daemon — update it first.",
