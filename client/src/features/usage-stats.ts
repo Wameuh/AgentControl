@@ -21,18 +21,20 @@
 // jamais additionnés entre devises ; « n/r » quand l'agent ne rapporte
 // rien. Le modèle est « (inconnu) » tant que le journal n'a pas de
 // config_options « model » ou sysline `config_snapshot` (#523/#447
-// affinera la timeline). Les deux séries
-// du graphe sont normalisées chacune à son max — échelles propres,
-// noté sous la légende.
+// affinera la timeline). Le graphe a deux échelles : durée active à
+// gauche, messages à droite (#542).
 // ---------------------------------------------------------------------------
 
 import { $, esc, q } from "../core/dom";
-import { themeRgb } from "../core/chrome";
 import { call, isUnknownMethod } from "../core/rpc";
 import { app } from "../core/state";
 import { t } from "../i18n";
 import { icon } from "../ui/icons";
 import { nav } from "../ui/nav";
+import {
+  bindUsageChartHover,
+  drawUsageChart,
+} from "./usage-chart";
 import type { ConnectionManager } from "./connections";
 
 /** "default" = sentinelle de regroupement frontend — la passerelle
@@ -135,6 +137,12 @@ export class StatsPanel {
   /** ResizeObserver du canvas du graphe (rebind à chaque render —
    *  le DOM est reconstruit en innerHTML). */
   private chartRo: ResizeObserver | null = null;
+  /** Détacheur du survol/tap du graphe + index survolé + série
+   *  calendaire figée pour le rendu (évite de la recalculer à chaque
+   *  pointermove). */
+  private chartHoverOff: (() => void) | null = null;
+  private chartHover: number | null = null;
+  private chartDays: DayRow[] | null = null;
 
   constructor() {
     const v = Number(localStorage.getItem(LS_WIN));
@@ -382,7 +390,8 @@ export class StatsPanel {
     if (m < 60) return `${m}m`;
     const h = Math.floor(m / 60);
     if (h < 48) return m % 60 ? `${h}h${String(m % 60).padStart(2, "0")}` : `${h}h`;
-    return `${Math.floor(h / 24)}d${h % 24}h`;
+    const dd = Math.floor(h / 24);
+    return h % 24 ? `${dd}d${h % 24}h` : `${dd}d`;
   }
 
   /** Coûts par devise : « 1.23 USD · 4 ACU » — jamais fusionnés ;
@@ -721,7 +730,7 @@ export class StatsPanel {
   private chartHtml(): string {
     return (
       `<div class="stats-sec"><div class="stats-sec-title">${esc(t("stats_chart_title"))}</div>` +
-      `<canvas id="stats-chart"></canvas>` +
+      `<div class="stats-chart-wrap"><canvas id="stats-chart"></canvas></div>` +
       `<div class="stats-legend">` +
       `<span><i class="stats-dot" style="background:var(--accent)"></i>${esc(t("stats_legend_active"))}</span>` +
       `<span><i class="stats-dot" style="background:var(--warn)"></i>${esc(t("stats_legend_msgs"))}</span>` +
@@ -805,6 +814,10 @@ export class StatsPanel {
     this.syncNote();
     this.chartRo?.disconnect();
     this.chartRo = null;
+    this.chartHoverOff?.();
+    this.chartHoverOff = null;
+    this.chartHover = null;
+    this.chartDays = null;
     if (!this.effectiveCapable(this.selectedConn())) return; // note dédiée affichée
     if (this.err) {
       body.innerHTML = `<div class="stats-note err">${esc(this.err)}</div>`;
@@ -877,112 +890,39 @@ export class StatsPanel {
 
   /** Redessine le graphe quand le panneau change de largeur — le
    *  canvas suit `width:100%` en CSS, seul le backing store DPR est
-   *  à recaler (pattern drawMetrics du backlog). */
+   *  à recaler. La série calendaire est figée le temps du rendu pour
+   *  que le survol ne la recalcule pas à chaque pointermove. */
   private watchChart() {
     const c = $("stats-chart") as HTMLCanvasElement | null;
     if (!c) return;
+    this.chartDays = this.series();
     this.chartRo = new ResizeObserver(() => this.drawChart());
     this.chartRo.observe(c);
+    this.chartHoverOff = bindUsageChartHover(
+      c,
+      () => this.chartDays ?? [],
+      (s) => this.fmtDur(s),
+      (idx) => {
+        if (idx !== this.chartHover) {
+          this.chartHover = idx;
+          this.drawChart();
+        }
+      },
+    );
     this.drawChart();
   }
 
-  /** Barres = durée active / jour, courbe = messages / jour — canvas
-   *  maison (pas de lib de chart), couleurs = vars thème résolues.
-   *  Chaque série est normalisée à son propre max (échelles propres,
-   *  noté dans la légende). */
+  /** Barres = durée active / jour (axe gauche), courbe = messages /
+   *  jour (axe droit, cubique monotone) — canvas maison, couleurs =
+   *  vars thème résolues. Le rendu détaillé vit dans usage-chart.ts. */
   private drawChart() {
     const c = $("stats-chart") as HTMLCanvasElement | null;
     if (!c || !this.rows.length) return;
-    // Série calendaire continue (zéros pour les jours sans usage) —
-    // le graphe temporel garde les vrais écarts au lieu de collapsing
-    // les journées d'usage consécutives.
-    const days = this.series();
-    const w = c.clientWidth || 320;
-    const h = c.clientHeight || 140;
-    const dpr = window.devicePixelRatio || 1;
-    c.width = Math.round(w * dpr);
-    c.height = Math.round(h * dpr);
-    const ctx = c.getContext("2d");
-    if (!ctx) return;
-    ctx.scale(dpr, dpr);
-    const padT = 10, padB = 18, padL = 4, padR = 4;
-    const iw = w - padL - padR;
-    const ih = h - padT - padB;
-    let maxA = 0, maxM = 0;
-    for (const d of days) {
-      maxA = Math.max(maxA, d.active_secs);
-      maxM = Math.max(maxM, d.user_messages + d.agent_messages);
-    }
-    maxA = Math.max(maxA, 1);
-    maxM = Math.max(maxM, 1);
-
-    const dim = themeRgb("--dim") ?? "#888";
-    ctx.strokeStyle = dim;
-    ctx.fillStyle = dim;
-    ctx.lineWidth = 1;
-    ctx.globalAlpha = 0.25;
-    for (const g of [0, 0.5, 1]) {
-      const y = padT + ih * g;
-      ctx.beginPath();
-      ctx.moveTo(padL, y);
-      ctx.lineTo(w - padR, y);
-      ctx.stroke();
-    }
-    ctx.globalAlpha = 1;
-
-    const n = days.length;
-    const slot = iw / n;
-    const bw = Math.min(slot * 0.62, 26);
-    const accent = themeRgb("--accent") ?? "#cdb68c";
-    const warn = themeRgb("--warn") ?? "#e0c996";
-    days.forEach((d, i) => {
-      const x = padL + i * slot + (slot - bw) / 2;
-      const bh = (d.active_secs / maxA) * ih;
-      if (bh > 0) {
-        ctx.fillStyle = accent;
-        ctx.globalAlpha = 0.85;
-        ctx.fillRect(x, padT + ih - bh, bw, bh);
-        ctx.globalAlpha = 1;
-      }
+    const days = this.chartDays ?? this.series();
+    drawUsageChart(c, days, {
+      formatActive: (s) => this.fmtDur(s),
+      hoverIndex: this.chartHover,
     });
-    // Courbe messages : points centrés sur chaque slot.
-    ctx.strokeStyle = warn;
-    ctx.lineWidth = 1.5;
-    ctx.beginPath();
-    days.forEach((d, i) => {
-      const cx = padL + i * slot + slot / 2;
-      const cy = padT + ih * (1 - (d.user_messages + d.agent_messages) / maxM);
-      if (i === 0) ctx.moveTo(cx, cy);
-      else ctx.lineTo(cx, cy);
-    });
-    ctx.stroke();
-    ctx.fillStyle = warn;
-    for (const [i, d] of days.entries()) {
-      const m = d.user_messages + d.agent_messages;
-      if (!m) continue;
-      const cx = padL + i * slot + slot / 2;
-      const cy = padT + ih * (1 - m / maxM);
-      ctx.beginPath();
-      ctx.arc(cx, cy, 1.8, 0, Math.PI * 2);
-      ctx.fill();
-    }
-    // Étiquettes d'axe : ~8 dates max, espacées d'au moins ~34 px
-    // (un « MM-DD » 9px mesure ~28 px) — sinon elles se chevauchent
-    // quand la fenêtre est dense (30 j sur mobile).
-    ctx.font = "9px ui-monospace, SFMono-Regular, monospace";
-    ctx.fillStyle = dim;
-    ctx.textAlign = "center";
-    const maxTicks = Math.max(2, Math.floor(iw / 36));
-    const step = Math.max(1, Math.ceil(n / maxTicks));
-    const ticks: number[] = [];
-    for (let i = 0; i < n; i += step) ticks.push(i);
-    const lastTick = ticks[ticks.length - 1];
-    // Le dernier jour n'est ajouté que s'il reste assez de place
-    // après le tick précédent.
-    if ((n - 1 - lastTick) * slot >= 30) ticks.push(n - 1);
-    for (const i of ticks) {
-      ctx.fillText(days[i].date.slice(5), padL + i * slot + slot / 2, h - 5);
-    }
   }
 
   /** Un jour = ligne résumé cliquable + sous-lignes agents/modèles

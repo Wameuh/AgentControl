@@ -955,7 +955,7 @@ export const de: Record<Key, string> = {
   stats_top_agent: "Top-Agent", stats_top_model: "Top-Modell",
   stats_dist_agents: "Nach Agent", stats_dist_models: "Nach Modell",
   stats_chart_title: "Tagesaktivität", stats_legend_active: "Aktivzeit",
-  stats_legend_msgs: "Nachrichten", stats_chart_note: "jede Reihe hat eine eigene Skala",
+  stats_legend_msgs: "Nachrichten", stats_chart_note: "linke Achse: Aktivzeit — rechte: Nachrichten",
   stats_others: "Sonstige / nicht zugeordnet",
   comp_view: "Ansicht öffnen",
   pv_unsupported: "Plugin-Ansichten erfordern einen aktuellen Daemon — bitte aktualisieren.",

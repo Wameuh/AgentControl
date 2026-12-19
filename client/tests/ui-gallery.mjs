@@ -321,7 +321,15 @@ const SCREENS = [
   { id: "stats", title: "Stats d'usage", views: D, run: async (c) => {
     await c.hclick("tb-stats"); await sleep(700);
     // Déplie le premier jour pour montrer agents/modèles.
-    await c.p.evaluate(() => document.querySelector(".stats-day")?.click()); await sleep(300); } },
+    await c.p.evaluate(() => document.querySelector(".stats-day")?.click()); await sleep(300);
+    // Survol du graphe : crosshair + tooltip (jour proche du pic mocké).
+    const box = await c.p.$eval("#stats-chart", (el) => {
+      const r = el.getBoundingClientRect();
+      return { x: r.left, y: r.top, w: r.width, h: r.height };
+    });
+    await c.p.mouse.move(box.x + box.w * 0.74, box.y + box.h * 0.42);
+    await sleep(300);
+  } },
   { id: "a-propos", title: "À propos", views: ["desktop"], run: async (c) => { await c.hclick("tb-about"); } },
   // — Android —
   { id: "m-accueil", title: "Accueil Agents", views: A, run: async () => {} },
@@ -355,7 +363,10 @@ const SCREENS = [
   { id: "m-parametres", title: "Paramètres", views: A, run: async (c) => {
     await c.tap("#tb-more"); await c.clickText("#omenu .om-item", "param|settings|einstell|ajustes|régl"); } },
   { id: "m-stats", title: "Stats d'usage", views: A, run: async (c) => {
-    await c.tap("#tb-more"); await c.clickText("#omenu .om-item", "stats|usage|nutzung|estad"); await sleep(700); } },
+    await c.tap("#tb-more"); await c.clickText("#omenu .om-item", "stats|usage|nutzung|estad"); await sleep(700);
+    // Tap tactile sur le graphe → tooltip épinglé (sticky).
+    await c.tap("#stats-chart");
+  } },
   // ══ Couverture #497 — vues, dialogues et états manquants ══════════
   // — Paramètres : sections au-delà de Général/Notifications —
   { id: "parametres-apparence", title: "Paramètres — Apparence", views: ["desktop"], run: goSec("s-sec-appearance") },

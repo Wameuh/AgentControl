@@ -13,6 +13,7 @@ import { q } from "../core/escape";
 import { themeRgb } from "../core/chrome";
 import { icon } from "../ui/icons";
 import { getLang, t, type Key } from "../i18n";
+import { countAxisScale } from "./chart-math";
 
 export type SeriesKey = "pending" | "wip" | "workers_alive" | "working";
 
@@ -56,23 +57,6 @@ function decimate(samples: ChartSample[]): ChartSample[] {
     if (i % stride === 0 || i === pts.length - 1) out.push(s);
   });
   return out;
-}
-
-/** Échelle « nice » pour compteurs : pas ∈ {1,2,2.5,5}×10ⁿ giving ≥4
- *  graduations ; labels entiers tant que max ≤ 20 (pas de « 0,25 »
- *  sur des compteurs d'items). */
-function axisScale(maxV: number): { top: number; step: number } {
-  const m = Math.max(maxV, 1);
-  let step: number;
-  if (m <= 20) {
-    step = Math.max(1, Math.ceil(m / 4));
-  } else {
-    const mag = 10 ** Math.floor(Math.log10(m / 4));
-    const n = (m / 4) / mag;
-    step = (n <= 1 ? 1 : n <= 2 ? 2 : n <= 2.5 ? 2.5 : n <= 5 ? 5 : 10) * mag;
-  }
-  const top = Math.max(step, Math.ceil(m / step) * step);
-  return { top, step };
 }
 
 /** Pas de temps candidats pour les ticks X — le premier ≥ span/6
@@ -174,8 +158,8 @@ export function chartGeom(
     padB,
     iw,
     ih,
-    scaleL: showL ? axisScale(maxL) : null,
-    scaleR: showR ? axisScale(maxR) : null,
+    scaleL: showL ? countAxisScale(maxL) : null,
+    scaleR: showR ? countAxisScale(maxR) : null,
     maxL,
     maxR,
   };

@@ -64,7 +64,25 @@
 }
 
 /* Graphe temporel — canvas maison, largeur pleine. */
-#stats-chart { display: block; width: 100%; height: 140px; }
+#stats-chart { display: block; width: 100%; height: 150px; }
+/* Wrapper : positionnement du tooltip crosshair (.stats-tip absolu,
+   ajouté par bindUsageChartHover). pan-y : le scroll vertical reste
+   possible, les mouvements horizontaux arrivent en pointermove. */
+.stats-chart-wrap { position: relative; }
+.stats-chart-wrap canvas { touch-action: pan-y; cursor: crosshair; }
+.stats-tip {
+  position: absolute; z-index: 6; pointer-events: none;
+  background: var(--panel-solid); border: 1px solid var(--line-strong);
+  border-radius: 8px; padding: 6px 8px; font-size: 11px;
+  color: var(--ink); box-shadow: 0 6px 18px rgba(0, 0, 0, .35);
+  white-space: nowrap;
+}
+.stats-tip-t { color: var(--dim); font-size: 10px; margin-bottom: 3px; }
+.stats-tip-row {
+  display: flex; align-items: center; gap: 6px; line-height: 1.5;
+}
+.stats-tip-l { color: var(--dim); }
+.stats-tip-v { margin-left: auto; padding-left: 10px; font-weight: 600; }
 .stats-legend {
   display: flex; flex-wrap: wrap; gap: 3px 12px; padding-top: 4px;
   font-size: 11px; color: var(--dim);

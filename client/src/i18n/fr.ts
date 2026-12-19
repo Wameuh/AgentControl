@@ -952,7 +952,7 @@ export const fr: Record<Key, string> = {
   stats_top_agent: "Top agent", stats_top_model: "Top modèle",
   stats_dist_agents: "Par agent", stats_dist_models: "Par modèle",
   stats_chart_title: "Activité par jour", stats_legend_active: "Durée active",
-  stats_legend_msgs: "Messages", stats_chart_note: "chaque série a sa propre échelle",
+  stats_legend_msgs: "Messages", stats_chart_note: "échelle gauche : durée — droite : messages",
   stats_others: "Autres / non attribués",
   comp_view: "Ouvrir la vue",
   pv_unsupported: "Les vues plugin exigent un démon récent — mettez-le à jour.",
