@@ -412,12 +412,11 @@ export class Outbox {
       e.atts = e.atts.filter((a) => !bad.includes(a));
       this.deps.attach.discard(bad);
     }
-    // Rien à envoyer sans les pièces mortes (ni texte ni pièce ok) :
-    // le message ne peut pas partir vide — on le dit et on le retire.
-    if (
-      !e.text.trim() &&
-      !e.atts.some((a) => a.status === "ok" && a.abs)
-    ) {
+    // Plus rien à envoyer : ni texte ni pièce restante. Les survivantes
+    // sont ok ou up par construction — une up attend son upload puis
+    // partira (ou re-bloquera l'entrée si elle échoue), donc sa seule
+    // présence suffit à garder le message.
+    if (!e.text.trim() && !e.atts.length) {
       notify("warn", t("outbox_empty"));
       this.delete(e);
       return;

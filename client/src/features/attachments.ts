@@ -651,6 +651,11 @@ export class Attachments {
         this.paintChip(a);
         this.emit();
       }
+      // Abort arrivé pendant la dernière tranche — ou, pour un fichier
+      // vide, pendant create_path : sans ce test la boucle sortirait
+      // en « ok » et le fichier complet resterait orphelin dans
+      // .ac-uploads (l'entrée outbox qui l'a réclamé ne le référence plus).
+      if (a.aborted) throw ABORT;
       a.status = "ok";
     } catch (e) {
       if (e === ABORT || a.aborted) {
