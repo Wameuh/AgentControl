@@ -21,9 +21,11 @@
 //! vide — jamais d'erreur sur le journal) et calcule les agrégats à la
 //! volée sur les timestamps des items AgentBacklog
 //! (`--list --all` : created/started/done → lead time, attente file,
-//! items terminés/jour) + le pic de workers de la série. Un
-//! agentbacklog indisponible ne prive pas la réponse de la série
-//! (`items_available:false`, champs items → null).
+//! items terminés/jour) + le pic de workers de la série. Les mêmes
+//! agrégats sont calculés sur la fenêtre PRÉCÉDENTE de même durée
+//! (`aggregates_prev`, `null` pour « all ») pour les tendances des
+//! cartes. Un agentbacklog indisponible ne prive pas la réponse de la
+//! série (`items_available:false`, champs items → null).
 
 use super::orch::{
     acwait_live_sids, counts_as_working, now_secs, task_poppable, task_status, OrchProbe, Task,
@@ -448,8 +450,12 @@ impl Daemon {
         let mpath = metrics_path(&self.orch.cfg.read().unwrap());
         // Lecture unique du journal puis répartition en mémoire :
         // fenêtre courante = `ts >= since` ; précédente =
-        // `[since - span, since[` — bornes exclusives qui évitent le
-        // double comptage d'un sample exactement à `since`.
+        // `[since - span, since[` — borne haute EXCLUSIVE pour les
+        // samples (un point à `since` ne compte que dans la courante,
+        // pas de double comptage). Côté items, `aggregates` garde son
+        // `<= until` historique — un événement exactement à `since`
+        // compterait dans les deux fenêtres, cas négligeable sur des
+        // timestamps flottants.
         let prev_since = since.zip(span).map(|(s, sp)| s - sp);
         let (all, corrupt) = read_samples(&mpath);
         let (samples, prev_samples) = split_windows(all, since, prev_since);
