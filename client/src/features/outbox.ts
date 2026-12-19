@@ -90,10 +90,26 @@ export class Outbox {
     return this.count(sid) > 0;
   }
 
-  /** Sessions ayant au moins une entrée — pour la réconciliation
-   *  avec la liste des sessions connue du client. */
-  sids(): string[] {
-    return [...this.entries.keys()];
+  /** Purge les sessions absentes de `known` — après CONFIRMATION
+   *  session_info : la liste sessions est paginée et le tri du démon
+   *  bouge entre pages, une session vivante peut manquer
+   *  transitoirement (et une purge détruit message + pièces). Seul
+   *  « unknown session » prouve la mort ; succès ou autre erreur
+   *  (conn down, timeout) → on conserve. */
+  async dropMissing(known: Set<string>) {
+    const missing = [...this.entries.keys()].filter((sid) => !known.has(sid));
+    await Promise.all(
+      missing.map(async (sid) => {
+        const conn = this.entries.get(sid)?.[0]?.conn ?? "";
+        const alive = await call("session_info", {
+          session: sid,
+          conn,
+        })
+          .then(() => true)
+          .catch((e) => !/unknown session/i.test(String(e)));
+        if (!alive) this.dropSession(sid);
+      }),
+    );
   }
 
   /** Aperçu du 1er message en attente (puce résumé mobile/panneau
@@ -355,39 +371,48 @@ export class Outbox {
   private async flush(e: OutboxEntry) {
     const list = this.entries.get(e.sid);
     if (!list || list[0] !== e) return;
-    // Génération de contexte : /clear, /new, rebind (session/new côté
-    // démon) remettent native_session_id à None puis à un nouvel id —
-    // un prompt de l'ancien cycle ne doit pas partir dans le neuf,
-    // même si l'event session_cleared n'a pas été reçu (session en
-    // arrière-plan, hors subscription live). Même sort que la purge :
-    // ni brouillon ni envoi, pièces revendiquées détruites. Info
-    // illisible → on tente quand même : le send échouera proprement
-    // si la session est vraiment morte.
-    if (e.nativeSid) {
-      const info = await call<{ meta?: { native_session_id?: string } }>(
-        "session_info",
-        { session: e.sid, conn: e.conn ?? "" },
-      ).catch(() => null);
-      if (info?.meta && info.meta.native_session_id !== e.nativeSid) {
-        this.drop(e.sid, e);
-        this.deps.attach.discard(e.atts);
-        this.deps.refreshQueue();
-        return;
-      }
-    }
+    // sending dès le départ : cancel() refuse le retrait pendant TOUT
+    // le flush — y compris l'attente session_info du check de
+    // génération (sinon le message partirait après un retrait accepté
+    // et resterait aussi dans le brouillon).
     e.sending = true;
-    const files = e.atts
-      .filter((a) => a.status === "ok" && a.abs)
-      .map((a) => ({ name: a.name, path: a.abs }));
-    const atLines = files
-      .map((f) => `[fichier joint: ${f.name} → ${f.path}]`)
-      .join("\n");
-    const payload = e.text
-      ? atLines
-        ? `${e.text}\n\n${atLines}`
-        : e.text
-      : atLines;
     try {
+      // Génération de contexte : /clear, /new, rebind (session/new côté
+      // démon) remettent native_session_id à None puis à un nouvel id —
+      // un prompt de l'ancien cycle ne doit pas partir dans le neuf,
+      // même si l'event session_cleared n'a pas été reçu (session en
+      // arrière-plan, hors subscription live). Même sort que la purge :
+      // ni brouillon ni envoi, pièces revendiquées détruites. Info
+      // illisible → on tente quand même : le send échouera proprement
+      // si la session est vraiment morte.
+      if (e.nativeSid) {
+        const info = await call<{ meta?: { native_session_id?: string } }>(
+          "session_info",
+          { session: e.sid, conn: e.conn ?? "" },
+        ).catch(() => null);
+        // L'attente a suspendu le flush : une purge (session_cleared,
+        // delete, reconcile) a pu retirer l'entrée — ne plus rien
+        // toucher si ce n'est plus la tête (ses pièces sont déjà
+        // disposées, un discard ici frapperait des Att reprises).
+        if (this.entries.get(e.sid)?.[0] !== e) return;
+        if (info?.meta && info.meta.native_session_id !== e.nativeSid) {
+          this.drop(e.sid, e);
+          this.deps.attach.discard(e.atts);
+          this.deps.refreshQueue();
+          return;
+        }
+      }
+      const files = e.atts
+        .filter((a) => a.status === "ok" && a.abs)
+        .map((a) => ({ name: a.name, path: a.abs }));
+      const atLines = files
+        .map((f) => `[fichier joint: ${f.name} → ${f.path}]`)
+        .join("\n");
+      const payload = e.text
+        ? atLines
+          ? `${e.text}\n\n${atLines}`
+          : e.text
+        : atLines;
       if (payload.trim()) {
         await call("send", {
           session: e.sid,
@@ -408,10 +433,14 @@ export class Outbox {
     } catch (err) {
       showErr(String(err));
       // Envoi refusé : rien n'est parti — texte au brouillon de sa
-      // session, pièces ok/vivantes rendues aux chips.
-      this.drop(e.sid, e);
-      this.deps.restoreDraft(e.sid, e.text);
-      this.releaseAtts(e);
+      // session, pièces ok/vivantes rendues aux chips. Mais si une
+      // purge a retiré l'entrée pendant le send, ses pièces sont déjà
+      // disposées : ne rien restaurer (double rendu de chips mortes).
+      if (this.entries.get(e.sid)?.includes(e)) {
+        this.drop(e.sid, e);
+        this.deps.restoreDraft(e.sid, e.text);
+        this.releaseAtts(e);
+      }
       this.deps.refreshQueue();
     } finally {
       e.sending = false;

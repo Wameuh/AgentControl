@@ -1776,14 +1776,13 @@ export class Composer {
    *  disparue d'un snapshot) pendant qu'une autre est affichée
    *  laisserait ses entrées invisibles et leurs uploads aveugles.
    *  Appelée à chaque liste rafraîchie ; liste vide = snapshot pas
-   *  encore chargé, on ne tranche pas. */
+   *  encore chargé, on ne tranche pas. L'absence est confirmée par
+   *  session_info avant purge — la liste paginée peut sauter une
+   *  session vivante transitoirement. */
   reconcileSessions(list: SessionMeta[]) {
     if (!list.length) return;
     const known = new Set(list.map((s) => s.id));
-    for (const sid of this.outbox.sids()) {
-      if (!known.has(sid)) this.outbox.dropSession(sid);
-    }
-    this.syncQueueChrome();
+    void this.outbox.dropMissing(known).then(() => this.syncQueueChrome());
   }
 
   /** Capacité « fichiers » du démon courant (injecté depuis conns.cap)
