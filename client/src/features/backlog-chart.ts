@@ -43,9 +43,6 @@ export const CHART_SERIES: SeriesDef[] = [
   { key: "working", cssVar: "--st-compact", labelKey: "bl_m_working", axis: "R" },
 ];
 
-const seriesDef = (k: SeriesKey): SeriesDef =>
-  CHART_SERIES.find((s) => s.key === k) ?? CHART_SERIES[0];
-
 /** Décimation régulière — le serveur borne déjà la série (~40 Kio),
  *  ce plafond ne sert que de garde-fou client. */
 const MAX_PTS = 800;

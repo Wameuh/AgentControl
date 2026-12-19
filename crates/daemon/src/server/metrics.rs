@@ -241,10 +241,13 @@ fn window_secs(w: Option<&str>) -> Result<(Option<f64>, String)> {
     Ok((Some(secs), w))
 }
 
-/// Série du journal `path` bornée à `[since, until]` (None = non borné
-/// de ce côté) — (samples, lignes corrompues ignorées). Fichier absent
-/// → vide.
-fn read_samples(path: &Path, since: Option<f64>, until: Option<f64>) -> (Vec<Value>, u64) {
+/// Série complète du journal `path` — (samples, lignes corrompues
+/// ignorées). Fichier absent → vide. Le découpage en fenêtres
+/// (courante / précédente) se fait en mémoire côté appelant : une
+/// seule lecture+parse par RPC — le journal peut atteindre ~100 k
+/// lignes et `backlog_metrics` est interrogée en continu par le
+/// client (~4 s).
+fn read_samples(path: &Path) -> (Vec<Value>, u64) {
     let Ok(txt) = std::fs::read_to_string(path) else {
         return (Vec::new(), 0);
     };
@@ -259,13 +262,7 @@ fn read_samples(path: &Path, since: Option<f64>, until: Option<f64>) -> (Vec<Val
                 // Pas de `ts` exploitable → inutilisable : comptée
                 // corrompue, symétrique de `compact` qui la droppe.
                 None => corrupt += 1,
-                Some(ts)
-                    if since.is_none_or(|s| ts >= s)
-                        && until.is_none_or(|u| ts <= u) =>
-                {
-                    out.push(v)
-                }
-                Some(_) => {}
+                Some(_) => out.push(v),
             },
             Err(_) => corrupt += 1,
         }
@@ -425,7 +422,23 @@ impl Daemon {
         let now = now_secs();
         let since = span.map(|s| now - s);
         let mpath = metrics_path(&self.orch.cfg.read().unwrap());
-        let (samples, corrupt) = read_samples(&mpath, since, None);
+        // Lecture unique du journal puis répartition en mémoire :
+        // fenêtre courante = `ts >= since` ; précédente =
+        // `[since - span, since[` — bornes exclusives qui évitent le
+        // double comptage d'un sample exactement à `since`.
+        let prev_since = since.zip(span).map(|(s, sp)| s - sp);
+        let (all, corrupt) = read_samples(&mpath);
+        let mut samples = Vec::new();
+        let mut prev_samples = Vec::new();
+        for v in all {
+            // `ts` est garanti par read_samples (sinon ligne corrompue).
+            let t = v.get("ts").and_then(Value::as_f64).unwrap_or(f64::NAN);
+            if since.is_none_or(|s| t >= s) {
+                samples.push(v);
+            } else if prev_since.is_some_and(|p| t >= p) {
+                prev_samples.push(v);
+            }
+        }
         // Items = source des agrégats lead-time/attente — best-effort :
         // binaire non résolvable ou --list en échec → agrégats null.
         let items = match self.orch_agentbacklog_bin().await {
@@ -441,25 +454,20 @@ impl Daemon {
         // de la forme (~800 points côté client).
         let agg = aggregates(items.as_deref(), &samples, since, span, None, now);
         // Fenêtre PRÉCÉDENTE de même durée → `aggregates_prev` alimente
-        // les tendances des cartes (▲/▼). Fenêtre « all » non bornée ou
-        // `since` absent → pas de base de comparaison (null). Les
-        // items sont réutilisés tels quels : `aggregates` filtre sur
-        // l'horodatage de l'événement, borne haute `until` = début de
-        // la fenêtre courante.
+        // les tendances des cartes (▲/▼). Fenêtre « all » non bornée →
+        // pas de base de comparaison (null). Les items sont réutilisés
+        // tels quels : `aggregates` filtre sur l'horodatage de
+        // l'événement, borne haute `until` = début de la fenêtre
+        // courante.
         let aggregates_prev = match (since, span) {
-            (Some(cur_since), Some(sp)) => {
-                let prev_since = cur_since - sp;
-                let (prev_samples, _) =
-                    read_samples(&mpath, Some(prev_since), Some(cur_since));
-                Some(aggregates(
-                    items.as_deref(),
-                    &prev_samples,
-                    Some(prev_since),
-                    Some(sp),
-                    Some(cur_since),
-                    cur_since,
-                ))
-            }
+            (Some(cur_since), Some(sp)) => Some(aggregates(
+                items.as_deref(),
+                &prev_samples,
+                Some(cur_since - sp),
+                Some(sp),
+                Some(cur_since),
+                cur_since,
+            )),
             _ => None,
         };
         Ok(json!({

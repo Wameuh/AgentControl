@@ -187,7 +187,12 @@ body.android #bl-mw { min-height: 44px; font-size: 12px; }
 /* Bouton « agrandir » + chips de légende : cibles 44px / texte lisible. */
 body.android .bl-m-expand { width: 44px; height: 44px; }
 body.android .bl-m-expand .ic { width: 16px; height: 16px; }
-body.android .bl-m-chip { padding: 6px 2px; }
+/* Chips de légende = interrupteurs de séries : cibles tactiles 44px
+   (revue #604 — ~30 px avant). */
+body.android .bl-m-chip {
+  min-width: 44px; min-height: 44px; padding: 6px 8px;
+  display: inline-flex; align-items: center; justify-content: center;
+}
 body.android .bl-m-tip { font-size: 12px; }
 body.android .bl-m-overlay-x { width: 44px; height: 44px; }
 /* Steppers orchestrateur : cibles 44px (18px sur desktop — M-22). */

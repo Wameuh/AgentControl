@@ -516,7 +516,7 @@ export class BacklogView {
       `${this.metricsAvail}|${this.metricsOpen}|${this.metricsWin}|` +
       JSON.stringify([...this.metricsHidden].sort()) +
       (this.metrics
-        ? `${this.metrics.sample_count}|${this.metrics.samples?.at(-1)?.ts}|${JSON.stringify(this.metrics.aggregates)}`
+        ? `${this.metrics.sample_count}|${this.metrics.samples?.at(-1)?.ts}|${JSON.stringify(this.metrics.aggregates)}|${JSON.stringify(this.metrics.aggregates_prev)}`
         : "null") +
       // Steppers : seules les valeurs affichées comptent (le reste de
       // params_values est stable et inutile à sérialiser à chaque poll).
