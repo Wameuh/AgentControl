@@ -89,10 +89,13 @@ export function renderSessionBar() {
   const size = s.context_size;
   let ctxGauge = "";
   if (!ctxEl.hidden && used != null && size) {
-    const pct = Math.min(100, Math.round((used / size) * 100));
+    // Libellé non plafonné comme le desktop (« Contexte 143 % » quand
+    // le dépassement est rapporté) ; seul le remplissage de la barre
+    // est borné à 100 %.
+    const pct = Math.round((used / size) * 100);
     ctxGauge =
       `<span class="m-ctx${ctxEl.classList.contains("ctx-hot") ? " hot" : ""}" title="${q(esc(ctxEl.title))}">` +
-      `<i class="m-ctx-bar"><b style="width:${pct}%"></b></i>` +
+      `<i class="m-ctx-bar"><b style="width:${Math.min(100, pct)}%"></b></i>` +
       `<span class="m-ctx-pct">${pct}%</span></span>`;
   } else {
     // Pas de mesure (agent sans usage_update → pastille « non

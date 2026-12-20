@@ -129,6 +129,10 @@ const check = (label, cond, extra = "") => {
   console.log(`${cond ? "PASS" : "FAIL"} ${label}${extra ? " — " + extra : ""}`);
   if (!cond) fail++;
 };
+// Agents avec source de consommation dans la fixture (miroir de CONS
+// dans ui-scenario.js) — les autres (codex…) n'en rapportent pas et
+// les assertions positives ne s'appliquent pas.
+const HAS_CONS = AGENT === "devin" || AGENT === "claude";
 
 // Session r5 = cas pire (bypass + modèle long swe-2-max / opus).
 await open("r5");
@@ -136,8 +140,11 @@ let m = await measure();
 console.log(JSON.stringify(m, null, 1));
 check("m-ctx visible", !!m.ctx && !m.ctx.hidden && m.ctx.w > 30, JSON.stringify(m.ctx));
 check("m-ctx dans le viewport", m.ctx && m.ctx.x >= 0 && m.ctx.right <= m.vw + 0.5);
-check("m-cost visible", !!m.cost && !m.cost.hidden && m.cost.w > 10, JSON.stringify(m.cost));
-check("m-cost dans le viewport", m.cost && m.cost.x >= 0 && m.cost.right <= m.vw + 0.5);
+check("m-cost " + (HAS_CONS ? "visible" : "absent"),
+  HAS_CONS ? (!!m.cost && !m.cost.hidden && m.cost.w > 10) : (!m.cost || m.cost.hidden === true),
+  JSON.stringify(m.cost));
+if (HAS_CONS)
+  check("m-cost dans le viewport", m.cost && m.cost.x >= 0 && m.cost.right <= m.vw + 0.5);
 check("sous-titre une ligne (hauteur barre ~tb-h)", m.sbarH && m.sbarH <= 90, `h=${m.sbarH}`);
 check("libellés config ellipsés (preuve que sans jauge le % serait coupé)", m.subTxtEllipsis === true);
 
@@ -152,7 +159,9 @@ const sheet = await p.evaluate(() => {
     title: e.getAttribute("title") };
 });
 console.log("ss-cost:", JSON.stringify(sheet));
-check("#ss-cost affiché dans la feuille", !!sheet && sheet.w > 10, JSON.stringify(sheet));
+check("#ss-cost " + (HAS_CONS ? "affiché" : "absent") + " dans la feuille",
+  HAS_CONS ? (!!sheet && sheet.w > 10) : sheet === null,
+  JSON.stringify(sheet));
 await p.keyboard.press("Escape");
 await sleep(400);
 
@@ -161,15 +170,17 @@ await open("r6");
 m = await measure();
 console.log(JSON.stringify(m, null, 1));
 check("r6: m-ctx hot (≥80 %)", m.hot === true, `pct=${m.ctxPct?.text}`);
-check("r6: m-cost présent", !!m.cost && !m.cost.hidden, JSON.stringify(m.cost));
+check("r6: m-cost " + (HAS_CONS ? "présent" : "absent"),
+  HAS_CONS ? (!!m.cost && !m.cost.hidden) : (!m.cost || m.cost.hidden === true),
+  JSON.stringify(m.cost));
 
 // Agent sans source de conso : sous --agents=codex toutes les
 // sessions ouvertes prennent les caps codex → pas de pastille.
-if (AGENT === "codex") {
+if (!HAS_CONS) {
   await open("r5");
   m = await measure();
   console.log(JSON.stringify(m, null, 1));
-  check("codex: pas de m-cost", !m.cost || m.cost.hidden === true, JSON.stringify(m.cost));
+  check("sans source: pas de m-cost", !m.cost || m.cost.hidden === true, JSON.stringify(m.cost));
 }
 
 await browser.close();
