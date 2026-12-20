@@ -19,6 +19,11 @@ import { sessionConfigParts } from "../features/modelbar";
 import { refreshSessionSheet } from "./session-sheet";
 
 let gemCls = "";
+// Dernier HTML du sous-titre rendu — subEl.innerHTML se resérialise
+// (width:60% → width: 60%;) donc la comparaison DOM ne filtrait plus
+// rien : sans ce cache, chaque render (ticks 1 s compacting/retry)
+// réécrivait le sous-arbre pour rien.
+let lastSubHtml = "";
 
 /** Câble les trois zones de la barre — Android uniquement (le reste de
  *  l'app garde titlebar + chat-header). ← dépile « session » de la pile
@@ -125,7 +130,10 @@ export function renderSessionBar() {
   const subEl = $("m-sbar-sub");
   // Chevron = affordance « tap → feuille » (mockup : sous-titre ⌄).
   const html = `${bp ? icon("warn") : ""}${ctxGauge}${costChip}<span class="m-sub-t">${esc(sub.join(" · "))}</span>${icon("chev-down")}`;
-  if (subEl.innerHTML !== html) subEl.innerHTML = html;
+  if (lastSubHtml !== html) {
+    lastSubHtml = html;
+    subEl.innerHTML = html;
+  }
   subEl.title = bp ? t("bypass_tip") : "";
   $("m-sbar-stop").hidden = ($("btn-cancel") as HTMLElement).hidden;
 }

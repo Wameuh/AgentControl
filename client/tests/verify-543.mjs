@@ -1,6 +1,6 @@
 // Vérif #543 — jauge contexte + pastille consommation dans la barre de
 // session mobile à 360 px (cas pire : bypass + nom de modèle long).
-// Usage : node tests/verify-543.mjs [devin|claude]
+// Usage : node tests/verify-543.mjs [devin|claude|codex]
 import puppeteer from "puppeteer-core";
 import { startVitePreview } from "./lib/vite-preview.mjs";
 import { readFileSync, readdirSync, existsSync } from "node:fs";
