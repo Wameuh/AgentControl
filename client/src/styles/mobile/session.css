@@ -225,6 +225,33 @@ body.android #m-sbar-sub .m-sub-t {
   overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
 }
 body.android #m-sbar-sub .ic { width: 12px; height: 12px; flex: none; }
+/* Mini-jauge contexte (#543) : item flex:none du sous-titre — visible
+   sans tap quelle que soit la longueur des libellés de config (le
+   .m-sub-t ellipsise autour). Barre fine + % ; .hot = même seuil que
+   la pastille desktop (≥80 % ou compact off sous le seuil). */
+body.android #m-sbar-sub .m-ctx {
+  display: inline-flex; align-items: center; gap: 4px; flex: none;
+  cursor: default;
+}
+body.android #m-sbar-sub .m-ctx-bar {
+  width: 34px; height: 3px; flex: none; border-radius: 2px;
+  background: rgba(var(--tint-rgb), .14); overflow: hidden;
+}
+body.android #m-sbar-sub .m-ctx-bar b {
+  display: block; height: 100%; border-radius: 2px; background: var(--accent);
+}
+body.android #m-sbar-sub .m-ctx.hot .m-ctx-bar b { background: var(--err); }
+body.android #m-sbar-sub .m-ctx-pct {
+  font-size: 11px; color: var(--dim); font-variant-numeric: tabular-nums;
+}
+body.android #m-sbar-sub .m-ctx.hot .m-ctx-pct { color: var(--err); }
+/* Pastille consommation (#543) : même gabarit que .badge desktop,
+   compacte — unité native du provider (devise / ACU / credits). */
+body.android #m-sbar-sub .m-cost {
+  flex: none; font-size: 10.5px; padding: 1px 7px; border-radius: 999px;
+  border: 1px solid var(--line); background: rgba(var(--tint-rgb), .07);
+  color: var(--muted); font-variant-numeric: tabular-nums;
+}
 body.android #m-sbar-stop {
   width: 44px; height: 44px; border-radius: 50%; margin-right: 2px;
   border: 1px solid var(--line-strong);
@@ -288,6 +315,11 @@ body.android #ss-rename .ic { width: 15px; height: 15px; }
 body.android #ss-sub {
   font-size: 12px; color: var(--dim);
   margin-top: 3px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
+}
+/* Pastille consommation (#543) : même .badge que le header desktop —
+   sous la sous-ligne, unité native du provider, infobulle cost_title. */
+body.android #ss-cost {
+  display: inline-block; width: fit-content; margin-top: 6px; font-size: 12px;
 }
 body.android .ss-sec { display: flex; flex-direction: column; }
 body.android .ss-label {

@@ -17,7 +17,7 @@ import type { SessionMeta } from "../core/types";
 import { sessionBypass } from "../features/bypass";
 import { renderOptsMirror } from "../features/opts-mirror";
 import { autoRetryAt, dotIcon, errorAutoRetry, sessionDisplayTitle, sessionStateLabel } from "../features/status";
-import { fmtDur } from "../core/format";
+import { fmtDur, formatConsumption } from "../core/format";
 import { icon } from "../ui/icons";
 import type { SheetItem } from "../ui/nav";
 
@@ -114,8 +114,20 @@ function renderHead(s: SessionMeta) {
     `<div id="ss-titles"><div id="ss-title-row">` +
     `<span id="ss-title">${esc(sessionDisplayTitle(s))}</span>` +
     `<button id="ss-rename" type="button" title="${esc(t("ctx_rename"))}" aria-label="${esc(t("ctx_rename"))}">${icon("edit")}</button>` +
-    `</div><div id="ss-sub">${esc(subLine(s))}</div></div>`;
+    `</div><div id="ss-sub">${esc(subLine(s))}</div>${costChip(s)}</div>`;
   $("ss-rename").onclick = () => renameTitle(s);
+}
+
+/** Pastille consommation (#520) dans la feuille Session — parité
+ *  mobile (#543) : même libellé formatConsumption et même infobulle
+ *  cost_title que la pastille #chat-cost du header desktop, unité
+ *  native du provider (devise ISO / ACU / credits). Absente = aucune
+ *  source n'a rapporté → rien affiché (codex, vieilles sessions). */
+function costChip(s: SessionMeta): string {
+  const c = s.consumption;
+  if (!c || !Number.isFinite(c.amount)) return "";
+  const txt = formatConsumption(c.amount, c.unit);
+  return `<span id="ss-cost" class="badge" title="${q(esc(t("cost_title", { amount: txt })))}">${esc(txt)}</span>`;
 }
 
 function subLine(s: SessionMeta): string {

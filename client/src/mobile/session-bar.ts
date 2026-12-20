@@ -7,13 +7,13 @@
 // ---------------------------------------------------------------------------
 
 import { app } from "../core/state";
-import { $, esc } from "../core/dom";
+import { $, esc, q } from "../core/dom";
 import { isAndroid } from "../core/chrome";
 import { icon } from "../ui/icons";
 import { nav } from "../ui/nav";
 import { t } from "../i18n";
 import { autoRetryAt, dotCls, dotIcon, errorAutoRetry, sessionDisplayTitle, sessionStateLabel } from "../features/status";
-import { fmtDur } from "../core/format";
+import { fmtDur, formatConsumption } from "../core/format";
 import { sessionBypass } from "../features/bypass";
 import { sessionConfigParts } from "../features/modelbar";
 import { refreshSessionSheet } from "./session-sheet";
@@ -71,15 +71,45 @@ export function renderSessionBar() {
   // le libellé bypass_badge (« Bypass actif ») lève l'ambiguïté (#490).
   const bp = sessionBypass(s);
   const sub = [...(bp ? [t("bypass_badge")] : []), ...sessionConfigParts(s)];
-  // Jauge desktop = « Contexte N % » + barre : sous-titre = le même
-  // libellé pourcentage (lisible, cohérent avec le desktop) ; les
-  // tokens exacts restent dans .ctx-tok, lus par la feuille Session.
+  // Jauge contexte dédiée (#543) : sous m-in-session la pastille
+  // #chat-ctx est masquée par CSS et le % finissait en DERNIER dans le
+  // sous-titre ellipsisé — invisible dès que les libellés de config
+  // sont longs. La mini-jauge est un item flex:none du sous-titre :
+  // toujours rendue, avant les libellés qui ellipsisent. Seuils
+  // identiques au desktop (classe ctx-hot de #chat-ctx : ≥80 % ou
+  // seuil compact franchi compact off) ; les tokens exacts restent
+  // dans .ctx-tok, lus par la feuille Session et l'infobulle.
   const ctxEl = $("chat-ctx");
-  const ctxTxt =
-    ctxEl.querySelector(".ctx-pct")?.textContent?.trim() ||
-    ctxEl.querySelector(".ctx-tok")?.textContent ||
-    ctxEl.textContent;
-  if (!ctxEl.hidden && ctxTxt) sub.push(ctxTxt);
+  const used = s.context_used;
+  const size = s.context_size;
+  let ctxGauge = "";
+  if (!ctxEl.hidden && used != null && size) {
+    const pct = Math.min(100, Math.round((used / size) * 100));
+    ctxGauge =
+      `<span class="m-ctx${ctxEl.classList.contains("ctx-hot") ? " hot" : ""}" title="${q(esc(ctxEl.title))}">` +
+      `<i class="m-ctx-bar"><b style="width:${pct}%"></b></i>` +
+      `<span class="m-ctx-pct">${pct}%</span></span>`;
+  } else {
+    // Pas de mesure (agent sans usage_update → pastille « non
+    // rapporté ») : repli historique — le libellé reste dans le
+    // sous-titre ellipsisé.
+    const ctxTxt =
+      ctxEl.querySelector(".ctx-pct")?.textContent?.trim() ||
+      ctxEl.querySelector(".ctx-tok")?.textContent ||
+      ctxEl.textContent;
+    if (!ctxEl.hidden && ctxTxt) sub.push(ctxTxt);
+  }
+  // Consommation de session (#520) : parité mobile (#543) — même
+  // formatConsumption que la pastille #chat-cost du header desktop,
+  // en pastille compacte du sous-titre (unité native : devise ISO ou
+  // ACU/credits). Absente = aucune source n'a rapporté → rien affiché.
+  const c = s.consumption;
+  let costChip = "";
+  if (c && Number.isFinite(c.amount)) {
+    const txt = formatConsumption(c.amount, c.unit);
+    costChip =
+      `<span class="m-cost" title="${q(esc(t("cost_title", { amount: txt })))}">${esc(txt)}</span>`;
+  }
   if (st === "dead" || st === "failed" || st === "interrupted") {
     const badge = $("chat-state");
     if (badge.textContent) sub.push(badge.textContent);
@@ -94,7 +124,7 @@ export function renderSessionBar() {
   }
   const subEl = $("m-sbar-sub");
   // Chevron = affordance « tap → feuille » (mockup : sous-titre ⌄).
-  const html = `${bp ? icon("warn") : ""}<span class="m-sub-t">${esc(sub.join(" · "))}</span>${icon("chev-down")}`;
+  const html = `${bp ? icon("warn") : ""}${ctxGauge}${costChip}<span class="m-sub-t">${esc(sub.join(" · "))}</span>${icon("chev-down")}`;
   if (subEl.innerHTML !== html) subEl.innerHTML = html;
   subEl.title = bp ? t("bypass_tip") : "";
   $("m-sbar-stop").hidden = ($("btn-cancel") as HTMLElement).hidden;
