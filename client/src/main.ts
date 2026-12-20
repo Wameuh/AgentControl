@@ -264,6 +264,11 @@ renderer.bind({
     chat.updateCtx();
     chat.updateRateLimit();
     chat.updateConsumption();
+    // Jauge/conso mobile (#543) : les events usage_update /
+    // consumption_update / rate_limit ne passent pas par updateHeader
+    // — sans ce render la barre et la feuille Session resteraient
+    // figées pendant un long tour là où le desktop bouge.
+    renderSessionBar();
   },
   statusChanged: () => void sidebar.refresh(),
   openSession: (id) => void chat.open(id, false, "", true),

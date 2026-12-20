@@ -516,6 +516,14 @@
   }
   const meta = (id) => SESSIONS.find((s) => s.id === id) ?? SESSIONS[4];
   const agentOf = (id) => meta(id).agent;
+  // Consommation cumulée par session (#520) — unité native du provider,
+  // dérivée de l'agent de la session (claude = USD équivalent-API via
+  // usage_update, devin = ACU via sonde sessions.db). Les agents sans
+  // source (codex, cursor…) n'en rapportent pas → champ absent.
+  const CONS = {
+    claude: { amount: 13.61, unit: "USD" },
+    devin: { amount: 2.35, unit: "ACU" },
+  };
 
   let seq = 0;
   const E = (o) => ({ seq: ++seq, ts: "14:" + String(10 + (seq % 50)).padStart(2, "0"), ...o });
@@ -764,8 +772,10 @@
           const ev = EVENTS(s.id);
           const pending = s.state === "waiting_input"
             ? (s.id === "r15" ? ["p9"] : ["p1"]) : [];
+          const cons = CONS[s.agent];
           return Promise.resolve({
-            meta: s, alive: !["dead", "asleep", "interrupted"].includes(s.state),
+            meta: cons ? { ...s, consumption: cons } : s,
+            alive: !["dead", "asleep", "interrupted"].includes(s.state),
             pending,
             last_seq: ev.length, steps: s.id === "r5" ? STEPS : undefined,
           });
