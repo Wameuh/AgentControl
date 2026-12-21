@@ -14,6 +14,10 @@ const CHROMIUM = process.env.CHROMIUM ?? "/usr/bin/chromium";
 const CAP = 40; // events max par page — sous PAGE=50 : chaque page est tronquée
 
 const MOCK = `(function () {
+  // Fond animé (mesh-bg) off : sa boucle rAF non cadencée dévie des
+  // centaines de tris canvas en software-rendu headless et affame les
+  // evaluate/waitForFunction du test — sans rapport avec le scénario.
+  try { localStorage.setItem("ac-bganim", "0"); } catch {}
   const CAP = ${CAP};
   const J = [];
   for (let s = 1; s <= 650; s++) {

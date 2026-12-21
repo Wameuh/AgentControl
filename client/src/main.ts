@@ -604,6 +604,16 @@ void listen<{ conn: string; why?: string; gen?: number } | string>("conn-dead", 
 
 // --- Events sessions (push du démon via le bridge Tauri) ---------------------
 
+// Trou de rejeu côté client : le subscribe a annoncé des events sautés
+// (borne octets) ou un resync Lagged en a perdu — la fenêtre affichée a
+// un gap → rechargement ciblé, sans resouscrire.
+await listen<{ session: string; conn?: string }>(
+  "session-replay-gap",
+  ({ payload }) => {
+    void chat.recoverReplay(payload.session, payload.conn ?? "");
+  },
+);
+
 // Rejeu du backlog `subscribe` (#555) : le démon marque `replay:true`
 // les pushes du rattrapage journal. Les traiter comme du live
 // déclencherait un RPC de contrôle PAR EVENT (queue_list,

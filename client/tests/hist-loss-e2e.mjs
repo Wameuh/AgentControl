@@ -12,6 +12,10 @@ const CHROMIUM = process.env.CHROMIUM ?? "/usr/bin/chromium";
 // Journal + contrôle total des pushes. window.__push(ev) émet un
 // session-event ; __J est le journal servi par events/session_info.
 const MOCK = `(function () {
+  // Fond animé (mesh-bg) off : sa boucle rAF non cadencée dévie des
+  // centaines de tris canvas en software-rendu headless et affame les
+  // evaluate/waitForFunction du test — sans rapport avec le scénario.
+  try { localStorage.setItem("ac-bganim", "0"); } catch {}
   const J = [];
   for (let s = 1; s <= 60; s++) {
     J.push({ seq: s, ts: "x", type: s % 2 ? "user_message" : "agent_text",
@@ -42,6 +46,19 @@ const MOCK = `(function () {
   // SANS replay_to — démon post-#346 pré-#619.
   window.__omitReplayTo = location.search.includes("omitreplayto");
   window.__eventsCalls = 0;
+  // Borne octets du démon (bound_events_page) : suffixe de pool
+  // tenant dans budget, au moins un event — reflète la troncature
+  // réelle des pages events (fenêtre ET scroll before_seq).
+  window.__tail = (pool, budget) => {
+    let bytes = 0, start = pool.length;
+    while (start > 0) {
+      const size = JSON.stringify(pool[start - 1]).length + 1; // fixture ASCII
+      if (start < pool.length && bytes + size > budget) break;
+      bytes += size;
+      start--;
+    }
+    return pool.slice(start);
+  };
   function rpc(method, args) {
     // Compteurs d'effets de bord de contrôle — le rejeu subscribe ne
     // doit pas les multiplier (#619 revue r10).
@@ -78,7 +95,33 @@ const MOCK = `(function () {
         let pool = J;
         if (args.before_seq) pool = J.filter((e) => e.seq < args.before_seq);
         else if (args.after_seq) pool = J.filter((e) => e.seq > args.after_seq);
-        return { events: pool.slice(-lim), last_seq: window.__lastSeq };
+        // __bytePages : borne octets du démon — TOUTE page sans
+        // after_seq (fenêtre limit 200 ET scroll before_seq limit 50)
+        // tronquée à 48 Kio depuis la fin ; more = suite disponible.
+        let page;
+        if (window.__bytePages && args.session === "s1" && !args.after_seq) {
+          pool = pool.slice(-lim);
+          const evs = window.__tail(pool, 48 * 1024);
+          page = { events: evs, last_seq: window.__lastSeq,
+                   more: pool.length > evs.length };
+        } else {
+          page = { events: pool.slice(-lim), last_seq: window.__lastSeq };
+        }
+        // __holdEvents : les pages « fenêtre courante » (limit 200, sans
+        // before_seq) peuvent être retenues — T22/T23 pilotent la
+        // récupération de rejeu. Chaque appel tenu empile son resolve ;
+        // la page est figée à l'appel (la « vieille » réponse reste vieille
+        // même si __J change avant le release). Le garde
+        // __subscribeCalls ne retient que les requêtes postérieures à un
+        // subscribe — la récupération de rejeu — jamais le chargement
+        // initial de open().
+        return window.__holdEvents && args.session === "s1" &&
+               !args.before_seq && lim === 200 &&
+               window.__subscribeCalls?.length
+          ? new Promise((resolve) => {
+              (window.__held ??= []).push(() => resolve(page));
+            })
+          : page;
       }
       case "daemon_status": return { version: "9.9.9", sessions: 2,
         subscribe_replay: !window.__legacySub };
@@ -100,6 +143,21 @@ const MOCK = `(function () {
     window.__TAURI_INTERNALS__.runCallback(id, {
       event: "session-event", payload });
     return "ok";
+  };
+  // Émet n'importe quel event Tauri écouté par le front (ex.
+  // session-replay-gap) — même contrat {event, payload} que __push.
+  window.__emit = (event, payload) => {
+    const id = window.__acListeners[event];
+    if (id == null) return "no-listener";
+    window.__TAURI_INTERNALS__.runCallback(id, { event, payload });
+    return "ok";
+  };
+  // Résout toutes les pages events tenues et désarme __holdEvents.
+  window.__held = [];
+  window.__releaseEvents = () => {
+    window.__holdEvents = false;
+    const fns = window.__held.splice(0);
+    for (const f of fns) f();
   };
   window.__TAURI_INTERNALS__ = {
     metadata: { currentWindow: { label: "main" }, currentWebview: { label: "main" } },
@@ -126,6 +184,7 @@ const MOCK = `(function () {
           subscribe_replay: !window.__legacySub }));
         case "call": return p.then(() => rpc(args.method, args.params ?? {}));
         case "subscribe": {
+          if (window.__subscribe) return window.__subscribe(args);
           window.__subscribes++;
           (window.__subLog ??= []).push(
             (args.session ?? "s1") + "@" +
@@ -181,7 +240,10 @@ const MOCK = `(function () {
 })();`;
 
 const { server, base: BASE } = await startVitePreview();
-const b = await puppeteer.launch({ executablePath: CHROMIUM, headless: true, args: ["--no-sandbox"] });
+// timeout de lancement large : sous forte charge le binaire
+// chrome-headless-shell peut mettre >30 s à répondre sur son WS.
+const b = await puppeteer.launch({ executablePath: CHROMIUM, headless: true,
+  args: ["--no-sandbox"], timeout: 120000 });
 const p = await b.newPage();
 await p.setViewport({ width: 1280, height: 860 });
 p.on("console", (m) => { if (m.type() === "error") console.log("[page]", m.text()); });
@@ -244,8 +306,8 @@ const push = (session, e) => p.evaluate((s, e) =>
   window.__push(s, e), session, e);
 const trig = (t) => p.evaluate((t) => { window.__trigger = t; }, t);
 
-await p.goto(BASE + "/", { waitUntil: "networkidle0" });
-await p.waitForSelector("#btn-connect", { timeout: 15000 });
+await p.goto(BASE + "/", { waitUntil: "networkidle0", timeout: 120000 });
+await p.waitForSelector("#btn-connect", { timeout: 60000 });
 await p.evaluate(() => window.__arm());
 await p.evaluate(() => document.querySelector("#btn-connect")?.click());
 await sleep(300);
@@ -773,6 +835,160 @@ const t21 = { qd: t21c1.q - t21c0.q, ld: t21c1.l - t21c0.l };
 // events de contrôle ajoutent ~12 queue / ~9 list — un RPC par event.
 check("t21 : rejeu subscribe — RPC de contrôle coalescés",
   t21.qd <= 8 && t21.ld <= 4, JSON.stringify({ t21c0, t21c1, t21 }));
+
+// --- Fixture fraîche pour T22/T23 : page rechargée (le MOCK repart de
+// zéro), s1 ouverte — le cache DOM de la réouverture donne afterSeq=60.
+// seq 55 remise en message ordinaire : le socle la porte en
+// history_replayed pour le test #619 de non-bootstrap, ici les 91 seqs
+// doivent toutes être des messages. ---
+await p.goto(BASE + "/", { waitUntil: "networkidle0" });
+await p.waitForSelector("#btn-connect", { timeout: 15000 });
+await p.evaluate(() => document.querySelector("#btn-connect")?.click());
+await sleep(300);
+await p.select("#c-kind", "local");
+await p.evaluate(() => document.querySelector("#c-go")?.click());
+await sleep(1200);
+await p.evaluate(() => {
+  window.__J[54] = { seq: 55, ts: "x", type: "user_message", text: "hist 55" };
+});
+await clickS1();
+await p.waitForFunction(() =>
+  document.querySelectorAll('#events .ev[data-seq="60"]').length === 1,
+  { timeout: 60000 });
+
+// --- Trigger 22 : trou de rejeu après reconnexion — le démon borne le
+// replay par les octets : subscribe(after_seq=60) ne rejoue que le
+// suffixe tenant dans 512 Kio et annonce le skipped correspondant.
+// Sans récupération le DOM garderait un trou en tête du journal ;
+// avec, la fenêtre est rechargée et chaque seq n'apparaît qu'une
+// fois — y compris en scrollant jusqu'à la tête. ---
+await trig("t22-replay-gap");
+await p.evaluate(() => {
+  const J = window.__J;
+  for (let s = 61; s <= 90; s++) {
+    // padding = charge JSON non rendue : le poids par event reste
+    // ~20 Kio (borne octets des pages) sans coût de layout.
+    J.push({ seq: s, ts: "x", type: "user_message", text: "hist " + s,
+             padding: "x".repeat(20 * 1024) });
+  }
+  window.__lastSeq = 90;
+  window.__subscribeCalls = [];
+  window.__subscribe = async (args) => {
+    window.__subscribeCalls.push(args);
+    if (args.session !== "s1") return null;
+    // Replay borné par les octets (512 Kio) depuis after_seq : le
+    // suffixe du trou tient dans le budget, le reste est sauté —
+    // skipped/replay_events déduits du poids, pas codés en dur.
+    const missing = J.filter((e) => e.seq > args.afterSeq);
+    const replay = window.__tail(missing, 512 * 1024);
+    for (const ev of replay) window.__push("s1", ev, true);
+    return { skipped: missing.length - replay.length,
+             replay_events: replay.length,
+             replay_after: args.afterSeq, replay_to: 90, last_seq: 90,
+             replay_capable: true };
+  };
+  window.__holdEvents = true; // la récupération events sera retenue
+  window.__bytePages = true;  // borne octets → pages courtes
+});
+await clickS1();
+// Timeouts larges : marge pour un hôte chargé (le rendu est léger —
+// le poids ~20 Kio/event est du padding non affiché).
+await p.waitForFunction(() => (window.__subscribeCalls?.length ?? 0) === 1,
+  { timeout: 60000 });
+// Récupération en vol : la première page events (bornée octets) est
+// tenue — attendre qu'elle soit enregistrée avant le push live pour
+// prouver le chevauchement récupération/push.
+await p.waitForFunction(() => (window.__held?.length ?? 0) === 1,
+  { timeout: 60000 });
+await push("s1", { seq: 91, ts: "x", type: "user_message", text: "live 91" });
+// Le push doit être tamponné avant le release : double rAF = la file
+// liveQueue a été déversée dans pendingLive (pas de sleep).
+await p.evaluate(() => new Promise((r) =>
+  requestAnimationFrame(() => requestAnimationFrame(r))));
+await p.evaluate(() => window.__releaseEvents?.());
+await p.waitForFunction(() =>
+  document.querySelectorAll('#events .ev[data-seq="91"]').length === 1,
+  { timeout: 60000 });
+// Fenêtre de récupération avant tout scroll : les pages bornées octets
+// (10 fills × ~2 events sur les gros textes) + le push live 91 —
+// contiguë [71..91], le trou 61..70 reste à paginer.
+const win22 = await p.evaluate(() =>
+  [...document.querySelectorAll("#events .ev")]
+    .map((e) => Number(e.dataset.seq)).filter((n) => n > 0));
+check("t22 : fenêtre récupérée contiguë [71..91]",
+  JSON.stringify(win22) ===
+    JSON.stringify(Array.from({ length: 21 }, (_, i) => 71 + i)),
+  JSON.stringify({ n: win22.length, first: win22[0], last: win22.at(-1) }));
+// Scroll-up : chaque page before_seq est bornée à 48 Kio — ~2 events
+// par page sur les gros textes, les petites ensemble ; on attend la
+// progression du premier seq à chaque tour (max 6).
+for (let i = 0; i < 6; i++) {
+  const first = Number((await st()).first);
+  if (first === 1) break;
+  await p.evaluate(() => { document.querySelector("#events").scrollTop = 0; });
+  await p.waitForFunction(
+    (prev) => Number(document.querySelector("#events .ev")?.dataset.seq) < prev,
+    { timeout: 60000 }, first);
+  // Le premier seq est visible : 2 rAF pour réarmer l'IntersectionObserver
+  // avant de rescroller.
+  await p.evaluate(() => new Promise((r) =>
+    requestAnimationFrame(() => requestAnimationFrame(r))));
+}
+const seqs22 = await p.evaluate(() =>
+  [...document.querySelectorAll("#events .ev")]
+    .map((e) => Number(e.dataset.seq)).filter((n) => n > 0));
+const sub22 = await p.evaluate(() => window.__subscribeCalls);
+check("t22 : rejeu tronqué → fenêtre rechargée, seqs 1..91 une fois en ordre",
+  JSON.stringify(seqs22) ===
+    JSON.stringify(Array.from({ length: 91 }, (_, i) => i + 1)),
+  JSON.stringify({ n: seqs22.length, first: seqs22[0], last: seqs22.at(-1) }));
+check("t22 : un seul subscribe (after_seq=60), 91 rendu une fois",
+  sub22.length === 1 && sub22[0].afterSeq === 60 &&
+    seqs22.filter((s) => s === 91).length === 1,
+  JSON.stringify(sub22));
+
+// --- Trigger 23 : session_cleared pendant une récupération — la réponse
+// events périmée (ancien journal) est jetée : le nouveau cycle prime,
+// les anciens events ne reviennent pas. ---
+await trig("t23-clear-during-recovery");
+await p.evaluate(() => {
+  window.__holdEvents = true;
+  window.__emit("session-replay-gap",
+    { session: "s1", conn: window.__subscribeCalls[0].conn });
+});
+// Sans listener session-replay-gap (ancien code) aucune récupération ne
+// part → pas de page tenue : le check final doit FAIL, pas crasher.
+let held23 = false;
+try {
+  await p.waitForFunction(() => (window.__held?.length ?? 0) >= 1,
+    { timeout: 60000 });
+  held23 = true;
+} catch { /* pas de récupération → held23 reste faux */ }
+// Nouveau cycle : __J remplacé AVANT le cleared — la réponse tenue de la
+// récupération reste l'ancienne page, le filet de convCleared lit le
+// nouveau journal.
+await p.evaluate(() => {
+  // __J est le const J de la closure du mock — mutation en place,
+  // une réassignation laisserait le mock servir l'ancien journal.
+  window.__J.splice(0, window.__J.length,
+    { seq: 1, ts: "x", type: "user_message", text: "new cycle" });
+  window.__lastSeq = 1;
+  window.__push("s1", { seq: 2, ts: "x", type: "session_cleared" });
+  window.__push("s1", { seq: 1, ts: "x", type: "user_message",
+                       text: "new cycle" });
+});
+await sleep(400);
+await p.evaluate(() => window.__releaseEvents?.());
+await sleep(800);
+const seqs23 = await p.evaluate(() =>
+  [...document.querySelectorAll("#events .ev")]
+    .map((e) => Number(e.dataset.seq)).filter((n) => n > 0));
+const texts23 = await p.evaluate(() =>
+  [...document.querySelectorAll("#events .ev")].map((e) => e.textContent ?? ""));
+check("t23 : cleared pendant recovery → ancien journal ne revient pas",
+  held23 && JSON.stringify(seqs23) === "[1]" &&
+    texts23.some((x) => x.includes("new cycle")),
+  JSON.stringify({ held23, seqs23 }));
 
 console.log("\nremoved:", JSON.stringify(await removed()));
 console.log(`${pass} PASS, ${fail} FAIL`);

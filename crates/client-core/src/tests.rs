@@ -742,3 +742,37 @@ async fn dispatch_push_broadcasts_value() {
     assert_eq!(v["session"], "s-1");
     assert_eq!(v["event"]["seq"], 3);
 }
+
+/// subscribe : le `skipped` du démon (events du trou exclus par la
+/// borne octets du replay) remonte dans la réponse — champ absent → 0.
+/// Le receiver reçoit les pushes comme avant.
+#[tokio::test]
+async fn subscribe_reports_skipped() {
+    for (result, expected) in [
+        (
+            serde_json::json!({"replay_events": 25, "replay_bytes": 4096, "skipped": 5}),
+            5u64,
+        ),
+        (serde_json::json!({"replay_events": 0}), 0u64),
+    ] {
+        let c = stub_client();
+        let response = serde_json::json!({"id": 1, "ok": true, "result": result}).to_string();
+        let call = c.subscribe("s1", 60);
+        let peer = async {
+            c.outq_notify.notified().await;
+            dispatch_rx_line(&c, response.as_bytes()).await;
+            dispatch_rx_line(
+                &c,
+                br#"{"push":"event","session":"s1","event":{"seq":66}}"#.as_slice(),
+            )
+            .await;
+        };
+        let (result, ()) = tokio::join!(call, peer);
+        let (mut rx, resp) = result.unwrap();
+        assert_eq!(
+            resp.get("skipped").and_then(Value::as_u64).unwrap_or(0),
+            expected
+        );
+        assert_eq!(rx.try_recv().unwrap()["event"]["seq"], 66);
+    }
+}

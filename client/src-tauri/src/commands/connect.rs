@@ -456,6 +456,7 @@ pub(crate) async fn subscribe(
     // façon qu'un sub par connexion → on abort toutes les anciennes.
     let sid_log = session.clone();
     let c2 = c.clone();
+    let sub_conn = conn.clone();
     let task = tauri::async_runtime::spawn(async move {
         let mut rx = rx;
         // Conn morte → sortie : sans ce watch la tâche retenait un
@@ -482,7 +483,12 @@ pub(crate) async fn subscribe(
                         "subscribe {sid_log}: {n} pushes perdus — resync"
                     ));
                     match c2.subscribe(&sid_log, last_seq).await {
-                        Ok((r, _)) => rx = r,
+                        Ok((r, ack)) => {
+                            rx = r;
+                            if ack.get("skipped").and_then(Value::as_u64).unwrap_or(0) > 0 {
+                                let _ = app.emit("session-replay-gap", serde_json::json!({"session": sid_log, "conn": sub_conn}));
+                            }
+                        }
                         Err(e) => {
                             client_core::log(Level::Error, format!(
                                 "subscribe {sid_log}: resync impossible: {e:#}"

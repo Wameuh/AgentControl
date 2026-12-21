@@ -165,6 +165,11 @@ export class ChatView {
    *  casseraient l'ordre affiché et se dupliqueraient (le replay démon
    *  les renvoie). */
   private opening = false;
+  /** Récupération de rejeu en vol (recoverReplay) : les pushes live
+   *  tamponnés ne remplissent pas tails — une récupération abandonnée
+   *  (navigation, clear) laisserait une queue trouée. Reset par
+   *  clearConv comme le reste de l'état de vue. */
+  private replayRecovering = false;
   private unseenBelow = 0;
   private convLoadingEl: HTMLElement | null = null;
   /** Indicateur « chargement de l'historique… » — un seul élément
@@ -560,6 +565,7 @@ export class ChatView {
     this.hasMoreHistory = true;
     this.hasMoreNewer = false;
     this.pendingLive = [];
+    this.replayRecovering = false;
     // Events live pas encore rendus : ils appartiennent à la conversation
     // quittée — les rendre dans la nouvelle vue serait un trou de seq.
     this.liveQueue = [];
@@ -645,6 +651,10 @@ export class ChatView {
 
   /** Réinstalle une conversation cachée : contenu + position de scroll. */
   private restoreConv(c: ConvCache) {
+    // Pas de clearConv sur ce chemin : le flag de récupération est
+    // remis ici comme dans clearConv — une récupération périmée ne doit
+    // pas bloquer les pushes de la vue restaurée.
+    this.replayRecovering = false;
     for (const n of [...this.eventsEl.children]) {
       if (!this.isDecor(n)) n.remove();
     }
@@ -1013,6 +1023,7 @@ export class ChatView {
     // Subscribe live à partir du dernier event connu
     if (stale()) return;
     const subConn = app.current?.conn ?? connHint;
+    const jump = this.jumpSeq;
     const subRes = await connOp(subConn, () =>
       invoke<Record<string, unknown>>("subscribe", {
         session: id,
@@ -1025,6 +1036,7 @@ export class ChatView {
       bgErr("subscribe", e, subConn);
       return null;
     });
+    if (stale() || app.current?.id !== id || this.jumpSeq !== jump) return;
     // Fenêtre initiale demandée au replay subscribe : la réponse prouve
     // la capacité — champs `skipped`/`replay_*` bruts en web, flag
     // `replay_capable` explicite côté Tauri (sa réponse est normalisée).
@@ -1138,6 +1150,13 @@ export class ChatView {
       }
       if (this.replayAnn <= 0) probeOpen("done");
     }
+    // À froid, le suffixe borné EST la fenêtre initiale (#619). Seul
+    // un suffixe ajouté à un historique existant laisserait un trou.
+    if (!initialReplay && !eventsWindow && afterSeq > 0 &&
+        Number(subRes?.skipped ?? 0) > 0 && this.jumpSeq === jump) {
+      await this.recoverReplay(id, subConn);
+    }
+    if (stale() || app.current?.id !== id) return;
     // Journal réinitialisé (native changé) → les résultats de recherche
     // indexent l'ancien journal (seqs reparties à 1) → fermer la recherche.
     if (journalReset) this.deps.onSessionChanged();
@@ -1166,15 +1185,25 @@ export class ChatView {
     this.replayBudget = 0;
     this.replayCounted = false;
     this.replayHeadPending = false;
+    // Un clear pendant une récupération (recoverReplay) a montré la
+    // gemme de chargement — elle ne doit pas survivre au clear.
+    this.showConvLoading(false);
     this.scrollBottom();
     this.deps.onSessionChanged(); // les résultats pointent vers l'ancien journal
     if (!app.current) return;
-    const sid = app.current.id;
+    const { id: sid, conn } = app.current;
+    // Clear pendant un open/saut ou un autre clear : la réponse events
+    // ou session_info est périmée — ne pas réinstaller l'ancien journal.
+    const js = this.jumpSeq, os = this.openSeq;
+    const stale = () =>
+      js !== this.jumpSeq || os !== this.openSeq || app.current?.id !== sid;
     const info = await callBg<{ meta: SessionMeta; last_seq: number }>("session_info", {
       session: sid,
     }).catch(() => null);
-    if (!info || app.current?.id !== sid) return;
-    app.current = info.meta;
+    if (!info || stale()) return;
+    // La meta du démon ne porte pas sa conn — la conserver pour router
+    // les RPC suivants sur le bon serveur.
+    app.current = { ...info.meta, conn: info.meta.conn ?? conn };
     this.updateHeader();
     // Filet de secours : un cleared parasite (resubscribe avec after_seq
     // périmé) ou un cleared sans live derrière ne doit pas laisser la vue
@@ -1190,11 +1219,66 @@ export class ChatView {
         session: sid,
         limit: INITIAL_PAGE,
       }).catch(() => null);
-      if (page && app.current?.id === sid) {
+      if (page && !stale()) {
         // Des events live du nouveau cycle ont pu arriver pendant le RPC
         // — renderedSeqs les déduplique à l'arrivée, appel direct.
         for (const ev of page.events) this.appendEvent(ev, false);
         this.scrollBottom();
+      }
+    }
+  }
+
+  /** Fenêtre rechargée après un trou de rejeu (`skipped` du subscribe ou
+   *  resync Lagged) : le flux live n'est PAS recassé — la fenêtre est
+   *  relue depuis le journal et les pushes reçus entre-temps restent
+   *  tamponnés (pendingLive), dédupliqués par seq au rendu. */
+  async recoverReplay(id: string, conn: string) {
+    if (
+      app.current?.id !== id ||
+      (app.current.conn || "default") !== (conn || "default")
+    ) {
+      return;
+    }
+    const os = this.openSeq;
+    // Abandonner le cache troué mais conserver les pushes reçus avant
+    // la réponse d'abonnement.
+    this.hasMoreNewer = true;
+    this.flushLive();
+    const pending = this.pendingLive;
+    this.dropConv(id);
+    // clearConv remplace renderer.pending par un Set neuf — les demandes
+    // de permission en attente survivent à la récupération.
+    const requests = this.renderer.pending;
+    this.clearConv();
+    this.renderer.pending = requests;
+    this.pendingLive = pending;
+    this.hasMoreNewer = true;
+    this.replayRecovering = true;
+    const js = this.jumpSeq;
+    const stale = () =>
+      os !== this.openSeq || js !== this.jumpSeq || app.current?.id !== id;
+    this.showHistLoading(false);
+    this.showConvLoading(true);
+    try {
+      const { chunks, head } = await this.historyChunks(id, conn);
+      if (stale()) return;
+      this.hasMoreNewer = false;
+      this.renderHistory(chunks, head);
+      if (!this.opening) this.flushPendingLive();
+    } catch (e) {
+      if (stale()) return;
+      // Échec : la vue est vide — les pushes restent tamponnés et ⇥
+      // actif pour réessayer (même repli que loadLatest).
+      this.unseenBelow = this.pendingLive.length;
+      this.updateBottomBtn();
+      bgErr("events", e, conn);
+    } finally {
+      // Un finally périmé ne doit pas désarmer la récupération suivante :
+      // stale → l'état appartient au flux qui a pris le relais (son
+      // clearConv/restoreConv ou son propre finally a déjà remis le flag).
+      if (!stale()) {
+        this.replayRecovering = false;
+        this.showConvLoading(false);
       }
     }
   }
@@ -2246,9 +2330,19 @@ export class ChatView {
   }
 
   private appendEventNow(ev: AcEvent, live: boolean) {
+    const buffered = live && (this.hasMoreNewer || this.opening);
     // La queue enregistre aussi les updates (dedup par seq) — sinon une
     // réouverture via tail rend les tool_call sans leur output streamé.
-    if (app.current) {
+    // Exception : tant que la fenêtre n'est pas rendue (récupération de
+    // rejeu en vol, ou échec l'ayant laissée vide — hasMoreNewer vrai,
+    // maxRendered 0), les pushes live tamponnés ne remplissent PAS
+    // tails — ils avanceraient le cache au-delà du trou et le prochain
+    // open sauterait le manque. Ils sont repoussés à leur rendu
+    // (flushPendingLive).
+    if (
+      app.current &&
+      !(buffered && (this.replayRecovering || (this.hasMoreNewer && this.maxRendered === 0)))
+    ) {
       this.tails.push(
         app.current.id,
         app.current.conn ?? "default",
@@ -2261,7 +2355,7 @@ export class ChatView {
     // jusqu'au retour au présent ; le compteur du bouton ⇥ reflète ce
     // qui attend (vue ancrée seulement — pendant open la gemme signale
     // déjà le chargement).
-    if (live && (this.hasMoreNewer || this.opening)) {
+    if (buffered) {
       const lastP = this.pendingLive[this.pendingLive.length - 1];
       if (!lastP || ev.seq > lastP.seq) this.pendingLive.push(ev);
       if (!this.opening) {
@@ -2606,6 +2700,10 @@ export class ChatView {
    *  scroll simple ; sinon fenêtre chargée autour du seq — la vue devient
    *  « ancrée » : pagination avant au scroll bas, events live tamponnés. */
   async jumpToSeq(seq: number): Promise<boolean> {
+    // Pas de saut pendant une récupération de rejeu : son clearConv
+    // rendrait la récupération périmée et, si ses RPC échouent avant
+    // clearConv, l'état resterait bloqué (replayRecovering coincé).
+    if (this.replayRecovering) return false;
     if (!app.current) return false;
     const sid = app.current.id;
     const js = ++this.jumpSeq;
@@ -2699,7 +2797,12 @@ export class ChatView {
 
   /** Page suivante vers le présent (scroll bas en vue ancrée). */
   private async loadNewerPage() {
-    if (!app.current || this.loadingPage || !this.hasMoreNewer) return;
+    // Pas de pagination « plus récent » pendant une récupération de
+    // rejeu : hasMoreNewer y est vrai pour tamponner les pushes, et un
+    // after_seq=maxRendered(=0) rendrait une queue trouée par-dessus la
+    // fenêtre en cours de rechargement.
+    if (!app.current || this.loadingPage || !this.hasMoreNewer ||
+        this.replayRecovering) return;
     const sid = app.current.id;
     const js = this.jumpSeq;
     const ls = ++this.loadSeq;
@@ -2889,6 +2992,28 @@ export class ChatView {
     return s.bottom > r.top && s.top < r.bottom;
   }
 
+  /** Rend une fenêtre d'historique : chunks[0] = page la plus récente
+   *  (rendu en queue), les suivantes plus anciennes prependées au-dessus
+   *  dans l'ordre — prependEvents ré-ancre sur children[1] à chaque
+   *  appel. Retourne le dernier seq de la page récente — undefined si
+   *  vide (l'appelant retombe sur la fin de fenêtre pour after_seq). */
+  private renderHistory(
+    chunks: AcEvent[][],
+    histHead: boolean,
+  ): number | undefined {
+    const head = chunks.shift() ?? [];
+    for (const ev of head) this.appendEvent(ev, false);
+    for (const chunk of chunks) this.prependEvents(chunk);
+    // Tête du journal déjà dans la fenêtre : la pagination scroll-up
+    // n'a plus rien à chercher — marqueur de début (#503).
+    if (histHead) {
+      this.hasMoreHistory = false;
+      this.showHistEnd();
+    }
+    this.scrollBottom();
+    return head.length ? head[head.length - 1].seq : undefined;
+  }
+
   /** Fenêtre d'historique bornée : la borne OCTETS du démon (#415)
    *  tronque chaque page (`more`) — une queue de gros events (catalogues
    *  de modèles, diffs, sorties) peut renvoyer une poignée d'events pour
@@ -2961,23 +3086,7 @@ export class ChatView {
       probeOpen("pages", { n, rx, note: "fallback" });
     }
     this.showConvLoading(false);
-    // chunks[0] = suffixe le plus proche de la fin (rendu en queue) ;
-    // les suivants, plus anciens, sont prependés au-dessus dans l'ordre —
-    // prependEvents ré-ancre sur children[1] à chaque appel.
-    const head = chunks.shift() ?? [];
-    for (const ev of head) this.appendEvent(ev, false);
-    for (const chunk of chunks) this.prependEvents(chunk);
-    // Tête du journal déjà dans la fenêtre initiale : la pagination
-    // scroll-up n'a plus rien à chercher — marqueur de début (#503).
-    if (histHead) {
-      this.hasMoreHistory = false;
-      this.showHistEnd();
-    }
-    this.scrollBottom();
-    return {
-      headSeq: head.length ? head[head.length - 1].seq ?? 0 : 0,
-      histHead,
-    };
+    return { headSeq: this.renderHistory(chunks, histHead) ?? 0, histHead };
   }
 
   /** Complète la fenêtre d'historique derrière une queue préfetchée :
