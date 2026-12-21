@@ -983,6 +983,89 @@ export class ChatView {
     }
   }
 
+  /** Sonde session_info en vol — dédupliquée : tant qu'elle n'est pas
+   *  rentrée, un nouveau poll ne relance pas de requête (la réponse
+   *  applique déjà la vérité la plus fraîche connue). */
+  private resyncProbe: Promise<void> | null = null;
+
+  /** Resynchronise l'état affiché de la session ouverte (#545) : les
+   *  events live manqués — reconnexion websocket, vue ancrée en
+   *  recherche, trou de fenêtre subscribe — ne doivent jamais laisser
+   *  un état transitoire (« Error — dead ») figé alors que le démon a
+   *  repris entre-temps.
+   *
+   *  La liste ne fait que DÉTECTER la divergence (state, last_error
+   *  quand la clé est présente, alive quand le démon l'expose) : son
+   *  snapshot peut être plus vieux qu'un event live, et deux des trois
+   *  signaux ne se copient pas tels quels — `alive` est une vérité
+   *  runtime (ni state ni last_error ne suffisent à le redéduire : un
+   *  état "error" sans last_error peut avoir un process mort) et
+   *  `last_error` mute à état constant (hold_error réarme sans
+   *  transition). La valeur appliquée vient donc d'un session_info
+   *  frais — jamais de la liste, jamais déduite. Le journal n'est PAS
+   *  retouché : la protection anti-rejeu des events (live-only dans
+   *  event-renderers) reste intacte. */
+  reconcileOpen(list: SessionMeta[]) {
+    const cur = app.current;
+    if (!cur || this.resyncProbe) return;
+    const s = list.find(
+      (x) =>
+        x.id === cur.id &&
+        (x.conn ?? "default") === (cur.conn ?? "default"),
+    );
+    // Entrée offline = cache local d'une conn down : son état peut être
+    // plus vieux que le live — ne jamais réconcilier dessus.
+    if (!s || s.offline) return;
+    const errEq = (
+      a: SessionMeta["last_error"],
+      b: SessionMeta["last_error"],
+    ) =>
+      (a?.kind ?? "") === (b?.kind ?? "") &&
+      (a?.message ?? "") === (b?.message ?? "") &&
+      (a?.count ?? 0) === (b?.count ?? 0) &&
+      (a?.at ?? "") === (b?.at ?? "") &&
+      (a?.retry_at ?? null) === (b?.retry_at ?? null);
+    // Une entrée de liste dégradée (minimal_session_json, page
+    // surchargée) ne porte PAS la clé last_error quand elle existe —
+    // absent ≠ null : ne pas comparer dessus (revue #608).
+    const sErrKnown = Object.hasOwn(s, "last_error");
+    const diverged =
+      s.state !== cur.state ||
+      (sErrKnown && !errEq(s.last_error, cur.last_error)) ||
+      // alive absent = vieux démon : pas de signal, pas de divergence.
+      (typeof s.alive === "boolean" && s.alive !== app.alive);
+    if (!diverged) return;
+    const sid = cur.id;
+    const sconn = cur.conn;
+    this.resyncProbe = callBg<{ meta: SessionMeta; alive: boolean }>(
+      "session_info",
+      { session: sid, conn: sconn },
+    )
+      .then((info) => {
+        const c = app.current;
+        // L'utilisateur a pu ouvrir une autre session pendant la sonde —
+        // n'appliquer que si la session sondée est toujours affichée.
+        if (!c || c.id !== sid || (c.conn ?? "") !== (sconn ?? "")) return;
+        // Champs lifecycle seulement : les autres (rate_limit,
+        // consumption, catalogues…) restent ceux des events live —
+        // les re-sonder ici écraserait des updates plus fraîches.
+        c.state = info.meta.state;
+        c.state_since = info.meta.state_since;
+        c.last_error = info.meta.last_error
+          ? { ...info.meta.last_error }
+          : undefined;
+        app.alive = info.alive;
+        this.updateHeader();
+      })
+      .catch(() => {
+        // Best-effort : un échec ne doit pas spammer — le prochain
+        // poll réarmera la sonde si la divergence persiste.
+      })
+      .finally(() => {
+        this.resyncProbe = null;
+      });
+  }
+
   /** Tooltip du sélecteur auto-compact : état effectif, portée
    *  (session vs hérité) et seuil effectif — la donnée vient de
    *  session_info.meta.compact (politique déjà résolue côté démon). */

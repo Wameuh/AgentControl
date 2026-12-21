@@ -2876,6 +2876,15 @@ fn session_meta_json(m: &SessionMeta, s: &Arc<Session>) -> Result<Value> {
             o.insert("queue_len".into(), json!(qlen));
         }
     }
+    // Vivant runtime (#545) : ni state ni last_error ne suffisent à le
+    // redéduire côté client (process présent ET backend non mort) — le
+    // reconcile de la session ouverte s'en sert pour détecter une
+    // divergence puis re-sonder session_info. Booléen → il survit à
+    // minimal_session_json ; additif wire (vieux clients ignorent,
+    // vieux démons ne l'émettent pas).
+    if let Some(o) = v.as_object_mut() {
+        o.insert("alive".into(), json!(s.is_alive()));
+    }
     // Listes seulement (session_info ne passe pas par ici) : les
     // catalogues dupliqués par session ne servent pas à la sidebar —
     // ils sont récupérés à la demande (session_catalogs / fiche).
