@@ -3256,15 +3256,18 @@ fn run_override_cmd(cmdline: &str, cwd: &str) -> Result<()> {
         !cmdline.trim().is_empty(),
         "model_override_cmd empty after substitution"
     );
-    let mut child = Command::new("/bin/sh")
+    let mut command = Command::new("/bin/sh");
+    command
         .arg("-c")
         .arg(cmdline)
         .current_dir(cwd)
         .stdin(Stdio::null())
         .stdout(Stdio::null())
-        .stderr(Stdio::piped())
-        .spawn()
-        .with_context(|| "spawn override sh -c")?;
+        .stderr(Stdio::piped());
+    // Groupe dédié : le timeout ne doit pas laisser les enfants de la
+    // commande orphelins (même classe de fuite que les adaptateurs).
+    crate::procgroup::isolate_std(&mut command);
+    let mut child = command.spawn().with_context(|| "spawn override sh -c")?;
     let mut err = child.stderr.take();
     let err_reader = std::thread::spawn(move || {
         let mut b = Vec::new();
@@ -3281,8 +3284,7 @@ fn run_override_cmd(cmdline: &str, cwd: &str) -> Result<()> {
                 std::thread::sleep(std::time::Duration::from_millis(50));
             }
             _ => {
-                let _ = child.kill();
-                let _ = child.wait();
+                crate::procgroup::kill_tree_std(&mut child);
                 let _ = err_reader.join();
                 anyhow::bail!("model_override_cmd timeout 60s");
             }

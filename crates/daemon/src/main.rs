@@ -10,6 +10,7 @@ mod journal;
 mod jsonutil;
 mod logging;
 mod mcp;
+mod procgroup;
 mod prs;
 mod quota_protection;
 mod selfupdate;
@@ -705,6 +706,19 @@ async fn serve(root: &std::path::Path) -> Result<()> {
             true
         }
     };
+    // Agents : killpg de l'arbre COMPLET de chaque session — propre ou
+    // non. Sans ça, le drop du runtime ne tue que le leader
+    // (kill_on_drop = SIGKILL sur le pid) et les petits-enfants des
+    // adaptateurs npm (wrapper → binaire natif) survivent en orphelins
+    // — la fuite #546. kill_for_respawn invalide aussi la génération :
+    // un spawn en vol avorte au lieu de déposer un process que plus
+    // rien ne tuerait.
+    {
+        let sessions = d_shutdown.sessions.read().await;
+        for s in sessions.values() {
+            s.kill_for_respawn().await;
+        }
+    }
     // Composants managés : SIGTERM gracieux aux `process` vivants —
     // même destin que les agents, ils meurent avec le démon (et les
     // autostarts repartiront au prochain boot). Propre ou non : un

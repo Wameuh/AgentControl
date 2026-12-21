@@ -792,7 +792,57 @@ impl Daemon {
         // passe au boot rapproche tout le monde (idempotent, no-op si
         // les fichiers sont déjà à jour).
         d.provision_skills_boot();
+        d.reconcile_orphan_agents().await;
         Ok((d, resumable))
+    }
+
+    /// Réconciliation des orphelins d'agents au boot (#546) : un arrêt
+    /// précédent (crash, SIGKILL, ou kill_on_drop partiel — seul le
+    /// leader mourait, les petits-enfants npm survivaient) a pu laisser
+    /// des adaptateurs reparentés à init. Leurs pipes ACP sont morts
+    /// avec l'ancien démon : ils ne seront JAMAIS réattachés — la
+    /// reprise passe par session/load (auto_resume / resume_session),
+    /// pas par adoption du process. On les tue donc tous, par groupe
+    /// de processus. Deux garde-fous : seuls les orphelins (ppid 1 ou
+    /// parent disparu) sont candidats — un agent vivant d'un autre
+    /// démon ou d'un parent légitime n'est jamais touché ; et
+    /// l'appariement exige le marqueur env `AGENTCONTROL_AGENT_TREE`
+    /// (tout spawn post-#546) ou un argv[0] connu des profils
+    /// (orphelins pré-marqueur).
+    async fn reconcile_orphan_agents(self: &Arc<Self>) {
+        let patterns = {
+            let agents = self.agents.read().await;
+            crate::procgroup::command_patterns(
+                agents
+                    .values()
+                    .flat_map(|p| p.commands.iter().map(Vec::as_slice)),
+            )
+        };
+        let orphans = match tokio::task::spawn_blocking({
+            let self_pid = std::process::id();
+            move || crate::procgroup::find_orphan_agents(&patterns, self_pid)
+        })
+        .await
+        {
+            Ok(v) => v,
+            Err(e) => {
+                warn!("orphan agent scan failed: {e}");
+                Vec::new()
+            }
+        };
+        for o in &orphans {
+            warn!(
+                "orphaned agent process killed at boot: pid {} pgid-tree via {} ({})",
+                o.pid, o.via, o.cmdline
+            );
+            crate::procgroup::kill_orphan(o.pid);
+        }
+        if !orphans.is_empty() {
+            info!(
+                "boot reconcile: {} orphaned agent process(es) killed",
+                orphans.len()
+            );
+        }
     }
 
     /// Provisionnement initial des skills pour les sessions chargées au

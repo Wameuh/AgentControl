@@ -451,16 +451,25 @@ impl Session {
             .as_ref()
             .map(|p| p.as_os_str())
             .unwrap_or_else(|| std::ffi::OsStr::new(cmd));
-        let mut child = Command::new(cmd_os)
+        // Groupe de processus dédié (pgid = pid du leader) : les
+        // adaptateurs npm sont des arbres (wrapper node → binaire
+        // natif) — killpg à la mort tue tout, pas seulement le leader
+        // (#546). Le marqueur env permet au boot de reconnaître les
+        // survivants d'un démon mort.
+        let mut spawn_envs = envs.clone();
+        let (mk, mv) = crate::procgroup::marker();
+        spawn_envs.insert(mk.to_string(), mv);
+        let mut command = Command::new(cmd_os);
+        command
             .args(args)
             .current_dir(&meta.cwd)
-            .envs(envs)
+            .envs(&spawn_envs)
             .stdin(std::process::Stdio::piped())
             .stdout(std::process::Stdio::piped())
             .stderr(std::process::Stdio::piped())
-            .kill_on_drop(true)
-            .spawn()
-            .with_context(|| format!("spawn {cmd}"))?;
+            .kill_on_drop(true);
+        crate::procgroup::isolate(&mut command);
+        let mut child = command.spawn().with_context(|| format!("spawn {cmd}"))?;
 
         let stdin = child.stdin.take().context("stdin")?;
         let stdout = child.stdout.take().context("stdout")?;
@@ -1365,7 +1374,10 @@ impl Session {
         *self.stdin_tx.lock().unwrap() = None;
         let c = { self.child.lock().unwrap().take() };
         if let Some(mut c) = c {
-            let _ = c.kill().await;
+            // killpg : l'adaptateur npm est un arbre (wrapper → binaire
+            // natif) — tuer le seul leader laisserait les enfants
+            // orphelins (#546).
+            crate::procgroup::kill_tree(&mut c).await;
         }
     }
 
@@ -2189,7 +2201,10 @@ impl Session {
         self.expected_exit.store(true, Ordering::SeqCst);
         let c = { self.child.lock().unwrap().take() };
         if let Some(mut c) = c {
-            let _ = c.kill().await;
+            // killpg : l'enfant est isolé dans son groupe au spawn —
+            // l'arbre entier (wrapper npm → binaire natif) meurt avec
+            // lui, pas seulement le leader (#546).
+            crate::procgroup::kill_tree(&mut c).await;
         }
     }
 

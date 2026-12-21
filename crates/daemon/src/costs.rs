@@ -136,13 +136,18 @@ pub fn page_costs(costs: &CostMap, offset: Option<u64>, limit: Option<u32>) -> s
 /// Exécute la commande catalogue avec une borne de temps (une CLI qui
 /// attend une auth interactive ne doit pas pendre le handler RPC).
 fn probe(argv: &[String]) -> Option<CostMap> {
-    let mut child = Command::new(&argv[0])
+    let mut command = Command::new(&argv[0]);
+    command
         .args(&argv[1..])
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
-        .stderr(Stdio::null())
-        .spawn()
-        .ok()?;
+        .stderr(Stdio::null());
+    // Groupe dédié + marqueur : un timeout ne doit pas laisser
+    // d'orphelin (même classe de fuite que les adaptateurs, #546).
+    crate::procgroup::isolate_std(&mut command);
+    let (mk, mv) = crate::procgroup::marker();
+    command.env(mk, mv);
+    let mut child = command.spawn().ok()?;
     // stdout lu sur un thread dédié : sans ça un catalogue plus gros
     // que le buffer du pipe bloquerait l'enfant avant sa sortie.
     let mut out = child.stdout.take()?;
@@ -159,8 +164,7 @@ fn probe(argv: &[String]) -> Option<CostMap> {
                 std::thread::sleep(Duration::from_millis(50));
             }
             _ => {
-                let _ = child.kill();
-                let _ = child.wait();
+                crate::procgroup::kill_tree_std(&mut child);
                 let _ = reader.join();
                 return None;
             }
