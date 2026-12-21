@@ -93,33 +93,34 @@ fn kill_group_of(pid: u32) {
 #[cfg(not(unix))]
 fn kill_group_of(_pid: u32) {}
 
-/// Tue le groupe de processus d'un orphelin trouvé au boot — uniquement
-/// quand le groupe est PROUVÉ dédié à l'arbre de l'agent :
+/// Tue un orphelin trouvé au boot. Le mode est décidé au scan
+/// (`OrphanProc::kill_group`) et retourné pour le log :
 ///
-/// - `via == "marker"` : spawn post-#546 isolé par `process_group(0)`
-///   → le pgid ne contient que la descendance de ce spawn ;
-/// - `pgid == pid` : le process est lui-même leader de groupe
-///   (setsid/isolation) → le groupe ne peut contenir que sa
-///   descendance.
-///
-/// Sinon — orphelin « pattern » pré-#546 qui n'a jamais été isolé et
-/// partage le pgid de l'ancien démon ou d'un shell — on se limite à
-/// SIGKILL sur le pid : un killpg pourrait atteindre des processus
-/// sans rapport (jobs siblings, autre démon). Les autres membres du
-/// groupe sont de toute façon ré-examinés un par un par le scan.
+/// - `"group"` : killpg sur le pgid — uniquement quand le scan a
+///   prouvé que TOUS les membres du groupe portent le marqueur
+///   `AGENTCONTROL_AGENT_TREE`, donc que le groupe entier descend
+///   d'un spawn isolé post-#546 ;
+/// - `"pid"` : SIGKILL sur le seul pid — orphelins « pattern »
+///   pré-#546 (jamais isolés : leur pgid peut être partagé avec le
+///   démon, un shell, des siblings de pipeline — pgid == pid ne
+///   prouve PAS un groupe dédié) et orphelins marqués dont le groupe
+///   contient des process non marqués. Les autres membres du groupe
+///   sont de toute façon ré-examinés un par un par le scan.
 #[cfg(unix)]
-pub fn kill_orphan(o: &OrphanProc) {
-    let dedicated = o.via == "marker" || o.pgid == o.pid as libc::pid_t;
+pub fn kill_orphan(o: &OrphanProc) -> &'static str {
     unsafe {
-        if dedicated && o.pgid > 0 {
+        if o.kill_group && o.pgid > 0 {
             libc::kill(-o.pgid, libc::SIGKILL);
-        } else {
-            libc::kill(o.pid as libc::pid_t, libc::SIGKILL);
+            return "group";
         }
+        libc::kill(o.pid as libc::pid_t, libc::SIGKILL);
+        "pid"
     }
 }
 #[cfg(not(unix))]
-pub fn kill_orphan(_o: &OrphanProc) {}
+pub fn kill_orphan(_o: &OrphanProc) -> &'static str {
+    "pid"
+}
 
 /// Basenames à NE PAS retenir comme pattern de profil : les argv[0]
 /// génériques (interpréteurs, shells) matcheraient n'importe quel
@@ -170,7 +171,8 @@ const GENERIC_BASENAMES: &[&str] = &[
 /// suivants sont inspectés pour reconnaître un wrapper (ex.
 /// `node /…/@agentclientprotocol/codex-acp/dist/index.js` — le
 /// file_name d'argv[1] est `index.js`, le nom du paquet n'apparaît
-/// que comme COMPOSANT de chemin).
+/// que comme COMPOSANT de chemin). Voir `is_adapter_path` pour la
+/// forme exigeante du match.
 const INTERPRETERS: &[&str] = &[
     "sh",
     "bash",
@@ -214,16 +216,50 @@ pub fn command_patterns<'a>(argvs: impl Iterator<Item = &'a [String]>) -> HashSe
         .collect()
 }
 
+/// Vrai si `arg` est un chemin d'adaptateur crédible : il contient
+/// '/' (un vrai chemin, pas un argument positionnel), un composant
+/// `node_modules` ou `.bin` (install npm/pnpm/yarn/bun — là où vivent
+/// les wrappers ACP), et un composant exact ∈ `patterns` (le paquet,
+/// ex. `codex-acp` dans `…/node_modules/@agentclientprotocol/
+/// codex-acp/dist/index.js`).
+///
+/// Rejette les faux positifs : `node server.js devin` (argument
+/// utilisateur sans '/' ni node_modules) et `node /srv/devin/
+/// server.js` (projet utilisateur hors node_modules). Un adaptateur
+/// installé hors npm (script bun/deno exotique) n'est pas couvert —
+/// le marqueur env prend le relais pour les spawns post-#546.
+fn is_adapter_path(arg: &str, patterns: &HashSet<String>) -> bool {
+    if !arg.contains('/') {
+        return false;
+    }
+    let mut under_pkg_mgr = false;
+    let mut hit = false;
+    for c in arg.split('/') {
+        if c == "node_modules" || c == ".bin" {
+            under_pkg_mgr = true;
+        }
+        if patterns.contains(c) {
+            hit = true;
+        }
+    }
+    under_pkg_mgr && hit
+}
+
 /// Un orphelin candidat au kill trouvé au boot.
 #[derive(Debug)]
 pub struct OrphanProc {
     pub pid: u32,
-    /// pgid du process au moment du scan (getpgid) — sert à décider
-    /// si killpg est sûr (`kill_orphan`).
+    /// pgid du process au moment du scan (getpgid) — base du killpg
+    /// quand `kill_group` est vrai, et info de log sinon.
     pub pgid: i32,
     /// Pourquoi il matche : "marker" (env AGENTCONTROL_AGENT_TREE) ou
     /// "pattern" (commande d'un profil) — pour les logs.
     pub via: &'static str,
+    /// Le scan a prouvé que TOUS les membres du pgid portent le
+    /// marqueur → killpg sûr. Faux pour les orphelins « pattern »
+    /// (jamais isolés, pgid potentiellement partagé) et pour un
+    /// orphelin marqué dont le groupe contient un process étranger.
+    pub kill_group: bool,
     /// argv[0] (ou « ? » si argv vide) pour le log.
     pub cmdline: String,
 }
@@ -237,12 +273,18 @@ pub struct OrphanProc {
 /// - agent : env `MARKER_ENV` présent (spawns post-#546 — tout le
 ///   sous-arbre la porte) OU la cmdline ressemble à une commande de
 ///   profil : file_name de argv[0] dans `patterns`, ou — seulement
-///   quand argv[0] est un interpréteur connu — un composant de chemin
-///   ('/'-séparé) d'un argument ultérieur dans `patterns` (wrapper
+///   quand argv[0] est un interpréteur connu — un argument qui est un
+///   chemin d'adaptateur crédible (`is_adapter_path` : composant
+///   `node_modules`/`.bin` + composant ∈ patterns — wrapper npm
 ///   `node …/codex-acp/dist/index.js`).
 ///
+/// `kill_group` n'est vrai que pour un orphelin « marker » dont le
+/// pgid ne contient QUE des process marqués — un killpg ne peut alors
+/// pas atteindre de process étranger. Les orphelins « pattern » et les
+/// groupes mixtes sont tués au pid seul.
+///
 /// `self_pid` est exclu (le démon lui-même a ppid 1 sous supervisord).
-/// Le kill est laissé à l'appelant (`kill_orphan`, par groupe).
+/// Le kill est laissé à l'appelant (`kill_orphan`).
 #[cfg(unix)]
 pub fn find_orphan_agents(patterns: &HashSet<String>, self_pid: u32) -> Vec<OrphanProc> {
     use sysinfo::{Pid, ProcessRefreshKind, ProcessesToUpdate, System, UpdateKind};
@@ -254,63 +296,89 @@ pub fn find_orphan_agents(patterns: &HashSet<String>, self_pid: u32) -> Vec<Orph
             .with_cmd(UpdateKind::Always)
             .with_environ(UpdateKind::Always),
     );
-    let mut out = Vec::new();
+
+    // Passe 1 : état de chaque process — orphelin, marqué, pgid, args.
+    struct Scan {
+        pid: u32,
+        orphan: bool,
+        marked: bool,
+        pgid: i32,
+        args: Vec<String>,
+    }
+    let mut scans = Vec::new();
+    // pgid → nombre de membres SANS marqueur (killpg sûr ⇔ 0).
+    let mut unmarked_per_group: std::collections::HashMap<i32, usize> =
+        std::collections::HashMap::new();
     for (pid, p) in sys.processes() {
         let pid_u = pid.as_u32();
+        let pgid = unsafe { libc::getpgid(pid_u as libc::pid_t) };
+        let marked = p
+            .environ()
+            .iter()
+            .any(|e| e.to_string_lossy().starts_with(&format!("{MARKER_ENV}=")));
+        if !marked && pgid > 0 {
+            *unmarked_per_group.entry(pgid).or_default() += 1;
+        }
         if pid_u == self_pid || pid_u <= 1 {
             continue;
         }
         let ppid = p.parent().map(|pp| pp.as_u32()).unwrap_or(0);
         let parent_alive = ppid != 0 && sys.processes().contains_key(&Pid::from_u32(ppid));
-        if ppid != 1 && parent_alive {
+        let args: Vec<String> = p
+            .cmd()
+            .iter()
+            .map(|a| a.to_string_lossy().into_owned())
+            .collect();
+        scans.push(Scan {
+            pid: pid_u,
+            orphan: ppid == 1 || !parent_alive,
+            marked,
+            pgid,
+            args,
+        });
+    }
+
+    let basename = |a: &str| {
+        Path::new(a)
+            .file_name()
+            .map(|n| n.to_string_lossy().into_owned())
+    };
+    let mut out = Vec::new();
+    for s in scans {
+        if !s.orphan {
             continue;
         }
-        let marked = p
-            .environ()
-            .iter()
-            .any(|e| e.to_string_lossy().starts_with(&format!("{MARKER_ENV}=")));
-        let cmd = p.cmd();
-        let via = if marked {
+        let argv0 = s.args.first().and_then(|a| basename(a.as_str()));
+        let via = if s.marked {
             "marker"
         } else {
-            let basename = |a: &std::ffi::OsString| {
-                Path::new(a)
-                    .file_name()
-                    .map(|n| n.to_string_lossy().into_owned())
-            };
-            let argv0 = cmd.first().and_then(basename);
-            let hit = argv0
+            let argv0_hit = argv0
                 .as_ref()
                 .map(|n| patterns.contains(n))
+                .unwrap_or(false);
+            // Wrapper interprété : seulement si argv[0] est un
+            // interpréteur connu ET qu'un argument est un chemin
+            // d'adaptateur crédible (is_adapter_path).
+            let interp_hit = argv0
+                .as_ref()
+                .map(|n| INTERPRETERS.iter().any(|g| g.eq_ignore_ascii_case(n)))
                 .unwrap_or(false)
-                || (argv0
-                    .as_ref()
-                    .map(|n| INTERPRETERS.iter().any(|g| g.eq_ignore_ascii_case(n)))
-                    .unwrap_or(false)
-                    && cmd.iter().skip(1).any(|a| {
-                        // Composant de chemin exact (« codex-acp » dans
-                        // « …/@agentclientprotocol/codex-acp/dist/… »)
-                        // — pas de substring : « index.js » ou une
-                        // valeur utilisateur contenant le nom ne
-                        // matchent pas.
-                        a.to_string_lossy().split('/').any(|c| patterns.contains(c))
-                    }));
-            if hit {
+                && s.args.iter().skip(1).any(|a| is_adapter_path(a, patterns));
+            if argv0_hit || interp_hit {
                 "pattern"
             } else {
                 continue;
             }
         };
-        let pgid = unsafe { libc::getpgid(pid_u as libc::pid_t) };
-        let cmdline = cmd
-            .first()
-            .map(|a| a.to_string_lossy().into_owned())
-            .unwrap_or_else(|| "?".into());
+        let kill_group = via == "marker"
+            && s.pgid > 0
+            && unmarked_per_group.get(&s.pgid).copied().unwrap_or(0) == 0;
         out.push(OrphanProc {
-            pid: pid_u,
-            pgid,
+            pid: s.pid,
+            pgid: s.pgid,
             via,
-            cmdline,
+            kill_group,
+            cmdline: s.args.first().cloned().unwrap_or_else(|| "?".into()),
         });
     }
     out
@@ -436,6 +504,43 @@ mod tests {
         );
         // Témoin orphelin : ni marqueur ni pattern — doit survivre.
         let pid_plain = spawn_orphan(&dir, "plain.pid", &format!("{sleep_bin} 300"), true);
+        // Wrapper interprété POSITIF : `python3 …/node_modules/pkg/
+        // codex-acp-orph546/fake.py` — le nom du paquet n'apparaît
+        // que comme composant de chemin sous node_modules (comme le
+        // vrai `node …/@agentclientprotocol/codex-acp/dist/index.js`).
+        let pkg = dir.join("node_modules/pkg/codex-acp-orph546");
+        std::fs::create_dir_all(&pkg).unwrap();
+        let fake_py = pkg.join("fake.py");
+        std::fs::write(&fake_py, "import time\ntime.sleep(300)\n").unwrap();
+        let pid_wrapper = spawn_orphan(
+            &dir,
+            "wrapper.pid",
+            &format!("python3 {}", fake_py.display()),
+            true,
+        );
+        // NÉGATIF 1 : `python3 /projet/devin/server.py` — argv[0]
+        // interpréteur + « devin » en composant de chemin mais HORS
+        // node_modules → pas un adaptateur, doit survivre.
+        let proj = dir.join("projects/devin");
+        std::fs::create_dir_all(&proj).unwrap();
+        let proj_py = proj.join("server.py");
+        std::fs::write(&proj_py, "import time\ntime.sleep(300)\n").unwrap();
+        let pid_proj = spawn_orphan(
+            &dir,
+            "proj.pid",
+            &format!("python3 {}", proj_py.display()),
+            true,
+        );
+        // NÉGATIF 2 : `python3 server.py devin` — « devin » en
+        // argument positionnel (pas de chemin) → doit survivre.
+        let plain_py = dir.join("server.py");
+        std::fs::write(&plain_py, "import time\ntime.sleep(300)\n").unwrap();
+        let pid_arg = spawn_orphan(
+            &dir,
+            "arg.pid",
+            &format!("python3 {} devin", plain_py.display()),
+            true,
+        );
         // Témoin non-orphelin : marqué mais fils direct du test (ppid
         // vivant) — doit survivre.
         let mut child_alive = std::process::Command::new("env")
@@ -445,11 +550,22 @@ mod tests {
             .spawn()
             .unwrap();
 
-        for pid in [pid_marked, pid_pattern, pid_shared, pid_plain] {
+        for pid in [
+            pid_marked,
+            pid_pattern,
+            pid_shared,
+            pid_plain,
+            pid_wrapper,
+            pid_proj,
+            pid_arg,
+        ] {
             wait_orphan(pid);
         }
 
-        let patterns = HashSet::from(["codex-acp-orph546".to_string()]);
+        // « devin » est dans les patterns pour les cas interpréteur.
+        let patterns: HashSet<String> = ["codex-acp-orph546".to_string(), "devin".to_string()]
+            .into_iter()
+            .collect();
         let found = find_orphan_agents(&patterns, std::process::id());
         let pids: HashSet<u32> = found.iter().map(|o| o.pid).collect();
         assert!(
@@ -464,7 +580,16 @@ mod tests {
             pids.contains(&pid_shared),
             "shared-pgid pattern orphan missed: {found:?}"
         );
+        assert!(
+            pids.contains(&pid_wrapper),
+            "node_modules wrapper orphan missed: {found:?}"
+        );
         assert!(!pids.contains(&pid_plain), "plain orphan wrongly matched");
+        assert!(
+            !pids.contains(&pid_proj),
+            "project-dir orphan wrongly matched"
+        );
+        assert!(!pids.contains(&pid_arg), "bare-arg orphan wrongly matched");
         assert!(
             !pids.contains(&child_alive.id()),
             "live child wrongly matched"
@@ -473,15 +598,20 @@ mod tests {
         // Ne tuer que les orphelins créés par CE test — le scan peut
         // légitimement remonter des orphelins préexistants sur la
         // machine, qui ne nous appartiennent pas.
-        let ours: HashSet<u32> = [pid_marked, pid_pattern, pid_shared].into_iter().collect();
+        let ours: HashSet<u32> = [pid_marked, pid_pattern, pid_shared, pid_wrapper]
+            .into_iter()
+            .collect();
         for o in found.iter().filter(|o| ours.contains(&o.pid)) {
             kill_orphan(o);
         }
-        // Les orphelins agents sont morts (y compris le partageur de
-        // pgid, tué au pid seul) ; les témoins vivent — et le test
-        // aussi, la preuve que killpg n'a pas visé notre groupe.
+        // Les orphelins agents sont morts ; les témoins vivent — et le
+        // test aussi, la preuve que killpg n'a pas visé notre groupe.
         for _ in 0..150 {
-            if !pid_alive(pid_marked) && !pid_alive(pid_pattern) && !pid_alive(pid_shared) {
+            if !pid_alive(pid_marked)
+                && !pid_alive(pid_pattern)
+                && !pid_alive(pid_shared)
+                && !pid_alive(pid_wrapper)
+            {
                 break;
             }
             std::thread::sleep(std::time::Duration::from_millis(20));
@@ -489,11 +619,16 @@ mod tests {
         assert!(!pid_alive(pid_marked));
         assert!(!pid_alive(pid_pattern));
         assert!(!pid_alive(pid_shared));
+        assert!(!pid_alive(pid_wrapper));
         assert!(pid_alive(pid_plain));
+        assert!(pid_alive(pid_proj));
+        assert!(pid_alive(pid_arg));
         assert!(pid_alive(child_alive.id()));
 
         unsafe {
             libc::kill(pid_plain as i32, libc::SIGKILL);
+            libc::kill(pid_proj as i32, libc::SIGKILL);
+            libc::kill(pid_arg as i32, libc::SIGKILL);
             libc::kill(child_alive.id() as i32, libc::SIGKILL);
         }
         let _ = child_alive.wait();

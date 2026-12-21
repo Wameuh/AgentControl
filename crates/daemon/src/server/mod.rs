@@ -831,11 +831,11 @@ impl Daemon {
             }
         };
         for o in &orphans {
+            let mode = crate::procgroup::kill_orphan(o);
             warn!(
-                "orphaned agent process killed at boot: pid {} pgid-tree via {} ({})",
-                o.pid, o.via, o.cmdline
+                "orphaned agent process killed at boot: pid {} pgid {} via {} mode {} ({})",
+                o.pid, o.pgid, o.via, mode, o.cmdline
             );
-            crate::procgroup::kill_orphan(o);
         }
         if !orphans.is_empty() {
             info!(
