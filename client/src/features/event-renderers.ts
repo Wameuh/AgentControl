@@ -516,7 +516,11 @@ export class EventRenderer {
           const sts = Date.parse(ev.ts as string);
           if (!Number.isNaN(sts)) app.current.state_since = sts / 1000;
           app.alive = ev.state !== "dead" && ev.state !== "asleep" &&
-            ev.state !== "interrupted";
+            ev.state !== "interrupted" &&
+            // error + last_error.kind="dead" = backend agent mort
+            // (#518) : le process peut être zombie — Reprendre doit
+            // rester proposé (même garde que reconcileOpen).
+            !(ev.state === "error" && app.current.last_error?.kind === "dead");
           this.deps.metaChanged();
           this.deps.statusChanged();
         }

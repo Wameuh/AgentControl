@@ -1002,6 +1002,21 @@ export class ChatView {
     // Entrée offline = cache local d'une conn down : son état peut être
     // plus vieux que le live — ne jamais réconcilier dessus.
     if (!s || s.offline) return;
+    // alive ≈ session_info.alive (is_alive : process + backend non
+    // mort) : « error » avec last_error.kind="dead" = backend agent
+    // mort (#518) — le process peut être zombie, rien ne peut plus
+    // être livré → Reprendre doit rester proposé.
+    const deriveAlive = (
+      state: string,
+      le: SessionMeta["last_error"],
+      off?: boolean,
+    ) =>
+      !off &&
+      state !== "dead" &&
+      state !== "interrupted" &&
+      state !== "asleep" &&
+      state !== "wait-asleep" &&
+      !(state === "error" && le?.kind === "dead");
     const errEq = (
       a: SessionMeta["last_error"],
       b: SessionMeta["last_error"],
@@ -1011,7 +1026,25 @@ export class ChatView {
       (a?.count ?? 0) === (b?.count ?? 0) &&
       (a?.at ?? "") === (b?.at ?? "") &&
       (a?.retry_at ?? null) === (b?.retry_at ?? null);
-    if (s.state === cur.state && errEq(s.last_error, cur.last_error)) return;
+    // Une entrée de liste dégradée (minimal_session_json, page
+    // surchargée) ne porte PAS la clé last_error quand elle existe —
+    // absent ≠ null : ne ni comparer ni écraser dessus, sinon un
+    // last_error encore vrai serait perdu (revue #608).
+    const sErrKnown = Object.hasOwn(s, "last_error");
+    if (
+      s.state === cur.state &&
+      (!sErrKnown || errEq(s.last_error, cur.last_error))
+    ) {
+      // State/erreur inchangés ne veut pas dire alive correct : un
+      // status_changed live vers error a pu le repasser à true alors
+      // que last_error.kind="dead" était déjà là — recaler quand même.
+      const a = deriveAlive(cur.state, cur.last_error, cur.offline);
+      if (app.alive !== a) {
+        app.alive = a;
+        this.updateHeader();
+      }
+      return;
+    }
     // La liste peut être plus vieille qu'un event live tout juste
     // arrivé : state_since arbitre quand les deux horloges sont
     // connues. Le live le dérive du ts ISO milliseconde du journal,
@@ -1027,18 +1060,8 @@ export class ChatView {
     if (curSince != null && listSince != null && listSince < Math.floor(curSince)) return;
     cur.state = s.state;
     cur.state_since = s.state_since;
-    cur.last_error = s.last_error ? { ...s.last_error } : undefined;
-    // alive ≈ session_info.alive (is_alive : process + backend non
-    // mort) : « error » avec last_error.kind="dead" = backend agent
-    // mort (#518) — le process peut être zombie, rien ne peut plus
-    // être livré → Reprendre doit rester proposé.
-    app.alive =
-      !cur.offline &&
-      cur.state !== "dead" &&
-      cur.state !== "interrupted" &&
-      cur.state !== "asleep" &&
-      cur.state !== "wait-asleep" &&
-      !(cur.state === "error" && cur.last_error?.kind === "dead");
+    if (sErrKnown) cur.last_error = s.last_error ? { ...s.last_error } : undefined;
+    app.alive = deriveAlive(cur.state, cur.last_error, cur.offline);
     this.updateHeader();
   }
 

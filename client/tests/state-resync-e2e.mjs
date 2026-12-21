@@ -35,9 +35,18 @@ const MOCK = `(function () {
     state_since: window.__STATE_SINCE,
     last_error: window.__LAST_ERROR ?? undefined,
   });
+  // __DEGRADE simule une entrée list_sessions dégradée
+  // (minimal_session_json) : la clé last_error disparaît quand elle
+  // existe — absent ≠ null, le client ne doit pas l'interpréter
+  // comme « pas d'erreur ».
+  const listMeta = () => {
+    const m = meta();
+    if (window.__DEGRADE) delete m.last_error;
+    return m;
+  };
   function rpc(method, args) {
     switch (method) {
-      case "list_sessions": return [meta()];
+      case "list_sessions": return [listMeta()];
       case "list_agents": return [{ id: "devin", name: "Devin" }];
       case "session_info":
         return { meta: meta(), pending: [], alive: true,
@@ -216,6 +225,31 @@ const resumeVisible = await ev(() => {
   return b ? !b.hidden : null;
 });
 check("t4 Reprendre visible (alive=false)", resumeVisible === true);
+
+// t4b — un status_changed LIVE vers error arrive alors que
+// last_error.dead est déjà connu : le handler live ne doit pas
+// repasser app.alive à true (backend zombie).
+await emitStatus("error", "2026-12-21T08:36:42.000Z");
+await sleep(400);
+const resumeVisible2 = await ev(() => {
+  const b = document.getElementById("btn-resume");
+  return b ? !b.hidden : null;
+});
+check("t4b Reprendre toujours visible après live error", resumeVisible2 === true);
+
+// t5 — entrée de liste DÉGRADÉE (clé last_error absente, minimal_
+// session_json) : ne doit ni effacer le last_error connu ni
+// repasser alive à true — badge error + Reprendre conservés.
+await ev(() => { window.__DEGRADE = true; });
+await sleep(1200);
+bd = await badge();
+check("t5 badge error conservé (entrée dégradée)", bd && /st-error/.test(bd.cls), JSON.stringify(bd));
+const resumeVisible3 = await ev(() => {
+  const b = document.getElementById("btn-resume");
+  return b ? !b.hidden : null;
+});
+check("t5 Reprendre toujours visible", resumeVisible3 === true);
+await ev(() => { window.__DEGRADE = false; });
 
 await b.close();
 server.kill();
