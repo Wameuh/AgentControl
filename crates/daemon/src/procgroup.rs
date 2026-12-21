@@ -329,6 +329,39 @@ fn basename_in(arg: &str, patterns: &ProfilePatterns) -> Option<String> {
     }
 }
 
+/// La cmdline ressemble-t-elle à une commande de profil ?
+/// argv[0] : basename ∈ `patterns` avec ses discriminants (argv
+/// après argv[0] — `devin acp` oui, `devin` seul non). Sinon, si
+/// argv[0] est un interpréteur connu, un argument = chemin
+/// d'adaptateur crédible (`adapter_path_basename`) discriminants
+/// inclus — `node …/node_modules/.bin/codex-acp` oui,
+/// `node server.js devin` non.
+#[cfg(unix)]
+fn profile_match(args: &[String], patterns: &ProfilePatterns) -> bool {
+    let argv0 = args.first().and_then(|a| {
+        Path::new(a)
+            .file_name()
+            .map(|n| n.to_string_lossy().into_owned())
+    });
+    // Args après argv[0] — base des discriminants (`acp`…) et des
+    // chemins d'adaptateur.
+    let rest = &args[1.min(args.len())..];
+    let argv0_hit = argv0
+        .as_ref()
+        .map(|n| patterns.matches(n, rest))
+        .unwrap_or(false);
+    let interp_hit = argv0
+        .as_ref()
+        .map(|n| INTERPRETERS.iter().any(|g| g.eq_ignore_ascii_case(n)))
+        .unwrap_or(false)
+        && rest.iter().any(|a| {
+            adapter_path_basename(a, patterns)
+                .map(|b| patterns.matches(&b, rest))
+                .unwrap_or(false)
+        });
+    argv0_hit || interp_hit
+}
+
 /// Un orphelin candidat au kill trouvé au boot.
 #[derive(Debug)]
 pub struct OrphanProc {
@@ -377,13 +410,20 @@ fn ancestor_pids(self_pid: u32) -> HashSet<u32> {
 /// Scanne les process orphelins ressemblant à des agents — unix
 /// seulement (sysinfo + /proc). Critères DEUX fois exigeants :
 ///
-/// - orphelin : ppid == 1 (reparenté à init), parent disparu de la
-///   table (course de scan), parent dans la chaîne d'ancêtres du
-///   démon (adoption par le subreaper de supervision — systemd
-///   --user dans l'install packagée), ou — pour un process marqué —
-///   pid du marqueur désignant un démon mort : un agent vivant d'un
-///   AUTRE démon a pour père ce démon (ppid ≠ 1, non ancêtre) et
-///   n'est jamais touché ;
+/// - orphelin « dur » : ppid == 1 (reparenté à init) ou parent
+///   disparu de la table (course de scan) — seul critère applicable
+///   aux process NON marqués : un service sibling sous le subreaper
+///   de supervision est indistinguable d'un orphelin legacy, on
+///   assume le faux négatif plutôt qu'un SIGKILL hors périmètre ;
+/// - orphelin « soft » (process MARQUÉ seulement) : parent dans la
+///   chaîne d'ancêtres du démon (adoption par le subreaper — systemd
+///   --user dans l'install packagée) ou pid du marqueur désignant un
+///   démon mort — MAIS seulement si le process appartient à un arbre
+///   adaptateur prouvé : sa cmdline matche `ProfilePatterns`, ou son
+///   pgid est celui d'un leader prouvé (marqué + pattern + pid ==
+///   pgid). `AGENTCONTROL_AGENT_TREE` est hérité par tout ce que
+///   l'agent lance (`nohup`, tmux…) : sans cette preuve un process
+///   marqué ANY adopté par un parent étranger serait tué à tort ;
 /// - agent : env `MARKER_ENV` présent (spawns post-#546 — tout le
 ///   sous-arbre la porte) OU la cmdline ressemble à une commande de
 ///   profil au sens de `ProfilePatterns` : basename d'argv[0] d'un
@@ -432,6 +472,10 @@ fn find_orphan_agents_inner(
         marker_pid: Option<u32>,
         pgid: i32,
         args: Vec<String>,
+        /// La cmdline matche `ProfilePatterns` — calculé pour les
+        /// scans marqués (ancrage pgid + preuve « soft ») et les
+        /// orphelins durs non marqués (fallback legacy).
+        pattern_hit: bool,
     }
     let mut scans = Vec::new();
     // pgid → nombre de membres SANS marqueur (killpg sûr ⇔ 0).
@@ -469,59 +513,57 @@ fn find_orphan_agents_inner(
             marker_pid,
             pgid,
             args,
+            pattern_hit: false,
         });
     }
 
-    let basename = |a: &str| {
-        Path::new(a)
-            .file_name()
-            .map(|n| n.to_string_lossy().into_owned())
-    };
+    // Passe 2 : discriminant de profil. Calculé pour les scans
+    // marqués (preuve « soft » + ancrage pgid des leaders) et les
+    // orphelins durs non marqués (fallback legacy) — les non marqués
+    // non orphelins ne peuvent plus être retenus, inutile de payer
+    // le canonicalize sur leurs args.
+    for s in &mut scans {
+        if s.marked || s.orphan_base {
+            s.pattern_hit = profile_match(&s.args, patterns);
+        }
+    }
+    // pgid des leaders d'arbre prouvés : marqué + cmdline de profil +
+    // leader de groupe (pid == pgid — l'isolation process_group(0)
+    // au spawn). Un membre marqué du même groupe hors patterns
+    // (binaire natif `codex` sous le wrapper `codex-acp`, outil
+    // interne…) est rattaché à l'arbre même si son parent adoptif
+    // est vivant et qu'il n'est pas (plus) descendant du leader.
+    let anchor_pgids: HashSet<i32> = scans
+        .iter()
+        .filter(|s| s.marked && s.pattern_hit && s.pgid > 0 && s.pgid == s.pid as i32)
+        .map(|s| s.pgid)
+        .collect();
+
     let mut out = Vec::new();
     for s in &scans {
-        // Orphelin « dur » (ppid 1 / parent disparu) OU adopté par un
-        // ancêtre du démon (subreaper de supervision) OU — marqué —
-        // dont le pid du marqueur ne désigne plus aucun process
-        // (démon d'origine mort, quel que soit le parent adoptif).
+        // Orphelin « dur » (ppid 1 / parent disparu) — éligible tel
+        // quel. « Soft » : marqué + (adopté par un ancêtre du démon
+        // OU marqueur → démon mort) + preuve d'appartenance à un
+        // arbre adaptateur (pattern propre ou pgid de leader prouvé)
+        // — sans elle, un process marqué ANY (`nohup`, env héritée)
+        // adopté par un parent étranger serait tué à tort.
         let marker_dead = s
             .marker_pid
             .map(|mp| !sys.processes().contains_key(&Pid::from_u32(mp)))
             .unwrap_or(false);
-        let orphan = s.orphan_base || ancestors.contains(&s.ppid) || (s.marked && marker_dead);
+        let soft = s.marked
+            && (ancestors.contains(&s.ppid) || marker_dead)
+            && (s.pattern_hit || anchor_pgids.contains(&s.pgid));
+        let orphan = s.orphan_base || soft;
         if !orphan {
             continue;
         }
-        let argv0 = s.args.first().and_then(|a| basename(a.as_str()));
-        // Args après argv[0] — base des discriminants (`acp`…) et des
-        // chemins d'adaptateur.
-        let rest = &s.args[1.min(s.args.len())..];
         let via = if s.marked {
             "marker"
+        } else if s.pattern_hit {
+            "pattern"
         } else {
-            // argv[0] = commande de profil + discriminants du mode
-            // agent présents (un `devin` nu n'est pas un agent ACP).
-            let argv0_hit = argv0
-                .as_ref()
-                .map(|n| patterns.matches(n, rest))
-                .unwrap_or(false);
-            // Wrapper interprété : argv[0] interpréteur connu ET un
-            // argument = chemin d'adaptateur crédible
-            // (adapter_path_basename) dont les discriminants sont
-            // aussi satisfaits.
-            let interp_hit = argv0
-                .as_ref()
-                .map(|n| INTERPRETERS.iter().any(|g| g.eq_ignore_ascii_case(n)))
-                .unwrap_or(false)
-                && rest.iter().any(|a| {
-                    adapter_path_basename(a, patterns)
-                        .map(|b| patterns.matches(&b, rest))
-                        .unwrap_or(false)
-                });
-            if argv0_hit || interp_hit {
-                "pattern"
-            } else {
-                continue;
-            }
+            continue;
         };
         let kill_group = via == "marker"
             && s.pgid > 0
@@ -829,6 +871,17 @@ mod tests {
             .arg("300")
             .spawn()
             .unwrap();
+        // Témoin « marqueur mort + parent vivant » : env héritée
+        // (nohup/tmux…) — le pid du marqueur est mort mais le parent
+        // (ici le test) vit et la cmdline ne matche aucun profil :
+        // sans preuve d'appartenance à un arbre adaptateur, il doit
+        // survivre.
+        let mut child_deadmark = std::process::Command::new("env")
+            .arg(format!("{MARKER_ENV}=4000000000"))
+            .arg(&sleep_bin)
+            .arg("300")
+            .spawn()
+            .unwrap();
 
         for pid in [
             pid_marked,
@@ -903,6 +956,10 @@ mod tests {
             !pids.contains(&child_alive.id()),
             "live child wrongly matched"
         );
+        assert!(
+            !pids.contains(&child_deadmark.id()),
+            "marked dead-marker proc with live parent wrongly matched"
+        );
 
         // Ne tuer que les orphelins créés par CE test — le scan peut
         // légitimement remonter des orphelins préexistants sur la
@@ -951,6 +1008,7 @@ mod tests {
         assert!(pid_alive(pid_arg));
         assert!(pid_alive(pid_cli_plain));
         assert!(pid_alive(child_alive.id()));
+        assert!(pid_alive(child_deadmark.id()));
 
         unsafe {
             libc::kill(pid_plain as i32, libc::SIGKILL);
@@ -958,8 +1016,10 @@ mod tests {
             libc::kill(pid_arg as i32, libc::SIGKILL);
             libc::kill(pid_cli_plain as i32, libc::SIGKILL);
             libc::kill(child_alive.id() as i32, libc::SIGKILL);
+            libc::kill(child_deadmark.id() as i32, libc::SIGKILL);
         }
         let _ = child_alive.wait();
+        let _ = child_deadmark.wait();
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -973,12 +1033,10 @@ mod tests {
         let script = dir.join("subreaper.py");
         std::fs::write(
             &script,
-            format!(
-                "import ctypes,os,sys,time\n\
-                 ctypes.CDLL(None).prctl(36,1,0,0,0)\n\
-                 if os.fork()==0:\n    os.execvp(\"sh\",[\"sh\",\"-c\",sys.argv[1]])\n\
-                 time.sleep(300)\n"
-            ),
+            "import ctypes,os,sys,time\n\
+             ctypes.CDLL(None).prctl(36,1,0,0,0)\n\
+             if os.fork()==0:\n    os.execvp(\"sh\",[\"sh\",\"-c\",sys.argv[1]])\n\
+             time.sleep(300)\n",
         )
         .unwrap();
         let py = ["/usr/bin/python3", "/usr/local/bin/python3"]
@@ -1083,14 +1141,17 @@ mod tests {
                 .iter()
                 .map(Vec::as_slice),
         );
-        // Avec les ancêtres injectés : le pattern est vu ; le marqué
-        // l'est aussi (marker_dead ne dépend pas des ancêtres).
+        // Avec les ancêtres injectés : le pattern NON marqué n'est
+        // PAS vu — un service sibling sous le subreaper est
+        // indistinguable d'un orphelin legacy (faux négatif
+        // assumé). Le marqué l'est via marker_dead + pattern_hit
+        // (preuve d'appartenance à l'arbre adaptateur).
         let found =
             find_orphan_agents_inner(&patterns, std::process::id(), &HashSet::from([sub_pid]));
         let pids: HashSet<u32> = found.iter().map(|o| o.pid).collect();
         assert!(
-            pids.contains(&pid_pattern),
-            "subreaper-adopted pattern orphan missed: {found:?}"
+            !pids.contains(&pid_pattern),
+            "unmarked sibling wrongly matched via ancestors: {found:?}"
         );
         assert!(
             pids.contains(&pid_marked),
@@ -1103,7 +1164,12 @@ mod tests {
         assert!(!pids_noanc.contains(&pid_pattern));
         assert!(pids_noanc.contains(&pid_marked));
 
-        let ours: HashSet<u32> = [pid_pattern, pid_marked].into_iter().collect();
+        // pid_pattern (non marqué) n'est plus candidat — kill
+        // manuel pour ne pas le laisser fuir.
+        unsafe {
+            libc::kill(pid_pattern as i32, libc::SIGKILL);
+        }
+        let ours: HashSet<u32> = [pid_marked].into_iter().collect();
         for o in found.iter().filter(|o| ours.contains(&o.pid)) {
             kill_orphan(o);
         }

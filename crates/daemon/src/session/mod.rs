@@ -318,6 +318,11 @@ pub struct Session {
     /// sa génération à la courante : périmée → son on_agent_exit se tait
     /// (pas de "agent exited"/dead ni de take() sur le child du successeur).
     spawn_gen: AtomicU64,
+    /// Dernière génération dont on_agent_exit a déjà été traité — EOF
+    /// stdout et watcher try_wait peuvent signaler la même mort : un
+    /// seul passage fait le ménage, le comptage last_error et la
+    /// sysline (#546).
+    exit_claimed: AtomicU64,
     /// Incrémentée à chaque écriture de `meta.config_options` (réponse
     /// session/new|load ou event config_option_update) et à chaque
     /// annonce fraîche `modes`/`models`/`available_*` du handshake —
@@ -774,6 +779,7 @@ impl Session {
             compact_override,
             me: me.clone(),
             spawn_gen: AtomicU64::new(0),
+            exit_claimed: AtomicU64::new(0),
             config_gen: AtomicU64::new(0),
             config_rejected: Mutex::new(HashMap::new()),
             config_verify: Mutex::new(HashMap::new()),

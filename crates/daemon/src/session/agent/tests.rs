@@ -4392,3 +4392,44 @@ async fn leader_exit_terminates_whole_process_tree() {
     assert!(pid_dead(gpid), "grandchild pid {gpid} survived leader exit");
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+/// #546 : EOF stdout (reader) et mort du leader (watcher try_wait)
+/// signalent la même mort — on_agent_exit ne doit s'exécuter qu'une
+/// fois, sinon double sysline agent_exited et last_error.count +2.
+#[cfg(unix)]
+#[tokio::test]
+async fn agent_exit_is_handled_once() {
+    let Some(py) = python() else {
+        eprintln!("python missing — test skipped");
+        return;
+    };
+    let (s, dir) = tmp_session("once", "live-native");
+    let agent = fake_agent(&dir, false);
+    let cmd = vec![py, agent.display().to_string()];
+    let ok = s
+        .spawn_agent(
+            &cmd,
+            &Default::default(),
+            Some("live-native".into()),
+            true,
+            json!([]),
+            None,
+            SpawnHints::default(),
+        )
+        .await
+        .unwrap();
+    assert!(ok && s.is_alive());
+    // Mort subite non sollicitée : ni kill() ni handshake raté — les
+    // DEUX chemins (EOF + watcher) arrivent pour la même gen.
+    let cpid = s.child_pid.lock().unwrap().expect("child pid after spawn");
+    unsafe { libc::kill(cpid as i32, libc::SIGKILL) };
+    // Watcher (poll 2 s) + EOF reader — laisser les deux passer.
+    tokio::time::sleep(std::time::Duration::from_secs(3)).await;
+    assert_eq!(s.meta_snapshot().state, "dead");
+    let le = s
+        .meta_snapshot()
+        .last_error
+        .expect("last_error dead attendu");
+    assert_eq!(le.count, 1, "on_agent_exit a compté la mort deux fois");
+    let _ = std::fs::remove_dir_all(&dir);
+}

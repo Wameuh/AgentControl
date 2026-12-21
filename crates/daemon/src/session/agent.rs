@@ -1415,6 +1415,13 @@ impl Session {
         if self.spawn_gen.load(Ordering::SeqCst) != gen {
             return;
         }
+        // EOF stdout (reader) et mort du leader (watcher try_wait)
+        // appellent tous deux ce chemin pour la même mort — un seul
+        // passage fait le ménage et le comptage, sinon double
+        // sysline agent_exited et last_error.count +2 (#546).
+        if self.exit_claimed.swap(gen, Ordering::SeqCst) == gen {
+            return;
+        }
         *self.stdin_tx.lock().unwrap() = None;
         let (mut c, cpid) = {
             let mut slot = self.child.lock().unwrap();
