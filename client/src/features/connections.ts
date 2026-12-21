@@ -834,7 +834,15 @@ export class ConnectionManager {
             this.strikes.delete(k);
             this.ignored.delete(k);
             this.setCaps(k, v as Record<string, unknown>);
-            if ((this.live.get(k) ?? "ok") !== "ok") this.markAlive(k);
+            const wasLive = this.live.get(k) ?? "ok";
+            if (wasLive !== "ok") {
+              this.markAlive(k);
+              // Rétablissement vu par la sonde (pas par retryConn, qui
+              // le fait déjà) : la session ouverte n'a pas été
+              // re-souscrite — sans reopen son état reste figé sur le
+              // dernier event reçu avant la panne (#545).
+              this.deps.reopenIfConn(k);
+            }
           }
         }
         // Aucune conn saine → démon(s) injoignable(s), icône grise.

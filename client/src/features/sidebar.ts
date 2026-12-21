@@ -401,6 +401,10 @@ export class Sidebar {
     // Session courante disparue alors que sa connexion répond encore
     // (sessions du même serveur présentes) → supprimée côté serveur.
     this.chat.markGoneIfMissing(list);
+    // …et resynchronise son état affiché : la liste est la vérité
+    // périodique — un event live manqué (reconnexion, vue ancrée)
+    // ne doit pas laisser « Error — dead » figé (#545).
+    this.chat.reconcileOpen(list);
     // Lumières "agents" du fond : une par session active (les sessions
     // cachées d'une conn down ne comptent pas).
     const n = list.filter(

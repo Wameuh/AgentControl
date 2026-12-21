@@ -983,6 +983,55 @@ export class ChatView {
     }
   }
 
+  /** Resynchronise l'état affiché de la session ouverte avec la liste
+   *  fraîche de list_sessions (#545) : les events live manqués —
+   *  reconnexion websocket, vue ancrée en recherche, trou de fenêtre
+   *  subscribe — ne doivent jamais laisser un état transitoire
+   *  (« Error — dead ») figé alors que le démon a repris entre-temps.
+   *  Seuls meta.state/state_since/last_error/alive sont repris : le
+   *  journal n'est PAS retouché — la protection anti-rejeu des events
+   *  (live-only dans event-renderers) reste intacte. */
+  reconcileOpen(list: SessionMeta[]) {
+    const cur = app.current;
+    if (!cur) return;
+    const s = list.find(
+      (x) =>
+        x.id === cur.id &&
+        (x.conn ?? "default") === (cur.conn ?? "default"),
+    );
+    // Entrée offline = cache local d'une conn down : son état peut être
+    // plus vieux que le live — ne jamais réconcilier dessus.
+    if (!s || s.offline) return;
+    const errEq = (
+      a: SessionMeta["last_error"],
+      b: SessionMeta["last_error"],
+    ) =>
+      (a?.kind ?? "") === (b?.kind ?? "") &&
+      (a?.message ?? "") === (b?.message ?? "") &&
+      (a?.count ?? 0) === (b?.count ?? 0) &&
+      (a?.at ?? "") === (b?.at ?? "") &&
+      (a?.retry_at ?? null) === (b?.retry_at ?? null);
+    if (s.state === cur.state && errEq(s.last_error, cur.last_error)) return;
+    // La liste peut être plus vieille qu'un event live tout juste
+    // arrivé : state_since (epoch s) arbitre quand les deux horloges
+    // sont connues. Égal ou inconnu → la liste gagne : un état
+    // régressé par un poll périmé se corrige au prochain event/poll,
+    // un état manqué restait figé indéfiniment (le bug).
+    const curSince = cur.state_since;
+    const listSince = s.state_since;
+    if (curSince != null && listSince != null && listSince < curSince) return;
+    cur.state = s.state;
+    cur.state_since = s.state_since;
+    cur.last_error = s.last_error ? { ...s.last_error } : undefined;
+    app.alive =
+      !cur.offline &&
+      cur.state !== "dead" &&
+      cur.state !== "interrupted" &&
+      cur.state !== "asleep" &&
+      cur.state !== "wait-asleep";
+    this.updateHeader();
+  }
+
   /** Tooltip du sélecteur auto-compact : état effectif, portée
    *  (session vs hérité) et seuil effectif — la donnée vient de
    *  session_info.meta.compact (politique déjà résolue côté démon). */
