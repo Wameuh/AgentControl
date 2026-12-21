@@ -16,6 +16,7 @@ import { autoRetryAt, dotCls, dotIcon, errorAutoRetry, sessionDisplayTitle, sess
 import { fmtDur, formatConsumption } from "../core/format";
 import { sessionBypass } from "../features/bypass";
 import { sessionConfigParts } from "../features/modelbar";
+import { quotaBadgeLabel } from "../features/quota-protect";
 import { refreshSessionSheet } from "./session-sheet";
 
 let gemCls = "";
@@ -76,6 +77,10 @@ export function renderSessionBar() {
   // le libellé bypass_badge (« Bypass actif ») lève l'ambiguïté (#490).
   const bp = sessionBypass(s);
   const sub = [...(bp ? [t("bypass_badge")] : []), ...sessionConfigParts(s)];
+  // Protection quota armée (#544) : marqueur discret en sous-titre —
+  // la pastille #chat-qp du header desktop est masquée sous Android.
+  const qpLbl = quotaBadgeLabel();
+  if (qpLbl) sub.push(qpLbl);
   // Jauge contexte dédiée (#543) : sous m-in-session la pastille
   // #chat-ctx est masquée par CSS et le % finissait en DERNIER dans le
   // sous-titre ellipsisé — invisible dès que les libellés de config

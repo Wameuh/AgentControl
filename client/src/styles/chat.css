@@ -334,6 +334,7 @@ body:not(.android) #chat-more { display: inline-flex; }
   flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
 }
 #agent-opts-pop .ss-radio .ss-note { flex: none; font-size: 11.5px; color: var(--dim); }
+#agent-opts-pop .qp-note { font-size: 11.5px; color: var(--dim); margin: 2px 2px 0; }
 #agent-opts-pop .ss-radio.ss-fusion { color: var(--fg); }
 #agent-opts-pop .ss-radio.ss-fusion .ic { width: 14px; height: 14px; color: var(--dim); }
 #agent-opts-pop .ss-free { display: flex; gap: 6px; }

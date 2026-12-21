@@ -43,6 +43,7 @@ import { initUnsavedDialog } from "./core/unsaved";
 import { fitViewTabs, initViewTabsFit } from "./ui/fit-tabs";
 import { initModelBar } from "./features/modelbar";
 import { initChatHead, syncChatHead } from "./features/chat-head";
+import { updateQuotaBadge } from "./features/quota-protect";
 import { initBypassDialog } from "./features/bypass";
 import { initModelCosts } from "./features/modelcosts";
 import { initModelCatalog } from "./features/modelcatalog";
@@ -245,8 +246,11 @@ chat.bind(renderer, {
   capsCapable: (c) => conns.rpcCapable(c, "refresh_agent_caps", "agent_caps"),
   authCapable: (c) => conns.rpcCapable(c, "auth_agent_status", "auth_agents"),
   pinsMark: (el) => pins.markNode(el),
-  afterHeader: () => { renderSessionBar(); syncChatHead(); },
+  afterHeader: () => { renderSessionBar(); syncChatHead(); updateQuotaBadge(); },
 });
+// La pastille protection quota se résout en async APRÈS afterHeader —
+// la barre session mobile (rendue avant) est re-rendue à l'arrivée.
+window.addEventListener("ac-qp-badge", () => renderSessionBar());
 search.bind({ jumpToSeq: (seq) => chat.jumpToSeq(seq) });
 pins.bind({
   capable: (c) => conns.rpcCapable(c, "list_pinned", "pinned"),

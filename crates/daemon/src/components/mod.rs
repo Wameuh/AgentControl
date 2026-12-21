@@ -7,10 +7,10 @@
 //! `server/components.rs` — ce module ne connaît que le modèle
 //! `proto::Component*` et la mécanique de supervision.
 
-mod catalog;
+pub(crate) mod catalog;
 mod proc;
 mod render;
-mod version;
+pub(crate) mod version;
 
 use crate::server::{orch, rq, OrchProbe, RqProbe};
 use anyhow::{Context, Result};
@@ -203,7 +203,12 @@ impl Components {
             // owned sont rafraîchis depuis l'entrée courante (le
             // catalogue évolue avec le binaire), les choix utilisateur
             // (params/autostart/description) préservés (catalog.rs).
-            if let Some(entry) = catalog::entry_named(&spec.name) {
+            // Seules les specs MARQUÉES (`catalog` = nom de l'entrée
+            // d'origine, posé par materialize_spec à l'install) sont
+            // resynchronisées : une spec homonyme déclarée à la main
+            // (command/env/cwd choisis — ex. « run in place » du README
+            // autopilot) n'est jamais écrasée par l'entrée (#544).
+            if let Some(entry) = spec.catalog.as_deref().and_then(catalog::entry_named) {
                 catalog::resync(&mut spec, entry);
             } else if spec
                 .catalog

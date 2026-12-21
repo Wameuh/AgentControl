@@ -40,7 +40,7 @@ pub(super) fn min_version(spec: &ComponentSpec) -> Option<String> {
 /// (« widget 0.3.1 » → [0,3,1] ; « v2 » → [2]) — le préfixe
 /// textuel et le suffixe (qualifier, build metadata) sont ignorés.
 /// Aucun chiffre → None.
-pub(super) fn nums(s: &str) -> Option<Vec<u64>> {
+pub(crate) fn nums(s: &str) -> Option<Vec<u64>> {
     let i = s.find(|c: char| c.is_ascii_digit())?;
     let run: String = s[i..]
         .chars()

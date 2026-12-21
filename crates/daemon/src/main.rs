@@ -11,6 +11,7 @@ mod jsonutil;
 mod logging;
 mod mcp;
 mod prs;
+mod quota_protection;
 mod selfupdate;
 mod server;
 mod session;

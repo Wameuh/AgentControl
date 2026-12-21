@@ -1928,6 +1928,26 @@ pub enum ReqKind {
     PluginViewToken {
         name: String,
     },
+    /// Protection quota Devin par session — toggle UI (#544) au-dessus
+    /// du composant `devin-quota-autopilot` : `mode` absent = lecture
+    /// de l'état, `"off"|"fallback"|"stop"` = armement/désarmement.
+    /// Le démon gère toute la plomberie (installation + démarrage du
+    /// composant, enrôlement/désenrôlement de la chaîne de la session
+    /// dans sa config) — l'utilisateur ne voit jamais le panneau
+    /// composants. Réponse : `{supported, eligible, mode, chain_state,
+    /// managed, chain:{action,state,at_pct,premium,fallback}?,
+    /// component:{installed,state,version}, stop_supported,
+    /// stop_reason?}` — `mode` = "off" | action de la
+    /// chaîne courante ("fallback"|"stop") ; `managed` distingue une
+    /// chaîne posée par cet RPC d'une chaîne configurée à la main
+    /// (jamais écrasée : Set sur chaîne étrangère → erreur).
+    /// Extension additive : démons anciens → erreur « req inconnue ».
+    QuotaProtection {
+        session: String,
+        /// Absent = get ; présent = set ("off" retire la chaîne).
+        #[serde(default)]
+        mode: Option<String>,
+    },
     /// Bascule à chaud l'orchestrateur backlog natif (composant interne
     /// `backlog-orchestrator`, section `[backlog_orchestrator]` de
     /// config.toml pour l'activation par défaut) — bascule runtime
@@ -2359,6 +2379,7 @@ impl ReqKind {
             Self::ComponentQuery { .. } => "component_query",
             Self::ComponentChoices { .. } => "component_choices",
             Self::PluginViewToken { .. } => "plugin_view_token",
+            Self::QuotaProtection { .. } => "quota_protection",
             Self::OrchestratorSet { .. } => "orchestrator_set",
             Self::OrchestratorConfig { .. } => "orchestrator_config",
             Self::ManagerSpawn { .. } => "manager_spawn",
@@ -2477,6 +2498,7 @@ pub const RPC_METHODS: &[&str] = &[
     "component_query",
     "component_choices",
     "plugin_view_token",
+    "quota_protection",
     "orchestrator_set",
     "orchestrator_config",
     "manager_spawn",

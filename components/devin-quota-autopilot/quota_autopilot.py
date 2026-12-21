@@ -67,6 +67,10 @@ from pathlib import Path
 
 log = logging.getLogger("quota-autopilot")
 
+# Sonde `--version` lue par le démon (#544) : le mode `stop` de la
+# protection quota exige ≥ 0.2.0 (action `stop` + session_notice).
+VERSION = "0.2.0"
+
 DEFAULT_INTERVAL_SEC = 300
 DEFAULT_THRESHOLD_PCT = 90
 ARM_GRACE_SEC = 120  # leave room for a just-issued set_model to land
@@ -928,6 +932,8 @@ def main(argv=None) -> int:
                     "lasts, automatic fallback before the wall.")
     ap.add_argument("--config", type=Path, default=None,
                     help="config file (default %(default)s)")
+    ap.add_argument("--version", action="version",
+                    version=f"%(prog)s {VERSION}")
     sub = ap.add_subparsers(dest="cmd", required=True)
 
     p = sub.add_parser("serve", help="run the polling loop (component command)")

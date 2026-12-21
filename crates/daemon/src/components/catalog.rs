@@ -157,6 +157,86 @@ static CATALOG: LazyLock<Vec<CatalogEntry>> = LazyLock::new(|| {
                 RecipeStep::UpsertSpec,
             ],
         },
+        // devin-quota-autopilot — chaînes de modèles par session
+        // (premium jusqu'au seuil de quota → fallback gratuit ou
+        // arrêt). Script stdlib single-file EMBARQUÉ : la recette
+        // WriteFile l'installe sous ~/.local/bin sans réseau — la
+        // version installée suit la release du démon. Le toggle
+        // « Protection quota » de l'UI session (#544) passe par ce
+        // catalogue pour l'installation quand le composant manque.
+        CatalogEntry {
+            name: crate::quota_protection::COMPONENT_NAME.into(),
+            description: "Per-session Devin model chains — premium while \
+                          quota lasts, free-model fallback or sleep at \
+                          the threshold (session UI toggle)"
+                .into(),
+            // Pas de `repo` : latest_version sonderait le tag de
+            // release du DÉMON (même dépôt), pas la version du script
+            // — un « latest » trompeur pour un composant à cycle
+            // propre. `homepage` pointe la doc du composant.
+            repo: None,
+            homepage: Some(
+                "https://github.com/Wameuh/AgentControl/tree/main/components/devin-quota-autopilot"
+                    .into(),
+            ),
+            suggested_spec: ComponentSpec {
+                name: crate::quota_protection::COMPONENT_NAME.into(),
+                kind: ComponentKind::Process,
+                command: vec!["~/.local/bin/devin-quota-autopilot".into(), "serve".into()],
+                // Sonde `--version` (ajoutée en 0.2.0) — badge version
+                // du panneau composants + détection « action=stop ».
+                version_argv: Some(vec![
+                    "~/.local/bin/devin-quota-autopilot".into(),
+                    "--version".into(),
+                ]),
+                min_version: None,
+                env: HashMap::new(),
+                cwd: None,
+                // La protection doit survivre aux restarts du démon —
+                // autostart + relance sur échec.
+                autostart: true,
+                restart: RestartPolicy::OnFailure,
+                restart_sec: 10,
+                healthcheck: Healthcheck::Process,
+                description: Some("Devin quota protection — per-session model chains".into()),
+                queries: HashMap::new(),
+                catalog: None,
+                params_schema: Vec::new(),
+                params: HashMap::new(),
+                render: None,
+                view_dir: None,
+            },
+            detect: CatalogDetect {
+                bin: Some("devin-quota-autopilot".into()),
+                path: Some("~/.local/bin/devin-quota-autopilot".into()),
+            },
+            params: Vec::new(),
+            render: None,
+            recipe: vec![
+                RecipeStep::WriteFile {
+                    path: "~/.local/bin/devin-quota-autopilot".into(),
+                    content: include_str!(
+                        "../../../../components/devin-quota-autopilot/quota_autopilot.py"
+                    )
+                    .to_string(),
+                },
+                RecipeStep::Run {
+                    argv: vec![
+                        "chmod".into(),
+                        "+x".into(),
+                        "~/.local/bin/devin-quota-autopilot".into(),
+                    ],
+                },
+                RecipeStep::UpsertSpec,
+                RecipeStep::Note {
+                    text: "Script embedded from this daemon's release — \
+                           `acctl comp logs devin-quota-autopilot` for \
+                           diagnostics; chains also manageable via \
+                           `devin-quota-autopilot chain …`"
+                        .into(),
+                },
+            ],
+        },
         // NB : l'orchestrateur backlog n'a PAS d'entrée catalogue — il
         // est porté en interne par le démon (server/orch.rs, composant
         // `backlog-orchestrator` opt-in) et non plus comme process
@@ -295,6 +375,28 @@ impl Components {
                 }
                 None => (None, None),
             };
+            // La recette est exposée au client pour AFFICHAGE des
+            // étapes — le contenu WriteFile (script embarqué ~41 Kio
+            // pour devin-quota-autopilot) n'y sert à rien : l'install
+            // s'exécute côté démon sur l'entrée CATALOG, pas sur la
+            // réponse. On l'élide en `content_bytes` pour rester sous
+            // le cap de frame protocole.
+            let recipe: Vec<Value> = e
+                .recipe
+                .iter()
+                .map(|s| match s {
+                    RecipeStep::WriteFile { path, content } => json!({
+                        // Forme désérialisable en RecipeStep::WriteFile
+                        // (content requis) — le payload est élidé mais
+                        // la métadonnée taille est conservée.
+                        "step": "write_file",
+                        "path": path,
+                        "content": "",
+                        "content_bytes": content.len(),
+                    }),
+                    other => serde_json::to_value(other).unwrap_or(Value::Null),
+                })
+                .collect();
             out.push(json!({
                 "name": e.name,
                 "description": e.description,
@@ -303,7 +405,7 @@ impl Components {
                 "suggested_spec": e.suggested_spec,
                 "params": params_with_overrides(e, patch),
                 "render": e.render,
-                "recipe": e.recipe,
+                "recipe": recipe,
                 "overridden": patch.is_some(),
                 "installed": installed,
                 "version": version,
@@ -393,6 +495,20 @@ impl Components {
         // posée garde la provenance réelle de l'install.
         apply_patch_params(entry, self.catalog_patches.get(name), &mut values)?;
         let recipe = resolve_recipe(entry, &mut values)?;
+        // Un process déjà vivant exécute l'ANCIEN code — une
+        // réinstallation qui remplace le binaire/script (WriteFile)
+        // doit le relancer, sinon la version sondée sur disque ne
+        // correspond plus au process en cours (#544 : stop accepts
+        // 0.2.0 alors que l'ancien interpréteur tourne encore).
+        let was_alive = match self.spec_of(name).await {
+            Some(sp) => matches!(
+                self.status_of(&sp).await.state,
+                proto::ComponentState::Running
+                    | proto::ComponentState::Starting
+                    | proto::ComponentState::Degraded
+            ),
+            None => false,
+        };
         let mut notes: Vec<String> = Vec::new();
         for (i, step) in recipe.iter().enumerate() {
             let step_ctx = format!("recipe « {name} » step {}/{}", i + 1, recipe.len());
@@ -429,6 +545,14 @@ impl Components {
             Some(spec) => super::render::render_if_ready(&spec).await?,
             None => false,
         };
+        // Le binaire/script a pu être réécrit — la sonde --version
+        // cachée (quota_protection) ne doit pas survie à l'install.
+        crate::quota_protection::invalidate_version_cache();
+        if was_alive {
+            if let Err(e) = self.restart(name).await {
+                warn!("component « {name} »: restart after reinstall failed: {e:#}");
+            }
+        }
         let installed = detected(&entry.detect);
         let (state, missing) = match self.spec_of(name).await {
             Some(spec) => (
@@ -490,7 +614,7 @@ async fn probe_version(e: &CatalogEntry) -> Option<String> {
 /// entre la détection du catalogue (`probe_version` ci-dessus) et la
 /// sonde périodique des `tool` déclarés (`probe_tool`, proc.rs) —
 /// `~` expansé sous le HOME du démon partout où un chemin peut figurer.
-pub(super) async fn run_version_probe(argv: &[String]) -> Option<String> {
+pub(crate) async fn run_version_probe(argv: &[String]) -> Option<String> {
     let argv0 = expand_home_str(argv.first()?);
     let out = tokio::time::timeout(
         VERSION_PROBE,
@@ -873,7 +997,7 @@ pub(crate) fn expand_home(path: &str) -> PathBuf {
 /// `pub(super)` : réutilisé par la sonde `tool` de proc.rs. Défensif
 /// depuis #141 — `expand_home_fields` normalise déjà `~` au chargement
 /// et à l'upsert, l'expansion ici est donc normalement une no-op.
-pub(super) fn expand_home_str(path: &str) -> String {
+pub(crate) fn expand_home_str(path: &str) -> String {
     if path == "~" || path.starts_with("~/") {
         if let Some(home) = std::env::var_os("HOME") {
             return format!("{}{}", PathBuf::from(home).display(), &path[1..]);

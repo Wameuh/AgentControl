@@ -21,6 +21,7 @@ import type { SessionMeta } from "../core/types";
 import { sessionBypass } from "./bypass";
 import { sessionConfigParts } from "./modelbar";
 import { renderOptsMirror } from "./opts-mirror";
+import { mountQuotaProtect } from "./quota-protect";
 
 export interface ChatHeadDeps {
   /** Renommage inline du titre (Composer.renameTitle). */
@@ -90,6 +91,9 @@ function renderOptsPanel() {
     beforePick: (v) => { if (v === "__fusion") closeOpts(); },
     afterPick: () => { if (!optsPop().hidden) renderOptsPanel(); },
   });
+  // « Protection quota » (#544) : section propre au RPC quota_protection
+  // — ajoutée après le miroir (qui reconstruit body.innerHTML).
+  mountQuotaProtect(body);
   // « Bypass Permissions » actif : bandeau d'alerte en tête de panneau —
   // miroir de la pastille header et de la feuille mobile.
   if (sessionBypass(app.current)) {
