@@ -733,15 +733,25 @@ mod tests {
     /// chaîne du processus de test — même critère que le scan).
     #[cfg(target_os = "linux")]
     fn wait_orphan(pid: u32, ancestors: &HashSet<u32>) {
+        let mut last = None;
         for _ in 0..400 {
-            if let Some(ppid) = proc_ppid(pid) {
+            last = proc_ppid(pid);
+            if let Some(ppid) = last {
                 if ppid <= 1 || ancestors.contains(&ppid) {
                     return;
                 }
             }
             std::thread::sleep(std::time::Duration::from_millis(20));
         }
-        panic!("pid {pid} never reparented (ppid={:?})", proc_ppid(pid));
+        let diag = std::fs::read_to_string(format!("/proc/{pid}/status"))
+            .map(|s| {
+                s.lines()
+                    .find(|l| l.starts_with("State:"))
+                    .unwrap_or("?")
+                    .to_string()
+            })
+            .unwrap_or_else(|_| "proc gone".into());
+        panic!("pid {pid} never reparented (last_ppid={last:?}, {diag})");
     }
 
     #[cfg(unix)]
