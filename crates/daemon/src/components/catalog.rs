@@ -182,10 +182,7 @@ static CATALOG: LazyLock<Vec<CatalogEntry>> = LazyLock::new(|| {
             suggested_spec: ComponentSpec {
                 name: crate::quota_protection::COMPONENT_NAME.into(),
                 kind: ComponentKind::Process,
-                command: vec![
-                    "~/.local/bin/devin-quota-autopilot".into(),
-                    "serve".into(),
-                ],
+                command: vec!["~/.local/bin/devin-quota-autopilot".into(), "serve".into()],
                 // Sonde `--version` (ajoutée en 0.2.0) — badge version
                 // du panneau composants + détection « action=stop ».
                 version_argv: Some(vec![
@@ -201,9 +198,7 @@ static CATALOG: LazyLock<Vec<CatalogEntry>> = LazyLock::new(|| {
                 restart: RestartPolicy::OnFailure,
                 restart_sec: 10,
                 healthcheck: Healthcheck::Process,
-                description: Some(
-                    "Devin quota protection — per-session model chains".into(),
-                ),
+                description: Some("Devin quota protection — per-session model chains".into()),
                 queries: HashMap::new(),
                 catalog: None,
                 params_schema: Vec::new(),
@@ -220,8 +215,10 @@ static CATALOG: LazyLock<Vec<CatalogEntry>> = LazyLock::new(|| {
             recipe: vec![
                 RecipeStep::WriteFile {
                     path: "~/.local/bin/devin-quota-autopilot".into(),
-                    content: include_str!("../../../../components/devin-quota-autopilot/quota_autopilot.py")
-                        .to_string(),
+                    content: include_str!(
+                        "../../../../components/devin-quota-autopilot/quota_autopilot.py"
+                    )
+                    .to_string(),
                 },
                 RecipeStep::Run {
                     argv: vec![

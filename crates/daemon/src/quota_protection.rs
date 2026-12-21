@@ -65,12 +65,8 @@ const VERSION_CACHE_TTL: Duration = Duration::from_secs(60);
 /// variables sont lues dans `spec.env` d'abord (env du composant)
 /// puis dans l'env héritée du démon — même ordre que le spawn.
 pub(crate) fn config_path(spec: &ComponentSpec, comp_root: &Path) -> PathBuf {
-    let env = |k: &str| -> Option<String> {
-        spec.env
-            .get(k)
-            .cloned()
-            .or_else(|| std::env::var(k).ok())
-    };
+    let env =
+        |k: &str| -> Option<String> { spec.env.get(k).cloned().or_else(|| std::env::var(k).ok()) };
     // `--config <path>` / `--config=<path>` — argument global du
     // parser, placé avant le sous-commande « serve ».
     for (i, a) in spec.command.iter().enumerate() {
@@ -112,12 +108,11 @@ pub(crate) fn config_path(spec: &ComponentSpec, comp_root: &Path) -> PathBuf {
         .join("config.json")
 }
 
-
 /// Lit `config.json` — absent/invalide → `chains` vide (ne jamais
 /// faire échouer la lecture d'état sur un fichier partiel ; un JSON
 /// cassé est traité comme « pas de chaîne » plutôt qu'une erreur —
 /// le prochain tick du composant reste maître de son fichier).
-pub(crate) fn read_chains(path: &PathBuf) -> HashMap<String, Value> {
+pub(crate) fn read_chains(path: &Path) -> HashMap<String, Value> {
     let Ok(txt) = std::fs::read_to_string(path) else {
         return HashMap::new();
     };
@@ -126,17 +121,13 @@ pub(crate) fn read_chains(path: &PathBuf) -> HashMap<String, Value> {
     };
     cfg.get("chains")
         .and_then(Value::as_object)
-        .map(|m| {
-            m.iter()
-                .map(|(k, v)| (k.clone(), v.clone()))
-                .collect()
-        })
+        .map(|m| m.iter().map(|(k, v)| (k.clone(), v.clone())).collect())
         .unwrap_or_default()
 }
 
 /// Lit `threshold_pct` global (défaut 90) — utilisé quand la chaîne
 /// n'a pas de `at_pct` propre.
-pub(crate) fn read_threshold(path: &PathBuf) -> f64 {
+pub(crate) fn read_threshold(path: &Path) -> f64 {
     let Ok(txt) = std::fs::read_to_string(path) else {
         return DEFAULT_AT_PCT;
     };
@@ -150,7 +141,11 @@ pub(crate) fn read_threshold(path: &PathBuf) -> f64 {
 
 /// Écriture atomique `.part` + rename, 0600 — miroir de
 /// `save_config` du script (même dossier, même protocole).
-pub(crate) fn write_chains(path: &PathBuf, chains: &HashMap<String, Value>, threshold: Option<f64>) -> std::io::Result<()> {
+pub(crate) fn write_chains(
+    path: &Path,
+    chains: &HashMap<String, Value>,
+    threshold: Option<f64>,
+) -> std::io::Result<()> {
     // Préserve les autres clés top-level (interval_sec, credentials,
     // api_base, state…) en repartant de la config existante.
     let mut cfg: Value = std::fs::read_to_string(path)
@@ -212,17 +207,17 @@ pub(crate) fn chain_info(chains: &HashMap<String, Value>, session: &str) -> Opti
             .and_then(Value::as_str)
             .unwrap_or("armed")
             .to_string(),
-        at_pct: c.get("at_pct").and_then(Value::as_f64).unwrap_or(DEFAULT_AT_PCT),
+        at_pct: c
+            .get("at_pct")
+            .and_then(Value::as_f64)
+            .unwrap_or(DEFAULT_AT_PCT),
         managed: c.get("managed_by").and_then(Value::as_str) == Some(MANAGED_BY),
         premium: c
             .get("premium")
             .and_then(Value::as_str)
             .unwrap_or("")
             .to_string(),
-        fallback: c
-            .get("fallback")
-            .and_then(Value::as_str)
-            .map(String::from),
+        fallback: c.get("fallback").and_then(Value::as_str).map(String::from),
     })
 }
 
@@ -285,7 +280,11 @@ pub(crate) fn cli_base(command: &[String]) -> Option<Vec<String>> {
     }
     // Forme `python3 script.py` : l'exécutable est l'interpréteur, le
     // script est le 2e argument — les deux restent dans la base.
-    Some(c.iter().map(|a| crate::components::catalog::expand_home_str(a)).collect())
+    Some(
+        c.iter()
+            .map(|a| crate::components::catalog::expand_home_str(a))
+            .collect(),
+    )
 }
 
 /// Version sondée du script (`<cli> --version`), cache 60 s par nom de
@@ -407,7 +406,11 @@ mod tests {
     fn config_path_priorite() {
         let root = Path::new("/comp-root");
         // QUOTA_AUTOPILOT_CONFIG (spec.env) — même clé que le script.
-        let sp = spec_with(&["b", "serve"], &[("QUOTA_AUTOPILOT_CONFIG", "~/custom.json")], None);
+        let sp = spec_with(
+            &["b", "serve"],
+            &[("QUOTA_AUTOPILOT_CONFIG", "~/custom.json")],
+            None,
+        );
         let p = config_path(&sp, root);
         assert!(p.ends_with("custom.json"), "{p:?}");
         // `--config` explicite prime sur l'env — comme `args.config or …`.
@@ -421,7 +424,10 @@ mod tests {
         let sp3 = spec_with(&["b", "--config=rel/c.json", "serve"], &[], Some("/work"));
         assert_eq!(config_path(&sp3, root), PathBuf::from("/work/rel/c.json"));
         let sp4 = spec_with(&["b", "--config", "rel/c.json", "serve"], &[], None);
-        assert_eq!(config_path(&sp4, root), PathBuf::from("/comp-root/rel/c.json"));
+        assert_eq!(
+            config_path(&sp4, root),
+            PathBuf::from("/comp-root/rel/c.json")
+        );
         // XDG_CONFIG_HOME de spec.env avant l'héritée.
         let sp5 = spec_with(&["b", "serve"], &[("XDG_CONFIG_HOME", "/xdg")], None);
         assert_eq!(
@@ -434,10 +440,15 @@ mod tests {
     fn cli_base_formes() {
         assert_eq!(
             cli_base(&["~/.local/bin/devin-quota-autopilot".into(), "serve".into()]),
-            Some(vec![format!("{}/.local/bin/devin-quota-autopilot", std::env::var("HOME").unwrap_or_default())])
+            Some(vec![format!(
+                "{}/.local/bin/devin-quota-autopilot",
+                std::env::var("HOME").unwrap_or_default()
+            )])
         );
         assert_eq!(
-            cli_base(&["python3".into(), "/x/y.py".into(), "serve".into()]).unwrap().len(),
+            cli_base(&["python3".into(), "/x/y.py".into(), "serve".into()])
+                .unwrap()
+                .len(),
             2
         );
         assert!(cli_base(&["devin-quota-autopilot".into()]).is_none());
@@ -449,7 +460,7 @@ mod tests {
         assert!(stop_supported(Some("0.3.1")));
         assert!(stop_supported(Some("0.2.9")));
         assert!(!stop_supported(Some("0.1.9")));
-        assert!(!stop_supported(Some("0.2.0-rc")) == false); // 0.2.0-rc → nums [0,2,0] ≥ min
+        assert!(stop_supported(Some("0.2.0-rc"))); // nums [0,2,0] ≥ min
         assert!(stop_supported(Some("1.0")));
         assert!(!stop_supported(None));
         assert!(!stop_supported(Some("no version")));
@@ -465,11 +476,17 @@ mod tests {
         let mut costs = HashMap::new();
         costs.insert(
             "swe-2-high".into(),
-            crate::costs::ModelCost { label: "Free".into(), detail: "d".into() },
+            crate::costs::ModelCost {
+                label: "Free".into(),
+                detail: "d".into(),
+            },
         );
         costs.insert(
             "swe-2-medium".into(),
-            crate::costs::ModelCost { label: "$1/$5".into(), detail: "d".into() },
+            crate::costs::ModelCost {
+                label: "$1/$5".into(),
+                detail: "d".into(),
+            },
         );
         assert_eq!(pick_fallback(&known, &costs).as_deref(), Some("swe-2-high"));
         // swe-2-high absent des valeurs connues → swe-2-medium payant
@@ -481,7 +498,10 @@ mod tests {
         for k in ["aaa-free", "zzz-free"] {
             costs2.insert(
                 k.into(),
-                crate::costs::ModelCost { label: "Free".into(), detail: "d".into() },
+                crate::costs::ModelCost {
+                    label: "Free".into(),
+                    detail: "d".into(),
+                },
             );
         }
         let known3: Vec<(String, String)> = ["aaa-free", "zzz-free"]

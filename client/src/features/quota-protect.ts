@@ -134,6 +134,10 @@ export function updateQuotaBadge() {
     .then((st) => {
       noteBadge(st, sid);
       updateQuotaBadge();
+      // La barre session mobile a été rendue AVANT la réponse async —
+      // le marqueur de sous-titre n'y apparaîtrait qu'au prochain
+      // refresh meta. Événement léger → main.ts re-rend la barre.
+      document.dispatchEvent(new Event("ac-qp-badge"));
     })
     .catch(() => {
       // Vieux démon sans le kind / session sans droit : pas de
@@ -240,6 +244,7 @@ export function mountQuotaProtect(host: HTMLElement) {
       });
       noteBadge(st, session);
       updateQuotaBadge();
+      document.dispatchEvent(new Event("ac-qp-badge"));
       fill(st);
     } catch (e) {
       note.textContent = e instanceof Error ? e.message : String(e);

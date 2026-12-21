@@ -56,7 +56,7 @@ impl Daemon {
                 "state": st.state,
                 "version": st.version,
             });
-            chains = qp::read_chains(&qp::config_path(&spec, self.components.root_dir()));
+            chains = qp::read_chains(&qp::config_path(spec, self.components.root_dir()));
         }
         let chain = qp::chain_info(&chains, session);
         // Sonde --version seulement si le composant existe (sinon
@@ -155,7 +155,9 @@ impl Daemon {
             self.components.start(qp::COMPONENT_NAME).await?;
         }
         let cfg_path = qp::config_path(&spec, self.components.root_dir());
-        let mut chains = qp::read_chains(&cfg_path);
+        // Lecture d'amorçage (premium/at + garde fail-fast) — la carte
+        // réellement écrite est relue fraîchement avant write_chains.
+        let chains = qp::read_chains(&cfg_path);
         let existing = qp::chain_info(&chains, session);
         // Chaîne étrangère (manuelle) : jamais écrasée — le toggle
         // refuse tant qu'elle existe (retrait manuel via le panneau
@@ -204,14 +206,12 @@ impl Daemon {
             } else {
                 self.model_costs.get(ELIGIBLE_AGENT, &command).await
             };
-            Some(
-                qp::pick_fallback(&known, &costs).ok_or_else(|| {
-                    anyhow::anyhow!(
-                        "no verifiable free fallback model for this session — \
+            Some(qp::pick_fallback(&known, &costs).ok_or_else(|| {
+                anyhow::anyhow!(
+                    "no verifiable free fallback model for this session — \
                          use the stop mode instead"
-                    )
-                })?,
-            )
+                )
+            })?)
         } else {
             None
         };
@@ -219,6 +219,23 @@ impl Daemon {
             .as_ref()
             .map(|c| c.at_pct)
             .unwrap_or_else(|| qp::read_threshold(&cfg_path));
+        // 5. Écriture fusionnée — miroir de `_save_merged` de
+        // l'autopilot : RELECTURE FRAÎCHE au moment d'écrire. La
+        // sélection du fallback a pu sonder longs instants pendant
+        // lesquels un `chain set/rm` CLI, le panneau composants ou le
+        // moteur ont pu toucher la config — la map lue au départ
+        // écraserait ces mutations. On ne touche que la clé de cette
+        // session (et la garde managed_by est rejouée sur la valeur
+        // fraîche : une chaîne étrangère posée entre-temps n'est pas
+        // squattée).
+        let mut chains = qp::read_chains(&cfg_path);
+        if let Some(c) = qp::chain_info(&chains, session) {
+            anyhow::ensure!(
+                c.managed,
+                "a manually-configured quota chain exists for this session — \
+                 remove it via the components panel first"
+            );
+        }
         qp::upsert_chain(
             &mut chains,
             session,
@@ -228,7 +245,7 @@ impl Daemon {
             at,
         );
         qp::write_chains(&cfg_path, &chains, None)?;
-        // 5. Le modèle doit égaler le premium de la chaîne (l'engine
+        // 6. Le modèle doit égaler le premium de la chaîne (l'engine
         // désarme sinon après la grâce de 120 s) : ré-alignement via le
         // chemin gardé set_model — no-op si déjà dessus (meta.model
         // peut être périmé, la comparaison se fait sur la valeur

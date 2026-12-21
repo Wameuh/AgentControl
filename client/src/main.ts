@@ -248,6 +248,9 @@ chat.bind(renderer, {
   pinsMark: (el) => pins.markNode(el),
   afterHeader: () => { renderSessionBar(); syncChatHead(); updateQuotaBadge(); },
 });
+// La pastille protection quota se résout en async APRÈS afterHeader —
+// la barre session mobile (rendue avant) est re-rendue à l'arrivée.
+window.addEventListener("ac-qp-badge", () => renderSessionBar());
 search.bind({ jumpToSeq: (seq) => chat.jumpToSeq(seq) });
 pins.bind({
   capable: (c) => conns.rpcCapable(c, "list_pinned", "pinned"),
