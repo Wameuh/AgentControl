@@ -776,6 +776,15 @@ mod tests {
     #[cfg(target_os = "linux")]
     #[test]
     fn boot_reconcile_kills_only_orphan_agents() {
+        // GitHub-hosted runners : Runner.Worker est subreaper ET
+        // tue les orphelins qu'il adopte après quelques secondes
+        // (nettoyage anti-fuite du runner) — les processus de test
+        // n'ont aucune chance de survivre à la fenêtre
+        // d'observation. Self-hosted / devcontainer : test complet.
+        if std::env::var("RUNNER_ENVIRONMENT").as_deref() == Ok("github-hosted") {
+            eprintln!("github-hosted runner kills adopted orphans — test skipped");
+            return;
+        }
         let dir = std::env::temp_dir().join(format!("ac-orph-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
@@ -1246,6 +1255,12 @@ mod tests {
             eprintln!("python3 missing — test skipped");
             return;
         };
+        // Même contrainte que boot_reconcile_kills_only_orphan_agents :
+        // github-hosted tue les orphelins adoptés par son subreaper.
+        if std::env::var("RUNNER_ENVIRONMENT").as_deref() == Ok("github-hosted") {
+            eprintln!("github-hosted runner kills adopted orphans — test skipped");
+            return;
+        }
         let dir = std::env::temp_dir().join(format!("ac-subreap-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
