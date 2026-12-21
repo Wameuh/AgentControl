@@ -21,6 +21,7 @@
 //!    avec l'ancien démon) — un orphelin est par définition
 //!    inutilisable, la reprise passe par session/load.
 
+use std::collections::{HashMap, HashSet};
 use std::path::Path;
 
 /// Variable d'env marqueur posée sur chaque spawn d'agent (session ou
@@ -237,6 +238,10 @@ impl ProfilePatterns {
             {
                 continue;
             }
+            // argv brut comme discriminants : un profil custom avec
+            // placeholder ({model}, {mode}…) ne matchera jamais
+            // littéralement — faux négatif conservateur assumé (les
+            // orphelins post-#546 sont couverts par le marqueur).
             let discriminants: Vec<String> = argv.iter().skip(1).cloned().collect();
             let sets = by_name.entry(name).or_default();
             if !sets.contains(&discriminants) {
@@ -271,11 +276,26 @@ impl ProfilePatterns {
 /// installé hors npm (script bun/deno exotique) n'est pas couvert —
 /// le marqueur env prend le relais pour les spawns post-#546.
 ///
+/// Le chemin est essayé brut PUIS canonicalisé : une install npm
+/// globale expose `~/.npm-global/bin/codex-acp` (symlink vers
+/// `../lib/node_modules/…`) et `/proc/<pid>/cmdline` conserve le
+/// chemin du symlink — sans composant `node_modules`/`.bin`. La
+/// canonicalisation résout le shim vers le vrai chemin sous
+/// node_modules.
+///
 /// Retourne le composant de chemin qui matche un basename de profil
 /// (ex. `codex-acp` dans `…/node_modules/@agentclientprotocol/
 /// codex-acp/dist/index.js`) — l'appelant applique alors les
 /// discriminants de `ProfilePatterns::matches` sur le reste des args.
-fn adapter_path_basename<'a>(arg: &'a str, patterns: &ProfilePatterns) -> Option<&'a str> {
+fn adapter_path_basename(arg: &str, patterns: &ProfilePatterns) -> Option<String> {
+    basename_in(arg, patterns).or_else(|| {
+        std::fs::canonicalize(arg)
+            .ok()
+            .and_then(|p| basename_in(&p.to_string_lossy(), patterns))
+    })
+}
+
+fn basename_in(arg: &str, patterns: &ProfilePatterns) -> Option<String> {
     if !arg.contains('/') {
         return None;
     }
@@ -286,7 +306,7 @@ fn adapter_path_basename<'a>(arg: &'a str, patterns: &ProfilePatterns) -> Option
             under_pkg_mgr = true;
         }
         if hit.is_none() && patterns.by_name.contains_key(c) {
-            hit = Some(c);
+            hit = Some(c.to_string());
         }
     }
     if under_pkg_mgr {
@@ -303,8 +323,9 @@ pub struct OrphanProc {
     /// pgid du process au moment du scan (getpgid) — base du killpg
     /// quand `kill_group` est vrai, et info de log sinon.
     pub pgid: i32,
-    /// Pourquoi il matche : "marker" (env AGENTCONTROL_AGENT_TREE) ou
-    /// "pattern" (commande d'un profil) — pour les logs.
+    /// Pourquoi il matche : "marker" (env AGENTCONTROL_AGENT_TREE),
+    /// "pattern" (commande d'un profil) ou "tree" (descendant d'un
+    /// candidat — encore rattaché à lui au scan) — pour les logs.
     pub via: &'static str,
     /// Le scan a prouvé que TOUS les membres du pgid portent le
     /// marqueur → killpg sûr. Faux pour les orphelins « pattern »
@@ -352,6 +373,7 @@ pub fn find_orphan_agents(patterns: &ProfilePatterns, self_pid: u32) -> Vec<Orph
     // Passe 1 : état de chaque process — orphelin, marqué, pgid, args.
     struct Scan {
         pid: u32,
+        ppid: u32,
         orphan: bool,
         marked: bool,
         pgid: i32,
@@ -359,8 +381,7 @@ pub fn find_orphan_agents(patterns: &ProfilePatterns, self_pid: u32) -> Vec<Orph
     }
     let mut scans = Vec::new();
     // pgid → nombre de membres SANS marqueur (killpg sûr ⇔ 0).
-    let mut unmarked_per_group: std::collections::HashMap<i32, usize> =
-        std::collections::HashMap::new();
+    let mut unmarked_per_group: HashMap<i32, usize> = HashMap::new();
     for (pid, p) in sys.processes() {
         let pid_u = pid.as_u32();
         let pgid = unsafe { libc::getpgid(pid_u as libc::pid_t) };
@@ -383,6 +404,7 @@ pub fn find_orphan_agents(patterns: &ProfilePatterns, self_pid: u32) -> Vec<Orph
             .collect();
         scans.push(Scan {
             pid: pid_u,
+            ppid,
             orphan: ppid == 1 || !parent_alive,
             marked,
             pgid,
@@ -396,7 +418,7 @@ pub fn find_orphan_agents(patterns: &ProfilePatterns, self_pid: u32) -> Vec<Orph
             .map(|n| n.to_string_lossy().into_owned())
     };
     let mut out = Vec::new();
-    for s in scans {
+    for s in &scans {
         if !s.orphan {
             continue;
         }
@@ -423,7 +445,7 @@ pub fn find_orphan_agents(patterns: &ProfilePatterns, self_pid: u32) -> Vec<Orph
                 .unwrap_or(false)
                 && rest.iter().any(|a| {
                     adapter_path_basename(a, patterns)
-                        .map(|b| patterns.matches(b, rest))
+                        .map(|b| patterns.matches(&b, rest))
                         .unwrap_or(false)
                 });
             if argv0_hit || interp_hit {
@@ -442,6 +464,45 @@ pub fn find_orphan_agents(patterns: &ProfilePatterns, self_pid: u32) -> Vec<Orph
             kill_group,
             cmdline: s.args.first().cloned().unwrap_or_else(|| "?".into()),
         });
+    }
+
+    // Expansion aux descendants : un orphelin « pattern » legacy est
+    // tué au pid seul (son pgid peut être partagé) — ses enfants
+    // encore rattachés à lui au moment du scan ne sont PAS orphelins
+    // et échapperaient au filtre ppid, puis deviendraient orphelins
+    // APRÈS le kill sans jamais être revus (ex. le binaire natif
+    // `codex` sous le wrapper `codex-acp`, argv[0] hors patterns).
+    // Tout descendant d'un candidat fait partie de son arbre : on
+    // le tue au pid dans la même passe (`via = "tree"`, kill_group
+    // toujours faux — son groupe peut être étranger).
+    let index: HashMap<u32, usize> = scans.iter().enumerate().map(|(i, s)| (s.pid, i)).collect();
+    let mut children_of: HashMap<u32, Vec<u32>> = HashMap::new();
+    for s in &scans {
+        children_of.entry(s.ppid).or_default().push(s.pid);
+    }
+    let mut seen: HashSet<u32> = out.iter().map(|o| o.pid).collect();
+    let mut queue: Vec<u32> = out.iter().map(|o| o.pid).collect();
+    while let Some(p) = queue.pop() {
+        let Some(kids) = children_of.get(&p) else {
+            continue;
+        };
+        for &k in kids {
+            if !seen.insert(k) {
+                continue;
+            }
+            let Some(&i) = index.get(&k) else {
+                continue;
+            };
+            let s = &scans[i];
+            out.push(OrphanProc {
+                pid: s.pid,
+                pgid: s.pgid,
+                via: "tree",
+                kill_group: false,
+                cmdline: s.args.first().cloned().unwrap_or_else(|| "?".into()),
+            });
+            queue.push(k);
+        }
     }
     out
 }
@@ -633,6 +694,54 @@ mod tests {
             &format!("bash {}", cli_sh.display()),
             true,
         );
+        // Shim npm global : `bin/codex-acp-orph546` est un symlink
+        // vers `../lib/node_modules/pkg/…` — /proc/cmdline garde le
+        // chemin du shim (pas de composant node_modules/.bin) ; la
+        // canonicalisation doit le résoudre. POSITIF.
+        let shim_dir = dir.join("bin");
+        std::fs::create_dir_all(&shim_dir).unwrap();
+        let real_py = dir.join("lib/node_modules/pkg/codex-acp-orph546/real.py");
+        std::fs::create_dir_all(real_py.parent().unwrap()).unwrap();
+        std::fs::write(&real_py, "import time\ntime.sleep(300)\n").unwrap();
+        let shim = shim_dir.join("codex-acp-orph546");
+        std::os::unix::fs::symlink(&real_py, &shim).unwrap();
+        let pid_shim = spawn_orphan(
+            &dir,
+            "shim.pid",
+            &format!("python3 {}", shim.display()),
+            true,
+        );
+        // Arbre legacy : wrapper `codex-acp-orph546` (exec -a) avec un
+        // enfant `sleep` encore rattaché — argv[0] hors patterns.
+        // L'enfant doit être tué via l'expansion « tree » dans la
+        // même passe, pas seulement après reparentement.
+        let wrap_sh = dir.join("wrap.sh");
+        let child_pidfile = dir.join("wrap-child.pid");
+        std::fs::write(
+            &wrap_sh,
+            format!(
+                "#!/bin/bash\nsleep 300 &\necho $! > {}\nexec -a codex-acp-orph546 python3 -c 'import time; time.sleep(300)'\n",
+                child_pidfile.display()
+            ),
+        )
+        .unwrap();
+        let pid_wrap = spawn_orphan(
+            &dir,
+            "wrap.pid",
+            &format!("bash {}", wrap_sh.display()),
+            true,
+        );
+        let mut pid_wrap_child = 0u32;
+        for _ in 0..100 {
+            if let Ok(t) = std::fs::read_to_string(&child_pidfile) {
+                if let Ok(p) = t.trim().parse::<u32>() {
+                    pid_wrap_child = p;
+                    break;
+                }
+            }
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+        assert!(pid_wrap_child > 0, "wrap child pid never written");
         // Témoin non-orphelin : marqué mais fils direct du test (ppid
         // vivant) — doit survivre.
         let mut child_alive = std::process::Command::new("env")
@@ -652,9 +761,14 @@ mod tests {
             pid_arg,
             pid_cli_acp,
             pid_cli_plain,
+            pid_shim,
+            pid_wrap,
         ] {
             wait_orphan(pid);
         }
+        // L'enfant du wrapper est rattaché à lui (pas orphelin) —
+        // il doit être capté par l'expansion « tree », pas par le
+        // filtre orphelin.
 
         // Profils : adaptateur sans discriminant + CLI exigeant « acp ».
         let argvs: Vec<Vec<String>> = vec![
@@ -695,6 +809,18 @@ mod tests {
             "cli without acp discriminant wrongly matched"
         );
         assert!(
+            pids.contains(&pid_shim),
+            "npm bin symlink wrapper orphan missed: {found:?}"
+        );
+        assert!(
+            pids.contains(&pid_wrap),
+            "legacy wrapper orphan missed: {found:?}"
+        );
+        assert!(
+            pids.contains(&pid_wrap_child),
+            "attached descendant of legacy wrapper missed: {found:?}"
+        );
+        assert!(
             !pids.contains(&child_alive.id()),
             "live child wrongly matched"
         );
@@ -708,6 +834,9 @@ mod tests {
             pid_shared,
             pid_wrapper,
             pid_cli_acp,
+            pid_shim,
+            pid_wrap,
+            pid_wrap_child,
         ]
         .into_iter()
         .collect();
@@ -722,6 +851,9 @@ mod tests {
                 && !pid_alive(pid_shared)
                 && !pid_alive(pid_wrapper)
                 && !pid_alive(pid_cli_acp)
+                && !pid_alive(pid_shim)
+                && !pid_alive(pid_wrap)
+                && !pid_alive(pid_wrap_child)
             {
                 break;
             }
@@ -732,6 +864,9 @@ mod tests {
         assert!(!pid_alive(pid_shared));
         assert!(!pid_alive(pid_wrapper));
         assert!(!pid_alive(pid_cli_acp));
+        assert!(!pid_alive(pid_shim));
+        assert!(!pid_alive(pid_wrap));
+        assert!(!pid_alive(pid_wrap_child));
         assert!(pid_alive(pid_plain));
         assert!(pid_alive(pid_proj));
         assert!(pid_alive(pid_arg));
