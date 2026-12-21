@@ -59,6 +59,7 @@ pub(crate) mod orch_plan;
 pub(crate) mod orch_review;
 mod peers;
 mod prs;
+mod quota_protection;
 /// File de revue LOCALE générique (`review_queue*`) — sessions
 /// reviewer réutilisables par thread [repo,branche], slots,
 /// compact-first, reaper forge ; indépendante du pipeline `/mr review`.
@@ -1604,6 +1605,9 @@ impl Daemon {
                 offset,
                 limit,
             } => self.h_component_choices(name, key, offset, limit).await,
+            ReqKind::QuotaProtection { session, mode } => {
+                self.h_quota_protection(session, mode).await
+            }
             ReqKind::PluginViewToken { name } => self.h_plugin_view_token(name).await,
             ReqKind::OrchestratorSet { enabled } => self.h_orch_set(enabled).await,
             ReqKind::OrchestratorConfig { patch } => self.h_orch_config(patch).await,

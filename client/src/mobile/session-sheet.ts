@@ -16,6 +16,7 @@ import { connLabel } from "../core/conn";
 import type { SessionMeta } from "../core/types";
 import { sessionBypass } from "../features/bypass";
 import { renderOptsMirror } from "../features/opts-mirror";
+import { mountQuotaProtect } from "../features/quota-protect";
 import { autoRetryAt, dotIcon, errorAutoRetry, sessionDisplayTitle, sessionStateLabel } from "../features/status";
 import { fmtDur, formatConsumption } from "../core/format";
 import { icon } from "../ui/icons";
@@ -208,6 +209,8 @@ function renderOpts() {
     w.innerHTML = `${icon("warn")}<span>${esc(t("bypass_banner"))}</span>`;
     host.prepend(w);
   }
+  // « Protection quota » (#544) — même section que le panneau desktop.
+  mountQuotaProtect(host);
 }
 
 // ── Actions : grille adaptative + ligne danger ───────────────────────────

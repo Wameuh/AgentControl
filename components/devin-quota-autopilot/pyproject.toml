@@ -1,6 +1,6 @@
 [project]
 name = "devin-quota-autopilot"
-version = "0.1.0"
+version = "0.2.0"
 description = "Per-session Devin model chains for AgentControl — premium while quota lasts, automatic fallback or sleep at the threshold"
 readme = "README.md"
 requires-python = ">=3.10"

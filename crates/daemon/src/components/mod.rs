@@ -7,10 +7,10 @@
 //! `server/components.rs` — ce module ne connaît que le modèle
 //! `proto::Component*` et la mécanique de supervision.
 
-mod catalog;
+pub(crate) mod catalog;
 mod proc;
 mod render;
-mod version;
+pub(crate) mod version;
 
 use crate::server::{orch, rq, OrchProbe, RqProbe};
 use anyhow::{Context, Result};
