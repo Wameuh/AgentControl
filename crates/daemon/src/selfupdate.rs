@@ -53,7 +53,10 @@ impl Drop for UpdateGuard {
 /// succès, un exit différé est armé — l'appelant reçoit la réponse
 /// avant la mort du process ; le redémarrage est assuré par le
 /// superviseur ou, à défaut, par le restarter détaché.
-pub fn self_update(version: &str) -> Result<Value> {
+pub fn self_update(
+    version: &str,
+    pre_exit: Option<std::sync::mpsc::Receiver<()>>,
+) -> Result<Value> {
     if UPDATING
         .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
         .is_err()
@@ -166,7 +169,7 @@ pub fn self_update(version: &str) -> Result<Value> {
     let restart = arm_restart(&exe);
     let restarting = restart != "manual";
     if restarting {
-        deferred_exit();
+        deferred_exit(pre_exit);
     }
     Ok(json!({
         "updated": ver,
@@ -285,7 +288,7 @@ pub fn pending_restart() -> Value {
 /// NOUVEAU binaire déjà posé par l'update. Fonctionne aussi sur un
 /// démon sain (redémarrage simple). Réponse avant la mort du process
 /// (`deferred_exit`).
-pub fn restart_now() -> Result<Value> {
+pub fn restart_now(pre_exit: Option<std::sync::mpsc::Receiver<()>>) -> Result<Value> {
     // Un update/rollback en vol impose son propre restart en fin de
     // swap — en sortir avant laisserait un état mitoyen (binaires
     // à moitié remplacés) ; l'appelant réessaie dans quelques
@@ -303,7 +306,7 @@ pub fn restart_now() -> Result<Value> {
     let restart = arm_restart(&exe);
     let restarting = restart != "manual";
     if restarting {
-        deferred_exit();
+        deferred_exit(pre_exit);
     }
     Ok(json!({
         "restarting": restarting,
@@ -315,9 +318,20 @@ pub fn restart_now() -> Result<Value> {
 /// Sortie différée : la réponse RPC part avant la mort du process. La
 /// sortie saute le cleanup du marqueur pid → le boot suivant le lit
 /// comme un arrêt brutal → reprise auto des sessions.
-fn deferred_exit() {
-    std::thread::spawn(|| {
+///
+/// `pre_exit` : canal que le handler de session referme une fois sa
+/// passe de kill d'arbres terminée (#546) — `std::process::exit`
+/// court-circuite les destructeurs, donc sans cette barrière les
+/// enfants des sessions fuiraient en orphelins, exactement la fuite
+/// que le shutdown normal évite. Attente bornée (30 s) : une passe de
+/// kill bloquée ou abandonnée (task panic → sender droppé) ne doit
+/// jamais empêcher le restart.
+fn deferred_exit(pre_exit: Option<std::sync::mpsc::Receiver<()>>) {
+    std::thread::spawn(move || {
         std::thread::sleep(std::time::Duration::from_millis(400));
+        if let Some(rx) = pre_exit {
+            let _ = rx.recv_timeout(std::time::Duration::from_secs(30));
+        }
         std::process::exit(0);
     });
 }

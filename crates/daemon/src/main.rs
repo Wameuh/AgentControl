@@ -713,20 +713,7 @@ async fn serve(root: &std::path::Path) -> Result<()> {
     // — la fuite #546. kill_for_respawn invalide aussi la génération :
     // un spawn en vol avorte au lieu de déposer un process que plus
     // rien ne tuerait.
-    {
-        let sessions: Vec<_> = d_shutdown.sessions.read().await.values().cloned().collect();
-        // En parallèle + borne : un leader en D-state ne doit pas
-        // retarder la mort des autres arbres ni le shutdown.
-        let mut set = tokio::task::JoinSet::new();
-        for s in sessions {
-            set.spawn(async move {
-                let _ =
-                    tokio::time::timeout(std::time::Duration::from_secs(10), s.kill_for_respawn())
-                        .await;
-            });
-        }
-        while set.join_next().await.is_some() {}
-    }
+    d_shutdown.kill_all_session_trees().await;
     // Composants managés : SIGTERM gracieux aux `process` vivants —
     // même destin que les agents, ils meurent avec le démon (et les
     // autostarts repartiront au prochain boot). Propre ou non : un

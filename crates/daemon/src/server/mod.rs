@@ -796,6 +796,27 @@ impl Daemon {
         Ok((d, resumable))
     }
 
+    /// Tue l'arbre de chaque session (killpg, borné à 10 s par
+    /// session, en parallèle) — utilisée au shutdown propre ET avant
+    /// un update/rollback/restart dont la sortie (`deferred_exit` →
+    /// `std::process::exit`) saute le cleanup normal : ces
+    /// redéploiements sont précisément la source des fuites #546.
+    /// `kill_for_respawn` invalide aussi la génération : un spawn en
+    /// vol avorte au lieu de déposer un process que plus rien ne
+    /// tuerait.
+    pub async fn kill_all_session_trees(self: &Arc<Self>) {
+        let sessions: Vec<_> = self.sessions.read().await.values().cloned().collect();
+        let mut set = tokio::task::JoinSet::new();
+        for s in sessions {
+            set.spawn(async move {
+                let _ =
+                    tokio::time::timeout(std::time::Duration::from_secs(10), s.kill_for_respawn())
+                        .await;
+            });
+        }
+        while set.join_next().await.is_some() {}
+    }
+
     /// Réconciliation des orphelins d'agents au boot (#546) : un arrêt
     /// précédent (crash, SIGKILL, ou kill_on_drop partiel — seul le
     /// leader mourait, les petits-enfants npm survivaient) a pu laisser
@@ -807,12 +828,11 @@ impl Daemon {
     /// ppid 1 / parent disparu pour tous, ou parent = ancêtre du
     /// démon (subreaper de supervision, ex. systemd --user) pour les
     /// process marqués ; et un process marqué n'est retenu que s'il
-    /// appartient à un arbre adaptateur prouvé (cmdline de profil,
-    /// pgid d'un leader prouvé, ou groupe sans leader vivant tout
-    /// marqué) — le marqueur env `AGENTCONTROL_AGENT_TREE`, hérité
-    /// par tout ce que l'agent lance, ne suffit pas seul. Les
-    /// orphelins pré-marqueur passent par la cmdline de profil
-    /// (`ProfilePatterns`).
+    /// appartient à un arbre adaptateur prouvé (cmdline de profil
+    /// ou pgid d'un leader prouvé) — le marqueur env
+    /// `AGENTCONTROL_AGENT_TREE`, hérité par tout ce que l'agent
+    /// lance, ne suffit pas seul. Les orphelins pré-marqueur passent
+    /// par la cmdline de profil (`ProfilePatterns`).
     async fn reconcile_orphan_agents(self: &Arc<Self>) {
         let patterns = {
             let agents = self.agents.read().await;

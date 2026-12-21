@@ -318,18 +318,23 @@ fn basename_in(arg: &str, patterns: &ProfilePatterns) -> Option<String> {
     let mut under_pkg_mgr = false;
     let mut hit = None;
     for c in arg.split('/') {
+        // `..` non résolu : la canonicalisation d'adapter_path_basename
+        // tranche sur le chemin réel — ne pas deviner sur le brut.
+        if c == ".." {
+            return None;
+        }
         if c == "node_modules" || c == ".bin" {
             under_pkg_mgr = true;
         }
-        if hit.is_none() && patterns.by_name.contains_key(c) {
+        // Le composant-pattern ne compte qu'APRÈS node_modules/.bin :
+        // `/home/u/codex-acp/node_modules/foo/index.js` est un
+        // checkout utilisateur (le pattern nomme le projet, pas le
+        // paquet installé), pas un adaptateur.
+        if under_pkg_mgr && hit.is_none() && patterns.by_name.contains_key(c) {
             hit = Some(c.to_string());
         }
     }
-    if under_pkg_mgr {
-        hit
-    } else {
-        None
-    }
+    hit
 }
 
 /// La cmdline ressemble-t-elle à une commande de profil ?
@@ -870,6 +875,20 @@ mod tests {
             &format!("python3 {} codex-acp-orph546", plain_py.display()),
             true,
         );
+        // NÉGATIF 3 : checkout utilisateur `/proj/codex-acp-orph546/
+        // node_modules/foo/fake.py` — le composant-pattern nomme le
+        // PROJET (avant node_modules), pas le paquet installé :
+        // l'ordre chemin doit être respecté → survit.
+        let checkout = dir.join("projects/codex-acp-orph546/node_modules/foo");
+        std::fs::create_dir_all(&checkout).unwrap();
+        let checkout_py = checkout.join("fake.py");
+        std::fs::write(&checkout_py, "import time\ntime.sleep(300)\n").unwrap();
+        let pid_checkout = spawn_orphan(
+            &dir,
+            "checkout.pid",
+            &format!("python3 {}", checkout_py.display()),
+            true,
+        );
         // CLI généraliste POSITIF/NÉGATIF : argv[0] = « devin-orph547 »
         // (exec -a), discriminant « acp » exigé par le profil
         // ["devin-orph547","acp"]. Avec « acp » → agent, tué ; sans →
@@ -980,6 +999,7 @@ mod tests {
             pid_wrapper,
             pid_proj,
             pid_arg,
+            pid_checkout,
             pid_cli_acp,
             pid_cli_plain,
             pid_shim,
@@ -1033,6 +1053,10 @@ mod tests {
             "project-dir orphan wrongly matched"
         );
         assert!(!pids.contains(&pid_arg), "bare-arg orphan wrongly matched");
+        assert!(
+            !pids.contains(&pid_checkout),
+            "user checkout with own node_modules wrongly matched"
+        );
         assert!(
             !pids.contains(&pid_cli_plain),
             "cli without acp discriminant wrongly matched"
@@ -1107,6 +1131,7 @@ mod tests {
         assert!(pid_alive(pid_plain));
         assert!(pid_alive(pid_proj));
         assert!(pid_alive(pid_arg));
+        assert!(pid_alive(pid_checkout));
         assert!(pid_alive(pid_cli_plain));
         assert!(pid_alive(pid_marked_solo));
         assert!(pid_alive(pid_deadleader));
@@ -1118,6 +1143,7 @@ mod tests {
             libc::kill(pid_plain as i32, libc::SIGKILL);
             libc::kill(pid_proj as i32, libc::SIGKILL);
             libc::kill(pid_arg as i32, libc::SIGKILL);
+            libc::kill(pid_checkout as i32, libc::SIGKILL);
             libc::kill(pid_cli_plain as i32, libc::SIGKILL);
             libc::kill(pid_marked_solo as i32, libc::SIGKILL);
             libc::kill(pid_deadleader as i32, libc::SIGKILL);

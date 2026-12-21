@@ -35,7 +35,7 @@ const VERSIONS_DIR: &str = "agentcontrol-versions";
 /// adaptateurs `acp-*` et `ac-wait` restent à leur version la plus
 /// récente (un démon ancien peut tourner avec des outils plus récents ;
 /// le bootstrap au boot rattrape les absents mais ne downgrade pas).
-pub fn rollback(version: &str) -> Result<Value> {
+pub fn rollback(version: &str, pre_exit: Option<std::sync::mpsc::Receiver<()>>) -> Result<Value> {
     if UPDATING
         .compare_exchange(
             false,
@@ -126,7 +126,7 @@ pub fn rollback(version: &str) -> Result<Value> {
     let restart = arm_restart(&exe);
     let restarting = restart != "manual";
     if restarting {
-        deferred_exit();
+        deferred_exit(pre_exit);
     }
     Ok(json!({
         "rolled_back": target,
