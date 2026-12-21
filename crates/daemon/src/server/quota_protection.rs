@@ -247,10 +247,10 @@ impl Daemon {
         qp::write_chains(&cfg_path, &chains, None)?;
         // 6. Le modèle doit égaler le premium de la chaîne (l'engine
         // désarme sinon après la grâce de 120 s) : ré-alignement via le
-        // chemin gardé set_model — no-op si déjà dessus (meta.model
-        // peut être périmé, la comparaison se fait sur la valeur
-        // demandée : on ne rappelle que sur divergence franche).
-        if meta.model.as_deref() != Some(premium.as_str()) {
+        // chemin gardé set_model — no-op si déjà dessus. La meta est
+        // RELUE : les sondes ci-dessus ont pu durer, un changement de
+        // modèle de l'utilisateur entre-temps ne doit pas être écrasé.
+        if s.meta_snapshot().model.as_deref() != Some(premium.as_str()) {
             s.set_model(&premium).await?;
         }
         Ok(())

@@ -89,6 +89,9 @@ the sleep still happens; `fallback` needs nothing beyond `set_model`.
 Any of:
 
 ```bash
+# 0. simplest — the daemon embeds this script: Components panel →
+#    catalog → devin-quota-autopilot → Install (no clone, no network)
+
 # 1. from a clone of this repo
 git clone https://github.com/Wameuh/AgentControl
 install -m755 AgentControl/components/devin-quota-autopilot/quota_autopilot.py \
@@ -101,7 +104,11 @@ uv tool install "devin-quota-autopilot @ git+https://github.com/Wameuh/AgentCont
 ```
 
 Then declare the component — `acctl comp add` or a `components.toml`
-entry (see `components.toml.example`):
+entry (see `components.toml.example`). The per-session "Quota
+protection" toggle in the session settings (agent options panel /
+mobile sheet) installs, starts and enrolls chains through the catalog
+entry itself — no manual step needed for that usage; hand-declared
+chains (`chain set` CLI, `components.toml`) are never touched by it.
 
 ```toml
 [[components]]

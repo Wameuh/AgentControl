@@ -119,7 +119,11 @@ export function updateQuotaBadge() {
         b.component_state != null && !COMP_ALIVE.has(b.component_state);
       el.className =
         "badge qp-badge" +
-        (b.chain_state === "fired" || dead ? " warn" : "");
+        (b.chain_state === "fired" ||
+        b.chain_state === "manual" ||
+        dead
+          ? " warn"
+          : "");
       el.textContent = t(BADGE[b.mode]);
       el.title =
         b.mode === "fallback" ? t("qp_hint_fallback") : t("qp_hint_stop");
@@ -137,7 +141,7 @@ export function updateQuotaBadge() {
       // La barre session mobile a été rendue AVANT la réponse async —
       // le marqueur de sous-titre n'y apparaîtrait qu'au prochain
       // refresh meta. Événement léger → main.ts re-rend la barre.
-      document.dispatchEvent(new Event("ac-qp-badge"));
+      window.dispatchEvent(new Event("ac-qp-badge"));
     })
     .catch(() => {
       // Vieux démon sans le kind / session sans droit : pas de
@@ -244,7 +248,7 @@ export function mountQuotaProtect(host: HTMLElement) {
       });
       noteBadge(st, session);
       updateQuotaBadge();
-      document.dispatchEvent(new Event("ac-qp-badge"));
+      window.dispatchEvent(new Event("ac-qp-badge"));
       fill(st);
     } catch (e) {
       note.textContent = e instanceof Error ? e.message : String(e);

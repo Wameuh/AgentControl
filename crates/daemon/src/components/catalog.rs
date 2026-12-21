@@ -386,8 +386,12 @@ impl Components {
                 .iter()
                 .map(|s| match s {
                     RecipeStep::WriteFile { path, content } => json!({
+                        // Forme désérialisable en RecipeStep::WriteFile
+                        // (content requis) — le payload est élidé mais
+                        // la métadonnée taille est conservée.
                         "step": "write_file",
                         "path": path,
+                        "content": "",
                         "content_bytes": content.len(),
                     }),
                     other => serde_json::to_value(other).unwrap_or(Value::Null),
@@ -491,6 +495,20 @@ impl Components {
         // posée garde la provenance réelle de l'install.
         apply_patch_params(entry, self.catalog_patches.get(name), &mut values)?;
         let recipe = resolve_recipe(entry, &mut values)?;
+        // Un process déjà vivant exécute l'ANCIEN code — une
+        // réinstallation qui remplace le binaire/script (WriteFile)
+        // doit le relancer, sinon la version sondée sur disque ne
+        // correspond plus au process en cours (#544 : stop accepts
+        // 0.2.0 alors que l'ancien interpréteur tourne encore).
+        let was_alive = match self.spec_of(name).await {
+            Some(sp) => matches!(
+                self.status_of(&sp).await.state,
+                proto::ComponentState::Running
+                    | proto::ComponentState::Starting
+                    | proto::ComponentState::Degraded
+            ),
+            None => false,
+        };
         let mut notes: Vec<String> = Vec::new();
         for (i, step) in recipe.iter().enumerate() {
             let step_ctx = format!("recipe « {name} » step {}/{}", i + 1, recipe.len());
@@ -527,6 +545,14 @@ impl Components {
             Some(spec) => super::render::render_if_ready(&spec).await?,
             None => false,
         };
+        // Le binaire/script a pu être réécrit — la sonde --version
+        // cachée (quota_protection) ne doit pas survie à l'install.
+        crate::quota_protection::invalidate_version_cache();
+        if was_alive {
+            if let Err(e) = self.restart(name).await {
+                warn!("component « {name} »: restart after reinstall failed: {e:#}");
+            }
+        }
         let installed = detected(&entry.detect);
         let (state, missing) = match self.spec_of(name).await {
             Some(spec) => (

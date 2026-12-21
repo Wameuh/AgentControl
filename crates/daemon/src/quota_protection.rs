@@ -287,14 +287,25 @@ pub(crate) fn cli_base(command: &[String]) -> Option<Vec<String>> {
     )
 }
 
+/// Cache de la sonde `--version` (clé = nom de composant, TTL 60 s).
+static VERSION_CACHE: Mutex<Option<(String, Instant, Option<String>)>> = Mutex::new(None);
+
+/// Invalide le cache de sonde `--version` — appelé par la recette
+/// catalogue après une (ré)installation : le script sur disque a pu
+/// changer, la version sondée doit être re-lue au prochain appel.
+pub(crate) fn invalidate_version_cache() {
+    if let Ok(mut g) = VERSION_CACHE.lock() {
+        *g = None;
+    }
+}
+
 /// Version sondée du script (`<cli> --version`), cache 60 s par nom de
 /// composant — None = sonde impossible (ancien script sans --version,
 /// binaire absent…).
 pub(crate) async fn script_version(spec: &ComponentSpec) -> Option<String> {
-    static CACHE: Mutex<Option<(String, Instant, Option<String>)>> = Mutex::new(None);
     let key = spec.name.clone();
     {
-        let g = CACHE.lock().unwrap();
+        let g = VERSION_CACHE.lock().unwrap();
         if let Some((k, at, v)) = g.as_ref() {
             if *k == key && at.elapsed() < VERSION_CACHE_TTL {
                 return v.clone();
@@ -309,7 +320,7 @@ pub(crate) async fn script_version(spec: &ComponentSpec) -> Option<String> {
         }
         None => None,
     };
-    *CACHE.lock().unwrap() = Some((key, Instant::now(), v.clone()));
+    *VERSION_CACHE.lock().unwrap() = Some((key, Instant::now(), v.clone()));
     v
 }
 

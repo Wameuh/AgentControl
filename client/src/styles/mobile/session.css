@@ -327,6 +327,7 @@ body.android .ss-label {
   font-size: 12px; font-weight: 600; letter-spacing: .09em;
   text-transform: uppercase; color: var(--dim); margin: 10px 2px 6px;
 }
+body.android .qp-note { font-size: 12px; color: var(--dim); margin: 4px 2px 0; }
 body.android .ss-refresh {
   min-width: 44px; min-height: 44px; padding: 8px; margin: -12px -8px -8px 0;
   color: var(--dim); border-radius: 8px;
