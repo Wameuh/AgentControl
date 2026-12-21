@@ -806,6 +806,16 @@ impl Daemon {
     /// tuerait.
     pub async fn kill_all_session_trees(self: &Arc<Self>) {
         let sessions: Vec<_> = self.sessions.read().await.values().cloned().collect();
+        // Barrière de shutdown AVANT la passe de kill : une session
+        // reste respawnable après kill_for_respawn (génération
+        // invalidée mais slots libérés) — watchdog ou RPC pendant la
+        // fenêtre d'exit (deferred_exit → process::exit) pourrait
+        // re-spawner un arbre hors de toute passe de kill. Le flag
+        // est posé sur chaque session avant le premier kill : tout
+        // spawn_agent ultérieur avorte sous le spawn_lock.
+        for s in &sessions {
+            s.shutdown.store(true, std::sync::atomic::Ordering::SeqCst);
+        }
         let mut set = tokio::task::JoinSet::new();
         for s in sessions {
             set.spawn(async move {

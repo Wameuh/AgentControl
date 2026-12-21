@@ -1001,6 +1001,13 @@ impl Daemon {
     /// demande dans tous les cas.
     pub(super) async fn watchdog_respawn(self: &Arc<Self>, s: &Arc<Session>, why: RespawnWhy) {
         let sid = s.meta_snapshot().id;
+        // Shutdown armé : la session a été (ou va être) tuée par la
+        // passe de exit — un respawn ici fuirait à process::exit.
+        // spawn_agent le refuserait de toute façon ; on sort avant
+        // l'admission pour ne pas consommer DEAD_RESPAWN_MAX.
+        if s.shutdown.load(std::sync::atomic::Ordering::SeqCst) {
+            return;
+        }
         // Override catalogue en vol : un spawn ACP concurrent
         // violerait le side-channel — le prochain tick ne redemande
         // pas (flag consommé), l'alerte stuck reste le signal.
@@ -3296,6 +3303,10 @@ fn run_override_cmd(cmdline: &str, cwd: &str) -> Result<()> {
             }
         }
     };
+    // Leader sorti mais des descendants peuvent tenir stderr
+    // (err_reader.join() pendrait) et survivre dans le groupe
+    // isolé — même purge qu'au timeout (#546).
+    crate::procgroup::kill_tree_std(&mut child);
     let err_bytes = err_reader.join().unwrap_or_default();
     if !status.success() {
         let msg = String::from_utf8_lossy(&err_bytes);

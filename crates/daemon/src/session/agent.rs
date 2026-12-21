@@ -114,6 +114,14 @@ impl Session {
         // s'exécuteraient en parallèle (handshakes ACP écrits dans le
         // stdin l'un de l'autre, stdin_tx/child en last-writer-wins).
         let _guard = self.spawn_lock.lock().await;
+        // Shutdown armé (kill_all_session_trees — update/restart/
+        // rollback/arrêt) : un spawn ici déposerait un arbre qu'aucune
+        // passe de kill ne couvrirait avant process::exit (#546).
+        // Vérifié sous le lock : un spawn déjà en vol est avorté par
+        // l'invalidation de génération du kill_for_respawn.
+        if self.shutdown.load(Ordering::SeqCst) {
+            return Err(anyhow::anyhow!("daemon shutting down"));
+        }
         // Binaire agent pour la sonde de consommation (#520 —
         // « devin » → sessions.db ACU/credits).
         self.note_agent_bin(command);

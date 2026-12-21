@@ -170,6 +170,10 @@ fn probe(argv: &[String]) -> Option<CostMap> {
             }
         }
     };
+    // Leader sorti mais des descendants peuvent tenir le pipe
+    // (reader.join() pendrait) et survivre dans le groupe isolé —
+    // même purge qu'au timeout (#546).
+    crate::procgroup::kill_tree_std(&mut child);
     let bytes = reader.join().unwrap_or_default();
     if !status.success() {
         return None;

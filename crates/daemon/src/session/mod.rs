@@ -219,6 +219,13 @@ pub struct Session {
     /// supprimés par la génération (sleep/respawn) laissent le flag
     /// jusqu'au prochain spawn, sans effet (pas de process entre-temps).
     expected_exit: std::sync::atomic::AtomicBool,
+    /// Vrai une fois la passe de shutdown (`kill_all_session_trees`)
+    /// armée — update/rollback/restart et arrêt propre : plus aucun
+    /// spawn_agent ne doit aboutir, sinon le nouveau process
+    /// échapperait à la passe de kill et fuirait à
+    /// `process::exit` (#546). Les spawns déjà en vol sont de toute
+    /// façon avortés par l'invalidation de génération du kill.
+    pub(crate) shutdown: std::sync::atomic::AtomicBool,
     /// Backend de l'agent rapporté MORT alors que l'adaptateur, lui,
     /// reste vivant (claude CLI mort sous acp-claude — le « zombie »
     /// de #518) : notification `agent_process_exited` ou échec RPC
@@ -756,6 +763,7 @@ impl Session {
             rename_supported: std::sync::atomic::AtomicBool::new(true),
             config_option_supported: std::sync::atomic::AtomicBool::new(true),
             expected_exit: std::sync::atomic::AtomicBool::new(false),
+            shutdown: std::sync::atomic::AtomicBool::new(false),
             agent_dead: std::sync::atomic::AtomicBool::new(false),
             dead_respawn_req: std::sync::atomic::AtomicBool::new(false),
             dead_respawn_fails: AtomicU64::new(0),
