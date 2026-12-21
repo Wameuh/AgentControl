@@ -999,6 +999,7 @@ export const fr: Record<Key, string> = {
   qp_stop_old: "stop requiert autopilot ≥ 0.2.0 — réinstaller via le panneau composants",
   qp_badge_fallback: "quota → free", qp_badge_stop: "quota : stop",
   qp_foreign: "configurée hors de ce réglage",
+  qp_manual_state: "désarmée", qp_comp_down: "autopilot arrêté",
   bypass_badge: "Bypass actif", bypass_tip: "Bypass Permissions — l'agent agit sans jamais demander d'autorisation",
   bypass_h: "Bypass Permissions",
   bypass_msg: "Dans ce mode, l'agent agit sans jamais demander d'autorisation : chaque appel d'outil, écriture de fichier et commande s'exécute sans contrôle. À n'activer que pour les tâches que vous maîtrisez totalement.",

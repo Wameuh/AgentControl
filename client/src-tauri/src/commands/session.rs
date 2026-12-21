@@ -772,6 +772,12 @@ fn req_from(method: &str, p: Value) -> Result<ReqKind, String> {
         // Token de vue plugin éphémère (iframe sandboxée + bridge
         // postMessage) — gate capability daemon_status.plugin_views.
         "plugin_view_token" => ReqKind::PluginViewToken { name: s("name") },
+        // Protection quota Devin par session (#544) — toggle
+        // off/fallback/stop ; `mode` absent = lecture d'état.
+        "quota_protection" => ReqKind::QuotaProtection {
+            session: s("session"),
+            mode: so("mode"),
+        },
         "manager_spawn" => ReqKind::ManagerSpawn { repo: s("repo") },
         // Métriques backlog (vue « Activité ») — fenêtre "24h"|"7d"|
         // "30d"|"all", absent = défaut démon.
@@ -966,6 +972,31 @@ mod tests {
         )
         .unwrap();
         assert!(matches!(req, ReqKind::SetSessionParent { parent: None, .. }));
+    }
+
+    /// `quota_protection` (#544) : bras dédié — sans lui le toggle
+    /// mourait en « client dispatch: unknown method » local, la section
+    /// restait masquée et la pastille off (jamais d'erreur visible).
+    #[test]
+    fn req_from_quota_protection() {
+        let req = req_from(
+            "quota_protection",
+            json!({"session": "s-1", "mode": "stop"}),
+        )
+        .unwrap();
+        let ReqKind::QuotaProtection { session, mode } = &req else {
+            panic!("quota_protection doit produire ReqKind::QuotaProtection");
+        };
+        assert_eq!(session, "s-1");
+        assert_eq!(mode.as_deref(), Some("stop"));
+
+        // Get : `mode` absent → None (lecture d'état).
+        let req = req_from("quota_protection", json!({"session": "s-2"})).unwrap();
+        let ReqKind::QuotaProtection { session, mode } = &req else {
+            panic!("quota_protection doit produire ReqKind::QuotaProtection");
+        };
+        assert_eq!(session, "s-2");
+        assert_eq!(mode, &None);
     }
 
     /// Le bras final doit rester identifiable comme erreur LOCALE :

@@ -1002,6 +1002,7 @@ export const de: Record<Key, string> = {
   qp_stop_old: "Stopp erfordert autopilot ≥ 0.2.0 — über das Komponenten-Panel neu installieren",
   qp_badge_fallback: "quota → free", qp_badge_stop: "quota : Stopp",
   qp_foreign: "außerhalb dieser Einstellung konfiguriert",
+  qp_manual_state: "deaktiviert", qp_comp_down: "Autopilot läuft nicht",
   bypass_badge: "Bypass aktiv", bypass_tip: "Bypass Permissions — der Agent handelt, ohne jemals um Erlaubnis zu fragen",
   bypass_h: "Bypass Permissions",
   bypass_msg: "In diesem Modus handelt der Agent, ohne jemals um Erlaubnis zu fragen: Jeder Tool-Aufruf, jedes Schreiben von Dateien und jeder Befehl läuft ungeprüft. Nur für vollständig vertraute Aufgaben aktivieren.",

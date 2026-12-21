@@ -378,6 +378,24 @@ impl Components {
                 }
                 None => (None, None),
             };
+            // La recette est exposée au client pour AFFICHAGE des
+            // étapes — le contenu WriteFile (script embarqué ~41 Kio
+            // pour devin-quota-autopilot) n'y sert à rien : l'install
+            // s'exécute côté démon sur l'entrée CATALOG, pas sur la
+            // réponse. On l'élide en `content_bytes` pour rester sous
+            // le cap de frame protocole.
+            let recipe: Vec<Value> = e
+                .recipe
+                .iter()
+                .map(|s| match s {
+                    RecipeStep::WriteFile { path, content } => json!({
+                        "step": "write_file",
+                        "path": path,
+                        "content_bytes": content.len(),
+                    }),
+                    other => serde_json::to_value(other).unwrap_or(Value::Null),
+                })
+                .collect();
             out.push(json!({
                 "name": e.name,
                 "description": e.description,
@@ -386,7 +404,7 @@ impl Components {
                 "suggested_spec": e.suggested_spec,
                 "params": params_with_overrides(e, patch),
                 "render": e.render,
-                "recipe": e.recipe,
+                "recipe": recipe,
                 "overridden": patch.is_some(),
                 "installed": installed,
                 "version": version,

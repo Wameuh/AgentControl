@@ -56,7 +56,7 @@ impl Daemon {
                 "state": st.state,
                 "version": st.version,
             });
-            chains = qp::read_chains(&qp::config_path(&spec.env, &spec.command));
+            chains = qp::read_chains(&qp::config_path(&spec, self.components.root_dir()));
         }
         let chain = qp::chain_info(&chains, session);
         // Sonde --version seulement si le composant existe (sinon
@@ -65,7 +65,16 @@ impl Daemon {
             Some(sp) => qp::script_version(sp).await,
             None => None,
         };
-        let stop_ok = qp::stop_supported(version.as_deref());
+        // Composant absent → installable : la recette embarque le script
+        // 0.2.0 de cette release, donc stop reste proposable — le set
+        // re-sondera APRÈS installation (qp_apply). Composant présent
+        // mais sonde < 0.2.0/illisible → stop grisé, raison exposée.
+        let stop_ok = spec.is_none() || qp::stop_supported(version.as_deref());
+        let stop_reason = (!stop_ok).then(|| {
+            "autopilot script too old — reinstall it via the components \
+             panel (catalog) to enable the stop action"
+                .to_string()
+        });
         let mode = chain
             .as_ref()
             .map(|c| c.action.clone())
@@ -82,15 +91,7 @@ impl Daemon {
             })),
             "component": component,
             "stop_supported": stop_ok,
-            "stop_reason": (!stop_ok).then(|| {
-                if spec.is_none() {
-                    "component not installed".to_string()
-                } else {
-                    "autopilot script too old — reinstall via the catalog \
-                     to enable the stop action"
-                        .to_string()
-                }
-            }),
+            "stop_reason": stop_reason,
         })
     }
 
@@ -116,7 +117,7 @@ impl Daemon {
         // doit pas retirer une chaîne posée à la main.
         if mode == "off" {
             if let Some(spec) = self.components.spec_of(qp::COMPONENT_NAME).await {
-                let cfg_path = qp::config_path(&spec.env, &spec.command);
+                let cfg_path = qp::config_path(&spec, self.components.root_dir());
                 let mut chains = qp::read_chains(&cfg_path);
                 if let Some(c) = qp::chain_info(&chains, session) {
                     anyhow::ensure!(
@@ -153,7 +154,7 @@ impl Daemon {
         if !alive {
             self.components.start(qp::COMPONENT_NAME).await?;
         }
-        let cfg_path = qp::config_path(&spec.env, &spec.command);
+        let cfg_path = qp::config_path(&spec, self.components.root_dir());
         let mut chains = qp::read_chains(&cfg_path);
         let existing = qp::chain_info(&chains, session);
         // Chaîne étrangère (manuelle) : jamais écrasée — le toggle

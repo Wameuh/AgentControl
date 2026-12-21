@@ -50,6 +50,9 @@ interface QpBadge {
   session: string;
   mode: Mode;
   chain_state: string | null;
+  /** state du composant autopilot ("running"…|"absent") — une
+   *  protection « armée » sur un composant mort est un faux positif. */
+  component_state: string | null;
   at: number;
 }
 
@@ -58,9 +61,17 @@ let badgeInflight = false;
 const BADGE_TTL = 20_000;
 
 /** Pastille courante de la session affichée (null = off/inconnue). */
-export function quotaBadge(): { mode: Mode; chain_state: string | null } | null {
+export function quotaBadge(): {
+  mode: Mode;
+  chain_state: string | null;
+  component_state: string | null;
+} | null {
   return badge && badge.session === app.current?.id && badge.mode !== "off"
-    ? { mode: badge.mode, chain_state: badge.chain_state }
+    ? {
+        mode: badge.mode,
+        chain_state: badge.chain_state,
+        component_state: badge.component_state,
+      }
     : null;
 }
 
@@ -72,13 +83,23 @@ export function quotaBadgeLabel(): string | null {
   return b ? t(BADGE[b.mode]) : null;
 }
 
-function noteBadge(st: QuotaProtection) {
+/** États composant où la protection tourne réellement — un processus
+ *  stopped/failed/absent ne protège rien (miroir du verdict daemon). */
+const COMP_ALIVE = new Set(["running", "starting", "degraded"]);
+
+function noteBadge(st: QuotaProtection, sid: string) {
+  // L'id est CAPTURÉ à l'appel — jamais relu via app.current : un
+  // changement de session pendant le RPC ne doit pas attribuer
+  // l'état de l'ancienne à la nouvelle.
   badge = {
-    session: app.current?.id ?? "",
+    session: sid,
     mode: (MODES as readonly string[]).includes(st.mode)
       ? (st.mode as Mode)
       : "off",
     chain_state: st.chain_state ?? null,
+    component_state: st.component?.installed
+      ? (st.component.state ?? null)
+      : "absent",
     at: Date.now(),
   };
 }
@@ -94,7 +115,11 @@ export function updateQuotaBadge() {
       el.hidden = true;
     } else {
       el.hidden = false;
-      el.className = "badge qp-badge" + (b.chain_state === "fired" ? " warn" : "");
+      const dead =
+        b.component_state != null && !COMP_ALIVE.has(b.component_state);
+      el.className =
+        "badge qp-badge" +
+        (b.chain_state === "fired" || dead ? " warn" : "");
       el.textContent = t(BADGE[b.mode]);
       el.title =
         b.mode === "fallback" ? t("qp_hint_fallback") : t("qp_hint_stop");
@@ -103,17 +128,19 @@ export function updateQuotaBadge() {
   const s = app.current;
   if (!s || badgeInflight) return;
   if (badge && badge.session === s.id && Date.now() - badge.at < BADGE_TTL) return;
+  const sid = s.id;
   badgeInflight = true;
-  void call<QuotaProtection>("quota_protection", { session: s.id })
+  void call<QuotaProtection>("quota_protection", { session: sid })
     .then((st) => {
-      noteBadge(st);
+      noteBadge(st, sid);
       updateQuotaBadge();
     })
     .catch(() => {
       // Vieux démon sans le kind / session sans droit : pas de
       // pastille, pas de spam — le cache « off » attend le TTL.
       badge = {
-        session: s.id, mode: "off", chain_state: null, at: Date.now(),
+        session: sid, mode: "off", chain_state: null,
+        component_state: null, at: Date.now(),
       };
       updateQuotaBadge();
     })
@@ -179,6 +206,16 @@ export function mountQuotaProtect(host: HTMLElement) {
     if (mode !== "off" && st.managed === false) n += ` · ${t("qp_foreign")}`;
     if (st.chain_state === "fired") n += ` · ${t("qp_fired")}`;
     else if (st.chain_state === "stopped") n += ` · ${t("qp_stopped")}`;
+    else if (st.chain_state === "manual") n += ` · ${t("qp_manual_state")}`;
+    // Composant arrêté/crashé : la chaîne est armée mais rien ne la
+    // fait vivre — la protection affichée serait un faux positif.
+    if (
+      st.component?.installed &&
+      st.component.state &&
+      !COMP_ALIVE.has(st.component.state)
+    ) {
+      n += ` · ${t("qp_comp_down")}`;
+    }
     if (err) n = err;
     note.textContent = n;
   };
@@ -201,7 +238,7 @@ export function mountQuotaProtect(host: HTMLElement) {
         session,
         mode: m,
       });
-      noteBadge(st);
+      noteBadge(st, session);
       updateQuotaBadge();
       fill(st);
     } catch (e) {

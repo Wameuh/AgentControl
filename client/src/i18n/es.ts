@@ -1002,6 +1002,7 @@ export const es: Record<Key, string> = {
   qp_stop_old: "stop requiere autopilot ≥ 0.2.0 — reinstalar desde el panel de componentes",
   qp_badge_fallback: "cuota → free", qp_badge_stop: "cuota : stop",
   qp_foreign: "configurada fuera de este ajuste",
+  qp_manual_state: "desarmada", qp_comp_down: "autopilot detenido",
   bypass_badge: "Bypass activo", bypass_tip: "Bypass Permissions — el agente actúa sin pedir autorización nunca",
   bypass_h: "Bypass Permissions",
   bypass_msg: "En este modo el agente actúa sin pedir permiso nunca: cada llamada a herramienta, escritura de archivo y comando se ejecuta sin control. Actívalo solo para tareas en las que confíes plenamente.",

@@ -1000,6 +1000,7 @@ export const en = {
   qp_stop_old: "stop needs autopilot ≥ 0.2.0 — reinstall via the components panel",
   qp_badge_fallback: "quota → free", qp_badge_stop: "quota : stop",
   qp_foreign: "configured outside this toggle",
+  qp_manual_state: "disarmed", qp_comp_down: "autopilot not running",
   bypass_badge: "Bypass active", bypass_tip: "Bypass Permissions — the agent acts without ever asking for authorization",
   bypass_h: "Bypass Permissions",
   bypass_msg: "In this mode the agent acts without ever asking for permission: every tool call, file write and command runs unchecked. Only enable it for tasks you fully trust.",

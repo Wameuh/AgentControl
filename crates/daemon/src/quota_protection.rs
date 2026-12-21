@@ -22,7 +22,7 @@
 //! stop indisponible, honnêtement remonté au client.
 
 use std::collections::HashMap;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
@@ -51,40 +51,67 @@ const VERSION_CACHE_TTL: Duration = Duration::from_secs(60);
 // ---------------------------------------------------------------------------
 // Config file — miroir de quota_autopilot.py (default_config_path /
 // load_config / save_config). Chemin résolu dans l'ordre du script :
-// QUOTA_AUTOPILOT_CONFIG (env process du démon puis spec.env),
-// `--config <path>` de la commande, XDG_CONFIG_HOME, HOME/.config.
+// `--config` de la commande, QUOTA_AUTOPILOT_CONFIG (spec.env puis env
+// héritée), XDG_CONFIG_HOME, HOME/.config — spec.env et cwd reflètent
+// l'env réelle du process composant (spawn_child : envs(spec.env) sur
+// l'héritage, current_dir = spec.cwd ou root des composants).
 // ---------------------------------------------------------------------------
 
 /// Chemin de la config autopilot pour une spec de composant —
-/// `spec_env` = `spec.env`, `command` = `spec.command` (argv brut,
-/// `~` non expansé — l'expansion se fait à l'usage).
-pub(crate) fn config_path(
-    spec_env: &HashMap<String, String>,
-    command: &[String],
-) -> PathBuf {
-    if let Some(p) = spec_env.get("QUOTA_AUTOPILOT_CONFIG") {
-        return PathBuf::from(crate::components::catalog::expand_home(p));
-    }
-    if let Some(p) = std::env::var_os("QUOTA_AUTOPILOT_CONFIG") {
-        return PathBuf::from(p);
-    }
+/// miroir EXACT de `default_config_path()` + `args.config or …` du
+/// script : `--config` explicite de la commande prime (relatif → cwd
+/// du composant, même repli que `spawn_child`), puis
+/// `QUOTA_AUTOPILOT_CONFIG`, `XDG_CONFIG_HOME`, `HOME/.config`. Les
+/// variables sont lues dans `spec.env` d'abord (env du composant)
+/// puis dans l'env héritée du démon — même ordre que le spawn.
+pub(crate) fn config_path(spec: &ComponentSpec, comp_root: &Path) -> PathBuf {
+    let env = |k: &str| -> Option<String> {
+        spec.env
+            .get(k)
+            .cloned()
+            .or_else(|| std::env::var(k).ok())
+    };
     // `--config <path>` / `--config=<path>` — argument global du
     // parser, placé avant le sous-commande « serve ».
-    for (i, a) in command.iter().enumerate() {
-        if a == "--config" {
-            if let Some(v) = command.get(i + 1) {
-                return PathBuf::from(crate::components::catalog::expand_home(v));
+    for (i, a) in spec.command.iter().enumerate() {
+        let v = if a == "--config" {
+            spec.command.get(i + 1).map(String::as_str)
+        } else {
+            a.strip_prefix("--config=")
+        };
+        if let Some(v) = v {
+            let p = PathBuf::from(crate::components::catalog::expand_home_str(v));
+            if p.is_absolute() {
+                return p;
             }
-        } else if let Some(v) = a.strip_prefix("--config=") {
-            return PathBuf::from(crate::components::catalog::expand_home(v));
+            let cwd = spec
+                .cwd
+                .as_deref()
+                .map(crate::components::catalog::expand_home_str)
+                .map(PathBuf::from)
+                .unwrap_or_else(|| comp_root.to_path_buf());
+            return cwd.join(p);
         }
     }
-    let base = std::env::var_os("XDG_CONFIG_HOME")
-        .map(PathBuf::from)
-        .or_else(|| std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".config")))
-        .unwrap_or_else(|| PathBuf::from(".config"));
-    base.join("devin-quota-autopilot").join("config.json")
+    if let Some(p) = env("QUOTA_AUTOPILOT_CONFIG") {
+        return PathBuf::from(crate::components::catalog::expand_home_str(&p));
+    }
+    if let Some(x) = env("XDG_CONFIG_HOME") {
+        return PathBuf::from(crate::components::catalog::expand_home_str(&x))
+            .join("devin-quota-autopilot")
+            .join("config.json");
+    }
+    if let Some(h) = env("HOME") {
+        return PathBuf::from(crate::components::catalog::expand_home_str(&h))
+            .join(".config")
+            .join("devin-quota-autopilot")
+            .join("config.json");
+    }
+    PathBuf::from(".config")
+        .join("devin-quota-autopilot")
+        .join("config.json")
 }
+
 
 /// Lit `config.json` — absent/invalide → `chains` vide (ne jamais
 /// faire échouer la lecture d'état sur un fichier partiel ; un JSON
@@ -365,19 +392,42 @@ mod tests {
         assert!(chain_info(&c, "s-2").is_some());
     }
 
+    fn spec_with(command: &[&str], env: &[(&str, &str)], cwd: Option<&str>) -> ComponentSpec {
+        serde_json::from_value(json!({
+            "name": "devin-quota-autopilot",
+            "kind": "process",
+            "command": command,
+            "env": env.iter().cloned().collect::<HashMap<_, _>>(),
+            "cwd": cwd,
+        }))
+        .unwrap()
+    }
+
     #[test]
     fn config_path_priorite() {
-        let mut env = HashMap::new();
-        env.insert("QUOTA_AUTOPILOT_CONFIG".into(), "~/custom.json".into());
-        let p = config_path(&env, &["x".into(), "serve".into()]);
-        assert!(p.ends_with("custom.json"));
-        // --config dans la commande.
-        let env2 = HashMap::new();
-        let p2 = config_path(
-            &env2,
-            &["b".into(), "--config".into(), "/tmp/cfg.json".into(), "serve".into()],
+        let root = Path::new("/comp-root");
+        // QUOTA_AUTOPILOT_CONFIG (spec.env) — même clé que le script.
+        let sp = spec_with(&["b", "serve"], &[("QUOTA_AUTOPILOT_CONFIG", "~/custom.json")], None);
+        let p = config_path(&sp, root);
+        assert!(p.ends_with("custom.json"), "{p:?}");
+        // `--config` explicite prime sur l'env — comme `args.config or …`.
+        let sp2 = spec_with(
+            &["b", "--config", "/tmp/cfg.json", "serve"],
+            &[("QUOTA_AUTOPILOT_CONFIG", "~/custom.json")],
+            None,
         );
-        assert_eq!(p2, PathBuf::from("/tmp/cfg.json"));
+        assert_eq!(config_path(&sp2, root), PathBuf::from("/tmp/cfg.json"));
+        // `--config` relatif → cwd du composant (spec.cwd, sinon root).
+        let sp3 = spec_with(&["b", "--config=rel/c.json", "serve"], &[], Some("/work"));
+        assert_eq!(config_path(&sp3, root), PathBuf::from("/work/rel/c.json"));
+        let sp4 = spec_with(&["b", "--config", "rel/c.json", "serve"], &[], None);
+        assert_eq!(config_path(&sp4, root), PathBuf::from("/comp-root/rel/c.json"));
+        // XDG_CONFIG_HOME de spec.env avant l'héritée.
+        let sp5 = spec_with(&["b", "serve"], &[("XDG_CONFIG_HOME", "/xdg")], None);
+        assert_eq!(
+            config_path(&sp5, root),
+            PathBuf::from("/xdg/devin-quota-autopilot/config.json")
+        );
     }
 
     #[test]
