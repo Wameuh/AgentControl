@@ -715,23 +715,33 @@ mod tests {
         panic!("no pid written to {}", pf.display());
     }
 
-    /// Attend que `pid` soit reparenté à init (ppid 1) — /proc only.
+    /// ppid d'un process via /proc (None si absent).
     #[cfg(target_os = "linux")]
-    fn wait_orphan(pid: u32) {
-        for _ in 0..150 {
-            if let Ok(stat) = std::fs::read_to_string(format!("/proc/{pid}/stat")) {
-                // ppid = 1er champ après la dernière ')' (le comm peut
-                // contenir des espaces/")").
-                if let Some(rp) = stat.rfind(')') {
-                    let f: Vec<&str> = stat[rp + 1..].split_whitespace().collect();
-                    if f.get(1) == Some(&"1") {
-                        return;
-                    }
+    fn proc_ppid(pid: u32) -> Option<u32> {
+        let stat = std::fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
+        let rp = stat.rfind(')')?;
+        stat[rp + 1..].split_whitespace().nth(1)?.parse().ok()
+    }
+
+    /// Attend le reparentement d'un orphelin. La cible n'est PAS
+    /// toujours init : sur les hôtes supervisés (systemd --user, et
+    /// le Runner.Worker des CI qui pose PR_SET_CHILD_SUBREAPER) les
+    /// orphelins rejoignent un subreaper ANCÊTRE vivant. Le noyau ne
+    /// choisit que init ou un ancêtre — un ppid « mort » n'est que la
+    /// fenêtre zombie du parent mourant, pas un état stable : on
+    /// n'accepte donc que ppid ≤ 1 ou parent ∈ `ancestors` (la
+    /// chaîne du processus de test — même critère que le scan).
+    #[cfg(target_os = "linux")]
+    fn wait_orphan(pid: u32, ancestors: &HashSet<u32>) {
+        for _ in 0..400 {
+            if let Some(ppid) = proc_ppid(pid) {
+                if ppid <= 1 || ancestors.contains(&ppid) {
+                    return;
                 }
             }
             std::thread::sleep(std::time::Duration::from_millis(20));
         }
-        panic!("pid {pid} never reparented to init");
+        panic!("pid {pid} never reparented (ppid={:?})", proc_ppid(pid));
     }
 
     #[cfg(unix)]
@@ -764,9 +774,18 @@ mod tests {
             .find(|p| Path::new(p).exists())
             .expect("sleep binary")
             .to_string();
+        // Le reaper des orphelins dépend de l'hôte : init (ppid 1)
+        // en conteneur nu, subreaper ancêtre vivant sous supervision
+        // (systemd --user, Runner.Worker des CI). Les process marqués
+        // restent visibles dans les deux cas (critère ancêtres) ; les
+        // non marqués exigent l'orphelin « dur » — on mémorise lequel
+        // s'applique pour conditionner les assertions legacy.
+        let ancestors = ancestor_pids(std::process::id());
 
         // Orphelin « pattern » : argv[0] file_name dans `patterns`
         // (simule un codex-acp d'avant le marqueur), groupe dédié.
+        // NON marqué : visible seulement si le reaper est init —
+        // assertions conditionnelles plus bas.
         let link = dir.join("codex-acp-orph546");
         std::os::unix::fs::symlink(&sleep_bin, &link).unwrap();
         // Orphelin marqué + cmdline de profil : le marqueur seul ne
@@ -836,8 +855,15 @@ mod tests {
             &format!("{} 300", link.display()),
             false,
         );
-        // Témoin orphelin : ni marqueur ni pattern — doit survivre.
-        let pid_plain = spawn_orphan(&dir, "plain.pid", &format!("{sleep_bin} 300"), true);
+        // Témoin orphelin : ni pattern ni preuve — doit survivre.
+        // Marqué pour rester visible sous un reaper ancêtre (sinon
+        // le test serait vacuement vrai sur ces hôtes).
+        let pid_plain = spawn_orphan(
+            &dir,
+            "plain.pid",
+            &format!("env {MARKER_ENV}=1 {sleep_bin} 300"),
+            true,
+        );
         // Wrapper interprété POSITIF : `python3 …/node_modules/pkg/
         // codex-acp-orph546/fake.py` — le nom du paquet n'apparaît
         // que comme composant de chemin sous node_modules (comme le
@@ -849,7 +875,7 @@ mod tests {
         let pid_wrapper = spawn_orphan(
             &dir,
             "wrapper.pid",
-            &format!("python3 {}", fake_py.display()),
+            &format!("env {MARKER_ENV}=1 python3 {}", fake_py.display()),
             true,
         );
         // NÉGATIF 1 : `python3 /projet/codex-acp-orph546/server.py`
@@ -862,7 +888,7 @@ mod tests {
         let pid_proj = spawn_orphan(
             &dir,
             "proj.pid",
-            &format!("python3 {}", proj_py.display()),
+            &format!("env {MARKER_ENV}=1 python3 {}", proj_py.display()),
             true,
         );
         // NÉGATIF 2 : `python3 server.py codex-acp-orph546` — nom de
@@ -872,7 +898,10 @@ mod tests {
         let pid_arg = spawn_orphan(
             &dir,
             "arg.pid",
-            &format!("python3 {} codex-acp-orph546", plain_py.display()),
+            &format!(
+                "env {MARKER_ENV}=1 python3 {} codex-acp-orph546",
+                plain_py.display()
+            ),
             true,
         );
         // NÉGATIF 3 : checkout utilisateur `/proj/codex-acp-orph546/
@@ -886,7 +915,7 @@ mod tests {
         let pid_checkout = spawn_orphan(
             &dir,
             "checkout.pid",
-            &format!("python3 {}", checkout_py.display()),
+            &format!("env {MARKER_ENV}=1 python3 {}", checkout_py.display()),
             true,
         );
         // CLI généraliste POSITIF/NÉGATIF : argv[0] = « devin-orph547 »
@@ -902,13 +931,13 @@ mod tests {
         let pid_cli_acp = spawn_orphan(
             &dir,
             "cli-acp.pid",
-            &format!("bash {} acp", cli_sh.display()),
+            &format!("env {MARKER_ENV}=1 bash {} acp", cli_sh.display()),
             true,
         );
         let pid_cli_plain = spawn_orphan(
             &dir,
             "cli-plain.pid",
-            &format!("bash {}", cli_sh.display()),
+            &format!("env {MARKER_ENV}=1 bash {}", cli_sh.display()),
             true,
         );
         // Shim npm global : `bin/codex-acp-orph546` est un symlink
@@ -925,7 +954,7 @@ mod tests {
         let pid_shim = spawn_orphan(
             &dir,
             "shim.pid",
-            &format!("python3 {}", shim.display()),
+            &format!("env {MARKER_ENV}=1 python3 {}", shim.display()),
             true,
         );
         // Arbre legacy : wrapper `codex-acp-orph546` (exec -a) avec un
@@ -945,7 +974,7 @@ mod tests {
         let pid_wrap = spawn_orphan(
             &dir,
             "wrap.pid",
-            &format!("bash {}", wrap_sh.display()),
+            &format!("env {MARKER_ENV}=1 bash {}", wrap_sh.display()),
             true,
         );
         let mut pid_wrap_child = 0u32;
@@ -1005,7 +1034,7 @@ mod tests {
             pid_shim,
             pid_wrap,
         ] {
-            wait_orphan(pid);
+            wait_orphan(pid, &ancestors);
         }
         // L'enfant du wrapper est rattaché à lui (pas orphelin) —
         // il doit être capté par l'expansion « tree », pas par le
@@ -1019,10 +1048,29 @@ mod tests {
         let patterns = ProfilePatterns::from_commands(argvs.iter().map(Vec::as_slice));
         let found = find_orphan_agents(&patterns, std::process::id());
         let pids: HashSet<u32> = found.iter().map(|o| o.pid).collect();
-        assert!(
-            pids.contains(&pid_marked),
-            "marked+pattern orphan missed: {found:?}"
-        );
+        // Orphelins « legacy » non marqués : visibles uniquement si
+        // le reaper est init (ppid 1). Sous un subreaper ancêtre ils
+        // sont indiscernables d'un service sibling — faux négatif
+        // voulu, on vérifie la non-visibilité au lieu de la mort.
+        let init_reaper = proc_ppid(pid_pattern) == Some(1);
+        for (pid, label) in [(pid_pattern, "pattern"), (pid_shared, "shared-pgid")] {
+            assert_eq!(
+                pids.contains(&pid),
+                init_reaper,
+                "{label} orphan visibility mismatch (init_reaper={init_reaper}): {found:?}"
+            );
+        }
+        // Marqués + preuve d'arbre : visibles quel que soit le reaper.
+        for (pid, label) in [
+            (pid_marked, "marked+pattern"),
+            (pid_wrapper, "node_modules wrapper"),
+            (pid_cli_acp, "cli+acp"),
+            (pid_shim, "npm bin symlink wrapper"),
+            (pid_wrap, "legacy wrapper"),
+            (pid_wrap_child, "attached descendant of legacy wrapper"),
+        ] {
+            assert!(pids.contains(&pid), "{label} orphan missed: {found:?}");
+        }
         assert!(
             !pids.contains(&pid_deadleader),
             "detached user daemon (dead leader, all-marked group) wrongly matched"
@@ -1030,22 +1078,6 @@ mod tests {
         assert!(
             !pids.contains(&pid_marked_solo),
             "marked solo orphan (no tree proof) wrongly matched"
-        );
-        assert!(
-            pids.contains(&pid_pattern),
-            "pattern orphan missed: {found:?}"
-        );
-        assert!(
-            pids.contains(&pid_shared),
-            "shared-pgid pattern orphan missed: {found:?}"
-        );
-        assert!(
-            pids.contains(&pid_wrapper),
-            "node_modules wrapper orphan missed: {found:?}"
-        );
-        assert!(
-            pids.contains(&pid_cli_acp),
-            "cli+acp orphan missed: {found:?}"
         );
         assert!(!pids.contains(&pid_plain), "plain orphan wrongly matched");
         assert!(
@@ -1060,18 +1092,6 @@ mod tests {
         assert!(
             !pids.contains(&pid_cli_plain),
             "cli without acp discriminant wrongly matched"
-        );
-        assert!(
-            pids.contains(&pid_shim),
-            "npm bin symlink wrapper orphan missed: {found:?}"
-        );
-        assert!(
-            pids.contains(&pid_wrap),
-            "legacy wrapper orphan missed: {found:?}"
-        );
-        assert!(
-            pids.contains(&pid_wrap_child),
-            "attached descendant of legacy wrapper missed: {found:?}"
         );
         assert!(
             !pids.contains(&child_alive.id()),
@@ -1106,10 +1126,13 @@ mod tests {
         }
         // Les orphelins agents sont morts ; les témoins vivent — et le
         // test aussi, la preuve que killpg n'a pas visé notre groupe.
+        // pid_pattern/pid_shared ne sont trouvés que sous reaper
+        // init : sinon ils restent vivants (faux négatif voulu) et
+        // sont tués manuellement au nettoyage.
         for _ in 0..150 {
             if !pid_alive(pid_marked)
-                && !pid_alive(pid_pattern)
-                && !pid_alive(pid_shared)
+                && !(init_reaper && pid_alive(pid_pattern))
+                && !(init_reaper && pid_alive(pid_shared))
                 && !pid_alive(pid_wrapper)
                 && !pid_alive(pid_cli_acp)
                 && !pid_alive(pid_shim)
@@ -1121,8 +1144,13 @@ mod tests {
             std::thread::sleep(std::time::Duration::from_millis(20));
         }
         assert!(!pid_alive(pid_marked));
-        assert!(!pid_alive(pid_pattern));
-        assert!(!pid_alive(pid_shared));
+        if init_reaper {
+            assert!(!pid_alive(pid_pattern));
+            assert!(!pid_alive(pid_shared));
+        } else {
+            assert!(pid_alive(pid_pattern));
+            assert!(pid_alive(pid_shared));
+        }
         assert!(!pid_alive(pid_wrapper));
         assert!(!pid_alive(pid_cli_acp));
         assert!(!pid_alive(pid_shim));
@@ -1140,6 +1168,10 @@ mod tests {
         assert!(pid_alive(child_pattern_alive.id()));
 
         unsafe {
+            // Orphelins legacy non tués par le scan (reaper non-init)
+            // : nettoyage manuel — ESRCH inoffensif s'ils sont morts.
+            libc::kill(pid_pattern as i32, libc::SIGKILL);
+            libc::kill(pid_shared as i32, libc::SIGKILL);
             libc::kill(pid_plain as i32, libc::SIGKILL);
             libc::kill(pid_proj as i32, libc::SIGKILL);
             libc::kill(pid_arg as i32, libc::SIGKILL);
@@ -1247,42 +1279,49 @@ mod tests {
         };
         let pid_pattern = read_pid(&pf_pat);
         let pid_marked = read_pid(&pf_mk);
-        // Attendre l'adoption par le subreaper (ppid == sub_pid).
-        let adopted = |pid: u32| -> bool {
-            for _ in 0..150 {
-                if let Ok(stat) = std::fs::read_to_string(format!("/proc/{pid}/stat")) {
-                    if let Some(rp) = stat.rfind(')') {
-                        let f: Vec<&str> = stat[rp + 1..].split_whitespace().collect();
-                        if f.get(1).and_then(|s| s.parse::<u32>().ok()) == Some(sub_pid) {
-                            return true;
-                        }
-                    }
-                }
-                std::thread::sleep(std::time::Duration::from_millis(20));
-            }
-            false
+        // Le parent adoptif réel n'est pas nécessairement le subreaper
+        // python : si son prctl n'a pas pris (ou si l'environnement a
+        // son propre subreaper ancêtre, ex. Runner.Worker des CI), les
+        // orphelins rejoignent ce dernier — la condition « soft
+        // orphan » (parent vivant dans la chaîne du démon) est
+        // remplie dans les deux cas. On attend donc n'importe quel
+        // reparentement vers un parent vivant de la chaîne (ou
+        // init).
+        let mut anc = ancestor_pids(std::process::id());
+        anc.insert(sub_pid);
+        wait_orphan(pid_pattern, &anc);
+        wait_orphan(pid_marked, &anc);
+        // Reparent à init ou parent disparu : le non marqué serait
+        // orphelin « dur » et légitimement vu — la prémisse
+        // « parent adoptif vivant » du test n'existe pas ici, on
+        // sort proprement.
+        let soft_orphan = |pid: u32| match proc_ppid(pid) {
+            Some(ppid) => ppid > 1 && pid_alive(ppid),
+            None => false,
         };
-        assert!(
-            adopted(pid_pattern),
-            "pattern orphan never adopted by subreaper"
-        );
-        assert!(
-            adopted(pid_marked),
-            "marked orphan never adopted by subreaper"
-        );
+        if !soft_orphan(pid_pattern) || !soft_orphan(pid_marked) {
+            eprintln!("orphans reparented to init — ancestor-adoption not testable");
+            unsafe {
+                libc::kill(pid_pattern as i32, libc::SIGKILL);
+                libc::kill(pid_marked as i32, libc::SIGKILL);
+                libc::kill(sub_pid as i32, libc::SIGKILL);
+            }
+            let _ = sub.wait();
+            let _ = std::fs::remove_dir_all(&dir);
+            return;
+        }
 
         let patterns = ProfilePatterns::from_commands(
             [vec!["codex-acp-sub546".to_string()]]
                 .iter()
                 .map(Vec::as_slice),
         );
-        // Avec les ancêtres injectés : le pattern NON marqué n'est
-        // PAS vu — un service sibling sous le subreaper est
-        // indistinguable d'un orphelin legacy (faux négatif
-        // assumé). Le marqué l'est via adoption + pattern_hit
-        // (preuve d'appartenance à l'arbre adaptateur).
-        let found =
-            find_orphan_agents_inner(&patterns, std::process::id(), &HashSet::from([sub_pid]));
+        // Avec les ancêtres : le pattern NON marqué n'est PAS vu —
+        // un service sibling sous le subreaper est indistinguable
+        // d'un orphelin legacy (faux négatif assumé). Le marqué
+        // l'est via adoption + pattern_hit (preuve d'appartenance à
+        // l'arbre adaptateur).
+        let found = find_orphan_agents_inner(&patterns, std::process::id(), &anc);
         let pids: HashSet<u32> = found.iter().map(|o| o.pid).collect();
         assert!(
             !pids.contains(&pid_pattern),
