@@ -983,17 +983,31 @@ export class ChatView {
     }
   }
 
-  /** Resynchronise l'état affiché de la session ouverte avec la liste
-   *  fraîche de list_sessions (#545) : les events live manqués —
-   *  reconnexion websocket, vue ancrée en recherche, trou de fenêtre
-   *  subscribe — ne doivent jamais laisser un état transitoire
-   *  (« Error — dead ») figé alors que le démon a repris entre-temps.
-   *  Seuls meta.state/state_since/last_error/alive sont repris : le
-   *  journal n'est PAS retouché — la protection anti-rejeu des events
-   *  (live-only dans event-renderers) reste intacte. */
+  /** Sonde session_info en vol — dédupliquée : tant qu'elle n'est pas
+   *  rentrée, un nouveau poll ne relance pas de requête (la réponse
+   *  applique déjà la vérité la plus fraîche connue). */
+  private resyncProbe: Promise<void> | null = null;
+
+  /** Resynchronise l'état affiché de la session ouverte (#545) : les
+   *  events live manqués — reconnexion websocket, vue ancrée en
+   *  recherche, trou de fenêtre subscribe — ne doivent jamais laisser
+   *  un état transitoire (« Error — dead ») figé alors que le démon a
+   *  repris entre-temps.
+   *
+   *  La liste ne fait que DÉTECTER la divergence (state, last_error
+   *  quand la clé est présente, alive quand le démon l'expose) : son
+   *  snapshot peut être plus vieux qu'un event live, et deux des trois
+   *  signaux ne se copient pas tels quels — `alive` est une vérité
+   *  runtime (ni state ni last_error ne suffisent à le redéduire : un
+   *  état "error" sans last_error peut avoir un process mort) et
+   *  `last_error` mute à état constant (hold_error réarme sans
+   *  transition). La valeur appliquée vient donc d'un session_info
+   *  frais — jamais de la liste, jamais déduite. Le journal n'est PAS
+   *  retouché : la protection anti-rejeu des events (live-only dans
+   *  event-renderers) reste intacte. */
   reconcileOpen(list: SessionMeta[]) {
     const cur = app.current;
-    if (!cur) return;
+    if (!cur || this.resyncProbe) return;
     const s = list.find(
       (x) =>
         x.id === cur.id &&
@@ -1002,21 +1016,6 @@ export class ChatView {
     // Entrée offline = cache local d'une conn down : son état peut être
     // plus vieux que le live — ne jamais réconcilier dessus.
     if (!s || s.offline) return;
-    // alive ≈ session_info.alive (is_alive : process + backend non
-    // mort) : « error » avec last_error.kind="dead" = backend agent
-    // mort (#518) — le process peut être zombie, rien ne peut plus
-    // être livré → Reprendre doit rester proposé.
-    const deriveAlive = (
-      state: string,
-      le: SessionMeta["last_error"],
-      off?: boolean,
-    ) =>
-      !off &&
-      state !== "dead" &&
-      state !== "interrupted" &&
-      state !== "asleep" &&
-      state !== "wait-asleep" &&
-      !(state === "error" && le?.kind === "dead");
     const errEq = (
       a: SessionMeta["last_error"],
       b: SessionMeta["last_error"],
@@ -1028,41 +1027,43 @@ export class ChatView {
       (a?.retry_at ?? null) === (b?.retry_at ?? null);
     // Une entrée de liste dégradée (minimal_session_json, page
     // surchargée) ne porte PAS la clé last_error quand elle existe —
-    // absent ≠ null : ne ni comparer ni écraser dessus, sinon un
-    // last_error encore vrai serait perdu (revue #608).
+    // absent ≠ null : ne pas comparer dessus (revue #608).
     const sErrKnown = Object.hasOwn(s, "last_error");
-    if (
-      s.state === cur.state &&
-      (!sErrKnown || errEq(s.last_error, cur.last_error))
-    ) {
-      // State/erreur inchangés ne veut pas dire alive correct : un
-      // status_changed live vers error a pu le repasser à true alors
-      // que last_error.kind="dead" était déjà là — recaler quand même.
-      const a = deriveAlive(cur.state, cur.last_error, cur.offline);
-      if (app.alive !== a) {
-        app.alive = a;
+    const diverged =
+      s.state !== cur.state ||
+      (sErrKnown && !errEq(s.last_error, cur.last_error)) ||
+      // alive absent = vieux démon : pas de signal, pas de divergence.
+      (typeof s.alive === "boolean" && s.alive !== app.alive);
+    if (!diverged) return;
+    const sid = cur.id;
+    const sconn = cur.conn;
+    this.resyncProbe = callBg<{ meta: SessionMeta; alive: boolean }>(
+      "session_info",
+      { session: sid, conn: sconn },
+    )
+      .then((info) => {
+        const c = app.current;
+        // L'utilisateur a pu ouvrir une autre session pendant la sonde —
+        // n'appliquer que si la session sondée est toujours affichée.
+        if (!c || c.id !== sid || (c.conn ?? "") !== (sconn ?? "")) return;
+        // Champs lifecycle seulement : les autres (rate_limit,
+        // consumption, catalogues…) restent ceux des events live —
+        // les re-sonder ici écraserait des updates plus fraîches.
+        c.state = info.meta.state;
+        c.state_since = info.meta.state_since;
+        c.last_error = info.meta.last_error
+          ? { ...info.meta.last_error }
+          : undefined;
+        app.alive = info.alive;
         this.updateHeader();
-      }
-      return;
-    }
-    // La liste peut être plus vieille qu'un event live tout juste
-    // arrivé : state_since arbitre quand les deux horloges sont
-    // connues. Le live le dérive du ts ISO milliseconde du journal,
-    // la liste porte l'epoch SECONDE du démon — comparer au floor
-    // (granularité démon) : deux transitions dans la même seconde
-    // restent « égales » et la liste gagne. Sinon une transition
-    // manquée à t=100.8 verrait sa liste (state_since=100) classée
-    // périmée contre un live de t=100.1 — figé à jamais. Un état
-    // régressé par un poll réellement plus vieux se corrige au
-    // prochain event/poll.
-    const curSince = cur.state_since;
-    const listSince = s.state_since;
-    if (curSince != null && listSince != null && listSince < Math.floor(curSince)) return;
-    cur.state = s.state;
-    cur.state_since = s.state_since;
-    if (sErrKnown) cur.last_error = s.last_error ? { ...s.last_error } : undefined;
-    app.alive = deriveAlive(cur.state, cur.last_error, cur.offline);
-    this.updateHeader();
+      })
+      .catch(() => {
+        // Best-effort : un échec ne doit pas spammer — le prochain
+        // poll réarmera la sonde si la divergence persiste.
+      })
+      .finally(() => {
+        this.resyncProbe = null;
+      });
   }
 
   /** Tooltip du sélecteur auto-compact : état effectif, portée

@@ -98,6 +98,12 @@ export interface SessionMeta {
    *  sidebar s'en sert pour composer l'état affiché (ex. compacting
    *  + file) — la gemme seule ne peut pas porter les deux signaux. */
   queue_len?: number;
+  /** Vivant runtime de la session (process présent ET backend non
+   *  mort — is_alive côté démon), joint à list_sessions (#545) : ni
+   *  state ni last_error ne suffisent à le redéduire. Absent sur les
+   *  vieux démons ; dans session_info il reste au niveau racine de la
+   *  réponse, pas dans meta. */
+  alive?: boolean;
 }
 
 /** Registre PR ↔ session du démon (prs.json) — badge sidebar. */

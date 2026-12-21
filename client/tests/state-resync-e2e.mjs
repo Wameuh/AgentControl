@@ -1,11 +1,10 @@
 // Repro #545 — « vue session figée sur Error — dead après reprise auto ».
 // La session ouverte affiche error (last_error dead) ; les events de
 // reprise (status_changed idle→working) ne sont JAMAIS poussés — trou
-// de live (reconnexion, vue ancrée). La liste list_sessions repollée
-// par le watchdog porte l'état frais : la vue doit se resynchroniser
-// (badge + bandeau lifecycle) sans qu'aucun event ne soit rejoué.
-// Garde-fou vérifié dans l'autre sens : un event live PLUS RÉCENT que
-// la liste (state_since) ne doit pas être écrasé par un poll périmé.
+// de live (reconnexion, vue ancrée). Le poll list_sessions (~300 ms)
+// détecte la divergence state/last_error/alive → une sonde
+// session_info (vérité fraîche) resynchronise la vue — jamais la
+// liste elle-même, dont le snapshot peut être périmé.
 // Usage : npm run build && node tests/state-resync-e2e.mjs
 import puppeteer from "puppeteer-core";
 import { startVitePreview } from "./lib/vite-preview.mjs";
@@ -19,6 +18,10 @@ const MOCK = `(function () {
   window.__acWdMs = 300;
   window.__STATE = "error";
   window.__STATE_SINCE = 100;
+  window.__ALIVE = true;
+  // __LIST_STATE simule un poll list_sessions PÉRIMÉ (snapshot pris
+  // avant un event live) : la liste ment, session_info dit vrai.
+  window.__LIST_STATE = undefined;
   window.__LAST_ERROR = { message: "backend died", kind: "dead",
     at: "2026-12-21T08:36:29Z", count: 1, retry_at: null };
   window.__EVENTS = [
@@ -41,6 +44,8 @@ const MOCK = `(function () {
   // comme « pas d'erreur ».
   const listMeta = () => {
     const m = meta();
+    if (window.__LIST_STATE !== undefined) m.state = window.__LIST_STATE;
+    m.alive = window.__ALIVE;
     if (window.__DEGRADE) delete m.last_error;
     return m;
   };
@@ -49,7 +54,7 @@ const MOCK = `(function () {
       case "list_sessions": return [listMeta()];
       case "list_agents": return [{ id: "devin", name: "Devin" }];
       case "session_info":
-        return { meta: meta(), pending: [], alive: true,
+        return { meta: meta(), pending: [], alive: window.__ALIVE,
           last_seq: window.__EVENTS.length };
       case "events": {
         let out = window.__EVENTS;
@@ -165,27 +170,27 @@ bd = await badge();
 check("t1 badge resynchronisé (working)", bd && /st-working/.test(bd.cls), JSON.stringify(bd));
 check("t1 bandeau lifecycle masqué", await lifeHidden());
 
-// t2 — garde anti-rejeu inversée : un event LIVE plus récent que la
-// liste (son ts → state_since epoch ≫ list 200) ne doit PAS être
-// écrasé par le poll périmé — la session passe idle en live, la
-// liste dit encore working/200 : le badge doit rester idle.
-// ts avec millisecondes : le live garde un state_since fractionnaire.
+// t2 — event LIVE idle reçu pendant qu'un poll list_sessions est
+// PÉRIMÉ (snapshot working d'avant le live) : la divergence déclenche
+// la sonde session_info — qui renvoie la vérité idle — jamais la
+// liste. Le badge ne doit ni passer par working ni rester figé.
+await ev(() => {
+  window.__STATE = "idle";
+  window.__STATE_SINCE = Math.floor(Date.parse("2026-12-21T08:36:40.500Z") / 1000);
+  window.__LAST_ERROR = null;
+  window.__LIST_STATE = "working"; // snapshot périmé
+});
 await emitStatus("idle", "2026-12-21T08:36:40.500Z");
+await sleep(1200); // ≥ 2 ticks watchdog (300 ms) → refresh → sonde
+bd = await badge();
+check("t2 live idle conservé (sonde, pas la liste)", bd && /st-idle/.test(bd.cls), JSON.stringify(bd));
+await ev(() => { window.__LIST_STATE = undefined; });
 await sleep(300);
-bd = await badge();
-check("t2 badge idle après live", bd && /st-idle/.test(bd.cls), JSON.stringify(bd));
-// La liste n'a pas encore rattrapé (working/200) : deux ticks de
-// reconcile ne doivent pas régresser l'état live plus récent.
-await sleep(1200);
-bd = await badge();
-check("t2 pas de régression par poll périmé", bd && /st-idle/.test(bd.cls), JSON.stringify(bd));
 
-// t2b — deux transitions dans la MÊME seconde (#545 revue) : le live
-// idle est à t=…40.500 (state_since fractionnaire), la transition
-// suivante (working, manquée côté client) est à …40.800 → la liste
-// porte state_since=…40 (epoch SECONDE). Le garde doit comparer à la
-// granularité démon (floor) : égalité → la liste gagne, sinon cet
-// état resterait figé à jamais.
+// t2b — deux transitions dans la MÊME seconde (#545 revue) : sans
+// horloge comparable fiable (state_since de la liste en epoch SECONDE
+// vs live en ms), c'est la sonde session_info qui tranche — la liste
+// dit working, la vérité est working → resynchronisation.
 await ev(() => {
   window.__STATE = "working";
   window.__STATE_SINCE = Math.floor(Date.parse("2026-12-21T08:36:40.500Z") / 1000);
@@ -195,8 +200,7 @@ await sleep(1200);
 bd = await badge();
 check("t2b transition même seconde resynchronisée", bd && /st-working/.test(bd.cls), JSON.stringify(bd));
 
-// t3 — la liste rattrape (idle/epoch entier supérieur) : état
-// cohérent, rien à faire.
+// t3 — retour idle cohérent partout : rien à corriger.
 await ev(() => {
   window.__STATE = "idle";
   window.__STATE_SINCE = Math.floor(Date.parse("2026-12-21T08:36:40.500Z") / 1000) + 1;
@@ -206,16 +210,17 @@ await sleep(900);
 bd = await badge();
 check("t3 badge idle stable", bd && /st-idle/.test(bd.cls), JSON.stringify(bd));
 
-// t4 — error + last_error.kind="dead" (backend agent mort, #518) :
-// la réconciliation doit rendre app.alive=false → le bouton
-// « Reprendre » (#btn-resume) réapparaît (il est masqué quand
-// app.alive). Sans ça la feuille Session proposerait « Mettre en
-// veille » sur un backend mort.
+// t4 — error + last_error.kind="dead" (backend agent mort, #518) +
+// alive=false côté démon : la sonde applique la vérité runtime →
+// app.alive=false → le bouton « Reprendre » (#btn-resume) réapparaît
+// (il est masqué quand app.alive). Sans ça la feuille Session
+// proposerait « Mettre en veille » sur un backend mort.
 await ev(() => {
   window.__STATE = "error";
   window.__STATE_SINCE = Math.floor(Date.parse("2026-12-21T08:36:40.500Z") / 1000) + 2;
   window.__LAST_ERROR = { message: "backend died", kind: "dead",
     at: "2026-12-21T08:36:41Z", count: 1, retry_at: null };
+  window.__ALIVE = false;
 });
 await sleep(1200);
 bd = await badge();
@@ -250,6 +255,35 @@ const resumeVisible3 = await ev(() => {
 });
 check("t5 Reprendre toujours visible", resumeVisible3 === true);
 await ev(() => { window.__DEGRADE = false; });
+
+// t6 — état idle récupéré mais process encore mort (alive=false, plus
+// de last_error) : ni state ni last_error ne suffisent à déduire
+// alive — la sonde applique la vérité runtime, Reprendre reste
+// proposé (cas « error sans last_error, process mort » de la revue).
+await ev(() => {
+  window.__STATE = "idle";
+  window.__STATE_SINCE = Math.floor(Date.parse("2026-12-21T08:36:40.500Z") / 1000) + 3;
+  window.__LAST_ERROR = null;
+});
+await sleep(1200);
+bd = await badge();
+check("t6 badge idle (process mort)", bd && /st-idle/.test(bd.cls), JSON.stringify(bd));
+const resumeVisible4 = await ev(() => {
+  const b = document.getElementById("btn-resume");
+  return b ? !b.hidden : null;
+});
+check("t6 Reprendre visible (alive=false appliqué)", resumeVisible4 === true);
+
+// t7 — divergence alive SEULE (state et last_error identiques des deux
+// côtés) : le signal alive de list_sessions doit suffire à déclencher
+// la sonde — le process revient, Reprendre se masque.
+await ev(() => { window.__ALIVE = true; });
+await sleep(1200);
+const resumeVisible5 = await ev(() => {
+  const b = document.getElementById("btn-resume");
+  return b ? !b.hidden : null;
+});
+check("t7 Reprendre masqué (alive=true via sonde)", resumeVisible5 === false);
 
 await b.close();
 server.kill();
