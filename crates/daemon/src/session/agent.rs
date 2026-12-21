@@ -215,6 +215,17 @@ impl Session {
                 hints,
             )
             .await;
+        // Shutdown armé PENDANT le spawn : la passe
+        // kill_all_session_trees a pu déjà passer sur cette session
+        // (son kill_for_respawn ne voit que le child du moment) — le
+        // process qui vient d'être déposé échapperait à
+        // process::exit. On solde nous-mêmes : killpg de l'arbre +
+        // invalidation de génération (idempotent avec la passe).
+        if self.shutdown.load(Ordering::SeqCst) {
+            self.spawning.store(false, Ordering::SeqCst);
+            self.kill_for_respawn().await;
+            return Err(anyhow::anyhow!("daemon shutting down"));
+        }
         // Config de création APPLIQUÉE sous le flag spawning : le drain
         // post-spawn (lancé juste après) et les envois extérieurs restent
         // en file tant que spawning est vrai — aucun tour ne peut partir
@@ -276,6 +287,11 @@ impl Session {
         // contexte déjà supplanté.
         let mut expect = self.spawn_gen.load(Ordering::SeqCst);
         for attempt in 0..2 {
+            // Shutdown armé entre deux tentatives : ne pas repartier
+            // un process que la passe de kill ne reprendra pas.
+            if self.shutdown.load(Ordering::SeqCst) {
+                return Err(anyhow::anyhow!("daemon shutting down"));
+            }
             // Une mise en sommeil pendant le spawn (ou pendant le backoff
             // d'un essai raté) arrête la boucle — pas de respawn : la
             // session appartient désormais à l'état "asleep". Ne vaut que

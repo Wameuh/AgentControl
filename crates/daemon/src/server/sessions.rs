@@ -246,7 +246,12 @@ impl Daemon {
             state_since: Some(proto::now_unix()),
         };
         let dir = Session::create_dir(&self.root, &meta)?;
-        let session = Session::open(dir, &self.compact, Arc::clone(&self.caps))?;
+        let session = Session::open_with(
+            dir,
+            &self.compact,
+            Arc::clone(&self.caps),
+            Arc::clone(&self.shutdown),
+        )?;
         let sid = meta.id.clone();
         self.watch_prs(&session);
         self.sessions
@@ -343,7 +348,12 @@ impl Daemon {
             state_since: Some(proto::now_unix()),
         };
         let dir = Session::create_dir(&self.root, &meta)?;
-        let session = Session::open(dir, &self.compact, Arc::clone(&self.caps))?;
+        let session = Session::open_with(
+            dir,
+            &self.compact,
+            Arc::clone(&self.caps),
+            Arc::clone(&self.shutdown),
+        )?;
         let sid = meta.id.clone();
         self.watch_prs(&session);
         self.sessions
@@ -454,7 +464,12 @@ impl Daemon {
             // le clone du meta garde spawned_by → elle comptera dans
             // le cap spawn_max_sessions (place réservée ci-dessus).
             let dir = Session::create_dir(&self.root, &meta2)?;
-            let session2 = Session::open(dir, &self.compact, Arc::clone(&self.caps))?;
+            let session2 = Session::open_with(
+                dir,
+                &self.compact,
+                Arc::clone(&self.caps),
+                Arc::clone(&self.shutdown),
+            )?;
             let sid2 = meta2.id.clone();
             self.watch_prs(&session2);
             self.sessions
@@ -1579,6 +1594,14 @@ impl Daemon {
         model: Option<String>,
         deliver: FreshDeliver,
     ) {
+        // Shutdown armé (kill_all_session_trees) : une session créée
+        // pendant la fenêtre d'exit ne doit pas déposer d'agent —
+        // la passe de kill ne la connaît pas et process::exit suivra
+        // (#546). Le flag partagé rend le check suffisant même si la
+        // session a été insérée après l'instantané.
+        if self.shutdown.load(std::sync::atomic::Ordering::SeqCst) {
+            return;
+        }
         // Le spawn est logiquement "en vol" dès la réponse rendue : un
         // envoi tombé avant le démarrage effectif de spawn_agent
         // s'enfile au lieu de bailer "agent not running".

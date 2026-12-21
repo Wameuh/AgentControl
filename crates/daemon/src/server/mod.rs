@@ -580,6 +580,12 @@ pub struct Daemon {
     /// list_agents est appelé souvent, on ne veut pas empiler les
     /// sondes `auth status` des agents.
     pub auth_refresh_running: std::sync::atomic::AtomicBool,
+    /// Barrière de shutdown (#546) : posé par `kill_all_session_trees`
+    /// AVANT la passe de kill (update/restart/rollback/arrêt). Le
+    /// même `Arc` est partagé avec chaque `Session` (open_with) —
+    /// sessions existantes ET créées pendant la fenêtre d'exit
+    /// refusent tout spawn via `Session::shutdown`.
+    pub shutdown: Arc<std::sync::atomic::AtomicBool>,
 }
 
 impl Daemon {
@@ -713,6 +719,7 @@ impl Daemon {
             auth_flows: std::sync::Mutex::new(HashMap::new()),
             auth_status_cache: std::sync::Mutex::new(HashMap::new()),
             auth_refresh_running: std::sync::atomic::AtomicBool::new(false),
+            shutdown: Arc::new(std::sync::atomic::AtomicBool::new(false)),
         });
         d.pr_verify.spawn_worker();
         let mut resumable = Vec::new();
@@ -744,10 +751,13 @@ impl Daemon {
                 let sem = Arc::clone(&sem);
                 let compact = d.compact.clone();
                 let caps = Arc::clone(&d.caps);
+                let shutdown = Arc::clone(&d.shutdown);
                 set.spawn(async move {
                     let _permit = sem.acquire_owned().await.expect("semaphore never closed");
-                    let r = tokio::task::spawn_blocking(move || Session::open(dir, &compact, caps))
-                        .await;
+                    let r = tokio::task::spawn_blocking(move || {
+                        Session::open_with(dir, &compact, caps, shutdown)
+                    })
+                    .await;
                     (dir_err, r)
                 });
             }
@@ -805,17 +815,17 @@ impl Daemon {
     /// vol avorte au lieu de déposer un process que plus rien ne
     /// tuerait.
     pub async fn kill_all_session_trees(self: &Arc<Self>) {
+        // Barrière de shutdown AVANT l'instantané et la passe de
+        // kill : une session reste respawnable après kill_for_respawn
+        // (génération invalidée mais slots libérés), et une session
+        // créée pendant la fenêtre d'exit échapperait à l'instantané
+        // — watchdog, RPC ou orchestrateur pourraient re-spawner un
+        // arbre hors de toute passe de kill avant process::exit. Le
+        // flag est PARTAGÉ avec chaque session (open_with) : posé ici
+        // une fois, il couvre les sessions connues comme les futures.
+        self.shutdown
+            .store(true, std::sync::atomic::Ordering::SeqCst);
         let sessions: Vec<_> = self.sessions.read().await.values().cloned().collect();
-        // Barrière de shutdown AVANT la passe de kill : une session
-        // reste respawnable après kill_for_respawn (génération
-        // invalidée mais slots libérés) — watchdog ou RPC pendant la
-        // fenêtre d'exit (deferred_exit → process::exit) pourrait
-        // re-spawner un arbre hors de toute passe de kill. Le flag
-        // est posé sur chaque session avant le premier kill : tout
-        // spawn_agent ultérieur avorte sous le spawn_lock.
-        for s in &sessions {
-            s.shutdown.store(true, std::sync::atomic::Ordering::SeqCst);
-        }
         let mut set = tokio::task::JoinSet::new();
         for s in sessions {
             set.spawn(async move {

@@ -225,7 +225,7 @@ pub struct Session {
     /// échapperait à la passe de kill et fuirait à
     /// `process::exit` (#546). Les spawns déjà en vol sont de toute
     /// façon avortés par l'invalidation de génération du kill.
-    pub(crate) shutdown: std::sync::atomic::AtomicBool,
+    pub(crate) shutdown: Arc<std::sync::atomic::AtomicBool>,
     /// Backend de l'agent rapporté MORT alors que l'adaptateur, lui,
     /// reste vivant (claude CLI mort sous acp-claude — le « zombie »
     /// de #518) : notification `agent_process_exited` ou échec RPC
@@ -680,10 +680,31 @@ impl Session {
     /// `src` = seuils compact du démon (global + overrides par profil
     /// agent) — résolus contre `meta.agent` puis l'override sidecar.
     /// `caps` = cache démon des capacités par profil (agent_caps.json).
+    /// Usage prod : `open_with` (drapeau de shutdown partagé).
+    #[cfg(test)]
     pub fn open(
         dir: PathBuf,
         compact_src: &CompactSrc,
         caps: Arc<CapsRegistry>,
+    ) -> Result<Arc<Self>> {
+        Self::open_with(
+            dir,
+            compact_src,
+            caps,
+            Arc::new(std::sync::atomic::AtomicBool::new(false)),
+        )
+    }
+
+    /// `open` avec le drapeau de shutdown PARTAGÉ avec le démon :
+    /// posé par `kill_all_session_trees` (update/restart/rollback/
+    /// arrêt), il interdit tout spawn ultérieur — une session créée
+    /// pendant la fenêtre d'exit hérite du flag et ne peut pas
+    /// déposer d'arbre hors de la passe de kill (#546).
+    pub fn open_with(
+        dir: PathBuf,
+        compact_src: &CompactSrc,
+        caps: Arc<CapsRegistry>,
+        shutdown: Arc<std::sync::atomic::AtomicBool>,
     ) -> Result<Arc<Self>> {
         let mut meta: SessionMeta = serde_json::from_str(
             &std::fs::read_to_string(dir.join("meta.json")).context("meta.json unreadable")?,
@@ -763,7 +784,7 @@ impl Session {
             rename_supported: std::sync::atomic::AtomicBool::new(true),
             config_option_supported: std::sync::atomic::AtomicBool::new(true),
             expected_exit: std::sync::atomic::AtomicBool::new(false),
-            shutdown: std::sync::atomic::AtomicBool::new(false),
+            shutdown,
             agent_dead: std::sync::atomic::AtomicBool::new(false),
             dead_respawn_req: std::sync::atomic::AtomicBool::new(false),
             dead_respawn_fails: AtomicU64::new(0),

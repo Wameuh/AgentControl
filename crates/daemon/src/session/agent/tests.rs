@@ -4439,3 +4439,63 @@ async fn agent_exit_is_handled_once() {
     assert_eq!(le.count, 1, "on_agent_exit a compté la mort deux fois");
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+/// #546 : shutdown armé PENDANT un spawn en vol — la course exacte
+/// de kill_all_session_trees (flag posé, puis kill_for_respawn sur
+/// l'instantané) contre un spawn_agent qui dépose son process après
+/// le passage de la session. Le process déposé doit être tué par le
+/// rattrapage final de spawn_agent, pas fuir à process::exit.
+#[cfg(unix)]
+#[tokio::test]
+async fn shutdown_during_spawn_kills_deposited_tree() {
+    let Some(py) = python() else {
+        eprintln!("python missing — test skipped");
+        return;
+    };
+    let (s, dir) = tmp_session("shutspawn", "native-shut");
+    // session/new dort 1,2 s côté fake agent : la fenêtre entre le
+    // dépôt du child et la fin du handshake est large.
+    let agent = fake_agent_slow_config(&dir);
+    let cmd = vec![py, agent.display().to_string()];
+    let s2 = Arc::clone(&s);
+    let cmd2 = cmd.clone();
+    let spawn = tokio::spawn(async move {
+        s2.spawn_agent(
+            &cmd2,
+            &Default::default(),
+            None,
+            true,
+            json!([]),
+            None,
+            SpawnHints::default(),
+        )
+        .await
+    });
+    // Le child est déposé en slot dès le spawn du process, avant la
+    // fin du handshake : attendre qu'il existe puis armer shutdown —
+    // le check d'entrée est déjà passé, seul le rattrapage final
+    // peut encore le voir.
+    let mut cpid = 0u32;
+    for _ in 0..400 {
+        cpid = s
+            .child
+            .lock()
+            .unwrap()
+            .as_ref()
+            .and_then(|(_, p)| *p)
+            .unwrap_or(0);
+        if cpid > 0 {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+    }
+    assert!(cpid > 0, "child never deposited");
+    s.shutdown.store(true, std::sync::atomic::Ordering::SeqCst);
+    let r = spawn.await.expect("spawn task");
+    assert!(r.is_err(), "spawn would have leaked a tree: {r:?}");
+    assert!(
+        pid_dead(cpid),
+        "deposited agent pid {cpid} survived shutdown"
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}

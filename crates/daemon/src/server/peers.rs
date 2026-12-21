@@ -243,7 +243,12 @@ impl Daemon {
             state_since: Some(proto::now_unix()),
         };
         let dir = Session::create_dir(&self.root, &meta)?;
-        let session2 = Session::open(dir, &self.compact, Arc::clone(&self.caps))?;
+        let session2 = Session::open_with(
+            dir,
+            &self.compact,
+            Arc::clone(&self.caps),
+            Arc::clone(&self.shutdown),
+        )?;
         let sid2 = meta.id.clone();
         self.watch_prs(&session2);
         self.sessions
