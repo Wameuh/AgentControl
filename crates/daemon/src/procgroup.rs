@@ -21,7 +21,6 @@
 //!    avec l'ancien démon) — un orphelin est par définition
 //!    inutilisable, la reprise passe par session/load.
 
-use std::collections::HashSet;
 use std::path::Path;
 
 /// Variable d'env marqueur posée sur chaque spawn d'agent (session ou
@@ -201,19 +200,62 @@ const INTERPRETERS: &[&str] = &[
     "make",
 ];
 
-/// Patterns d'appariement des orphelins pré-marqueur : file_name de
-/// chaque argv[0] candidat de chaque profil, hors basenames génériques.
-/// Ex. `codex-acp`, `devin`, `claude`, `cursor-agent`.
-pub fn command_patterns<'a>(argvs: impl Iterator<Item = &'a [String]>) -> HashSet<String> {
-    argvs
-        .filter_map(|argv| argv.first())
-        .filter_map(|a0| {
-            Path::new(a0)
+/// Patterns d'appariement des orphelins pré-marqueur, indexés par
+/// basename d'argv[0] : pour chaque commande de profil, le basename
+/// de argv[0] (hors basenames génériques) et ses discriminants —
+/// les arguments du mode agent (`acp`, `--experimental-acp`…).
+///
+/// Les discriminants sont exigés : `devin acp` matche, un `devin`
+/// lancé directement par l'utilisateur (TUI, autre sous-commande)
+/// n'est PAS un agent ACP et ne doit pas être tué. Les adaptateurs
+/// dont le binaire EST le mode ACP (`codex-acp`, `acp-claude` —
+/// argv sans discriminant) matchent sur le seul basename, leur nom
+/// étant déjà spécifique.
+pub struct ProfilePatterns {
+    /// basename → liste des ensembles de discriminants (un par
+    /// commande de profil avec ce basename). Ensemble vide = le
+    /// basename seul suffit.
+    by_name: std::collections::HashMap<String, Vec<Vec<String>>>,
+}
+
+impl ProfilePatterns {
+    pub fn from_commands<'a>(argvs: impl Iterator<Item = &'a [String]>) -> Self {
+        let mut by_name: std::collections::HashMap<String, Vec<Vec<String>>> =
+            std::collections::HashMap::new();
+        for argv in argvs {
+            let Some(a0) = argv.first() else { continue };
+            let Some(name) = Path::new(a0)
                 .file_name()
                 .map(|n| n.to_string_lossy().into_owned())
-        })
-        .filter(|n| n.len() >= 4 && !GENERIC_BASENAMES.iter().any(|g| g.eq_ignore_ascii_case(n)))
-        .collect()
+            else {
+                continue;
+            };
+            if name.len() < 4
+                || GENERIC_BASENAMES
+                    .iter()
+                    .any(|g| g.eq_ignore_ascii_case(&name))
+            {
+                continue;
+            }
+            let discriminants: Vec<String> = argv.iter().skip(1).cloned().collect();
+            let sets = by_name.entry(name).or_default();
+            if !sets.contains(&discriminants) {
+                sets.push(discriminants);
+            }
+        }
+        Self { by_name }
+    }
+
+    /// Vrai si `basename` est un argv[0] de profil ET que les
+    /// discriminants d'au moins une de ses commandes sont tous
+    /// présents dans `args` (argv[1..] du process candidat).
+    fn matches(&self, basename: &str, args: &[String]) -> bool {
+        let Some(sets) = self.by_name.get(basename) else {
+            return false;
+        };
+        sets.iter()
+            .any(|need| need.iter().all(|d| args.iter().any(|a| a == d)))
+    }
 }
 
 /// Vrai si `arg` est un chemin d'adaptateur crédible : il contient
@@ -228,21 +270,30 @@ pub fn command_patterns<'a>(argvs: impl Iterator<Item = &'a [String]>) -> HashSe
 /// server.js` (projet utilisateur hors node_modules). Un adaptateur
 /// installé hors npm (script bun/deno exotique) n'est pas couvert —
 /// le marqueur env prend le relais pour les spawns post-#546.
-fn is_adapter_path(arg: &str, patterns: &HashSet<String>) -> bool {
+///
+/// Retourne le composant de chemin qui matche un basename de profil
+/// (ex. `codex-acp` dans `…/node_modules/@agentclientprotocol/
+/// codex-acp/dist/index.js`) — l'appelant applique alors les
+/// discriminants de `ProfilePatterns::matches` sur le reste des args.
+fn adapter_path_basename<'a>(arg: &'a str, patterns: &ProfilePatterns) -> Option<&'a str> {
     if !arg.contains('/') {
-        return false;
+        return None;
     }
     let mut under_pkg_mgr = false;
-    let mut hit = false;
+    let mut hit = None;
     for c in arg.split('/') {
         if c == "node_modules" || c == ".bin" {
             under_pkg_mgr = true;
         }
-        if patterns.contains(c) {
-            hit = true;
+        if hit.is_none() && patterns.by_name.contains_key(c) {
+            hit = Some(c);
         }
     }
-    under_pkg_mgr && hit
+    if under_pkg_mgr {
+        hit
+    } else {
+        None
+    }
 }
 
 /// Un orphelin candidat au kill trouvé au boot.
@@ -272,11 +323,12 @@ pub struct OrphanProc {
 ///   père ce démon (ppid ≠ 1) et n'est jamais touché ;
 /// - agent : env `MARKER_ENV` présent (spawns post-#546 — tout le
 ///   sous-arbre la porte) OU la cmdline ressemble à une commande de
-///   profil : file_name de argv[0] dans `patterns`, ou — seulement
-///   quand argv[0] est un interpréteur connu — un argument qui est un
-///   chemin d'adaptateur crédible (`is_adapter_path` : composant
-///   `node_modules`/`.bin` + composant ∈ patterns — wrapper npm
-///   `node …/codex-acp/dist/index.js`).
+///   profil au sens de `ProfilePatterns` : basename d'argv[0] d'un
+///   profil AVEC ses discriminants de mode (`devin acp` oui, `devin`
+///   seul non), ou — seulement quand argv[0] est un interpréteur
+///   connu — un argument qui est un chemin d'adaptateur crédible
+///   (`adapter_path_basename` : composant `node_modules`/`.bin` +
+///   basename de profil), discriminants inclus.
 ///
 /// `kill_group` n'est vrai que pour un orphelin « marker » dont le
 /// pgid ne contient QUE des process marqués — un killpg ne peut alors
@@ -286,7 +338,7 @@ pub struct OrphanProc {
 /// `self_pid` est exclu (le démon lui-même a ppid 1 sous supervisord).
 /// Le kill est laissé à l'appelant (`kill_orphan`).
 #[cfg(unix)]
-pub fn find_orphan_agents(patterns: &HashSet<String>, self_pid: u32) -> Vec<OrphanProc> {
+pub fn find_orphan_agents(patterns: &ProfilePatterns, self_pid: u32) -> Vec<OrphanProc> {
     use sysinfo::{Pid, ProcessRefreshKind, ProcessesToUpdate, System, UpdateKind};
     let mut sys = System::new();
     sys.refresh_processes_specifics(
@@ -349,21 +401,31 @@ pub fn find_orphan_agents(patterns: &HashSet<String>, self_pid: u32) -> Vec<Orph
             continue;
         }
         let argv0 = s.args.first().and_then(|a| basename(a.as_str()));
+        // Args après argv[0] — base des discriminants (`acp`…) et des
+        // chemins d'adaptateur.
+        let rest = &s.args[1.min(s.args.len())..];
         let via = if s.marked {
             "marker"
         } else {
+            // argv[0] = commande de profil + discriminants du mode
+            // agent présents (un `devin` nu n'est pas un agent ACP).
             let argv0_hit = argv0
                 .as_ref()
-                .map(|n| patterns.contains(n))
+                .map(|n| patterns.matches(n, rest))
                 .unwrap_or(false);
-            // Wrapper interprété : seulement si argv[0] est un
-            // interpréteur connu ET qu'un argument est un chemin
-            // d'adaptateur crédible (is_adapter_path).
+            // Wrapper interprété : argv[0] interpréteur connu ET un
+            // argument = chemin d'adaptateur crédible
+            // (adapter_path_basename) dont les discriminants sont
+            // aussi satisfaits.
             let interp_hit = argv0
                 .as_ref()
                 .map(|n| INTERPRETERS.iter().any(|g| g.eq_ignore_ascii_case(n)))
                 .unwrap_or(false)
-                && s.args.iter().skip(1).any(|a| is_adapter_path(a, patterns));
+                && rest.iter().any(|a| {
+                    adapter_path_basename(a, patterns)
+                        .map(|b| patterns.matches(b, rest))
+                        .unwrap_or(false)
+                });
             if argv0_hit || interp_hit {
                 "pattern"
             } else {
@@ -385,30 +447,38 @@ pub fn find_orphan_agents(patterns: &HashSet<String>, self_pid: u32) -> Vec<Orph
 }
 
 #[cfg(not(unix))]
-pub fn find_orphan_agents(_patterns: &HashSet<String>, _self_pid: u32) -> Vec<OrphanProc> {
+pub fn find_orphan_agents(_patterns: &ProfilePatterns, _self_pid: u32) -> Vec<OrphanProc> {
     Vec::new()
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::collections::HashSet;
 
     #[test]
     fn patterns_skip_generic_basenames() {
         let argvs: Vec<Vec<String>> = vec![
-            vec!["codex-acp".into(), "acp".into()],
+            vec!["codex-acp".into()],
             vec!["node".into(), "adapter.js".into()],
             vec!["/opt/agents/devin".into(), "acp".into()],
             vec!["python3".into(), "fake.py".into()],
             vec!["sh".into(), "-c".into(), "x".into()],
         ];
-        let p = command_patterns(argvs.iter().map(Vec::as_slice));
-        assert!(p.contains("codex-acp"));
-        assert!(p.contains("devin"));
-        assert!(!p.contains("node"));
-        assert!(!p.contains("python3"));
-        assert!(!p.contains("sh"));
-        assert_eq!(p.len(), 2);
+        let p = ProfilePatterns::from_commands(argvs.iter().map(Vec::as_slice));
+        // Adaptateur sans discriminant : basename seul suffit.
+        assert!(p.matches("codex-acp", &[]));
+        assert!(p.matches("codex-acp", &["ignored".to_string()]));
+        // CLI généraliste : le discriminant « acp » est exigé.
+        assert!(p.matches("devin", &["acp".to_string()]));
+        assert!(p.matches("devin", &["chat".to_string(), "acp".to_string()]));
+        assert!(!p.matches("devin", &[]));
+        assert!(!p.matches("devin", &["chat".to_string()]));
+        // Génériques exclus, inconnus rejetés.
+        assert!(!p.matches("node", &[]));
+        assert!(!p.matches("python3", &[]));
+        assert!(!p.matches("sh", &[]));
+        assert!(!p.matches("other", &[]));
     }
 
     /// Spawn `sh -c '<cmd> &'` : le process visé est orphelin dès que
@@ -518,10 +588,10 @@ mod tests {
             &format!("python3 {}", fake_py.display()),
             true,
         );
-        // NÉGATIF 1 : `python3 /projet/devin/server.py` — argv[0]
-        // interpréteur + « devin » en composant de chemin mais HORS
+        // NÉGATIF 1 : `python3 /projet/codex-acp-orph546/server.py`
+        // — nom de pattern en composant de chemin mais HORS
         // node_modules → pas un adaptateur, doit survivre.
-        let proj = dir.join("projects/devin");
+        let proj = dir.join("projects/codex-acp-orph546");
         std::fs::create_dir_all(&proj).unwrap();
         let proj_py = proj.join("server.py");
         std::fs::write(&proj_py, "import time\ntime.sleep(300)\n").unwrap();
@@ -531,14 +601,36 @@ mod tests {
             &format!("python3 {}", proj_py.display()),
             true,
         );
-        // NÉGATIF 2 : `python3 server.py devin` — « devin » en
-        // argument positionnel (pas de chemin) → doit survivre.
+        // NÉGATIF 2 : `python3 server.py codex-acp-orph546` — nom de
+        // pattern en argument positionnel (pas de chemin) → survit.
         let plain_py = dir.join("server.py");
         std::fs::write(&plain_py, "import time\ntime.sleep(300)\n").unwrap();
         let pid_arg = spawn_orphan(
             &dir,
             "arg.pid",
-            &format!("python3 {} devin", plain_py.display()),
+            &format!("python3 {} codex-acp-orph546", plain_py.display()),
+            true,
+        );
+        // CLI généraliste POSITIF/NÉGATIF : argv[0] = « devin-orph547 »
+        // (exec -a), discriminant « acp » exigé par le profil
+        // ["devin-orph547","acp"]. Avec « acp » → agent, tué ; sans →
+        // simple CLI utilisateur orpheline, épargnée.
+        let cli_sh = dir.join("cli.sh");
+        std::fs::write(
+            &cli_sh,
+            "#!/bin/bash\nexec -a devin-orph547 python3 -c 'import time; time.sleep(300)' \"$@\"\n",
+        )
+        .unwrap();
+        let pid_cli_acp = spawn_orphan(
+            &dir,
+            "cli-acp.pid",
+            &format!("bash {} acp", cli_sh.display()),
+            true,
+        );
+        let pid_cli_plain = spawn_orphan(
+            &dir,
+            "cli-plain.pid",
+            &format!("bash {}", cli_sh.display()),
             true,
         );
         // Témoin non-orphelin : marqué mais fils direct du test (ppid
@@ -558,14 +650,18 @@ mod tests {
             pid_wrapper,
             pid_proj,
             pid_arg,
+            pid_cli_acp,
+            pid_cli_plain,
         ] {
             wait_orphan(pid);
         }
 
-        // « devin » est dans les patterns pour les cas interpréteur.
-        let patterns: HashSet<String> = ["codex-acp-orph546".to_string(), "devin".to_string()]
-            .into_iter()
-            .collect();
+        // Profils : adaptateur sans discriminant + CLI exigeant « acp ».
+        let argvs: Vec<Vec<String>> = vec![
+            vec!["codex-acp-orph546".to_string()],
+            vec!["devin-orph547".to_string(), "acp".to_string()],
+        ];
+        let patterns = ProfilePatterns::from_commands(argvs.iter().map(Vec::as_slice));
         let found = find_orphan_agents(&patterns, std::process::id());
         let pids: HashSet<u32> = found.iter().map(|o| o.pid).collect();
         assert!(
@@ -584,12 +680,20 @@ mod tests {
             pids.contains(&pid_wrapper),
             "node_modules wrapper orphan missed: {found:?}"
         );
+        assert!(
+            pids.contains(&pid_cli_acp),
+            "cli+acp orphan missed: {found:?}"
+        );
         assert!(!pids.contains(&pid_plain), "plain orphan wrongly matched");
         assert!(
             !pids.contains(&pid_proj),
             "project-dir orphan wrongly matched"
         );
         assert!(!pids.contains(&pid_arg), "bare-arg orphan wrongly matched");
+        assert!(
+            !pids.contains(&pid_cli_plain),
+            "cli without acp discriminant wrongly matched"
+        );
         assert!(
             !pids.contains(&child_alive.id()),
             "live child wrongly matched"
@@ -598,9 +702,15 @@ mod tests {
         // Ne tuer que les orphelins créés par CE test — le scan peut
         // légitimement remonter des orphelins préexistants sur la
         // machine, qui ne nous appartiennent pas.
-        let ours: HashSet<u32> = [pid_marked, pid_pattern, pid_shared, pid_wrapper]
-            .into_iter()
-            .collect();
+        let ours: HashSet<u32> = [
+            pid_marked,
+            pid_pattern,
+            pid_shared,
+            pid_wrapper,
+            pid_cli_acp,
+        ]
+        .into_iter()
+        .collect();
         for o in found.iter().filter(|o| ours.contains(&o.pid)) {
             kill_orphan(o);
         }
@@ -611,6 +721,7 @@ mod tests {
                 && !pid_alive(pid_pattern)
                 && !pid_alive(pid_shared)
                 && !pid_alive(pid_wrapper)
+                && !pid_alive(pid_cli_acp)
             {
                 break;
             }
@@ -620,15 +731,18 @@ mod tests {
         assert!(!pid_alive(pid_pattern));
         assert!(!pid_alive(pid_shared));
         assert!(!pid_alive(pid_wrapper));
+        assert!(!pid_alive(pid_cli_acp));
         assert!(pid_alive(pid_plain));
         assert!(pid_alive(pid_proj));
         assert!(pid_alive(pid_arg));
+        assert!(pid_alive(pid_cli_plain));
         assert!(pid_alive(child_alive.id()));
 
         unsafe {
             libc::kill(pid_plain as i32, libc::SIGKILL);
             libc::kill(pid_proj as i32, libc::SIGKILL);
             libc::kill(pid_arg as i32, libc::SIGKILL);
+            libc::kill(pid_cli_plain as i32, libc::SIGKILL);
             libc::kill(child_alive.id() as i32, libc::SIGKILL);
         }
         let _ = child_alive.wait();

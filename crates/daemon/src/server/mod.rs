@@ -812,7 +812,7 @@ impl Daemon {
     async fn reconcile_orphan_agents(self: &Arc<Self>) {
         let patterns = {
             let agents = self.agents.read().await;
-            crate::procgroup::command_patterns(
+            crate::procgroup::ProfilePatterns::from_commands(
                 agents
                     .values()
                     .flat_map(|p| p.commands.iter().map(Vec::as_slice)),
