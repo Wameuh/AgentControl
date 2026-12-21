@@ -246,7 +246,12 @@ impl Daemon {
             state_since: Some(proto::now_unix()),
         };
         let dir = Session::create_dir(&self.root, &meta)?;
-        let session = Session::open(dir, &self.compact, Arc::clone(&self.caps))?;
+        let session = Session::open_with(
+            dir,
+            &self.compact,
+            Arc::clone(&self.caps),
+            Arc::clone(&self.shutdown),
+        )?;
         let sid = meta.id.clone();
         self.watch_prs(&session);
         self.sessions
@@ -343,7 +348,12 @@ impl Daemon {
             state_since: Some(proto::now_unix()),
         };
         let dir = Session::create_dir(&self.root, &meta)?;
-        let session = Session::open(dir, &self.compact, Arc::clone(&self.caps))?;
+        let session = Session::open_with(
+            dir,
+            &self.compact,
+            Arc::clone(&self.caps),
+            Arc::clone(&self.shutdown),
+        )?;
         let sid = meta.id.clone();
         self.watch_prs(&session);
         self.sessions
@@ -454,7 +464,12 @@ impl Daemon {
             // le clone du meta garde spawned_by → elle comptera dans
             // le cap spawn_max_sessions (place réservée ci-dessus).
             let dir = Session::create_dir(&self.root, &meta2)?;
-            let session2 = Session::open(dir, &self.compact, Arc::clone(&self.caps))?;
+            let session2 = Session::open_with(
+                dir,
+                &self.compact,
+                Arc::clone(&self.caps),
+                Arc::clone(&self.shutdown),
+            )?;
             let sid2 = meta2.id.clone();
             self.watch_prs(&session2);
             self.sessions
@@ -1001,6 +1016,13 @@ impl Daemon {
     /// demande dans tous les cas.
     pub(super) async fn watchdog_respawn(self: &Arc<Self>, s: &Arc<Session>, why: RespawnWhy) {
         let sid = s.meta_snapshot().id;
+        // Shutdown armé : la session a été (ou va être) tuée par la
+        // passe de exit — un respawn ici fuirait à process::exit.
+        // spawn_agent le refuserait de toute façon ; on sort avant
+        // l'admission pour ne pas consommer DEAD_RESPAWN_MAX.
+        if s.shutdown.load(std::sync::atomic::Ordering::SeqCst) {
+            return;
+        }
         // Override catalogue en vol : un spawn ACP concurrent
         // violerait le side-channel — le prochain tick ne redemande
         // pas (flag consommé), l'alerte stuck reste le signal.
@@ -1572,6 +1594,14 @@ impl Daemon {
         model: Option<String>,
         deliver: FreshDeliver,
     ) {
+        // Shutdown armé (kill_all_session_trees) : une session créée
+        // pendant la fenêtre d'exit ne doit pas déposer d'agent —
+        // la passe de kill ne la connaît pas et process::exit suivra
+        // (#546). Le flag partagé rend le check suffisant même si la
+        // session a été insérée après l'instantané.
+        if self.shutdown.load(std::sync::atomic::Ordering::SeqCst) {
+            return;
+        }
         // Le spawn est logiquement "en vol" dès la réponse rendue : un
         // envoi tombé avant le démarrage effectif de spawn_agent
         // s'enfile au lieu de bailer "agent not running".
@@ -3256,15 +3286,24 @@ fn run_override_cmd(cmdline: &str, cwd: &str) -> Result<()> {
         !cmdline.trim().is_empty(),
         "model_override_cmd empty after substitution"
     );
-    let mut child = Command::new("/bin/sh")
+    let mut command = Command::new("/bin/sh");
+    command
         .arg("-c")
         .arg(cmdline)
         .current_dir(cwd)
         .stdin(Stdio::null())
         .stdout(Stdio::null())
-        .stderr(Stdio::piped())
-        .spawn()
-        .with_context(|| "spawn override sh -c")?;
+        .stderr(Stdio::piped());
+    // Groupe dédié : le timeout ne doit pas laisser les enfants de la
+    // commande orphelins (même classe de fuite que les adaptateurs).
+    crate::procgroup::isolate_std(&mut command);
+    // Marqueur comme les autres spawns d'agents : un orphelin de
+    // cette commande dans le groupe isolé est reconnu au boot si sa
+    // cmdline (ou celle de son leader de groupe) matche un profil —
+    // le marqueur seul ne suffit pas (env héritée, #546).
+    let (mk, mv) = crate::procgroup::marker();
+    command.env(mk, mv);
+    let mut child = command.spawn().with_context(|| "spawn override sh -c")?;
     let mut err = child.stderr.take();
     let err_reader = std::thread::spawn(move || {
         let mut b = Vec::new();
@@ -3281,13 +3320,16 @@ fn run_override_cmd(cmdline: &str, cwd: &str) -> Result<()> {
                 std::thread::sleep(std::time::Duration::from_millis(50));
             }
             _ => {
-                let _ = child.kill();
-                let _ = child.wait();
+                crate::procgroup::kill_tree_std(&mut child);
                 let _ = err_reader.join();
                 anyhow::bail!("model_override_cmd timeout 60s");
             }
         }
     };
+    // Leader sorti mais des descendants peuvent tenir stderr
+    // (err_reader.join() pendrait) et survivre dans le groupe
+    // isolé — même purge qu'au timeout (#546).
+    crate::procgroup::kill_tree_std(&mut child);
     let err_bytes = err_reader.join().unwrap_or_default();
     if !status.success() {
         let msg = String::from_utf8_lossy(&err_bytes);

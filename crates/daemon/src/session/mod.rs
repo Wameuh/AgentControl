@@ -219,6 +219,13 @@ pub struct Session {
     /// supprimés par la génération (sleep/respawn) laissent le flag
     /// jusqu'au prochain spawn, sans effet (pas de process entre-temps).
     expected_exit: std::sync::atomic::AtomicBool,
+    /// Vrai une fois la passe de shutdown (`kill_all_session_trees`)
+    /// armée — update/rollback/restart et arrêt propre : plus aucun
+    /// spawn_agent ne doit aboutir, sinon le nouveau process
+    /// échapperait à la passe de kill et fuirait à
+    /// `process::exit` (#546). Les spawns déjà en vol sont de toute
+    /// façon avortés par l'invalidation de génération du kill.
+    pub(crate) shutdown: Arc<std::sync::atomic::AtomicBool>,
     /// Backend de l'agent rapporté MORT alors que l'adaptateur, lui,
     /// reste vivant (claude CLI mort sous acp-claude — le « zombie »
     /// de #518) : notification `agent_process_exited` ou échec RPC
@@ -318,6 +325,11 @@ pub struct Session {
     /// sa génération à la courante : périmée → son on_agent_exit se tait
     /// (pas de "agent exited"/dead ni de take() sur le child du successeur).
     spawn_gen: AtomicU64,
+    /// Dernière génération dont on_agent_exit a déjà été traité — EOF
+    /// stdout et watcher try_wait peuvent signaler la même mort : un
+    /// seul passage fait le ménage, le comptage last_error et la
+    /// sysline (#546).
+    exit_claimed: AtomicU64,
     /// Incrémentée à chaque écriture de `meta.config_options` (réponse
     /// session/new|load ou event config_option_update) et à chaque
     /// annonce fraîche `modes`/`models`/`available_*` du handshake —
@@ -444,7 +456,13 @@ pub struct Session {
     /// marcheraient sur stdin_tx/child (handshakes ACP entremêlés).
     /// Couvre aussi resume_session pendant un spawn.
     spawn_lock: tokio::sync::Mutex<()>,
-    child: Mutex<Option<Child>>,
+    /// `(Child, pid)` posés ensemble : une fois l'enfant moissonné
+    /// (`try_wait`/`wait`) `Child::id()` rend `None` mais le groupe
+    /// de processus survit — le pid capturé au spawn reste la base
+    /// du killpg de l'arbre (#546). Verrou unique : pas de fenêtre
+    /// entre le child et son pid (kill volontaire pendant le reap du
+    /// watcher ne doit pas sauter le killpg).
+    child: Mutex<Option<(Child, Option<u32>)>>,
 }
 
 /// Texte ramené à sa forme de comparaison anti-doublon : espaces
@@ -662,10 +680,31 @@ impl Session {
     /// `src` = seuils compact du démon (global + overrides par profil
     /// agent) — résolus contre `meta.agent` puis l'override sidecar.
     /// `caps` = cache démon des capacités par profil (agent_caps.json).
+    /// Usage prod : `open_with` (drapeau de shutdown partagé).
+    #[cfg(test)]
     pub fn open(
         dir: PathBuf,
         compact_src: &CompactSrc,
         caps: Arc<CapsRegistry>,
+    ) -> Result<Arc<Self>> {
+        Self::open_with(
+            dir,
+            compact_src,
+            caps,
+            Arc::new(std::sync::atomic::AtomicBool::new(false)),
+        )
+    }
+
+    /// `open` avec le drapeau de shutdown PARTAGÉ avec le démon :
+    /// posé par `kill_all_session_trees` (update/restart/rollback/
+    /// arrêt), il interdit tout spawn ultérieur — une session créée
+    /// pendant la fenêtre d'exit hérite du flag et ne peut pas
+    /// déposer d'arbre hors de la passe de kill (#546).
+    pub fn open_with(
+        dir: PathBuf,
+        compact_src: &CompactSrc,
+        caps: Arc<CapsRegistry>,
+        shutdown: Arc<std::sync::atomic::AtomicBool>,
     ) -> Result<Arc<Self>> {
         let mut meta: SessionMeta = serde_json::from_str(
             &std::fs::read_to_string(dir.join("meta.json")).context("meta.json unreadable")?,
@@ -745,6 +784,7 @@ impl Session {
             rename_supported: std::sync::atomic::AtomicBool::new(true),
             config_option_supported: std::sync::atomic::AtomicBool::new(true),
             expected_exit: std::sync::atomic::AtomicBool::new(false),
+            shutdown,
             agent_dead: std::sync::atomic::AtomicBool::new(false),
             dead_respawn_req: std::sync::atomic::AtomicBool::new(false),
             dead_respawn_fails: AtomicU64::new(0),
@@ -769,6 +809,7 @@ impl Session {
             compact_override,
             me: me.clone(),
             spawn_gen: AtomicU64::new(0),
+            exit_claimed: AtomicU64::new(0),
             config_gen: AtomicU64::new(0),
             config_rejected: Mutex::new(HashMap::new()),
             config_verify: Mutex::new(HashMap::new()),

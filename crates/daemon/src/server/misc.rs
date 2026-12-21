@@ -176,10 +176,17 @@ impl Daemon {
     /// `UpdateDaemon` : télécharge la release demandée et remplace le
     /// binaire courant — le démon sort ensuite sous son superviseur
     /// (cf. selfupdate). Bloquant (https + IO) → `spawn_blocking`.
+    /// Quand un restart est armé, `deferred_exit` attend la fin de la
+    /// passe `kill_all_session_trees` avant `process::exit` — sinon
+    /// les arbres d'agents fuiraient en orphelins (#546).
     pub(super) async fn h_update_daemon(self: &Arc<Self>, version: String) -> Result<Value> {
-        tokio::task::spawn_blocking(move || crate::selfupdate::self_update(&version))
-            .await
-            .context("self-update task")?
+        let (tx, rx) = std::sync::mpsc::channel::<()>();
+        let res =
+            tokio::task::spawn_blocking(move || crate::selfupdate::self_update(&version, Some(rx)))
+                .await
+                .context("self-update task")??;
+        self.arm_pre_exit_cleanup(tx, &res);
+        Ok(res)
     }
 
     /// `RestartDaemon` (#432) : redémarrage à la demande — même issue
@@ -188,9 +195,12 @@ impl Daemon {
     /// démon sain. Bloquant léger (spawn helper) → spawn_blocking par
     /// symétrie avec update/rollback.
     pub(super) async fn h_restart_daemon(self: &Arc<Self>) -> Result<Value> {
-        tokio::task::spawn_blocking(crate::selfupdate::restart_now)
+        let (tx, rx) = std::sync::mpsc::channel::<()>();
+        let res = tokio::task::spawn_blocking(move || crate::selfupdate::restart_now(Some(rx)))
             .await
-            .context("daemon restart task")?
+            .context("daemon restart task")??;
+        self.arm_pre_exit_cleanup(tx, &res);
+        Ok(res)
     }
 
     /// `RollbackDaemon` (#422) : retour à un binaire mis en cache par
@@ -201,11 +211,33 @@ impl Daemon {
         self: &Arc<Self>,
         version: Option<String>,
     ) -> Result<Value> {
-        tokio::task::spawn_blocking(move || {
-            crate::selfupdate::rollback(version.as_deref().unwrap_or(""))
+        let (tx, rx) = std::sync::mpsc::channel::<()>();
+        let res = tokio::task::spawn_blocking(move || {
+            crate::selfupdate::rollback(version.as_deref().unwrap_or(""), Some(rx))
         })
         .await
-        .context("rollback task")?
+        .context("rollback task")??;
+        self.arm_pre_exit_cleanup(tx, &res);
+        Ok(res)
+    }
+
+    /// Si la réponse annonce un restart (`restarting:true`), lance en
+    /// tâche de fond la passe de kill d'arbres des sessions puis
+    /// signale `tx` — `deferred_exit` (endormi 400 ms pour laisser
+    /// partir la réponse RPC) n'appelle `process::exit` qu'après la
+    /// réception, bornée à 30 s. Sans restart armé, `tx` est droppé
+    /// ici et rien ne se passe : le démon continue de vivre.
+    fn arm_pre_exit_cleanup(self: &Arc<Self>, tx: std::sync::mpsc::Sender<()>, res: &Value) {
+        if res["restarting"] != true {
+            return;
+        }
+        let daemon = self.clone();
+        tokio::spawn(async move {
+            daemon.kill_all_session_trees().await;
+            // send ou drop : deferred_exit ne distingue pas — dans
+            // les deux cas l'exit procède (panic de la task incluse).
+            let _ = tx.send(());
+        });
     }
 
     /// `TokenRotate` (`acctl token rotate`) : régénère `daemon.token`

@@ -4208,3 +4208,294 @@ async fn peer_steer_interrupted_by_clear_is_dropped() {
     assert!(!journal_kinds(&dir).contains(&"peer_message"));
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+/// Faux agent ACP qui lance un petit-enfant `sleep 300` au démarrage
+/// (même groupe de processus, env marqueur héritée) et consigne son
+/// pid + la valeur du marqueur dans `dir/tree.pid` / `tree.env` —
+/// reproduit la chaîne wrapper node → binaire natif de codex-acp.
+#[cfg(unix)]
+fn fake_agent_tree(dir: &Path) -> PathBuf {
+    let script = dir.join("fake-agent-tree.py");
+    let pidfile = dir.join("tree.pid");
+    let envfile = dir.join("tree.env");
+    std::fs::write(
+        &script,
+        format!(
+            r#"import sys, json, subprocess, os
+
+p = subprocess.Popen(["sleep", "300"])
+with open({pidfile:?}, "w") as f:
+    f.write(str(p.pid))
+with open({envfile:?}, "w") as f:
+    f.write(os.environ.get("AGENTCONTROL_AGENT_TREE", ""))
+
+def ok(mid, result):
+    print(json.dumps({{"jsonrpc": "2.0", "id": mid, "result": result}}), flush=True)
+
+def err(mid, message):
+    print(json.dumps({{"jsonrpc": "2.0", "id": mid,
+        "error": {{"code": -32000, "message": message}}}}), flush=True)
+
+for line in sys.stdin:
+    line = line.strip()
+    if not line:
+        continue
+    msg = json.loads(line)
+    mid = msg.get("id")
+    method = msg.get("method")
+    if mid is None:
+        continue
+    if method == "initialize":
+        ok(mid, {{"protocolVersion": 1,
+                 "agentCapabilities": {{"loadSession": True}}}})
+    elif method == "session/load":
+        ok(mid, {{"sessionId": "native-tree"}})
+    elif method == "session/new":
+        ok(mid, {{"sessionId": "new-native-1"}})
+    elif method == "session/prompt":
+        ok(mid, {{"stopReason": "end_turn"}})
+"#,
+            pidfile = pidfile.display(),
+            envfile = envfile.display(),
+        ),
+    )
+    .unwrap();
+    script
+}
+
+#[cfg(unix)]
+fn pid_dead(pid: u32) -> bool {
+    for _ in 0..150 {
+        if unsafe { libc::kill(pid as i32, 0) } != 0 {
+            return true;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    }
+    false
+}
+
+/// #546 : la mort d'une session doit tuer l'ARBRE de l'adaptateur,
+/// pas seulement le leader — sinon les petits-enfants (binaire natif
+/// des wrappers npm) survivent en orphelins. Et le spawn pose le
+/// marqueur env qui permet la réconciliation au boot.
+#[cfg(unix)]
+#[tokio::test]
+async fn kill_terminates_whole_process_tree() {
+    let Some(py) = python() else {
+        eprintln!("python missing — test skipped");
+        return;
+    };
+    let (s, dir) = tmp_session("treekill", "native-tree");
+    let agent = fake_agent_tree(&dir);
+    let cmd = vec![py, agent.display().to_string()];
+    let ok = s
+        .spawn_agent(
+            &cmd,
+            &Default::default(),
+            Some("native-tree".into()),
+            true,
+            json!([]),
+            None,
+            SpawnHints::default(),
+        )
+        .await
+        .unwrap();
+    assert!(ok && s.is_alive());
+    // Le petit-enfant a démarré et porte le marqueur (pid du démon =
+    // ce process de test).
+    let pidfile = dir.join("tree.pid");
+    let mut gpid = 0u32;
+    for _ in 0..100 {
+        if let Ok(t) = std::fs::read_to_string(&pidfile) {
+            if let Ok(p) = t.trim().parse::<u32>() {
+                gpid = p;
+                break;
+            }
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    }
+    assert!(gpid > 0, "grandchild pidfile missing");
+    let marker = std::fs::read_to_string(dir.join("tree.env")).unwrap();
+    assert_eq!(marker.trim(), std::process::id().to_string());
+
+    s.kill().await;
+    assert!(pid_dead(gpid), "grandchild pid {gpid} survived kill()");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Faux agent ACP qui spawn un `sleep 300`, consigne son pid puis
+/// MEURT immédiatement (exit → EOF stdout) — reproduit un crash du
+/// leader adaptateur avec descendants vivants (#546).
+#[cfg(unix)]
+fn fake_agent_sudden_exit(dir: &Path) -> PathBuf {
+    let script = dir.join("fake-agent-exit.py");
+    let pidfile = dir.join("exit-tree.pid");
+    std::fs::write(
+        &script,
+        format!(
+            r#"import sys, subprocess
+
+p = subprocess.Popen(["sleep", "300"])
+with open({pidfile:?}, "w") as f:
+    f.write(str(p.pid))
+sys.exit(0)
+"#,
+            pidfile = pidfile.display(),
+        ),
+    )
+    .unwrap();
+    script
+}
+
+/// #546 : la mort subite du leader (crash, stdout fermé) doit tuer
+/// l'arbre — sinon les descendants (binaire natif du wrapper npm)
+/// survivent en orphelins jusqu'au prochain boot.
+#[cfg(unix)]
+#[tokio::test]
+async fn leader_exit_terminates_whole_process_tree() {
+    let Some(py) = python() else {
+        eprintln!("python missing — test skipped");
+        return;
+    };
+    let (s, dir) = tmp_session("treeexit", "native-exit");
+    let agent = fake_agent_sudden_exit(&dir);
+    let cmd = vec![py, agent.display().to_string()];
+    // Le process meurt pendant/après le handshake — spawn_agent
+    // renvoie une erreur ou un ok suivi d'un dead ; dans les deux cas
+    // l'arbre doit être mort.
+    let _ = s
+        .spawn_agent(
+            &cmd,
+            &Default::default(),
+            Some("native-exit".into()),
+            true,
+            json!([]),
+            None,
+            SpawnHints::default(),
+        )
+        .await;
+
+    let pidfile = dir.join("exit-tree.pid");
+    let mut gpid = 0u32;
+    for _ in 0..100 {
+        if let Ok(t) = std::fs::read_to_string(&pidfile) {
+            if let Ok(p) = t.trim().parse::<u32>() {
+                gpid = p;
+                break;
+            }
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    }
+    assert!(gpid > 0, "grandchild pidfile missing");
+    // Laisse le watcher/on_agent_exit faire son travail (poll 2 s).
+    tokio::time::sleep(std::time::Duration::from_secs(3)).await;
+    assert!(pid_dead(gpid), "grandchild pid {gpid} survived leader exit");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// #546 : EOF stdout (reader) et mort du leader (watcher try_wait)
+/// signalent la même mort — on_agent_exit ne doit s'exécuter qu'une
+/// fois, sinon double sysline agent_exited et last_error.count +2.
+#[cfg(unix)]
+#[tokio::test]
+async fn agent_exit_is_handled_once() {
+    let Some(py) = python() else {
+        eprintln!("python missing — test skipped");
+        return;
+    };
+    let (s, dir) = tmp_session("once", "live-native");
+    let agent = fake_agent(&dir, false);
+    let cmd = vec![py, agent.display().to_string()];
+    let ok = s
+        .spawn_agent(
+            &cmd,
+            &Default::default(),
+            Some("live-native".into()),
+            true,
+            json!([]),
+            None,
+            SpawnHints::default(),
+        )
+        .await
+        .unwrap();
+    assert!(ok && s.is_alive());
+    // Mort subite non sollicitée : ni kill() ni handshake raté — les
+    // DEUX chemins (EOF + watcher) arrivent pour la même gen.
+    let cpid = s
+        .child
+        .lock()
+        .unwrap()
+        .as_ref()
+        .and_then(|(_, p)| *p)
+        .expect("child pid after spawn");
+    unsafe { libc::kill(cpid as i32, libc::SIGKILL) };
+    // Watcher (poll 2 s) + EOF reader — laisser les deux passer.
+    tokio::time::sleep(std::time::Duration::from_secs(3)).await;
+    assert_eq!(s.meta_snapshot().state, "dead");
+    let le = s
+        .meta_snapshot()
+        .last_error
+        .expect("last_error dead attendu");
+    assert_eq!(le.count, 1, "on_agent_exit a compté la mort deux fois");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// #546 : shutdown armé PENDANT un spawn en vol — la course exacte
+/// de kill_all_session_trees (flag posé, puis kill_for_respawn sur
+/// l'instantané) contre un spawn_agent qui dépose son process après
+/// le passage de la session. Le process déposé doit être tué par le
+/// rattrapage final de spawn_agent, pas fuir à process::exit.
+#[cfg(unix)]
+#[tokio::test]
+async fn shutdown_during_spawn_kills_deposited_tree() {
+    let Some(py) = python() else {
+        eprintln!("python missing — test skipped");
+        return;
+    };
+    let (s, dir) = tmp_session("shutspawn", "native-shut");
+    // session/new dort 1,2 s côté fake agent : la fenêtre entre le
+    // dépôt du child et la fin du handshake est large.
+    let agent = fake_agent_slow_config(&dir);
+    let cmd = vec![py, agent.display().to_string()];
+    let s2 = Arc::clone(&s);
+    let cmd2 = cmd.clone();
+    let spawn = tokio::spawn(async move {
+        s2.spawn_agent(
+            &cmd2,
+            &Default::default(),
+            None,
+            true,
+            json!([]),
+            None,
+            SpawnHints::default(),
+        )
+        .await
+    });
+    // Le child est déposé en slot dès le spawn du process, avant la
+    // fin du handshake : attendre qu'il existe puis armer shutdown —
+    // le check d'entrée est déjà passé, seul le rattrapage final
+    // peut encore le voir.
+    let mut cpid = 0u32;
+    for _ in 0..400 {
+        cpid = s
+            .child
+            .lock()
+            .unwrap()
+            .as_ref()
+            .and_then(|(_, p)| *p)
+            .unwrap_or(0);
+        if cpid > 0 {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+    }
+    assert!(cpid > 0, "child never deposited");
+    s.shutdown.store(true, std::sync::atomic::Ordering::SeqCst);
+    let r = spawn.await.expect("spawn task");
+    assert!(r.is_err(), "spawn would have leaked a tree: {r:?}");
+    assert!(
+        pid_dead(cpid),
+        "deposited agent pid {cpid} survived shutdown"
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}

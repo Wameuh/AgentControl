@@ -150,13 +150,18 @@ fn argv_of(cmd: &str) -> Option<Vec<String>> {
 fn probe(argv: &[String]) -> Option<CatalogList> {
     use std::io::Read;
     use std::process::{Command, Stdio};
-    let mut child = Command::new(&argv[0])
+    let mut command = Command::new(&argv[0]);
+    command
         .args(&argv[1..])
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
-        .stderr(Stdio::null())
-        .spawn()
-        .ok()?;
+        .stderr(Stdio::null());
+    // Groupe dédié + marqueur : un timeout ne doit pas laisser
+    // d'orphelin (même classe de fuite que les adaptateurs, #546).
+    crate::procgroup::isolate_std(&mut command);
+    let (mk, mv) = crate::procgroup::marker();
+    command.env(mk, mv);
+    let mut child = command.spawn().ok()?;
     let mut out = child.stdout.take()?;
     let reader = std::thread::spawn(move || {
         let mut b = Vec::new();
@@ -171,13 +176,16 @@ fn probe(argv: &[String]) -> Option<CatalogList> {
                 std::thread::sleep(Duration::from_millis(50));
             }
             _ => {
-                let _ = child.kill();
-                let _ = child.wait();
+                crate::procgroup::kill_tree_std(&mut child);
                 let _ = reader.join();
                 return None;
             }
         }
     };
+    // Leader sorti mais des descendants peuvent tenir le pipe
+    // (reader.join() pendrait) et survivre dans le groupe isolé —
+    // même purge qu'au timeout (#546).
+    crate::procgroup::kill_tree_std(&mut child);
     let bytes = reader.join().unwrap_or_default();
     if !status.success() {
         return None;

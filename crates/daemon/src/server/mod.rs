@@ -580,6 +580,12 @@ pub struct Daemon {
     /// list_agents est appelé souvent, on ne veut pas empiler les
     /// sondes `auth status` des agents.
     pub auth_refresh_running: std::sync::atomic::AtomicBool,
+    /// Barrière de shutdown (#546) : posé par `kill_all_session_trees`
+    /// AVANT la passe de kill (update/restart/rollback/arrêt). Le
+    /// même `Arc` est partagé avec chaque `Session` (open_with) —
+    /// sessions existantes ET créées pendant la fenêtre d'exit
+    /// refusent tout spawn via `Session::shutdown`.
+    pub shutdown: Arc<std::sync::atomic::AtomicBool>,
 }
 
 impl Daemon {
@@ -713,6 +719,7 @@ impl Daemon {
             auth_flows: std::sync::Mutex::new(HashMap::new()),
             auth_status_cache: std::sync::Mutex::new(HashMap::new()),
             auth_refresh_running: std::sync::atomic::AtomicBool::new(false),
+            shutdown: Arc::new(std::sync::atomic::AtomicBool::new(false)),
         });
         d.pr_verify.spawn_worker();
         let mut resumable = Vec::new();
@@ -744,10 +751,13 @@ impl Daemon {
                 let sem = Arc::clone(&sem);
                 let compact = d.compact.clone();
                 let caps = Arc::clone(&d.caps);
+                let shutdown = Arc::clone(&d.shutdown);
                 set.spawn(async move {
                     let _permit = sem.acquire_owned().await.expect("semaphore never closed");
-                    let r = tokio::task::spawn_blocking(move || Session::open(dir, &compact, caps))
-                        .await;
+                    let r = tokio::task::spawn_blocking(move || {
+                        Session::open_with(dir, &compact, caps, shutdown)
+                    })
+                    .await;
                     (dir_err, r)
                 });
             }
@@ -792,7 +802,91 @@ impl Daemon {
         // passe au boot rapproche tout le monde (idempotent, no-op si
         // les fichiers sont déjà à jour).
         d.provision_skills_boot();
+        d.reconcile_orphan_agents().await;
         Ok((d, resumable))
+    }
+
+    /// Tue l'arbre de chaque session (killpg, borné à 10 s par
+    /// session, en parallèle) — utilisée au shutdown propre ET avant
+    /// un update/rollback/restart dont la sortie (`deferred_exit` →
+    /// `std::process::exit`) saute le cleanup normal : ces
+    /// redéploiements sont précisément la source des fuites #546.
+    /// `kill_for_respawn` invalide aussi la génération : un spawn en
+    /// vol avorte au lieu de déposer un process que plus rien ne
+    /// tuerait.
+    pub async fn kill_all_session_trees(self: &Arc<Self>) {
+        // Barrière de shutdown AVANT l'instantané et la passe de
+        // kill : une session reste respawnable après kill_for_respawn
+        // (génération invalidée mais slots libérés), et une session
+        // créée pendant la fenêtre d'exit échapperait à l'instantané
+        // — watchdog, RPC ou orchestrateur pourraient re-spawner un
+        // arbre hors de toute passe de kill avant process::exit. Le
+        // flag est PARTAGÉ avec chaque session (open_with) : posé ici
+        // une fois, il couvre les sessions connues comme les futures.
+        self.shutdown
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+        let sessions: Vec<_> = self.sessions.read().await.values().cloned().collect();
+        let mut set = tokio::task::JoinSet::new();
+        for s in sessions {
+            set.spawn(async move {
+                let _ =
+                    tokio::time::timeout(std::time::Duration::from_secs(10), s.kill_for_respawn())
+                        .await;
+            });
+        }
+        while set.join_next().await.is_some() {}
+    }
+
+    /// Réconciliation des orphelins d'agents au boot (#546) : un arrêt
+    /// précédent (crash, SIGKILL, ou kill_on_drop partiel — seul le
+    /// leader mourait, les petits-enfants npm survivaient) a pu laisser
+    /// des adaptateurs reparentés à init. Leurs pipes ACP sont morts
+    /// avec l'ancien démon : ils ne seront JAMAIS réattachés — la
+    /// reprise passe par session/load (auto_resume / resume_session),
+    /// pas par adoption du process. On les tue donc tous, par groupe
+    /// de processus. Garde-fous : seuls les orphelins sont candidats —
+    /// ppid 1 / parent disparu pour tous, ou parent = ancêtre du
+    /// démon (subreaper de supervision, ex. systemd --user) pour les
+    /// process marqués ; et un process marqué n'est retenu que s'il
+    /// appartient à un arbre adaptateur prouvé (cmdline de profil
+    /// ou pgid d'un leader prouvé) — le marqueur env
+    /// `AGENTCONTROL_AGENT_TREE`, hérité par tout ce que l'agent
+    /// lance, ne suffit pas seul. Les orphelins pré-marqueur passent
+    /// par la cmdline de profil (`ProfilePatterns`).
+    async fn reconcile_orphan_agents(self: &Arc<Self>) {
+        let patterns = {
+            let agents = self.agents.read().await;
+            crate::procgroup::ProfilePatterns::from_commands(
+                agents
+                    .values()
+                    .flat_map(|p| p.commands.iter().map(Vec::as_slice)),
+            )
+        };
+        let orphans = match tokio::task::spawn_blocking({
+            let self_pid = std::process::id();
+            move || crate::procgroup::find_orphan_agents(&patterns, self_pid)
+        })
+        .await
+        {
+            Ok(v) => v,
+            Err(e) => {
+                warn!("orphan agent scan failed: {e}");
+                Vec::new()
+            }
+        };
+        for o in &orphans {
+            let mode = crate::procgroup::kill_orphan(o);
+            warn!(
+                "orphaned agent process killed at boot: pid {} pgid {} via {} mode {} ({})",
+                o.pid, o.pgid, o.via, mode, o.cmdline
+            );
+        }
+        if !orphans.is_empty() {
+            info!(
+                "boot reconcile: {} orphaned agent process(es) killed",
+                orphans.len()
+            );
+        }
     }
 
     /// Provisionnement initial des skills pour les sessions chargées au

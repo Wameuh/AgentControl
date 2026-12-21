@@ -326,20 +326,28 @@ pub async fn probe(profile: &AgentProfile, cwd: &Path) -> Result<proto::AgentCap
         .filter(|a| !a.is_empty())
         .collect();
     let (cmd, args) = argv.split_first().context("empty agent command")?;
-    let envs: HashMap<String, String> = profile
+    let mut envs: HashMap<String, String> = profile
         .env
         .iter()
         .map(|(k, v)| (k.clone(), subst(v)))
         .filter(|(_, v)| !v.is_empty())
         .collect();
-    let mut child = Command::new(cmd)
+    // Même isolation que les sessions (#546) : le probe est le plus
+    // grand producteur de spawns jetables — son arbre meurt entier au
+    // kill et un éventuel orphelin est reconnu au boot par le marqueur.
+    let (mk, mv) = crate::procgroup::marker();
+    envs.insert(mk.to_string(), mv);
+    let mut command = Command::new(cmd);
+    command
         .args(args)
         .current_dir(cwd)
         .envs(envs)
         .stdin(std::process::Stdio::piped())
         .stdout(std::process::Stdio::piped())
         .stderr(std::process::Stdio::piped())
-        .kill_on_drop(true)
+        .kill_on_drop(true);
+    crate::procgroup::isolate(&mut command);
+    let mut child = command
         .spawn()
         .with_context(|| format!("spawn probe {cmd}"))?;
     let mut stdin = child.stdin.take().context("stdin")?;
@@ -384,7 +392,9 @@ pub async fn probe(profile: &AgentProfile, cwd: &Path) -> Result<proto::AgentCap
         anyhow::Ok(caps)
     };
     let r = tokio::time::timeout(PROBE_TIMEOUT, work).await;
-    let _ = child.kill().await;
+    // killpg : l'adaptateur est un arbre (wrapper → binaire natif) —
+    // kill() seul laisserait les petits-enfants orphelins (#546).
+    crate::procgroup::kill_tree(&mut child).await;
     let caps = match r {
         Ok(r) => r?,
         Err(_) => anyhow::bail!("probe timeout ({PROBE_TIMEOUT:?})"),
