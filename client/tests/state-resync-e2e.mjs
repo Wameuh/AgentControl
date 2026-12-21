@@ -160,7 +160,8 @@ check("t1 bandeau lifecycle masqué", await lifeHidden());
 // liste (son ts → state_since epoch ≫ list 200) ne doit PAS être
 // écrasé par le poll périmé — la session passe idle en live, la
 // liste dit encore working/200 : le badge doit rester idle.
-await emitStatus("idle", "2026-12-21T08:36:40.000Z");
+// ts avec millisecondes : le live garde un state_since fractionnaire.
+await emitStatus("idle", "2026-12-21T08:36:40.500Z");
 await sleep(300);
 bd = await badge();
 check("t2 badge idle après live", bd && /st-idle/.test(bd.cls), JSON.stringify(bd));
@@ -170,15 +171,51 @@ await sleep(1200);
 bd = await badge();
 check("t2 pas de régression par poll périmé", bd && /st-idle/.test(bd.cls), JSON.stringify(bd));
 
-// t3 — la liste rattrape (idle/300) : état cohérent, rien à faire.
+// t2b — deux transitions dans la MÊME seconde (#545 revue) : le live
+// idle est à t=…40.500 (state_since fractionnaire), la transition
+// suivante (working, manquée côté client) est à …40.800 → la liste
+// porte state_since=…40 (epoch SECONDE). Le garde doit comparer à la
+// granularité démon (floor) : égalité → la liste gagne, sinon cet
+// état resterait figé à jamais.
+await ev(() => {
+  window.__STATE = "working";
+  window.__STATE_SINCE = Math.floor(Date.parse("2026-12-21T08:36:40.500Z") / 1000);
+  window.__LAST_ERROR = null;
+});
+await sleep(1200);
+bd = await badge();
+check("t2b transition même seconde resynchronisée", bd && /st-working/.test(bd.cls), JSON.stringify(bd));
+
+// t3 — la liste rattrape (idle/epoch entier supérieur) : état
+// cohérent, rien à faire.
 await ev(() => {
   window.__STATE = "idle";
-  window.__STATE_SINCE = 300;
+  window.__STATE_SINCE = Math.floor(Date.parse("2026-12-21T08:36:40.500Z") / 1000) + 1;
   window.__LAST_ERROR = null;
 });
 await sleep(900);
 bd = await badge();
 check("t3 badge idle stable", bd && /st-idle/.test(bd.cls), JSON.stringify(bd));
+
+// t4 — error + last_error.kind="dead" (backend agent mort, #518) :
+// la réconciliation doit rendre app.alive=false → le bouton
+// « Reprendre » (#btn-resume) réapparaît (il est masqué quand
+// app.alive). Sans ça la feuille Session proposerait « Mettre en
+// veille » sur un backend mort.
+await ev(() => {
+  window.__STATE = "error";
+  window.__STATE_SINCE = Math.floor(Date.parse("2026-12-21T08:36:40.500Z") / 1000) + 2;
+  window.__LAST_ERROR = { message: "backend died", kind: "dead",
+    at: "2026-12-21T08:36:41Z", count: 1, retry_at: null };
+});
+await sleep(1200);
+bd = await badge();
+check("t4 badge error/dead", bd && /st-error/.test(bd.cls), JSON.stringify(bd));
+const resumeVisible = await ev(() => {
+  const b = document.getElementById("btn-resume");
+  return b ? !b.hidden : null;
+});
+check("t4 Reprendre visible (alive=false)", resumeVisible === true);
 
 await b.close();
 server.kill();

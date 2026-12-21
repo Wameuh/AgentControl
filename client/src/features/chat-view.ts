@@ -1013,22 +1013,32 @@ export class ChatView {
       (a?.retry_at ?? null) === (b?.retry_at ?? null);
     if (s.state === cur.state && errEq(s.last_error, cur.last_error)) return;
     // La liste peut être plus vieille qu'un event live tout juste
-    // arrivé : state_since (epoch s) arbitre quand les deux horloges
-    // sont connues. Égal ou inconnu → la liste gagne : un état
-    // régressé par un poll périmé se corrige au prochain event/poll,
-    // un état manqué restait figé indéfiniment (le bug).
+    // arrivé : state_since arbitre quand les deux horloges sont
+    // connues. Le live le dérive du ts ISO milliseconde du journal,
+    // la liste porte l'epoch SECONDE du démon — comparer au floor
+    // (granularité démon) : deux transitions dans la même seconde
+    // restent « égales » et la liste gagne. Sinon une transition
+    // manquée à t=100.8 verrait sa liste (state_since=100) classée
+    // périmée contre un live de t=100.1 — figé à jamais. Un état
+    // régressé par un poll réellement plus vieux se corrige au
+    // prochain event/poll.
     const curSince = cur.state_since;
     const listSince = s.state_since;
-    if (curSince != null && listSince != null && listSince < curSince) return;
+    if (curSince != null && listSince != null && listSince < Math.floor(curSince)) return;
     cur.state = s.state;
     cur.state_since = s.state_since;
     cur.last_error = s.last_error ? { ...s.last_error } : undefined;
+    // alive ≈ session_info.alive (is_alive : process + backend non
+    // mort) : « error » avec last_error.kind="dead" = backend agent
+    // mort (#518) — le process peut être zombie, rien ne peut plus
+    // être livré → Reprendre doit rester proposé.
     app.alive =
       !cur.offline &&
       cur.state !== "dead" &&
       cur.state !== "interrupted" &&
       cur.state !== "asleep" &&
-      cur.state !== "wait-asleep";
+      cur.state !== "wait-asleep" &&
+      !(cur.state === "error" && cur.last_error?.kind === "dead");
     this.updateHeader();
   }
 
