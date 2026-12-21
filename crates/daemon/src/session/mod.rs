@@ -445,6 +445,11 @@ pub struct Session {
     /// Couvre aussi resume_session pendant un spawn.
     spawn_lock: tokio::sync::Mutex<()>,
     child: Mutex<Option<Child>>,
+    /// Pid du `child` courant, capturé au spawn : une fois l'enfant
+    /// moissonné (`try_wait`/`wait`) `Child::id()` rend `None` mais le
+    /// groupe de processus survit — ce pid reste la base du killpg de
+    /// l'arbre (#546, mort du leader).
+    child_pid: Mutex<Option<u32>>,
 }
 
 /// Texte ramené à sa forme de comparaison anti-doublon : espaces
@@ -792,6 +797,7 @@ impl Session {
             wake_pending: std::sync::atomic::AtomicBool::new(false),
             spawn_lock: tokio::sync::Mutex::new(()),
             child: Mutex::new(None),
+            child_pid: Mutex::new(None),
         });
         // Persiste le backfill une fois — sinon il serait recalculé à
         // chaque open tant que meta.json ne porte pas le champ.

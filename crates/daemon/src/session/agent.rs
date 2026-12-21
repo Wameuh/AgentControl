@@ -527,7 +527,34 @@ impl Session {
             });
         }
 
+        let cpid = child.id();
         *self.child.lock().unwrap() = Some(child);
+        *self.child_pid.lock().unwrap() = cpid;
+        // Surveillance de sortie du leader : l'EOF stdout peut ne
+        // jamais arriver si un descendant hérite du pipe — try_wait
+        // périodique détecte la mort du process et emprunte le même
+        // chemin de nettoyage que la fin du reader (killpg de
+        // l'arbre, #546). try_wait moissonne le child : child_pid
+        // garde le pid pour le killpg dans on_agent_exit.
+        {
+            let session = Arc::clone(self);
+            tokio::spawn(async move {
+                loop {
+                    tokio::time::sleep(std::time::Duration::from_secs(2)).await;
+                    let exited = {
+                        let mut slot = session.child.lock().unwrap();
+                        match slot.as_mut() {
+                            Some(c) => matches!(c.try_wait(), Ok(Some(_))),
+                            None => break,
+                        }
+                    };
+                    if exited {
+                        session.on_agent_exit(gen).await;
+                        break;
+                    }
+                }
+            });
+        }
         // Un kill a pu atterrir pendant Command::spawn (sleep, clear,
         // rebind) — avant que le child soit posé, il n'y avait rien à
         // prendre : le process serait resté vivant sur un contexte
@@ -1389,7 +1416,17 @@ impl Session {
             return;
         }
         *self.stdin_tx.lock().unwrap() = None;
-        self.child.lock().unwrap().take();
+        let (mut c, cpid) = {
+            let mut slot = self.child.lock().unwrap();
+            (slot.take(), *self.child_pid.lock().unwrap())
+        };
+        if let Some(c) = c.as_mut() {
+            // Mort subite du leader : l'arbre (wrapper → binaire
+            // natif → outils) ne doit pas survivre en orphelins —
+            // killpg du groupe. cpid couvre le cas où le child a déjà
+            // été moissonné par le watcher (id() → None) (#546).
+            crate::procgroup::kill_tree_with_fallback(c, cpid).await;
+        }
         self.flush_text();
         // Rejeter tout ce qui attend une réponse de l'agent
         let mut p = self.acp_pending.lock().unwrap();

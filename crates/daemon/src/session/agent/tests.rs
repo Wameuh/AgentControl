@@ -4322,3 +4322,73 @@ async fn kill_terminates_whole_process_tree() {
     assert!(pid_dead(gpid), "grandchild pid {gpid} survived kill()");
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+/// Faux agent ACP qui spawn un `sleep 300`, consigne son pid puis
+/// MEURT immédiatement (exit → EOF stdout) — reproduit un crash du
+/// leader adaptateur avec descendants vivants (#546).
+#[cfg(unix)]
+fn fake_agent_sudden_exit(dir: &Path) -> PathBuf {
+    let script = dir.join("fake-agent-exit.py");
+    let pidfile = dir.join("exit-tree.pid");
+    std::fs::write(
+        &script,
+        format!(
+            r#"import sys, subprocess
+
+p = subprocess.Popen(["sleep", "300"])
+with open({pidfile:?}, "w") as f:
+    f.write(str(p.pid))
+sys.exit(0)
+"#,
+            pidfile = pidfile.display(),
+        ),
+    )
+    .unwrap();
+    script
+}
+
+/// #546 : la mort subite du leader (crash, stdout fermé) doit tuer
+/// l'arbre — sinon les descendants (binaire natif du wrapper npm)
+/// survivent en orphelins jusqu'au prochain boot.
+#[cfg(unix)]
+#[tokio::test]
+async fn leader_exit_terminates_whole_process_tree() {
+    let Some(py) = python() else {
+        eprintln!("python missing — test skipped");
+        return;
+    };
+    let (s, dir) = tmp_session("treeexit", "native-exit");
+    let agent = fake_agent_sudden_exit(&dir);
+    let cmd = vec![py, agent.display().to_string()];
+    // Le process meurt pendant/après le handshake — spawn_agent
+    // renvoie une erreur ou un ok suivi d'un dead ; dans les deux cas
+    // l'arbre doit être mort.
+    let _ = s
+        .spawn_agent(
+            &cmd,
+            &Default::default(),
+            Some("native-exit".into()),
+            true,
+            json!([]),
+            None,
+            SpawnHints::default(),
+        )
+        .await;
+
+    let pidfile = dir.join("exit-tree.pid");
+    let mut gpid = 0u32;
+    for _ in 0..100 {
+        if let Ok(t) = std::fs::read_to_string(&pidfile) {
+            if let Ok(p) = t.trim().parse::<u32>() {
+                gpid = p;
+                break;
+            }
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    }
+    assert!(gpid > 0, "grandchild pidfile missing");
+    // Laisse le watcher/on_agent_exit faire son travail (poll 2 s).
+    tokio::time::sleep(std::time::Duration::from_secs(3)).await;
+    assert!(pid_dead(gpid), "grandchild pid {gpid} survived leader exit");
+    let _ = std::fs::remove_dir_all(&dir);
+}

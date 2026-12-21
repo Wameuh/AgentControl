@@ -62,7 +62,14 @@ pub fn isolate_std(_cmd: &mut std::process::Command) {}
 /// `Child::kill` partout où l'enfant a été isolé — `Child::kill` ne
 /// vise que le pid et laisse les petits-enfants orphelins.
 pub async fn kill_tree(child: &mut tokio::process::Child) {
-    if let Some(pid) = child.id() {
+    kill_tree_with_fallback(child, None).await;
+}
+
+/// Idem avec un pid de repli : une fois l'enfant moissonné
+/// (`try_wait`/`wait`), `Child::id()` rend `None` mais le groupe
+/// survit — le pid du leader reste la base du killpg.
+pub async fn kill_tree_with_fallback(child: &mut tokio::process::Child, fallback_pid: Option<u32>) {
+    if let Some(pid) = child.id().or(fallback_pid) {
         kill_group_of(pid);
     }
     let _ = child.start_kill();
@@ -76,12 +83,18 @@ pub fn kill_tree_std(child: &mut std::process::Child) {
     let _ = child.wait();
 }
 
-/// killpg du groupe de `pid` — pgid = pid pour un enfant isolé. Pour
-/// un orphelin quelconque (réconciliation boot) le pgid est lu via
-/// getpgid : un petit-enfant survivant a le pgid de son leader mort.
+/// killpg du groupe de `pid`. Pour un enfant isolé au spawn le pgid
+/// vaut le pid du leader — on tente donc `kill(-pid)` EN PREMIER :
+/// ça marche même quand le leader est déjà mort/moissonné (le groupe
+/// survit à son chef tant qu'il a des membres), ce que getpgid ne
+/// permet plus (ESRCH sur un pid disparu). Repli getpgid pour un
+/// éventuel enfant non isolé.
 #[cfg(unix)]
 fn kill_group_of(pid: u32) {
     unsafe {
+        if libc::kill(-(pid as libc::pid_t), libc::SIGKILL) == 0 {
+            return;
+        }
         let pgid = libc::getpgid(pid as libc::pid_t);
         if pgid > 0 {
             libc::kill(-pgid, libc::SIGKILL);
@@ -336,12 +349,41 @@ pub struct OrphanProc {
     pub cmdline: String,
 }
 
+/// Chaîne des parents du démon (ppid → … → 1), via /proc — les
+/// subreapers qui adopteront ses orphelins (systemd --user dans
+/// l'install packagée). Un orphelin adopté par l'un d'eux a un parent
+/// VIVANT : sans cette liste le scan est aveugle (ppid ≠ 1).
+#[cfg(unix)]
+fn ancestor_pids(self_pid: u32) -> HashSet<u32> {
+    let mut out = HashSet::new();
+    let mut cur = self_pid;
+    for _ in 0..32 {
+        let Ok(stat) = std::fs::read_to_string(format!("/proc/{cur}/stat")) else {
+            break;
+        };
+        let Some(rp) = stat.rfind(')') else { break };
+        let f: Vec<&str> = stat[rp + 1..].split_whitespace().collect();
+        let Some(ppid) = f.get(1).and_then(|s| s.parse::<u32>().ok()) else {
+            break;
+        };
+        if ppid <= 1 || !out.insert(ppid) {
+            break;
+        }
+        cur = ppid;
+    }
+    out
+}
+
 /// Scanne les process orphelins ressemblant à des agents — unix
 /// seulement (sysinfo + /proc). Critères DEUX fois exigeants :
 ///
-/// - orphelin : ppid == 1 (reparenté à init) OU parent disparu de la
-///   table (course de scan) — un agent vivant d'un AUTRE démon a pour
-///   père ce démon (ppid ≠ 1) et n'est jamais touché ;
+/// - orphelin : ppid == 1 (reparenté à init), parent disparu de la
+///   table (course de scan), parent dans la chaîne d'ancêtres du
+///   démon (adoption par le subreaper de supervision — systemd
+///   --user dans l'install packagée), ou — pour un process marqué —
+///   pid du marqueur désignant un démon mort : un agent vivant d'un
+///   AUTRE démon a pour père ce démon (ppid ≠ 1, non ancêtre) et
+///   n'est jamais touché ;
 /// - agent : env `MARKER_ENV` présent (spawns post-#546 — tout le
 ///   sous-arbre la porte) OU la cmdline ressemble à une commande de
 ///   profil au sens de `ProfilePatterns` : basename d'argv[0] d'un
@@ -360,6 +402,15 @@ pub struct OrphanProc {
 /// Le kill est laissé à l'appelant (`kill_orphan`).
 #[cfg(unix)]
 pub fn find_orphan_agents(patterns: &ProfilePatterns, self_pid: u32) -> Vec<OrphanProc> {
+    find_orphan_agents_inner(patterns, self_pid, &ancestor_pids(self_pid))
+}
+
+#[cfg(unix)]
+fn find_orphan_agents_inner(
+    patterns: &ProfilePatterns,
+    self_pid: u32,
+    ancestors: &HashSet<u32>,
+) -> Vec<OrphanProc> {
     use sysinfo::{Pid, ProcessRefreshKind, ProcessesToUpdate, System, UpdateKind};
     let mut sys = System::new();
     sys.refresh_processes_specifics(
@@ -374,8 +425,11 @@ pub fn find_orphan_agents(patterns: &ProfilePatterns, self_pid: u32) -> Vec<Orph
     struct Scan {
         pid: u32,
         ppid: u32,
-        orphan: bool,
+        /// ppid == 1 ou parent disparu — critère orphelin « dur ».
+        orphan_base: bool,
         marked: bool,
+        /// Valeur du marqueur (pid du démon ayant spawné) si parsable.
+        marker_pid: Option<u32>,
         pgid: i32,
         args: Vec<String>,
     }
@@ -385,10 +439,15 @@ pub fn find_orphan_agents(patterns: &ProfilePatterns, self_pid: u32) -> Vec<Orph
     for (pid, p) in sys.processes() {
         let pid_u = pid.as_u32();
         let pgid = unsafe { libc::getpgid(pid_u as libc::pid_t) };
-        let marked = p
-            .environ()
-            .iter()
-            .any(|e| e.to_string_lossy().starts_with(&format!("{MARKER_ENV}=")));
+        let marker_pid = p.environ().iter().find_map(|e| {
+            let e = e.to_string_lossy();
+            e.strip_prefix(&format!("{MARKER_ENV}="))
+                .and_then(|v| v.parse::<u32>().ok())
+        });
+        let marked = marker_pid.is_some()
+            || p.environ()
+                .iter()
+                .any(|e| e.to_string_lossy().starts_with(&format!("{MARKER_ENV}=")));
         if !marked && pgid > 0 {
             *unmarked_per_group.entry(pgid).or_default() += 1;
         }
@@ -405,8 +464,9 @@ pub fn find_orphan_agents(patterns: &ProfilePatterns, self_pid: u32) -> Vec<Orph
         scans.push(Scan {
             pid: pid_u,
             ppid,
-            orphan: ppid == 1 || !parent_alive,
+            orphan_base: ppid == 1 || !parent_alive,
             marked,
+            marker_pid,
             pgid,
             args,
         });
@@ -419,7 +479,16 @@ pub fn find_orphan_agents(patterns: &ProfilePatterns, self_pid: u32) -> Vec<Orph
     };
     let mut out = Vec::new();
     for s in &scans {
-        if !s.orphan {
+        // Orphelin « dur » (ppid 1 / parent disparu) OU adopté par un
+        // ancêtre du démon (subreaper de supervision) OU — marqué —
+        // dont le pid du marqueur ne désigne plus aucun process
+        // (démon d'origine mort, quel que soit le parent adoptif).
+        let marker_dead = s
+            .marker_pid
+            .map(|mp| !sys.processes().contains_key(&Pid::from_u32(mp)))
+            .unwrap_or(false);
+        let orphan = s.orphan_base || ancestors.contains(&s.ppid) || (s.marked && marker_dead);
+        if !orphan {
             continue;
         }
         let argv0 = s.args.first().and_then(|a| basename(a.as_str()));
@@ -589,6 +658,16 @@ mod tests {
 
     #[cfg(unix)]
     fn pid_alive(pid: u32) -> bool {
+        // Un zombie (parent subreaper vivant ne le récolte pas
+        // forcément) répond encore à kill(pid, 0) — état « Z » dans
+        // /proc/<pid>/stat = mort pour nos besoins.
+        if let Ok(stat) = std::fs::read_to_string(format!("/proc/{pid}/stat")) {
+            if let Some(rp) = stat.rfind(')') {
+                if stat[rp + 1..].split_whitespace().next() == Some("Z") {
+                    return false;
+                }
+            }
+        }
         unsafe { libc::kill(pid as i32, 0) == 0 }
     }
 
@@ -881,6 +960,166 @@ mod tests {
             libc::kill(child_alive.id() as i32, libc::SIGKILL);
         }
         let _ = child_alive.wait();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Subreaper Linux (PR_SET_CHILD_SUBREAPER=36) : python qui
+    /// adoptera les orphelins de son descendant direct. `inner_cmd`
+    /// est exécuté par un `sh` enfant — quand ce sh meurt, ses
+    /// enfants sont adoptés par le subreaper (ppid = son pid, VIVANT
+    /// — le cas systemd --user de l'install packagée).
+    #[cfg(target_os = "linux")]
+    fn spawn_subreaper(dir: &Path, inner_cmd: &str) -> (u32, std::process::Child) {
+        let script = dir.join("subreaper.py");
+        std::fs::write(
+            &script,
+            format!(
+                "import ctypes,os,sys,time\n\
+                 ctypes.CDLL(None).prctl(36,1,0,0,0)\n\
+                 if os.fork()==0:\n    os.execvp(\"sh\",[\"sh\",\"-c\",sys.argv[1]])\n\
+                 time.sleep(300)\n"
+            ),
+        )
+        .unwrap();
+        let py = ["/usr/bin/python3", "/usr/local/bin/python3"]
+            .iter()
+            .find(|p| Path::new(p).exists())
+            .expect("python3")
+            .to_string();
+        let c = std::process::Command::new(py)
+            .arg(&script)
+            .arg(inner_cmd)
+            .spawn()
+            .unwrap();
+        let pid = c.id();
+        // Le fork+exec du sh est quasi immédiat ; on rend la main,
+        // l'appelant attend le pidfile de l'orphelin.
+        (pid, c)
+    }
+
+    /// Adoption par subreaper (#546) : un orphelin legacy n'est PAS
+    /// forcément reparenté à init — sous systemd --user il rejoint le
+    /// subreaper VIVANT. Deux filets : le parent dans les ancêtres du
+    /// scan (find_orphan_agents_inner injecte la liste) et, pour les
+    /// marqués, le pid du marqueur pointant un démon mort.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn boot_reconcile_sees_subreaper_adopted_orphans() {
+        let Some(_) = ["/usr/bin/python3", "/usr/local/bin/python3"]
+            .iter()
+            .find(|p| Path::new(p).exists())
+        else {
+            eprintln!("python3 missing — test skipped");
+            return;
+        };
+        let dir = std::env::temp_dir().join(format!("ac-subreap-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let sleep_bin = ["/bin/sleep", "/usr/bin/sleep"]
+            .iter()
+            .find(|p| Path::new(p).exists())
+            .expect("sleep binary")
+            .to_string();
+        let link = dir.join("codex-acp-sub546");
+        std::os::unix::fs::symlink(&sleep_bin, &link).unwrap();
+
+        // Pid « démon mort » garanti : au-delà de pid_max, jamais
+        // attribué — le marqueur pointe un daemon disparu.
+        let dead_pid: u32 = 4_000_000_000;
+
+        // Le sh interne spawnde DEUX orphelins-candidats puis meurt :
+        // le pattern nu (adoption → ancêtres) et le marqué mort
+        // (adoption → marker_dead, même sans ancêtres).
+        let pf_pat = dir.join("adopted-pattern.pid");
+        let pf_mk = dir.join("adopted-marked.pid");
+        let inner = format!(
+            "{} 300 & echo $! > {}; env {MARKER_ENV}={dead_pid} {} 300 & echo $! > {}; sleep 0.5",
+            link.display(),
+            pf_pat.display(),
+            link.display(),
+            pf_mk.display(),
+        );
+        let (sub_pid, mut sub) = spawn_subreaper(&dir, &inner);
+
+        let read_pid = |pf: &Path| -> u32 {
+            for _ in 0..150 {
+                if let Ok(t) = std::fs::read_to_string(pf) {
+                    if let Ok(p) = t.trim().parse::<u32>() {
+                        return p;
+                    }
+                }
+                std::thread::sleep(std::time::Duration::from_millis(20));
+            }
+            panic!("pidfile {} never written", pf.display());
+        };
+        let pid_pattern = read_pid(&pf_pat);
+        let pid_marked = read_pid(&pf_mk);
+        // Attendre l'adoption par le subreaper (ppid == sub_pid).
+        let adopted = |pid: u32| -> bool {
+            for _ in 0..150 {
+                if let Ok(stat) = std::fs::read_to_string(format!("/proc/{pid}/stat")) {
+                    if let Some(rp) = stat.rfind(')') {
+                        let f: Vec<&str> = stat[rp + 1..].split_whitespace().collect();
+                        if f.get(1).and_then(|s| s.parse::<u32>().ok()) == Some(sub_pid) {
+                            return true;
+                        }
+                    }
+                }
+                std::thread::sleep(std::time::Duration::from_millis(20));
+            }
+            false
+        };
+        assert!(
+            adopted(pid_pattern),
+            "pattern orphan never adopted by subreaper"
+        );
+        assert!(
+            adopted(pid_marked),
+            "marked orphan never adopted by subreaper"
+        );
+
+        let patterns = ProfilePatterns::from_commands(
+            [vec!["codex-acp-sub546".to_string()]]
+                .iter()
+                .map(Vec::as_slice),
+        );
+        // Avec les ancêtres injectés : le pattern est vu ; le marqué
+        // l'est aussi (marker_dead ne dépend pas des ancêtres).
+        let found =
+            find_orphan_agents_inner(&patterns, std::process::id(), &HashSet::from([sub_pid]));
+        let pids: HashSet<u32> = found.iter().map(|o| o.pid).collect();
+        assert!(
+            pids.contains(&pid_pattern),
+            "subreaper-adopted pattern orphan missed: {found:?}"
+        );
+        assert!(
+            pids.contains(&pid_marked),
+            "subreaper-adopted marked orphan missed: {found:?}"
+        );
+        // Sans ancêtres (subreaper hors de la chaîne) : le pattern
+        // redevient invisible — le marqué reste vu via marker_dead.
+        let found_noanc = find_orphan_agents_inner(&patterns, std::process::id(), &HashSet::new());
+        let pids_noanc: HashSet<u32> = found_noanc.iter().map(|o| o.pid).collect();
+        assert!(!pids_noanc.contains(&pid_pattern));
+        assert!(pids_noanc.contains(&pid_marked));
+
+        let ours: HashSet<u32> = [pid_pattern, pid_marked].into_iter().collect();
+        for o in found.iter().filter(|o| ours.contains(&o.pid)) {
+            kill_orphan(o);
+        }
+        for _ in 0..150 {
+            if !pid_alive(pid_pattern) && !pid_alive(pid_marked) {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+        assert!(!pid_alive(pid_pattern));
+        assert!(!pid_alive(pid_marked));
+
+        unsafe {
+            libc::kill(sub_pid as i32, libc::SIGKILL);
+        }
+        let _ = sub.wait();
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
