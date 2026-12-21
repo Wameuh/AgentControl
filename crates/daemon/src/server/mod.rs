@@ -803,12 +803,16 @@ impl Daemon {
     /// avec l'ancien démon : ils ne seront JAMAIS réattachés — la
     /// reprise passe par session/load (auto_resume / resume_session),
     /// pas par adoption du process. On les tue donc tous, par groupe
-    /// de processus. Deux garde-fous : seuls les orphelins (ppid 1 ou
-    /// parent disparu) sont candidats — un agent vivant d'un autre
-    /// démon ou d'un parent légitime n'est jamais touché ; et
-    /// l'appariement exige le marqueur env `AGENTCONTROL_AGENT_TREE`
-    /// (tout spawn post-#546) ou un argv[0] connu des profils
-    /// (orphelins pré-marqueur).
+    /// de processus. Garde-fous : seuls les orphelins sont candidats —
+    /// ppid 1 / parent disparu pour tous, ou parent = ancêtre du
+    /// démon (subreaper de supervision, ex. systemd --user) pour les
+    /// process marqués ; et un process marqué n'est retenu que s'il
+    /// appartient à un arbre adaptateur prouvé (cmdline de profil,
+    /// pgid d'un leader prouvé, ou groupe sans leader vivant tout
+    /// marqué) — le marqueur env `AGENTCONTROL_AGENT_TREE`, hérité
+    /// par tout ce que l'agent lance, ne suffit pas seul. Les
+    /// orphelins pré-marqueur passent par la cmdline de profil
+    /// (`ProfilePatterns`).
     async fn reconcile_orphan_agents(self: &Arc<Self>) {
         let patterns = {
             let agents = self.agents.read().await;

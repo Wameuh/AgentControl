@@ -541,6 +541,12 @@ impl Session {
             tokio::spawn(async move {
                 loop {
                     tokio::time::sleep(std::time::Duration::from_secs(2)).await;
+                    // Génération périmée (respawn) : le slot child
+                    // appartient au process de remplacement — ne pas
+                    // le surveiller, un watcher dédié est déjà posé.
+                    if session.spawn_gen.load(Ordering::SeqCst) != gen {
+                        break;
+                    }
                     let exited = {
                         let mut slot = session.child.lock().unwrap();
                         match slot.as_mut() {
@@ -1433,6 +1439,12 @@ impl Session {
             // killpg du groupe. cpid couvre le cas où le child a déjà
             // été moissonné par le watcher (id() → None) (#546).
             crate::procgroup::kill_tree_with_fallback(c, cpid).await;
+        }
+        // Un respawn a pu prendre le relais pendant l'attente du kill
+        // (le child a été moissonné puis remplacé) — ne pas solder les
+        // pending ni marquer dead au nom de la vieille génération.
+        if self.spawn_gen.load(Ordering::SeqCst) != gen {
+            return;
         }
         self.flush_text();
         // Rejeter tout ce qui attend une réponse de l'agent
