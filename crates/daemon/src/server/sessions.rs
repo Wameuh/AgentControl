@@ -3267,6 +3267,11 @@ fn run_override_cmd(cmdline: &str, cwd: &str) -> Result<()> {
     // Groupe dédié : le timeout ne doit pas laisser les enfants de la
     // commande orphelins (même classe de fuite que les adaptateurs).
     crate::procgroup::isolate_std(&mut command);
+    // Marqueur comme les autres spawns d'agents : un orphelin de cette
+    // commande est reconnu au boot même si ses args ne matchent aucun
+    // pattern de profil.
+    let (mk, mv) = crate::procgroup::marker();
+    command.env(mk, mv);
     let mut child = command.spawn().with_context(|| "spawn override sh -c")?;
     let mut err = child.stderr.take();
     let err_reader = std::thread::spawn(move || {

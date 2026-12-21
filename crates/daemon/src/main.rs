@@ -714,10 +714,18 @@ async fn serve(root: &std::path::Path) -> Result<()> {
     // un spawn en vol avorte au lieu de déposer un process que plus
     // rien ne tuerait.
     {
-        let sessions = d_shutdown.sessions.read().await;
-        for s in sessions.values() {
-            s.kill_for_respawn().await;
+        let sessions: Vec<_> = d_shutdown.sessions.read().await.values().cloned().collect();
+        // En parallèle + borne : un leader en D-state ne doit pas
+        // retarder la mort des autres arbres ni le shutdown.
+        let mut set = tokio::task::JoinSet::new();
+        for s in sessions {
+            set.spawn(async move {
+                let _ =
+                    tokio::time::timeout(std::time::Duration::from_secs(10), s.kill_for_respawn())
+                        .await;
+            });
         }
+        while set.join_next().await.is_some() {}
     }
     // Composants managés : SIGTERM gracieux aux `process` vivants —
     // même destin que les agents, ils meurent avec le démon (et les

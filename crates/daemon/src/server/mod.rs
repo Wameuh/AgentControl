@@ -835,7 +835,7 @@ impl Daemon {
                 "orphaned agent process killed at boot: pid {} pgid-tree via {} ({})",
                 o.pid, o.via, o.cmdline
             );
-            crate::procgroup::kill_orphan(o.pid);
+            crate::procgroup::kill_orphan(o);
         }
         if !orphans.is_empty() {
             info!(
