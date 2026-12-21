@@ -4421,7 +4421,13 @@ async fn agent_exit_is_handled_once() {
     assert!(ok && s.is_alive());
     // Mort subite non sollicitée : ni kill() ni handshake raté — les
     // DEUX chemins (EOF + watcher) arrivent pour la même gen.
-    let cpid = s.child_pid.lock().unwrap().expect("child pid after spawn");
+    let cpid = s
+        .child
+        .lock()
+        .unwrap()
+        .as_ref()
+        .and_then(|(_, p)| *p)
+        .expect("child pid after spawn");
     unsafe { libc::kill(cpid as i32, libc::SIGKILL) };
     // Watcher (poll 2 s) + EOF reader — laisser les deux passer.
     tokio::time::sleep(std::time::Duration::from_secs(3)).await;

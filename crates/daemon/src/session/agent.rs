@@ -528,30 +528,36 @@ impl Session {
         }
 
         let cpid = child.id();
-        *self.child.lock().unwrap() = Some(child);
-        *self.child_pid.lock().unwrap() = cpid;
+        *self.child.lock().unwrap() = Some((child, cpid));
         // Surveillance de sortie du leader : l'EOF stdout peut ne
         // jamais arriver si un descendant hérite du pipe — try_wait
         // périodique détecte la mort du process et emprunte le même
         // chemin de nettoyage que la fin du reader (killpg de
-        // l'arbre, #546). try_wait moissonne le child : child_pid
-        // garde le pid pour le killpg dans on_agent_exit.
+        // l'arbre, #546). try_wait moissonne le child : le pid
+        // stocké dans le slot garde la base du killpg dans
+        // on_agent_exit.
         {
             let session = Arc::clone(self);
+            let watched_pid = cpid;
             tokio::spawn(async move {
                 loop {
                     tokio::time::sleep(std::time::Duration::from_secs(2)).await;
                     // Génération périmée (respawn) : le slot child
                     // appartient au process de remplacement — ne pas
                     // le surveiller, un watcher dédié est déjà posé.
+                    // Le pid surveillé doit aussi correspondre : un
+                    // try_wait sur le child du successeur le
+                    // moissonnerait prématurément.
                     if session.spawn_gen.load(Ordering::SeqCst) != gen {
                         break;
                     }
                     let exited = {
                         let mut slot = session.child.lock().unwrap();
                         match slot.as_mut() {
-                            Some(c) => matches!(c.try_wait(), Ok(Some(_))),
-                            None => break,
+                            Some((c, pid)) if *pid == watched_pid => {
+                                matches!(c.try_wait(), Ok(Some(_)))
+                            }
+                            _ => break,
                         }
                     };
                     if exited {
@@ -1406,11 +1412,12 @@ impl Session {
         }
         *self.stdin_tx.lock().unwrap() = None;
         let c = { self.child.lock().unwrap().take() };
-        if let Some(mut c) = c {
+        if let Some((mut c, cpid)) = c {
             // killpg : l'adaptateur npm est un arbre (wrapper → binaire
             // natif) — tuer le seul leader laisserait les enfants
-            // orphelins (#546).
-            crate::procgroup::kill_tree(&mut c).await;
+            // orphelins (#546). cpid : fallback si le watcher a déjà
+            // moissonné le child (id() → None).
+            crate::procgroup::kill_tree_with_fallback(&mut c, cpid).await;
         }
     }
 
@@ -1429,16 +1436,13 @@ impl Session {
             return;
         }
         *self.stdin_tx.lock().unwrap() = None;
-        let (mut c, cpid) = {
-            let mut slot = self.child.lock().unwrap();
-            (slot.take(), *self.child_pid.lock().unwrap())
-        };
-        if let Some(c) = c.as_mut() {
+        let taken = { self.child.lock().unwrap().take() };
+        if let Some((mut c, cpid)) = taken {
             // Mort subite du leader : l'arbre (wrapper → binaire
             // natif → outils) ne doit pas survivre en orphelins —
             // killpg du groupe. cpid couvre le cas où le child a déjà
             // été moissonné par le watcher (id() → None) (#546).
-            crate::procgroup::kill_tree_with_fallback(c, cpid).await;
+            crate::procgroup::kill_tree_with_fallback(&mut c, cpid).await;
         }
         // Un respawn a pu prendre le relais pendant l'attente du kill
         // (le child a été moissonné puis remplacé) — ne pas solder les
@@ -2256,11 +2260,12 @@ impl Session {
         // on_agent_exit n'y posera pas de last_error.
         self.expected_exit.store(true, Ordering::SeqCst);
         let c = { self.child.lock().unwrap().take() };
-        if let Some(mut c) = c {
+        if let Some((mut c, cpid)) = c {
             // killpg : l'enfant est isolé dans son groupe au spawn —
             // l'arbre entier (wrapper npm → binaire natif) meurt avec
-            // lui, pas seulement le leader (#546).
-            crate::procgroup::kill_tree(&mut c).await;
+            // lui, pas seulement le leader (#546). cpid : fallback si
+            // le watcher a déjà moissonné le child (id() → None).
+            crate::procgroup::kill_tree_with_fallback(&mut c, cpid).await;
         }
     }
 

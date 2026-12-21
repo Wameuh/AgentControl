@@ -12,11 +12,14 @@
 //! 2. `kill_tree` — à chaque mort volontaire (fin de session, rm,
 //!    stop, sleep, clear, probe, spawn raté) on tue le GROUPE, pas
 //!    seulement l'enfant ;
-//! 3. `find_orphan_agents` — au boot, scan des orphelins (ppid 1 ou
-//!    parent disparu) qui ressemblent à un agent : marqués
-//!    `MARKER_ENV` (tout spawn post-#546, env héritée par le
-//!    sous-arbre) ou argv[0] correspondant aux commandes connues des
-//!    profils (orphelins d'avant le marqueur). Les sessions ne sont
+//! 3. `find_orphan_agents` — au boot, scan des orphelins (ppid 1,
+//!    parent disparu, ou parent = ancêtre du démon pour les marqués)
+//!    qui ressemblent à un agent : marqués `MARKER_ENV` (tout spawn
+//!    post-#546, env héritée par le sous-arbre) ET rattachés à un
+//!    arbre adaptateur prouvé (cmdline de profil ou pgid d'un
+//!    leader prouvé), ou argv[0] correspondant aux commandes
+//!    connues des profils (orphelins d'avant le marqueur). Les
+//!    sessions ne sont
 //!    JAMAIS réattachées à un ancien process (le stdio ACP est mort
 //!    avec l'ancien démon) — un orphelin est par définition
 //!    inutilisable, la reprise passe par session/load.
@@ -443,11 +446,12 @@ fn proc_gone(sys: &sysinfo::System, pid: u32) -> bool {
 /// - preuve d'appartenance à l'arbre adaptateur, exigée pour TOUT
 ///   process marqué (orphelin dur compris) : `AGENTCONTROL_AGENT_TREE`
 ///   est hérité par tout ce que l'agent lance (`nohup`, `setsid`,
-///   tmux…) — un daemon utilisateur détaché la conserve sans
-///   appartenir à l'arbre. Preuves acceptées : cmdline matchant
-///   `ProfilePatterns`, pgid d'un leader prouvé (marqué + pattern +
-///   pid == pgid), ou groupe sans leader vivant entièrement marqué
-///   dont le process n'est pas leader (descendant du wrapper mort).
+///   tmux, daemons détachés) — un worker utilisateur dans un groupe
+///   sans leader vivant la conserve sans appartenir à l'arbre.
+///   Preuves acceptées : cmdline matchant `ProfilePatterns`, ou pgid
+///   d'un leader prouvé (marqué + pattern + pid == pgid). Tout le
+///   reste passe en faux négatif — un orphelin adaptateur résiduel
+///   est préférable à un SIGKILL sur un process utilisateur.
 ///
 /// `kill_group` n'est vrai que pour un orphelin « marker » dont le
 /// pgid ne contient QUE des process marqués — un killpg ne peut alors
@@ -559,27 +563,20 @@ fn find_orphan_agents_inner(
 
     // Preuve d'appartenance à un arbre adaptateur — exigée pour
     // TOUT process marqué, orphelin « dur » compris : le marqueur
-    // est hérité (`nohup`, tmux, `setsid`…) et ne dit rien de
-    // l'appartenance réelle. Trois formes :
+    // est hérité (`nohup`, `setsid`, tmux, serveurs détachés) et ne
+    // dit rien de l'appartenance réelle. Deux formes seulement :
     //  - sa cmdline matche `ProfilePatterns` ;
-    //  - son pgid est celui d'un leader prouvé (ancré plus haut) ;
-    //  - groupe SANS leader vivant entièrement marqué et il n'est
-    //    pas lui-même leader (pid != pgid) — le cas typique d'un
-    //    descendant dont le leader isolé est mort (binaire natif
-    //    `codex` reparenté à init dans le groupe du wrapper mort).
+    //  - son pgid est celui d'un leader prouvé (ancré plus haut).
+    // Un « groupe sans leader vivant tout marqué » n'est PAS une
+    // preuve : un daemon utilisateur détaché (`setsid sh -c 'worker &
+    // exit'`) produit exactement cette forme sans être un arbre
+    // adaptateur — le binaire natif orphelin passe en faux négatif.
     let group_all_marked =
         |s: &Scan| s.pgid > 0 && unmarked_per_group.get(&s.pgid).copied().unwrap_or(0) == 0;
-    let leader_dead = |s: &Scan| {
-        u32::try_from(s.pgid)
-            .map(|g| proc_gone(&sys, g))
-            .unwrap_or(false)
-    };
 
     let mut out = Vec::new();
     for s in &scans {
-        let proven = s.pattern_hit
-            || anchor_pgids.contains(&s.pgid)
-            || (group_all_marked(s) && s.pgid != s.pid as i32 && leader_dead(s));
+        let proven = s.pattern_hit || anchor_pgids.contains(&s.pgid);
         if s.marked {
             // Orphelin « dur » (ppid 1 / parent disparu) ou « soft »
             // (parent = ancêtre du démon : adoption par le subreaper
@@ -786,11 +783,14 @@ mod tests {
             &format!("env {MARKER_ENV}=1 {sleep_bin} 300"),
             true,
         );
-        // POSITIF « groupe à leader mort » : sleep marqué, non
-        // leader (pid != pgid), seul membre d'un groupe tout marqué
-        // dont le leader (sh setsid) est déjà mort — le cas du
-        // binaire natif `codex` orphelin dans le groupe du wrapper
-        // disparu. Tué via « marker » + killpg.
+        // NÉGATIF « daemon utilisateur détaché » : sleep marqué,
+        // non leader (pid != pgid), seul membre d'un groupe tout
+        // marqué dont le leader (sh setsid) est mort — la forme
+        // exacte du binaire natif orphelin, mais aussi celle d'un
+        // `setsid sh -c 'worker & exit'` utilisateur : sans
+        // corrélation positive avec l'adaptateur, il doit survivre
+        // (faux négatif assumé — un orphelin résiduel vaut mieux
+        // qu'un SIGKILL hors périmètre).
         let dl_pidfile = dir.join("deadleader-sleep.pid");
         let pid_deadleader = {
             // Le sh interne vit 0,3 s puis meurt : son enfant sleep
@@ -1004,8 +1004,8 @@ mod tests {
             "marked+pattern orphan missed: {found:?}"
         );
         assert!(
-            pids.contains(&pid_deadleader),
-            "dead-leader-group marked orphan missed: {found:?}"
+            !pids.contains(&pid_deadleader),
+            "detached user daemon (dead leader, all-marked group) wrongly matched"
         );
         assert!(
             !pids.contains(&pid_marked_solo),
@@ -1067,7 +1067,6 @@ mod tests {
         // machine, qui ne nous appartiennent pas.
         let ours: HashSet<u32> = [
             pid_marked,
-            pid_deadleader,
             pid_pattern,
             pid_shared,
             pid_wrapper,
@@ -1085,7 +1084,6 @@ mod tests {
         // test aussi, la preuve que killpg n'a pas visé notre groupe.
         for _ in 0..150 {
             if !pid_alive(pid_marked)
-                && !pid_alive(pid_deadleader)
                 && !pid_alive(pid_pattern)
                 && !pid_alive(pid_shared)
                 && !pid_alive(pid_wrapper)
@@ -1099,7 +1097,6 @@ mod tests {
             std::thread::sleep(std::time::Duration::from_millis(20));
         }
         assert!(!pid_alive(pid_marked));
-        assert!(!pid_alive(pid_deadleader));
         assert!(!pid_alive(pid_pattern));
         assert!(!pid_alive(pid_shared));
         assert!(!pid_alive(pid_wrapper));
@@ -1112,6 +1109,7 @@ mod tests {
         assert!(pid_alive(pid_arg));
         assert!(pid_alive(pid_cli_plain));
         assert!(pid_alive(pid_marked_solo));
+        assert!(pid_alive(pid_deadleader));
         assert!(pid_alive(child_alive.id()));
         assert!(pid_alive(child_deadmark.id()));
         assert!(pid_alive(child_pattern_alive.id()));
@@ -1122,6 +1120,7 @@ mod tests {
             libc::kill(pid_arg as i32, libc::SIGKILL);
             libc::kill(pid_cli_plain as i32, libc::SIGKILL);
             libc::kill(pid_marked_solo as i32, libc::SIGKILL);
+            libc::kill(pid_deadleader as i32, libc::SIGKILL);
             libc::kill(child_alive.id() as i32, libc::SIGKILL);
             libc::kill(child_deadmark.id() as i32, libc::SIGKILL);
             libc::kill(child_pattern_alive.id() as i32, libc::SIGKILL);
