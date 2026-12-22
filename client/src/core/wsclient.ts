@@ -82,6 +82,16 @@ class WsClient {
    *  si — le démon émet exactement backlog.len() (#548). */
   private replayExpect = 0;
   private replayRx = 0;
+  /** Cache versionné du `pr_list` fusionné, par params sérialisés
+   *  (même motif que `pr_cache` du bridge Tauri, state.rs) : la
+   *  première page porte `if_version` → `unchanged` rend les rows
+   *  mémorisées sans transfert ; purgé à chaque mort de socket —
+   *  un cache survivant au reconnect pourrait viser un autre
+   *  démon/registre sous la même clé "web". */
+  private prCache = new Map<
+    string,
+    { version: string; rows: Record<string, unknown>[] }
+  >();
   private lastNet = { at: 0, rx: 0, tx: 0 };
   /** Dernier octet reçu — du trafic entrant récent prouve le transport
    *  vivant même quand une requête expire (démon lent ≠ lien mort). */
@@ -223,6 +233,7 @@ class WsClient {
         /* déjà morte */
       }
     }
+    this.prCache.clear();
     this.failAll(new Error(t("conn_offline")));
   }
 
@@ -258,6 +269,7 @@ class WsClient {
   private onDead(ws: WebSocket) {
     if (ws !== this.ws) return;
     this.ws = null;
+    this.prCache.clear();
     this.failAll(new Error(t("conn_offline")));
     this.emit("conn-dead", { conn: WEB_CONN, why: "websocket closed" });
     void this.reverifyToken();
@@ -386,23 +398,37 @@ class WsClient {
 
   /** `pr_list` paginé via `pr_list_page` — même contrat que le bridge
    *  Tauri : pages bornées (~48 Kio côté démon), `next_offset` null =
-   *  fin ; repli sur `pr_list` (réponse unique) si le démon est trop
-   *  vieux (`parse: unknown variant`). */
+   *  fin ; `if_version` sur la 1re page rend `unchanged` → rows du
+   *  cache versionné (`prCache`, purgé au reconnect) ; repli sur
+   *  `pr_list` (réponse unique) si le démon est trop vieux
+   *  (`parse: unknown variant`). */
   private async prListAll(
     params: Record<string, unknown>,
   ): Promise<Record<string, unknown>[]> {
+    const cacheKey = JSON.stringify(params);
+    const cached = this.prCache.get(cacheKey);
     const all: Record<string, unknown>[] = [];
     let offset = 0;
+    // Version de la 1re page — le registre peut muter en cours de
+    // pagination : une page suivante avec une version différente
+    // signalerait un tableau incohérent → on repagine une fois.
+    let version: string | undefined;
+    let restarted = false;
     for (let i = 0; i < 40; i++) {
       let v: {
         prs?: Record<string, unknown>[];
         next_offset?: number | null;
+        version?: string;
+        unchanged?: boolean;
       };
       try {
         v = await this.callInner("pr_list_page", {
           ...params,
           limit: 50,
           offset,
+          ...(offset === 0 && cached
+            ? { if_version: cached.version }
+            : {}),
         });
       } catch (e) {
         const msg = e instanceof Error ? e.message : String(e);
@@ -416,6 +442,21 @@ class WsClient {
         }
         throw e;
       }
+      if (v.unchanged === true) {
+        if (cached) return cached.rows;
+        continue;
+      }
+      const pv = typeof v.version === "string" ? v.version : undefined;
+      if (version !== undefined && pv !== undefined && version !== pv) {
+        if (!restarted) {
+          restarted = true;
+          offset = 0;
+          all.length = 0;
+          version = undefined;
+          continue;
+        }
+      }
+      if (version === undefined) version = pv;
       const prs = v.prs;
       if (!Array.isArray(prs)) throw new Error("pr_list_page: malformed response");
       all.push(...prs);
@@ -423,6 +464,9 @@ class WsClient {
       if (typeof next === "number" && next > offset) {
         offset = next;
       } else {
+        if (version !== undefined) {
+          this.prCache.set(cacheKey, { version, rows: [...all] });
+        }
         return all;
       }
     }
