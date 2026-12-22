@@ -1055,6 +1055,13 @@ export class ChatView {
    *  ouverture (repli conservateur, contenu toujours correct). */
   async convCleared() {
     this.clearConv();
+    // Journal réinitialisé : les seqs repartent à 1 — la fenêtre de
+    // replay de l'ancien cycle ne veut plus rien dire (un event du
+    // nouveau cycle sous l'ancien plafond serait classé « rejeu » et
+    // ne partirait jamais en TTS).
+    this.replayCeil = 0;
+    this.replayFloor = 0;
+    this.replayHeadPending = false;
     this.scrollBottom();
     this.deps.onSessionChanged(); // les résultats pointent vers l'ancien journal
     if (!app.current) return;
@@ -2149,6 +2156,24 @@ export class ChatView {
         this.updateBottomBtn();
       }
       return;
+    }
+    // history_replayed live : fin d'un refill (fork/rebind) → la queue
+    // est rechargée (open forcé, cache jeté). Sauf si le marqueur tombe
+    // dans la fenêtre du replay `subscribe` : c'est un événement
+    // journalisé rejoué par l'ouverture à froid — le recharger
+    // rebouclerait (le reopen redemande la même fenêtre tant que le
+    // marqueur y reste). Fenêtre close ou jamais armée → live = refill.
+    // Le test est fait ICI, à la sortie des tampons : un marqueur
+    // arrivé pendant l'open est classé une fois la fenêtre connue.
+    if (live && ev.type === "history_replayed") {
+      const s = typeof ev.seq === "number" ? ev.seq : 0;
+      const replayed = this.replayCeil > 0 &&
+        s > this.replayFloor && s <= this.replayCeil;
+      if (!replayed) {
+        const cur = app.current;
+        if (cur) void this.open(cur.id, true, cur.conn ?? "");
+        return;
+      }
     }
     // Dédup par seq : un event déjà rendu ne se re-rend JAMAIS — quel
     // que soit le chemin (push reçu pendant un open() en vol,

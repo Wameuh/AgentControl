@@ -17,6 +17,10 @@ const MOCK = `(function () {
     J.push({ seq: s, ts: "x", type: s % 2 ? "user_message" : "agent_text",
              text: "hist " + s });
   }
+  // Marqueur de refill journalisé DANS la fenêtre initiale : le subscribe
+  // d'ouverture à froid le rejoue en live — ne doit PAS re-déclencher
+  // un open forcé (boucle de rechargement, revue PR #619).
+  J[54] = { seq: 55, ts: "x", type: "history_replayed", events: 20 };
   window.__J = J;
   const SESS = { id: "s1", conn: "local", agent: "devin", title: "HistLoss",
     cwd: "/x", created_at: "2026-10-20T10:00:00Z", native_session_id: "n1",
@@ -25,6 +29,7 @@ const MOCK = `(function () {
   const OTHER = { ...SESS, id: "s2", title: "Autre" };
   window.__missingCurrent = false;
   window.__lastSeq = J.length;
+  window.__subscribes = 0;
   function rpc(method, args) {
     switch (method) {
       case "list_sessions":
@@ -83,6 +88,7 @@ const MOCK = `(function () {
         case "connect": return p.then(() => ({ version: "9.9.9", sessions: 2, servers: 1 }));
         case "call": return p.then(() => rpc(args.method, args.params ?? {}));
         case "subscribe": {
+          window.__subscribes++;
           // Journal < INITIAL_PAGE → after=0 : tout le journal est
           // rejoué par le subscribe (#555), pas de pages events.
           const after = Number(args.afterSeq ?? args.after_seq ?? 0);
@@ -93,7 +99,10 @@ const MOCK = `(function () {
           }, 0);
           return p.then(() => ({
             replay_capable: true, replay_events: evs.length, replay_bytes: 0,
-            skipped: 0, last_seq: J.length, replay_after: after }));
+            skipped: 0,
+            last_seq: Math.max(window.__lastSeq, 0,
+              ...J.map((e) => e.seq ?? 0)),
+            replay_after: after }));
         }
         case "saved_connections": case "ssh_hosts": return p.then(() => []);
         case "other_instances": return p.then(() => []);
@@ -189,6 +198,15 @@ await sleep(1500);
 let s = await st();
 console.log("open:", JSON.stringify(s));
 check("open : historique rendu", s.n >= 55, JSON.stringify(s));
+// Le history_replayed du journal (seq 55) est rejoué par le subscribe :
+// il doit être rendu comme sysline SANS re-déclencher d'open — sinon
+// boucle (le reopen redemande la même fenêtre, #555 revue).
+const subsOpen = await p.evaluate(() => window.__subscribes);
+const m55 = await p.evaluate(() =>
+  document.querySelectorAll('#events .ev[data-seq="55"]').length);
+check("open : marqueur rejoué → 1 seul subscribe", subsOpen === 1,
+  `subscribes=${subsOpen}`);
+check("open : marqueur rendu une fois", m55 === 1, `count=${m55}`);
 
 // --- Trigger 1 : burst live mixte (stream actif réaliste) ---
 await trig("t1-burst");
@@ -377,6 +395,27 @@ await sleep(1200);
 s = await st();
 check("t12 : cleared parasite → vue re-peuplée (journal intact)",
   s.n >= 5, JSON.stringify(s));
+
+// --- Trigger 14 : history_replayed LIVE (vrai refill fork/rebind) —
+// journalisé côté démon puis poussé : la file doit être rechargée une
+// fois (open forcé → +1 subscribe) et le marqueur rendu une fois depuis
+// le journal rejoué. Distinction avec le cas « rejoué par la fenêtre »
+// couvert à l'ouverture (seq 55). ---
+await trig("t14-refill");
+const seq14 = await p.evaluate(() => {
+  const s = ++window.__lastSeq;
+  window.__J.push({ seq: s, ts: "x", type: "history_replayed", events: 4 });
+  return s;
+});
+const subs14 = await p.evaluate(() => window.__subscribes);
+await push("s1", { seq: seq14, ts: "x", type: "history_replayed", events: 4 });
+await sleep(1800);
+const subs14a = await p.evaluate(() => window.__subscribes);
+const dup14 = await p.evaluate((sq) =>
+  document.querySelectorAll(`#events .ev[data-seq="${sq}"]`).length, seq14);
+check("t14 : refill live → open forcé (+1 subscribe), marqueur ×1",
+  subs14a === subs14 + 1 && dup14 === 1,
+  JSON.stringify({ subs14, subs14a, dup14, seq14 }));
 
 console.log("\nremoved:", JSON.stringify(await removed()));
 console.log(`${pass} PASS, ${fail} FAIL`);
