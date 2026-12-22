@@ -24,6 +24,7 @@ use std::collections::{HashMap, HashSet};
 ///   statut terminale, souvent SANS contenu — le piège classique :
 ///   garder seulement « le dernier update » ou « le dernier porteur »
 ///   seuls casserait soit le statut, soit la sortie/le diff).
+///
 /// Les indices recouvrants sont dédupliqués ; les updates de statut
 /// transitoires et les snapshots intermédiaires sont omis. Les autres
 /// kinds passent intacts, l'ordre est préservé.
