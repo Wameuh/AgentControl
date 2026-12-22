@@ -4,7 +4,7 @@ version = "0.1.0"
 edition = "2021"
 build = "build.rs"
 links = "tauri-plugin-ac-download"
-description = "Téléchargements publics Android via MediaStore (dossier Download, visible dans l'app Fichiers)."
+description = "Téléchargements Android visibles (MediaStore sur API 29+, dossier externe app sinon)."
 
 # Crate indépendante du workspace racine — dépendance par path de
 # client/src-tauri, à l'image de tauri-plugin-ac-keystore.

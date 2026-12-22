@@ -3,11 +3,9 @@ package dev.agentcontrol.download
 import android.content.ContentValues
 import android.content.Context
 import android.net.Uri
-import android.os.Build
 import android.os.Environment
 import android.os.ParcelFileDescriptor
 import android.provider.MediaStore
-import android.util.Base64
 import android.webkit.MimeTypeMap
 import java.io.OutputStream
 import java.util.concurrent.ConcurrentHashMap
@@ -17,10 +15,8 @@ import java.util.concurrent.atomic.AtomicLong
 // entrée IS_PENDING dans Download/AgentControl, écriture par tranches,
 // puis publication (IS_PENDING=0) — visible immédiatement dans l'app
 // Fichiers, sans MANAGE_EXTERNAL_STORAGE ni chemin /storage direct.
-// API 29+ seulement : MediaStore.Downloads n'existe pas avant.
-class MediaStoreDownloads(private val context: Context) {
-
-  data class Opened(val id: Long, val path: String)
+// Backend API 29+ : DownloadPlugin bascule sur LegacyDownloads en dessous.
+class MediaStoreDownloads(private val context: Context) : DownloadStore {
 
   private class Session(
     val uri: Uri,
@@ -32,11 +28,8 @@ class MediaStoreDownloads(private val context: Context) {
   private val nextId = AtomicLong(1)
 
   @Synchronized
-  fun open(rawName: String): Opened {
-    require(Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
-      "MediaStore Downloads requires Android 10+"
-    }
-    val clean = cleanName(rawName)
+  override fun open(rawName: String): Opened {
+    val clean = cleanDownloadName(rawName)
     val resolver = context.contentResolver
     val values = ContentValues().apply {
       put(MediaStore.Downloads.DISPLAY_NAME, clean)
@@ -65,12 +58,8 @@ class MediaStoreDownloads(private val context: Context) {
   }
 
   @Synchronized
-  fun write(id: Long, data: String): Int {
-    val bytes = try {
-      Base64.decode(data, Base64.NO_WRAP)
-    } catch (e: IllegalArgumentException) {
-      throw IllegalArgumentException("invalid base64 chunk", e)
-    }
+  override fun write(id: Long, data: String): Int {
+    val bytes = decodeChunk(data)
     val session = sessions[id]
       ?: throw IllegalStateException("unknown download session $id")
     session.out.write(bytes)
@@ -78,7 +67,7 @@ class MediaStoreDownloads(private val context: Context) {
   }
 
   @Synchronized
-  fun close(id: Long): String {
+  override fun close(id: Long): String {
     val session = sessions[id]
       ?: throw IllegalStateException("unknown download session $id")
     try {
@@ -105,7 +94,7 @@ class MediaStoreDownloads(private val context: Context) {
   }
 
   @Synchronized
-  fun abort(id: Long) {
+  override fun abort(id: Long) {
     val session = sessions.remove(id) ?: return
     try {
       session.out.close()
@@ -130,17 +119,6 @@ class MediaStoreDownloads(private val context: Context) {
 
   private fun displayPath(displayName: String) =
     "${Environment.DIRECTORY_DOWNLOADS}/AgentControl/$displayName"
-
-  private fun cleanName(raw: String): String {
-    val name = raw.substringAfterLast('/').substringAfterLast('\\').trim()
-    val cleaned = name.map { c -> if (c < ' ' || c == '\u007F') '_' else c }
-      .joinToString("")
-    return if (cleaned.isEmpty() || cleaned == "." || cleaned == "..") {
-      "download"
-    } else {
-      cleaned
-    }
-  }
 
   private fun mimeFor(name: String): String {
     val ext = name.substringAfterLast('.', "").lowercase()

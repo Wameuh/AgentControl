@@ -1,7 +1,9 @@
-// Plugin ac-download — écriture des téléchargements utilisateur dans le
-// dossier public Download via MediaStore (scoped storage Android 10+).
-// Le consommateur est la commande `media_store_download_*` de
-// client/src-tauri — aucune commande n'est exposée à la webview.
+// Plugin ac-download — écriture des téléchargements utilisateur dans un
+// dossier de téléchargement visible : MediaStore.Downloads (API 29+,
+// scoped storage) ou répertoire externe de l'app (API 24-28). L'écriture
+// est déléguée au Kotlin (`DownloadPlugin.kt`). Le consommateur est la
+// commande `media_store_download_*` de client/src-tauri — aucune
+// commande n'est exposée à la webview.
 
 #[cfg(desktop)]
 mod desktop;

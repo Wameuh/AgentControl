@@ -30,13 +30,14 @@ pub(crate) fn write_download(path: String, data: String, append: bool) -> Result
     Ok(bytes.len() as u64)
 }
 
-// ---- Téléchargement public Android : MediaStore -----------------------
+// ---- Téléchargement Android : MediaStore / legacy ---------------------
 // write_download reste la voie desktop (chemin choisi par l'utilisateur).
 // Sur Android, le scoped storage interdit l'écriture directe dans
 // Download/ : le plugin ac-download passe par MediaStore (entrée
-// IS_PENDING puis publication) — visible dans l'app Fichiers sans
-// MANAGE_EXTERNAL_STORAGE. Ce sont des wrappers Rust-only : la webview
-// n'appelle jamais le plugin directement.
+// IS_PENDING puis publication) sur API 29+, avec repli sur le
+// répertoire externe de l'app en dessous — visible dans l'app Fichiers
+// sans MANAGE_EXTERNAL_STORAGE. Ce sont des wrappers Rust-only : la
+// webview n'appelle jamais le plugin directement.
 
 #[cfg(target_os = "android")]
 #[tauri::command]

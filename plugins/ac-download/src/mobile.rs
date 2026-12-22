@@ -4,15 +4,15 @@ use tauri::{
     AppHandle, Runtime,
 };
 
-/// Accès au téléchargement MediaStore depuis le Rust : chaque étape
+/// Accès au téléchargement public depuis le Rust : chaque étape
 /// (open/write/close/abort) est poussée au Kotlin via
 /// `run_mobile_plugin_async` — jamais de commande webview.
 pub struct Download<R: Runtime>(PluginHandle<R>);
 
 impl<R: Runtime> Download<R> {
-    /// Insère une entrée `IS_PENDING` dans `Download/AgentControl/` et
-    /// ouvre son flux — `@Command downloadOpen` Kotlin. Retour
-    /// `{"id", "path"}`.
+    /// Ouvre une session de téléchargement (MediaStore `IS_PENDING`
+    /// sur API 29+, fichier legacy sinon) — `@Command downloadOpen`
+    /// Kotlin. Retour `{"id", "path"}`.
     pub async fn download_open(&self, name: &str) -> crate::Result<serde_json::Value> {
         self.0
             .run_mobile_plugin_async("downloadOpen", serde_json::json!({ "name": name }))

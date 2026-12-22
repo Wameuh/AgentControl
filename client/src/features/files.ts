@@ -1908,9 +1908,10 @@ export class FileExplorer {
 
   /** Télécharge un fichier/dossier du workspace vers le disque local :
    *  infos (nom suggéré — .zip pour un dossier) → Android : session
-   *  MediaStore dans Download/AgentControl ; desktop : dialogue
-   *  « Enregistrer sous » → tranches base64 démon → write_download ou
-   *  media_store_download_*. Session/conn figées : un changement de
+   *  de téléchargement (MediaStore API 29+, dossier externe app sinon)
+   *  ; desktop : dialogue « Enregistrer sous » → tranches base64 démon
+   *  → write_download ou media_store_download_*. Session/conn figées :
+   *  un changement de
    *  session en cours de route n'envoie pas les tranches sur le mauvais
    *  serveur (la sysline disparaît au switch, le téléchargement finit). */
   private async downloadEntry(rel: string) {

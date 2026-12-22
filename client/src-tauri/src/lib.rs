@@ -231,7 +231,7 @@ pub fn run() {
         // (+ barres système lisibles dans les deux thèmes, Y4).
         .plugin(tauri_plugin_ac_device::init())
         // Téléchargements workspace → Download/AgentControl via
-        // MediaStore (scoped storage, visible dans l'app Fichiers).
+        // MediaStore (API 29+, scoped storage) ou dossier externe app.
         .plugin(tauri_plugin_ac_download::init())
         // Retour haptique : envoi, réponse à une demande, question au
         // premier plan — coupé avec les sons côté webview.

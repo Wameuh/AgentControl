@@ -1,6 +1,7 @@
 package dev.agentcontrol.download
 
 import android.app.Activity
+import android.os.Build
 import app.tauri.annotation.Command
 import app.tauri.annotation.TauriPlugin
 import app.tauri.plugin.Invoke
@@ -8,11 +9,17 @@ import app.tauri.plugin.JSObject
 import app.tauri.plugin.Plugin
 
 // Frontière Kotlin du plugin ac-download : le Rust pilote les sessions
-// MediaStore par tranches (même contrat que write_download, mais via
-// content:// — scoped storage safe).
+// de téléchargement par tranches (même contrat que write_download).
+// API 29+ → MediaStore.Downloads (dossier public, scoped storage) ;
+// API 24-28 → LegacyDownloads (répertoire externe de l'app, pas de
+// scoped storage) — minSdk 24 reste supporté sans régression.
 @TauriPlugin
 class DownloadPlugin(activity: Activity): Plugin(activity) {
-  private val store = MediaStoreDownloads(activity)
+  private val store: DownloadStore = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+    MediaStoreDownloads(activity)
+  } else {
+    LegacyDownloads(activity)
+  }
 
   @Command
   fun downloadOpen(invoke: Invoke) {
