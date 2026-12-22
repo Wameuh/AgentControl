@@ -38,6 +38,9 @@ const MOCK = `(function () {
   // présent mais AUCun champ de borne octet (replay_events/bytes/
   // replay_after) — le client doit retomber sur les pages events.
   window.__legacySub = location.search.includes("legacysub");
+  // ?omitreplayto=1 → réponse capable (replay_events/bytes/after) mais
+  // SANS replay_to — démon post-#346 pré-#619.
+  window.__omitReplayTo = location.search.includes("omitreplayto");
   window.__eventsCalls = 0;
   function rpc(method, args) {
     switch (method) {
@@ -137,8 +140,9 @@ const MOCK = `(function () {
             skipped: 0,
             last_seq: lastSeq,
             replay_after: after,
-            replay_to: replayTo ??
-              (evs.length ? evs[evs.length - 1].seq : after) }));
+            replay_to: window.__omitReplayTo ? null :
+              (replayTo ??
+                (evs.length ? evs[evs.length - 1].seq : after)) }));
         }
         case "saved_connections": case "ssh_hosts": return p.then(() => []);
         case "other_instances": return p.then(() => []);
@@ -542,6 +546,35 @@ check("t17 : skipped seul → repli pages events (events RPC appelé)",
   JSON.stringify({ t17, t17c }));
 check("t17 : fenêtre rendue via pages (events visibles)",
   t17s.n >= 50, JSON.stringify(t17s));
+
+// --- Trigger 18 : démon capable SANS replay_to (post-#346, pré-#619).
+// La fenêtre est armée sur last_seq (repli) mais la suppression
+// « history_replayed rejoué » n'est pas fiable : le marqueur
+// journalisé seq 55, rejoué par le subscribe, doit être traité comme
+// un vrai refill → open forcé (+1 subscribe), puis settle. ---
+await p.goto(BASE + "/?omitreplayto=1", { waitUntil: "networkidle0" });
+await p.waitForSelector("#btn-connect", { timeout: 15000 });
+await p.evaluate(() => document.querySelector("#btn-connect")?.click());
+await sleep(300);
+await p.type("#c-host", "local");
+await p.evaluate(() => document.querySelector("#c-go")?.click());
+await sleep(1200);
+await trig("t18-no-replay-to");
+const t18 = await p.evaluate(() => {
+  const subs0 = window.__subscribes;
+  const row = [...document.querySelectorAll(".sess")]
+    .find((r) => r.textContent?.includes("HistLoss"));
+  row?.click();
+  return { subs0 };
+});
+await sleep(3000);
+const t18c = await p.evaluate(() => window.__subscribes);
+const m55b = await p.evaluate(() =>
+  document.querySelectorAll('#events .ev[data-seq="55"]').length);
+check("t18 : sans replay_to → marqueur rejoué = refill (+2 subscribe)",
+  t18c === t18.subs0 + 2, JSON.stringify({ t18, t18c }));
+check("t18 : marqueur rendu une fois après settle", m55b === 1,
+  `count=${m55b}`);
 
 console.log("\nremoved:", JSON.stringify(await removed()));
 console.log(`${pass} PASS, ${fail} FAIL`);

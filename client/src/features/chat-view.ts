@@ -196,6 +196,13 @@ export class ChatView {
    *  nombre et en octets estimés pour la ligne d'ouverture. */
   private replayCeil = 0;
   private replayFloor = 0;
+  /** La fenêtre est adossée à `replay_to` exact (démon ≥ #619) : seule
+   *  alors un history_replayed live dans (floor, ceil] est sûr d'avoir
+   *  été rejoué. Sans replay_to (démon post-#346 pré-#619), last_seq
+   *  est relu après read_tail — un refill journalisé pendant la lecture
+   *  a un seq ≤ last_seq sans être dans le backlog : il doit rester un
+   *  vrai refill (open forcé), comme avant cette PR. */
+  private replayExact = false;
   private replayFirstNoted = false;
   /** Ouverture à froid soldée par le replay subscribe jusqu'à la tête
    *  du journal (after=0, skipped=0) : le marqueur « début » est posé
@@ -728,6 +735,7 @@ export class ChatView {
     this.replayArmed = false;
     this.replayCeil = 0;
     this.replayFloor = 0;
+    this.replayExact = false;
     this.replayFirstNoted = false;
     this.replayHeadPending = false;
     this.openPendingRx = [];
@@ -1051,6 +1059,7 @@ export class ChatView {
       if (subRes && ceil > floor) {
         this.replayCeil = ceil;
         this.replayFloor = floor;
+        this.replayExact = subRes.replay_to != null;
         this.replayFirstNoted = false;
       }
       if (telemetryActive() && annEv > 0) {
@@ -1104,6 +1113,7 @@ export class ChatView {
     // ne partirait jamais en TTS).
     this.replayCeil = 0;
     this.replayFloor = 0;
+    this.replayExact = false;
     this.replayHeadPending = false;
     this.scrollBottom();
     this.deps.onSessionChanged(); // les résultats pointent vers l'ancien journal
@@ -2220,7 +2230,8 @@ export class ChatView {
     if (live && ev.type === "history_replayed") {
       const s = typeof ev.seq === "number" ? ev.seq : 0;
       const refetch = ev.refetch === true;
-      const replayed = !refetch && this.replayCeil > 0 &&
+      const replayed = !refetch && this.replayExact &&
+        this.replayCeil > 0 &&
         s > this.replayFloor && s <= this.replayCeil;
       if (!replayed) {
         const cur = app.current;
@@ -2269,6 +2280,17 @@ export class ChatView {
     // jamais de lecture auto TTS dessus — ce n'est pas du flux live.
     const replayEv = live && this.replayCeil > 0 &&
       ev.seq > this.replayFloor && ev.seq <= this.replayCeil;
+    // La fenêtre de replay est soldée ICI, avant les early returns de
+    // rendu (dedup texte « skip » plus bas) : un event au seq plafond
+    // qui n'est pas rendu ne doit pas laisser le drain raté — sinon
+    // plus de pagination auto après replay tronqué, plus de marqueur
+    // de tête, et la classification replay/TTS reste prise dans
+    // l'ancienne fenêtre (#619 revue). Après replayEv : l'event au
+    // plafond reste classé rejeu le temps de son propre rendu.
+    if (this.replayCeil > 0 && this.maxRendered >= this.replayCeil) {
+      this.maybeFinishReplayHead();
+      this.closeReplayWindow();
+    }
     // Anti-doublon pensée/message : le même texte que le bloc texte
     // agent précédent (les events intermédiaires n'y coupent pas) n'est
     // pas rendu une seconde fois ; une pensée déjà affichée cède sa
