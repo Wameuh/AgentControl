@@ -2195,6 +2195,16 @@ export class ChatView {
       }
       return;
     }
+    // Dédup par seq : un event déjà rendu ne se re-rend JAMAIS — quel
+    // que soit le chemin (push reçu pendant un open() en vol,
+    // resubscribe/replay qui chevauche, double subscriber). Les
+    // retraits (trim, remplacement pensée→message) sortent le seq du
+    // set : un event évincé puis re-prépaginé re-rend normalement.
+    // tool_call_update n'a pas de nœud propre → jamais dans le set,
+    // son propre garde (updSeq) dédup les rejouées. Testé AVANT le cas
+    // history_replayed : un marqueur déjà rendu ne doit pas re-déclencher
+    // un open forcé.
+    if (this.renderedSeqs.has(ev.seq)) return;
     // history_replayed live : fin d'un refill (fork/rebind) → la queue
     // est rechargée (open forcé, cache jeté). Sauf si le marqueur tombe
     // dans la fenêtre du replay `subscribe` : c'est un événement
@@ -2230,14 +2240,6 @@ export class ChatView {
         return;
       }
     }
-    // Dédup par seq : un event déjà rendu ne se re-rend JAMAIS — quel
-    // que soit le chemin (push reçu pendant un open() en vol,
-    // resubscribe/replay qui chevauche, double subscriber). Les
-    // retraits (trim, remplacement pensée→message) sortent le seq du
-    // set : un event évincé puis re-prépaginé re-rend normalement.
-    // tool_call_update n'a pas de nœud propre → jamais dans le set,
-    // son propre garde (updSeq) dédup les rejouées.
-    if (this.renderedSeqs.has(ev.seq)) return;
     // tool_call_update modifie le bloc existant (dedup par updSeq au
     // niveau du nœud — un update rejoué est sans effet).
     if (ev.type === "tool_call_update") {
@@ -2279,7 +2281,11 @@ export class ChatView {
       if (dup === "skip") return;
       if (dup && dup.isConnected) this.dropRendered(dup);
     }
-    const node = this.renderer.render(ev, live);
+    // Transport push ≠ fraîcheur : un event du rattrapage subscribe est
+    // du journal — il se rend avec le chemin non-live (pas de bouton
+    // watchdog actif, pas de last_error/alive périmés réécrits), comme
+    // les pages events de l'ancien chargement initial.
+    const node = this.renderer.render(ev, live && !replayEv);
     // Insertion en plein rendu (trou comblé) : compenser le scroll si le
     // point d'insertion est entièrement au-dessus du viewport — le
     // contenu visible ne doit pas bouger.
