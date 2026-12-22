@@ -12,11 +12,25 @@ use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
 /// Prix d'un modèle : `label` compact pour le libellé d'option
-/// (« Free », « $1/$5 »), `detail` = texte catalogue brut pour le tooltip.
+/// (« Free », « $1/$5 »), `detail` = texte catalogue brut pour le
+/// tooltip. `name` = nom humain du catalogue (« SWE-2.1 Max ») —
+/// permet au client de mapper le nom affiché par `/session-stats`
+/// vers l'UID. Les `*_per_mtok` sont les tarifs structurés USD/1M
+/// tokens (None = classe absente du bracket ou modèle Free) — base
+/// du calcul d'estimation de coût des stats de session (#556) ;
+/// `free` distingue « gratuit au catalogue » d'un prix manquant.
 #[derive(Debug, Clone, serde::Serialize)]
 pub struct ModelCost {
     pub label: String,
     pub detail: String,
+    pub name: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub input_per_mtok: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub cached_input_per_mtok: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub output_per_mtok: Option<f64>,
+    pub free: bool,
 }
 
 pub type CostMap = HashMap<String, ModelCost>;
@@ -204,38 +218,83 @@ fn parse_devin_models(out: &str) -> CostMap {
             continue;
         };
         let detail = t[lb + 1..lb + rb].trim().to_string();
-        let Some(label) = price_of(&detail) else {
+        let Some(price) = price_of(&detail) else {
             continue;
         };
-        map.insert(uid.to_string(), ModelCost { label, detail });
+        // Nom humain = entre l'UID et le bracket (« SWE-2.1 Max  […»).
+        let name = t[uid.len()..lb].trim().to_string();
+        map.insert(
+            uid.to_string(),
+            ModelCost {
+                label: price.label,
+                detail,
+                name,
+                input_per_mtok: price.input,
+                cached_input_per_mtok: price.cached,
+                output_per_mtok: price.output,
+                free: price.free,
+            },
+        );
     }
     map
 }
 
+/// Prix parsé d'un bracket catalogue : `label` compact + tarifs
+/// structurés USD/1M tokens (`None` = classe absente) + `free`.
+struct Price {
+    label: String,
+    input: Option<f64>,
+    cached: Option<f64>,
+    output: Option<f64>,
+    free: bool,
+}
+
 /// Extrait le prix d'un bracket catalogue : « $X / 1M Input ·
-/// $Y / 1M Output » → « $X/$Y » ; « Free » seul → « Free ». None =
+/// $Y / 1M Cached input · $Z / 1M Output » → label « $X/$Z » +
+/// tarifs par classe ; « Free » seul → free=true. None =
 /// format inconnu → pas d'affichage plutôt qu'un prix inventé.
 /// Le contexte est un item à virgules du même segment que le premier
 /// prix (« 262K context, $1 / 1M Input ») → recherche par motif, pas
 /// par position d'item.
-fn price_of(detail: &str) -> Option<String> {
+fn price_of(detail: &str) -> Option<Price> {
     let input = price_num(detail, "Input");
     let output = price_num(detail, "Output");
-    if let (Some(i), Some(o)) = (&input, &output) {
-        return Some(format!("${i}/${o}"));
-    }
+    let cached = price_num(detail, "Cached input");
     // « Free » n'est reconnu que comme token entier (virgule ou ·) —
     // « Sidekick: Free » ne doit PAS le déclencher.
     let free = detail.split(['·', ',']).any(|t| t.trim() == "Free");
-    free.then(|| "Free".to_string())
+    let (Some(i), Some(o)) = (&input, &output) else {
+        return free.then(|| Price {
+            label: "Free".to_string(),
+            input: None,
+            cached: None,
+            output: None,
+            free: true,
+        });
+    };
+    Some(Price {
+        label: format!("${}/${o}", fmt_num(*i)),
+        input: Some(*i),
+        cached,
+        output: Some(*o),
+        free,
+    })
 }
 
-/// « $<num> / 1M <kind> » → « <num> » — kind = Input|Output. Le
-/// « Cached input » ne matche pas « / 1M Input » (case + préfixe).
-fn price_num(detail: &str, kind: &str) -> Option<String> {
-    let needle = format!("/ 1M {kind}");
-    let pos = detail.find(&needle)?;
-    let before = &detail[..pos];
+/// « $<num> / 1M <kind> » → <num> en USD/1M tokens — kind =
+/// Input|Cached input|Output. La recherche est insensible à la
+/// casse (« Cached input » en minuscules dans le catalogue réel) et
+/// « / 1M Input » ne matche pas « / 1M Cached input » (le « C » de
+/// Cached occupe la position où Input attend son « I »).
+fn price_num(detail: &str, kind: &str) -> Option<f64> {
+    let hay = detail.to_lowercase();
+    let needle = format!("/ 1m {}", kind.to_lowercase());
+    let pos = hay.find(&needle)?;
+    // `before`/`num` sont inspectés dans `hay` (minuscules) : les
+    // offsets restent valides même si `to_lowercase` a décalé des
+    // octets non-ASCII en amont — les caractères lus ($, chiffres,
+    // ./-) sont ASCII et identiques dans les deux chaînes.
+    let before = &hay[..pos];
     let dollar = before.rfind('$')?;
     let num = before[dollar + 1..].trim();
     if num.is_empty()
@@ -245,7 +304,14 @@ fn price_num(detail: &str, kind: &str) -> Option<String> {
     {
         return None;
     }
-    Some(num.to_string())
+    num.parse().ok()
+}
+
+/// Format d'un tarif pour le label compact — Display f64 suffit :
+/// « 10 » reste « 10 » (un trim des zéros finals transformerait 10
+/// en 1) et « 1.0 » s'affiche déjà « 1 ».
+fn fmt_num(v: f64) -> String {
+    format!("{v}")
 }
 
 #[cfg(test)]
@@ -267,10 +333,63 @@ Pass a family slug, alias, or model UID to `--model`.
     fn parse_labels() {
         let m = parse_devin_models(SAMPLE);
         assert_eq!(m["swe-2-high"].label, "Free");
+        assert!(m["swe-2-high"].free);
         assert_eq!(m["swe-2-medium-lightning"].label, "$1/$5");
         assert_eq!(m["fusion-a-sidekick-b"].label, "$4/$20");
         assert_eq!(m.len(), 3);
         assert!(m["swe-2-medium-lightning"].detail.contains("Cached input"));
+    }
+
+    /// #556 : tarifs structurés USD/1M + nom humain exposés pour
+    /// l'estimation de coût des `/session-stats`.
+    #[test]
+    fn parse_structured_prices() {
+        let m = parse_devin_models(SAMPLE);
+        let paid = &m["swe-2-medium-lightning"];
+        assert_eq!(paid.name, "SWE-2 Medium Lightning");
+        assert_eq!(paid.input_per_mtok, Some(1.0));
+        assert_eq!(paid.cached_input_per_mtok, Some(0.1));
+        assert_eq!(paid.output_per_mtok, Some(5.0));
+        assert!(!paid.free);
+        let fusion = &m["fusion-a-sidekick-b"];
+        assert_eq!(fusion.input_per_mtok, Some(4.0));
+        assert_eq!(fusion.cached_input_per_mtok, Some(0.2));
+        assert_eq!(fusion.output_per_mtok, Some(20.0));
+        let free = &m["swe-2-high"];
+        assert_eq!(free.name, "SWE-2 High");
+        assert!(free.free);
+        assert_eq!(free.input_per_mtok, None);
+    }
+
+    /// Format réel `devin models` (2026-12) : « Cached input » en
+    /// minuscules, prix décimaux, variantes -lightning/-priority.
+    #[test]
+    fn parse_real_catalog_sample() {
+        let out = "SWE-2.1 (swe-2.1)\n  swe-2-1-max               SWE-2.1 Max               [262K context, Free]\n  swe-2-1-max-lightning     SWE-2.1 Ultrafast Max     [262K context, $5 / 1M Input · $0.5 / 1M Cached input · $25 / 1M Output]\n  swe-2-1-max-priority      SWE-2.1 Max Priority      [262K context, $0.5 / 1M Input · $0.05 / 1M Cached input · $2.5 / 1M Output]\n";
+        let m = parse_devin_models(out);
+        assert_eq!(m.len(), 3);
+        assert!(m["swe-2-1-max"].free);
+        let li = &m["swe-2-1-max-lightning"];
+        assert_eq!(li.name, "SWE-2.1 Ultrafast Max");
+        assert_eq!(li.input_per_mtok, Some(5.0));
+        assert_eq!(li.cached_input_per_mtok, Some(0.5));
+        assert_eq!(li.output_per_mtok, Some(25.0));
+        assert_eq!(li.label, "$5/$25");
+        let pr = &m["swe-2-1-max-priority"];
+        assert_eq!(pr.cached_input_per_mtok, Some(0.05));
+        assert_eq!(pr.output_per_mtok, Some(2.5));
+        assert_eq!(pr.label, "$0.5/$2.5");
+    }
+
+    /// Régression revue #620 : un tarif entier (« $10 / 1M Input »)
+    /// ne doit pas être tronqué par le formateur du label compact.
+    #[test]
+    fn price_label_keeps_trailing_zero() {
+        let out = "Famille (fam)\n  m-10    Modèle Dix    [262K context, $10 / 1M Input · $1 / 1M Cached input · $50 / 1M Output]\n";
+        let m = parse_devin_models(out);
+        assert_eq!(m["m-10"].label, "$10/$50");
+        assert_eq!(m["m-10"].input_per_mtok, Some(10.0));
+        assert_eq!(m["m-10"].output_per_mtok, Some(50.0));
     }
 
     /// #429 : `model_costs` paginé (proto ≥ COMPONENTS) — chaque page
@@ -286,6 +405,11 @@ Pass a family slug, alias, or model UID to `--model`.
                 ModelCost {
                     label: "$1/$2".into(),
                     detail: "d".repeat(200),
+                    name: String::new(),
+                    input_per_mtok: None,
+                    cached_input_per_mtok: None,
+                    output_per_mtok: None,
+                    free: false,
                 },
             );
         }

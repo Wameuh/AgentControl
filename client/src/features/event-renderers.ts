@@ -204,6 +204,9 @@ export class EventRenderer {
     /** Message agent rendu → le TTS y attache son bouton haut-parleur
      *  (no-op hors Android). */
     agentText: (_el: HTMLElement, _ev: AcEvent) => {},
+    /** Sortie `/session-stats` devin → annotation estimation de coût
+     *  (#556, no-op si le texte ne matche pas). */
+    statsCost: (_el: HTMLElement, _ev: AcEvent) => {},
     /** Sysline catalogue #523 (commands_snapshot / config_snapshot)
      *  reçue en live : le journal ne porte plus le payload — le
      *  client re-sonde session_info pour picker modèle / commandes. */
@@ -337,6 +340,7 @@ export class EventRenderer {
         if (lb) d.appendChild(lb);
         this.codeCopyButtons(d);
         this.deps.agentText(d, ev);
+        this.deps.statsCost(d, ev);
         return d;
       }
       case "peer_message": {
