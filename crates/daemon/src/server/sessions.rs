@@ -2250,7 +2250,15 @@ impl Daemon {
     /// Catalogues élidés de `session_info` (#421) : endpoint dédié,
     /// borné — les descriptions de schémas MCP peuvent eux-mêmes être
     /// grosses ; la borne garantit une frame sous le cap.
-    pub(super) async fn h_session_catalogs(self: &Arc<Self>, session: String) -> Result<Value> {
+    /// `if_version` = `version` d'un fetch précédent → `{"unchanged":
+    /// true}` quand le contenu n'a pas bougé (#551) : ~39 Ko évités à
+    /// chaque réouverture à froid d'une session dont agent/modèle/
+    /// commandes/options sont inchangés.
+    pub(super) async fn h_session_catalogs(
+        self: &Arc<Self>,
+        session: String,
+        if_version: Option<String>,
+    ) -> Result<Value> {
         let s = self.get_session(&session).await?;
         let meta = s.meta_snapshot();
         let mut v = json!({
@@ -2260,6 +2268,15 @@ impl Daemon {
             "advisor_models": meta.advisor_models,
         });
         bound_catalogs(&mut v);
+        // Empreinte du contenu réellement servi (post-borne) : tout
+        // changement d'agent/modèle/commandes/options la fait varier —
+        // pas de flag dirty à maintenir. Le coût (~39 Ko hashés) est
+        // négligeable devant le transfert évité.
+        let version = catalogs_version(&v);
+        if if_version.as_deref() == Some(version.as_str()) {
+            return Ok(json!({"unchanged": true, "version": version}));
+        }
+        v["version"] = json!(version);
         Ok(v)
     }
 
@@ -2706,6 +2723,18 @@ fn bound_catalogs(v: &mut Value) {
             }
         }
     }
+}
+
+/// Version courte du corps `session_catalogs` (#551) : empreinte du
+/// JSON servi — `if_version` identique → `{"unchanged": true}`.
+/// `DefaultHasher::new()` est déterministe (clés nulles) : la version
+/// survit aux rechargements et reste comparable d'une ouverture à
+/// l'autre. Même motif que l'empreinte orch de `pr_list_version`.
+fn catalogs_version(v: &Value) -> String {
+    use std::hash::{Hash, Hasher};
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    serde_json::to_string(v).unwrap_or_default().hash(&mut h);
+    format!("{:016x}", h.finish())
 }
 
 /// Retire récursivement les champs texte les plus lourds des items de

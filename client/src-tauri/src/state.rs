@@ -53,6 +53,11 @@ pub(crate) struct AppState {
     /// cache sans aucun transfert quand registre + reviews n'ont pas
     /// bougé — le poll badge 60 s devient une sonde de ~100 octets.
     pub(crate) pr_cache: Mutex<std::collections::HashMap<String, (String, Value)>>,
+    /// Dernier `session_catalogs` par clé "conn\0session" : (version,
+    /// catalogues). `if_version` du prochain appel → `unchanged` rend
+    /// le cache — ~39 Ko évités à chaque réouverture sans changement
+    /// (#551). Même purge au (re)connect que `pr_cache`.
+    pub(crate) catalogs_cache: Mutex<std::collections::HashMap<String, (String, Value)>>,
 }
 
 /// Clé de connexion résolue comme `get_conn` (explicite, défaut, ou

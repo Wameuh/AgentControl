@@ -9,7 +9,7 @@ use serde_json::{json, Value};
 use std::sync::Arc;
 use tauri::{AppHandle, Emitter, Manager, State};
 
-use crate::state::{get_conn, AppState};
+use crate::state::{get_conn, resolve_conn_key, AppState};
 
 /// Sessions par page `list_sessions_page` — borne le poids d'une
 /// ligne NDJSON : une liste complète dépassait 150 ko sur les démons à
@@ -467,16 +467,35 @@ pub(crate) async fn call(app: AppHandle, state: State<'_, AppState>, method: Str
     // tous les appelants (sélecteurs modèle/mode, slash-commands).
     // Sans marqueur (vieux démon) ou en échec : meta inchangée.
     if method == "session_info" {
-        return merge_session_catalogs(&c, sess_param, v).await;
+        // Clé de conn résolue pour le cache catalogues (#551) —
+        // get_conn a déjà réussi, la résolution ne peut qu'aboutir.
+        let ck = resolve_conn_key(state.inner(), conn.as_deref())
+            .await
+            .unwrap_or_default();
+        return merge_session_catalogs(&app, &c, &ck, sess_param, v).await;
     }
     Ok(v)
 }
 
+/// Clés catalogue fusionnées dans `meta` — miroir de `CATALOG_KEYS`
+/// côté démon.
+const CATALOG_KEYS: [&str; 4] = [
+    "available_commands",
+    "config_options",
+    "available_models",
+    "advisor_models",
+];
+
 /// Fusionne la réponse `session_catalogs` dans `meta` d'une réponse
 /// `session_info` marquée `catalogs_split` (#421). `sess_param` = le
 /// `session` demandé (la réponse ne le répète pas de façon fiable).
+/// Cache versionné `catalogs_cache` (#551) : `if_version` → `unchanged`
+/// réutilise les catalogues mémorisés sans transfert (~39 Ko
+/// évités/réouverture) ; purgé au (re)connect comme `pr_cache`.
 async fn merge_session_catalogs(
+    app: &AppHandle,
     c: &Arc<Client>,
+    conn_key: &str,
     session: Option<String>,
     mut v: Value,
 ) -> Result<Value, String> {
@@ -484,20 +503,54 @@ async fn merge_session_catalogs(
         return Ok(v);
     }
     let Some(session) = session else { return Ok(v) };
+    let cache_key = format!("{conn_key}\u{0}{session}");
+    let cached = app
+        .state::<AppState>()
+        .catalogs_cache
+        .lock()
+        .await
+        .get(&cache_key)
+        .cloned();
     let cat = c
-        .call(ReqKind::SessionCatalogs { session })
+        .call(ReqKind::SessionCatalogs {
+            session,
+            if_version: cached.as_ref().map(|(ver, _)| ver.clone()),
+        })
         .await
         .unwrap_or(Value::Null);
+    // `unchanged` : réutiliser le catalogue mémorisé. Corps complet :
+    // mettre le cache à jour quand le démon sert une `version` (vieux
+    // démons : pas de version → pas de cache, corps simplement fusionné).
+    let cat = if cat.get("unchanged").and_then(Value::as_bool) == Some(true) {
+        cached.map(|(_, cat)| cat)
+    } else {
+        match cat.get("version").and_then(Value::as_str).map(String::from) {
+            Some(ver) => {
+                let stored = cat.clone();
+                app.state::<AppState>()
+                    .catalogs_cache
+                    .lock()
+                    .await
+                    .insert(cache_key, (ver, stored.clone()));
+                Some(stored)
+            }
+            // Vieux démon sans `version` : oublier l'entrée — inutile
+            // de renvoyer `if_version` à chaque ouverture.
+            None => {
+                app.state::<AppState>()
+                    .catalogs_cache
+                    .lock()
+                    .await
+                    .remove(&cache_key);
+                Some(cat)
+            }
+        }
+    };
     if let (Some(meta), Some(cat)) = (
         v.get_mut("meta").and_then(Value::as_object_mut),
-        cat.as_object(),
+        cat.as_ref().and_then(Value::as_object),
     ) {
-        for k in [
-            "available_commands",
-            "config_options",
-            "available_models",
-            "advisor_models",
-        ] {
+        for k in CATALOG_KEYS {
             if let Some(val) = cat.get(k) {
                 meta.insert(k.into(), val.clone());
             }
@@ -578,7 +631,10 @@ fn req_from(method: &str, p: Value) -> Result<ReqKind, String> {
         "auth_agent_cancel" => ReqKind::AuthAgentCancel { auth: s("auth") },
         "list_sessions" => ReqKind::ListSessions,
         "session_info" => ReqKind::SessionInfo { session: s("session") },
-        "session_catalogs" => ReqKind::SessionCatalogs { session: s("session") },
+        "session_catalogs" => ReqKind::SessionCatalogs {
+            session: s("session"),
+            if_version: so("if_version"),
+        },
         "new_session" => ReqKind::NewSession {
             agent: s("agent"),
             cwd: s("cwd"),

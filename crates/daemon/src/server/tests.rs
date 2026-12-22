@@ -760,6 +760,63 @@ async fn session_catalogs_split_and_slim_lists() {
     );
     assert!(clen <= proto::MAX_FRAME_BYTES + 64, "catalogs = {clen} o");
 
+    // ── if_version (#551) : empreinte du contenu — identique →
+    // `unchanged` borné ; erronée → corps complet ; mutation →
+    // nouvelle version (changement de commandes visible
+    // immédiatement).
+    let version = cat["result"]["version"].as_str().unwrap().to_string();
+    assert!(!version.is_empty(), "{cat}");
+    let (ulen, unch) = call!(&format!(
+        r#""req":"session_catalogs","session":"s-fat","if_version":"{version}""#
+    ));
+    assert_eq!(unch["ok"], true, "{unch}");
+    assert_eq!(unch["result"]["unchanged"], true, "{unch}");
+    assert_eq!(unch["result"]["version"], version.as_str());
+    assert!(ulen < 1024, "unchanged = {ulen} o");
+    // Version inconnue → corps complet, même version.
+    let (_, cat_bad) =
+        call!(r#""req":"session_catalogs","session":"s-fat","if_version":"deadbeef""#);
+    assert_eq!(cat_bad["result"]["version"], version.as_str(), "{cat_bad}");
+    assert_eq!(
+        cat_bad["result"]["available_commands"]
+            .as_array()
+            .unwrap()
+            .len(),
+        120
+    );
+    // Mutation des catalogues → nouvelle version, corps complet même
+    // avec l'ancienne if_version.
+    {
+        let s = d.sessions.read().await.get("s-fat").unwrap().clone();
+        s.meta
+            .lock()
+            .unwrap()
+            .available_commands
+            .push(proto::CmdInfo::Full {
+                name: "/cmd-new".into(),
+                description: String::new(),
+                hint: String::new(),
+            });
+    }
+    let (_, cat_mut) = call!(&format!(
+        r#""req":"session_catalogs","session":"s-fat","if_version":"{version}""#
+    ));
+    let version2 = cat_mut["result"]["version"].as_str().unwrap().to_string();
+    assert!(!version2.is_empty() && version2 != version, "{cat_mut}");
+    assert_eq!(
+        cat_mut["result"]["available_commands"]
+            .as_array()
+            .unwrap()
+            .len(),
+        121
+    );
+    // … et la nouvelle version rend `unchanged` à son tour.
+    let (ulen2, unch2) = call!(&format!(
+        r#""req":"session_catalogs","session":"s-fat","if_version":"{version2}""#
+    ));
+    assert_eq!(unch2["result"]["unchanged"], true, "{unch2}");
+    assert!(ulen2 < 1024, "unchanged = {ulen2} o");
+
     // ── Liste paginée : entrées élaguées, page bornée malgré les
     // catalogues (avant : ~100 Ko/entrée → page de 400 Ko).
     let (plen, page) = call!(r#""req":"list_sessions_page","limit":50,"offset":0"#);

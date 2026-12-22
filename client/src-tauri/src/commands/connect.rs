@@ -167,6 +167,11 @@ pub(crate) async fn connect(app: AppHandle, state: State<'_, AppState>, cfg: Con
         .lock()
         .await
         .retain(|k, _| !k.starts_with(&format!("{key}\u{0}")));
+    state
+        .catalogs_cache
+        .lock()
+        .await
+        .retain(|k, _| !k.starts_with(&format!("{key}\u{0}")));
     // Liaison consignée : les appels suivants du cycle de vie doivent
     // pouvoir remonter à la conn qui les a portés — « transport ssh:…
     // ouvert » (client-core) ne porte pas la clé de conn du client.

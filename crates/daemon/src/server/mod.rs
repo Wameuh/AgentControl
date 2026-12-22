@@ -1585,7 +1585,10 @@ impl Daemon {
             } => self.h_queue_get(session, index, offset).await,
             ReqKind::Cancel { session } => self.h_cancel(session).await,
             ReqKind::SessionInfo { session } => self.h_session_info(session, proto).await,
-            ReqKind::SessionCatalogs { session } => self.h_session_catalogs(session).await,
+            ReqKind::SessionCatalogs {
+                session,
+                if_version,
+            } => self.h_session_catalogs(session, if_version).await,
             ReqKind::SetMode { session, mode } => self.h_set_mode(session, mode).await,
             ReqKind::SetModel { session, model } => self.h_set_model(session, model).await,
             ReqKind::SetAdvisor { session, advisor } => self.h_set_advisor(session, advisor).await,
