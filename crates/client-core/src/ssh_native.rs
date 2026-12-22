@@ -373,9 +373,10 @@ async fn connect_auth(
     key: Option<&Path>,
     opts: &Opts,
 ) -> Result<client::Handle<Handler>> {
-    // Compression SSH : même politique que le `-C` du tunnel binaire
-    // (Transport::Ssh) — les flux NDJSON compressent ~10×. Ordre calqué
-    // sur OpenSSH : `zlib@openssh.com` (différée post-auth) puis `zlib`
+    // Compression SSH : même politique que `-o Compression=yes` du
+    // tunnel binaire (Transport::Ssh) — les flux NDJSON compressent
+    // ~10×. Ordre calqué sur OpenSSH : `zlib@openssh.com` (différée
+    // post-auth) puis `zlib`
     // (RFC 4253, immédiate), `none` en dernier comme repli quand le
     // serveur ne propose rien d'autre. Sans cet ordre, russh classe
     // `none` en première préférence et la négociation retombait
