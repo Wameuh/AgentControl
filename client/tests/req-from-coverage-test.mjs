@@ -60,6 +60,10 @@ const EXCEPTIONS = {
   // session_info).
   session_set_steps: "acctl-only",
   session_set_cwd: "acctl-only",
+  // Composant externe (quota-autopilot) : sysline injectée via le
+  // socket TCP AGENTCONTROL_TCP (#534/#597) — ni pont `call`, ni
+  // frontend web.
+  session_notice: "RPC composant externe (quota-autopilot)",
   // acctl-only : réglage de l'orchestrateur backlog.
   orchestrator_set: "acctl-only",
   orchestrator_config: "acctl-only",
