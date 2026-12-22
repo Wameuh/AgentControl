@@ -70,6 +70,18 @@ class WsClient {
   private connectPromise: Promise<Record<string, unknown>> | null = null;
   private rxTotal = 0;
   private txTotal = 0;
+  /** Lignes-réponse reçues toutes confondues (même sans waiter —
+   *  timeout abandonné) : la croissance prouve que le chemin RPC
+   *  répond en retard sous congestion — même signal que
+   *  `ClientStats.responses` côté Tauri (#548). */
+  private respTotal = 0;
+  /** Replay `subscribe` annoncé (replay_events) et events déjà vus :
+   *  `replayPending()` = events de rattrapage encore attendus — borne
+   *  la grâce watchdog. Comptage d'events, pas d'octets : le volume
+   *  fil n'est pas prévisible (send_push cape/tronque), le nombre
+   *  si — le démon émet exactement backlog.len() (#548). */
+  private replayExpect = 0;
+  private replayRx = 0;
   private lastNet = { at: 0, rx: 0, tx: 0 };
   /** Dernier octet reçu — du trafic entrant récent prouve le transport
    *  vivant même quand une requête expire (démon lent ≠ lien mort). */
@@ -287,6 +299,8 @@ class WsClient {
             kind: isTimeout ? "timeout" : "error",
             rtt_ms: Date.now() - t0,
             silent_ms: Date.now() - this.lastRxAt,
+            responses: this.respTotal,
+            replay_pending: this.replayPending(),
           },
           servers: 1,
           sessions: 0,
@@ -318,7 +332,27 @@ class WsClient {
       const v = await this.callInner<Record<string, unknown>>(method, p);
       return (await this.mergeSessionCatalogs(v, p)) as T;
     }
+    if (method === "subscribe") {
+      const pr = this.callInner<Record<string, unknown>>(method, p);
+      // Le démon annonce le nombre exact d'events de replay qu'il va
+      // pousser — la grâce watchdog s'y borne (replayPending décroît
+      // à chaque push `event` reçu).
+      void pr
+        .then((v) => {
+          const n = v?.replay_events;
+          this.replayExpect = typeof n === "number" ? n : 0;
+          this.replayRx = 0;
+        })
+        .catch(() => {});
+      return pr as Promise<T>;
+    }
     return this.callInner<T>(method, p);
+  }
+
+  /** Events de replay `subscribe` encore attendus sur le fil — 0 hors
+   *  rattrapage annoncé ou une fois le volume passé. */
+  private replayPending(): number {
+    return Math.max(0, this.replayExpect - this.replayRx);
   }
 
   /** Fusionne `session_catalogs` dans `meta` d'une réponse
@@ -503,6 +537,9 @@ class WsClient {
     }
     probe?.(data.length, performance.now() - t0);
     if (v.push) {
+      // Event de session : puise dans le replay annoncé (#548) —
+      // saturant, les events live éteignent le compteur tôt.
+      if (v.push === "event") this.replayRx++;
       // Push démon → nom d'event Tauri équivalent (le payload conserve
       // la forme brute : {session, event} / {term, data} / {term, code}
       // / {session, path}).
@@ -522,6 +559,9 @@ class WsClient {
       return;
     }
     const id = v.id as number;
+    // Réponse reçue — même sans waiter (timeout abandonné) : elle prouve
+    // que le démon répond, fût-ce en retard sous flood (#548).
+    if (id != null && v.ok != null) this.respTotal++;
     const p = this.pending.get(id);
     if (!p) return;
     this.pending.delete(id);

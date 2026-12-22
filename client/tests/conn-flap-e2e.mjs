@@ -401,6 +401,102 @@ await p.evaluate((s) => { window.__listSessions = [s]; }, SESS9);
 await setDs({ version: "9.9.9", sessions: 1, _ac_gen: 6 });
 await sleep(500); // tick watchdog : strikes/ignored purgés
 
+// t10 — grâce bornée #548 : des timeouts excusés (transport vivant)
+// pendant un replay `subscribe` annoncé (replay_pending > 0) ou des
+// réponses RPC qui continuent d'arriver (responses croît) ne doivent
+// PLUS toucher le plafond strict de 6 — le flood de rattrapage
+// congestionne le lien et affame la sonde sans que la conn soit morte.
+// Une fois les signaux épuisés (replay_pending → 0, responses figé),
+// le plafond strict reprend : strike → down.
+check("t10 conn ok", await waitSeg("ok"));
+const calls10 = await connectCalls();
+const l10 = await logLen();
+// 10 ticks de timeouts excusés SOUS flood : replay en vol + réponses
+// qui progressent — > IGNORED_STRIKE_MAX (6) sans strike.
+await setDs({
+  error: "timeout", kind: "timeout", rtt_ms: 8100, silent_ms: 200,
+  _ac_transport: { silent_ms: 200, dead: false, rx_lines: 500,
+    rx_bytes: 400000, replay_pending: 300, responses: 7 },
+});
+check("t10 grâce : ignored ×7 dépassé", await waitLog("ignored ×7", l10, 6000));
+await sleep(400);
+check("t10 flood replay → ok", (await st()) === "ok", await segCls());
+check("t10 flood replay : aucun retry",
+  (await connectCalls()) === calls10, "calls=" + (await connectCalls()));
+// Réponses en retard SANS replay annoncé (live flood) : responses
+// croît → même grâce élargie.
+const l10b = await logLen();
+for (let i = 0; i < 9; i++) {
+  await setDs({
+    error: "timeout", kind: "timeout", rtt_ms: 8100, silent_ms: 200,
+    _ac_transport: { silent_ms: 200, dead: false, rx_lines: 500 + i,
+      responses: 20 + i, replay_pending: 0 },
+  });
+  await sleep(380);
+}
+check("t10 réponses tardives : jamais down",
+  (await st()) === "ok", await segCls());
+check("t10 réponses tardives : aucun retry",
+  (await connectCalls()) === calls10, "calls=" + (await connectCalls()));
+// Signaux épuisés : replay drainé + réponses figées (5 < dernier vu
+// → aucune croissance) → plafond strict → strike.
+await setDs({
+  error: "timeout", kind: "timeout", rtt_ms: 8100, silent_ms: 200,
+  _ac_transport: { silent_ms: 200, dead: false, rx_lines: 900,
+    rx_bytes: 700000, replay_pending: 0, responses: 5 },
+});
+check("t10 fin de grâce → strike", await waitLog("durably", l10b, 9000));
+await setDs({ version: "9.9.9", sessions: 1, _ac_gen: 6 });
+await sleep(500); // tick watchdog : ignored/strikes purgés
+
+// t10c — la borne de grâce est MURALE et globale à la série d'excusés
+// (#548 review) : une alternance flood/strict (responses qui croît une
+// sonde sur deux — le cas réel sous congestion) ne doit PAS remettre
+// le compteur à zéro ni repousser l'échéance. __acGraceMs la
+// raccourcit à 2,5 s : la série doit striker même en alternant.
+await setDs({ version: "9.9.9", sessions: 1, _ac_gen: 6 });
+await sleep(500); // succès → série d'excusés remise à zéro
+await p.evaluate(() => { window.__acGraceMs = 2500; });
+const l10c = await logLen();
+let resp = 60;
+for (let i = 0; i < 14; i++) {
+  if (i % 2 === 0) resp += 1; // croissance une sonde sur deux
+  await setDs({
+    error: "timeout", kind: "timeout", rtt_ms: 8100, silent_ms: 200,
+    _ac_transport: { silent_ms: 200, dead: false,
+      responses: resp, replay_pending: 0 },
+  });
+  await sleep(320);
+}
+check("t10c alternance : échéance murale → strike",
+  await waitLog("flood-explained", l10c, 6000));
+await p.evaluate(() => { delete window.__acGraceMs; });
+await setDs({ version: "9.9.9", sessions: 1, _ac_gen: 6 });
+await sleep(500);
+
+// t10d — plafond de grâce COLLANT (#548 review) : une fois le compte
+// atteint, graceDone interdit toute nouvelle excuse flood — les
+// sondes suivantes retombent sur le budget strict → down, même si le
+// flood (replay_pending > 0) se poursuit. __acGraceCount le
+// raccourcit à 8 sondes.
+await setDs({ version: "9.9.9", sessions: 1, _ac_gen: 6 });
+await sleep(500); // succès → série d'excusés remise à zéro
+await p.evaluate(() => { window.__acGraceCount = 8; });
+const l10d = await logLen();
+await setDs({
+  error: "timeout", kind: "timeout", rtt_ms: 8100, silent_ms: 200,
+  _ac_transport: { silent_ms: 200, dead: false,
+    responses: 100, replay_pending: 5 },
+});
+check("t10d grace plafonnée → strike",
+  await waitLog("flood-explained", l10d, 6000));
+check("t10d post-grâce strict → down",
+  await waitSeg("bad", 8000) || (await st()) === "warn", await segCls());
+await p.evaluate(() => { delete window.__acGraceCount; });
+await setDs({ version: "9.9.9", sessions: 1, _ac_gen: 6 });
+await drain();
+check("t10d reconnect → ok", await waitSeg("ok", 8000));
+
 console.log(`${pass} PASS, ${fail} FAIL`);
 if (fail) {
   const all = await p.evaluate(() => window.__logs);

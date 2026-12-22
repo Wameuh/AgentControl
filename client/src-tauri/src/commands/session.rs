@@ -237,6 +237,8 @@ pub(crate) fn ac_transport_json(st: &client_core::ClientStats) -> Value {
         "tx_age_ms": st.tx_age_ms,
         "rx_partial": st.rx_partial,
         "late": st.late,
+        "responses": st.responses,
+        "replay_pending": st.replay_pending,
     })
 }
 

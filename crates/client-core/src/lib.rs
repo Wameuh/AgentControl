@@ -1791,6 +1791,20 @@ async fn dispatch_rx_line(c: &Client, line: &[u8]) {
         // sont bornés côté démon (excerpts ~4 Kio) et term_data a sa
         // propre pompe côté client.
         if let Ok(v) = serde_json::from_slice::<Value>(line) {
+            // Event de session sur le fil : puise dans le replay
+            // annoncé par subscribe (#548). Le dispatch est séquentiel
+            // côté reader — la réponse subscribe (qui arme le compteur)
+            // est toujours traitée avant les pushes qui suivent.
+            // Saturant : SessionCleared et les events live éteignent le
+            // compteur tôt — direction sûre (fin de grâce anticipée,
+            // jamais prolongée au-delà du volume annoncé).
+            if v.get("push").and_then(Value::as_str) == Some("event") {
+                c.replay_pending_events
+                    .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |p| {
+                        p.checked_sub(1)
+                    })
+                    .ok();
+            }
             let _ = c.pushes.send(v);
         }
         return;
@@ -1799,6 +1813,10 @@ async fn dispatch_rx_line(c: &Client, line: &[u8]) {
     let Some(id) = probe.id.filter(|_| probe.ok.is_some()) else {
         return;
     };
+    // Toute ligne-réponse prouve que le démon répond — même tardive ou
+    // orpheline (waiter déjà abandonné) : le watchdog s'en sert pour
+    // accorder une grâce bornée pendant qu'un flood congestionne le lien.
+    c.resp_lines.fetch_add(1, Ordering::Relaxed);
     // Méthode RPC de l'appel en vol — nomme la frame dans les warns
     // « giant line » (l'id seul ne dit pas QUEL rpc la porte, #415).
     // Disponible tant que l'entrée vit : en vol ou orpheline en grace.
@@ -1867,6 +1885,17 @@ async fn dispatch_rx_line(c: &Client, line: &[u8]) {
     } else {
         Err(resp.error.unwrap_or_else(|| "?".into()))
     };
+    // subscribe : le démon annonce le nombre exact d'events de replay
+    // qu'il s'apprête à pousser — on arme le compteur de grâce ici, au
+    // moment du dispatch de la réponse (avant les pushes suivants de
+    // la même rafale), pas dans subscribe() qui courrait après coup.
+    if method == "subscribe" {
+        if let Ok(v) = &result {
+            if let Some(n) = v.get("replay_events").and_then(Value::as_u64) {
+                c.replay_pending_events.store(n, Ordering::Relaxed);
+            }
+        }
+    }
     for (_, tx) in e.waiters {
         let _ = tx.send(result.clone());
     }
@@ -1928,6 +1957,14 @@ pub struct ClientStats {
     /// paresseux). En hausse sous retry storm : les appels timeout
     /// ont payé leur ligne sans que personne ne la lise.
     pub late: u64,
+    /// Lignes-réponse reçues toutes confondues (même tardives/orphelines)
+    /// — croissance = le chemin RPC répond, fût-ce en retard.
+    pub responses: u64,
+    /// Events de replay `subscribe` encore attendus sur le fil
+    /// (replay_events annoncé − pushes `event` reçus depuis) — borne
+    /// la grâce watchdog pendant un flood de rattrapage ; 0 hors
+    /// replay ou une fois le volume annoncé passé.
+    pub replay_pending: u64,
 }
 
 pub struct Client {
@@ -2011,6 +2048,20 @@ pub struct Client {
     /// Réponses effectivement matérialisées (`Response` parsé) —
     /// instrumentation : late + parsed ≈ lignes réponse reçues.
     parsed_responses: AtomicU64,
+    /// Lignes-réponse reçues TOUTES CONFONDUES (en vol, orphelines en
+    /// grace, tardives sans waiter) — la croissance prouve que le chemin
+    /// RPC démon→client fonctionne même quand les appels expirent :
+    /// le watchdog l'utilise pour distinguer « réponses en retard »
+    /// (lien congestionné par un flood, grâce) de « RPC bloqué ».
+    resp_lines: AtomicU64,
+    /// Events de replay `subscribe` annoncés par le démon
+    /// (`replay_events`) et pas encore passés sur le fil — décrémenté
+    /// à chaque push `event` dispatché ; > 0 = rattrapage en cours
+    /// (grâce watchdog bornée, #548). Comptage d'events et non
+    /// d'octets : `replay_bytes` mesure le journal brut alors que
+    /// `send_push` cape/tronque — le volume fil n'est pas prévisible,
+    /// le nombre d'events si (le démon émet exactement backlog.len()).
+    replay_pending_events: AtomicU64,
 }
 
 fn now_ms() -> u64 {
@@ -2162,6 +2213,8 @@ impl Client {
             abandoned_calls: AtomicU64::new(0),
             late_responses: AtomicU64::new(0),
             parsed_responses: AtomicU64::new(0),
+            resp_lines: AtomicU64::new(0),
+            replay_pending_events: AtomicU64::new(0),
             me: std::sync::OnceLock::new(),
         });
         let _ = client.me.set(Arc::downgrade(&client));
@@ -2409,6 +2462,8 @@ impl Client {
             tx_age_ms: now_ms().saturating_sub(self.last_tx_ms.load(Ordering::Relaxed)),
             rx_partial: self.rx_partial.load(Ordering::Relaxed),
             late: self.late_responses.load(Ordering::Relaxed),
+            responses: self.resp_lines.load(Ordering::Relaxed),
+            replay_pending: self.replay_pending_events.load(Ordering::Relaxed),
         }
     }
 
