@@ -103,12 +103,21 @@ const REAL = `**Response statistics**
       label: "$1/$5",
       input_per_mtok: 1,
       output_per_mtok: 5,
+      free: false,
     }).kind === "no_prices",
     "prix cached manquant → no_prices",
   );
   ok(
-    estimateStats(stats, { label: "?" }).kind === "no_prices",
+    estimateStats(stats, { label: "?", free: false }).kind === "no_prices",
     "aucun prix → no_prices",
+  );
+  // Ancien démon : entrée label/detail sans aucun champ structuré —
+  // `free` absent est le marqueur fiable → raison dédiée, pas
+  // « pas de tarifs ».
+  ok(
+    estimateStats(stats, { label: "$1/$5", detail: "d" }).kind ===
+      "unsupported",
+    "entrée sans champs structurés → unsupported",
   );
 }
 

@@ -25,7 +25,8 @@ export interface StatRow {
 export type Estimate =
   | { kind: "free" }
   | { kind: "priced"; rows: StatRow[]; total: number }
-  | { kind: "no_prices" };
+  | { kind: "no_prices" }
+  | { kind: "unsupported" };
 
 /** Parse strict de la sortie `/session-stats` (markdown agent_text) :
  *  exige la section « Token Usage » et les trois compteurs + le modèle.
@@ -63,12 +64,16 @@ export function parseSessionStats(text: string): SessionStats | null {
 }
 
 /** Calcule l'estimation depuis les compteurs et le tarif catalogue.
+ *  `unsupported` = entrée sans AUCUN champ structuré — démon plus
+ *  vieux que l'exposition des tarifs (`free` est toujours sérialisé
+ *  par le nouveau démon : son absence est le marqueur fiable).
  *  `no_prices` = entrée catalogue sans les trois tarifs par classe —
  *  jamais de montant partiel inventé. */
 export function estimateStats(
   stats: SessionStats,
   cost: ModelCostInfo,
 ): Estimate {
+  if (cost.free === undefined) return { kind: "unsupported" };
   if (cost.free) return { kind: "free" };
   const { input_per_mtok: i, cached_input_per_mtok: c, output_per_mtok: o } = cost;
   if (i == null || c == null || o == null) return { kind: "no_prices" };

@@ -111,6 +111,7 @@ jobs:
           node tests/status-palette-test.mjs
           node tests/chart-math-test.mjs
           node tests/chart-dates-test.mjs
+          node tests/sessionstats-test.mjs
           sh tests/pair-sh-test.sh
           sh tests/pair-install-test.sh
           python3 tests/ensure-daemon-e2e.py

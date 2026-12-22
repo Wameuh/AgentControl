@@ -307,11 +307,11 @@ fn price_num(detail: &str, kind: &str) -> Option<f64> {
     num.parse().ok()
 }
 
-/// Format d'un tarif pour le label compact — « 1 » plutôt que « 1.0 »
-/// (Display f64 rogne déjà les zéros inutiles).
+/// Format d'un tarif pour le label compact — Display f64 suffit :
+/// « 10 » reste « 10 » (un trim des zéros finals transformerait 10
+/// en 1) et « 1.0 » s'affiche déjà « 1 ».
 fn fmt_num(v: f64) -> String {
-    let s = format!("{v}");
-    s.trim_end_matches('0').trim_end_matches('.').to_string()
+    format!("{v}")
 }
 
 #[cfg(test)]
@@ -379,6 +379,17 @@ Pass a family slug, alias, or model UID to `--model`.
         assert_eq!(pr.cached_input_per_mtok, Some(0.05));
         assert_eq!(pr.output_per_mtok, Some(2.5));
         assert_eq!(pr.label, "$0.5/$2.5");
+    }
+
+    /// Régression revue #620 : un tarif entier (« $10 / 1M Input »)
+    /// ne doit pas être tronqué par le formateur du label compact.
+    #[test]
+    fn price_label_keeps_trailing_zero() {
+        let out = "Famille (fam)\n  m-10    Modèle Dix    [262K context, $10 / 1M Input · $1 / 1M Cached input · $50 / 1M Output]\n";
+        let m = parse_devin_models(out);
+        assert_eq!(m["m-10"].label, "$10/$50");
+        assert_eq!(m["m-10"].input_per_mtok, Some(10.0));
+        assert_eq!(m["m-10"].output_per_mtok, Some(50.0));
     }
 
     /// #429 : `model_costs` paginé (proto ≥ COMPONENTS) — chaque page

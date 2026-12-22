@@ -68,9 +68,11 @@ function renderEstimate(stats: SessionStats, resolved: Resolved): HTMLElement {
     return d;
   }
   const est = estimateStats(stats, resolved.cost);
-  if (est.kind === "no_prices") {
+  if (est.kind === "no_prices" || est.kind === "unsupported") {
     d.classList.add("stats-est-na");
-    head.textContent = `${t("stats_est_unavailable")} — ${t("stats_est_no_prices")}`;
+    head.textContent = `${t("stats_est_unavailable")} — ${t(
+      est.kind === "unsupported" ? "stats_est_old_daemon" : "stats_est_no_prices",
+    )}`;
     d.appendChild(head);
     return d;
   }
