@@ -180,6 +180,10 @@ pub fn run() {
             commands::ensure_daemon::ensure_daemon,
             commands::session::call,
             commands::files::write_download,
+            commands::files::media_store_download_open,
+            commands::files::media_store_download_write,
+            commands::files::media_store_download_close,
+            commands::files::media_store_download_abort,
             commands::files::clipboard_file_stat,
             commands::files::clipboard_file_read,
             commands::files::clipboard_image_read,
@@ -226,6 +230,9 @@ pub fn run() {
         // installé vs certificat release) — garde-fou uninstall Android
         // (+ barres système lisibles dans les deux thèmes, Y4).
         .plugin(tauri_plugin_ac_device::init())
+        // Téléchargements workspace → Download/AgentControl via
+        // MediaStore (API 29+, scoped storage) ou dossier externe app.
+        .plugin(tauri_plugin_ac_download::init())
         // Retour haptique : envoi, réponse à une demande, question au
         // premier plan — coupé avec les sons côté webview.
         .plugin(tauri_plugin_haptics::init());

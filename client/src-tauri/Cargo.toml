@@ -43,6 +43,8 @@ ureq = { version = "2.12", default-features = false, features = ["json", "tls"] 
 # connections.json) — desktop inchangé (pas de dépendance).
 tauri-plugin-ac-keystore = { path = "../../plugins/ac-keystore" }
 tauri-plugin-ac-device = { path = "../../plugins/ac-device" }
+# Téléchargements workspace → Download/AgentControl via MediaStore.
+tauri-plugin-ac-download = { path = "../../plugins/ac-download" }
 # Retour haptique (Y4) — plugin officiel, Android uniquement.
 tauri-plugin-haptics = "2"
 

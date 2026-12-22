@@ -30,6 +30,97 @@ pub(crate) fn write_download(path: String, data: String, append: bool) -> Result
     Ok(bytes.len() as u64)
 }
 
+// ---- Téléchargement Android : MediaStore / legacy ---------------------
+// write_download reste la voie desktop (chemin choisi par l'utilisateur).
+// Sur Android, le scoped storage interdit l'écriture directe dans
+// Download/ : le plugin ac-download passe par MediaStore (entrée
+// IS_PENDING puis publication) sur API 29+, avec repli sur le
+// répertoire externe de l'app en dessous — visible dans l'app Fichiers
+// sans MANAGE_EXTERNAL_STORAGE. Ce sont des wrappers Rust-only : la
+// webview n'appelle jamais le plugin directement.
+
+#[cfg(target_os = "android")]
+#[tauri::command]
+pub(crate) async fn media_store_download_open(
+    app: tauri::AppHandle,
+    name: String,
+) -> Result<serde_json::Value, String> {
+    use tauri::Manager;
+    app.state::<tauri_plugin_ac_download::Download<tauri::Wry>>()
+        .download_open(&name)
+        .await
+        .map_err(|e| e.to_string())
+}
+
+#[cfg(not(target_os = "android"))]
+#[tauri::command]
+pub(crate) async fn media_store_download_open(_name: String) -> Result<serde_json::Value, String> {
+    Err("media_store_download_open is Android-only".into())
+}
+
+#[cfg(target_os = "android")]
+#[tauri::command]
+pub(crate) async fn media_store_download_write(
+    app: tauri::AppHandle,
+    id: i64,
+    data: String,
+) -> Result<u64, String> {
+    use tauri::Manager;
+    let v = app
+        .state::<tauri_plugin_ac_download::Download<tauri::Wry>>()
+        .download_write(id, &data)
+        .await
+        .map_err(|e| e.to_string())?;
+    v.get("written")
+        .and_then(serde_json::Value::as_u64)
+        .ok_or_else(|| "réponse ac-download invalide".to_string())
+}
+
+#[cfg(not(target_os = "android"))]
+#[tauri::command]
+pub(crate) async fn media_store_download_write(_id: i64, _data: String) -> Result<u64, String> {
+    Err("media_store_download_write is Android-only".into())
+}
+
+#[cfg(target_os = "android")]
+#[tauri::command]
+pub(crate) async fn media_store_download_close(
+    app: tauri::AppHandle,
+    id: i64,
+) -> Result<serde_json::Value, String> {
+    use tauri::Manager;
+    app.state::<tauri_plugin_ac_download::Download<tauri::Wry>>()
+        .download_close(id)
+        .await
+        .map_err(|e| e.to_string())
+}
+
+#[cfg(not(target_os = "android"))]
+#[tauri::command]
+pub(crate) async fn media_store_download_close(_id: i64) -> Result<serde_json::Value, String> {
+    Err("media_store_download_close is Android-only".into())
+}
+
+#[cfg(target_os = "android")]
+#[tauri::command]
+pub(crate) async fn media_store_download_abort(
+    app: tauri::AppHandle,
+    id: i64,
+) -> Result<(), String> {
+    use tauri::Manager;
+    app.state::<tauri_plugin_ac_download::Download<tauri::Wry>>()
+        .download_abort(id)
+        .await
+        .map(|_| ())
+        .map_err(|e| e.to_string())
+}
+
+#[cfg(not(target_os = "android"))]
+#[tauri::command]
+pub(crate) async fn media_store_download_abort(_id: i64) -> Result<(), String> {
+    Err("media_store_download_abort is Android-only".into())
+}
+
 // ---- Collage presse-papier : fichiers copiés depuis un gestionnaire --
 // Linux/WebKitGTK n'expose pas de File object au paste d'un fichier
 // copié — le clipboard porte des URI `file://` (text/uri-list,
