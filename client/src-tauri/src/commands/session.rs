@@ -428,8 +428,10 @@ pub(crate) async fn call(app: AppHandle, state: State<'_, AppState>, method: Str
         // dead → sortie : sans lui la tâche retenait un Arc<Client> à
         // vie — conn fermée/remplacée fuyait le transport ssh.
         // Clone avant le spawn : `c` reste empruntable pour la fusion
-        // session_catalogs plus bas (#421).
+        // session_catalogs plus bas (#421) — `app` aussi, la fusion
+        // catalogues versionnée en a besoin (#551).
         let dead_tx = c.dead.clone();
+        let app_emit = app.clone();
         tauri::async_runtime::spawn(async move {
             let mut dead = dead_tx;
             loop {
@@ -456,7 +458,7 @@ pub(crate) async fn call(app: AppHandle, state: State<'_, AppState>, method: Str
                     Some("term_exit") => "term-exit",
                     _ => continue,
                 };
-                if app.emit(ev, &v).is_err() || ev == "term-exit" {
+                if app_emit.emit(ev, &v).is_err() || ev == "term-exit" {
                     break;
                 }
             }
