@@ -690,7 +690,7 @@ pub enum Transport {
     /// il vient du profil de connexion (champ du formulaire), optionnel
     /// pour rester compatible avec les démons pré-auth.
     Tcp { addr: String, token: Option<String> },
-    /// Tunnel SSH : spawn `ssh -N -L <local>:127.0.0.1:<remote_port> <host>`
+    /// Tunnel SSH : spawn `ssh -N -C -L <local>:127.0.0.1:<remote_port> <host>`
     Ssh {
         host: String,
         remote_port: u16,
@@ -893,13 +893,19 @@ async fn open_stream(t: &Transport) -> Result<(BoxedStream, BoxedWriter, Option<
             log(
                 Level::Debug,
                 format!(
-                    "ssh -N -L {spec} {host} args={args:?} SSH_AUTH_SOCK={:?}",
+                    "ssh -N -C -L {spec} {host} args={args:?} SSH_AUTH_SOCK={:?}",
                     std::env::var("SSH_AUTH_SOCK").unwrap_or_else(|_| "<missing>".into())
                 ),
             );
             let mut cmd = Command::new("ssh");
             cmd.args([
                 "-N",
+                // Compression SSH (zlib@openssh.com, différée post-auth) :
+                // les flux NDJSON compressent ~10× — réduit le temps de
+                // transfert et le head-of-line qui fait expirer les RPC
+                // (perf-analysis C3/C5). Posé AVANT `args` : un utilisateur
+                // peut toujours forcer `-o Compression=no` dans ses args.
+                "-C",
                 "-L",
                 &spec,
                 "-o",
