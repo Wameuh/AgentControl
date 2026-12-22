@@ -65,6 +65,7 @@ import { MapView } from "./features/map-view";
 import { TermPanel } from "./features/terminal";
 import { SettingsPanel } from "./features/settings";
 import { Tts } from "./features/tts";
+import { annotateStatsCost } from "./features/sessionstats";
 import { ComponentsPanel, ORCH_COMPONENT } from "./features/components";
 import { LogsPanel } from "./features/logs";
 import { StatsPanel } from "./features/usage-stats";
@@ -277,6 +278,7 @@ renderer.bind({
   statusChanged: () => void sidebar.refresh(),
   openSession: (id) => void chat.open(id, false, "", true),
   agentText: (el, ev) => tts.attachMsg(el, ev),
+  statsCost: (el, ev) => annotateStatsCost(el, ev),
   // #523 — sysline catalogue live (commands_snapshot/config_snapshot) :
   // le payload n'est plus poussé dans l'event, session_info (catalogs
   // fusionnés via session_catalogs) fournit les listes fraîches.

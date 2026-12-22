@@ -490,6 +490,11 @@ mod tests {
             crate::costs::ModelCost {
                 label: "Free".into(),
                 detail: "d".into(),
+                name: String::new(),
+                input_per_mtok: None,
+                cached_input_per_mtok: None,
+                output_per_mtok: None,
+                free: true,
             },
         );
         costs.insert(
@@ -497,6 +502,11 @@ mod tests {
             crate::costs::ModelCost {
                 label: "$1/$5".into(),
                 detail: "d".into(),
+                name: String::new(),
+                input_per_mtok: None,
+                cached_input_per_mtok: None,
+                output_per_mtok: None,
+                free: false,
             },
         );
         assert_eq!(pick_fallback(&known, &costs).as_deref(), Some("swe-2-high"));
@@ -512,6 +522,11 @@ mod tests {
                 crate::costs::ModelCost {
                     label: "Free".into(),
                     detail: "d".into(),
+                    name: String::new(),
+                    input_per_mtok: None,
+                    cached_input_per_mtok: None,
+                    output_per_mtok: None,
+                    free: true,
                 },
             );
         }

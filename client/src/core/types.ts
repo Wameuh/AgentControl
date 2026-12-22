@@ -331,8 +331,19 @@ export type AgentOpt = {
 
 /** Coût catalogue d'un modèle (RPC model_costs) : `label` compact pour
  *  le libellé d'option (« Free », « $1/$5 »), `detail` = texte brut du
- *  catalogue pour le tooltip. */
-export type ModelCostInfo = { label: string; detail?: string };
+ *  catalogue pour le tooltip. `name` = nom humain du catalogue
+ *  (« SWE-2.1 Max ») ; les `*_per_mtok` sont les tarifs structurés
+ *  USD/1M tokens (absents = classe non tarifée ou modèle Free) — base
+ *  de l'estimation `/session-stats` (#556). */
+export type ModelCostInfo = {
+  label: string;
+  detail?: string;
+  name?: string;
+  input_per_mtok?: number;
+  cached_input_per_mtok?: number;
+  output_per_mtok?: number;
+  free?: boolean;
+};
 
 // Type alias (pas interface) → signature d'index implicite, assignable à
 // Record<string, unknown> pour connKeyOf().

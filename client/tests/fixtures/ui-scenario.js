@@ -579,6 +579,19 @@
         params: { key: "compact_enabled", value: "off", enabled: false,
           at_tokens: 0, at_pct: 0, timeout_secs: 0 },
         text: "ac.compact_enabled=off — effective compact threshold: disabled" }),
+      // Sortie `/session-stats` (#556) : le client y annote l'estimation
+      // de coût API-équivalent depuis le catalogue model_costs.
+      E({ type: "user_message", text: "/session-stats" }),
+      E({ type: "agent_text", text:
+        "**Response statistics**\n\n" +
+        "- Model: `SWE-2 Max`\n" +
+        "- Request ID: `req-gal556`\n\n" +
+        "**Response Statistics**\n\n" +
+        "- Agent messages: 231 messages\n\n" +
+        "**Token Usage**\n\n" +
+        "- Input tokens: 1250000 tokens\n" +
+        "- Output tokens: 84000 tokens\n" +
+        "- Cached input tokens: 15600000 tokens\n" }),
       E({ type: "usage_update", used: 156000, size: 262000 }),
     ];
   }
@@ -767,6 +780,20 @@
               current_model: d.models[0]?.[0],
             },
           })));
+        case "model_costs": {
+          // Catalogue tarifé minimal (#556) — un payant + un Free ;
+          // sert l'estimation sous la sortie /session-stats du fil.
+          const models = a.agent === "devin" ? {
+            "swe-2-max": { label: "$5/$25", name: "SWE-2 Max",
+              detail: "262K context, $5 / 1M Input · $0.5 / 1M Cached input · $25 / 1M Output",
+              input_per_mtok: 5, cached_input_per_mtok: 0.5,
+              output_per_mtok: 25, free: false },
+            "swe-2-high": { label: "Free", name: "SWE-2 High",
+              detail: "262K context, Free", free: true },
+          } : {};
+          return Promise.resolve({ models, next_offset: null,
+            total: Object.keys(models).length });
+        }
         case "session_info": {
           const s = meta(a.session);
           const ev = EVENTS(s.id);

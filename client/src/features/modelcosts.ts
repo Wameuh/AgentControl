@@ -44,6 +44,16 @@ export function costFor(
   return fresh(ckey(c, a))?.[model];
 }
 
+/** Instantané synchrone de la map chargée : `undefined` = pas encore
+ *  chargée (lancer ensureCosts), `null` = dernière sonde en échec,
+ *  map (évent. vide) = catalogue du provider. */
+export function costsSnapshot(
+  conn: string,
+  agent: string,
+): CostMap | null | undefined {
+  return fresh(ckey(conn, agent));
+}
+
 interface CostsPage {
   models?: CostMap;
   next_offset?: number | null;

@@ -689,6 +689,19 @@ img.md-img {
    pour tout le bloc — le détail complet se déplie en dessous. */
 .sysrun-list { padding: 2px 8px 6px 26px; font-size: 12px; color: var(--muted); }
 .sysrun-list > div { padding: 1px 0; }
+/* Estimation de coût `/session-stats` (#556) : annotation sous le
+   message agent — totaux mis en avant, détail par classe de tokens. */
+.stats-est {
+  margin-top: 6px; padding: 6px 10px; max-width: 72ch;
+  border-left: 3px solid var(--accent); border-radius: 0 8px 8px 0;
+  background: rgba(var(--tint-rgb), .05);
+  font-size: 12px; color: var(--muted);
+}
+.stats-est-head { display: flex; gap: 8px; align-items: baseline; flex-wrap: wrap; }
+.stats-est-total { font-weight: 700; color: var(--ink); }
+.stats-est-kind { font-size: 11px; }
+.stats-est-row { padding: 1px 0; font-variant-numeric: tabular-nums; }
+.stats-est-na .stats-est-head { font-weight: 400; }
 .sysline .ic { width: 11px; height: 11px; }
 .sysline .ic-loader { animation: spin 1s linear infinite; }
 /* Indicateurs de bord du fil (#503) : pas de .ev — même protection
