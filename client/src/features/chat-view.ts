@@ -2151,6 +2151,18 @@ export class ChatView {
       const ev = q[i];
       if (ev.type === "tool_call_update") lastUpd.set(ev.call_id as string, i);
     }
+    // …sauf dans la fenêtre du replay `subscribe` : le backlog arrive en
+    // pushes live et le démon y conserve volontairement PLUSIEURS updates
+    // par call_id — dernier porteur de sortie, de diff, et transition
+    // terminale souvent sans contenu (journal/coalesce.rs). Ne garder
+    // que le dernier ferait perdre la sortie des outils terminés (le
+    // rendu n'écrit l'excerpt que s'il est porté par l'update appliqué)
+    // et sous-consommerait replayBudget — un event droppé n'atteint
+    // jamais appendEventNow. Bornes instantanées : la fenêtre peut se
+    // fermer en cours de batch (closeReplayWindow) sans requalifier ces
+    // events, déjà identifiés comme du backlog.
+    const rxFloor = this.replayFloor;
+    const rxCeil = this.replayCeil;
     // « Stuck » lu UNE fois avant la frame : le flag ne bouge que sur
     // scroll (jamais pendant la boucle, single thread) — nearBottom()
     // réévalué ici perdrait l'état dès qu'une croissance async a ouvert
@@ -2160,8 +2172,10 @@ export class ChatView {
     try {
       for (let i = 0; i < q.length; i++) {
         const ev = q[i];
+        const inRxWin = rxCeil > 0 && typeof ev.seq === "number" &&
+          ev.seq > rxFloor && ev.seq <= rxCeil;
         if (
-          ev.type === "tool_call_update" &&
+          ev.type === "tool_call_update" && !inRxWin &&
           lastUpd.get(ev.call_id as string) !== i
         ) {
           if (ev.seq > this.maxRendered) this.maxRendered = ev.seq;

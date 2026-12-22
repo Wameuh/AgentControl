@@ -653,6 +653,57 @@ check("t19 : refill journal-only → open forcé relit le journal (+1 subscribe)
 check("t19 : contenu refilé visible (pas de trous dans la queue)",
   t19ev.every((n) => n === 1), JSON.stringify(t19ev));
 
+// --- Trigger 20 : coalescence par frame vs fenêtre replay (#619 r8).
+// Le backlog subscribe arrive en pushes live : les tool_call_update
+// d'un même call_id ne doivent PAS être coalescés dans la fenêtre —
+// le démon conserve le porteur de sortie ET la transition terminale
+// (souvent sans contenu). Sans l'exclusion, seule la terminal serait
+// appliquée → la sortie de l'outil terminé serait perdue. On force un
+// replay_to haut pour que la fenêtre reste armée après le settle, puis
+// on pousse tool_call + update(excerpt) + update(terminal) en UN SEUL
+// evaluate → même frame → même file liveQueue. ---
+await trig("t20-tool-coalesce");
+await p.evaluate(() => {
+  const rows = [...document.querySelectorAll(".sess")];
+  (rows.find((r) => r.textContent?.includes("Autre")) ??
+    rows[rows.length - 1])?.click();
+});
+await sleep(1500);
+await p.evaluate(() => {
+  // Plafond très au-delà de last_seq : la fenêtre (floor, ceil] reste
+  // armée après le settle — les pushes live ci-dessous y tombent.
+  window.__replayTo = 1000000;
+  const rows = [...document.querySelectorAll(".sess")];
+  (rows.find((r) => r.textContent?.includes("HistLoss")) ??
+    rows[0])?.click();
+});
+await sleep(2500);
+const t20seqs = await p.evaluate(() => {
+  const base = window.__lastSeq;
+  window.__lastSeq = base + 3;
+  return [base + 1, base + 2, base + 3];
+});
+await p.evaluate((seqs) => {
+  window.__push("s1", { seq: seqs[0], ts: "x", type: "tool_call",
+    call_id: "ctx20", title: "Ctx tool", status: "running", excerpt: "" });
+  window.__push("s1", { seq: seqs[1], ts: "x", type: "tool_call_update",
+    call_id: "ctx20", status: "running", excerpt: "OUT-CHUNK-20" });
+  window.__push("s1", { seq: seqs[2], ts: "x", type: "tool_call_update",
+    call_id: "ctx20", status: "done" });
+}, t20seqs);
+await sleep(800);
+const t20c = await p.evaluate(() => {
+  const node = document.querySelector(
+    `#events .ev.tool[data-call-id="ctx20"]`);
+  return {
+    node: !!node,
+    out: !!node && node.textContent.includes("OUT-CHUNK-20"),
+    done: !!node && !!node.querySelector(".badge.st-done"),
+  };
+});
+check("t20 : fenêtre replay — update de sortie + terminal même call_id",
+  t20c.node && t20c.out && t20c.done, JSON.stringify({ t20seqs, t20c }));
+
 console.log("\nremoved:", JSON.stringify(await removed()));
 console.log(`${pass} PASS, ${fail} FAIL`);
 await b.close();
