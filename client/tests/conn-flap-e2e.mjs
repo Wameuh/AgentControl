@@ -449,6 +449,31 @@ check("t10 fin de grâce → strike", await waitLog("durably", l10b, 9000));
 await setDs({ version: "9.9.9", sessions: 1, _ac_gen: 6 });
 await sleep(500); // tick watchdog : ignored/strikes purgés
 
+// t10c — la borne de grâce est MURALE et globale à la série d'excusés
+// (#548 review) : une alternance flood/strict (responses qui croît une
+// sonde sur deux — le cas réel sous congestion) ne doit PAS remettre
+// le compteur à zéro ni repousser l'échéance. __acGraceMs la
+// raccourcit à 2,5 s : la série doit striker même en alternant.
+await setDs({ version: "9.9.9", sessions: 1, _ac_gen: 6 });
+await sleep(500); // succès → série d'excusés remise à zéro
+await p.evaluate(() => { window.__acGraceMs = 2500; });
+const l10c = await logLen();
+let resp = 60;
+for (let i = 0; i < 14; i++) {
+  if (i % 2 === 0) resp += 1; // croissance une sonde sur deux
+  await setDs({
+    error: "timeout", kind: "timeout", rtt_ms: 8100, silent_ms: 200,
+    _ac_transport: { silent_ms: 200, dead: false,
+      responses: resp, replay_pending: 0 },
+  });
+  await sleep(320);
+}
+check("t10c alternance : échéance murale → strike",
+  await waitLog("flood-explained", l10c, 6000));
+await p.evaluate(() => { delete window.__acGraceMs; });
+await setDs({ version: "9.9.9", sessions: 1, _ac_gen: 6 });
+await sleep(500);
+
 console.log(`${pass} PASS, ${fail} FAIL`);
 if (fail) {
   const all = await p.evaluate(() => window.__logs);

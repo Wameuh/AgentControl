@@ -41,10 +41,17 @@ const IGNORED_STRIKE_MAX = 6;
  *  des lignes-réponse qui continuent d'arriver (responses croît —
  *  même tardives/orphelines) prouvent que le démon répond et que le
  *  lien livre : les sondes expirent derrière la file, pas sur une
- *  mort. 60 ≈ 10 min — au-delà du pire transit d'un replay borné
- *  (~512 Kio) même sur lien très lent ; le garde-fou absolu reste
- *  pour le cas « pushes fluides, aucune réponse RPC jamais ». */
+ *  mort. 60 ≈ 10 min à 10 s d'intervalle — backstop en nombre ; la
+ *  borne effective est murale (EXCUSED_GRACE_MAX_MS) car le timeout
+ *  de sonde web vaut 60 s, pas l'intervalle watchdog. */
 const IGNORED_STRIKE_MAX_GRACE = 60;
+/** Borne TEMPS de la grâce flood (#548), calculée depuis la première
+ *  sonde excusée de la série — jamais réinitialisée par un changement
+ *  de régime (alternance flood/strict ne la prolonge pas). 15 min
+ *  couvre le pire transit d'un replay borné (~512 Kio) au-delà de
+ *  ~580 o/s ; au-delà, les pushes fluides avec RPC muet restent le
+ *  cas « injouable » que le plafond doit striker. */
+const EXCUSED_GRACE_MAX_MS = 15 * 60_000;
 
 /** Instantané transport renvoyé par le bridge (`_ac_transport`) : assez
  *  pour journaliser une mort/sonde sans deviner depuis les seuls timeouts. */
@@ -113,9 +120,12 @@ export class ConnectionManager {
   private ignored = new Map<string, number>();
   /** Timeouts excusés SOUS flood expliqué (#548 : replay_pending > 0
    *  ou réponses RPC qui progressent) — série séparée plafonnée par
-   *  IGNORED_STRIKE_MAX_GRACE : un gap d'une sonde dans le flood ne
-   *  doit pas striker sur la foi des excuses de la série précédente. */
+   *  IGNORED_STRIKE_MAX_GRACE et EXCUSED_GRACE_MAX_MS. */
   private graceIgnored = new Map<string, number>();
+  /** Horodatage de la première sonde excusée de la série courante —
+   *  l'échéance murale EXCUSED_GRACE_MAX_MS court depuis là et survit
+   *  aux changements de régime flood↔strict (budget global, #548). */
+  private excusedSince = new Map<string, number>();
   /** Dernier compteur `responses` vu par conn — sa croissance entre
    *  deux sondes en échec prouve que des réponses RPC arrivent encore
    *  (en retard) : grâce élargie, voir IGNORED_STRIKE_MAX_GRACE. */
@@ -316,6 +326,7 @@ export class ConnectionManager {
       this.strikes.delete(k);
       this.ignored.delete(k);
       this.graceIgnored.delete(k);
+      this.excusedSince.delete(k);
       this.respSeen.delete(k);
       this.gens.delete(k);
       this.downAt.delete(k);
@@ -384,6 +395,7 @@ export class ConnectionManager {
     this.strikes.delete(key);
     this.ignored.delete(key);
     this.graceIgnored.delete(key);
+    this.excusedSince.delete(key);
     this.respSeen.delete(key);
     this.downAt.delete(key);
     this.lastTransport.delete(key);
@@ -441,6 +453,12 @@ export class ConnectionManager {
           : "socket silencieuse")
         : "transport incertain";
     if (isTimeout && (v.silent_ms ?? Infinity) < SILENT_KILL_MS) {
+      // Échéance murale de la série d'excusés : posée à la première
+      // sonde excusée et conservée tel quel à travers les changements
+      // de régime — le budget de grâce est global, pas par régime.
+      const now = Date.now();
+      const since = this.excusedSince.get(key) ?? now;
+      this.excusedSince.set(key, since);
       // rx_partial croissant entre deux sondes = une ligne NDJSON
       // géante est en cours de réception : le démon écrit activement —
       // preuve de vie plus forte que silent_ms, et le RPC bloqué est
@@ -478,14 +496,18 @@ export class ConnectionManager {
         this.respSeen.set(key, respNow);
         rpcAlive = prev != null && respNow > prev;
       }
-      // Deux séries d'excusés séparées : la grâce flood (cap large)
-      // et le transport-vivant seul (cap strict). Un changement de
-      // régime rompt l'autre série — le budget strict ne doit pas
-      // hériter des excuses expliquées par le flood.
+      // Deux compteurs par régime + une échéance murale partagée : la
+      // borne de la grâce flood est en TEMPS réel depuis le début de
+      // la série — les changements de régime (et le timeout de sonde
+      // web à 60 s) ne la prolongent pas (#548).
       if (replayPending > 0 || rpcAlive) {
         const ng = (this.graceIgnored.get(key) ?? 0) + 1;
         this.ignored.delete(key);
-        if (ng < IGNORED_STRIKE_MAX_GRACE) {
+        // __acGraceMs : borne raccourcie pour les harnais e2e.
+        const graceMaxMs =
+          (window as unknown as { __acGraceMs?: number }).__acGraceMs ??
+          EXCUSED_GRACE_MAX_MS;
+        if (ng < IGNORED_STRIKE_MAX_GRACE && now - since < graceMaxMs) {
           this.graceIgnored.set(key, ng);
           const why = replayPending > 0
             ? `replay ${replayPending}B en vol`
@@ -499,7 +521,8 @@ export class ConnectionManager {
         this.graceIgnored.delete(key);
         logUi("warn",
           `conn ${key}: ${ng} consecutive timeouts despite flood-explained ` +
-          `transport — RPC durably blocked → strike` +
+          `transport (grace ${now - since}ms/${graceMaxMs}ms) — ` +
+          `RPC durably blocked → strike` +
           fmtAcTransport(v._ac_transport));
       } else {
         const ni = (this.ignored.get(key) ?? 0) + 1;
@@ -739,6 +762,7 @@ export class ConnectionManager {
     this.strikes.delete(conn);
     this.ignored.delete(conn);
     this.graceIgnored.delete(conn);
+    this.excusedSince.delete(conn);
     this.respSeen.delete(conn);
     this.gens.delete(conn);
     this.downAt.delete(conn);
@@ -916,6 +940,7 @@ export class ConnectionManager {
             this.strikes.delete(k);
             this.ignored.delete(k);
             this.graceIgnored.delete(k);
+            this.excusedSince.delete(k);
             this.respSeen.delete(k);
             this.setCaps(k, v as Record<string, unknown>);
             const wasLive = this.live.get(k) ?? "ok";
