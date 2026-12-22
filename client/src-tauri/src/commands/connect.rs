@@ -568,6 +568,9 @@ pub(crate) async fn subscribe(
         "replay_bytes": resp.get("replay_bytes").and_then(Value::as_u64).unwrap_or(0),
         "skipped": resp.get("skipped").and_then(Value::as_u64).unwrap_or(0),
         "last_seq": resp.get("last_seq").and_then(Value::as_u64).unwrap_or(0),
+        // Null quand le démon est trop vieux pour le servir — le
+        // frontend retombe alors sur son afterSeq calculé.
+        "replay_after": resp.get("replay_after").cloned().unwrap_or(Value::Null),
     }))
 }
 

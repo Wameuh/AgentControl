@@ -977,10 +977,19 @@ export class ChatView {
     if (liveOpen && (annEv > 0 || annBytes > 0))
       probeOpen("replay", { replayEv: annEv, replayBytes: annBytes });
     if (liveOpen) {
+      // La phase subscribe est soldée AVANT l'armement : une
+      // réconciliation peut émettre replay_done sitôt, ce qui solde
+      // l'openRec — subscribe doit déjà y figurer.
+      probeOpen("subscribe", telemetryActive() && subRes
+        ? { rx: wireBytes(subRes) }
+        : {});
       this.replayArmed = true;
       if (telemetryActive() && annEv > 0) {
         this.replayCeil = Number(subRes?.last_seq ?? info.last_seq);
-        this.replayFloor = afterSeq;
+        // Plancher EFFECTIF : le démon le réécrit à 0 quand il a
+        // détecté un reset de journal (après > last_seq) — sans
+        // `replay_after` (vieux démon) on retombe sur afterSeq.
+        this.replayFloor = Number(subRes?.replay_after ?? afterSeq);
         this.replayAnn = annEv;
         this.replayRxN = 0;
         this.replayRxBytes = 0;
@@ -988,14 +997,16 @@ export class ChatView {
         // Réconcilie les events de replay reçus pendant l'open avant
         // l'arm (course Tauri : la pompe émet avant la réponse invoke)
         // — une fois seulement, ils ne repassent plus par appendEvent.
+        let drained = false;
         for (const ev of this.openPendingRx) {
-          if (ev.seq > afterSeq && ev.seq <= this.replayCeil) {
+          if (ev.seq > this.replayFloor && ev.seq <= this.replayCeil) {
             this.replayRxN++;
             this.replayRxBytes += wireBytes(ev);
           }
+          if (ev.seq >= this.replayCeil) drained = true;
         }
         this.openPendingRx = [];
-        if (this.replayRxN >= this.replayAnn) {
+        if (drained) {
           this.replayDoneSent = true;
           probeOpen("replay_done", { n: this.replayRxN, rx: this.replayRxBytes });
         }
@@ -1003,9 +1014,6 @@ export class ChatView {
         this.replayAnn = 0;
         this.openPendingRx = [];
       }
-      probeOpen("subscribe", telemetryActive() && subRes
-        ? { rx: wireBytes(subRes) }
-        : {});
       if (this.replayAnn <= 0) probeOpen("done");
     }
     // Journal réinitialisé (native changé) → les résultats de recherche
@@ -1975,11 +1983,16 @@ export class ChatView {
     // réception (une fois par push, avant tampons liveQueue/pendingLive
     // et dedup) : le volume reçu est la métrique, pas le rendu.
     if (live && telemetryActive() && typeof ev.seq === "number") {
-      if (this.replayAnn > 0 &&
-          ev.seq > this.replayFloor && ev.seq <= this.replayCeil) {
-        this.replayRxN++;
-        this.replayRxBytes += wireBytes(ev);
-        if (!this.replayDoneSent && this.replayRxN >= this.replayAnn) {
+      if (this.replayAnn > 0) {
+        if (ev.seq > this.replayFloor && ev.seq <= this.replayCeil) {
+          this.replayRxN++;
+          this.replayRxBytes += wireBytes(ev);
+        }
+        // Drain = le flux ordonné par seq atteint last_seq annoncé :
+        // les events live générés pendant replay_tail (hors compte
+        // replay_events) et les seqs > ceil ne doivent pas déclencher
+        // ni bloquer — seul le plafond franchi solde la fenêtre.
+        if (!this.replayDoneSent && ev.seq >= this.replayCeil) {
           this.replayDoneSent = true;
           probeOpen("replay_done", { n: this.replayRxN, rx: this.replayRxBytes });
         }
