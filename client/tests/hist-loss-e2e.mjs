@@ -82,7 +82,19 @@ const MOCK = `(function () {
       switch (cmd) {
         case "connect": return p.then(() => ({ version: "9.9.9", sessions: 2, servers: 1 }));
         case "call": return p.then(() => rpc(args.method, args.params ?? {}));
-        case "subscribe": return p.then(() => null);
+        case "subscribe": {
+          // Journal < INITIAL_PAGE → after=0 : tout le journal est
+          // rejoué par le subscribe (#555), pas de pages events.
+          const after = Number(args.afterSeq ?? args.after_seq ?? 0);
+          const evs = J.filter((e) => e.seq > after);
+          const sid = args.session ?? "s1";
+          setTimeout(() => {
+            for (const ev of evs) window.__push(sid, ev);
+          }, 0);
+          return p.then(() => ({
+            replay_capable: true, replay_events: evs.length, replay_bytes: 0,
+            skipped: 0, last_seq: J.length, replay_after: after }));
+        }
         case "saved_connections": case "ssh_hosts": return p.then(() => []);
         case "other_instances": return p.then(() => []);
         case "ssh_pubkey": return p.then(() => "ssh-ed25519 AAAA x");

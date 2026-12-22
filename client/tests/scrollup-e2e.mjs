@@ -60,7 +60,23 @@ const MOCK = `(function () {
       switch (cmd) {
         case "connect": return p.then(() => ({ version: "0.6.0", sessions: 1, servers: 1 }));
         case "call": return p.then(() => rpc(args.method, args.params ?? {}));
-        case "subscribe": return p.then(() => null);
+        case "subscribe": {
+          // Replay borné : la fenêtre initiale (200 derniers seqs) arrive
+          // en pushes live, pas en pages events — #555.
+          const after = Number(args.afterSeq ?? args.after_seq ?? 0);
+          const evs = J.filter((e) => e.seq > after).slice(-200);
+          setTimeout(() => {
+            const id = window.__acListeners["session-event"];
+            for (const ev of evs) {
+              window.__TAURI_INTERNALS__.runCallback(id, {
+                event: "session-event",
+                payload: { session: "s1", event: ev } });
+            }
+          }, 0);
+          return p.then(() => ({
+            replay_capable: true, replay_events: evs.length, replay_bytes: 0,
+            skipped: 0, last_seq: J.length, replay_after: after }));
+        }
         case "saved_connections": case "ssh_hosts": return p.then(() => []);
         case "other_instances": return p.then(() => []);
         case "ssh_pubkey": return p.then(() => "ssh-ed25519 AAAA x");

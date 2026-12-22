@@ -23,6 +23,7 @@ export type OpenPhase =
   | "render"
   | "subscribe"
   | "replay"
+  | "first"
   | "done"
   | "replay_done";
 

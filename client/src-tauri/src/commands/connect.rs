@@ -564,6 +564,12 @@ pub(crate) async fn subscribe(
     // client (#554) les corrèle aux events réellement reçus, comme le
     // fait wsclient en mode web (même contrat de réponse).
     Ok(serde_json::json!({
+        // Vrai si le démon a répondu avec les champs du replay borné —
+        // les démons antérieurs à son introduction ne rejouent rien et
+        // le client retombe sur le chargement par pages `events`.
+        "replay_capable": resp.get("skipped").is_some() ||
+            resp.get("replay_events").is_some() ||
+            resp.get("replay_after").is_some(),
         "replay_events": resp.get("replay_events").and_then(Value::as_u64).unwrap_or(0),
         "replay_bytes": resp.get("replay_bytes").and_then(Value::as_u64).unwrap_or(0),
         "skipped": resp.get("skipped").and_then(Value::as_u64).unwrap_or(0),

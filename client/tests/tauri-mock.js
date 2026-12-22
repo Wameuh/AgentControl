@@ -379,6 +379,14 @@
 
   let cbId = 0;
   const callbacks = new Map();
+  window.__acListeners = {};
+  const emitSessionEvent = (session, event) => {
+    const id = window.__acListeners["session-event"];
+    if (id != null) {
+      window.__TAURI_INTERNALS__.runCallback(id, {
+        event: "session-event", payload: { session, event } });
+    }
+  };
   window.__TAURI_INTERNALS__ = {
     metadata: { currentWindow: { label: "main" }, currentWebview: { label: "main" } },
     transformCallback(cb) { const id = ++cbId; callbacks.set(id, cb); return id; },
@@ -388,13 +396,35 @@
       const p = Promise.resolve();
       if (cmd === "platform") return p.then(() => (location.hash === "#desktop" ? "linux" : "android"));
       if (cmd === "app_version") return p.then(() => "0.10.0");
-      if (cmd === "plugin:event|listen") return p.then(() => ++cbId);
-      if (cmd === "plugin:event|unlisten") return p.then(() => null);
+      if (cmd === "plugin:event|listen") {
+        window.__acListeners[args.event] = args.handler;
+        return p.then(() => ++cbId);
+      }
+      if (cmd === "plugin:event|unlisten") {
+        delete window.__acListeners[args.event];
+        return p.then(() => null);
+      }
       if (cmd.startsWith("plugin:")) return p.then(() => null);
       switch (cmd) {
         case "connect": return p.then(() => ({ ...CAPS, servers: 1 }));
         case "call": return p.then(() => rpc(args.method, args.params ?? args));
-        case "subscribe": return p.then(() => null);
+        case "subscribe": {
+          // Replay borné comme le démon : events > after_seq, poussés en
+          // live AVANT la réponse invoke (course Tauri couverte par
+          // pendingLive côté client).
+          const after = Number(args.afterSeq ?? args.after_seq ?? 0);
+          const sid = args.session ?? SESSIONS[0].id;
+          const evs = EVENTS.filter((e) => e.seq > after);
+          for (const ev of evs) emitSessionEvent(sid, ev);
+          return p.then(() => ({
+            replay_capable: true,
+            replay_events: evs.length,
+            replay_bytes: 0,
+            skipped: 0,
+            last_seq: EVENTS.length,
+            replay_after: after,
+          }));
+        }
         case "saved_connections": return p.then(() => [
           { kind: "ssh", host: "pi5.local", user: "me", port: 22, remote_port: 7331 },
         ]);

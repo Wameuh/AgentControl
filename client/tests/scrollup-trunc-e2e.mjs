@@ -11,7 +11,7 @@ import puppeteer from "puppeteer-core";
 import { startVitePreview } from "./lib/vite-preview.mjs";
 
 const CHROMIUM = process.env.CHROMIUM ?? "/usr/bin/chromium";
-const CAP = 60; // events max par page — simule la borne OCTETS du démon
+const CAP = 40; // events max par page — sous PAGE=50 : chaque page est tronquée
 
 const MOCK = `(function () {
   const CAP = ${CAP};
@@ -64,7 +64,23 @@ const MOCK = `(function () {
       switch (cmd) {
         case "connect": return p.then(() => ({ version: "0.6.0", sessions: 1, servers: 1 }));
         case "call": return p.then(() => rpc(args.method, args.params ?? {}));
-        case "subscribe": return p.then(() => null);
+        case "subscribe": {
+          // Fenêtre initiale via replay subscribe (#555) : les 200
+          // derniers seqs arrivent en pushes, bornés comme le démon.
+          const after = Number(args.afterSeq ?? args.after_seq ?? 0);
+          const evs = J.filter((e) => e.seq > after).slice(-200);
+          setTimeout(() => {
+            const id = window.__acListeners["session-event"];
+            for (const ev of evs) {
+              window.__TAURI_INTERNALS__.runCallback(id, {
+                event: "session-event",
+                payload: { session: "s1", event: ev } });
+            }
+          }, 0);
+          return p.then(() => ({
+            replay_capable: true, replay_events: evs.length, replay_bytes: 0,
+            skipped: 0, last_seq: J.length, replay_after: after }));
+        }
         case "saved_connections": case "ssh_hosts": return p.then(() => []);
         case "other_instances": return p.then(() => []);
         case "ssh_pubkey": return p.then(() => "ssh-ed25519 AAAA x");
@@ -106,16 +122,15 @@ await p.type("#c-host", "local"); await click("#c-go"); await sleep(1200);
 await p.evaluate(() => document.querySelector(".sess")?.click());
 await sleep(2000);
 
-// LE test : la 1re page est tronquée (60 events + more) — le client doit
-// re-paginer (before_seq=591, 531, 471…) jusqu'à ~INITIAL_PAGE events.
+// LE test : l'ouverture ne pagine plus par events — la fenêtre initiale
+// (200 derniers seqs) arrive par le replay subscribe (#555). Le scroll-up
+// garde la pagination events/before_seq, chaque page bornée à CAP=40.
 const openCalls = (await calls()).filter((c) => c.limit === 200);
-check("open : ≥4 pages events (repli sur more)", openCalls.length >= 4, JSON.stringify(openCalls));
-check("open : chaîne before_seq 591→531→471",
-  openCalls[1]?.before === 591 && openCalls[2]?.before === 531 && openCalls[3]?.before === 471,
-  JSON.stringify(openCalls));
+check("open : aucune page events initiale (replay subscribe)",
+  openCalls.length === 0, JSON.stringify(openCalls));
 let s = await st();
-check("open : fenêtre reconstituée (~240 events)", s.n === 240, JSON.stringify(s));
-check("open : premier seq = 411", s.first === "411", JSON.stringify(s));
+check("open : fenêtre initiale = 200 events", s.n === 200, JSON.stringify(s));
+check("open : premier seq = 451", s.first === "451", JSON.stringify(s));
 check("open : le fil déborde (scroll-up possible)", s.scrollH > s.clientH, JSON.stringify(s));
 
 // Scroll-up : les pages de 50 continuent de charger jusqu'à la tête.
