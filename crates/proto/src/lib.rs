@@ -2661,6 +2661,17 @@ pub struct Push {
     pub push: &'static str, // "event"
     pub session: String,
     pub event: Event,
+    /// Vrai pour les events du rattrapage `subscribe`/`Lagged` (backlog
+    /// journal rejoué en pushes, #555) — le client distingue ce rejeu
+    /// du live pour ses effets de bord (resync de contrôle coalescé en
+    /// fin de rafale, rendu non-live). Absent = live : les vieux
+    /// démons ne l'émettent jamais.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub replay: bool,
+}
+
+fn is_false(v: &bool) -> bool {
+    !*v
 }
 
 // ---------------------------------------------------------------------------

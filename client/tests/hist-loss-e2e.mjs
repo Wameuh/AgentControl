@@ -43,7 +43,14 @@ const MOCK = `(function () {
   window.__omitReplayTo = location.search.includes("omitreplayto");
   window.__eventsCalls = 0;
   function rpc(method, args) {
+    // Compteurs d'effets de bord de contrôle — le rejeu subscribe ne
+    // doit pas les multiplier (#619 revue r10).
+    if (method === "queue_list")
+      window.__queueCalls = (window.__queueCalls ?? 0) + 1;
+    if (method === "list_sessions")
+      window.__listCalls = (window.__listCalls ?? 0) + 1;
     switch (method) {
+      case "queue_list": return { queue: [] };
       case "list_sessions":
         return window.__missingCurrent ? [OTHER] : [SESS, OTHER];
       case "list_agents": return [{ id: "devin", name: "Devin" }];
@@ -82,11 +89,16 @@ const MOCK = `(function () {
   let cbId = 0;
   const callbacks = new Map();
   window.__acListeners = {};
-  window.__push = (session, event) => {
+  // 3e arg replay : le démon marque les pushes du rattrapage journal
+  // subscribe (backlog) — le client doit coalescer leurs effets de
+  // bord de contrôle au lieu d'un RPC par event (#619 revue r10).
+  window.__push = (session, event, replay) => {
     const id = window.__acListeners["session-event"];
     if (id == null) return "no-listener";
+    const payload = { session, event };
+    if (replay) payload.replay = true;
     window.__TAURI_INTERNALS__.runCallback(id, {
-      event: "session-event", payload: { session, event } });
+      event: "session-event", payload });
     return "ok";
   };
   window.__TAURI_INTERNALS__ = {
@@ -130,10 +142,15 @@ const MOCK = `(function () {
           window.__replayTo = null;
           setTimeout(() => {
             for (const ev of evs) {
-              window.__push(sid, giant && giant.has(ev.seq)
-                ? { seq: ev.seq, ts: ev.ts, type: "history_replayed",
-                    events: 1, refetch: true }
-                : ev);
+              // Backlog journal → replay:true. Le marqueur refetch
+              // synthétique (géant) repart SANS le flag — la pompe
+              // Tauri le reconstruit hors envelople Push.
+              if (giant && giant.has(ev.seq)) {
+                window.__push(sid, { seq: ev.seq, ts: ev.ts,
+                  type: "history_replayed", events: 1, refetch: true });
+              } else {
+                window.__push(sid, ev, true);
+              }
             }
           }, 0);
           const lastSeq = Math.max(window.__lastSeq, 0,
@@ -720,6 +737,42 @@ const t20c = await p.evaluate(() => {
 });
 check("t20 : fenêtre replay — update de sortie + terminal même call_id",
   t20c.node && t20c.out && t20c.done, JSON.stringify({ t20seqs, t20c }));
+
+// --- Trigger 21 : effets de bord de contrôle pendant le rejeu
+// (#619 revue r10). Le backlog subscribe arrive flaggé replay:true —
+// queue_changed/status_changed/steps journalisés ne doivent PAS
+// tirer un RPC chacun (queue_list, list_sessions) : un seul resync
+// coalescé en fin de rafale. Ouverture à froid de s2 → tout le
+// journal est rejoué. ---
+await trig("t21-replay-ctl");
+await p.evaluate(() => {
+  const base = window.__lastSeq;
+  const mk = (i, e) => window.__J.push({ seq: base + i, ts: "x", ...e });
+  for (let i = 1; i <= 6; i++) mk(i, { type: "queue_changed" });
+  for (let i = 7; i <= 9; i++)
+    mk(i, { type: "status_changed", state: i % 2 ? "idle" : "working" });
+  for (let i = 10; i <= 12; i++)
+    mk(i, { type: "steps",
+      steps: [{ name: "t21-" + i, status: "in_progress" }] });
+  mk(13, { type: "agent_text", text: "t21-tail" });
+  window.__lastSeq = base + 13;
+});
+const t21c0 = await p.evaluate(() => ({
+  q: window.__queueCalls ?? 0, l: window.__listCalls ?? 0 }));
+await p.evaluate(() => {
+  const rows = [...document.querySelectorAll(".sess")];
+  (rows.find((r) => r.textContent?.includes("Autre")) ??
+    rows[rows.length - 1])?.click();
+});
+await sleep(3000); // > debounce resync (300 ms) après la rafale
+const t21c1 = await p.evaluate(() => ({
+  q: window.__queueCalls ?? 0, l: window.__listCalls ?? 0 }));
+const t21 = { qd: t21c1.q - t21c0.q, ld: t21c1.l - t21c0.l };
+// Avec le fix : le coût de base de l'open (~5 queue_list via
+// updateHeader) + 1 resync coalescé, ~2 list_sessions. Sans : les 12
+// events de contrôle ajoutent ~12 queue / ~9 list — un RPC par event.
+check("t21 : rejeu subscribe — RPC de contrôle coalescés",
+  t21.qd <= 8 && t21.ld <= 4, JSON.stringify({ t21c0, t21c1, t21 }));
 
 console.log("\nremoved:", JSON.stringify(await removed()));
 console.log(`${pass} PASS, ${fail} FAIL`);

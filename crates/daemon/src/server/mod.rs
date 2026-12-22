@@ -2145,13 +2145,13 @@ impl Daemon {
                                 // Le signal de reset part avant le
                                 // rattrapage du journal.
                                 if let Some(ev) = cleared {
-                                    Self::send_push(&outbox, session, &s.dir, &ev)?;
+                                    Self::send_push(&outbox, session, &s.dir, &ev, false)?;
                                 }
                                 // Rattrapage du journal avant de passer en live
                                 let mut last = after;
                                 for ev in backlog {
                                     last = ev.seq;
-                                    Self::send_push(&outbox, session, &s.dir, &ev)?;
+                                    Self::send_push(&outbox, session, &s.dir, &ev, true)?;
                                 }
                                 sub = Some((
                                     session.clone(),
@@ -2279,7 +2279,7 @@ impl Daemon {
                                 if cleared {
                                     *gen = self.get_session(sid).await?.journal.gen();
                                 }
-                                Self::send_push(&outbox, sid, sdir, &event)?;
+                                Self::send_push(&outbox, sid, sdir, &event, false)?;
                             }
                         }
                         Err(broadcast::error::RecvError::Lagged(_)) => {
@@ -2306,7 +2306,7 @@ impl Daemon {
                                     externalized: None,
                                     kind: proto::EventKind::SessionCleared {},
                                 };
-                                Self::send_push(&outbox, sid, &s.dir, &ev)?;
+                                Self::send_push(&outbox, sid, &s.dir, &ev, false)?;
                             }
                             let (backlog, skipped, replay_bytes) =
                                 Self::replay_tail(&s, *last).await;
@@ -2315,7 +2315,7 @@ impl Daemon {
                             }
                             for event in backlog {
                                 *last = event.seq;
-                                Self::send_push(&outbox, sid, &s.dir, &event)?;
+                                Self::send_push(&outbox, sid, &s.dir, &event, true)?;
                             }
                         }
                         Err(_) => { sub = None; }
@@ -2443,16 +2443,23 @@ impl Daemon {
     /// jamais un trou de numérotation `seq`. Le marqueur
     /// `event_omitted` n'est plus que le dernier recours d'une
     /// structure infaisable à borner.
+    /// `replay` marque les pushes du rattrapage journal (backlog
+    /// subscribe / resync Lagged) : le client les distingue du live
+    /// pour ses effets de bord (resync de contrôle coalescé, rendu
+    /// non-live) — sinon ~200 events rejoués déclencheraient une
+    /// rafale de RPC `queue_list`/`list_sessions` (#555, revue).
     fn send_push(
         w: &Outbox,
         session: &str,
         dir: &std::path::Path,
         ev: &proto::Event,
+        replay: bool,
     ) -> Result<()> {
         let push = Push {
             push: "event",
             session: session.into(),
             event: ev.clone(),
+            replay,
         };
         let mut s = serde_json::to_string(&push)?;
         if s.len() + 1 > proto::MAX_FRAME_BYTES {
@@ -2464,6 +2471,7 @@ impl Daemon {
                 push: "event",
                 session: session.into(),
                 event: ev2,
+                replay,
             })?;
         }
         if s.len() + 1 > proto::MAX_FRAME_BYTES {
@@ -2485,6 +2493,7 @@ impl Daemon {
                 push: "event",
                 session: session.into(),
                 event: marker,
+                replay,
             })?;
         }
         w.line_raw(s)
