@@ -15,7 +15,12 @@
 // ---------------------------------------------------------------------------
 
 import { logUi } from "../core/dom";
-import { perfProbes } from "../core/probe";
+import {
+  perfProbes,
+  type OpenExtra,
+  type OpenPhase,
+  type WatchdogInfo,
+} from "../core/probe";
 
 const FLUSH_MS = 5 * 60_000;
 /** Taille du réservoir par métrique de latence (percentiles approchés). */
@@ -73,7 +78,27 @@ interface Agg {
   wsBytes: number; // octets reçus
   parse: Reservoir; // durée JSON.parse (ms)
   pushN: number; // deliveries d'events Tauri (desktop/Android)
-  rpc: Map<string, { n: number; res: Reservoir }>;
+  pushBytes: number; // octets estimés des pushes (#554)
+  rpc: Map<string, { n: number; res: Reservoir; rx: number; tx: number }>;
+  rpcRx: number; // octets de réponse RPC cumulés (toutes méthodes)
+  rpcTx: number; // octets de requête RPC cumulés
+  flightMax: number; // pic de concurrence sur la fenêtre
+  // #554 — ouverture session, caches, replay, watchdog, transport.
+  openN: number; // ouvertures tentées
+  openRes: Reservoir; // durée totale par ouverture (ms)
+  cache: Map<string, { h: number; m: number }>; // kind → hit/miss
+  replayAnnEv: number; // events de replay annoncés (hors ligne open)
+  replayAnnBytes: number;
+  replayRxEv: number; // events de replay reçus (hors ligne open)
+  replayRxBytes: number;
+  replayDone: number; // ouvertures soldées par replay_done
+  wdExcused: number; // timeouts de sonde excusés (transport vivant)
+  wdGrace: number; // … excusés sous flood expliqué (#548)
+  wdStrike: number; // strikes de sonde
+  wdDead: number; // connexions déclarées mortes
+  wdGiant: number; // lignes NDJSON géantes en vidange (rx_partial)
+  wdRxBytes: number; // octets rx cumulés pendant les fenêtres watchdog
+  transports: Set<string>; // tags transport vus (web/ssh-cli/…)
   // FPS/frametime — frames échantillonnées par fenêtres bornées.
   frameN: number;
   frameMs: number; // somme des deltas inter-frames (ms)
@@ -97,7 +122,26 @@ const freshAgg = (): Agg => ({
   wsBytes: 0,
   parse: new Reservoir(),
   pushN: 0,
+  pushBytes: 0,
   rpc: new Map(),
+  rpcRx: 0,
+  rpcTx: 0,
+  flightMax: 0,
+  openN: 0,
+  openRes: new Reservoir(),
+  cache: new Map(),
+  replayAnnEv: 0,
+  replayAnnBytes: 0,
+  replayRxEv: 0,
+  replayRxBytes: 0,
+  replayDone: 0,
+  wdExcused: 0,
+  wdGrace: 0,
+  wdStrike: 0,
+  wdDead: 0,
+  wdGiant: 0,
+  wdRxBytes: 0,
+  transports: new Set(),
   frameN: 0,
   frameMs: 0,
   frameRes: new Reservoir(),
@@ -107,6 +151,12 @@ const freshAgg = (): Agg => ({
 });
 
 let agg = freshAgg();
+/** Appels RPC en vol — volontairement HORS agg : la jauge est
+ *  instantanée et doit survivre au flush 5 min (un RPC long peut
+ *  chevaucher deux fenêtres ; son +1/-1 reste apparié par rpc.ts).
+ *  Clampée à 0 : un -1 orphelin (télémétrie re-toggleée en vol) ne doit
+ *  jamais afficher une concurrence négative. */
+let flightNow = 0;
 let enabled = false;
 let timer = 0;
 let po: PerformanceObserver | null = null;
@@ -147,19 +197,187 @@ export function probeFitInput(ms: number) {
   agg.fit.add(ms);
 }
 
+// ---- #554 : phases d'ouverture, caches, replay, watchdog, transport ----
+
+interface OpenPhaseRec {
+  name: string;
+  ms: number; // depuis la phase précédente (total via t0 à part)
+  n?: number;
+  rx?: number;
+  tx?: number;
+  note?: string; // annotation key=value (ex. cat=hit)
+}
+
+/** Ouverture de conversation en cours — les phases s'accumulent jusqu'à
+ *  "done" (pas de replay annoncé) ou "replay_done" (replay drainé) ; une
+ *  ouverture abandonnée (open plus récent, flush 5 min) est soldée
+ *  `partial=1` — jamais de perte silencieuse. */
+interface OpenRec {
+  sid: string;
+  t0: number;
+  last: number;
+  phases: OpenPhaseRec[];
+  annEv: number;
+  annBytes: number;
+}
+
+let openRec: OpenRec | null = null;
+/** Dernier rx_bytes cumulés par conn — le delta entre deux événements
+ *  watchdog mesure le volume reçu pendant la fenêtre de congestion. */
+const wdRxLast = new Map<string, number>();
+
+function flushOpen(rec: OpenRec, partial: boolean) {
+  const parts = [
+    `telemetry open ${rec.sid}:`,
+    `total=${ms(performance.now() - rec.t0)}ms`,
+  ];
+  if (partial) parts.push("partial=1");
+  for (const ph of rec.phases) {
+    let s = `${ph.name}=${ms(ph.ms)}ms`;
+    if (ph.n != null) s += ` n=${ph.n}`;
+    if (ph.rx != null) s += ` rx=${kb(ph.rx)}`;
+    if (ph.tx != null) s += ` tx=${kb(ph.tx)}`;
+    parts.push(s);
+    if (ph.note) parts.push(ph.note);
+  }
+  if (rec.annEv || rec.annBytes)
+    parts.push(`replay_ann=${rec.annEv}ev/${kb(rec.annBytes)}`);
+  logUi("info", parts.join(" "));
+}
+
+function noteOpen(phase: OpenPhase, x: OpenExtra = {}) {
+  const now = performance.now();
+  if (phase === "start") {
+    agg.openN++;
+    // Une ouverture jamais soldée est refermée avant la nouvelle — sa
+    // ligne part tout de même (diagnostic d'un open avorté).
+    if (openRec) flushOpen(openRec, true);
+    openRec = {
+      sid: x.sid ?? "?",
+      t0: now,
+      last: now,
+      phases: [],
+      annEv: 0,
+      annBytes: 0,
+    };
+    return;
+  }
+  if (phase === "replay") {
+    // Annonce subscribe : rattachée à l'open en cours, sinon agrégée
+    // seule (open déjà soldé ou jamais ouvert — ex. resubscribe).
+    if (openRec) {
+      openRec.annEv = x.replayEv ?? 0;
+      openRec.annBytes = x.replayBytes ?? 0;
+    } else {
+      agg.replayAnnEv += x.replayEv ?? 0;
+      agg.replayAnnBytes += x.replayBytes ?? 0;
+    }
+    return;
+  }
+  const rec = openRec;
+  if (!rec) {
+    // replay_done hors fenêtre d'open (open soldé « done » sans attendre
+    // le drain — annonce nulle côté client) : compteurs agrégés seuls.
+    if (phase === "replay_done") {
+      agg.replayDone++;
+      agg.replayRxEv += x.n ?? 0;
+      agg.replayRxBytes += x.rx ?? 0;
+    }
+    return;
+  }
+  if (phase === "done" || phase === "replay_done") {
+    rec.phases.push({
+      name: phase === "replay_done" ? "replay" : "done",
+      ms: now - rec.last,
+      n: x.n,
+      rx: x.rx,
+    });
+    rec.last = now;
+    agg.openRes.add(now - rec.t0);
+    if (phase === "replay_done") agg.replayDone++;
+    flushOpen(rec, false);
+    openRec = null;
+    return;
+  }
+  rec.phases.push({
+    name: phase,
+    ms: now - rec.last,
+    n: x.n,
+    rx: x.rx,
+    tx: x.tx,
+    note: x.note,
+  });
+  rec.last = now;
+}
+
+function noteCache(kind: string, hit: boolean) {
+  let e = agg.cache.get(kind);
+  if (!e) {
+    e = { h: 0, m: 0 };
+    agg.cache.set(kind, e);
+  }
+  if (hit) e.h++;
+  else e.m++;
+}
+
+function noteWatchdog(kind: string, info?: WatchdogInfo) {
+  if (kind === "excused") agg.wdExcused++;
+  else if (kind === "grace") agg.wdGrace++;
+  else if (kind === "strike") agg.wdStrike++;
+  else if (kind === "dead") agg.wdDead++;
+  else if (kind === "giant") agg.wdGiant++;
+  if (info?.conn) {
+    const tag = transportTag(info.conn);
+    if (tag) agg.transports.add(tag);
+  }
+  if (info?.rxBytes != null) {
+    const key = info.conn ?? "?";
+    const last = wdRxLast.get(key);
+    // last null → base posée sans delta ; rxBytes < last → compteur
+    // remis à zéro (reconnexion) : le cumul courant est le delta.
+    const delta =
+      last == null ? 0 : info.rxBytes >= last ? info.rxBytes - last : info.rxBytes;
+    agg.wdRxBytes += delta;
+    wdRxLast.set(key, info.rxBytes);
+  }
+}
+
+/** Tag de transport sans information sensible : le préfixe de la clé
+ *  de connexion (ssh:/ssh-native:/tcp:/local/web) — jamais l'hôte. */
+function transportTag(conn: string): string {
+  if (!conn || conn === "web") return "web";
+  const p = conn.split(":", 1)[0];
+  if (p === "ssh") return "ssh-cli";
+  if (p === "ssh-native") return "ssh-native";
+  if (p === "tcp") return "tcp";
+  if (p === "local") return "local";
+  return p || "?";
+}
+
 // ---- Sondes core (features → core via perfProbes) ------------------------
 
 function wireCoreProbes() {
-  perfProbes.rpc = (method, ms) => {
+  perfProbes.rpc = (method, ms, rx = 0, tx = 0) => {
     if (!enabled) return;
+    // Totaux globales AVANT le cap : rpcbytes doit rester complet même
+    // quand la table par méthode (RPC_MAX_METHODS) sature.
+    agg.rpcRx += rx;
+    agg.rpcTx += tx;
     let e = agg.rpc.get(method);
     if (!e) {
       if (agg.rpc.size >= RPC_MAX_METHODS) return;
-      e = { n: 0, res: new Reservoir() };
+      e = { n: 0, res: new Reservoir(), rx: 0, tx: 0 };
       agg.rpc.set(method, e);
     }
     e.n++;
     e.res.add(ms);
+    e.rx += rx;
+    e.tx += tx;
+  };
+  perfProbes.rpcFlight = (d) => {
+    if (!enabled) return;
+    flightNow = Math.max(0, flightNow + d);
+    if (flightNow > agg.flightMax) agg.flightMax = flightNow;
   };
   perfProbes.wsMsg = (bytes, parseMs) => {
     if (!enabled) return;
@@ -167,9 +385,49 @@ function wireCoreProbes() {
     agg.wsBytes += bytes;
     agg.parse.add(parseMs);
   };
-  perfProbes.push = () => {
-    if (enabled) agg.pushN++;
+  perfProbes.push = (bytes) => {
+    if (!enabled) return;
+    agg.pushN++;
+    agg.pushBytes += bytes ?? 0;
   };
+  perfProbes.open = (phase, x) => {
+    if (enabled) noteOpen(phase, x);
+  };
+  perfProbes.watchdog = (kind, info) => {
+    if (enabled) noteWatchdog(kind, info);
+  };
+  perfProbes.cache = (kind, hit) => {
+    if (enabled) noteCache(kind, hit);
+  };
+  perfProbes.transport = (conn) => {
+    if (!enabled) return;
+    const tag = transportTag(conn);
+    if (tag) agg.transports.add(tag);
+  };
+}
+
+// ---- Sondes features (chat-view / connections → télémétrie) --------------
+
+/** Phase de la timeline d'ouverture (voir OpenPhase dans core/probe). */
+export function probeOpen(phase: OpenPhase, extra?: OpenExtra) {
+  if (enabled) noteOpen(phase, extra);
+}
+
+/** Compteur watchdog : "excused" | "grace" | "strike" | "dead" | "giant". */
+export function probeWatchdog(kind: string, info?: WatchdogInfo) {
+  if (enabled) noteWatchdog(kind, info);
+}
+
+/** Cache conversation/catalogues/tail : hit ou miss. */
+export function probeCache(kind: string, hit: boolean) {
+  if (enabled) noteCache(kind, hit);
+}
+
+/** Connexion (re)établie — tag de transport pour la ligne de flush. */
+export function probeTransport(conn: string) {
+  if (!enabled) return;
+  const tag = transportTag(conn);
+  if (tag) agg.transports.add(tag);
 }
 
 // ---- Observateurs (démarrés seulement quand la télémétrie est ON) --------
@@ -324,15 +582,37 @@ function buildLine(tag: string): string {
     p.push(`fit=${a.fit.n}`, `fit_p95=${ms(a.fit.pct(95))}`, `fit_max=${ms(a.fit.max())}`);
   if (a.wsN)
     p.push(`ws=${a.wsN}/${kb(a.wsBytes)}`, `parse_p95=${ms(a.parse.pct(95))}`);
-  if (a.pushN) p.push(`push=${a.pushN}`);
+  if (a.pushN) p.push(`push=${a.pushN}/${kb(a.pushBytes)}`);
   if (a.rpc.size) {
     const top = [...a.rpc.entries()]
       .sort((x, y) => y[1].n - x[1].n)
       .slice(0, 3)
-      .map(([m, e]) => `${m}:${e.n}/${ms(e.res.pct(95))}ms`)
+      .map(([m, e]) => `${m}:${e.n}/${ms(e.res.pct(95))}ms/${kb(e.rx)}rx/${kb(e.tx)}tx`)
       .join(",");
-    p.push(`rpc=${top}`);
+    p.push(`rpc=${top}`, `rpcbytes=${kb(a.rpcRx)}/${kb(a.rpcTx)}`);
   }
+  if (a.flightMax || flightNow) p.push(`rpc_flight=${flightNow}/${a.flightMax}`);
+  // #554 — caches, replay, watchdog, transport, ouvertures.
+  if (a.cache.size) {
+    const c = [...a.cache.entries()]
+      .map(([k, e]) => `${k}:${e.h}/${e.m}`)
+      .join(",");
+    p.push(`cache=${c}`);
+  }
+  if (a.replayAnnEv || a.replayAnnBytes || a.replayRxEv || a.replayRxBytes)
+    p.push(
+      `replay=ann${cnt(a.replayAnnEv)}ev/${kb(a.replayAnnBytes)}` +
+        ` rx${cnt(a.replayRxEv)}ev/${kb(a.replayRxBytes)} done${a.replayDone}`,
+    );
+  if (a.wdExcused + a.wdGrace + a.wdStrike + a.wdDead + a.wdGiant)
+    p.push(
+      `watchdog=exc${a.wdExcused}/grace${a.wdGrace}/strike${a.wdStrike}` +
+        `/dead${a.wdDead}/giant${a.wdGiant} rx${kb(a.wdRxBytes)}`,
+    );
+  if (a.transports.size)
+    p.push(`transports=${[...a.transports].sort().join("+")}`);
+  if (a.openN)
+    p.push(`opens=${a.openN}`, `open_p95=${ms(a.openRes.pct(95))}ms`);
   const mem = (performance as { memory?: { usedJSHeapSize: number } }).memory;
   if (mem) p.push(`heap=${Math.round(mem.usedJSHeapSize / 1048576)}MB`);
   p.push(`nodes=${cnt(document.getElementsByTagName("*").length)}`);
@@ -358,6 +638,13 @@ function buildLine(tag: string): string {
 }
 
 function finish() {
+  // Une ouverture jamais soldée ( replay annoncé non drainé, open
+  // avorté sans successeur) produit sa ligne ici — bornée par le
+  // flush, jamais perdue.
+  if (openRec) {
+    flushOpen(openRec, true);
+    openRec = null;
+  }
   logUi("info", buildLine("5m"));
   agg = freshAgg();
 }
@@ -385,7 +672,12 @@ function stop() {
   }
   po?.disconnect();
   po = null;
-  perfProbes.rpc = perfProbes.wsMsg = perfProbes.push = null;
+  perfProbes.rpc = perfProbes.rpcFlight = perfProbes.wsMsg =
+    perfProbes.push = perfProbes.open = perfProbes.watchdog =
+    perfProbes.cache = perfProbes.transport = null;
+  openRec = null;
+  wdRxLast.clear();
+  flightNow = 0;
   agg = freshAgg();
 }
 

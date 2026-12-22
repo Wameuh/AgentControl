@@ -13,7 +13,7 @@
 
 import { invoke } from "./bridge";
 import { logUi, showErr } from "./dom";
-import { perfProbes } from "./probe";
+import { perfProbes, wireBytes } from "./probe";
 import { t } from "../i18n";
 import type { ConnLive } from "./types";
 
@@ -144,16 +144,26 @@ export async function call<T = unknown>(
     if (ck && (connState(ck) ?? "ok") !== "ok") throw connLostErr();
     // Sonde télémétrie (#297) : latence transport par méthode — le
     // fast-fail ci-dessus n'est pas un appel RPC, il n'est pas mesuré.
+    // #554 : octets estimés (taille JSON sérialisée) + jauge d'appels
+    // en vol — le stringify n'est payé que quand la télémétrie est ON.
     const probe = perfProbes.rpc;
+    // Sonde capturée une fois par appel : un toggle télémétrie en vol
+    // ne doit pas désapparier le +1/-1 (le handler garde `enabled`).
+    const flight = perfProbes.rpcFlight;
     const t1 = probe ? performance.now() : 0;
+    const txB = probe ? wireBytes(p) : 0;
+    flight?.(1);
     let r: T;
     try {
       r = await invoke<T>("call", { method, params: p });
     } catch (e) {
-      probe?.(method, performance.now() - t1);
+      probe?.(method, performance.now() - t1, 0, txB);
       throw e;
+    } finally {
+      flight?.(-1);
     }
-    probe?.(method, performance.now() - t1);
+    const rxB = probe ? wireBytes(r) : 0;
+    probe?.(method, performance.now() - t1, rxB, txB);
     if (traced) {
       const sid =
         r && typeof r === "object" && "session" in r

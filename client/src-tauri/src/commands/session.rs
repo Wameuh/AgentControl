@@ -523,7 +523,11 @@ async fn merge_session_catalogs(
     // `unchanged` : réutiliser le catalogue mémorisé. Corps complet :
     // mettre le cache à jour quand le démon sert une `version` (vieux
     // démons : pas de version → pas de cache, corps simplement fusionné).
-    let cat = if cat.get("unchanged").and_then(Value::as_bool) == Some(true) {
+    let unchanged = cat.get("unchanged").and_then(Value::as_bool) == Some(true);
+    // #554 : hit seulement si le catalogue mémorisé est réellement
+    // réutilisé — `unchanged` sans entrée cache = miss (miroir wsclient).
+    let cache_hit = unchanged && cached.is_some();
+    let cat = if unchanged {
         cached.map(|(_, cat)| cat)
     } else {
         match cat.get("version").and_then(Value::as_str).map(String::from) {
@@ -548,6 +552,14 @@ async fn merge_session_catalogs(
             }
         }
     };
+    // Verdict du cache pour la télémétrie client (#554) — même champ
+    // `catalogs_cache` que la fusion wsclient, métrique seule.
+    if let Some(obj) = v.as_object_mut() {
+        obj.insert(
+            "catalogs_cache".into(),
+            serde_json::json!(if cache_hit { "hit" } else { "miss" }),
+        );
+    }
     if let (Some(meta), Some(cat)) = (
         v.get_mut("meta").and_then(Value::as_object_mut),
         cat.as_ref().and_then(Value::as_object),

@@ -2108,6 +2108,11 @@ impl Daemon {
                                 let resp = Response::ok(req.id, json!({
                                     "subscribed": session,
                                     "last_seq": s.journal.last_seq(),
+                                    // Plancher effectif du replay (#554) :
+                                    // 0 quand un reset de journal a été
+                                    // détecté (après > last_seq) — le
+                                    // client ne peut pas le deviner.
+                                    "replay_after": after,
                                     "skipped": skipped,
                                     "replay_events": backlog.len(),
                                     "replay_bytes": replay_bytes,

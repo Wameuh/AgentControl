@@ -16,6 +16,7 @@ import { connKeyOf, connLabel } from "../core/conn";
 import { accentOf, isAndroid, type Accent } from "../core/chrome";
 import type { ConnLive } from "../core/types";
 import { t } from "../i18n";
+import { probeTransport, probeWatchdog } from "./telemetry";
 import { setAppIcon } from "./status";
 import { icon } from "../ui/icons";
 import { hideMenu, menuBtn, placeMenu } from "../ui/ctxmenu";
@@ -95,6 +96,25 @@ export function fmtAcTransport(t?: AcTransport | null): string {
     `replay=${t.replay_pending ?? "?"}ev`,
   ];
   return ` [${parts.join(" ")}]`;
+}
+
+/** Payload télémétrie (#554) d'un événement watchdog : compteurs et
+ *  octets seulement — `conn` ne sert qu'au tag transport côté
+ *  télémétrie (l'hôte n'est jamais journalisé). */
+function wdInfo(
+  key: string,
+  v: {
+    silent_ms?: number;
+    _ac_transport?: AcTransport;
+    replay_pending?: number;
+  },
+) {
+  return {
+    conn: key,
+    silentMs: v.silent_ms ?? v._ac_transport?.silent_ms,
+    rxBytes: v._ac_transport?.rx_bytes,
+    replayPending: v._ac_transport?.replay_pending ?? v.replay_pending,
+  };
 }
 
 export class ConnectionManager {
@@ -478,6 +498,7 @@ export class ConnectionManager {
           `conn ${key}: giant line in flight (rxpart=${rxp}B, ` +
           `was ${prevRxPartial}B) — transport alive, drain in progress` +
           fmtAcTransport(v._ac_transport));
+        probeWatchdog("giant", wdInfo(key, v));
         return true;
       }
       // Signaux de grâce bornée (#548) — le flood de replay ou les
@@ -530,6 +551,7 @@ export class ConnectionManager {
             `conn ${key}: probe timeout but ${why} (${tstate}) ` +
             `(silent ${v.silent_ms} ms, rtt ${v.rtt_ms ?? "?"} ms)` +
             fmtAcTransport(v._ac_transport) + ` — ignored ×${ng}/${graceCountMax}`);
+          probeWatchdog("grace", wdInfo(key, v));
           return true;
         }
         // Plafond de grâce atteint : collant — les sondes suivantes
@@ -550,6 +572,7 @@ export class ConnectionManager {
             `conn ${key}: probe timeout but transport alive (${tstate}) ` +
             `(silent ${v.silent_ms} ms, rtt ${v.rtt_ms ?? "?"} ms)` +
             fmtAcTransport(v._ac_transport) + ` — ignored ×${ni}`);
+          probeWatchdog("excused", wdInfo(key, v));
           return true;
         }
         // Plafond : le RPC est durablement bloqué malgré un transport
@@ -569,6 +592,7 @@ export class ConnectionManager {
       `${v.silent_ms != null ? `, silent ${v.silent_ms} ms` : ""}` +
       `${v.rtt_ms != null ? `, rtt ${v.rtt_ms} ms` : ""})` +
       fmtAcTransport(v._ac_transport));
+    probeWatchdog("strike", wdInfo(key, v));
     if (n >= 2) this.markDead(key, `sonde: ${err} ×${n}`, v._ac_transport);
     return false;
   }
@@ -605,6 +629,11 @@ export class ConnectionManager {
     const was = this.live.get(key);
     if (!this.downAt.has(key)) this.downAt.set(key, Date.now());
     if (was !== "reconnecting") this.live.set(key, "down");
+    probeWatchdog("dead", {
+      conn: key,
+      rxBytes: stats?.rx_bytes,
+      silentMs: stats?.silent_ms,
+    });
     // La transition est loguée une fois — chaque sonde ko refraîchit
     // son propre log ×N, re-crier « down » à chaque tick est du spam.
     if (was !== "down" && was !== "reconnecting")
@@ -951,6 +980,9 @@ export class ConnectionManager {
             }) || anyOk;
           } else {
             anyOk = true;
+            // Sonde saine : la conn est vivante — tag de transport
+            // pour la ligne télémétrie (#554, sans hôte).
+            probeTransport(k);
             // Succès = la série d'échecs est rompue, même si la conn
             // n'avait jamais été déclarée down (1 strike effacé).
             // `_ac_gen` injecté côté Rust → resync si noteGen a régressé.

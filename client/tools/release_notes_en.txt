@@ -403,3 +403,4 @@ sha:71fcbdf871390152ae3de8661e3fc1da87e2e3f7: ACP-only session modes (plan/smart
 613: Web mode no longer re-downloads the whole PR registry on every sidebar refresh — the client now reuses the daemon's versioned pr_list cache (if_version), so an unchanged registry costs one tiny probe instead of ~12 pages of JSON.
 614: Reopening an unchanged session no longer re-downloads its command/model catalogs — the daemon now versions session_catalogs (content hash) and answers a tiny "unchanged" probe when if_version matches, saving ~39 KB per open on both desktop and web clients.
 616: daemon_status host probes no longer scan all of /proc — rss_mb/daemon_cpu now read /proc/self directly on Linux (~25 ms → <1 ms per probe).
+618: [skip] internal perf telemetry only — no user-visible change.

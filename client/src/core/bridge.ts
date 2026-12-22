@@ -19,7 +19,7 @@ import { invoke as tauriInvoke, addPluginListener } from "@tauri-apps/api/core";
 import { listen as tauriListen } from "@tauri-apps/api/event";
 import { wsClient, WEB_CONN } from "./wsclient";
 import { clientLog } from "./clientlog";
-import { perfProbes } from "./probe";
+import { perfProbes, wireBytes } from "./probe";
 
 export const isWeb = !(window as { __TAURI_INTERNALS__?: unknown })
   .__TAURI_INTERNALS__;
@@ -49,9 +49,12 @@ export function listen<T>(
 ): Promise<() => void> {
   if (!isWeb) {
     // Sonde télémétrie (#297) : chaque livraison d'event Tauri compte
-    // comme un message reçu (l'équivalent desktop des frames WS).
+    // comme un message reçu (l'équivalent desktop des frames WS) ;
+    // #554 : taille estimée du payload — stringify seulement quand la
+    // sonde est armée (coût nul télémétrie OFF).
     return tauriListen<T>(event, (e) => {
-      perfProbes.push?.();
+      const p = perfProbes.push;
+      if (p) p(wireBytes(e.payload));
       cb(e);
     }) as Promise<() => void>;
   }
