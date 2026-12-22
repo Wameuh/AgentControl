@@ -161,14 +161,32 @@ impl Daemon {
             let load = sysinfo::System::load_average();
             host["load1"] = json!((load.one * 100.0).round() / 100.0);
         }
-        if let Ok(pid) = sysinfo::get_current_pid() {
-            sys.refresh_processes(sysinfo::ProcessesToUpdate::Some(&[pid]), true);
-            if let Some(p) = sys.process(pid) {
-                host["rss_mb"] = json!(p.memory() / 1_048_576);
-                // CPU % du process démon — delta entre deux refresh du
-                // `System` persistant (le poll client ~10 s dépasse
-                // l'intervalle minimal) ; premier appel ≈ 0.
-                host["daemon_cpu"] = json!(((p.cpu_usage() as f64) * 10.0).round() / 10.0);
+        // rss_mb + daemon_cpu : sous Linux, lecture directe de
+        // /proc/self (stat + status) — sysinfo liste tout /proc et
+        // recurse dans task/ même avec ProcessesToUpdate::Some
+        // (~25 ms/sonde, perf-analysis C6). Fallback sysinfo sur les
+        // autres plateformes ou si /proc est illisible.
+        #[cfg(target_os = "linux")]
+        let self_proc = crate::procstat::self_stats();
+        #[cfg(not(target_os = "linux"))]
+        let self_proc: Option<(u64, f64)> = None;
+        match self_proc {
+            Some((rss_mb, daemon_cpu)) => {
+                host["rss_mb"] = json!(rss_mb);
+                host["daemon_cpu"] = json!(daemon_cpu);
+            }
+            None => {
+                if let Ok(pid) = sysinfo::get_current_pid() {
+                    sys.refresh_processes(sysinfo::ProcessesToUpdate::Some(&[pid]), true);
+                    if let Some(p) = sys.process(pid) {
+                        host["rss_mb"] = json!(p.memory() / 1_048_576);
+                        // CPU % du process démon — delta entre deux
+                        // refresh du `System` persistant (le poll
+                        // client ~10 s dépasse l'intervalle minimal) ;
+                        // premier appel ≈ 0.
+                        host["daemon_cpu"] = json!(((p.cpu_usage() as f64) * 10.0).round() / 10.0);
+                    }
+                }
             }
         }
         host

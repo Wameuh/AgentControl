@@ -11,6 +11,8 @@ mod jsonutil;
 mod logging;
 mod mcp;
 mod procgroup;
+#[cfg(target_os = "linux")]
+mod procstat;
 mod prs;
 mod quota_protection;
 mod selfupdate;
