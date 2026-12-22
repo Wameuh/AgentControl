@@ -582,6 +582,8 @@ pub(crate) async fn subscribe(
         // Null quand le démon est trop vieux pour le servir — le
         // frontend retombe alors sur son afterSeq calculé.
         "replay_after": resp.get("replay_after").cloned().unwrap_or(Value::Null),
+        // Null sur démon sans replay_to — le client retombe sur last_seq.
+        "replay_to": resp.get("replay_to").cloned().unwrap_or(Value::Null),
     }))
 }
 

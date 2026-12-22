@@ -2132,6 +2132,14 @@ impl Daemon {
                                     "skipped": skipped,
                                     "replay_events": backlog.len(),
                                     "replay_bytes": replay_bytes,
+                                    // Dernier seq réellement poussé dans
+                                    // le rattrapage : `last_seq` est relu
+                                    // APRÈS read_tail — un event journalisé
+                                    // pendant la lecture (refill) a un seq
+                                    // ≤ last_seq sans avoir été rejoué. Le
+                                    // client borne sa fenêtre de replay sur
+                                    // ce seq, pas sur last_seq.
+                                    "replay_to": backlog.last().map(|e| e.seq).unwrap_or(after),
                                 }));
                                 Self::send_resp(&outbox, &resp, "subscribe")?;
                                 // Le signal de reset part avant le

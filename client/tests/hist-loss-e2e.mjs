@@ -100,6 +100,10 @@ const MOCK = `(function () {
           const evs = J.filter((e) => e.seq > after);
           const sid = args.session ?? "s1";
           const giant = window.__refetchSeqs;
+          // Surcharge one-shot pour simuler la course refill-pendant-
+          // read_tail : replay_to < last_seq (#619 revue r3).
+          const replayTo = window.__replayTo ?? null;
+          window.__replayTo = null;
           setTimeout(() => {
             for (const ev of evs) {
               window.__push(sid, giant && giant.has(ev.seq)
@@ -113,7 +117,9 @@ const MOCK = `(function () {
             skipped: 0,
             last_seq: Math.max(window.__lastSeq, 0,
               ...J.map((e) => e.seq ?? 0)),
-            replay_after: after }));
+            replay_after: after,
+            replay_to: replayTo ??
+              (evs.length ? evs[evs.length - 1].seq : after) }));
         }
         case "saved_connections": case "ssh_hosts": return p.then(() => []);
         case "other_instances": return p.then(() => []);
@@ -430,11 +436,18 @@ check("t14 : refill live → open forcé (+1 subscribe), marqueur ×1",
 
 // --- Trigger 15 : push GÉANT dans le replay (s2) — la pompe Tauri
 // émet le marqueur synthétique refetch à la place de l'event : open
-// forcé (+1 subscribe) même dans la fenêtre de replay, puis settle.
+// forcé puis relecture de la fenêtre par pages `events` (le replay
+// subscribe renverrait le même push géant → re-marqueur, boucle).
 // s2 a une queue tail prefetchée (afterSeq=60) → le seul seq du trou
-// rejoué est 104 : c'est lui qui est remplacé par le marqueur. ---
+// rejoué est 104 : c'est lui qui est remplacé par le marqueur. On
+// vérifie que le VRAI event du journal est relu et rendu, pas le
+// marqueur. ---
 await trig("t15-giant-refetch");
-await p.evaluate(() => { window.__refetchSeqs = new Set([104]); });
+await p.evaluate(() => {
+  window.__refetchSeqs = new Set([104]);
+  const e = window.__J.find((x) => x.seq === 104);
+  if (e) { e.type = "agent_text"; e.text = "GIANT-REAL-104"; }
+});
 const subs15 = await p.evaluate(() => window.__subscribes);
 await p.evaluate(() => {
   const rows = [...document.querySelectorAll(".sess")];
@@ -443,11 +456,43 @@ await p.evaluate(() => {
 });
 await sleep(2500);
 const subs15a = await p.evaluate(() => window.__subscribes);
-const m104 = await p.evaluate(() =>
-  document.querySelectorAll('#events .ev[data-seq="104"]').length);
+const t15 = await p.evaluate(() => ({
+  seq104: document.querySelectorAll('#events .ev[data-seq="104"]').length,
+  real: document.body.textContent.includes("GIANT-REAL-104"),
+}));
 check("t15 : refetch dans replay → open forcé puis settle (+2 subscribe)",
   subs15a === subs15 + 2, JSON.stringify({ subs15, subs15a }));
-check("t15 : marqueur refetch rendu une fois", m104 === 1, `count=${m104}`);
+check("t15 : vrai event géant relu via events et rendu",
+  t15.seq104 === 1 && t15.real,
+  JSON.stringify(t15));
+
+// --- Trigger 16 : course refill-pendant-read_tail — le démon annonce
+// replay_to < last_seq (un history_replayed journalisé pendant la
+// lecture du backlog arrive en live avec seq ≤ last_seq mais n'a PAS
+// été rejoué). Un marqueur live dans (replay_to, last_seq] doit
+// déclencher l'open forcé, pas être classé « dans la fenêtre ». ---
+await trig("t16-replay-to");
+const t16 = await p.evaluate(() => {
+  const m = Math.max(window.__lastSeq, ...window.__J.map((e) => e.seq ?? 0));
+  // Fenêtre armée sur replay_to=m alors que last_seq annoncé = m+10 :
+  // le marqueur seq m+5 est postérieur au backlog réellement rejoué.
+  window.__replayTo = m;
+  window.__lastSeq = m + 10;
+  window.__replayMarkerSeq = m + 5;
+  window.__subscribes0 = window.__subscribes;
+  const rows = [...document.querySelectorAll(".sess")];
+  const row = rows.find((r) => r.textContent?.includes("HistLoss"));
+  (row ?? rows[0])?.click();
+  return { m, subs0: window.__subscribes0 };
+});
+await sleep(2500); // open#1 (retour sur s1) + armement de la fenêtre
+const seq16 = await p.evaluate(() => window.__replayMarkerSeq);
+await push("s1", { seq: seq16, ts: "x", type: "history_replayed", events: 7 });
+await sleep(1800);
+const subs16 = await p.evaluate(() => window.__subscribes);
+check("t16 : marqueur dans (replay_to, last_seq] → open forcé (+2 subscribe)",
+  subs16 === t16.subs0 + 2,
+  JSON.stringify({ t16, seq16, subs16 }));
 
 console.log("\nremoved:", JSON.stringify(await removed()));
 console.log(`${pass} PASS, ${fail} FAIL`);

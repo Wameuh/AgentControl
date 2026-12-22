@@ -213,6 +213,14 @@ export class ChatView {
    *  la pompe subscribe émet le replay avant que la réponse invoke ne
    *  resolve. Réconciliés une fois à l'arm (seq ∈ (afterSeq, ceil]). */
   private openPendingRx: AcEvent[] = [];
+  /** Un marqueur `refetch` (push géant remplacé par la pompe Tauri) a
+   *  demandé la prochaine ouverture : elle saute tail ET replay
+   *  subscribe — le replay renverrait le même push géant que la pompe
+   *  remplace à nouveau, et la tail contient le marqueur à la place du
+   *  vrai event (sa seq y resterait dédupliquée). La fenêtre est relue
+   *  par pages `events`, qui rendent l'event entier. Consommé par le
+   *  prochain openInner. */
+  private eventsWindowOpen = false;
 
   private deps = {
     /** Marque la ligne de session active dans la sidebar. */
@@ -883,8 +891,12 @@ export class ChatView {
     // rejouer (pas de `skipped`/`replay_*` dans la réponse), on retombe
     // sur le chargement par pages dans loadInitialWindow.
     let initialReplay = false;
+    // Refetch d'un push géant (marqueur synthétique `refetch`) : la
+    // fenêtre est relue par pages events — voir eventsWindowOpen.
+    const eventsWindow = this.eventsWindowOpen;
+    this.eventsWindowOpen = false;
     if (!fresh) {
-      let tail = this.tails.get(id);
+      let tail = eventsWindow ? undefined : this.tails.get(id);
       const tailLastSeq = tail?.evs.length ? tail.evs[tail.evs.length - 1].seq : 0;
       const wantConn = (app.current?.conn ?? connHint) || "default";
       if (tail && tail.conn !== wantConn) {
@@ -915,6 +927,15 @@ export class ChatView {
           this.fillInitialBefore(id, firstSeq, wantConn, seq);
         }
         this.scrollBottom();
+      } else if (eventsWindow) {
+        // Refetch géant : afterSeq = fin du journal → le subscribe ne
+        // rejoue que le trou apparu pendant l'open ; la fenêtre
+        // d'historique est chargée par pages events après le subscribe
+        // (loadInitialWindow), où l'event géant revient entier.
+        afterSeq = info.last_seq;
+        this.hasMoreHistory = true;
+        probeCache("tail", false);
+        probeOpen("pages", { n: 0, rx: 0, note: "mode=events-refetch" });
       } else {
         // Fenêtre initiale = les INITIAL_PAGE derniers seqs : le replay
         // subscribe les borne déjà en events ET en octets (512 Kio), donc
@@ -975,6 +996,14 @@ export class ChatView {
         if (stale()) return;
       }
     }
+    // Refetch d'un push géant : la fenêtre est relue par pages events
+    // (afterSeq=last_seq → le subscribe ne rejoue que le trou apparu
+    // pendant l'open). Le replay subscribe renverrait le même push
+    // géant que la pompe remplace à nouveau par un marqueur.
+    if (eventsWindow && !stale()) {
+      await this.loadInitialWindow(id, connHint, seq);
+      if (stale()) return;
+    }
     // Télémétrie #554 : volume de replay annoncé (events + octets du
     // journal) et fenêtre de comptage du rattrapage — les events live
     // dans (afterSeq, last_seq] sont le replay (appendEvent les
@@ -1003,7 +1032,15 @@ export class ChatView {
       // le premier d'entre eux sert de marque « first visible ». Le
       // plancher suit `replay_after` (0 après reset de journal), sinon
       // afterSeq ; un vieux démon sans ces champs retombe sur afterSeq.
-      const ceil = Number(subRes?.last_seq ?? info.last_seq);
+      // Plafond = `replay_to` (dernier seq réellement poussé dans le
+      // rattrapage), pas `last_seq` : celui-ci est relu après read_tail
+      // — un event journalisé pendant la lecture (refill fork/rebind)
+      // a un seq ≤ last_seq sans avoir été rejoué ; le classer « dans
+      // la fenêtre » manquerait le rechargement. Démon sans replay_to
+      // → repli sur last_seq (comportement précédent).
+      const ceil = subRes?.replay_to != null
+        ? Number(subRes.replay_to)
+        : Number(subRes?.last_seq ?? info.last_seq);
       const floor = Number(subRes?.replay_after ?? afterSeq);
       if (subRes && ceil > floor) {
         this.replayCeil = ceil;
@@ -2171,7 +2208,19 @@ export class ChatView {
         s > this.replayFloor && s <= this.replayCeil;
       if (!replayed) {
         const cur = app.current;
-        if (cur) void this.open(cur.id, true, cur.conn ?? "");
+        if (cur) {
+          if (refetch) {
+            // Le push géant n'est récupérable que par `events` : le
+            // replay subscribe le renverrait en push et la pompe le
+            // remplacerait à nouveau par un marqueur. L'open saute
+            // tail+replay (eventsWindowOpen) et la tail est purgée —
+            // elle contient le marqueur à la place du seq réel, ce
+            // qui dédupliquerait son remplacement.
+            this.eventsWindowOpen = true;
+            this.tails.delete(cur.id);
+          }
+          void this.open(cur.id, true, cur.conn ?? "");
+        }
         return;
       }
     }
