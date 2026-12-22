@@ -23,13 +23,21 @@ const MOCK = `(function () {
     cwd: "/home/agent/api", created_at: "2026-10-20T10:00:00Z",
     available_modes: [], available_models: [], available_commands: [],
     config_options: [], state: "idle" };
+  // s2 = même journal, ouverte à froid avec un replay tronqué en octets.
+  const SESS2 = { ...SESS, id: "s2", title: "TruncReplay" };
   const calls = [];
   window.__calls = calls;
+  // Events max renvoyés par le replay subscribe — simule la borne
+  // OCTETS du démon (read_tail) : few events + skipped > 0.
+  window.__replayCap = 200;
   function rpc(method, args) {
     switch (method) {
-      case "list_sessions": return [SESS];
+      case "list_sessions": return [SESS, SESS2];
       case "list_agents": return [{ id: "devin", name: "Devin" }];
-      case "session_info": return { meta: SESS, pending: [], alive: true, last_seq: J.length };
+      case "session_info": {
+        const m = args.session === "s2" ? SESS2 : SESS;
+        return { meta: m, pending: [], alive: true, last_seq: J.length };
+      }
       case "events": {
         calls.push({ before: args.before_seq ?? null, limit: args.limit });
         const lim = Math.min(args.limit ?? 200, CAP);
@@ -65,21 +73,25 @@ const MOCK = `(function () {
         case "connect": return p.then(() => ({ version: "0.6.0", sessions: 1, servers: 1 }));
         case "call": return p.then(() => rpc(args.method, args.params ?? {}));
         case "subscribe": {
-          // Fenêtre initiale via replay subscribe (#555) : les 200
-          // derniers seqs arrivent en pushes, bornés comme le démon.
+          // Fenêtre initiale via replay subscribe (#555) : les derniers
+          // seqs arrivent en pushes, bornés comme le démon — __replayCap
+          // simule la troncature en octets (peu d'events + skipped).
           const after = Number(args.afterSeq ?? args.after_seq ?? 0);
-          const evs = J.filter((e) => e.seq > after).slice(-200);
+          const pool = J.filter((e) => e.seq > after);
+          const evs = pool.slice(-window.__replayCap);
+          const skipped = pool.length - evs.length;
+          const sid = args.session ?? "s1";
           setTimeout(() => {
             const id = window.__acListeners["session-event"];
             for (const ev of evs) {
               window.__TAURI_INTERNALS__.runCallback(id, {
                 event: "session-event",
-                payload: { session: "s1", event: ev } });
+                payload: { session: sid, event: ev } });
             }
           }, 0);
           return p.then(() => ({
             replay_capable: true, replay_events: evs.length, replay_bytes: 0,
-            skipped: 0, last_seq: J.length, replay_after: after }));
+            skipped, last_seq: J.length, replay_after: after }));
         }
         case "saved_connections": case "ssh_hosts": return p.then(() => []);
         case "other_instances": return p.then(() => []);
@@ -143,6 +155,29 @@ const mark = (await calls()).length;
 await scrollTop(); await scrollTop();
 check("fin de journal : plus aucun appel", (await calls()).length === mark,
   JSON.stringify((await calls()).slice(mark)));
+
+// REPLAY initial tronqué en OCTETS (s2, ouverture à froid, cap=3 +
+// skipped>0) : la vue ne déborde pas avec 3 nœuds et la sentinelle
+// reste visible sans transition d'intersection — le client doit
+// reprendre la pagination events/before_seq TOUT SEUL après le drain,
+// sinon le scroll-up n'a plus de prise (#555 revue).
+await p.evaluate(() => { window.__replayCap = 3; });
+const mark2 = (await calls()).length;
+await p.evaluate(() => {
+  const rows = [...document.querySelectorAll(".sess")];
+  const row = rows.find((r) => r.textContent?.includes("TruncReplay"));
+  (row ?? rows[rows.length - 1])?.click();
+});
+await sleep(2500);
+s = await st();
+const newCalls = (await calls()).slice(mark2);
+check("replay tronqué : pagination events repartie seule",
+  newCalls.filter((c) => c.before != null).length > 0,
+  JSON.stringify(newCalls.slice(0, 6)));
+check("replay tronqué : fenêtre reconstituée (fil déborde)",
+  s.n > 10 && s.scrollH > s.clientH, JSON.stringify(s));
+check("replay tronqué : tête non atteinte (first > 1)",
+  Number(s.first) > 1, JSON.stringify(s));
 
 console.log(`\n${pass} PASS, ${fail} FAIL`);
 await b.close(); server.kill();

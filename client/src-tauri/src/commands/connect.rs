@@ -523,7 +523,11 @@ pub(crate) async fn subscribe(
             // intégral dans la file IPC — marqueur refetch à la place
             // (le frontend recharge le journal borné via `events`).
             // Le seq est conservé : le resync Lagged et le rendu
-            // gardent leur cohérence de cycle.
+            // gardent leur cohérence de cycle. `refetch: true` le
+            // distingue d'un history_replayed JOURNALISÉ (replay
+            // subscribe) : lui seul force un rechargement, même dans
+            // la fenêtre de replay — sinon le contenu de l'event
+            // géant ne serait jamais récupéré.
             let payload_bytes = push_payload_bytes(&v);
             if payload_bytes > PUSH_GIANT_BYTES {
                 let seq = v
@@ -546,6 +550,7 @@ pub(crate) async fn subscribe(
                             "ts": proto::now_iso(),
                             "type": "history_replayed",
                             "events": 1,
+                            "refetch": true,
                         },
                     }),
                 );

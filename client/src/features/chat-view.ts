@@ -2121,13 +2121,8 @@ export class ChatView {
     }
     this.trimRendered();
     this.maybeFinishReplayHead();
-    // Le flux est ordonné par seq : dès qu'un event > plafond est RENDU,
-    // tout le rattrapage est derrière — la fenêtre peut être refermée
-    // (sinon un reset de journal ultérieur verrait ses seqs ≤ ceil et
-    // resterait masqué en TTS jusqu'au prochain open).
-    if (this.replayCeil > 0 && this.maxRendered > this.replayCeil) {
-      this.replayCeil = 0;
-      this.replayFloor = 0;
+    if (this.replayCeil > 0 && this.maxRendered >= this.replayCeil) {
+      this.closeReplayWindow();
     }
     if (t0 >= 0) probeDomFlush(performance.now() - t0, batch.appended);
   }
@@ -2165,9 +2160,14 @@ export class ChatView {
     // marqueur y reste). Fenêtre close ou jamais armée → live = refill.
     // Le test est fait ICI, à la sortie des tampons : un marqueur
     // arrivé pendant l'open est classé une fois la fenêtre connue.
+    // Exception : le marqueur synthétique `refetch` de la pompe Tauri
+    // (push >256 Kio remplacé — connect.rs) n'est PAS journalisé : le
+    // rechargement forcé reste obligatoire, fenêtre ou pas, sinon le
+    // contenu de l'event géant n'est jamais récupéré.
     if (live && ev.type === "history_replayed") {
       const s = typeof ev.seq === "number" ? ev.seq : 0;
-      const replayed = this.replayCeil > 0 &&
+      const refetch = ev.refetch === true;
+      const replayed = !refetch && this.replayCeil > 0 &&
         s > this.replayFloor && s <= this.replayCeil;
       if (!replayed) {
         const cur = app.current;
@@ -2189,9 +2189,8 @@ export class ChatView {
       if (ev.seq > this.maxRendered) this.maxRendered = ev.seq;
       this.renderer.updateToolBlock(ev);
       this.maybeFinishReplayHead();
-      if (this.replayCeil > 0 && this.maxRendered > this.replayCeil) {
-        this.replayCeil = 0;
-        this.replayFloor = 0;
+      if (this.replayCeil > 0 && this.maxRendered >= this.replayCeil) {
+        this.closeReplayWindow();
       }
       return;
     }
@@ -2285,10 +2284,29 @@ export class ChatView {
     }
     if (!this.liveBatch) this.trimRendered();
     this.maybeFinishReplayHead();
-    if (this.replayCeil > 0 && this.maxRendered > this.replayCeil) {
-      this.replayCeil = 0;
-      this.replayFloor = 0;
+    if (this.replayCeil > 0 && this.maxRendered >= this.replayCeil) {
+      this.closeReplayWindow();
     }
+  }
+
+  /** La fenêtre de replay est franchie (maxRendered ≥ plafond annoncé) :
+   *  plus rien à classer « rejeu » — TTS, first-visible, history_replayed.
+   *  Si le journal dépasse la fenêtre (skipped > 0) et que le fil ne
+   *  déborde pas — replay tronqué en octets côté démon → peu de nœuds
+   *  rendus, sentinelle visible sans transition d'intersection — la
+   *  pagination events reprend explicitement : sans ça l'observer ne se
+   *  redéclenche jamais et le scroll-up n'a plus de prise (#555 revue). */
+  private closeReplayWindow() {
+    this.replayCeil = 0;
+    this.replayFloor = 0;
+    if (!this.hasMoreHistory) return;
+    // La visibilité de la sentinelle n'est fiable qu'après le
+    // scrollBottom de fin de batch : la mesurer ici (milieu de flush)
+    // la verrait « visible » à tort sur un fil qui déborde et
+    // déclencherait une page events inutile à chaque ouverture.
+    requestAnimationFrame(() => {
+      if (this.hasMoreHistory) void this.loadOlderPages();
+    });
   }
 
   /** Drain du replay d'ouverture à froid : quand maxRendered a atteint

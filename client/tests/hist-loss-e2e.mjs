@@ -30,6 +30,10 @@ const MOCK = `(function () {
   window.__missingCurrent = false;
   window.__lastSeq = J.length;
   window.__subscribes = 0;
+  // Seq presents dans ce set sont émis comme marqueur synthétique
+  // history_replayed{refetch:true} — le contrat de la pompe Tauri
+  // pour les pushes >256 Kio (connect.rs PUSH_GIANT_BYTES).
+  window.__refetchSeqs = null;
   function rpc(method, args) {
     switch (method) {
       case "list_sessions":
@@ -89,13 +93,20 @@ const MOCK = `(function () {
         case "call": return p.then(() => rpc(args.method, args.params ?? {}));
         case "subscribe": {
           window.__subscribes++;
+          (window.__subLog ??= []).push(args.session ?? "s1");
           // Journal < INITIAL_PAGE → after=0 : tout le journal est
           // rejoué par le subscribe (#555), pas de pages events.
           const after = Number(args.afterSeq ?? args.after_seq ?? 0);
           const evs = J.filter((e) => e.seq > after);
           const sid = args.session ?? "s1";
+          const giant = window.__refetchSeqs;
           setTimeout(() => {
-            for (const ev of evs) window.__push(sid, ev);
+            for (const ev of evs) {
+              window.__push(sid, giant && giant.has(ev.seq)
+                ? { seq: ev.seq, ts: ev.ts, type: "history_replayed",
+                    events: 1, refetch: true }
+                : ev);
+            }
           }, 0);
           return p.then(() => ({
             replay_capable: true, replay_events: evs.length, replay_bytes: 0,
@@ -416,6 +427,27 @@ const dup14 = await p.evaluate((sq) =>
 check("t14 : refill live → open forcé (+1 subscribe), marqueur ×1",
   subs14a === subs14 + 1 && dup14 === 1,
   JSON.stringify({ subs14, subs14a, dup14, seq14 }));
+
+// --- Trigger 15 : push GÉANT dans le replay (s2) — la pompe Tauri
+// émet le marqueur synthétique refetch à la place de l'event : open
+// forcé (+1 subscribe) même dans la fenêtre de replay, puis settle.
+// s2 a une queue tail prefetchée (afterSeq=60) → le seul seq du trou
+// rejoué est 104 : c'est lui qui est remplacé par le marqueur. ---
+await trig("t15-giant-refetch");
+await p.evaluate(() => { window.__refetchSeqs = new Set([104]); });
+const subs15 = await p.evaluate(() => window.__subscribes);
+await p.evaluate(() => {
+  const rows = [...document.querySelectorAll(".sess")];
+  const row = rows.find((r) => r.textContent?.includes("Autre"));
+  (row ?? rows[rows.length - 1])?.click();
+});
+await sleep(2500);
+const subs15a = await p.evaluate(() => window.__subscribes);
+const m104 = await p.evaluate(() =>
+  document.querySelectorAll('#events .ev[data-seq="104"]').length);
+check("t15 : refetch dans replay → open forcé puis settle (+2 subscribe)",
+  subs15a === subs15 + 2, JSON.stringify({ subs15, subs15a }));
+check("t15 : marqueur refetch rendu une fois", m104 === 1, `count=${m104}`);
 
 console.log("\nremoved:", JSON.stringify(await removed()));
 console.log(`${pass} PASS, ${fail} FAIL`);
