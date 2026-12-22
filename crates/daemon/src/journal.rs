@@ -486,6 +486,92 @@ impl Journal {
     }
 }
 
+/// Coalescence sémantique des `tool_call_update` pour le replay
+/// (subscribe) — #552 / perf-analysis C2 : ces events sont des
+/// snapshots CUMULATIFS de la sortie (79 % du volume journal sur les
+/// longues sessions). Le renderer n'affiche que l'état final par
+/// `call_id` (event-renderers.ts : excerpt cumulatif à delta préfixe,
+/// badge = dernier statut) — rejouer chaque snapshot intermédiaire
+/// coûte des Ko sur le fil sans rien changer au rendu.
+///
+/// Par `call_id`, on ne garde que :
+/// - le DERNIER update porteur de contenu (excerpt/blob/diff/diff_blob
+///   ou leurs tailles — sans lui le texte accumulé final serait perdu),
+/// - le DERNIER update tout court s'il est distinct (transition de
+///   statut terminale, souvent SANS excerpt — le piège classique :
+///   garder seulement « le dernier update » ou « le dernier porteur »
+///   seuls casserait soit le statut, soit la sortie).
+/// Les updates de statut transitoires et les snapshots intermédiaires
+/// sont omis. Les autres kinds passent intacts, l'ordre est préservé.
+///
+/// Ne s'applique QU'au rattrapage subscribe (`Server::replay_tail`) :
+/// la pagination `events` et `search_events` gardent le journal
+/// intégral — les seqs omis ici restent des trous tolérés (un update
+/// n'a pas de nœud propre, dédup par `updSeq` côté client), jamais
+/// une perte d'event rendable.
+pub fn coalesce_tool_updates(events: Vec<Event>) -> Vec<Event> {
+    use std::collections::HashMap;
+    // call_id → (index du dernier update, index du dernier porteur)
+    let mut last: HashMap<&str, usize> = HashMap::new();
+    let mut last_content: HashMap<&str, usize> = HashMap::new();
+    for (i, ev) in events.iter().enumerate() {
+        if let EventKind::ToolCallUpdate {
+            call_id,
+            excerpt,
+            blob,
+            size,
+            diff,
+            diff_blob,
+            diff_size,
+            ..
+        } = &ev.kind
+        {
+            last.insert(call_id.as_str(), i);
+            if excerpt.is_some()
+                || blob.is_some()
+                || size.is_some()
+                || diff.is_some()
+                || diff_blob.is_some()
+                || diff_size.is_some()
+            {
+                last_content.insert(call_id.as_str(), i);
+            }
+        }
+    }
+    if last.is_empty() {
+        return events;
+    }
+    // Les maps empruntent `events` — on fige la décision en indices
+    // avant de consommer le Vec.
+    let mut drop_idx = Vec::new();
+    for (i, ev) in events.iter().enumerate() {
+        if let EventKind::ToolCallUpdate { call_id, .. } = &ev.kind {
+            let l = last[call_id.as_str()];
+            let c = last_content.get(call_id.as_str()).copied();
+            if i != l && Some(i) != c {
+                drop_idx.push(i);
+            }
+        }
+    }
+    if drop_idx.is_empty() {
+        return events;
+    }
+    let mut it = drop_idx.into_iter().peekable();
+    events
+        .into_iter()
+        .enumerate()
+        .filter(|(i, _)| {
+            if it.peek() == Some(i) {
+                it.next();
+                false
+            } else {
+                true
+            }
+        })
+        .map(|(_, ev)| ev)
+        .collect()
+}
+
 /// Écrit (append) un blob de sortie volumineux. Retourne le nom relatif.
 pub fn write_blob(dir: &Path, name: &str, data: &[u8]) -> Result<String> {
     let (path, rel) = blob_path(dir, name);
@@ -848,6 +934,112 @@ mod tests {
             kept.iter().map(|e| e.seq).collect::<Vec<_>>()
         );
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// #552 — coalescence sémantique du replay : par call_id, dernier
+    /// update porteur de contenu + transition terminale ; le pli
+    /// « état final » (dernier excerpt, dernier statut) est identique
+    /// avant/après, comme le rendu client.
+    #[test]
+    fn coalesce_tool_updates_final_state() {
+        use proto::ToolStatus;
+        fn ev(seq: u64, kind: EventKind) -> Event {
+            Event {
+                seq,
+                ts: "t".into(),
+                externalized: None,
+                kind,
+            }
+        }
+        fn upd(seq: u64, cid: &str, status: ToolStatus, excerpt: Option<&str>) -> Event {
+            ev(
+                seq,
+                EventKind::ToolCallUpdate {
+                    call_id: cid.into(),
+                    status,
+                    excerpt: excerpt.map(str::to_string),
+                    blob: None,
+                    size: None,
+                    diff: None,
+                    diff_blob: None,
+                    diff_size: None,
+                },
+            )
+        }
+        /// Pli « rendu » : par call_id, dernier excerpt vu + dernier
+        /// statut — ce que updateToolBlock laisse à l'écran.
+        fn fold(evs: &[Event]) -> std::collections::HashMap<String, (Option<String>, ToolStatus)> {
+            let mut m = std::collections::HashMap::new();
+            for e in evs {
+                if let EventKind::ToolCallUpdate {
+                    call_id,
+                    status,
+                    excerpt,
+                    ..
+                } = &e.kind
+                {
+                    let en = m
+                        .entry(call_id.clone())
+                        .or_insert((None, ToolStatus::Pending));
+                    if excerpt.is_some() {
+                        en.0 = excerpt.clone();
+                    }
+                    en.1 = status.clone();
+                }
+            }
+            m
+        }
+
+        let journal_evs = vec![
+            // call a : 3 snapshots cumulés puis done SANS excerpt
+            // (le piège : le dernier update n'a pas de contenu).
+            upd(1, "a", ToolStatus::Running, Some("l1")),
+            ev(
+                2,
+                EventKind::AgentText {
+                    text: "entre".into(),
+                },
+            ),
+            upd(3, "a", ToolStatus::Running, Some("l1\nl2")),
+            upd(4, "a", ToolStatus::Done, None),
+            // call b : statuts seuls, jamais de contenu.
+            upd(5, "b", ToolStatus::Pending, None),
+            upd(6, "b", ToolStatus::Running, None),
+            upd(7, "b", ToolStatus::Failed, None),
+            // call c : un seul update porteur, déjà terminal.
+            upd(8, "c", ToolStatus::Done, Some("out-c")),
+            // call d : contenu puis transition terminale sans contenu,
+            // entrelacé avec a.
+            upd(9, "a", ToolStatus::Running, Some("l1\nl2\nl3")),
+            upd(10, "d", ToolStatus::Running, Some("d1")),
+            upd(11, "d", ToolStatus::Done, None),
+        ];
+        // a seq9 (dernier porteur ET dernier update) ; b seq7 ; c seq8 ;
+        // d seq10 (porteur) + seq11 (terminal sans contenu).
+        let full = fold(&journal_evs);
+        let coalesced = coalesce_tool_updates(journal_evs.clone());
+        let kept: Vec<u64> = coalesced.iter().map(|e| e.seq).collect();
+        // Attendus : AgentText(2), a seq9 (dernier porteur) — seq4 Done
+        // n'est plus le dernier (seq9 Running après) donc seq9 est à
+        // la fois dernier ET porteur ; b seq7 ; c seq8 ; d seq10+seq11.
+        assert_eq!(kept, vec![2, 7, 8, 9, 10, 11], "kept={kept:?}");
+        assert_eq!(fold(&coalesced), full);
+        assert_eq!(full["a"], (Some("l1\nl2\nl3".into()), ToolStatus::Running));
+        assert_eq!(full["b"].1, ToolStatus::Failed);
+        assert_eq!(full["d"], (Some("d1".into()), ToolStatus::Done));
+
+        // Sans update : vecteur rendu tel quel.
+        let plain = vec![ev(1, EventKind::AgentText { text: "x".into() })];
+        assert_eq!(coalesce_tool_updates(plain.clone()).len(), 1);
+
+        // Piège done-sans-excerpt isolé : porteur + terminal tous deux
+        // conservés, dans l'ordre.
+        let solo = vec![
+            upd(1, "a", ToolStatus::Running, Some("o")),
+            upd(2, "a", ToolStatus::Done, None),
+        ];
+        let out = coalesce_tool_updates(solo);
+        assert_eq!(out.iter().map(|e| e.seq).collect::<Vec<_>>(), vec![1, 2]);
     }
 
     #[test]

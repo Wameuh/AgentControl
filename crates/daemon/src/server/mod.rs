@@ -1760,12 +1760,28 @@ impl Daemon {
     async fn replay_tail(s: &Arc<Session>, after: u64) -> (Vec<proto::Event>, u64, u64) {
         let s = Arc::clone(s);
         tokio::task::spawn_blocking(move || {
-            s.journal.read_tail(
+            let (events, skipped, _) = s.journal.read_tail(
                 &s.dir,
                 after,
                 SUBSCRIBE_REPLAY_MAX,
                 SUBSCRIBE_REPLAY_MAX_BYTES,
-            )
+            )?;
+            // Coalescence sémantique des tool_call_update (#552) :
+            // snapshots cumulatifs — seul le dernier porteur + la
+            // transition terminale par call_id changent le rendu.
+            // Les seqs omis sont des trous tolérés côté client.
+            let events = journal::coalesce_tool_updates(events);
+            // Octets FIL réels (≈ journal) des events effectivement
+            // poussés — le span lu avant coalescence sur-évaluait.
+            let bytes = events
+                .iter()
+                .map(|e| {
+                    serde_json::to_string(e)
+                        .map(|s| s.len() as u64 + 1)
+                        .unwrap_or(0)
+                })
+                .sum();
+            Ok::<(Vec<proto::Event>, u64, u64), anyhow::Error>((events, skipped, bytes))
         })
         .await
         .ok()
