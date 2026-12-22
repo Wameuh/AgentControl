@@ -108,7 +108,9 @@ const MOCK = `(function () {
         case "call": return p.then(() => rpc(args.method, args.params ?? {}));
         case "subscribe": {
           window.__subscribes++;
-          (window.__subLog ??= []).push(args.session ?? "s1");
+          (window.__subLog ??= []).push(
+            (args.session ?? "s1") + "@" +
+            (args.afterSeq ?? args.after_seq ?? 0));
           // Journal < INITIAL_PAGE → after=0 : tout le journal est
           // rejoué par le subscribe (#555), pas de pages events.
           const after = Number(args.afterSeq ?? args.after_seq ?? 0);
@@ -488,6 +490,9 @@ check("t15 : refetch dans replay → open forcé puis settle (+2 subscribe)",
 check("t15 : vrai event géant relu via events et rendu",
   t15.seq104 === 1 && t15.real,
   JSON.stringify(t15));
+// __refetchSeqs n'est pas one-shot : sans reset, tout replay ultérieur
+// de seq 104 ré-émet le marqueur refetch (open#B de t16 → +3 subscribes).
+await p.evaluate(() => { window.__refetchSeqs = new Set(); });
 
 // --- Trigger 16 : course refill-pendant-read_tail — le démon annonce
 // replay_to < last_seq (un history_replayed journalisé pendant la
@@ -513,9 +518,10 @@ const seq16 = await p.evaluate(() => window.__replayMarkerSeq);
 await push("s1", { seq: seq16, ts: "x", type: "history_replayed", events: 7 });
 await sleep(1800);
 const subs16 = await p.evaluate(() => window.__subscribes);
+const subLog16 = await p.evaluate(() => window.__subLog);
 check("t16 : marqueur dans (replay_to, last_seq] → open forcé (+2 subscribe)",
   subs16 === t16.subs0 + 2,
-  JSON.stringify({ t16, seq16, subs16 }));
+  JSON.stringify({ t16, seq16, subs16, subLog16 }));
 
 // --- Trigger 17 : démon pré-#346 — subscribe répond `skipped` seul,
 // sans aucun champ de borne octet. `skipped` ne prouve PAS la
@@ -548,10 +554,11 @@ check("t17 : fenêtre rendue via pages (events visibles)",
   t17s.n >= 50, JSON.stringify(t17s));
 
 // --- Trigger 18 : démon capable SANS replay_to (post-#346, pré-#619).
-// La fenêtre est armée sur last_seq (repli) mais la suppression
-// « history_replayed rejoué » n'est pas fiable : le marqueur
-// journalisé seq 55, rejoué par le subscribe, doit être traité comme
-// un vrai refill → open forcé (+1 subscribe), puis settle. ---
+// La fenêtre est armée sur last_seq, mais le comptage replay_events
+// fait office de preuve : le marqueur journalisé seq 55, parmi les
+// replay_events premiers pushes, est le backlog → rendu sans refill.
+// Puis un VRAI refill live (marqueur au-delà du budget) doit quand
+// même forcer l'open — la course read_tail reste couverte. ---
 await p.goto(BASE + "/?omitreplayto=1", { waitUntil: "networkidle0" });
 await p.waitForSelector("#btn-connect", { timeout: 15000 });
 await p.evaluate(() => document.querySelector("#btn-connect")?.click());
@@ -568,13 +575,83 @@ const t18 = await p.evaluate(() => {
   return { subs0 };
 });
 await sleep(3000);
-const t18c = await p.evaluate(() => window.__subscribes);
-const m55b = await p.evaluate(() =>
-  document.querySelectorAll('#events .ev[data-seq="55"]').length);
-check("t18 : sans replay_to → marqueur rejoué = refill (+2 subscribe)",
-  t18c === t18.subs0 + 2, JSON.stringify({ t18, t18c }));
-check("t18 : marqueur rendu une fois après settle", m55b === 1,
-  `count=${m55b}`);
+const t18a = await p.evaluate(() => ({
+  subs: window.__subscribes,
+  m55: document.querySelectorAll('#events .ev[data-seq="55"]').length }));
+check("t18 : sans replay_to → marqueur journalisé = backlog (1 subscribe)",
+  t18a.subs === t18.subs0 + 1 && t18a.m55 === 1,
+  JSON.stringify({ t18, t18a }));
+// Vrai refill live : marqueur journalisé seq 61 poussé APRÈS le drain
+// (budget épuisé) — doit forcer l'open, qui relit le journal et rend
+// le marqueur une fois sans boucler.
+await p.evaluate(() => {
+  window.__J.push({ seq: 61, ts: "x", type: "history_replayed",
+    events: 3 });
+  window.__lastSeq = 61;
+});
+await push("s1", { seq: 61, ts: "x", type: "history_replayed", events: 3 });
+await sleep(2500);
+const t18b = await p.evaluate(() => ({
+  subs: window.__subscribes,
+  m61: document.querySelectorAll('#events .ev[data-seq="61"]').length }));
+check("t18 : sans replay_to → refill live = open forcé (+1 subscribe)",
+  t18b.subs === t18.subs0 + 2, JSON.stringify({ t18, t18b }));
+check("t18 : marqueur refill rendu une fois", t18b.m61 === 1,
+  `count=${t18b.m61}`);
+
+// --- Trigger 19 : refill avec events JOURNAL-ONLY (fork/rebind :
+// journalisés sans broadcast) — le contenu refilé est dans J mais
+// jamais poussé ; seules une sysline et le marqueur arrivent en live.
+// La tail asínée ne garde qu'eux (trous) : l'open forcé doit la purger
+// et relire le journal, sinon l'historique refilé disparaît — c'était
+// le bug bloquant de la revue r7. ---
+await p.goto(BASE + "/", { waitUntil: "networkidle0" });
+await p.waitForSelector("#btn-connect", { timeout: 15000 });
+await p.evaluate(() => document.querySelector("#btn-connect")?.click());
+await sleep(300);
+await p.type("#c-host", "local");
+await p.evaluate(() => document.querySelector("#c-go")?.click());
+await sleep(1200);
+await p.evaluate(() => {
+  const row = [...document.querySelectorAll(".sess")]
+    .find((r) => r.textContent?.includes("HistLoss"));
+  row?.click();
+});
+await sleep(1500);
+await trig("t19-refill-holes");
+const t19 = await p.evaluate(() => {
+  const base = window.__lastSeq;
+  const seqs = [];
+  for (let i = 1; i <= 5; i++) {
+    const sq = base + i;
+    seqs.push(sq);
+    window.__J.push({ seq: sq, ts: "x", type: "agent_text",
+      text: "refill-content-" + i });
+  }
+  const sys = base + 6;
+  window.__J.push({ seq: sys, ts: "x", type: "agent_text",
+    text: "refill-sysline" });
+  const marker = base + 7;
+  window.__J.push({ seq: marker, ts: "x", type: "history_replayed",
+    events: 5 });
+  window.__lastSeq = marker;
+  return { seqs, sys, marker, subs0: window.__subscribes };
+});
+// Seuls la sysline et le marqueur sont broadcast — les 5 events de
+// contenu restent journal-only : la tail se remplit de trous.
+await push("s1", { seq: t19.sys, ts: "x", type: "agent_text",
+  text: "refill-sysline" });
+await push("s1", { seq: t19.marker, ts: "x", type: "history_replayed",
+  events: 5 });
+await sleep(2500);
+const t19c = await p.evaluate(() => window.__subscribes);
+const t19ev = await p.evaluate((seqs) => seqs.map((sq) =>
+  document.querySelectorAll(`#events .ev[data-seq="${sq}"]`).length),
+  t19.seqs);
+check("t19 : refill journal-only → open forcé relit le journal (+1 subscribe)",
+  t19c === t19.subs0 + 1, JSON.stringify({ t19, t19c }));
+check("t19 : contenu refilé visible (pas de trous dans la queue)",
+  t19ev.every((n) => n === 1), JSON.stringify(t19ev));
 
 console.log("\nremoved:", JSON.stringify(await removed()));
 console.log(`${pass} PASS, ${fail} FAIL`);

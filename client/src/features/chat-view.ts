@@ -203,6 +203,13 @@ export class ChatView {
    *  a un seq ≤ last_seq sans être dans le backlog : il doit rester un
    *  vrai refill (open forcé), comme avant cette PR. */
   private replayExact = false;
+  /** Preuve côté client pour les démons sans replay_to : les
+   *  `replay_events` premiers pushes live après le subscribe SONT le
+   *  backlog (le démon l'envoie avant de passer en live). Un
+   *  history_replayed dans ce budget est journalisé/rejoué ; au-delà,
+   *  c'est un vrai refill — la course read_tail est couverte sans
+   *  attendre replay_to. */
+  private replayBudget = 0;
   private replayFirstNoted = false;
   /** Ouverture à froid soldée par le replay subscribe jusqu'à la tête
    *  du journal (after=0, skipped=0) : le marqueur « début » est posé
@@ -221,13 +228,17 @@ export class ChatView {
    *  resolve. Réconciliés une fois à l'arm (seq ∈ (afterSeq, ceil]). */
   private openPendingRx: AcEvent[] = [];
   /** Un marqueur `refetch` (push géant remplacé par la pompe Tauri) a
-   *  demandé la prochaine ouverture : elle saute tail ET replay
-   *  subscribe — le replay renverrait le même push géant que la pompe
-   *  remplace à nouveau, et la tail contient le marqueur à la place du
-   *  vrai event (sa seq y resterait dédupliquée). La fenêtre est relue
-   *  par pages `events`, qui rendent l'event entier. Consommé par le
-   *  prochain openInner. */
-  private eventsWindowOpen = false;
+   *  demandé la prochaine ouverture DE CETTE SESSION : elle saute tail
+   *  ET replay subscribe — le replay renverrait le même push géant que
+   *  la pompe remplace à nouveau. La fenêtre est relue par pages
+   *  `events`, qui rendent l'event entier. Par session : un open
+   *  concurrent d'une autre session ne doit pas le consommer. */
+  private eventsWindowFor: string | null = null;
+  /** Prochaine ouverture DE CETTE SESSION : sauter la queue tail —
+   *  le refill journal-only l'a empoisonnée de trous et les events
+   *  post-marqueur du flush la repeuplent partiellement (contiguë mais
+   *  incomplète) avant que l'open ne la lise. Consommé par openInner. */
+  private skipTailFor: string | null = null;
 
   private deps = {
     /** Marque la ligne de session active dans la sidebar. */
@@ -736,6 +747,7 @@ export class ChatView {
     this.replayCeil = 0;
     this.replayFloor = 0;
     this.replayExact = false;
+    this.replayBudget = 0;
     this.replayFirstNoted = false;
     this.replayHeadPending = false;
     this.openPendingRx = [];
@@ -900,11 +912,13 @@ export class ChatView {
     // sur le chargement par pages dans loadInitialWindow.
     let initialReplay = false;
     // Refetch d'un push géant (marqueur synthétique `refetch`) : la
-    // fenêtre est relue par pages events — voir eventsWindowOpen.
-    const eventsWindow = this.eventsWindowOpen;
-    this.eventsWindowOpen = false;
+    // fenêtre est relue par pages events — voir eventsWindowFor.
+    const eventsWindow = this.eventsWindowFor === id;
+    if (eventsWindow) this.eventsWindowFor = null;
+    const skipTail = this.skipTailFor === id;
+    if (skipTail) this.skipTailFor = null;
     if (!fresh) {
-      let tail = eventsWindow ? undefined : this.tails.get(id);
+      let tail = (eventsWindow || skipTail) ? undefined : this.tails.get(id);
       const tailLastSeq = tail?.evs.length ? tail.evs[tail.evs.length - 1].seq : 0;
       const wantConn = (app.current?.conn ?? connHint) || "default";
       if (tail && tail.conn !== wantConn) {
@@ -1060,6 +1074,7 @@ export class ChatView {
         this.replayCeil = ceil;
         this.replayFloor = floor;
         this.replayExact = subRes.replay_to != null;
+        this.replayBudget = Number(subRes.replay_events ?? 0);
         this.replayFirstNoted = false;
       }
       if (telemetryActive() && annEv > 0) {
@@ -1114,6 +1129,7 @@ export class ChatView {
     this.replayCeil = 0;
     this.replayFloor = 0;
     this.replayExact = false;
+    this.replayBudget = 0;
     this.replayHeadPending = false;
     this.scrollBottom();
     this.deps.onSessionChanged(); // les résultats pointent vers l'ancien journal
@@ -2205,6 +2221,13 @@ export class ChatView {
       }
       return;
     }
+    // Consommation du budget de rattrapage : les `replay_events`
+    // premiers pushes live sont le backlog subscribe — les suivants
+    // sont du live postérieur. Compté ICI (et non à appendEvent) : les
+    // tampons préservent l'ordre d'arrivée et le budget n'est armé
+    // qu'à la réponse subscribe, avant le flush.
+    const inBacklog = live && this.replayBudget > 0 &&
+      (this.replayBudget--, true);
     // Dédup par seq : un event déjà rendu ne se re-rend JAMAIS — quel
     // que soit le chemin (push reçu pendant un open() en vol,
     // resubscribe/replay qui chevauche, double subscriber). Les
@@ -2230,21 +2253,36 @@ export class ChatView {
     if (live && ev.type === "history_replayed") {
       const s = typeof ev.seq === "number" ? ev.seq : 0;
       const refetch = ev.refetch === true;
-      const replayed = !refetch && this.replayExact &&
-        this.replayCeil > 0 &&
-        s > this.replayFloor && s <= this.replayCeil;
+      // « Rejoué » = dans la fenêtre seq ET preuve : replay_to exact,
+      // ou comptage backlog (replay_events) pour les démons sans
+      // replay_to — un refill journalisé pendant read_tail a un seq
+      // ≤ last_seq mais arrive APRÈS les replay_events premiers pushes.
+      const replayed = !refetch && this.replayCeil > 0 &&
+        s > this.replayFloor && s <= this.replayCeil &&
+        (this.replayExact || inBacklog);
       if (!replayed) {
         const cur = app.current;
         if (cur) {
+          // La tail empoisonnée par le refill : les events journal-only
+          // (fork/rebind : journalisés SANS broadcast) n'y figurent
+          // pas — elle ne garde que les syslines de progression et le
+          // marqueur, avec des trous. L'open forcé l'accepterait (son
+          // dernier seq = le marqueur = last_seq → écart 0) et le
+          // subscribe ne rejouerait rien : l'historique refillé serait
+          // définitivement perdu. Pour un refill ordinaire comme pour
+          // un refetch géant (marqueur à la place du seq réel), elle
+          // fait partie du cache à jeter — l'open relit le journal.
+          this.tails.delete(cur.id);
+          // L'open forcé ne doit pas relire la tail : non seulement
+          // elle est trouée, mais le flush peut la repeupler
+          // partiellement avant la lecture (events post-marqueur).
+          this.skipTailFor = cur.id;
           if (refetch) {
             // Le push géant n'est récupérable que par `events` : le
             // replay subscribe le renverrait en push et la pompe le
-            // remplacerait à nouveau par un marqueur. L'open saute
-            // tail+replay (eventsWindowOpen) et la tail est purgée —
-            // elle contient le marqueur à la place du seq réel, ce
-            // qui dédupliquerait son remplacement.
-            this.eventsWindowOpen = true;
-            this.tails.delete(cur.id);
+            // remplacerait à nouveau par un marqueur — l'open saute
+            // tail+replay (eventsWindowFor).
+            this.eventsWindowFor = cur.id;
           }
           void this.open(cur.id, true, cur.conn ?? "");
         }
