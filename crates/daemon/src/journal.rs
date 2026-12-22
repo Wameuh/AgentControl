@@ -10,6 +10,9 @@ use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 use tracing::info;
 
+mod coalesce;
+pub use coalesce::coalesce_tool_updates;
+
 struct Inner {
     file: File,
     /// (seq, offset de début de ligne) — trié par seq croissant.
