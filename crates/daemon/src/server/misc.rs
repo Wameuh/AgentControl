@@ -141,9 +141,10 @@ impl Daemon {
     /// — un arrondi f32 s'élargirait en f64 avec du bruit binaire, cf.
     /// #122), mem used/total Mo, load1 (unix seulement — l'API renvoie
     /// 0 sur Windows) et rss_mb + daemon_cpu du process démon
-    /// (distingue charge hôte vs démon). Le `System` persistant rend le delta CPU significatif
+    /// (distingue charge hôte vs démon). Le `System` persistant rend le delta CPU hôte significatif
     /// entre deux appels ; le poll client (~10 s) dépasse l'intervalle
     /// minimal interne de sysinfo — refresh direct à chaque appel.
+    /// rss_mb/daemon_cpu ont leur propre baseline dans procstat.rs.
     fn host_stats(&self) -> Value {
         // Mutex empoisonné (panic d'un précédent appel) : récupérer le
         // guard plutôt que faire paniquer chaque daemon_status — une

@@ -142,11 +142,11 @@ mod tests {
 
     #[test]
     fn cpu_pct_matches_sysinfo_formula() {
-        // Dénominateur = jiffies cpu globaux / nb cpuL lignes cpuN —
+        // Dénominateur = jiffies cpu globaux / nb de lignes cpuN —
         // pas le cpuset : hôte 64 cpu, 2 cores du process saturés
         // pendant que le reste idle → ~200 %, pas ~6 %.
         assert_eq!(cpu_pct_from_delta(200, 6400, 64), 200.0);
-        // Une seule des 4 cpuL lignes saturée → 100 %.
+        // Une seule des 4 lignes cpuN saturée → 100 %.
         assert_eq!(cpu_pct_from_delta(100, 400, 4), 100.0);
         // Plafond nb_cpus × 100.
         assert_eq!(cpu_pct_from_delta(1000, 100, 4), 400.0);
