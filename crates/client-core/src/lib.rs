@@ -1791,6 +1791,20 @@ async fn dispatch_rx_line(c: &Client, line: &[u8]) {
         // sont bornés côté démon (excerpts ~4 Kio) et term_data a sa
         // propre pompe côté client.
         if let Ok(v) = serde_json::from_slice::<Value>(line) {
+            // Event de session sur le fil : puise dans le replay
+            // annoncé par subscribe (#548). Le dispatch est séquentiel
+            // côté reader — la réponse subscribe (qui arme le compteur)
+            // est toujours traitée avant les pushes qui suivent.
+            // Saturant : SessionCleared et les events live éteignent le
+            // compteur tôt — direction sûre (fin de grâce anticipée,
+            // jamais prolongée au-delà du volume annoncé).
+            if v.get("push").and_then(Value::as_str) == Some("event") {
+                c.replay_pending_events
+                    .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |p| {
+                        p.checked_sub(1)
+                    })
+                    .ok();
+            }
             let _ = c.pushes.send(v);
         }
         return;
@@ -1871,6 +1885,17 @@ async fn dispatch_rx_line(c: &Client, line: &[u8]) {
     } else {
         Err(resp.error.unwrap_or_else(|| "?".into()))
     };
+    // subscribe : le démon annonce le nombre exact d'events de replay
+    // qu'il s'apprête à pousser — on arme le compteur de grâce ici, au
+    // moment du dispatch de la réponse (avant les pushes suivants de
+    // la même rafale), pas dans subscribe() qui courrait après coup.
+    if method == "subscribe" {
+        if let Ok(v) = &result {
+            if let Some(n) = v.get("replay_events").and_then(Value::as_u64) {
+                c.replay_pending_events.store(n, Ordering::Relaxed);
+            }
+        }
+    }
     for (_, tx) in e.waiters {
         let _ = tx.send(result.clone());
     }
@@ -1935,9 +1960,10 @@ pub struct ClientStats {
     /// Lignes-réponse reçues toutes confondues (même tardives/orphelines)
     /// — croissance = le chemin RPC répond, fût-ce en retard.
     pub responses: u64,
-    /// Octets de replay `subscribe` encore attendus sur le fil
-    /// (replay_bytes annoncé − octets rx depuis la réponse) — borne la
-    /// grâce watchdog pendant un flood de rattrapage ; 0 hors replay.
+    /// Events de replay `subscribe` encore attendus sur le fil
+    /// (replay_events annoncé − pushes `event` reçus depuis) — borne
+    /// la grâce watchdog pendant un flood de rattrapage ; 0 hors
+    /// replay ou une fois le volume annoncé passé.
     pub replay_pending: u64,
 }
 
@@ -2028,12 +2054,14 @@ pub struct Client {
     /// le watchdog l'utilise pour distinguer « réponses en retard »
     /// (lien congestionné par un flood, grâce) de « RPC bloqué ».
     resp_lines: AtomicU64,
-    /// Rattrapage `subscribe` annoncé par le démon (`replay_bytes`) et
-    /// compteur rx au moment de la réponse : `replay_pending` = octets
-    /// de replay encore attendus sur le fil — la grâce watchdog est
-    /// bornée par ce volume attendu, pas par un compte de sondes.
-    replay_expect: AtomicU64,
-    replay_base_rx: AtomicU64,
+    /// Events de replay `subscribe` annoncés par le démon
+    /// (`replay_events`) et pas encore passés sur le fil — décrémenté
+    /// à chaque push `event` dispatché ; > 0 = rattrapage en cours
+    /// (grâce watchdog bornée, #548). Comptage d'events et non
+    /// d'octets : `replay_bytes` mesure le journal brut alors que
+    /// `send_push` cape/tronque — le volume fil n'est pas prévisible,
+    /// le nombre d'events si (le démon émet exactement backlog.len()).
+    replay_pending_events: AtomicU64,
 }
 
 fn now_ms() -> u64 {
@@ -2186,8 +2214,7 @@ impl Client {
             late_responses: AtomicU64::new(0),
             parsed_responses: AtomicU64::new(0),
             resp_lines: AtomicU64::new(0),
-            replay_expect: AtomicU64::new(0),
-            replay_base_rx: AtomicU64::new(0),
+            replay_pending_events: AtomicU64::new(0),
             me: std::sync::OnceLock::new(),
         });
         let _ = client.me.set(Arc::downgrade(&client));
@@ -2436,18 +2463,7 @@ impl Client {
             rx_partial: self.rx_partial.load(Ordering::Relaxed),
             late: self.late_responses.load(Ordering::Relaxed),
             responses: self.resp_lines.load(Ordering::Relaxed),
-            replay_pending: {
-                let expect = self.replay_expect.load(Ordering::Relaxed);
-                if expect == 0 {
-                    0
-                } else {
-                    let got = self
-                        .rx_bytes
-                        .load(Ordering::Relaxed)
-                        .saturating_sub(self.replay_base_rx.load(Ordering::Relaxed));
-                    expect.saturating_sub(got)
-                }
-            },
+            replay_pending: self.replay_pending_events.load(Ordering::Relaxed),
         }
     }
 
@@ -2717,15 +2733,6 @@ impl Client {
                 ),
             );
         }
-        // Grâce watchdog bornée par le volume annoncé (#548) : les octets
-        // de replay vont congestionner le lien — les sondes daemon_status
-        // peuvent expirer pendant que des pushes arrivent encore. Le
-        // compteur rx sert de base : replay_pending décroît à mesure que
-        // le rattrapage se vide (0 dès que le volume annoncé est passé).
-        self.replay_expect
-            .store(bytes.unwrap_or(0), Ordering::Relaxed);
-        self.replay_base_rx
-            .store(self.rx_bytes.load(Ordering::Relaxed), Ordering::Relaxed);
         Ok(rx)
     }
 }

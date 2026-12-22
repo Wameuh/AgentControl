@@ -416,7 +416,7 @@ const l10 = await logLen();
 await setDs({
   error: "timeout", kind: "timeout", rtt_ms: 8100, silent_ms: 200,
   _ac_transport: { silent_ms: 200, dead: false, rx_lines: 500,
-    rx_bytes: 400000, replay_pending: 262144, responses: 7 },
+    rx_bytes: 400000, replay_pending: 300, responses: 7 },
 });
 check("t10 grâce : ignored ×7 dépassé", await waitLog("ignored ×7", l10, 6000));
 await sleep(400);
@@ -438,12 +438,12 @@ check("t10 réponses tardives : jamais down",
   (await st()) === "ok", await segCls());
 check("t10 réponses tardives : aucun retry",
   (await connectCalls()) === calls10, "calls=" + (await connectCalls()));
-// Signaux épuisés : replay drainé + réponses figées → plafond strict
-// → strike (durablement bloqué) — la borne reste absolue.
+// Signaux épuisés : replay drainé + réponses figées (5 < dernier vu
+// → aucune croissance) → plafond strict → strike.
 await setDs({
   error: "timeout", kind: "timeout", rtt_ms: 8100, silent_ms: 200,
   _ac_transport: { silent_ms: 200, dead: false, rx_lines: 900,
-    rx_bytes: 700000, replay_pending: 0, responses: 29 },
+    rx_bytes: 700000, replay_pending: 0, responses: 5 },
 });
 check("t10 fin de grâce → strike", await waitLog("durably", l10b, 9000));
 await setDs({ version: "9.9.9", sessions: 1, _ac_gen: 6 });
@@ -473,6 +473,29 @@ check("t10c alternance : échéance murale → strike",
 await p.evaluate(() => { delete window.__acGraceMs; });
 await setDs({ version: "9.9.9", sessions: 1, _ac_gen: 6 });
 await sleep(500);
+
+// t10d — plafond de grâce COLLANT (#548 review) : une fois le compte
+// atteint, graceDone interdit toute nouvelle excuse flood — les
+// sondes suivantes retombent sur le budget strict → down, même si le
+// flood (replay_pending > 0) se poursuit. __acGraceCount le
+// raccourcit à 8 sondes.
+await setDs({ version: "9.9.9", sessions: 1, _ac_gen: 6 });
+await sleep(500); // succès → série d'excusés remise à zéro
+await p.evaluate(() => { window.__acGraceCount = 8; });
+const l10d = await logLen();
+await setDs({
+  error: "timeout", kind: "timeout", rtt_ms: 8100, silent_ms: 200,
+  _ac_transport: { silent_ms: 200, dead: false,
+    responses: 100, replay_pending: 5 },
+});
+check("t10d grace plafonnée → strike",
+  await waitLog("flood-explained", l10d, 6000));
+check("t10d post-grâce strict → down",
+  await waitSeg("bad", 8000) || (await st()) === "warn", await segCls());
+await p.evaluate(() => { delete window.__acGraceCount; });
+await setDs({ version: "9.9.9", sessions: 1, _ac_gen: 6 });
+await drain();
+check("t10d reconnect → ok", await waitSeg("ok", 8000));
 
 console.log(`${pass} PASS, ${fail} FAIL`);
 if (fail) {

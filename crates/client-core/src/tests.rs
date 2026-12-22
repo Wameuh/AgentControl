@@ -350,8 +350,7 @@ fn stub_client() -> Arc<Client> {
         late_responses: AtomicU64::new(0),
         parsed_responses: AtomicU64::new(0),
         resp_lines: AtomicU64::new(0),
-        replay_expect: AtomicU64::new(0),
-        replay_base_rx: AtomicU64::new(0),
+        replay_pending_events: AtomicU64::new(0),
         me: std::sync::OnceLock::new(),
     })
 }
@@ -424,6 +423,47 @@ async fn dispatch_orphan_response_skips_parse() {
     assert!(!m.by_key.contains_key("k"));
     drop(m);
     assert_eq!(c.open_heavy.load(Ordering::Relaxed), 0);
+}
+
+/// subscribe : la réponse arme `replay_pending_events` avec
+/// `replay_events` annoncé et chaque push `event` dispatché le
+/// décrémente — les pushes non-event ne comptent pas, le compteur
+/// sature à 0 (events live / SessionCleared éteignent tôt, #548).
+#[tokio::test]
+async fn subscribe_replay_pending_counts_event_pushes() {
+    let c = stub_client();
+    let (tx, _rx) = oneshot::channel();
+    {
+        let mut m = c.pending.lock().await;
+        let mut e = entry(vec![(1, tx)], None);
+        e.method = "subscribe".into();
+        m.by_id.insert(3, e);
+    }
+    c.open_heavy.store(1, Ordering::Relaxed);
+    let resp = r#"{"id":3,"ok":true,"result":{"subscribed":"s","last_seq":9,"skipped":0,"replay_events":3,"replay_bytes":123}}"#;
+    dispatch_rx_line(&c, resp.as_bytes()).await;
+    assert_eq!(c.stats().await.replay_pending, 3);
+    for line in [
+        r#"{"push":"event","session":"s","event":{"seq":7}}"#,
+        r#"{"push":"term_data","term":"t","data":"x"}"#,
+        r#"{"push":"event","session":"s","event":{"seq":8}}"#,
+    ] {
+        dispatch_rx_line(&c, line.as_bytes()).await;
+    }
+    assert_eq!(c.stats().await.replay_pending, 1);
+    dispatch_rx_line(
+        &c,
+        r#"{"push":"event","session":"s","event":{"seq":9}}"#.as_bytes(),
+    )
+    .await;
+    assert_eq!(c.stats().await.replay_pending, 0);
+    // Saturant : un event de plus ne fait pas sous-débiter.
+    dispatch_rx_line(
+        &c,
+        r#"{"push":"event","session":"s","event":{"seq":10}}"#.as_bytes(),
+    )
+    .await;
+    assert_eq!(c.stats().await.replay_pending, 0);
 }
 
 /// Waiter abandonné sur un appel dédupliquable : l'entrée survit

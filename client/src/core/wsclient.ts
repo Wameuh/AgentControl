@@ -75,11 +75,13 @@ class WsClient {
    *  répond en retard sous congestion — même signal que
    *  `ClientStats.responses` côté Tauri (#548). */
   private respTotal = 0;
-  /** Replay `subscribe` annoncé (replay_bytes) + rx au moment de la
-   *  réponse : `replayPending()` = octets de rattrapage encore attendus
-   *  — borne la grâce watchdog, même rôle que client-core (#548). */
+  /** Replay `subscribe` annoncé (replay_events) et events déjà vus :
+   *  `replayPending()` = events de rattrapage encore attendus — borne
+   *  la grâce watchdog. Comptage d'events, pas d'octets : le volume
+   *  fil n'est pas prévisible (send_push cape/tronque), le nombre
+   *  si — le démon émet exactement backlog.len() (#548). */
   private replayExpect = 0;
-  private replayBaseRx = 0;
+  private replayRx = 0;
   private lastNet = { at: 0, rx: 0, tx: 0 };
   /** Dernier octet reçu — du trafic entrant récent prouve le transport
    *  vivant même quand une requête expire (démon lent ≠ lien mort). */
@@ -332,13 +334,14 @@ class WsClient {
     }
     if (method === "subscribe") {
       const pr = this.callInner<Record<string, unknown>>(method, p);
-      // Le démon annonce le volume de rattrapage — la grâce watchdog
-      // s'y borne (replay_pending décroît avec les octets reçus).
+      // Le démon annonce le nombre exact d'events de replay qu'il va
+      // pousser — la grâce watchdog s'y borne (replayPending décroît
+      // à chaque push `event` reçu).
       void pr
         .then((v) => {
-          const b = v?.replay_bytes;
-          this.replayExpect = typeof b === "number" ? b : 0;
-          this.replayBaseRx = this.rxTotal;
+          const n = v?.replay_events;
+          this.replayExpect = typeof n === "number" ? n : 0;
+          this.replayRx = 0;
         })
         .catch(() => {});
       return pr as Promise<T>;
@@ -346,11 +349,10 @@ class WsClient {
     return this.callInner<T>(method, p);
   }
 
-  /** Octets de replay `subscribe` encore attendus sur le fil — 0 hors
+  /** Events de replay `subscribe` encore attendus sur le fil — 0 hors
    *  rattrapage annoncé ou une fois le volume passé. */
   private replayPending(): number {
-    if (this.replayExpect <= 0) return 0;
-    return Math.max(0, this.replayExpect - (this.rxTotal - this.replayBaseRx));
+    return Math.max(0, this.replayExpect - this.replayRx);
   }
 
   /** Fusionne `session_catalogs` dans `meta` d'une réponse
@@ -535,6 +537,9 @@ class WsClient {
     }
     probe?.(data.length, performance.now() - t0);
     if (v.push) {
+      // Event de session : puise dans le replay annoncé (#548) —
+      // saturant, les events live éteignent le compteur tôt.
+      if (v.push === "event") this.replayRx++;
       // Push démon → nom d'event Tauri équivalent (le payload conserve
       // la forme brute : {session, event} / {term, data} / {term, code}
       // / {session, path}).

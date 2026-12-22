@@ -72,7 +72,7 @@ export interface AcTransport {
   /** Lignes-réponse reçues toutes confondues — croissance = le chemin
    *  RPC répond en retard sous congestion (#548). */
   responses?: number;
-  /** Octets de replay `subscribe` encore attendus sur le fil —
+  /** Events de replay `subscribe` encore attendus sur le fil —
    *  > 0 pendant le rattrapage annoncé (#548). */
   replay_pending?: number;
 }
@@ -92,7 +92,7 @@ export function fmtAcTransport(t?: AcTransport | null): string {
     `txage=${t.tx_age_ms ?? "?"}ms`,
     `rxpart=${t.rx_partial ?? "?"}B`,
     `resp=${t.responses ?? "?"}`,
-    `replay=${t.replay_pending ?? "?"}B`,
+    `replay=${t.replay_pending ?? "?"}ev`,
   ];
   return ` [${parts.join(" ")}]`;
 }
@@ -126,6 +126,11 @@ export class ConnectionManager {
    *  l'échéance murale EXCUSED_GRACE_MAX_MS court depuis là et survit
    *  aux changements de régime flood↔strict (budget global, #548). */
   private excusedSince = new Map<string, number>();
+  /** Grâce flood épuisée (compteur ou échéance atteints) — collante
+   *  jusqu'à la prochaine sonde saine : sans elle, un compteur remis
+   *  à zéro à chaque franchissement laisserait la grâce se répéter
+   *  indéfiniment sous flood continu (borne réelle = échéance seule). */
+  private graceDone = new Set<string>();
   /** Dernier compteur `responses` vu par conn — sa croissance entre
    *  deux sondes en échec prouve que des réponses RPC arrivent encore
    *  (en retard) : grâce élargie, voir IGNORED_STRIKE_MAX_GRACE. */
@@ -327,6 +332,7 @@ export class ConnectionManager {
       this.ignored.delete(k);
       this.graceIgnored.delete(k);
       this.excusedSince.delete(k);
+      this.graceDone.delete(k);
       this.respSeen.delete(k);
       this.gens.delete(k);
       this.downAt.delete(k);
@@ -396,6 +402,7 @@ export class ConnectionManager {
     this.ignored.delete(key);
     this.graceIgnored.delete(key);
     this.excusedSince.delete(key);
+    this.graceDone.delete(key);
     this.respSeen.delete(key);
     this.downAt.delete(key);
     this.lastTransport.delete(key);
@@ -499,25 +506,35 @@ export class ConnectionManager {
       // Deux compteurs par régime + une échéance murale partagée : la
       // borne de la grâce flood est en TEMPS réel depuis le début de
       // la série — les changements de régime (et le timeout de sonde
-      // web à 60 s) ne la prolongent pas (#548).
-      if (replayPending > 0 || rpcAlive) {
+      // web à 60 s) ne la prolongent pas (#548). graceDone la rend
+      // collante : une fois le plafond franchi, les sondes retombent
+      // sur le budget strict au lieu de repartir à zéro.
+      const flood = (replayPending > 0 || rpcAlive) && !this.graceDone.has(key);
+      if (flood) {
         const ng = (this.graceIgnored.get(key) ?? 0) + 1;
         this.ignored.delete(key);
-        // __acGraceMs : borne raccourcie pour les harnais e2e.
+        // __acGraceMs / __acGraceCount : bornes raccourcies pour les
+        // harnais e2e.
         const graceMaxMs =
           (window as unknown as { __acGraceMs?: number }).__acGraceMs ??
           EXCUSED_GRACE_MAX_MS;
-        if (ng < IGNORED_STRIKE_MAX_GRACE && now - since < graceMaxMs) {
+        const graceCountMax =
+          (window as unknown as { __acGraceCount?: number }).__acGraceCount ??
+          IGNORED_STRIKE_MAX_GRACE;
+        if (ng < graceCountMax && now - since < graceMaxMs) {
           this.graceIgnored.set(key, ng);
           const why = replayPending > 0
-            ? `replay ${replayPending}B en vol`
+            ? `replay ×${replayPending} restants`
             : "réponses RPC en retard";
           logUi("warn",
             `conn ${key}: probe timeout but ${why} (${tstate}) ` +
             `(silent ${v.silent_ms} ms, rtt ${v.rtt_ms ?? "?"} ms)` +
-            fmtAcTransport(v._ac_transport) + ` — ignored ×${ng}/${IGNORED_STRIKE_MAX_GRACE}`);
+            fmtAcTransport(v._ac_transport) + ` — ignored ×${ng}/${graceCountMax}`);
           return true;
         }
+        // Plafond de grâce atteint : collant — les sondes suivantes
+        // (même sous flood) repassent par le budget strict.
+        this.graceDone.add(key);
         this.graceIgnored.delete(key);
         logUi("warn",
           `conn ${key}: ${ng} consecutive timeouts despite flood-explained ` +
@@ -763,6 +780,7 @@ export class ConnectionManager {
     this.ignored.delete(conn);
     this.graceIgnored.delete(conn);
     this.excusedSince.delete(conn);
+    this.graceDone.delete(conn);
     this.respSeen.delete(conn);
     this.gens.delete(conn);
     this.downAt.delete(conn);
@@ -941,6 +959,7 @@ export class ConnectionManager {
             this.ignored.delete(k);
             this.graceIgnored.delete(k);
             this.excusedSince.delete(k);
+            this.graceDone.delete(k);
             this.respSeen.delete(k);
             this.setCaps(k, v as Record<string, unknown>);
             const wasLive = this.live.get(k) ?? "ok";
