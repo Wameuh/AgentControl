@@ -409,11 +409,11 @@ class WsClient {
         catObj = cached?.cat;
         // #554 : hit seulement si le catalogue mémorisé est réellement
         // réutilisé — `unchanged` sans entrée cache ne transfère rien
-        // non plus mais ne vient de nulle part : compté miss.
-        perfProbes.cache?.("catalogs", !!cached);
+        // non plus mais ne vient de nulle part : compté miss. Le
+        // verdict n'est PAS sondé ici : chat-view le compte une fois
+        // par ouverture via `catalogs_cache` (les deux transports).
         v.catalogs_cache = cached ? "hit" : "miss";
       } else if (cat && typeof cat === "object") {
-        perfProbes.cache?.("catalogs", false);
         v.catalogs_cache = "miss";
         if (typeof cat.version === "string") {
           this.catalogsCache.set(session, {

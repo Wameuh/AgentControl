@@ -82,7 +82,6 @@ interface Agg {
   rpc: Map<string, { n: number; res: Reservoir; rx: number; tx: number }>;
   rpcRx: number; // octets de réponse RPC cumulés (toutes méthodes)
   rpcTx: number; // octets de requête RPC cumulés
-  flight: number; // appels RPC en vol (jauge instantanée)
   flightMax: number; // pic de concurrence sur la fenêtre
   // #554 — ouverture session, caches, replay, watchdog, transport.
   openN: number; // ouvertures tentées
@@ -127,7 +126,6 @@ const freshAgg = (): Agg => ({
   rpc: new Map(),
   rpcRx: 0,
   rpcTx: 0,
-  flight: 0,
   flightMax: 0,
   openN: 0,
   openRes: new Reservoir(),
@@ -153,6 +151,12 @@ const freshAgg = (): Agg => ({
 });
 
 let agg = freshAgg();
+/** Appels RPC en vol — volontairement HORS agg : la jauge est
+ *  instantanée et doit survivre au flush 5 min (un RPC long peut
+ *  chevaucher deux fenêtres ; son +1/-1 reste apparié par rpc.ts).
+ *  Clampée à 0 : un -1 orphelin (télémétrie re-toggleée en vol) ne doit
+ *  jamais afficher une concurrence négative. */
+let flightNow = 0;
 let enabled = false;
 let timer = 0;
 let po: PerformanceObserver | null = null;
@@ -329,7 +333,11 @@ function noteWatchdog(kind: string, info?: WatchdogInfo) {
   if (info?.rxBytes != null) {
     const key = info.conn ?? "?";
     const last = wdRxLast.get(key);
-    if (last != null && info.rxBytes > last) agg.wdRxBytes += info.rxBytes - last;
+    // last null → base posée sans delta ; rxBytes < last → compteur
+    // remis à zéro (reconnexion) : le cumul courant est le delta.
+    const delta =
+      last == null ? 0 : info.rxBytes >= last ? info.rxBytes - last : info.rxBytes;
+    agg.wdRxBytes += delta;
     wdRxLast.set(key, info.rxBytes);
   }
 }
@@ -351,6 +359,10 @@ function transportTag(conn: string): string {
 function wireCoreProbes() {
   perfProbes.rpc = (method, ms, rx = 0, tx = 0) => {
     if (!enabled) return;
+    // Totaux globales AVANT le cap : rpcbytes doit rester complet même
+    // quand la table par méthode (RPC_MAX_METHODS) sature.
+    agg.rpcRx += rx;
+    agg.rpcTx += tx;
     let e = agg.rpc.get(method);
     if (!e) {
       if (agg.rpc.size >= RPC_MAX_METHODS) return;
@@ -361,13 +373,11 @@ function wireCoreProbes() {
     e.res.add(ms);
     e.rx += rx;
     e.tx += tx;
-    agg.rpcRx += rx;
-    agg.rpcTx += tx;
   };
   perfProbes.rpcFlight = (d) => {
     if (!enabled) return;
-    agg.flight += d;
-    if (agg.flight > agg.flightMax) agg.flightMax = agg.flight;
+    flightNow = Math.max(0, flightNow + d);
+    if (flightNow > agg.flightMax) agg.flightMax = flightNow;
   };
   perfProbes.wsMsg = (bytes, parseMs) => {
     if (!enabled) return;
@@ -581,7 +591,7 @@ function buildLine(tag: string): string {
       .join(",");
     p.push(`rpc=${top}`, `rpcbytes=${kb(a.rpcRx)}/${kb(a.rpcTx)}`);
   }
-  if (a.flightMax) p.push(`rpc_flight=${a.flight}/${a.flightMax}`);
+  if (a.flightMax || flightNow) p.push(`rpc_flight=${flightNow}/${a.flightMax}`);
   // #554 — caches, replay, watchdog, transport, ouvertures.
   if (a.cache.size) {
     const c = [...a.cache.entries()]
@@ -667,6 +677,7 @@ function stop() {
     perfProbes.cache = perfProbes.transport = null;
   openRec = null;
   wdRxLast.clear();
+  flightNow = 0;
   agg = freshAgg();
 }
 

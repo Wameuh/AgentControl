@@ -147,20 +147,23 @@ export async function call<T = unknown>(
     // #554 : octets estimés (taille JSON sérialisée) + jauge d'appels
     // en vol — le stringify n'est payé que quand la télémétrie est ON.
     const probe = perfProbes.rpc;
+    // Sonde capturée une fois par appel : un toggle télémétrie en vol
+    // ne doit pas désapparier le +1/-1 (le handler garde `enabled`).
+    const flight = perfProbes.rpcFlight;
     const t1 = probe ? performance.now() : 0;
     const txB = probe ? wireBytes(p) : 0;
-    perfProbes.rpcFlight?.(1);
+    flight?.(1);
     let r: T;
     try {
       r = await invoke<T>("call", { method, params: p });
     } catch (e) {
       probe?.(method, performance.now() - t1, 0, txB);
-      perfProbes.rpcFlight?.(-1);
       throw e;
+    } finally {
+      flight?.(-1);
     }
     const rxB = probe ? wireBytes(r) : 0;
     probe?.(method, performance.now() - t1, rxB, txB);
-    perfProbes.rpcFlight?.(-1);
     if (traced) {
       const sid =
         r && typeof r === "object" && "session" in r
