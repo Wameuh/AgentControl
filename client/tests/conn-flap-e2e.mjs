@@ -401,6 +401,54 @@ await p.evaluate((s) => { window.__listSessions = [s]; }, SESS9);
 await setDs({ version: "9.9.9", sessions: 1, _ac_gen: 6 });
 await sleep(500); // tick watchdog : strikes/ignored purgés
 
+// t10 — grâce bornée #548 : des timeouts excusés (transport vivant)
+// pendant un replay `subscribe` annoncé (replay_pending > 0) ou des
+// réponses RPC qui continuent d'arriver (responses croît) ne doivent
+// PLUS toucher le plafond strict de 6 — le flood de rattrapage
+// congestionne le lien et affame la sonde sans que la conn soit morte.
+// Une fois les signaux épuisés (replay_pending → 0, responses figé),
+// le plafond strict reprend : strike → down.
+check("t10 conn ok", await waitSeg("ok"));
+const calls10 = await connectCalls();
+const l10 = await logLen();
+// 10 ticks de timeouts excusés SOUS flood : replay en vol + réponses
+// qui progressent — > IGNORED_STRIKE_MAX (6) sans strike.
+await setDs({
+  error: "timeout", kind: "timeout", rtt_ms: 8100, silent_ms: 200,
+  _ac_transport: { silent_ms: 200, dead: false, rx_lines: 500,
+    rx_bytes: 400000, replay_pending: 262144, responses: 7 },
+});
+check("t10 grâce : ignored ×7 dépassé", await waitLog("ignored ×7", l10, 6000));
+await sleep(400);
+check("t10 flood replay → ok", (await st()) === "ok", await segCls());
+check("t10 flood replay : aucun retry",
+  (await connectCalls()) === calls10, "calls=" + (await connectCalls()));
+// Réponses en retard SANS replay annoncé (live flood) : responses
+// croît → même grâce élargie.
+const l10b = await logLen();
+for (let i = 0; i < 9; i++) {
+  await setDs({
+    error: "timeout", kind: "timeout", rtt_ms: 8100, silent_ms: 200,
+    _ac_transport: { silent_ms: 200, dead: false, rx_lines: 500 + i,
+      responses: 20 + i, replay_pending: 0 },
+  });
+  await sleep(380);
+}
+check("t10 réponses tardives : jamais down",
+  (await st()) === "ok", await segCls());
+check("t10 réponses tardives : aucun retry",
+  (await connectCalls()) === calls10, "calls=" + (await connectCalls()));
+// Signaux épuisés : replay drainé + réponses figées → plafond strict
+// → strike (durablement bloqué) — la borne reste absolue.
+await setDs({
+  error: "timeout", kind: "timeout", rtt_ms: 8100, silent_ms: 200,
+  _ac_transport: { silent_ms: 200, dead: false, rx_lines: 900,
+    rx_bytes: 700000, replay_pending: 0, responses: 29 },
+});
+check("t10 fin de grâce → strike", await waitLog("durably", l10b, 9000));
+await setDs({ version: "9.9.9", sessions: 1, _ac_gen: 6 });
+await sleep(500); // tick watchdog : ignored/strikes purgés
+
 console.log(`${pass} PASS, ${fail} FAIL`);
 if (fail) {
   const all = await p.evaluate(() => window.__logs);

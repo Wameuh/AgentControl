@@ -1799,6 +1799,10 @@ async fn dispatch_rx_line(c: &Client, line: &[u8]) {
     let Some(id) = probe.id.filter(|_| probe.ok.is_some()) else {
         return;
     };
+    // Toute ligne-réponse prouve que le démon répond — même tardive ou
+    // orpheline (waiter déjà abandonné) : le watchdog s'en sert pour
+    // accorder une grâce bornée pendant qu'un flood congestionne le lien.
+    c.resp_lines.fetch_add(1, Ordering::Relaxed);
     // Méthode RPC de l'appel en vol — nomme la frame dans les warns
     // « giant line » (l'id seul ne dit pas QUEL rpc la porte, #415).
     // Disponible tant que l'entrée vit : en vol ou orpheline en grace.
@@ -1928,6 +1932,13 @@ pub struct ClientStats {
     /// paresseux). En hausse sous retry storm : les appels timeout
     /// ont payé leur ligne sans que personne ne la lise.
     pub late: u64,
+    /// Lignes-réponse reçues toutes confondues (même tardives/orphelines)
+    /// — croissance = le chemin RPC répond, fût-ce en retard.
+    pub responses: u64,
+    /// Octets de replay `subscribe` encore attendus sur le fil
+    /// (replay_bytes annoncé − octets rx depuis la réponse) — borne la
+    /// grâce watchdog pendant un flood de rattrapage ; 0 hors replay.
+    pub replay_pending: u64,
 }
 
 pub struct Client {
@@ -2011,6 +2022,18 @@ pub struct Client {
     /// Réponses effectivement matérialisées (`Response` parsé) —
     /// instrumentation : late + parsed ≈ lignes réponse reçues.
     parsed_responses: AtomicU64,
+    /// Lignes-réponse reçues TOUTES CONFONDUES (en vol, orphelines en
+    /// grace, tardives sans waiter) — la croissance prouve que le chemin
+    /// RPC démon→client fonctionne même quand les appels expirent :
+    /// le watchdog l'utilise pour distinguer « réponses en retard »
+    /// (lien congestionné par un flood, grâce) de « RPC bloqué ».
+    resp_lines: AtomicU64,
+    /// Rattrapage `subscribe` annoncé par le démon (`replay_bytes`) et
+    /// compteur rx au moment de la réponse : `replay_pending` = octets
+    /// de replay encore attendus sur le fil — la grâce watchdog est
+    /// bornée par ce volume attendu, pas par un compte de sondes.
+    replay_expect: AtomicU64,
+    replay_base_rx: AtomicU64,
 }
 
 fn now_ms() -> u64 {
@@ -2162,6 +2185,9 @@ impl Client {
             abandoned_calls: AtomicU64::new(0),
             late_responses: AtomicU64::new(0),
             parsed_responses: AtomicU64::new(0),
+            resp_lines: AtomicU64::new(0),
+            replay_expect: AtomicU64::new(0),
+            replay_base_rx: AtomicU64::new(0),
             me: std::sync::OnceLock::new(),
         });
         let _ = client.me.set(Arc::downgrade(&client));
@@ -2409,6 +2435,19 @@ impl Client {
             tx_age_ms: now_ms().saturating_sub(self.last_tx_ms.load(Ordering::Relaxed)),
             rx_partial: self.rx_partial.load(Ordering::Relaxed),
             late: self.late_responses.load(Ordering::Relaxed),
+            responses: self.resp_lines.load(Ordering::Relaxed),
+            replay_pending: {
+                let expect = self.replay_expect.load(Ordering::Relaxed);
+                if expect == 0 {
+                    0
+                } else {
+                    let got = self
+                        .rx_bytes
+                        .load(Ordering::Relaxed)
+                        .saturating_sub(self.replay_base_rx.load(Ordering::Relaxed));
+                    expect.saturating_sub(got)
+                }
+            },
         }
     }
 
@@ -2678,6 +2717,15 @@ impl Client {
                 ),
             );
         }
+        // Grâce watchdog bornée par le volume annoncé (#548) : les octets
+        // de replay vont congestionner le lien — les sondes daemon_status
+        // peuvent expirer pendant que des pushes arrivent encore. Le
+        // compteur rx sert de base : replay_pending décroît à mesure que
+        // le rattrapage se vide (0 dès que le volume annoncé est passé).
+        self.replay_expect
+            .store(bytes.unwrap_or(0), Ordering::Relaxed);
+        self.replay_base_rx
+            .store(self.rx_bytes.load(Ordering::Relaxed), Ordering::Relaxed);
         Ok(rx)
     }
 }

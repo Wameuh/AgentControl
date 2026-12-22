@@ -349,6 +349,9 @@ fn stub_client() -> Arc<Client> {
         abandoned_calls: AtomicU64::new(0),
         late_responses: AtomicU64::new(0),
         parsed_responses: AtomicU64::new(0),
+        resp_lines: AtomicU64::new(0),
+        replay_expect: AtomicU64::new(0),
+        replay_base_rx: AtomicU64::new(0),
         me: std::sync::OnceLock::new(),
     })
 }

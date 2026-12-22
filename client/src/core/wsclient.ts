@@ -70,6 +70,16 @@ class WsClient {
   private connectPromise: Promise<Record<string, unknown>> | null = null;
   private rxTotal = 0;
   private txTotal = 0;
+  /** Lignes-réponse reçues toutes confondues (même sans waiter —
+   *  timeout abandonné) : la croissance prouve que le chemin RPC
+   *  répond en retard sous congestion — même signal que
+   *  `ClientStats.responses` côté Tauri (#548). */
+  private respTotal = 0;
+  /** Replay `subscribe` annoncé (replay_bytes) + rx au moment de la
+   *  réponse : `replayPending()` = octets de rattrapage encore attendus
+   *  — borne la grâce watchdog, même rôle que client-core (#548). */
+  private replayExpect = 0;
+  private replayBaseRx = 0;
   private lastNet = { at: 0, rx: 0, tx: 0 };
   /** Dernier octet reçu — du trafic entrant récent prouve le transport
    *  vivant même quand une requête expire (démon lent ≠ lien mort). */
@@ -287,6 +297,8 @@ class WsClient {
             kind: isTimeout ? "timeout" : "error",
             rtt_ms: Date.now() - t0,
             silent_ms: Date.now() - this.lastRxAt,
+            responses: this.respTotal,
+            replay_pending: this.replayPending(),
           },
           servers: 1,
           sessions: 0,
@@ -318,7 +330,27 @@ class WsClient {
       const v = await this.callInner<Record<string, unknown>>(method, p);
       return (await this.mergeSessionCatalogs(v, p)) as T;
     }
+    if (method === "subscribe") {
+      const pr = this.callInner<Record<string, unknown>>(method, p);
+      // Le démon annonce le volume de rattrapage — la grâce watchdog
+      // s'y borne (replay_pending décroît avec les octets reçus).
+      void pr
+        .then((v) => {
+          const b = v?.replay_bytes;
+          this.replayExpect = typeof b === "number" ? b : 0;
+          this.replayBaseRx = this.rxTotal;
+        })
+        .catch(() => {});
+      return pr as Promise<T>;
+    }
     return this.callInner<T>(method, p);
+  }
+
+  /** Octets de replay `subscribe` encore attendus sur le fil — 0 hors
+   *  rattrapage annoncé ou une fois le volume passé. */
+  private replayPending(): number {
+    if (this.replayExpect <= 0) return 0;
+    return Math.max(0, this.replayExpect - (this.rxTotal - this.replayBaseRx));
   }
 
   /** Fusionne `session_catalogs` dans `meta` d'une réponse
@@ -522,6 +554,9 @@ class WsClient {
       return;
     }
     const id = v.id as number;
+    // Réponse reçue — même sans waiter (timeout abandonné) : elle prouve
+    // que le démon répond, fût-ce en retard sous flood (#548).
+    if (id != null && v.ok != null) this.respTotal++;
     const p = this.pending.get(id);
     if (!p) return;
     this.pending.delete(id);
