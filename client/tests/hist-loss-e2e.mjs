@@ -34,6 +34,11 @@ const MOCK = `(function () {
   // history_replayed{refetch:true} — le contrat de la pompe Tauri
   // pour les pushes >256 Kio (connect.rs PUSH_GIANT_BYTES).
   window.__refetchSeqs = null;
+  // ?legacysub=1 → subscribe répond comme un démon pré-#346 : skipped
+  // présent mais AUCun champ de borne octet (replay_events/bytes/
+  // replay_after) — le client doit retomber sur les pages events.
+  window.__legacySub = location.search.includes("legacysub");
+  window.__eventsCalls = 0;
   function rpc(method, args) {
     switch (method) {
       case "list_sessions":
@@ -52,6 +57,13 @@ const MOCK = `(function () {
           : r;
       }
       case "events": {
+        window.__eventsCalls++;
+        // Page « fenêtre » (sans curseur, limit INITIAL_PAGE) =
+        // loadInitialWindow — le prefetch tail appelle events sans
+        // curseur aussi mais avec une toute petite limite, et le
+        // scroll-up porte toujours before_seq.
+        if (!args.before_seq && !args.after_seq && (args.limit ?? 0) >= 100)
+          window.__eventsHeadCalls = (window.__eventsHeadCalls ?? 0) + 1;
         const lim = args.limit ?? 200;
         let pool = J;
         if (args.before_seq) pool = J.filter((e) => e.seq < args.before_seq);
@@ -112,11 +124,18 @@ const MOCK = `(function () {
                 : ev);
             }
           }, 0);
+          const lastSeq = Math.max(window.__lastSeq, 0,
+            ...J.map((e) => e.seq ?? 0));
+          if (window.__legacySub) {
+            // Démon pré-#346 : replay borné en EVENTS seulement —
+            // skipped présent, aucun champ de borne octet.
+            return p.then(() => ({ subscribed: sid, skipped: 0,
+              last_seq: lastSeq }));
+          }
           return p.then(() => ({
             replay_capable: true, replay_events: evs.length, replay_bytes: 0,
             skipped: 0,
-            last_seq: Math.max(window.__lastSeq, 0,
-              ...J.map((e) => e.seq ?? 0)),
+            last_seq: lastSeq,
             replay_after: after,
             replay_to: replayTo ??
               (evs.length ? evs[evs.length - 1].seq : after) }));
@@ -493,6 +512,36 @@ const subs16 = await p.evaluate(() => window.__subscribes);
 check("t16 : marqueur dans (replay_to, last_seq] → open forcé (+2 subscribe)",
   subs16 === t16.subs0 + 2,
   JSON.stringify({ t16, seq16, subs16 }));
+
+// --- Trigger 17 : démon pré-#346 — subscribe répond `skipped` seul,
+// sans aucun champ de borne octet. `skipped` ne prouve PAS la
+// capacité : l'ouverture à froid doit retomber sur les pages events
+// (loadInitialWindow), pas sur un replay non borné en octets. ---
+await p.goto(BASE + "/?legacysub=1", { waitUntil: "networkidle0" });
+await p.waitForSelector("#btn-connect", { timeout: 15000 });
+await p.evaluate(() => document.querySelector("#btn-connect")?.click());
+await sleep(300);
+await p.type("#c-host", "local");
+await p.evaluate(() => document.querySelector("#c-go")?.click());
+await sleep(1200);
+await trig("t17-legacy-sub");
+const t17 = await p.evaluate(() => {
+  const subs0 = window.__subscribes,
+        ev0 = window.__eventsHeadCalls ?? 0;
+  const row = [...document.querySelectorAll(".sess")]
+    .find((r) => r.textContent?.includes("HistLoss"));
+  row?.click();
+  return { subs0, ev0 };
+});
+await sleep(2500);
+const t17s = await st();
+const t17c = await p.evaluate(() => ({
+  subs: window.__subscribes, ev: window.__eventsHeadCalls ?? 0 }));
+check("t17 : skipped seul → repli pages events (events RPC appelé)",
+  t17c.ev > t17.ev0 && t17c.subs === t17.subs0 + 1,
+  JSON.stringify({ t17, t17c }));
+check("t17 : fenêtre rendue via pages (events visibles)",
+  t17s.n >= 50, JSON.stringify(t17s));
 
 console.log("\nremoved:", JSON.stringify(await removed()));
 console.log(`${pass} PASS, ${fail} FAIL`);

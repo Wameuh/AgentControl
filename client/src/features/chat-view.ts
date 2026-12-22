@@ -977,9 +977,15 @@ export class ChatView {
     // events, le même chemin que before_seq/scroll-up.
     if (initialReplay && !stale()) {
       const r = subRes as Record<string, unknown> | null;
+      // `skipped` seul ne prouve PAS la capacité : il existait avant la
+      // borne octet du replay (#346) — un démon pré-#346 ne borne qu'en
+      // events et renverrait ~INITIAL_PAGE events non bornés en octets
+      // (plusieurs Mo de pushes, la saturation #269 que ce chemin évite).
+      // La preuve = un champ introduit avec la borne octet : replay_events
+      // / replay_bytes (#346) ou replay_after (#554, postérieur).
       const capable = !!r && (r.replay_capable === true ||
         (r.replay_capable !== false &&
-          (r.skipped != null || r.replay_events != null ||
+          (r.replay_events != null || r.replay_bytes != null ||
             r.replay_after != null)));
       if (capable) {
         const skipped = Number(r?.skipped ?? 0);
