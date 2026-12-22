@@ -2707,11 +2707,13 @@ impl Client {
     /// Souscrit sur la connexion principale — le démon n'a qu'un sub par
     /// connexion, un nouvel appel remplace l'ancien (un seul flux live,
     /// celui de la session ouverte). Plus de tunnel/process ssh dédié.
+    /// Renvoie aussi la réponse `subscribe` (replay_events/replay_bytes
+    /// annoncés — télémétrie client #554).
     pub async fn subscribe(
         &self,
         session: &str,
         after_seq: u64,
-    ) -> Result<broadcast::Receiver<Value>> {
+    ) -> Result<(broadcast::Receiver<Value>, Value)> {
         let rx = self.pushes.subscribe();
         let resp = self
             .call(ReqKind::Subscribe {
@@ -2742,7 +2744,7 @@ impl Client {
                 ),
             );
         }
-        Ok(rx)
+        Ok((rx, resp))
     }
 }
 

@@ -442,11 +442,11 @@ pub(crate) async fn subscribe(
     session: String,
     after_seq: u64,
     conn: Option<String>,
-) -> Result<(), String> {
+) -> Result<Value, String> {
     let conn = conn.clone();
     let c = get_conn(&state, conn.as_deref()).await?;
     client_core::log(Level::Debug, format!("subscribe session={session} after_seq={after_seq} conn={conn:?}"));
-    let rx = c.subscribe(&session, after_seq).await.map_err(|e| {
+    let (rx, resp) = c.subscribe(&session, after_seq).await.map_err(|e| {
         client_core::log(Level::Error, format!("subscribe {session}: {e:#}"));
         format!("{e:#}")
     })?;
@@ -482,7 +482,7 @@ pub(crate) async fn subscribe(
                         "subscribe {sid_log}: {n} pushes perdus — resync"
                     ));
                     match c2.subscribe(&sid_log, last_seq).await {
-                        Ok(r) => rx = r,
+                        Ok((r, _)) => rx = r,
                         Err(e) => {
                             client_core::log(Level::Error, format!(
                                 "subscribe {sid_log}: resync impossible: {e:#}"
@@ -560,7 +560,15 @@ pub(crate) async fn subscribe(
         h.abort();
     }
     map.insert(format!("{}:{}", conn.unwrap_or_default(), session), task);
-    Ok(())
+    // Compteurs de rattrapage annoncés par le démon — la télémétrie
+    // client (#554) les corrèle aux events réellement reçus, comme le
+    // fait wsclient en mode web (même contrat de réponse).
+    Ok(serde_json::json!({
+        "replay_events": resp.get("replay_events").and_then(Value::as_u64).unwrap_or(0),
+        "replay_bytes": resp.get("replay_bytes").and_then(Value::as_u64).unwrap_or(0),
+        "skipped": resp.get("skipped").and_then(Value::as_u64).unwrap_or(0),
+        "last_seq": resp.get("last_seq").and_then(Value::as_u64).unwrap_or(0),
+    }))
 }
 
 // `ensure_daemon` vit dans commands/ensure_daemon.rs — l'artefact est

@@ -38,7 +38,13 @@ import { notifications } from "./notifications";
 import { catalogFor, ensureCatalog } from "./modelcatalog";
 import { dotCls, errorAutoRetry, sessionDisplayTitle, sessionNeedsAction, sessionStateLabel } from "./status";
 import type { EventRenderer, SysRun } from "./event-renderers";
-import { probeDomFlush, telemetryActive } from "./telemetry";
+import {
+  probeDomFlush,
+  probeOpen,
+  probeCache,
+  telemetryActive,
+} from "./telemetry";
+import { wireBytes } from "../core/probe";
 import { TailCache } from "./tail-cache";
 import { SessionPrefetch } from "./session-prefetch";
 
@@ -184,6 +190,16 @@ export class ChatView {
    *  avec fil + marqueur — l'en-tête NE doit PAS se masquer comme sur
    *  l'accueil vide (revue PR #561). Soldé par clearConv. */
   private goneFrozen = false;
+  /** Télémétrie #554 — fenêtre du replay `subscribe` : plafond =
+   *  last_seq annoncé par la réponse, plancher = afterSeq ; les events
+   *  live reçus dans (floor, ceil] sont le rattrapage — comptés en
+   *  nombre et en octets estimés pour la ligne d'ouverture. */
+  private replayCeil = 0;
+  private replayFloor = 0;
+  private replayAnn = 0;
+  private replayRxN = 0;
+  private replayRxBytes = 0;
+  private replayDoneSent = false;
 
   private deps = {
     /** Marque la ligne de session active dans la sidebar. */
@@ -681,6 +697,10 @@ export class ChatView {
 
   private async openInner(id: string, force: boolean, conn: string, seq: number) {
     const stale = () => seq !== this.openSeq; // un open plus récent a pris le relais
+    // Télémétrie #554 : début de la timeline d'ouverture — la ligne
+    // « telemetry open » est soldée à la fin du subscribe/replay.
+    probeOpen("start", { sid: id });
+    this.replayAnn = 0; // fenêtre de comptage du replay précédent soldée
     const prevId = app.current?.id;
     // La meta démon ne porte pas sa conn (notion client) — la reprendre de
     // la liste (stampée par le merge) pour router session_info sur le bon
@@ -722,6 +742,7 @@ export class ChatView {
     // Cache frais → conversation réaffichée d'emblée ; sinon zone vidée +
     // grande gemme le temps du rechargement.
     const cached = this.cachedConv(id, connHint || "default");
+    probeCache("conv", !!cached);
     if (cached) {
       this.restoreConv(cached);
     } else {
@@ -746,6 +767,18 @@ export class ChatView {
       return;
     }
     app.alive = info.alive;
+    // Télémétrie #554 : phase info soldée (la réponse fusionne déjà
+    // les catalogues côté bridge/web) + verdict du cache catalogues
+    // quand le démon le sert (`catalogs_cache` posé par la fusion).
+    const catCache = (info as { catalogs_cache?: unknown }).catalogs_cache;
+    probeOpen("info", {
+      ...(telemetryActive() ? { rx: wireBytes(info) } : {}),
+      ...(catCache === "hit" || catCache === "miss"
+        ? { note: `cat=${catCache}` }
+        : {}),
+    });
+    if (catCache === "hit" || catCache === "miss")
+      probeCache("catalogs", catCache === "hit");
     // Le fragment restauré du cache peut porter des tool-active posés
     // quand la session était vivante — resynchroniser sur l'état réel.
     this.renderer.syncToolActivity();
@@ -843,6 +876,10 @@ export class ChatView {
         const firstSeq = tail.evs[0]?.seq ?? 0;
         for (const ev of tail.evs) this.appendEvent(ev, false);
         afterSeq = tailLastSeq;
+        probeCache("tail", true);
+        probeOpen("tail", telemetryActive()
+          ? { n: tail.evs.length, rx: wireBytes(tail.evs) }
+          : {});
         this.showConvLoading(false);
         if (fillOlder && firstSeq) {
           this.showHistLoading(true);
@@ -860,6 +897,18 @@ export class ChatView {
           bgErr("events", e, connHint);
         }
         if (stale()) return;
+        // Télémétrie #554 : volume de la fenêtre d'historique — events
+        // et octets estimés sur TOUTES les pages du remplissage.
+        probeCache("tail", false);
+        if (telemetryActive()) {
+          let n = 0;
+          let rx = 0;
+          for (const c of chunks) {
+            n += c.length;
+            rx += wireBytes(c);
+          }
+          probeOpen("pages", { n, rx });
+        }
         this.showConvLoading(false);
         // chunks[0] = suffixe le plus proche de la fin (rendu en queue) ;
         // les suivants, plus anciens, sont prependés au-dessus dans
@@ -882,16 +931,48 @@ export class ChatView {
       }
     }
 
+    // Télémétrie #554 : le contenu initial est posé (cache restauré,
+    // queue tail ou pages events) — phase « render » soldée.
+    probeOpen("render");
+
     // Subscribe live à partir du dernier event connu
     if (stale()) return;
     const subConn = app.current?.conn ?? connHint;
-    await connOp(subConn, () =>
-      invoke("subscribe", { session: id, afterSeq, conn: subConn }),
+    const subRes = await connOp(subConn, () =>
+      invoke<Record<string, unknown>>("subscribe", {
+        session: id,
+        afterSeq,
+        conn: subConn,
+      }),
     ).catch((e) => {
       // Transitoire → silence (reopenIfConn rejoue l'open au retour) ;
       // flux live mort (ex. restart démon) → erreur visible.
       bgErr("subscribe", e, subConn);
+      return null;
     });
+    // Télémétrie #554 : volume de replay annoncé (events + octets du
+    // journal) et fenêtre de comptage du rattrapage — les events live
+    // dans (afterSeq, last_seq] sont le replay (appendEvent les
+    // compte) ; l'ouverture n'est soldée qu'au drain (« replay_done »)
+    // ou tout de suite s'il n'y a rien à rattraper.
+    const annEv = Number(subRes?.replay_events ?? 0);
+    const annBytes = Number(subRes?.replay_bytes ?? 0);
+    if (annEv > 0 || annBytes > 0)
+      probeOpen("replay", { replayEv: annEv, replayBytes: annBytes });
+    if (telemetryActive() && annEv > 0) {
+      this.replayCeil = Number(subRes?.last_seq ?? info.last_seq);
+      this.replayFloor = afterSeq;
+      this.replayAnn = annEv;
+      this.replayRxN = 0;
+      this.replayRxBytes = 0;
+      this.replayDoneSent = false;
+    } else {
+      this.replayAnn = 0;
+    }
+    probeOpen("subscribe", telemetryActive() && subRes
+      ? { rx: wireBytes(subRes) }
+      : {});
+    if (this.replayAnn <= 0) probeOpen("done");
     // Journal réinitialisé (native changé) → les résultats de recherche
     // indexent l'ancien journal (seqs reparties à 1) → fermer la recherche.
     if (journalReset) this.deps.onSessionChanged();
@@ -1854,6 +1935,20 @@ export class ChatView {
   }
 
   appendEvent(ev: AcEvent, live: boolean) {
+    // Télémétrie #554 : events du rattrapage `subscribe` — seq dans
+    // (afterSeq, last_seq annoncé] et poussés en live. Comptés ICI à la
+    // réception (une fois par push, avant tampons liveQueue/pendingLive
+    // et dedup) : le volume reçu est la métrique, pas le rendu.
+    if (live && this.replayAnn > 0 && telemetryActive() &&
+        typeof ev.seq === "number" && ev.seq > this.replayFloor &&
+        ev.seq <= this.replayCeil) {
+      this.replayRxN++;
+      this.replayRxBytes += wireBytes(ev);
+      if (!this.replayDoneSent && this.replayRxN >= this.replayAnn) {
+        this.replayDoneSent = true;
+        probeOpen("replay_done", { n: this.replayRxN, rx: this.replayRxBytes });
+      }
+    }
     // Live en vue directe : mise en file pour un rendu groupé à la
     // prochaine frame — la frappe clavier passe avant le paint, un
     // stream ne doit pas la retarder. Les autres chemins (replay,

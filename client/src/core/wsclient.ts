@@ -407,7 +407,14 @@ class WsClient {
       let catObj: Record<string, unknown> | undefined;
       if (cat?.unchanged === true) {
         catObj = cached?.cat;
+        // #554 : hit seulement si le catalogue mémorisé est réellement
+        // réutilisé — `unchanged` sans entrée cache ne transfère rien
+        // non plus mais ne vient de nulle part : compté miss.
+        perfProbes.cache?.("catalogs", !!cached);
+        v.catalogs_cache = cached ? "hit" : "miss";
       } else if (cat && typeof cat === "object") {
+        perfProbes.cache?.("catalogs", false);
+        v.catalogs_cache = "miss";
         if (typeof cat.version === "string") {
           this.catalogsCache.set(session, {
             version: cat.version,
@@ -623,6 +630,9 @@ class WsClient {
       // Event de session : puise dans le replay annoncé (#548) —
       // saturant, les events live éteignent le compteur tôt.
       if (v.push === "event") this.replayRx++;
+      // #554 : octets réels de la frame (push web — les pushes Tauri
+      // passent par bridge.listen avec une taille estimée).
+      perfProbes.push?.(data.length);
       // Push démon → nom d'event Tauri équivalent (le payload conserve
       // la forme brute : {session, event} / {term, data} / {term, code}
       // / {session, path}).
