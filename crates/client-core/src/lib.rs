@@ -1800,7 +1800,7 @@ async fn dispatch_rx_line(c: &Client, line: &[u8]) {
             // jamais prolongée au-delà du volume annoncé).
             if v.get("push").and_then(Value::as_str) == Some("event") {
                 c.replay_pending_events
-                    .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |p| p.checked_sub(1))
+                    .try_update(Ordering::Relaxed, Ordering::Relaxed, |p| p.checked_sub(1))
                     .ok();
             }
             let _ = c.pushes.send(v);
