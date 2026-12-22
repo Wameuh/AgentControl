@@ -200,6 +200,13 @@ export class ChatView {
   private replayRxN = 0;
   private replayRxBytes = 0;
   private replayDoneSent = false;
+  /** Fenêtre armée : la réponse subscribe est arrivée — les events
+   *  live suivants sont comptés directement à appendEvent. */
+  private replayArmed = false;
+  /** Events live reçus pendant l'open AVANT l'armement — course Tauri :
+   *  la pompe subscribe émet le replay avant que la réponse invoke ne
+   *  resolve. Réconciliés une fois à l'arm (seq ∈ (afterSeq, ceil]). */
+  private openPendingRx: AcEvent[] = [];
 
   private deps = {
     /** Marque la ligne de session active dans la sidebar. */
@@ -700,7 +707,12 @@ export class ChatView {
     // Télémétrie #554 : début de la timeline d'ouverture — la ligne
     // « telemetry open » est soldée à la fin du subscribe/replay.
     probeOpen("start", { sid: id });
-    this.replayAnn = 0; // fenêtre de comptage du replay précédent soldée
+    // Fenêtre de comptage du replay réinitialisée à chaque open — une
+    // continuation périmée ne doit ni sonder ni compter pour la
+    // timeline de la suivante (openRec et ces champs sont partagés).
+    this.replayAnn = 0;
+    this.replayArmed = false;
+    this.openPendingRx = [];
     const prevId = app.current?.id;
     // La meta démon ne porte pas sa conn (notion client) — la reprendre de
     // la liste (stampée par le merge) pour router session_info sur le bon
@@ -957,22 +969,45 @@ export class ChatView {
     // ou tout de suite s'il n'y a rien à rattraper.
     const annEv = Number(subRes?.replay_events ?? 0);
     const annBytes = Number(subRes?.replay_bytes ?? 0);
-    if (annEv > 0 || annBytes > 0)
+    // Un open plus récent a pris le relais pendant l'await : openRec,
+    // replay* et openPendingRx sont des singletons partagés — les
+    // phases et compteurs de CETTE ouverture n'ont plus le droit de
+    // parler (elles solderaient la timeline de la suivante).
+    const liveOpen = !stale();
+    if (liveOpen && (annEv > 0 || annBytes > 0))
       probeOpen("replay", { replayEv: annEv, replayBytes: annBytes });
-    if (telemetryActive() && annEv > 0) {
-      this.replayCeil = Number(subRes?.last_seq ?? info.last_seq);
-      this.replayFloor = afterSeq;
-      this.replayAnn = annEv;
-      this.replayRxN = 0;
-      this.replayRxBytes = 0;
-      this.replayDoneSent = false;
-    } else {
-      this.replayAnn = 0;
+    if (liveOpen) {
+      this.replayArmed = true;
+      if (telemetryActive() && annEv > 0) {
+        this.replayCeil = Number(subRes?.last_seq ?? info.last_seq);
+        this.replayFloor = afterSeq;
+        this.replayAnn = annEv;
+        this.replayRxN = 0;
+        this.replayRxBytes = 0;
+        this.replayDoneSent = false;
+        // Réconcilie les events de replay reçus pendant l'open avant
+        // l'arm (course Tauri : la pompe émet avant la réponse invoke)
+        // — une fois seulement, ils ne repassent plus par appendEvent.
+        for (const ev of this.openPendingRx) {
+          if (ev.seq > afterSeq && ev.seq <= this.replayCeil) {
+            this.replayRxN++;
+            this.replayRxBytes += wireBytes(ev);
+          }
+        }
+        this.openPendingRx = [];
+        if (this.replayRxN >= this.replayAnn) {
+          this.replayDoneSent = true;
+          probeOpen("replay_done", { n: this.replayRxN, rx: this.replayRxBytes });
+        }
+      } else {
+        this.replayAnn = 0;
+        this.openPendingRx = [];
+      }
+      probeOpen("subscribe", telemetryActive() && subRes
+        ? { rx: wireBytes(subRes) }
+        : {});
+      if (this.replayAnn <= 0) probeOpen("done");
     }
-    probeOpen("subscribe", telemetryActive() && subRes
-      ? { rx: wireBytes(subRes) }
-      : {});
-    if (this.replayAnn <= 0) probeOpen("done");
     // Journal réinitialisé (native changé) → les résultats de recherche
     // indexent l'ancien journal (seqs reparties à 1) → fermer la recherche.
     if (journalReset) this.deps.onSessionChanged();
@@ -1939,14 +1974,20 @@ export class ChatView {
     // (afterSeq, last_seq annoncé] et poussés en live. Comptés ICI à la
     // réception (une fois par push, avant tampons liveQueue/pendingLive
     // et dedup) : le volume reçu est la métrique, pas le rendu.
-    if (live && this.replayAnn > 0 && telemetryActive() &&
-        typeof ev.seq === "number" && ev.seq > this.replayFloor &&
-        ev.seq <= this.replayCeil) {
-      this.replayRxN++;
-      this.replayRxBytes += wireBytes(ev);
-      if (!this.replayDoneSent && this.replayRxN >= this.replayAnn) {
-        this.replayDoneSent = true;
-        probeOpen("replay_done", { n: this.replayRxN, rx: this.replayRxBytes });
+    if (live && telemetryActive() && typeof ev.seq === "number") {
+      if (this.replayAnn > 0 &&
+          ev.seq > this.replayFloor && ev.seq <= this.replayCeil) {
+        this.replayRxN++;
+        this.replayRxBytes += wireBytes(ev);
+        if (!this.replayDoneSent && this.replayRxN >= this.replayAnn) {
+          this.replayDoneSent = true;
+          probeOpen("replay_done", { n: this.replayRxN, rx: this.replayRxBytes });
+        }
+      } else if (this.opening && !this.replayArmed) {
+        // Réponse subscribe encore en vol : l'event ne peut pas être
+        // classé — conservé pour réconciliation à l'arm (refs seulement,
+        // wireBytes payé à l'arm pour les events du seul intervalle).
+        this.openPendingRx.push(ev);
       }
     }
     // Live en vue directe : mise en file pour un rendu groupé à la
