@@ -210,6 +210,13 @@ export class ChatView {
    *  c'est un vrai refill — la course read_tail est couverte sans
    *  attendre replay_to. */
   private replayBudget = 0;
+  /** La réponse subscribe a annoncé `replay_events` : le nombre exact
+   *  de pushes du backlog est connu → inBacklog fait foi pour distinguer
+   *  backlog et live postérieur dans la fenêtre (démon sans replay_to).
+   *  Faux sur démons pré-#346 (aucun champ de mesure) : la fenêtre seq
+   *  seule ne peut rien prouver → classification legacy conservative
+   *  (replayEv = fenêtre, history_replayed = refill). */
+  private replayCounted = false;
   private replayFirstNoted = false;
   /** Ouverture à froid soldée par le replay subscribe jusqu'à la tête
    *  du journal (after=0, skipped=0) : le marqueur « début » est posé
@@ -298,6 +305,13 @@ export class ChatView {
     /** Bouton « Ré-authentifier » — capability `auth_agents` du
      *  démon (RPC auth_agent_* — auth guidée, item #402). */
     authCapable: (_conn: string) => false,
+    /** Fenêtre initiale par replay `subscribe` — capability
+     *  `subscribe_replay` du démon (daemon_status) : son replay est
+     *  borné en octets ET annonce ses champs de mesure. Sans elle, un
+     *  subscribe(after_seq=fenêtre) sur un démon plus vieux recevrait
+     *  un replay non borné avant même que la réponse ne puisse
+     *  constater l'incapacité → la fenêtre reste sur les pages events. */
+    replayCapable: (_conn: string) => false,
     /** agent_text live réellement rendu en queue (ni trou comblé ni
      *  replay) → candidat à la lecture auto TTS (#138). */
     onAgentText: (_ev: AcEvent) => {},
@@ -748,6 +762,7 @@ export class ChatView {
     this.replayFloor = 0;
     this.replayExact = false;
     this.replayBudget = 0;
+    this.replayCounted = false;
     this.replayFirstNoted = false;
     this.replayHeadPending = false;
     this.openPendingRx = [];
@@ -958,7 +973,7 @@ export class ChatView {
         this.hasMoreHistory = true;
         probeCache("tail", false);
         probeOpen("pages", { n: 0, rx: 0, note: "mode=events-refetch" });
-      } else {
+      } else if (this.deps.replayCapable(wantConn)) {
         // Fenêtre initiale = les INITIAL_PAGE derniers seqs : le replay
         // subscribe les borne déjà en events ET en octets (512 Kio), donc
         // une seule réponse streaming remplace la cascade events/before_seq.
@@ -970,6 +985,24 @@ export class ChatView {
         this.hasMoreHistory = afterSeq > 0;
         probeCache("tail", false);
         probeOpen("pages", { n: 0, rx: 0, note: "mode=replay" });
+      } else {
+        // Démon sans capability subscribe_replay : la fenêtre reste sur
+        // les pages events, AVANT le subscribe — un subscribe
+        // (after_seq=INITIAL_PAGE) y recevrait un replay non borné en
+        // octets avant même que la réponse ne puisse constater
+        // l'incapacité (#619 revue). Le subscribe ne rejoue que le
+        // trou postérieur aux pages, comme avant #555.
+        const win = await this.loadInitialWindow(id, connHint, seq);
+        if (stale()) return;
+        afterSeq = win != null && win.headSeq > 0
+          ? win.headSeq
+          : Math.max(0, info.last_seq - REPLAY_WINDOW);
+        if (win?.histHead) {
+          this.hasMoreHistory = false;
+          this.showHistEnd();
+        }
+        probeCache("tail", false);
+        probeOpen("pages", { n: 0, rx: 0, note: "mode=pages" });
       }
     }
 
@@ -1075,6 +1108,7 @@ export class ChatView {
         this.replayFloor = floor;
         this.replayExact = subRes.replay_to != null;
         this.replayBudget = Number(subRes.replay_events ?? 0);
+        this.replayCounted = subRes.replay_events != null;
         this.replayFirstNoted = false;
       }
       if (telemetryActive() && annEv > 0) {
@@ -1130,6 +1164,7 @@ export class ChatView {
     this.replayFloor = 0;
     this.replayExact = false;
     this.replayBudget = 0;
+    this.replayCounted = false;
     this.replayHeadPending = false;
     this.scrollBottom();
     this.deps.onSessionChanged(); // les résultats pointent vers l'ancien journal
@@ -2330,8 +2365,15 @@ export class ChatView {
     if (ev.seq > this.maxRendered) this.maxRendered = ev.seq;
     // Event du rattrapage subscribe (fenêtre afterSeq→last_seq annoncé) :
     // jamais de lecture auto TTS dessus — ce n'est pas du flux live.
+    // La fenêtre seq seule ne suffit pas sans replay_to : un event
+    // journalisé pendant read_tail a un seq ≤ last_seq sans être dans
+    // le backlog — il doit rester live (status/méta/TTS). Même preuve
+    // que history_replayed : fenêtre exacte (replay_to) ou comptage
+    // replay_events ; démon pré-#346 sans aucune mesure → fenêtré
+    // legacy (comportement d'avant, rien à prouver).
     const replayEv = live && this.replayCeil > 0 &&
-      ev.seq > this.replayFloor && ev.seq <= this.replayCeil;
+      ev.seq > this.replayFloor && ev.seq <= this.replayCeil &&
+      (!this.replayCounted || this.replayExact || inBacklog);
     // La fenêtre de replay est soldée ICI, avant les early returns de
     // rendu (dedup texte « skip » plus bas) : un event au seq plafond
     // qui n'est pas rendu ne doit pas laisser le drain raté — sinon
@@ -2885,13 +2927,16 @@ export class ChatView {
     return { chunks, head };
   }
 
-  /** Repli « démon sans replay subscribe » (#555) : la fenêtre initiale
-   *  n'a pas été confiée au flux live (capacité absente de la réponse) —
-   *  on la charge par pages events/before_seq, comme avant. Appelée
-   *  APRÈS le subscribe : les events live reçus pendant l'open restent
-   *  tamponnés (opening) et ne seront flushés qu'une fois les pages posées,
-   *  donc l'ordre et la dedup par seq tiennent. */
-  private async loadInitialWindow(id: string, conn: string, seq: number) {
+  /** Charge la fenêtre initiale par pages `events` : chemin des vieux
+   *  démons (pas de capability subscribe_replay → appelé AVANT le
+   *  subscribe) et des refetch géants (appelée APRÈS — les events live
+   *  reçus pendant l'open restent tamponnés et l'ordre/dedup tiennent).
+   *  Retourne le seq de tête rendu et `histHead` — l'appelant
+   *  pages-avant-subscribe s'en sert pour placer afterSeq ; null si
+   *  l'open a été supplanté. */
+  private async loadInitialWindow(
+    id: string, conn: string, seq: number,
+  ): Promise<{ headSeq: number; histHead: boolean } | null> {
     this.hasMoreHistory = true;
     let chunks: AcEvent[][] = [];
     let histHead = false;
@@ -2902,7 +2947,7 @@ export class ChatView {
       // encore rattraper par events/before_seq.
       bgErr("events", e, conn);
     }
-    if (seq !== this.openSeq || app.current?.id !== id) return;
+    if (seq !== this.openSeq || app.current?.id !== id) return null;
     // Télémétrie #554 : volume de la fenêtre d'historique — events et
     // octets estimés sur TOUTES les pages du remplissage.
     probeCache("tail", false);
@@ -2929,6 +2974,10 @@ export class ChatView {
       this.showHistEnd();
     }
     this.scrollBottom();
+    return {
+      headSeq: head.length ? head[head.length - 1].seq ?? 0 : 0,
+      histHead,
+    };
   }
 
   /** Complète la fenêtre d'historique derrière une queue préfetchée :

@@ -576,8 +576,14 @@ pub(crate) async fn subscribe(
         "replay_capable": resp.get("replay_events").is_some() ||
             resp.get("replay_bytes").is_some() ||
             resp.get("replay_after").is_some(),
-        "replay_events": resp.get("replay_events").and_then(Value::as_u64).unwrap_or(0),
-        "replay_bytes": resp.get("replay_bytes").and_then(Value::as_u64).unwrap_or(0),
+        // Null quand le démon ne les annonce pas (pré-#346) : le client
+        // distingue « 0 event de backlog » de « pas de mesure » — sans
+        // replay_events il ne peut pas prouver qu'un push live est du
+        // backlog et garde la classification conservative.
+        "replay_events": resp.get("replay_events").and_then(Value::as_u64)
+            .map(Value::from).unwrap_or(Value::Null),
+        "replay_bytes": resp.get("replay_bytes").and_then(Value::as_u64)
+            .map(Value::from).unwrap_or(Value::Null),
         "skipped": resp.get("skipped").and_then(Value::as_u64).unwrap_or(0),
         "last_seq": resp.get("last_seq").and_then(Value::as_u64).unwrap_or(0),
         // Null quand le démon est trop vieux pour le servir — le

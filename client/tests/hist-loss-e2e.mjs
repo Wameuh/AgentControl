@@ -73,7 +73,8 @@ const MOCK = `(function () {
         else if (args.after_seq) pool = J.filter((e) => e.seq > args.after_seq);
         return { events: pool.slice(-lim), last_seq: window.__lastSeq };
       }
-      case "daemon_status": return { version: "9.9.9", sessions: 2 };
+      case "daemon_status": return { version: "9.9.9", sessions: 2,
+        subscribe_replay: !window.__legacySub };
       case "pr_list": return [];
       default: return null;
     }
@@ -104,7 +105,13 @@ const MOCK = `(function () {
       if (cmd === "plugin:event|unlisten") return p.then(() => null);
       if (cmd.startsWith("plugin:")) return p.then(() => null);
       switch (cmd) {
-        case "connect": return p.then(() => ({ version: "9.9.9", sessions: 2, servers: 1 }));
+        case "connect": return p.then(() => ({ version: "9.9.9", sessions: 2,
+          servers: 1,
+          // Capability daemon_status.subscribe_replay (#619) : le
+          // démon borne son replay et annonce ses mesures — sauf en
+          // mode legacy (?legacysub=1), où le client doit rester sur
+          // les pages events.
+          subscribe_replay: !window.__legacySub }));
         case "call": return p.then(() => rpc(args.method, args.params ?? {}));
         case "subscribe": {
           window.__subscribes++;
@@ -225,7 +232,7 @@ await p.waitForSelector("#btn-connect", { timeout: 15000 });
 await p.evaluate(() => window.__arm());
 await p.evaluate(() => document.querySelector("#btn-connect")?.click());
 await sleep(300);
-await p.type("#c-host", "local");
+await p.select("#c-kind", "local");
 await p.evaluate(() => document.querySelector("#c-go")?.click());
 await sleep(1200);
 // Cliquer la session « HistLoss » (s1) — la sidebar trie par titre,
@@ -531,7 +538,7 @@ await p.goto(BASE + "/?legacysub=1", { waitUntil: "networkidle0" });
 await p.waitForSelector("#btn-connect", { timeout: 15000 });
 await p.evaluate(() => document.querySelector("#btn-connect")?.click());
 await sleep(300);
-await p.type("#c-host", "local");
+await p.select("#c-kind", "local");
 await p.evaluate(() => document.querySelector("#c-go")?.click());
 await sleep(1200);
 await trig("t17-legacy-sub");
@@ -547,9 +554,19 @@ await sleep(2500);
 const t17s = await st();
 const t17c = await p.evaluate(() => ({
   subs: window.__subscribes, ev: window.__eventsHeadCalls ?? 0 }));
+// La décision se prend AVANT le subscribe : sans capability, la fenêtre
+// part en pages et le subscribe ne demande que le trou postérieur
+// (afterSeq = dernier seq rendu ≈ tête du journal) — jamais afterSeq=0
+// qui rejouerait tout le journal non borné en octets.
+const t17log = await p.evaluate(() => window.__subLog);
+const t17head = await p.evaluate(() =>
+  Math.max(...window.__J.map((e) => e.seq ?? 0)));
 check("t17 : skipped seul → repli pages events (events RPC appelé)",
   t17c.ev > t17.ev0 && t17c.subs === t17.subs0 + 1,
   JSON.stringify({ t17, t17c }));
+check("t17 : subscribe hole-only (afterSeq = tête, pas de replay fenêtré)",
+  t17log.length === 1 && t17log[0] === "s1@" + t17head,
+  JSON.stringify({ t17log, t17head }));
 check("t17 : fenêtre rendue via pages (events visibles)",
   t17s.n >= 50, JSON.stringify(t17s));
 
@@ -563,7 +580,7 @@ await p.goto(BASE + "/?omitreplayto=1", { waitUntil: "networkidle0" });
 await p.waitForSelector("#btn-connect", { timeout: 15000 });
 await p.evaluate(() => document.querySelector("#btn-connect")?.click());
 await sleep(300);
-await p.type("#c-host", "local");
+await p.select("#c-kind", "local");
 await p.evaluate(() => document.querySelector("#c-go")?.click());
 await sleep(1200);
 await trig("t18-no-replay-to");
@@ -609,7 +626,7 @@ await p.goto(BASE + "/", { waitUntil: "networkidle0" });
 await p.waitForSelector("#btn-connect", { timeout: 15000 });
 await p.evaluate(() => document.querySelector("#btn-connect")?.click());
 await sleep(300);
-await p.type("#c-host", "local");
+await p.select("#c-kind", "local");
 await p.evaluate(() => document.querySelector("#c-go")?.click());
 await sleep(1200);
 await p.evaluate(() => {

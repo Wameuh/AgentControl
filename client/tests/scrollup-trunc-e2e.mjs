@@ -46,7 +46,7 @@ const MOCK = `(function () {
         // more = il reste des events plus anciens que le plus vieux rendu.
         return { events: page, last_seq: J.length, more: pool.length > page.length };
       }
-      case "daemon_status": return { version: "0.6.0", sessions: 1 };
+      case "daemon_status": return { version: "0.6.0", sessions: 1, subscribe_replay: true };
       case "pr_list": return [];
       default: return null;
     }
@@ -70,7 +70,7 @@ const MOCK = `(function () {
       if (cmd === "plugin:event|unlisten") return p.then(() => null);
       if (cmd.startsWith("plugin:")) return p.then(() => null);
       switch (cmd) {
-        case "connect": return p.then(() => ({ version: "0.6.0", sessions: 1, servers: 1 }));
+        case "connect": return p.then(() => ({ version: "0.6.0", sessions: 1, servers: 1, subscribe_replay: true }));
         case "call": return p.then(() => rpc(args.method, args.params ?? {}));
         case "subscribe": {
           // Fenêtre initiale via replay subscribe (#555) : les derniers
@@ -130,7 +130,7 @@ const scrollTop = async () => { await p.evaluate(() => { document.getElementById
 await p.goto(BASE + "/", { waitUntil: "networkidle0" });
 await p.waitForSelector("#btn-connect", { timeout: 15000 });
 await click("#btn-connect"); await sleep(300);
-await p.type("#c-host", "local"); await click("#c-go"); await sleep(1200);
+await p.select("#c-kind", "local"); await click("#c-go"); await sleep(1200);
 await p.evaluate(() => document.querySelector(".sess")?.click());
 await sleep(2000);
 

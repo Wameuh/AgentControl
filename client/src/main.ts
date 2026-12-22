@@ -246,6 +246,7 @@ chat.bind(renderer, {
   stepsActive: () => steps.active(),
   capsCapable: (c) => conns.rpcCapable(c, "refresh_agent_caps", "agent_caps"),
   authCapable: (c) => conns.rpcCapable(c, "auth_agent_status", "auth_agents"),
+  replayCapable: (c) => conns.cap(c)?.subscribe_replay === true,
   pinsMark: (el) => pins.markNode(el),
   afterHeader: () => { renderSessionBar(); syncChatHead(); updateQuotaBadge(); },
 });

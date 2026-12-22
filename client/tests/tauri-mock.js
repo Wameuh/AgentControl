@@ -156,7 +156,7 @@
     version: "0.10.0", sessions: SESSIONS.length,
     agents: ["devin", "mock"],
     self_update: true, first_post: true, terminal: true, files: true,
-    components: true, orchestrator: true, pinned: true, queue_steer: true,
+    components: true, orchestrator: true, pinned: true, queue_steer: true, subscribe_replay: true,
     // NB : pas de flag usage_stats ici — usage-stats-smoke.mjs teste
     // le chemin « démon trop vieux » sur ce mock ; la galerie ajoute
     // la capacité via CAPS_PATCH (ui-gallery.mjs) et la RPC
