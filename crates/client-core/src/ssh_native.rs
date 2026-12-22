@@ -182,6 +182,17 @@ pub struct Opts {
     /// post-mortem du transport. Interne à open_direct_tcpip.
     #[doc(hidden)]
     pub disc: Option<Arc<std::sync::Mutex<Option<String>>>>,
+    /// Slot de test : reçoit le `Debug` des compressions négociées au
+    /// kex (`client_compression`/`server_compression`) — permet
+    /// d'affirmer que la politique de compression est bien honorée.
+    #[doc(hidden)]
+    pub negotiated_compression: Option<Arc<std::sync::Mutex<String>>>,
+    /// Opt-in compression SSH — OFF par défaut : le dictionnaire LZ77
+    /// partagé entre canaux de la session ouvre un oracle de
+    /// compression (CVE-2026-106582) et flate2 n'offre pas
+    /// l'équivalent Z_HUFFMAN_ONLY d'OpenSSH ≥10.6. Quand `true`,
+    /// l'ordre de préférence devient zlib@openssh.com > zlib > none.
+    pub compress: bool,
 }
 
 struct Handler {
@@ -198,6 +209,8 @@ struct Handler {
     /// Raison de déconnexion capturée par `disconnected` — lue au
     /// post-mortem par le guard pour classer la mort du transport.
     disc: Arc<std::sync::Mutex<Option<String>>>,
+    /// `Opts.negotiated_compression` recopié — rempli par `kex_done`.
+    negotiated_compression: Option<Arc<std::sync::Mutex<String>>>,
 }
 
 impl client::Handler for Handler {
@@ -304,6 +317,25 @@ impl client::Handler for Handler {
             DisconnectReason::Error(e) => Err(e),
         }
     }
+
+    /// kex terminé : mémorise les compressions négociées (slot de
+    /// test) — zlib/zlib@openssh.com attendus, `none` = repli serveur.
+    async fn kex_done(
+        &mut self,
+        _shared_secret: Option<&[u8]>,
+        names: &russh::Names,
+        _session: &mut client::Session,
+    ) -> Result<(), Self::Error> {
+        if let Some(slot) = &self.negotiated_compression {
+            if let Ok(mut s) = slot.lock() {
+                *s = format!(
+                    "client={:?} server={:?}",
+                    names.client_compression, names.server_compression
+                );
+            }
+        }
+        Ok(())
+    }
 }
 
 /// Garde la session SSH vivante ; la fermeture suit le drop du Handle.
@@ -347,10 +379,26 @@ async fn connect_auth(
     key: Option<&Path>,
     opts: &Opts,
 ) -> Result<client::Handle<Handler>> {
+    // Compression SSH : opt-in explicite (`Opts.compress`) — même
+    // choix que `-o Compression=yes` dans les args du tunnel binaire.
+    // Ordre calqué sur OpenSSH : `zlib@openssh.com` (différée post-auth)
+    // puis `zlib` (RFC 4253, immédiate), `none` en dernier comme repli
+    // quand le serveur ne propose rien d'autre. Sans cet ordre, russh
+    // classe `none` en première préférence et la négociation retombait
+    // toujours dessus.
+    let mut preferred = russh::Preferred::DEFAULT;
+    if opts.compress {
+        preferred.compression = std::borrow::Cow::Borrowed(&[
+            russh::compression::ZLIB_LEGACY,
+            russh::compression::ZLIB,
+            russh::compression::NONE,
+        ]);
+    }
     let cfg = client::Config {
         inactivity_timeout: None,
         keepalive_interval: Some(Duration::from_secs(30)),
         keepalive_max: 3,
+        preferred,
         ..Default::default()
     };
     let addrs = (host, port);
@@ -360,6 +408,7 @@ async fn connect_auth(
         seen_fp: seen_fp.clone(),
         accept_unknown: opts.accept_unknown_hostkey,
         disc: opts.disc.clone().unwrap_or_default(),
+        negotiated_compression: opts.negotiated_compression.clone(),
     };
     let mut h = match tokio::time::timeout(
         Duration::from_secs(15),
@@ -714,6 +763,7 @@ mod tests {
             seen_fp: Arc::new(std::sync::Mutex::new(None)),
             accept_unknown: accept,
             disc: Arc::new(std::sync::Mutex::new(None)),
+            negotiated_compression: None,
         };
         let mut h = mk(false);
         assert!(!h.check_server_key(&koc).await.unwrap());
@@ -750,5 +800,38 @@ mod tests {
         connect_auth("127.0.0.1", port, "u", Some("pw"), None, &opts)
             .await
             .expect("épinglage exact doit connecter");
+    }
+
+    /// Compression = opt-in : par défaut la négociation retombe sur
+    /// `none` (russh place none en tête de COMPRESSION_ORDER) ; avec
+    /// `Opts.compress` le client négocie une variante zlib dans les
+    /// deux sens. Le serveur russh in-process annonce les trois.
+    #[tokio::test]
+    async fn connect_compression_opt_in() {
+        let (port, _fp) = fake_server().await;
+        let dial = |compress: bool| async move {
+            let slot = Arc::new(std::sync::Mutex::new(String::new()));
+            let opts = Opts {
+                accept_unknown_hostkey: true,
+                negotiated_compression: Some(slot.clone()),
+                compress,
+                ..Default::default()
+            };
+            connect_auth("127.0.0.1", port, "u", Some("pw"), None, &opts)
+                .await
+                .expect("connexion doit réussir");
+            let seen = slot.lock().unwrap().clone();
+            seen
+        };
+        let off = dial(false).await;
+        assert!(
+            off.contains("None"),
+            "défaut sans compression attendu : {off}"
+        );
+        let on = dial(true).await;
+        assert!(
+            on.contains("Zlib"),
+            "compression négociée inattendue : {on}"
+        );
     }
 }

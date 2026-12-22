@@ -91,6 +91,7 @@ pub(crate) async fn connect(app: AppHandle, state: State<'_, AppState>, cfg: Con
             key,
             native,
             host_keys,
+            compress,
         } => {
             let native = native.unwrap_or(false) || cfg!(target_os = "android");
             if native {
@@ -108,12 +109,21 @@ pub(crate) async fn connect(app: AppHandle, state: State<'_, AppState>, cfg: Con
                     key_path: key.map(PathBuf::from),
                     expected_hk,
                     accept_unknown_hostkey: false,
+                    compress: compress.unwrap_or(false),
                 }
             } else {
+                let mut args = args.unwrap_or_default();
+                // Opt-in profil : `-o Compression=yes` en DERNIER arg —
+                // le premier `-o` obtenu gagne chez OpenSSH, donc un
+                // `-o Compression=no` déjà présent dans args prime.
+                if compress == Some(true) {
+                    args.push("-o".into());
+                    args.push("Compression=yes".into());
+                }
                 Transport::Ssh {
                     host,
                     remote_port: remote_port.unwrap_or(7331),
-                    args: args.unwrap_or_default(),
+                    args,
                 }
             }
         }

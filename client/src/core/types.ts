@@ -356,6 +356,10 @@ export type SavedConn = {
   /** Empreintes `SHA256:…` de host key épinglées — persistées par
    *  l'appairage B′ ; toute connexion native du profil les impose. */
   host_keys?: string[];
+  /** Opt-in compression SSH — OFF par défaut (oracle de compression
+   *  type CRIME sur le dictionnaire LZ77 partagé, CVE-2026-106582) :
+   *  les replays Événements NDJSON compressent ~10× sur lien lent. */
+  compress?: boolean;
   /** Accent propre à la connexion (multi-instances : une couleur par
    *  démon pour identifier l'instance d'un coup d'œil). Nom d'accent
    *  ("sage" | "gold" | …) — absent = accent global des réglages. */

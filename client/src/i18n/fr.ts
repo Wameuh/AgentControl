@@ -104,7 +104,7 @@ export const fr: Record<Key, string> = {
   type_label: "Type", local_sock: "Socket local (démon sur cette machine)",
   ssh_label: "SSH (serveur distant)", tcp_label: "TCP direct", host_label: "Hôte",
   host_ph: "user@serveur.local ou 127.0.0.1:7331", port_label: "Port démon distant",
-  ssh_args_label: "Arguments SSH", ssh_args_ph: "-i ~/.ssh/key -p 22", logs: "Journaux",
+  ssh_compress_label: "Compression SSH (opt-in)", ssh_args_label: "Arguments SSH", ssh_args_ph: "-i ~/.ssh/key -p 22", logs: "Journaux",
   tcp_token_label: "Jeton du démon", tcp_token_ph: "(daemon.token — vide pour les anciens démons)",
   tcp_loop_warn: "Adresse hors loopback — le TCP direct n'est pas chiffré et le démon distant ne l'accepte qu'avec allow_non_loopback_tcp = true. Préférez SSH.",
   log_level: "Niveau minimum",

@@ -106,7 +106,7 @@ export const de: Record<Key, string> = {
   type_label: "Typ", local_sock: "Lokaler Socket (Daemon auf diesem Rechner)",
   ssh_label: "SSH (entfernter Server)", tcp_label: "Direktes TCP", host_label: "Host",
   host_ph: "user@server.local oder 127.0.0.1:7331", port_label: "Port des entfernten Daemons",
-  ssh_args_label: "SSH-Argumente", ssh_args_ph: "-i ~/.ssh/key -p 22", logs: "Logs",
+  ssh_compress_label: "SSH-Kompression (opt-in)", ssh_args_label: "SSH-Argumente", ssh_args_ph: "-i ~/.ssh/key -p 22", logs: "Logs",
   tcp_token_label: "Daemon-Token", tcp_token_ph: "(daemon.token — leer für ältere Daemons)",
   tcp_loop_warn: "Keine Loopback-Adresse — direktes TCP ist unverschlüsselt und der entfernte Daemon akzeptiert es nur mit allow_non_loopback_tcp = true. SSH bevorzugen.",
   log_level: "Mindestlevel",

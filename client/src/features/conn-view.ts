@@ -568,6 +568,7 @@ export class ConnView {
     ($("c-user") as HTMLInputElement).value = c.user ?? "";
     ($("c-pass") as HTMLInputElement).value = c.password ?? "";
     ($("c-native") as HTMLInputElement).checked = c.native === true || isAndroid();
+    ($("c-compress") as HTMLInputElement).checked = c.compress === true;
     ($("c-accent") as HTMLSelectElement).value = c.color ?? "";
     this.syncSshFields();
   }
@@ -587,6 +588,7 @@ export class ConnView {
     ($("c-port") as HTMLInputElement).value = "7331";
     ($("c-sport") as HTMLInputElement).value = "22";
     ($("c-native") as HTMLInputElement).checked = isAndroid();
+    ($("c-compress") as HTMLInputElement).checked = false;
     ($("c-accent") as HTMLSelectElement).value = "";
     $("cv-pacc").hidden = true;
     this.syncSshFields();
@@ -622,6 +624,9 @@ export class ConnView {
       r.style.display = ssh && nat ? "" : "none";
     });
     ($("c-args-wrap") as HTMLElement).style.display = ssh && !nat ? "" : "none";
+    // Compression : opt-in pour les deux transports SSH (parité
+    // openssh `-o Compression=yes` / russh flag).
+    ($("c-compress-wrap") as HTMLElement).style.display = ssh ? "" : "none";
     ($("c-native-wrap") as HTMLElement).style.display = ssh && !isAndroid() ? "" : "none";
     ($("c-host") as HTMLInputElement).style.display = kind === "local" ? "none" : "";
     ($("c-port") as HTMLInputElement).style.display = ssh ? "" : "none";
@@ -947,6 +952,7 @@ export class ConnView {
             user: ($("c-user") as HTMLInputElement).value || undefined,
             password: ($("c-pass") as HTMLInputElement).value || undefined,
             native: ($("c-native") as HTMLInputElement).checked || isAndroid() || undefined,
+            compress: ($("c-compress") as HTMLInputElement).checked || undefined,
           }
         : kind === "tcp"
           ? {

@@ -25,6 +25,7 @@ fn connect_fail_stage1() {
         key_path: None,
         expected_hk: None,
         accept_unknown_hostkey: false,
+        compress: false,
     };
     let unix = Transport::Unix("/tmp/s.sock".into());
     let tcp = Transport::Tcp {
@@ -96,6 +97,7 @@ fn connect_fail_stage2() {
         key_path: None,
         expected_hk: None,
         accept_unknown_hostkey: false,
+        compress: false,
     };
     let unix = Transport::Unix("/tmp/s.sock".into());
 
@@ -694,6 +696,7 @@ fn connect_fail_preauth_silence() {
         key_path: None,
         expected_hk: None,
         accept_unknown_hostkey: false,
+        compress: false,
     };
     let tcp = Transport::Tcp {
         addr: "127.0.0.1:7331".into(),

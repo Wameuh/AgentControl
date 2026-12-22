@@ -63,6 +63,7 @@ async fn main() -> Result<()> {
                 expected_hk: None,
                 // Sonde non interactive — pas de dialogue TOFU.
                 accept_unknown_hostkey: true,
+                compress: false,
             }
         }
         "tcp" | "close" => Transport::Tcp {
