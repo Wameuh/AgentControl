@@ -92,6 +92,15 @@ class WsClient {
     string,
     { version: string; rows: Record<string, unknown>[] }
   >();
+  /** Cache versionné des `session_catalogs`, par session (#551,
+   *  miroir de `catalogs_cache` du bridge Tauri, state.rs) :
+   *  `if_version` → `unchanged` réutilise les catalogues mémorisés —
+   *  ~39 Ko évités à chaque réouverture sans changement ; purgé à
+   *  chaque mort de socket comme `prCache`. */
+  private catalogsCache = new Map<
+    string,
+    { version: string; cat: Record<string, unknown> }
+  >();
   private lastNet = { at: 0, rx: 0, tx: 0 };
   /** Dernier octet reçu — du trafic entrant récent prouve le transport
    *  vivant même quand une requête expire (démon lent ≠ lien mort). */
@@ -234,6 +243,7 @@ class WsClient {
       }
     }
     this.prCache.clear();
+    this.catalogsCache.clear();
     this.failAll(new Error(t("conn_offline")));
   }
 
@@ -270,6 +280,7 @@ class WsClient {
     if (ws !== this.ws) return;
     this.ws = null;
     this.prCache.clear();
+    this.catalogsCache.clear();
     this.failAll(new Error(t("conn_offline")));
     this.emit("conn-dead", { conn: WEB_CONN, why: "websocket closed" });
     void this.reverifyToken();
@@ -370,7 +381,11 @@ class WsClient {
   /** Fusionne `session_catalogs` dans `meta` d'une réponse
    *  `session_info` marquée `catalogs_split` (#421) — transparent
    *  pour les appelants (sélecteurs, slash-commands). Sans marqueur
-   *  (vieux démon) ou en échec : meta inchangée. */
+   *  (vieux démon) ou en échec : meta inchangée. Cache versionné
+   *  `catalogsCache` (#551) : `if_version` → `unchanged` réutilise
+   *  les catalogues mémorisés sans transfert ; purgé à chaque mort
+   *  de socket — un cache survivant au reconnect pourrait viser un
+   *  autre démon/session sous la même clé. */
   private async mergeSessionCatalogs(
     v: Record<string, unknown>,
     params: Record<string, unknown>,
@@ -378,16 +393,40 @@ class WsClient {
     if (v?.catalogs_split !== true) return v;
     const session = params.session;
     if (typeof session !== "string" || !session) return v;
+    const cached = this.catalogsCache.get(session);
     try {
       const cat = await this.callInner<Record<string, unknown>>(
-        "session_catalogs", { session });
+        "session_catalogs",
+        {
+          session,
+          ...(cached ? { if_version: cached.version } : {}),
+        });
+      // `unchanged` : réutiliser le catalogue mémorisé. Corps complet :
+      // mettre le cache à jour quand le démon sert une `version` (vieux
+      // démons : pas de version → pas de cache, corps simplement fusionné).
+      let catObj: Record<string, unknown> | undefined;
+      if (cat?.unchanged === true) {
+        catObj = cached?.cat;
+      } else if (cat && typeof cat === "object") {
+        if (typeof cat.version === "string") {
+          this.catalogsCache.set(session, {
+            version: cat.version,
+            cat,
+          });
+        } else {
+          // Vieux démon sans `version` : oublier l'entrée — inutile
+          // de renvoyer `if_version` à chaque ouverture.
+          this.catalogsCache.delete(session);
+        }
+        catObj = cat;
+      }
       const meta = v.meta as Record<string, unknown> | undefined;
-      if (meta && cat && typeof cat === "object") {
+      if (meta && catObj) {
         for (const k of [
           "available_commands", "config_options",
           "available_models", "advisor_models",
         ]) {
-          if (k in cat) meta[k] = cat[k];
+          if (k in catObj) meta[k] = catObj[k];
         }
       }
     } catch {

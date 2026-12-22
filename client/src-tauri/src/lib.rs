@@ -172,6 +172,7 @@ pub fn run() {
             list_page: Mutex::new(std::collections::HashMap::new()),
             pr_page: Mutex::new(std::collections::HashMap::new()),
             pr_cache: Mutex::new(std::collections::HashMap::new()),
+            catalogs_cache: Mutex::new(std::collections::HashMap::new()),
         })
         .invoke_handler(tauri::generate_handler![
             commands::connect::connect,

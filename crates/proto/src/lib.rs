@@ -1544,8 +1544,14 @@ pub enum ReqKind {
     /// de config, modèles, advisors) — endpoint dédié pour que la
     /// frame reste sous le cap (#421). Additif : les vieux démons
     /// répondent « unknown variant ».
+    /// `if_version` = `version` d'un fetch précédent → `{"unchanged":
+    /// true, "version"}` sans les catalogues quand le contenu n'a pas
+    /// bougé (#551) ; ignoré par les vieux démons (champ inconnu) qui
+    /// répondent toujours le corps complet.
     SessionCatalogs {
         session: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        if_version: Option<String>,
     },
     SetMode {
         session: String,
