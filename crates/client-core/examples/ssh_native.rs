@@ -33,6 +33,7 @@ async fn main() -> anyhow::Result<()> {
         expected_hk: None,
         // Outil de diagnostic non interactif — pas de dialogue TOFU.
         accept_unknown_hostkey: true,
+        compress: false,
     })
     .await?;
     let r = c.call(ReqKind::DaemonStatus).await?;
@@ -53,6 +54,7 @@ async fn main() -> anyhow::Result<()> {
         Some(&mut |l: &str| eprintln!("[stderr] {l}")),
         &ssh_native::Opts {
             accept_unknown_hostkey: true,
+            compress: false,
             ..Default::default()
         },
     )

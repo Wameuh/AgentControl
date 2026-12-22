@@ -690,7 +690,11 @@ pub enum Transport {
     /// il vient du profil de connexion (champ du formulaire), optionnel
     /// pour rester compatible avec les démons pré-auth.
     Tcp { addr: String, token: Option<String> },
-    /// Tunnel SSH : spawn `ssh -N -L <local>:127.0.0.1:<remote_port> -o Compression=yes <host>`
+    /// Tunnel SSH : spawn `ssh -N -L <local>:127.0.0.1:<remote_port> <host>`.
+    /// Compression : opt-in via `args` (`-o Compression=yes`) — off par
+    /// défaut, la compression de transport SSH expose un oracle type
+    /// CRIME sur dictionnaire LZ77 partagé (CVE-2026-106582 ; OpenSSH
+    /// ≥10.6 n'utilise plus que Z_HUFFMAN_ONLY).
     Ssh {
         host: String,
         remote_port: u16,
@@ -716,6 +720,11 @@ pub enum Transport {
         /// `expected_hk` est absent — réservé aux tests/outils, jamais
         /// posé par l'UI (TOFU avec confirmation + épinglage).
         accept_unknown_hostkey: bool,
+        /// Opt-in compression SSH (zlib@openssh.com/zlib) — OFF par
+        /// défaut : le dictionnaire LZ77 partagé entre canaux ouvre un
+        /// oracle de compression (CVE-2026-106582) et russh/flate2
+        /// n'offre pas l'équivalent Z_HUFFMAN_ONLY d'OpenSSH ≥10.6.
+        compress: bool,
     },
 }
 
@@ -893,7 +902,7 @@ async fn open_stream(t: &Transport) -> Result<(BoxedStream, BoxedWriter, Option<
             log(
                 Level::Debug,
                 format!(
-                    "ssh -N -L {spec} {host} args={args:?} compression=yes SSH_AUTH_SOCK={:?}",
+                    "ssh -N -L {spec} {host} args={args:?} SSH_AUTH_SOCK={:?}",
                     std::env::var("SSH_AUTH_SOCK").unwrap_or_else(|_| "<missing>".into())
                 ),
             );
@@ -928,14 +937,6 @@ async fn open_stream(t: &Transport) -> Result<(BoxedStream, BoxedWriter, Option<
                 // échouent ne doivent pas tuer notre tunnel (warning seul).
             ])
             .args(args)
-            // Compression SSH (zlib@openssh.com, différée post-auth) :
-            // les flux NDJSON compressent ~10× — réduit le temps de
-            // transfert et le head-of-line qui fait expirer les RPC
-            // (perf-analysis C3/C5). Injectée EN DERNIER `-o` : chez
-            // OpenSSH le premier `-o` obtenu gagne, donc un
-            // `-o Compression=no` dans `args` (ou `-oCompression=no`)
-            // reste prioritaire — `-C` aurait forcé yes sans recours.
-            .args(["-o", "Compression=yes"])
             .arg(host)
             .stderr(std::process::Stdio::piped())
             .kill_on_drop(true);
@@ -1031,10 +1032,12 @@ async fn open_stream(t: &Transport) -> Result<(BoxedStream, BoxedWriter, Option<
             key_path,
             expected_hk,
             accept_unknown_hostkey,
+            compress,
         } => {
             let opts = ssh_native::Opts {
                 expected_hk: expected_hk.clone().map(Arc::new),
                 accept_unknown_hostkey: *accept_unknown_hostkey,
+                compress: *compress,
                 ..Default::default()
             };
             let (h, ch) = ssh_native::open_direct_tcpip(

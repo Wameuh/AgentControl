@@ -187,6 +187,12 @@ pub struct Opts {
     /// d'affirmer que la politique de compression est bien honorée.
     #[doc(hidden)]
     pub negotiated_compression: Option<Arc<std::sync::Mutex<String>>>,
+    /// Opt-in compression SSH — OFF par défaut : le dictionnaire LZ77
+    /// partagé entre canaux de la session ouvre un oracle de
+    /// compression (CVE-2026-106582) et flate2 n'offre pas
+    /// l'équivalent Z_HUFFMAN_ONLY d'OpenSSH ≥10.6. Quand `true`,
+    /// l'ordre de préférence devient zlib@openssh.com > zlib > none.
+    pub compress: bool,
 }
 
 struct Handler {
@@ -373,20 +379,21 @@ async fn connect_auth(
     key: Option<&Path>,
     opts: &Opts,
 ) -> Result<client::Handle<Handler>> {
-    // Compression SSH : même politique que `-o Compression=yes` du
-    // tunnel binaire (Transport::Ssh) — les flux NDJSON compressent
-    // ~10×. Ordre calqué sur OpenSSH : `zlib@openssh.com` (différée
-    // post-auth) puis `zlib`
-    // (RFC 4253, immédiate), `none` en dernier comme repli quand le
-    // serveur ne propose rien d'autre. Sans cet ordre, russh classe
-    // `none` en première préférence et la négociation retombait
+    // Compression SSH : opt-in explicite (`Opts.compress`) — même
+    // choix que `-o Compression=yes` dans les args du tunnel binaire.
+    // Ordre calqué sur OpenSSH : `zlib@openssh.com` (différée post-auth)
+    // puis `zlib` (RFC 4253, immédiate), `none` en dernier comme repli
+    // quand le serveur ne propose rien d'autre. Sans cet ordre, russh
+    // classe `none` en première préférence et la négociation retombait
     // toujours dessus.
     let mut preferred = russh::Preferred::DEFAULT;
-    preferred.compression = std::borrow::Cow::Borrowed(&[
-        russh::compression::ZLIB_LEGACY,
-        russh::compression::ZLIB,
-        russh::compression::NONE,
-    ]);
+    if opts.compress {
+        preferred.compression = std::borrow::Cow::Borrowed(&[
+            russh::compression::ZLIB_LEGACY,
+            russh::compression::ZLIB,
+            russh::compression::NONE,
+        ]);
+    }
     let cfg = client::Config {
         inactivity_timeout: None,
         keepalive_interval: Some(Duration::from_secs(30)),
@@ -795,25 +802,36 @@ mod tests {
             .expect("épinglage exact doit connecter");
     }
 
-    /// La politique de compression est honorée : le serveur russh
-    /// annonce zlib@openssh.com/zlib/none, le client doit négocier une
-    /// variante zlib (pas `none`) dans les deux sens.
+    /// Compression = opt-in : par défaut la négociation retombe sur
+    /// `none` (russh place none en tête de COMPRESSION_ORDER) ; avec
+    /// `Opts.compress` le client négocie une variante zlib dans les
+    /// deux sens. Le serveur russh in-process annonce les trois.
     #[tokio::test]
-    async fn connect_negotiates_compression() {
+    async fn connect_compression_opt_in() {
         let (port, _fp) = fake_server().await;
-        let slot = Arc::new(std::sync::Mutex::new(String::new()));
-        let opts = Opts {
-            accept_unknown_hostkey: true,
-            negotiated_compression: Some(slot.clone()),
-            ..Default::default()
+        let dial = |compress: bool| async move {
+            let slot = Arc::new(std::sync::Mutex::new(String::new()));
+            let opts = Opts {
+                accept_unknown_hostkey: true,
+                negotiated_compression: Some(slot.clone()),
+                compress,
+                ..Default::default()
+            };
+            connect_auth("127.0.0.1", port, "u", Some("pw"), None, &opts)
+                .await
+                .expect("connexion doit réussir");
+            let seen = slot.lock().unwrap().clone();
+            seen
         };
-        connect_auth("127.0.0.1", port, "u", Some("pw"), None, &opts)
-            .await
-            .expect("connexion compressée doit réussir");
-        let seen = slot.lock().unwrap().clone();
+        let off = dial(false).await;
         assert!(
-            seen.contains("Zlib"),
-            "compression négociée inattendue : {seen}"
+            off.contains("None"),
+            "défaut sans compression attendu : {off}"
+        );
+        let on = dial(true).await;
+        assert!(
+            on.contains("Zlib"),
+            "compression négociée inattendue : {on}"
         );
     }
 }

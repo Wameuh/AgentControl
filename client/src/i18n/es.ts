@@ -106,7 +106,7 @@ export const es: Record<Key, string> = {
   type_label: "Tipo", local_sock: "Socket local (daemon en esta máquina)",
   ssh_label: "SSH (servidor remoto)", tcp_label: "TCP directo", host_label: "Host",
   host_ph: "usuario@servidor.local o 127.0.0.1:7331", port_label: "Puerto del daemon remoto",
-  ssh_args_label: "Argumentos SSH", ssh_args_ph: "-i ~/.ssh/key -p 22", logs: "Logs",
+  ssh_compress_label: "Compresión SSH (opt-in)", ssh_args_label: "Argumentos SSH", ssh_args_ph: "-i ~/.ssh/key -p 22", logs: "Logs",
   tcp_token_label: "Token del daemon", tcp_token_ph: "(daemon.token — vacío para daemons antiguos)",
   tcp_loop_warn: "La dirección no es loopback — el TCP directo no está cifrado y el daemon remoto solo lo acepta con allow_non_loopback_tcp = true. Prefiere SSH.",
   log_level: "Nivel mínimo",

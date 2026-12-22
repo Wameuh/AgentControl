@@ -136,6 +136,12 @@ pub(crate) enum ConnectCfg {
         /// l'appairage B′ ; la connexion native refuse toute autre clé
         /// (TOFU : la divergence est re-confirmée explicitement).
         host_keys: Option<Vec<String>>,
+        /// Opt-in compression SSH — OFF par défaut (oracle de
+        /// compression type CRIME sur le dictionnaire LZ77 partagé,
+        /// CVE-2026-106582). Natif : flag russh ; OpenSSH : injecte
+        /// `-o Compression=yes` en fin d'args (un `-o Compression=no`
+        /// utilisateur reste prioritaire).
+        compress: Option<bool>,
     },
 }
 
