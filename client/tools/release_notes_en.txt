@@ -405,3 +405,4 @@ sha:71fcbdf871390152ae3de8661e3fc1da87e2e3f7: ACP-only session modes (plan/smart
 615: Session replays on subscribe now skip superseded tool-output snapshots — the daemon replays only the last content-bearing update plus the terminal status per tool call, cutting replay payload ~29% on long sessions (journal stays fully pageable and searchable).
 616: daemon_status host probes no longer scan all of /proc — rss_mb/daemon_cpu now read /proc/self directly on Linux (~25 ms → <1 ms per probe).
 618: [skip] internal perf telemetry only — no user-visible change.
+620: Devin sessions now show an estimated API-equivalent cost under /session-stats output — token counters are priced at the current model catalog rates (per-class breakdown included), labeled as an estimate rather than billed usage; free or unmapped models show an explicit reason instead of an invented amount.
