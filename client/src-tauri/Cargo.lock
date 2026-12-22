@@ -62,6 +62,7 @@ dependencies = [
  "tauri",
  "tauri-build",
  "tauri-plugin-ac-device",
+ "tauri-plugin-ac-download",
  "tauri-plugin-ac-keystore",
  "tauri-plugin-ac-stt",
  "tauri-plugin-dialog",
@@ -5006,6 +5007,17 @@ dependencies = [
 
 [[package]]
 name = "tauri-plugin-ac-device"
+version = "0.1.0"
+dependencies = [
+ "serde",
+ "serde_json",
+ "tauri",
+ "tauri-plugin",
+ "thiserror 2.0.21",
+]
+
+[[package]]
+name = "tauri-plugin-ac-download"
 version = "0.1.0"
 dependencies = [
  "serde",

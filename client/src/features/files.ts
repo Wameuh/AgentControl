@@ -9,7 +9,6 @@
 import { invoke, isWeb, listen } from "../core/bridge";
 import { wsClient } from "../core/wsclient";
 import { save } from "@tauri-apps/plugin-dialog";
-import { appDataDir, downloadDir } from "@tauri-apps/api/path";
 import { $, copyText, esc, notify, showErr } from "../core/dom";
 import { fmtSize, highlight, IMG_MIME, VID_MIME } from "../core/format";
 import {
@@ -1908,9 +1907,10 @@ export class FileExplorer {
   }
 
   /** Télécharge un fichier/dossier du workspace vers le disque local :
-   *  infos (nom suggéré — .zip pour un dossier) → dialogue « Enregistrer
-   *  sous » (Android : Download/AgentControl/ → repli app data) → tranches
-   *  base64 démon → write_download. Session/conn figées : un changement de
+   *  infos (nom suggéré — .zip pour un dossier) → Android : session
+   *  MediaStore dans Download/AgentControl ; desktop : dialogue
+   *  « Enregistrer sous » → tranches base64 démon → write_download ou
+   *  media_store_download_*. Session/conn figées : un changement de
    *  session en cours de route n'envoie pas les tranches sur le mauvais
    *  serveur (la sysline disparaît au switch, le téléchargement finit). */
   private async downloadEntry(rel: string) {
@@ -1938,10 +1938,26 @@ export class FileExplorer {
       this.deps.sysline(t("dl_done_web", { name: info.name }), "check");
       return;
     }
-    let dest: string | null = isAndroid()
-      ? `${await downloadDir()}/AgentControl/${info.name}`
-      : await save({ defaultPath: info.name, title: t("ctx_download") });
+    let dest: string | null = null;
+    let mediaId: number | null = null;
+    try {
+      if (isAndroid()) {
+        const opened = await invoke<{ id: number; path: string }>(
+          "media_store_download_open",
+          { name: info.name },
+        );
+        mediaId = opened.id;
+        dest = opened.path;
+      } else {
+        dest = await save({ defaultPath: info.name, title: t("ctx_download") });
+      }
+    } catch (e) {
+      this.deps.sysline(t("dl_failed", { name: info.name, err: String(e) }), "warn");
+      showErr(String(e));
+      return;
+    }
     if (!dest) return; // dialogue annulé
+    const target = dest;
     const sys = this.deps.sysline(t("dl_progress", { name: info.name, pct: 0 }), "loader");
     let offset = 0;
     let archive: string | undefined;
@@ -1952,16 +1968,20 @@ export class FileExplorer {
           { session: sid, conn, path: rel, offset, limit: 1 << 20, archive },
         );
         archive ??= c.archive;
-        const n = await invoke<number>("write_download", {
-          path: dest,
-          data: c.data,
-          append: offset > 0,
-        }).catch(async (e): Promise<number> => {
-          // Android : Download public peut refuser (pas de SAF) → app data.
-          if (!isAndroid() || offset > 0) throw e;
-          dest = `${await appDataDir()}/downloads/${info.name}`;
-          return invoke<number>("write_download", { path: dest, data: c.data, append: false });
-        });
+        let n: number;
+        if (isAndroid()) {
+          if (mediaId == null) throw new Error("media download not opened");
+          n = await invoke<number>("media_store_download_write", {
+            id: mediaId,
+            data: c.data,
+          });
+        } else {
+          n = await invoke<number>("write_download", {
+            path: target,
+            data: c.data,
+            append: offset > 0,
+          });
+        }
         offset += n;
         sys.innerHTML = `${icon("loader")} ${esc(t("dl_progress", {
           name: info.name,
@@ -1969,8 +1989,21 @@ export class FileExplorer {
         }))}`;
         if (offset >= c.total) break;
       }
+      if (isAndroid()) {
+        if (mediaId == null) throw new Error("media download not opened");
+        const closed = await invoke<{ path: string }>(
+          "media_store_download_close",
+          { id: mediaId },
+        );
+        mediaId = null;
+        dest = closed.path;
+      }
       sys.innerHTML = `${icon("check")} ${esc(t("dl_done", { name: info.name, dest }))}`;
     } catch (e) {
+      if (mediaId != null) {
+        await invoke("media_store_download_abort", { id: mediaId }).catch(() => {});
+        mediaId = null;
+      }
       sys.innerHTML = `${icon("warn")} ${esc(t("dl_failed", { name: info.name, err: String(e) }))}`;
       showErr(String(e));
     }
