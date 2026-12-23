@@ -57,6 +57,31 @@ fenêtre bornée sans second abonnement. Le test vérifie les séquences 71 à
 91, puis 1 à 91 après défilement, ainsi que `/clear` pendant la lecture.
 Le pont Tauri est simulé dans ce test, pas un binaire natif.
 
+**Trou adjacent restant (pré-existant, hors portée — revue PR #596,
+risque A)** : la pompe de subscription du démon a son propre rattrapage
+`Lagged` interne (`crates/daemon/src/server/mod.rs:2285-2319`), borné par
+les mêmes 500 événements / 512 Kio — le code le note lui-même : « un lag >
+fenêtre laisse un trou de seq — comblable via Events mais non signalé au
+client ». Le correctif de la PR couvre les couches client-core/Tauri et
+subscribe, pas celle-ci. Scénario : session à flux dense sur connexion
+congestionnée — le broadcast interne (capacité 1024, `session/mod.rs:756`)
+déborde, la pompe resynchronise et les événements du milieu manquent dans
+la vue live jusqu'à la prochaine ouverture. Invisible côté client : la
+coalescence `tool_call_update` crée des trous de seq légitimes qui
+interdisent la détection par continuité, et en mode Tauri les rejeux du
+resync de la pompe client-core sont indiscernables de ceux du démon —
+une détection purement côté client est impossible. **Piste de correctif
+(PR dédiée)** : la seule approche exacte est un signal du démon — champ
+additif de l'enveloppe `Push` (ex. `replay_skipped`, omis à zéro, donc
+compatible dans les deux sens) posé sur les pushes du backlog du resync
+de pompe quand `skipped > 0`. Les deux clients répercutent déjà
+l'enveloppe complète (`connect.rs` émet `v` tel quel, wsclient de même) :
+côté Tauri la pompe traduirait le champ en `session-replay-gap` existant
+(elle connaît le `conn` — le contrat est déjà testé par t23/t24) ; côté
+web `main.ts` peut le lire directement dans le handler session-event.
+Reste à reproduire le lag en test d'intégration démon (borne la capacité
+du broadcast en test) — non trivial, d'où la PR dédiée.
+
 ### 2. Les consommateurs de pages ne reconnaissent pas les mêmes erreurs
 
 `crates/acctl/src/main.rs:1525-1598` et `crates/daemon/src/mcp.rs:76-107`

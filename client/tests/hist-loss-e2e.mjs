@@ -186,6 +186,11 @@ const MOCK = `(function () {
         case "subscribe": {
           if (window.__subscribe) return window.__subscribe(args);
           window.__subscribes++;
+          // Tracé aussi dans __subscribeCalls : le garde de __holdEvents
+          // exige un subscribe passé — sans ça les tests qui ne
+          // surchargent pas __subscribe (t24) ne peuvent retenir les
+          // pages de la récupération.
+          (window.__subscribeCalls ??= []).push(args);
           (window.__subLog ??= []).push(
             (args.session ?? "s1") + "@" +
             (args.afterSeq ?? args.after_seq ?? 0));
@@ -989,6 +994,86 @@ check("t23 : cleared pendant recovery → ancien journal ne revient pas",
   held23 && JSON.stringify(seqs23) === "[1]" &&
     texts23.some((x) => x.includes("new cycle")),
   JSON.stringify({ held23, seqs23 }));
+
+// --- Trigger 24 : events live reçus pendant une récupération de
+// rejeu — rendus exactement une fois, dans l'ordre, contigus au
+// journal (revue PR #596, constat 1). Le double-comptage ⇥ soupçonné
+// par la revue est un faux positif : renderHistory se termine par un
+// scrollBottom synchrone qui remet unseenBelow à zéro (dist = 0) avant
+// flushPendingLive — le comptage à la mise en tampon est donc toujours
+// effacé avant le flush, seule source de comptage final ; et la vue
+// vidée pendant la récupération n'est pas scrollable, l'utilisateur ne
+// peut pas se retrouver « haut » au flush. Reste l'invariant réel à
+// épingler : ni perte ni duplication des events tamponnés. ---
+await p.goto(BASE + "/", { waitUntil: "networkidle0" });
+await p.waitForSelector("#btn-connect", { timeout: 15000 });
+await p.evaluate(() => document.querySelector("#btn-connect")?.click());
+await sleep(300);
+await p.select("#c-kind", "local");
+await p.evaluate(() => document.querySelector("#c-go")?.click());
+await sleep(1200);
+await clickS1();
+await p.waitForFunction(() =>
+  document.querySelectorAll('#events .ev[data-seq="60"]').length === 1,
+  { timeout: 60000 });
+
+await trig("t24-recovery-live-render");
+await p.evaluate(() => {
+  window.__holdEvents = true;
+  window.__emit("session-replay-gap",
+    { session: "s1", conn: window.__subscribeCalls[0]?.conn });
+});
+await p.waitForFunction(() => (window.__held?.length ?? 0) >= 1,
+  { timeout: 60000 });
+// 8 events live pendant la récupération tenue — tamponnés dans
+// pendingLive (hasMoreNewer déroute appendEvent de façon synchrone).
+await p.evaluate(() => {
+  window.__lastSeq = 68;
+  for (let s = 61; s <= 68; s++) {
+    window.__push("s1", { seq: s, ts: "x", type: "user_message",
+                          text: "live " + s });
+  }
+});
+// Les pushes doivent être tamponnés avant le release : double rAF =
+// la file liveQueue a été déversée dans pendingLive.
+await p.evaluate(() => new Promise((r) =>
+  requestAnimationFrame(() => requestAnimationFrame(r))));
+await p.evaluate(() => window.__releaseEvents?.());
+await p.waitForFunction(() =>
+  document.querySelectorAll('#events .ev[data-seq="68"]').length === 1,
+  { timeout: 60000 });
+// Laisser les rendus en file (rAF) se stabiliser avant la mesure.
+await sleep(500);
+// Invariant réel de la récupération sous flux live concurrent : les
+// events reçus pendant le rechargement sont rendus exactement une
+// fois chacun, dans l'ordre, contigus au journal rejoué — ni perdus
+// ni dupliqués. (Le compteur ⇥ n'est PAS mesuré ici : la revue #596
+// suggérait un double-comptage buffer+flush — impossible, le
+// scrollBottom final de renderHistory remet unseenBelow à zéro de
+// façon synchrone avant le flush, qui est donc la seule source de
+// comptage ; le scénario émulé exigeait en outre un scroll pendant
+// une vue vidée, non scrollable en réalité.)
+const render24 = await p.evaluate(() => {
+  const seqs = [...document.querySelectorAll("#events .ev")]
+    .map((n) => Number(n.dataset.seq ?? 0));
+  const counts = {};
+  for (const s of seqs) counts[s] = (counts[s] ?? 0) + 1;
+  const dups = Object.entries(counts).filter(([, n]) => n > 1)
+    .map(([s]) => s);
+  const missing = [];
+  for (let s = 61; s <= 68; s++) if (!counts[s]) missing.push(s);
+  // Ordre croissant sur la plage 60→68 (contiguïté au journal).
+  const tail = seqs.filter((s) => s >= 60);
+  const ordered = tail.every((v, i) => i === 0 || v > tail[i - 1]);
+  const contiguous = tail.length >= 9 &&
+    tail.slice(0, 9).every((v, i) => v === 60 + i);
+  return { dups, missing, ordered, contiguous, tail: tail.slice(0, 12) };
+});
+check("t24 : events live pendant récupération rendus exactement une fois",
+  render24.dups.length === 0 && render24.missing.length === 0,
+  JSON.stringify(render24));
+check("t24 : ordre 60→68 contigu après récupération",
+  render24.ordered && render24.contiguous, JSON.stringify(render24.tail));
 
 console.log("\nremoved:", JSON.stringify(await removed()));
 console.log(`${pass} PASS, ${fail} FAIL`);
