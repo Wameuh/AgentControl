@@ -4,10 +4,10 @@ Base : `origin/next_release` à `7518ee2e`. **Les lignes citées sont celles
 de cette base**, avant extraction. Pour relire un passage : `git show
 7518ee2e:crates/daemon/src/costs.rs | nl -ba`.
 
-Le premier chantier à ouvrir séparément est la continuité du journal à la
-réouverture du chat. Le meilleur candidat à une modification sans changement
-fonctionnel est plus petit : les deux sondes de modèles exécutent et
-reconnaissent les mêmes lignes, mais n'en font pas le même usage.
+Les deux sondes de modèles partagent maintenant leur mécanique. Les
+points 1 et 2, initialement documentés comme risques, ont ensuite été
+reproduits et corrigés à la demande du mainteneur. Les références
+ci-dessous décrivent toujours la base initiale.
 
 ## Périmètre et méthode
 
@@ -51,11 +51,11 @@ convient mais pas le volume. La vue peut juxtaposer le cache et un suffixe
 incomplet. Ce n'est pas une disparition du journal sur disque. La déduplication
 par séquence (`chat-view.ts:1854-1896`) ne demande pas les éléments absents.
 
-**Suite proposée, non implémentée** : prolonger le cas `tail_budget_octets`
-(`journal.rs:775-795`) par un test de réouverture, sur les deux transports,
-avec chevauchement du flux live. Vérifier la continuité sans doublon, y
-compris après `/clear`, avant de décider comment remonter `skipped` et
-recharger une fenêtre cohérente. Augmenter 500 ne résout pas la limite en octets.
+**Suivi** : `client/tests/hist-loss-e2e.mjs` reproduit le dépassement de
+512 Kio et les pages de 48 Kio. Sur `skipped`, Web et Tauri relisent une
+fenêtre bornée sans second abonnement. Le test vérifie les séquences 71 à
+91, puis 1 à 91 après défilement, ainsi que `/clear` pendant la lecture.
+Le pont Tauri est simulé dans ce test, pas un binaire natif.
 
 ### 2. Les consommateurs de pages ne reconnaissent pas les mêmes erreurs
 
@@ -71,10 +71,13 @@ plus grande ; une page sans tableau `sessions` vaut une fin de liste vide
 pour CLI/MCP, mais une erreur pour les interfaces graphiques. Même le
 repli historique diffère entre CLI et MCP si la réponse n'est pas un tableau.
 
-**Suite proposée** : tester les mêmes réponses simulées pour méthode absente,
-frame trop grande, tableau manquant et curseur stagnant. Définir ensuite une
-politique de compatibilité commune avant de factoriser. Un simple
-remplacement des boucles modifierait les réponses observables.
+**Suivi** : `crates/proto/src/pagination.rs` et
+`client/src/core/wsclient.ts` réservent le repli au refus explicite de la
+méthode demandée dès la première page. Une page invalide, un curseur
+bloqué et l’épuisement de la garde sont des erreurs, pas une liste
+partielle. `crates/acctl/src/pagination_tests.rs` et
+`client/tests/pagination-test.mjs` exercent ce contrat avec des réponses
+simulées.
 
 ### 3. Un tour Claude et un message en cours d'envoi ne sont pas la même unité
 
