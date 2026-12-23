@@ -246,6 +246,7 @@ chat.bind(renderer, {
   stepsActive: () => steps.active(),
   capsCapable: (c) => conns.rpcCapable(c, "refresh_agent_caps", "agent_caps"),
   authCapable: (c) => conns.rpcCapable(c, "auth_agent_status", "auth_agents"),
+  replayCapable: (c) => conns.cap(c)?.subscribe_replay === true,
   pinsMark: (el) => pins.markNode(el),
   afterHeader: () => { renderSessionBar(); syncChatHead(); updateQuotaBadge(); },
 });
@@ -603,8 +604,33 @@ void listen<{ conn: string; why?: string; gen?: number } | string>("conn-dead", 
 
 // --- Events sessions (push du démon via le bridge Tauri) ---------------------
 
-await listen<{ session: string; event: AcEvent }>("session-event", (msg) => {
-  const { session, event } = msg.payload;
+// Rejeu du backlog `subscribe` (#555) : le démon marque `replay:true`
+// les pushes du rattrapage journal. Les traiter comme du live
+// déclencherait un RPC de contrôle PAR EVENT (queue_list,
+// list_sessions+pr_list, updateHeader→queue_list) — sur ~200 events
+// c'est la rafale WAN que la PR supprime. On note le besoin et on ne
+// resynchronise qu'une fois, en fin de rafale (debounce traînant :
+// le backlog arrive en poussée continue, les events live qui suivent
+// ne sont pas marqués). updateHeader couvre refreshQueue (même
+// fonction via deps) — pas de queue_list en double.
+let replayResync: { sidebar: boolean; chat: boolean } | null = null;
+let replayResyncTimer: ReturnType<typeof setTimeout> | undefined;
+const noteReplayResync = (kind: "sidebar" | "chat") => {
+  replayResync ??= { sidebar: false, chat: false };
+  replayResync[kind] = true;
+  clearTimeout(replayResyncTimer);
+  replayResyncTimer = setTimeout(() => {
+    const d = replayResync;
+    replayResync = null;
+    if (!d) return;
+    if (d.sidebar) void sidebar.refresh();
+    if (d.chat) chat.updateHeader();
+  }, 300);
+};
+
+await listen<{ session: string; event: AcEvent; replay?: boolean }>("session-event", (msg) => {
+  const { session, event, replay } = msg.payload;
+  const replayed = replay === true;
   // File AgentBacklog : la session ouverte qui change d'état/pop/
   // disparaît peut avoir muté la file — invalidation debouncée (badge
   // + panneau ; les autres mutations remontent par le poll lent).
@@ -634,22 +660,24 @@ await listen<{ session: string; event: AcEvent }>("session-event", (msg) => {
   }
   // Fin d'un replay session/load « refill » (fork/rebind) : le démon
   // a journalisé l'historique SANS le broadcaster — le DOM
-  // n'a vu que les syslines de progression. On recharge la queue du
-  // journal (open forcé : cache jeté, dernière page, resubscribe) au
-  // lieu d'avoir rendu le transcript entier au fil de l'eau (#300).
+  // n'a vu que les syslines de progression. La décision (rechargement
+  // forcé vs marqueur journalisé rejoué par le subscribe d'ouverture)
+  // est prise dans chat-view à la sortie des tampons live — un
+  // history_replayed rejoué par la fenêtre initiale ne doit PAS
+  // re-déclencher un open, sinon boucle (#555, revue PR #619).
   // L'event est journalisé : il sera rendu depuis la page rechargée.
-  if (event.type === "history_replayed" && app.current && session === app.current.id) {
-    void chat.open(session, true, app.current.conn ?? "");
-    return;
-  }
   // Étapes de tâche publiées par l'agent : l'event porte la liste
   // ENTIÈRE (remplacement complet, pas de delta) → application directe
   // si c'est la session affichée.
   if (event.type === "steps" && app.current && session === app.current.id) {
+    // Rejeu : le besoin est noté AVANT onStepsEvent — celui-ci rappelle
+    // onItemsChanged→updateHeader, qui doit voir le burst déjà armé
+    // pour coalescer son resync au lieu de tirer un RPC par event.
+    if (replayed) noteReplayResync("chat");
     steps.onStepsEvent(event.steps as SessionStep[]);
     // Le badge « étape en cours » du header dépend de la liste —
     // resync sans attendre le prochain status_changed (revue m-3).
-    chat.updateHeader();
+    if (!replayed) chat.updateHeader();
   }
   if (app.current && session === app.current.id) {
     chat.appendEvent(event, true);
@@ -667,13 +695,21 @@ await listen<{ session: string; event: AcEvent }>("session-event", (msg) => {
       (event.type === "queue_changed" ||
        (event.type === "system" &&
         /queue|steer|compact|file/i.test((event.text as string) ?? "")))) {
-    void composer.refreshQueue();
+    if (replayed) noteReplayResync("chat");
+    else void composer.refreshQueue();
   }
   // Badge « n en file » de la sidebar (#524) : refresh immédiat pour la
   // session souscrite — les files des autres sessions restent couvertes
-  // par le watchdog (list_sessions toutes les ~10 s).
-  if (event.type === "queue_changed") void sidebar.refresh();
-  if (event.type === "status_changed") void sidebar.refresh();
+  // par le watchdog (list_sessions toutes les ~10 s). Rejeu : idem,
+  // coalescé avec le resync de fin de rafale.
+  if (event.type === "queue_changed") {
+    if (replayed) noteReplayResync("sidebar");
+    else void sidebar.refresh();
+  }
+  if (event.type === "status_changed") {
+    if (replayed) noteReplayResync("sidebar");
+    else void sidebar.refresh();
+  }
 });
 
 // --- Settings / About / menus ⋮ ----------------------------------------------
@@ -762,7 +798,11 @@ initModelCosts({ capable: (c) => conns.rpcCapable(c, "model_costs", "model_costs
 initModelCatalog({ capable: (c) => conns.rpcCapable(c, "model_catalog", "model_catalog") });
 pins.init();
 steps.init();
-steps.onItemsChanged = () => chat.updateHeader();
+// Pendant un burst de rejeu subscribe, les changements d'étapes
+// hérités (onStepsEvent→ici) se contentent de re-noter le besoin —
+// le resync coalescé de fin de rafale couvre le header (#619 revue).
+steps.onItemsChanged = () =>
+  replayResync ? noteReplayResync("chat") : chat.updateHeader();
 initReadColGrip();
 // Barre + feuille Session mobiles (S1/S2) : câblage des conditions —
 // mêmes gates capability que l'ancien menu ⋮ du header.

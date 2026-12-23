@@ -523,7 +523,11 @@ pub(crate) async fn subscribe(
             // intégral dans la file IPC — marqueur refetch à la place
             // (le frontend recharge le journal borné via `events`).
             // Le seq est conservé : le resync Lagged et le rendu
-            // gardent leur cohérence de cycle.
+            // gardent leur cohérence de cycle. `refetch: true` le
+            // distingue d'un history_replayed JOURNALISÉ (replay
+            // subscribe) : lui seul force un rechargement, même dans
+            // la fenêtre de replay — sinon le contenu de l'event
+            // géant ne serait jamais récupéré.
             let payload_bytes = push_payload_bytes(&v);
             if payload_bytes > PUSH_GIANT_BYTES {
                 let seq = v
@@ -546,6 +550,7 @@ pub(crate) async fn subscribe(
                             "ts": proto::now_iso(),
                             "type": "history_replayed",
                             "events": 1,
+                            "refetch": true,
                         },
                     }),
                 );
@@ -564,13 +569,28 @@ pub(crate) async fn subscribe(
     // client (#554) les corrèle aux events réellement reçus, comme le
     // fait wsclient en mode web (même contrat de réponse).
     Ok(serde_json::json!({
-        "replay_events": resp.get("replay_events").and_then(Value::as_u64).unwrap_or(0),
-        "replay_bytes": resp.get("replay_bytes").and_then(Value::as_u64).unwrap_or(0),
+        // Vrai seulement si le démon a répondu avec les champs du replay
+        // BORNÉ EN OCTETS (#346) — `skipped` seul existait avant, avec un
+        // replay borné en events seulement : le client retombe alors sur
+        // le chargement par pages `events`.
+        "replay_capable": resp.get("replay_events").is_some() ||
+            resp.get("replay_bytes").is_some() ||
+            resp.get("replay_after").is_some(),
+        // Null quand le démon ne les annonce pas (pré-#346) : le client
+        // distingue « 0 event de backlog » de « pas de mesure » — sans
+        // replay_events il ne peut pas prouver qu'un push live est du
+        // backlog et garde la classification conservative.
+        "replay_events": resp.get("replay_events").and_then(Value::as_u64)
+            .map(Value::from).unwrap_or(Value::Null),
+        "replay_bytes": resp.get("replay_bytes").and_then(Value::as_u64)
+            .map(Value::from).unwrap_or(Value::Null),
         "skipped": resp.get("skipped").and_then(Value::as_u64).unwrap_or(0),
         "last_seq": resp.get("last_seq").and_then(Value::as_u64).unwrap_or(0),
         // Null quand le démon est trop vieux pour le servir — le
         // frontend retombe alors sur son afterSeq calculé.
         "replay_after": resp.get("replay_after").cloned().unwrap_or(Value::Null),
+        // Null sur démon sans replay_to — le client retombe sur last_seq.
+        "replay_to": resp.get("replay_to").cloned().unwrap_or(Value::Null),
     }))
 }
 

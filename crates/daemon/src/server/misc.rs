@@ -134,6 +134,16 @@ impl Daemon {
             // ignorent le champ, les vieux démons ne l'ont pas (le
             // client retombe sur les flags booléens par feature).
             "methods": proto::RPC_METHODS,
+            // Le replay `subscribe` de ce démon est borné en events ET
+            // en octets et annonce ses champs de mesure
+            // (replay_events/replay_bytes/replay_after/replay_to) : le
+            // client peut charger la fenêtre initiale par replay plutôt
+            // que par la cascade events/before_seq (#555). Sans ce flag,
+            // un client récent sur un démon plus vieux garde les pages —
+            // un subscribe(after_seq=fenêtre) y recevrait un replay non
+            // borné en octets avant même que la réponse ne puisse
+            // constater l'incapacité.
+            "subscribe_replay": true,
         }))
     }
 
