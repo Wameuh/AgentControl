@@ -71,7 +71,7 @@ mod comp;
 mod pr;
 
 use anyhow::{bail, Context, Result};
-use proto::Request;
+use proto::{pagination, Request};
 use serde_json::Value;
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::net::TcpStream;
@@ -1535,24 +1535,24 @@ pub(crate) async fn list_sessions_all(c: &mut Conn) -> Result<Vec<Value>> {
             .await
         {
             Ok(v) => {
-                let arr = v["sessions"].as_array().cloned().unwrap_or_default();
-                let n = arr.len();
-                all.extend(arr);
-                match v["next_offset"].as_u64() {
-                    Some(nx) if nx > offset && n > 0 => offset = nx,
-                    _ => return Ok(all),
-                }
+                let (items, next) = pagination::page(&v, "sessions", "list_sessions_page", offset)
+                    .map_err(anyhow::Error::msg)?;
+                all.extend_from_slice(items);
+                let Some(n) = next else { return Ok(all) };
+                offset = n;
             }
             Err(e) => {
-                if format!("{e:#}").contains("list_sessions_page") {
+                if offset == 0 && pagination::unsupported(&e.to_string(), "list_sessions_page") {
                     let v = c.call(proto::ReqKind::ListSessions).await?;
-                    return Ok(v.as_array().cloned().unwrap_or_default());
+                    return Ok(pagination::rows(&v, "list_sessions")
+                        .map_err(anyhow::Error::msg)?
+                        .to_vec());
                 }
                 return Err(e);
             }
         }
     }
-    Ok(all)
+    anyhow::bail!("list_sessions_page: page limit exceeded")
 }
 
 /// `pr_list` complet via la variante paginée (pages bornées en octets
@@ -1571,31 +1571,28 @@ pub(crate) async fn pr_list_all(c: &mut Conn, session: Option<String>) -> Result
             .await
         {
             Ok(v) => {
-                if v["unchanged"].as_bool() == Some(true) {
-                    return Ok(all);
-                }
-                let arr = v["prs"].as_array().cloned().unwrap_or_default();
-                let n = arr.len();
-                all.extend(arr);
-                match v["next_offset"].as_u64() {
-                    Some(nx) if nx > offset && n > 0 => offset = nx,
-                    _ => return Ok(all),
-                }
+                let (items, next) = pagination::page(&v, "prs", "pr_list_page", offset)
+                    .map_err(anyhow::Error::msg)?;
+                all.extend_from_slice(items);
+                let Some(n) = next else { return Ok(all) };
+                offset = n;
             }
             Err(e) => {
-                if format!("{e:#}").contains("pr_list_page") {
+                if offset == 0 && pagination::unsupported(&e.to_string(), "pr_list_page") {
                     let v = c
                         .call(proto::ReqKind::PrList {
                             session: session.clone(),
                         })
                         .await?;
-                    return Ok(v.as_array().cloned().unwrap_or_default());
+                    return Ok(pagination::rows(&v, "pr_list")
+                        .map_err(anyhow::Error::msg)?
+                        .to_vec());
                 }
                 return Err(e);
             }
         }
     }
-    Ok(all)
+    anyhow::bail!("pr_list_page: page limit exceeded")
 }
 
 /// Spec effectif de `steps set` : les arguments positionnels sont des
@@ -1674,6 +1671,9 @@ fn parse_step_status(s: &str) -> Result<proto::StepStatus> {
         other => bail!("unknown step status '{other}' — expected todo|in_progress|done|abandoned"),
     }
 }
+
+#[cfg(test)]
+mod pagination_tests;
 
 #[cfg(test)]
 mod tests {

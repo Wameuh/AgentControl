@@ -8,6 +8,7 @@
 //! MCP stdio = JSON-RPC 2.0 en NDJSON (une ligne par message, pas de headers).
 
 use anyhow::{Context, Result};
+use proto::pagination;
 use serde_json::{json, Value};
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 
@@ -84,27 +85,21 @@ async fn list_sessions_all() -> Result<Vec<Value>, String> {
         .await
         {
             Ok(v) => {
-                let arr = v["sessions"].as_array().cloned().unwrap_or_default();
-                let n = arr.len();
-                all.extend(arr);
-                match v["next_offset"].as_u64() {
-                    Some(nx) if nx > offset && n > 0 => offset = nx,
-                    _ => return Ok(all),
-                }
+                let (items, next) = pagination::page(&v, "sessions", "list_sessions_page", offset)?;
+                all.extend_from_slice(items);
+                let Some(n) = next else { return Ok(all) };
+                offset = n;
             }
             Err(e) => {
-                if e.contains("list_sessions_page") {
+                if offset == 0 && pagination::unsupported(&e, "list_sessions_page") {
                     let v = daemon_call(proto::ReqKind::ListSessions).await?;
-                    return v
-                        .as_array()
-                        .cloned()
-                        .ok_or_else(|| "list_sessions: unexpected response".to_string());
+                    return Ok(pagination::rows(&v, "list_sessions")?.to_vec());
                 }
                 return Err(e);
             }
         }
     }
-    Ok(all)
+    Err("list_sessions_page: page limit exceeded".to_string())
 }
 
 fn tool_result(v: Result<String, String>) -> Value {

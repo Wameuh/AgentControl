@@ -46,17 +46,32 @@ const DEDUP_METHODS = new Set([
   "subscribe",
 ]);
 
-/** Vrai si l'erreur signifie « le démon ne connaît pas cette variante »
- *  — et SEULEMENT ça (#421) : « response too large: <method>… »
- *  contient le nom de la méthode mais relève du cap de frame, pas
- *  d'un parse — replier dessus basculait en liste non paginée, frame
+type Row = Record<string, unknown>;
+
+/** Vrai si l'erreur est le refus de parse « variante inconnue » pour
+ *  EXACTEMENT `method` — et SEULEMENT ça (#421) : « response too large:
+ *  <method>… » contient le nom sans être un parse, et une variante
+ *  inconnue tierce peut citer `method` dans ses variantes attendues —
+ *  replier sur l'un ou l'autre basculait en liste non paginée, frame
  *  géante rejetée à chaque poll. */
-function isUnknownVariant(msg: string): boolean {
-  return (
-    msg.includes("unknown variant") ||
-    msg.includes("unrecognized") ||
-    msg.includes("malformed response")
-  );
+function isUnknownVariant(msg: string, method: string): boolean {
+  const m =
+    /^(?:parse: )?(?:unknown variant|unrecognized(?: variant| method)?|unknown method|unsupported method)[ :]+[`'"]?([^`'", :]+)[`'"]?(?:[, :]|$)/.exec(
+      msg,
+    );
+  return m?.[1] === method;
+}
+
+/** Tableau de lignes-objets exigé par les formes de liste — toute
+ *  autre réponse est malformée (jamais de partiel implicite). */
+function rows(value: unknown, method: string): Row[] {
+  if (
+    !Array.isArray(value) ||
+    value.some((r) => !r || typeof r !== "object" || Array.isArray(r))
+  ) {
+    throw new Error(`${method}: malformed response`);
+  }
+  return value;
 }
 
 class WsClient {
@@ -330,19 +345,16 @@ class WsClient {
         } as T;
       }
     }
-    if ((method === "list_sessions" || method === "pr_list") && conn === undefined) {
+    if (method === "list_sessions" || method === "pr_list") {
+      // Les deux listes passent par leurs variantes paginées : les
+      // réponses non paginées dépassaient le cap de frame protocole
+      // (64 Kio, #415 — avant : pr_list 1,9 Mo #367, list_sessions
+      // ~350 Kio+ selon le nombre de sessions) ; repli automatique
+      // sur les variantes unitaires pour les vieux démons. Une conn
+      // explicite reçoit les lignes brutes et les erreurs réelles.
+      if (conn !== undefined) return this.listAll(method, p) as Promise<T>;
       try {
-        // Les deux listes passent par leurs variantes paginées : les
-        // réponses non paginées dépassaient le cap de frame protocole
-        // (64 Kio, #415 — avant : pr_list 1,9 Mo #367, list_sessions
-        // ~350 Kio+ selon le nombre de sessions) ; repli automatique
-        // sur les variantes unitaires pour les vieux démons.
-        const arr =
-          method === "pr_list"
-            ? await this.prListAll(p)
-            : method === "list_sessions"
-              ? await this.listSessionsAll(p)
-              : await this.callInner<Record<string, unknown>[]>(method, p);
+        const arr = await this.listAll(method, p);
         return arr.map((x) => ({ ...x, conn: WEB_CONN })) as T;
       } catch (e) {
         console.error(`[ws] ${method}:`, e);
@@ -442,125 +454,109 @@ class WsClient {
     return v;
   }
 
-  /** `pr_list` paginé via `pr_list_page` — même contrat que le bridge
-   *  Tauri : pages bornées (~48 Kio côté démon), `next_offset` null =
-   *  fin ; `if_version` sur la 1re page rend `unchanged` → rows du
-   *  cache versionné (`prCache`, purgé au reconnect) ; repli sur
-   *  `pr_list` (réponse unique) si le démon est trop vieux
-   *  (`parse: unknown variant`). */
-  private async prListAll(
+  /** `list_sessions` / `pr_list` complets via leurs variantes paginées
+   *  (`*_page`, pages bornées ~48 Kio côté démon) : `next_offset: null`
+   *  termine, un curseur strictement croissant poursuit — tout le reste
+   *  est une erreur, jamais une liste tronquée rendue pour complète.
+   *  Repli sur la variante unitaire uniquement en 1re page et
+   *  uniquement sur « variante inconnue » exacte (#421).
+   *
+   *  `pr_list` ajoute le cache versionné `prCache` (miroir du bridge
+   *  Tauri) : la 1re page porte `if_version` → `unchanged` rend les
+   *  rows mémorisées sans transfert. Le cache n'est remplacé qu'à la
+   *  page terminale validée : une page malformée ou une pagination
+   *  interrompue ne doit jamais empoisonner la dernière liste connue
+   *  bonne. */
+  private async listAll(
+    method: "pr_list" | "list_sessions",
     params: Record<string, unknown>,
-  ): Promise<Record<string, unknown>[]> {
-    const cacheKey = JSON.stringify(params);
-    const cached = this.prCache.get(cacheKey);
-    const all: Record<string, unknown>[] = [];
+  ): Promise<Row[]> {
+    const pageMethod = `${method}_page`;
+    const field = method === "pr_list" ? "prs" : "sessions";
+    const cacheKey = method === "pr_list" ? JSON.stringify(params) : "";
+    const cached = method === "pr_list" ? this.prCache.get(cacheKey) : undefined;
+    const all: Row[] = [];
     let offset = 0;
     // Version de la 1re page — le registre peut muter en cours de
     // pagination : une page suivante avec une version différente
-    // signalerait un tableau incohérent → on repagine une fois.
+    // signalerait un tableau incohérent → on repagine une fois, une
+    // seconde divergence est une erreur (jamais de résultat mêlé).
     let version: string | undefined;
     let restarted = false;
     for (let i = 0; i < 40; i++) {
-      let v: {
-        prs?: Record<string, unknown>[];
-        next_offset?: number | null;
-        version?: string;
-        unchanged?: boolean;
-      };
+      let v: Record<string, unknown>;
       try {
-        v = await this.callInner("pr_list_page", {
+        v = await this.callInner(pageMethod, {
           ...params,
-          limit: 50,
+          limit: field === "prs" ? 50 : 25,
           offset,
-          ...(offset === 0 && cached
+          ...(method === "pr_list" && offset === 0 && cached
             ? { if_version: cached.version }
             : {}),
         });
       } catch (e) {
         const msg = e instanceof Error ? e.message : String(e);
-        // Repli UNIQUEMENT sur « variante inconnue » (#421) :
-        // « response too large: pr_list_page… » contient le nom de la
-        // méthode mais relève du cap de frame — replier dessus
-        // basculait en pr_list non paginé, frame géante rejetée à
-        // chaque poll.
-        if (isUnknownVariant(msg)) {
-          return this.callInner<Record<string, unknown>[]>("pr_list", params);
+        if (i === 0 && isUnknownVariant(msg, pageMethod)) {
+          return rows(await this.callInner(method, params), method);
         }
         throw e;
       }
-      if (v.unchanged === true) {
-        if (cached) return cached.rows;
-        continue;
+      if (v?.unchanged === true) {
+        // `unchanged` n'a de sens qu'en 1re page, en réponse à
+        // `if_version`, et pour la version exactement mémorisée.
+        if (
+          method === "pr_list" &&
+          offset === 0 &&
+          cached &&
+          v.version === cached.version
+        ) {
+          return cached.rows.map((r) => ({ ...r }));
+        }
+        throw new Error(`${pageMethod}: unexpected unchanged`);
+      }
+      // Page validée AVANT le test de version : une page malformée est
+      // une erreur, pas un motif de re-pagination.
+      const items = rows(v?.[field], pageMethod);
+      const next = v.next_offset;
+      if (
+        next !== null &&
+        (!items.length ||
+          typeof next !== "number" ||
+          !Number.isSafeInteger(next) ||
+          next <= offset)
+      ) {
+        throw new Error(`${pageMethod}: invalid next_offset`);
       }
       const pv = typeof v.version === "string" ? v.version : undefined;
-      if (version !== undefined && pv !== undefined && version !== pv) {
-        if (!restarted) {
-          restarted = true;
-          offset = 0;
-          all.length = 0;
-          version = undefined;
-          continue;
+      if (
+        method === "pr_list" &&
+        version !== undefined &&
+        pv !== undefined &&
+        version !== pv
+      ) {
+        if (restarted) {
+          throw new Error(`${pageMethod}: registry version changed during pagination`);
         }
+        restarted = true;
+        offset = 0;
+        all.length = 0;
+        version = undefined;
+        continue;
       }
-      if (version === undefined) version = pv;
-      const prs = v.prs;
-      if (!Array.isArray(prs)) throw new Error("pr_list_page: malformed response");
-      all.push(...prs);
-      const next = v.next_offset;
-      if (typeof next === "number" && next > offset) {
-        offset = next;
-      } else {
-        if (version !== undefined) {
-          this.prCache.set(cacheKey, { version, rows: [...all] });
+      if (method === "pr_list" && version === undefined) version = pv;
+      all.push(...items);
+      if (next === null) {
+        if (method === "pr_list" && version !== undefined) {
+          this.prCache.set(cacheKey, {
+            version,
+            rows: all.map((r) => ({ ...r })),
+          });
         }
         return all;
       }
+      offset = next;
     }
-    console.warn("[ws] pr_list: borne de pages atteinte — liste tronquée");
-    return all;
-  }
-
-  /** `list_sessions` paginé via `list_sessions_page` — même motif que
-   *  prListAll : les SessionMeta (commandes, options, modèles) sont
-   *  lourdes et la réponse unique dépassait le cap de frame (#415).
-   *  Repli `list_sessions` pour les vieux démons. */
-  private async listSessionsAll(
-    params: Record<string, unknown>,
-  ): Promise<Record<string, unknown>[]> {
-    const all: Record<string, unknown>[] = [];
-    let offset = 0;
-    for (let i = 0; i < 40; i++) {
-      let v: {
-        sessions?: Record<string, unknown>[];
-        next_offset?: number | null;
-      };
-      try {
-        v = await this.callInner("list_sessions_page", {
-          ...params,
-          limit: 25,
-          offset,
-        });
-      } catch (e) {
-        const msg = e instanceof Error ? e.message : String(e);
-        if (isUnknownVariant(msg)) {
-          return this.callInner<Record<string, unknown>[]>("list_sessions", params);
-        }
-        throw e;
-      }
-      const sessions = v.sessions;
-      if (!Array.isArray(sessions)) {
-        throw new Error("list_sessions_page: malformed response");
-      }
-      all.push(...sessions);
-      const next = v.next_offset;
-      if (typeof next === "number" && next > offset) {
-        offset = next;
-      } else {
-        return all;
-      }
-    }
-    console.warn("[ws] list_sessions: borne de pages atteinte — liste tronquée");
-    return all;
+    throw new Error(`${pageMethod}: page limit exceeded`);
   }
 
   private async callInner<T>(method: string, params: Record<string, unknown>): Promise<T> {

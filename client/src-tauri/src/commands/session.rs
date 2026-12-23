@@ -4,7 +4,7 @@
 
 use anyhow::Result;
 use client_core::{Client, Level};
-use proto::ReqKind;
+use proto::{pagination, ReqKind};
 use serde_json::{json, Value};
 use std::sync::Arc;
 use tauri::{AppHandle, Emitter, Manager, State};
@@ -16,8 +16,8 @@ use crate::state::{get_conn, resolve_conn_key, AppState};
 /// beaucoup de sessions et faisait expirer la sonde (item #245). Les
 /// pages laissent les petits RPC s'intercaler entre les réponses.
 const LIST_PAGE_SIZE: u32 = 25;
-/// Garde-fou ~1000 sessions : au-delà on rend l'accumulé (le prochain
-/// refresh repagine) plutôt que boucler sur des pages incohérentes.
+/// Garde-fou ~1000 sessions : au-delà on échoue (le prochain refresh
+/// repagine) plutôt que rendre une liste tronquée pour complète.
 const LIST_PAGE_MAX: u64 = 40;
 
 /// `list_sessions` paginé quand le démon connaît `list_sessions_page`,
@@ -35,11 +35,11 @@ async fn list_sessions_all(app: &AppHandle, k: &str, c: &Arc<Client>) -> Result<
         .copied()
         .unwrap_or(true);
     if !supported {
-        return c.call(ReqKind::ListSessions).await;
+        return legacy_list(c, ReqKind::ListSessions).await;
     }
     let mut all: Vec<Value> = Vec::new();
     let mut offset = 0u64;
-    for _ in 0..LIST_PAGE_MAX {
+    for i in 0..LIST_PAGE_MAX {
         match c
             .call(ReqKind::ListSessionsPage {
                 limit: Some(LIST_PAGE_SIZE),
@@ -53,37 +53,34 @@ async fn list_sessions_all(app: &AppHandle, k: &str, c: &Arc<Client>) -> Result<
                     .lock()
                     .await
                     .insert(k.to_string(), true);
-                let Some(sessions) = v.get("sessions").and_then(Value::as_array) else {
-                    // Réponse hors forme page : erreur franche plutôt
-                    // qu'un tableau vide silencieux dans le merge.
-                    anyhow::bail!("list_sessions_page: malformed response");
-                };
-                let next = v.get("next_offset").and_then(Value::as_u64);
-                all.extend(sessions.iter().cloned());
+                let (items, next) =
+                    pagination::page(&v, "sessions", "list_sessions_page", offset)
+                        .map_err(anyhow::Error::msg)?;
+                all.extend_from_slice(items);
                 match next {
-                    Some(n) if n > offset => offset = n,
-                    _ => return Ok(json!(all)),
+                    Some(n) => offset = n,
+                    None => return Ok(json!(all)),
                 }
             }
             Err(e) => {
                 let msg = format!("{e:#}");
-                if is_unknown_variant(&msg) {
+                // Repli uniquement sur « variante inconnue » de la
+                // page demandée, en 1re page seulement (#421 : un
+                // « response too large » ou une citation du nom dans
+                // les variantes attendues ne doit PAS replier).
+                if i == 0 && pagination::unsupported(&msg, "list_sessions_page") {
                     app.state::<AppState>()
                         .list_page
                         .lock()
                         .await
                         .insert(k.to_string(), false);
-                    return c.call(ReqKind::ListSessions).await;
+                    return legacy_list(c, ReqKind::ListSessions).await;
                 }
                 return Err(e);
             }
         }
     }
-    client_core::log(
-        Level::Warn,
-        format!("list_sessions {k}: borne de pages atteinte — liste tronquée"),
-    );
-    Ok(json!(all))
+    anyhow::bail!("list_sessions_page: page limit exceeded")
 }
 
 /// PRs par page `pr_list_page` — borne le poids d'une ligne NDJSON :
@@ -94,7 +91,8 @@ async fn list_sessions_all(app: &AppHandle, k: &str, c: &Arc<Client>) -> Result<
 /// bougé, le poll badge 60 s ne transfère que ~100 octets.
 const PR_PAGE_SIZE: u32 = 50;
 /// Garde-fou ~2000 entrées (les pages sont aussi bornées en octets
-/// côté démon) : au-delà on rend l'accumulé plutôt que boucler.
+/// côté démon) : au-delà on échoue plutôt que rendre une liste
+/// tronquée pour complète.
 const PR_PAGE_MAX: u64 = 40;
 
 /// `pr_list` paginé via `pr_list_page` quand le démon la connaît,
@@ -117,11 +115,13 @@ async fn pr_list_all(
         .copied()
         .unwrap_or(true);
     if !supported {
-        return c
-            .call(ReqKind::PrList {
+        return legacy_list(
+            c,
+            ReqKind::PrList {
                 session: session.map(String::from),
-            })
-            .await;
+            },
+        )
+        .await;
     }
     // Cache versionné : la première page porte `if_version` —
     // `unchanged` rend le tableau mémorisé sans transfert.
@@ -136,10 +136,11 @@ async fn pr_list_all(
     let mut offset = 0u64;
     // Version de la 1re page — le registre peut muter en cours de
     // pagination : une page suivante avec une version différente
-    // signalerait un tableau incohérent → on repagine une fois.
+    // signale un tableau incohérent → on repagine une fois, une
+    // seconde divergence est une erreur (jamais de résultat mêlé).
     let mut version: Option<String> = None;
     let mut restarted = false;
-    for _ in 0..PR_PAGE_MAX {
+    for i in 0..PR_PAGE_MAX {
         match c
             .call(ReqKind::PrListPage {
                 session: session.map(String::from),
@@ -158,14 +159,32 @@ async fn pr_list_all(
                     .await
                     .insert(k.to_string(), true);
                 if v.get("unchanged").and_then(Value::as_bool) == Some(true) {
-                    if let Some((_, arr)) = cached {
-                        return Ok(arr);
+                    // `unchanged` n'a de sens qu'en 1re page avec
+                    // `if_version` : le tableau mémorisé le remplace
+                    // si la version déclarée correspond au cache.
+                    if let Some((ver, arr)) = &cached {
+                        if offset == 0
+                            && v.get("version").and_then(Value::as_str) == Some(ver.as_str())
+                        {
+                            return Ok(arr.clone());
+                        }
                     }
-                    continue;
+                    anyhow::bail!("pr_list_page: unexpected unchanged");
                 }
+                // Page validée AVANT le test de version : une page
+                // malformée est une erreur, pas un motif de
+                // re-pagination.
+                let (items, next) =
+                    pagination::page(&v, "prs", "pr_list_page", offset)
+                        .map_err(anyhow::Error::msg)?;
                 let pv = v.get("version").and_then(Value::as_str).map(String::from);
                 if let (Some(f), Some(p)) = (&version, &pv) {
-                    if f != p && !restarted {
+                    if f != p {
+                        if restarted {
+                            anyhow::bail!(
+                                "pr_list_page: registry version changed during pagination"
+                            );
+                        }
                         restarted = true;
                         offset = 0;
                         all.clear();
@@ -176,14 +195,10 @@ async fn pr_list_all(
                 if version.is_none() {
                     version = pv;
                 }
-                let Some(prs) = v.get("prs").and_then(Value::as_array) else {
-                    anyhow::bail!("pr_list_page: malformed response");
-                };
-                let next = v.get("next_offset").and_then(Value::as_u64);
-                all.extend(prs.iter().cloned());
+                all.extend_from_slice(items);
                 match next {
-                    Some(n) if n > offset => offset = n,
-                    _ => {
+                    Some(n) => offset = n,
+                    None => {
                         if let Some(ver) = version {
                             app.state::<AppState>()
                                 .pr_cache
@@ -197,27 +212,37 @@ async fn pr_list_all(
             }
             Err(e) => {
                 let msg = format!("{e:#}");
-                if is_unknown_variant(&msg) {
+                // Même contrat de repli que list_sessions_all : variante
+                // inconnue exacte, 1re page seulement.
+                if i == 0 && pagination::unsupported(&msg, "pr_list_page") {
                     app.state::<AppState>()
                         .pr_page
                         .lock()
                         .await
                         .insert(k.to_string(), false);
-                    return c
-                        .call(ReqKind::PrList {
+                    return legacy_list(
+                        c,
+                        ReqKind::PrList {
                             session: session.map(String::from),
-                        })
-                        .await;
+                        },
+                    )
+                    .await;
                 }
                 return Err(e);
             }
         }
     }
-    client_core::log(
-        Level::Warn,
-        format!("pr_list {k}: borne de pages atteinte — liste tronquée"),
-    );
-    Ok(json!(all))
+    anyhow::bail!("pr_list_page: page limit exceeded")
+}
+
+/// Variante unitaire `list_sessions`/`pr_list` (vieux démon sans la
+/// page) : la réponse doit être un tableau de lignes objets — validé
+/// par le contrat partagé avant retour.
+async fn legacy_list(c: &Client, req: ReqKind) -> Result<Value> {
+    let method = req.kind_name();
+    let v = c.call(req).await?;
+    pagination::rows(&v, method).map_err(anyhow::Error::msg)?;
+    Ok(v)
 }
 
 /// Compteurs transport exposés sous `_ac_transport` dans les sondes et
@@ -571,17 +596,6 @@ async fn merge_session_catalogs(
         }
     }
     Ok(v)
-}
-
-/// Vrai si l'erreur signifie « le démon ne connaît pas cette variante »
-/// — et SEULEMENT ça (#421) : « response too large: list_sessions_page… »
-/// contient le nom de la méthode mais relève du cap de frame, pas
-/// d'un parse — replier dessus basculait la connexion en liste non
-/// paginée, frame géante rejetée à chaque poll (60 s).
-fn is_unknown_variant(msg: &str) -> bool {
-    msg.contains("unknown variant")
-        || msg.contains("unrecognized")
-        || msg.contains("malformed response")
 }
 
 fn req_from(method: &str, p: Value) -> Result<ReqKind, String> {
