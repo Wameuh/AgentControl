@@ -1023,8 +1023,15 @@ await p.evaluate(() => {
   window.__emit("session-replay-gap",
     { session: "s1", conn: window.__subscribeCalls[0]?.conn });
 });
-await p.waitForFunction(() => (window.__held?.length ?? 0) >= 1,
-  { timeout: 60000 });
+// Sans listener (régression) aucune récupération ne part → le check
+// final doit FAIL proprement, pas crasher le fichier en timeout
+// (même motif que t23 — revue de confirmation PR #596).
+let held24 = false;
+try {
+  await p.waitForFunction(() => (window.__held?.length ?? 0) >= 1,
+    { timeout: 60000 });
+  held24 = true;
+} catch { /* pas de récupération → held24 reste faux */ }
 // 8 events live pendant la récupération tenue — tamponnés dans
 // pendingLive (hasMoreNewer déroute appendEvent de façon synchrone).
 await p.evaluate(() => {
@@ -1039,9 +1046,13 @@ await p.evaluate(() => {
 await p.evaluate(() => new Promise((r) =>
   requestAnimationFrame(() => requestAnimationFrame(r))));
 await p.evaluate(() => window.__releaseEvents?.());
-await p.waitForFunction(() =>
-  document.querySelectorAll('#events .ev[data-seq="68"]').length === 1,
-  { timeout: 60000 });
+if (held24) {
+  try {
+    await p.waitForFunction(() =>
+      document.querySelectorAll('#events .ev[data-seq="68"]').length === 1,
+      { timeout: 60000 });
+  } catch { /* rendu cassé → les checks remontent missing/dups */ }
+}
 // Laisser les rendus en file (rAF) se stabiliser avant la mesure.
 await sleep(500);
 // Invariant réel de la récupération sous flux live concurrent : les
@@ -1070,8 +1081,8 @@ const render24 = await p.evaluate(() => {
   return { dups, missing, ordered, contiguous, tail: tail.slice(0, 12) };
 });
 check("t24 : events live pendant récupération rendus exactement une fois",
-  render24.dups.length === 0 && render24.missing.length === 0,
-  JSON.stringify(render24));
+  held24 && render24.dups.length === 0 && render24.missing.length === 0,
+  JSON.stringify({ held24, ...render24 }));
 check("t24 : ordre 60→68 contigu après récupération",
   render24.ordered && render24.contiguous, JSON.stringify(render24.tail));
 
