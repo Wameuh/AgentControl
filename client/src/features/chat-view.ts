@@ -102,6 +102,16 @@ interface ConvCache {
   pendingLive: AcEvent[];
   unseenBelow: number;
   lastSeq: number;
+  /** Curseur de reprise (#562) — see rxTop/rxHoles côté vue : plus haut
+   *  seq observé et seqs reçus sans contenu récupérable (marqueurs
+   *  refetch, tête d'un replay `skipped`). */
+  rxTop: number;
+  rxHoles: number[];
+  /** Borne du trou `skipped` non récupéré (#562) — after_seq à ne pas
+   *  dépasser tant que recoverReplay n'a pas reconstruit la fenêtre ;
+   *  soldée par une récupération réussie (le skipped devient alors de
+   *  l'historique paginable, plus un trou à rejouer). */
+  rxSkipBound: number;
   scrollTop: number;
   /** « Stuck » au moment du stash : l'utilisateur était collé en bas —
    *  la restauration réépingle (et guérit l'écart de croissance async). */
@@ -124,6 +134,24 @@ export class ChatView {
   private prefetch = new SessionPrefetch(this.tails);
   private minRendered = Number.MAX_SAFE_INTEGER;
   private maxRendered = 0;
+  /** Curseur de reprise incrémentale (#562) — par conversation affichée
+   *  (swapé avec ConvCache comme renderedSeqs) : `rxTop` = plus haut seq
+   *  observé via appendEvent (rendu, tamponné, coalescé — tout chemin) ;
+   *  `rxHoles` = seqs dont le contenu n'est PAS reçu mais reste
+   *  récupérable : marqueur `refetch` (push >256 Kio remplacé) — le
+   *  curseur reste borné sous eux jusqu'à ce qu'une page events les
+   *  livre. `rxSkipBound` = borne du trou `skipped` d'un replay borné
+   *  sur reprise : soldée par recoverReplay (le skipped devient de
+   *  l'historique paginable). PAS de détection de sauts de seq : la
+   *  continuité n'est pas un invariant (replay coalescé, compaction du
+   *  journal) — un « trou » ainsi détecté pourrait ne jamais se combler
+   *  et gelerait le curseur. after_seq à la réouverture = rxCursor(),
+   *  pas le dernier seq rendu : les tool_call_update et les events
+   *  tamponnés ne laissent aucune trace dans data-seq — s'en servir
+   *  rejouerait inutilement une queue d'events déjà reçus. */
+  private rxTop = 0;
+  private rxHoles = new Set<number>();
+  private rxSkipBound = 0;
   private renderedCount = 0;
   // Seqs des events présents dans le DOM — dédup anti re-rendu (voir
   // appendEvent) ; swapé avec ConvCache comme le reste de l'état de vue.
@@ -569,6 +597,12 @@ export class ChatView {
     this.renderedSeqs = new Set();
     this.minRendered = Number.MAX_SAFE_INTEGER;
     this.maxRendered = 0;
+    // PAS de reset rxTop/rxHoles ici : le curseur de reprise est un
+    // état de CYCLE DE JOURNAL, pas de vue — il doit survivre aux
+    // rechargements same-cycle (clearConv) pour ne pas perdre la
+    // trace d'un trou refetch ou d'events reçus-puis-jetés. Reset
+    // explicite via resetRx() : changement de conversation
+    // (openInner), reset de journal (convCleared, journalReset).
     this.renderedCount = 0;
     this.hasMoreHistory = true;
     this.hasMoreNewer = false;
@@ -637,6 +671,9 @@ export class ChatView {
       pendingLive: this.pendingLive,
       unseenBelow: this.unseenBelow,
       lastSeq,
+      rxTop: this.rxTop,
+      rxHoles: [...this.rxHoles],
+      rxSkipBound: this.rxSkipBound,
       scrollTop: scroll,
       atBottom,
       ts: Date.now(),
@@ -689,6 +726,9 @@ export class ChatView {
     this.renderedSeqs = c.renderedSeqs;
     this.minRendered = c.minRendered;
     this.maxRendered = c.lastSeq; // dernier seq rendu = borne haute du cache
+    this.rxTop = c.rxTop;
+    this.rxHoles = new Set(c.rxHoles);
+    this.rxSkipBound = c.rxSkipBound;
     this.renderedCount = c.renderedCount;
     this.hasMoreHistory = c.hasMoreHistory;
     this.hasMoreNewer = c.hasMoreNewer;
@@ -785,6 +825,7 @@ export class ChatView {
     this.replayHeadPending = false;
     this.openPendingRx = [];
     const prevId = app.current?.id;
+    const prevConn = app.current?.conn ?? "default";
     // La meta démon ne porte pas sa conn (notion client) — la reprendre de
     // la liste (stampée par le merge) pour router session_info sur le bon
     // serveur ; "" → connexion par défaut.
@@ -811,6 +852,11 @@ export class ChatView {
     // l'ancienne session (sub encore vivante) s'injecteraient dans la zone
     // de la nouvelle pendant le chargement.
     app.current = listMeta ? { ...listMeta } : null;
+    // Changement de conversation ou de connexion : le curseur de
+    // reprise du couple (prevId, prevConn) ne vaut plus — il a été
+    // stashé avec sa conv ; la nouvelle repart de zéro (restoreConv
+    // réinstalle le sien le cas échéant).
+    if (prevId !== id || prevConn !== (connHint || "default")) this.resetRx();
     app.alive = !!app.current && !app.current.offline &&
       app.current.state !== "dead" && app.current.state !== "interrupted" &&
       app.current.state !== "asleep" && app.current.state !== "wait-asleep";
@@ -916,8 +962,9 @@ export class ChatView {
     // contenu était restauré et le subscribe(afterSeq obsolète)
     // restait muet — le symptôme « /clear ne change rien ».
     const nativeId = info.meta.native_session_id ?? undefined;
-    const staleCache = (e?: { nativeId?: string; lastSeq: number }) =>
-      !!e && (e.nativeId !== nativeId || e.lastSeq > info.last_seq);
+    const staleCache = (e?: { nativeId?: string; lastSeq: number; rxTop?: number }) =>
+      !!e && (e.nativeId !== nativeId ||
+        Math.max(e.lastSeq, e.rxTop ?? 0) > info.last_seq);
     // Trou énorme entre le cache et le journal (session qui a tourné
     // fermée) : rejouer ce trou via subscribe saturerait le lien — le
     // démon borne déjà le rattrapage à REPLAY_WINDOW events, mais sans
@@ -927,16 +974,31 @@ export class ChatView {
     // NB : cachedConv consomme l'entrée — la décision se prend sur
     // `cached`, pas sur un second appel qui ne peut rien retourner.
     let journalReset = staleCache(cached);
-    const gap = cached != null && !journalReset && info.last_seq - cached.lastSeq > REPLAY_WINDOW;
+    // Le curseur de reprise (rxCursor) est ≥ lastSeq dès que des events
+    // ont été reçus sans nœud propre (tool_call_update, tampons) — le
+    // trou réel à rejouer est plus petit que last_seq → last_seq ne
+    // doit pas faire rejeter un cache encore couvrable.
+    const gap = cached != null && !journalReset &&
+      info.last_seq - this.rxCursor() > REPLAY_WINDOW;
     if (gap || journalReset) {
       this.clearConv();
+      // Reset de journal (nativeId changé ou seqs au-delà de la fin) :
+      // nouveau cycle — le curseur de l'ancien sauterait le nouveau.
+      // Le « gap » seul (même cycle) le conserve : tout ≤ curseur a
+      // été reçu, le reload par pages ne fait que compléter la vue.
+      if (journalReset) this.resetRx();
       this.showConvLoading(true);
     }
     const fresh = gap || journalReset ? undefined : cached;
     // Avec cache, le trou depuis lastSeq est rejoué par le subscribe ; sans
     // cache, on recharge la dernière page — un échec (journal absent/corrompu)
     // ne doit PAS tuer le subscribe ni la vue live derrière.
-    let afterSeq = fresh?.lastSeq ?? 0;
+    // Curseur de reprise (#562) : plus haut seq reçu en continu — pas
+    // le dernier seq rendu (data-seq), qui sous-estime tout ce qui
+    // n'a pas de nœud propre (tool_call_update, coalescés, tampons).
+    // Le subscribe ne rejoue que le trou réel ; un trou rxHoles non
+    // comblé borne le curseur sous lui (event géant refetch).
+    let afterSeq = fresh ? this.rxCursor() : 0;
     // Ouverture à froid sans cache ni queue tail : la première fenêtre
     // est demandée au replay `subscribe` (borné par le démon) au lieu de
     // N pages `events` séquentielles — le premier event visible arrive
@@ -962,6 +1024,11 @@ export class ChatView {
         this.tails.delete(id);
         tail = undefined;
         journalReset = true;
+        // Reset de journal détecté via la queue tail seule (cache
+        // absent ou déjà traité) : le curseur de l'ancien cycle
+        // sauterait le nouveau — même remise à zéro que le chemin
+        // cache ci-dessus (idempotent si déjà appliquée).
+        this.resetRx();
       }
       if (tail && tailLastSeq && info.last_seq - tailLastSeq <= REPLAY_WINDOW) {
         // Queue brute encore fraîche → réaffichage instantané ; le
@@ -971,7 +1038,13 @@ export class ChatView {
         const fillOlder = tail.prefetchOnly === true;
         const firstSeq = tail.evs[0]?.seq ?? 0;
         for (const ev of tail.evs) this.appendEvent(ev, false);
-        afterSeq = tailLastSeq;
+        // Le curseur borne after_seq : un trou refetch (marker dans la
+        // queue, contenu jamais arrivé) ne doit pas être sauté — sinon
+        // son contenu ne serait plus jamais redemandé. Sans trou,
+        // rxCursor ≥ tailLastSeq → min() = tailLastSeq inchangé ;
+        // curseur 0 (autre conv/conn) → queue seule fait foi.
+        const rxCur = this.rxCursor();
+        afterSeq = rxCur > 0 ? Math.min(tailLastSeq, rxCur) : tailLastSeq;
         probeCache("tail", true);
         probeOpen("tail", telemetryActive()
           ? { n: tail.evs.length, rx: wireBytes(tail.evs) }
@@ -1130,6 +1203,14 @@ export class ChatView {
         this.replayBudget = Number(subRes.replay_events ?? 0);
         this.replayCounted = subRes.replay_events != null;
         this.replayFirstNoted = false;
+        // Fenêtre initiale = replay subscribe : reconstruction de queue
+        // à part entière — même soldure que renderHistory/loadLatest.
+        // Sans ça, une borne skipped ou des trous rxHoles survivant à
+        // une recovery interrompue gèleraient after_seq à chaque flap
+        // suivant. Plancher = replay_after : ≤ plancher = historique
+        // paginable ; les marqueurs dans la fenêtre (floor..ceil]
+        // restent bornants jusqu'à ce que leur contenu arrive.
+        if (initialReplay) this.settleRxThrough(floor);
       }
       if (telemetryActive() && annEv > 0) {
         this.replayAnn = annEv;
@@ -1158,10 +1239,22 @@ export class ChatView {
       }
       if (this.replayAnn <= 0) probeOpen("done");
     }
+    // Rejeu tronqué sur une reprise (aprèsSeq > 0) : les `skipped`
+    // events les plus vieux du trou n'ont PAS été reçus — le suffixe
+    // seul ne suffit pas. Si recoverReplay est abandonné (open périmé,
+    // changement de session), le curseur ne doit pas avoir franchi ce
+    // manque : borne explicite à afterSeq — le prochain after_seq
+    // rejoue tout le trou (dédup au rendu), borné par la fenêtre de
+    // rattrapage du démon. Une récupération RÉUSSIE solde la borne :
+    // le skipped devient de l'historique paginable (comme avant la
+    // fenêtre reconstruite), plus un trou à rejouer à chaque flap.
+    const skippedResume = !initialReplay && !eventsWindow && afterSeq > 0 &&
+      Number(subRes?.skipped ?? 0) > 0;
+    if (skippedResume && (!this.rxSkipBound || afterSeq < this.rxSkipBound))
+      this.rxSkipBound = afterSeq;
     // À froid, le suffixe borné EST la fenêtre initiale (#619). Seul
     // un suffixe ajouté à un historique existant laisserait un trou.
-    if (!initialReplay && !eventsWindow && afterSeq > 0 &&
-        Number(subRes?.skipped ?? 0) > 0 && this.jumpSeq === jump) {
+    if (skippedResume && this.jumpSeq === jump) {
       await this.recoverReplay(id, subConn);
     }
     if (stale() || app.current?.id !== id) return;
@@ -1193,6 +1286,9 @@ export class ChatView {
     this.replayBudget = 0;
     this.replayCounted = false;
     this.replayHeadPending = false;
+    // Nouveau cycle de journal : le curseur de reprise de l'ancien ne
+    // vaut plus (seqs reparties à 1).
+    this.resetRx();
     // Un clear pendant une récupération (recoverReplay) a montré la
     // gemme de chargement — elle ne doit pas survivre au clear.
     this.showConvLoading(false);
@@ -1271,6 +1367,7 @@ export class ChatView {
       const { chunks, head } = await this.historyChunks(id, conn);
       if (stale()) return;
       this.hasMoreNewer = false;
+      // renderHistory solde rxSkipBound/rxHoles via settleRxThrough.
       this.renderHistory(chunks, head);
       if (!this.opening) this.flushPendingLive();
     } catch (e) {
@@ -2201,7 +2298,67 @@ export class ChatView {
       (this.unseenBelow ? `<span class="cnt">${this.unseenBelow}</span>` : "");
   }
 
+  /** Curseur de reprise : plus haut seq reçu en continu pour la
+   *  conversation affichée. Les events ≤ curseur ont été reçus avec
+   *  leur contenu (ou sont couverts par pendingLive/l'état restauré) ;
+   *  au-delà, jamais observés — after_seq peut donc sauter tout le
+   *  déjà-reçu sans perdre ni dupliquer. Un trou (refetch) borne le
+   *  curseur sous lui tant que son contenu n'est pas revenu par une
+   *  page events — sinon le subscribe sauterait l'event géant. */
+  private rxCursor(): number {
+    let m = this.rxTop;
+    if (this.rxSkipBound > 0 && this.rxSkipBound < m) m = this.rxSkipBound;
+    if (!this.rxHoles.size) return m;
+    for (const h of this.rxHoles) if (h - 1 < m) m = h - 1;
+    return m;
+  }
+
+  /** Solde le curseur après reconstruction réussie de la fenêtre de
+   *  queue (recoverReplay, loadInitialWindow, loadLatest…) : la borne
+   *  `skipped` tombe — le trou est livré s'il était dans la fenêtre,
+   *  relégué à la pagination sinon — et les trous rxHoles ≤ topSeq
+   *  deviennent pareil : leur contenu a été livré par les pages (sinon
+   *  le trou serait déjà levé), est compacté ou est simplement plus
+   *  ancien que la fenêtre → plus rien à borner, sinon chaque flap
+   *  re-téléchargerait la même plage. Les trous > topSeq (marqueurs
+   *  reçus pendant la reconstruction, au-delà de la fenêtre lue)
+   *  restent bornants. */
+  private settleRxThrough(topSeq: number) {
+    this.rxSkipBound = 0;
+    if (topSeq <= 0) return;
+    for (const h of [...this.rxHoles]) if (h <= topSeq) this.rxHoles.delete(h);
+  }
+
+  /** Reset du curseur de reprise — changement de conversation ou de
+   *  cycle de journal (les seqs repartent à 1 : l'ancien curseur
+   *  sauterait le nouveau journal). */
+  private resetRx() {
+    this.rxTop = 0;
+    this.rxHoles.clear();
+    this.rxSkipBound = 0;
+  }
+
+  /** Enregistre un event observé pour le curseur de reprise — appelé à
+   *  la RéCEPTION (appendEvent), pas au rendu : les events tamponnés
+   *  (pendingLive/liveQueue), coalescés ou dédupliqués ont été reçus
+   *  tout autant et n'ont pas à être rejoués. */
+  private noteRx(ev: AcEvent) {
+    const s = typeof ev.seq === "number" ? ev.seq : 0;
+    if (!s) return;
+    // Marqueur synthétique `refetch` (connect.rs, push >256 Kio) : le
+    // contenu de l'event n'est PAS arrivé — son seq devient un trou
+    // jusqu'à ce qu'une page events le livre (open forcé). Un
+    // history_replayed journalisé, lui, est un vrai event.
+    if (ev.type === "history_replayed" && ev.refetch === true) {
+      this.rxHoles.add(s);
+    } else {
+      this.rxHoles.delete(s);
+    }
+    if (s > this.rxTop) this.rxTop = s;
+  }
+
   appendEvent(ev: AcEvent, live: boolean) {
+    this.noteRx(ev);
     // Marque « first visible » de la timeline d'ouverture (#555) : le
     // premier event du rattrapage subscribe reçu — indication de
     // time-to-first-event, indépendante du rendu (frame suivante).
@@ -2269,14 +2426,35 @@ export class ChatView {
     // flush » (le coût perçu pendant le stream).
     const t0 = telemetryActive() ? performance.now() : -1;
     // Coalescing par frame : les tool_call_update d'un même call_id sont
-    // des snapshots cumulés de la sortie — seul le dernier est jamais
-    // visible, rendre les intermédiaires coûtetrait un layout chacun
-    // pour rien. Leur seq avance quand même maxRendered (replay/trou
-    // comblé en dépendent).
-    const lastUpd = new Map<string, number>();
-    for (let i = 0; i < q.length; i++) {
-      const ev = q[i];
-      if (ev.type === "tool_call_update") lastUpd.set(ev.call_id as string, i);
+    // des snapshots cumulés de la sortie — les intermédiaires sans
+    // contenu nouveau ne sont jamais visibles, les rendre coûterait un
+    // layout chacun pour rien. Leurs seq avancent quand même
+    // maxRendered (replay/trou comblé en dépendent). Mêmes règles que
+    // journal/coalesce.rs côté démon : par call_id on garde le DERNIER
+    // update, le DERNIER porteur de sortie (excerpt/blob/size) et le
+    // DERNIER porteur de diff (canal indépendant — un update diff-only
+    // ne supplante jamais le porteur d'excerpt). Sans ça, une
+    // transition terminale sans contenu ferait perdre la sortie
+    // accumulée de façon durable : rxTop a déjà compté le seq droppé
+    // comme reçu, aucune reconnexion ne le rejouerait.
+    const updKeep = new Set<number>();
+    {
+      const marks = new Map<string, { last: number; out?: number; diff?: number }>();
+      for (let i = 0; i < q.length; i++) {
+        const ev = q[i];
+        if (ev.type !== "tool_call_update") continue;
+        const cid = String(ev.call_id ?? "");
+        let m = marks.get(cid);
+        if (!m) marks.set(cid, (m = { last: i }));
+        m.last = i;
+        if (ev.excerpt != null || ev.blob != null || ev.size != null) m.out = i;
+        if (ev.diff != null || ev.diff_blob != null || ev.diff_size != null) m.diff = i;
+      }
+      for (const m of marks.values()) {
+        updKeep.add(m.last);
+        if (m.out != null) updKeep.add(m.out);
+        if (m.diff != null) updKeep.add(m.diff);
+      }
     }
     // …sauf dans la fenêtre du replay `subscribe` : le backlog arrive en
     // pushes live et le démon y conserve volontairement PLUSIEURS updates
@@ -2303,7 +2481,7 @@ export class ChatView {
           ev.seq > rxFloor && ev.seq <= rxCeil;
         if (
           ev.type === "tool_call_update" && !inRxWin &&
-          lastUpd.get(ev.call_id as string) !== i
+          !updKeep.has(i)
         ) {
           if (ev.seq > this.maxRendered) this.maxRendered = ev.seq;
           continue;
@@ -2673,6 +2851,9 @@ export class ChatView {
     this.renderer.inPrepend = true;
     try {
       for (const ev of events) {
+        // Contenu reçu même si le nœud est dédupliqué ou sans rendu
+        // propre — noteRx lève les trous rxHoles correspondants.
+        this.noteRx(ev);
         if (this.renderedSeqs.has(ev.seq)) continue;
         if (ev.seq < this.minRendered) this.minRendered = ev.seq;
         if (ev.type === "tool_call_update") {
@@ -2865,6 +3046,11 @@ export class ChatView {
       this.renderer.setToolSuspended(false);
       this.scrollBottom();
       this.flushPendingLive();
+      // Retour au présent = fenêtre de queue reconstruite : même
+      // soldure du curseur que renderHistory (page events couvre la
+      // fin du journal ; les trous ≤ son dernier seq sont soldés).
+      const top = page.events.reduce((m, e) => Math.max(m, e.seq), 0);
+      if (top) this.settleRxThrough(top);
     } catch (e) {
       // Échec : la vue est vide — les events tamponnés avant l'appel
       // retournent dans le buffer, ⇥ reste actif pour réessayer.
@@ -3030,7 +3216,11 @@ export class ChatView {
       this.showHistEnd();
     }
     this.scrollBottom();
-    return head.length ? head[head.length - 1].seq : undefined;
+    const top = head.length ? head[head.length - 1].seq : undefined;
+    // Fenêtre de queue reconstruite par pages : soldure centralisée du
+    // curseur (borne skipped + trous rxHoles couverts ou paginables).
+    if (top != null) this.settleRxThrough(top);
+    return top;
   }
 
   /** Fenêtre d'historique bornée : la borne OCTETS du démon (#415)
