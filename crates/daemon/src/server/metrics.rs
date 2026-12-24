@@ -21,7 +21,11 @@
 //! vide — jamais d'erreur sur le journal) et calcule les agrégats à la
 //! volée sur les timestamps des items AgentBacklog
 //! (`--list --all` : created/started/done → lead time, attente file,
-//! items terminés/jour) + le pic de workers de la série. Les mêmes
+//! items terminés/jour) + le pic de workers de la série. Les items
+//! sont servis par un cache (`ItemsCache`) invalidé par l'empreinte
+//! mtime+taille de la DB — un refresh de la vue Backlog ne repaie
+//! plus le sous-processus et la sérialisation de ~1,8 Mio tant que
+//! la file n'a pas bougé. Les mêmes
 //! agrégats sont calculés sur la fenêtre PRÉCÉDENTE de même durée
 //! (`aggregates_prev`, `null` pour « all ») pour les tendances des
 //! cartes. Un agentbacklog indisponible ne prive pas la réponse de la
@@ -325,6 +329,77 @@ fn bound_samples(samples: &[Value]) -> Vec<Value> {
     out
 }
 
+/// Cache des items `agentbacklog --list --all` servis à
+/// `backlog_metrics` — invalidation par empreinte de la DB
+/// (`backlog_db_fingerprint`), pas de TTL : la fraîcheur est exacte.
+/// `std::sync::Mutex` : les sections get/put ne contiennent aucun
+/// `.await` ; le fetch `--list` (~200 ms) reste hors verrou, deux
+/// appels concurrents sur cache froid peuvent refetcher en double —
+/// idempotent, dernier `put` gagne.
+#[derive(Default)]
+pub(crate) struct ItemsCache {
+    cell: std::sync::Mutex<Option<CachedItems>>,
+}
+
+struct CachedItems {
+    fingerprint: u64,
+    items: Arc<Vec<Task>>,
+}
+
+impl ItemsCache {
+    fn get(&self, fingerprint: u64) -> Option<Arc<Vec<Task>>> {
+        let guard = self.cell.lock().ok()?;
+        match &*guard {
+            Some(c) if c.fingerprint == fingerprint => Some(Arc::clone(&c.items)),
+            _ => None,
+        }
+    }
+
+    fn put(&self, fingerprint: u64, items: Arc<Vec<Task>>) {
+        if let Ok(mut guard) = self.cell.lock() {
+            *guard = Some(CachedItems { fingerprint, items });
+        }
+    }
+}
+
+/// Empreinte de la DB lue par `agentbacklog --list` : (mtime_ns,
+/// taille) de `backlog.db` et de ses fichiers WAL (`-wal`, `-shm`).
+/// En mode WAL toute écriture committée fait croître `-wal` ; le
+/// checkpoint périodique le tronque et met à jour `backlog.db` —
+/// l'un des trois bouge à chaque mutation, l'empreinte est donc une
+/// invalidation réelle. Le chemin est résolu comme le CLI :
+/// `$AGENTBACKLOG_DB` sinon `~/.agentbacklog/backlog.db`
+/// (`orch_tasks` ne passe pas de `--db` — même résolution, même DB).
+fn backlog_db_fingerprint() -> u64 {
+    let db = std::env::var_os("AGENTBACKLOG_DB")
+        .map(PathBuf::from)
+        .or_else(|| {
+            std::env::var_os("HOME").map(|h| Path::new(&h).join(".agentbacklog").join("backlog.db"))
+        });
+    db.as_deref().map(db_fingerprint).unwrap_or(0)
+}
+
+/// Empreinte (mtime_ns, taille) des trois fichiers SQLite d'un chemin
+/// db — un fichier absent compte dans le hash (`None`), pas ignoré :
+/// la création du `-wal` change l'empreinte.
+fn db_fingerprint(db: &Path) -> u64 {
+    use std::hash::{Hash, Hasher};
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    for suffix in ["", "-wal", "-shm"] {
+        let mut p = db.as_os_str().to_os_string();
+        p.push(suffix);
+        let sig = std::fs::metadata(Path::new(&p)).ok().and_then(|m| {
+            m.modified()
+                .ok()?
+                .duration_since(std::time::UNIX_EPOCH)
+                .ok()
+                .map(|t| (t.as_nanos(), m.len()))
+        });
+        sig.hash(&mut h);
+    }
+    h.finish()
+}
+
 /// ISO-8601 (AgentBacklog : "…T…Z" en millis) → epoch secondes.
 fn iso_epoch(s: &str) -> Option<f64> {
     chrono::DateTime::parse_from_rfc3339(s)
@@ -460,18 +535,22 @@ impl Daemon {
         let (samples, prev_samples) = split_windows(all, since, prev_since);
         // Items = source des agrégats lead-time/attente — best-effort :
         // binaire non résolvable ou --list en échec → agrégats null.
+        // `metrics_items` sert le cache invalidé par l'empreinte de la
+        // DB : ~200 ms de sous-processus + ~1,8 Mio de JSON évités tant
+        // que la file n'a pas bougé (fraîcheur exacte, pas de TTL).
         let items = match self.orch_agentbacklog_bin().await {
             Some(bin) => {
                 let ws = PathBuf::from(&self.orch.cfg.read().unwrap().workspace);
-                self.orch_tasks(&bin, &ws).await
+                self.metrics_items(&bin, &ws).await
             }
             None => None,
         };
+        let items = items.as_deref().map(Vec::as_slice);
         // Agrégats calculés sur la série COMPLÈTE — `samples` servi au
         // client est décimé sous le cap de frame (#429 : ~1 Mo de
         // JSONL → « response too large »). Le tracé n'a besoin que
         // de la forme (~800 points côté client).
-        let agg = aggregates(items.as_deref(), &samples, since, span, None, now);
+        let agg = aggregates(items, &samples, since, span, None, now);
         // Fenêtre PRÉCÉDENTE de même durée → `aggregates_prev` alimente
         // les tendances des cartes (▲/▼). Fenêtre « all » non bornée →
         // pas de base de comparaison (null). Les items sont réutilisés
@@ -480,7 +559,7 @@ impl Daemon {
         // courante.
         let aggregates_prev = match (since, span) {
             (Some(cur_since), Some(sp)) => Some(aggregates(
-                items.as_deref(),
+                items,
                 &prev_samples,
                 Some(cur_since - sp),
                 Some(sp),
@@ -500,6 +579,23 @@ impl Daemon {
             "aggregates": agg,
             "aggregates_prev": aggregates_prev,
         }))
+    }
+
+    /// Items `agentbacklog --list --all` pour les agrégats de
+    /// `backlog_metrics`, via `ItemsCache` : hit = 3 `stat` sur les
+    /// fichiers SQLite (~µs) au lieu du sous-processus + parse de
+    /// ~1,8 Mio ; miss = fetch complet puis mise en cache. Une
+    /// écriture committée sur la DB (append WAL ou checkpoint)
+    /// change l'empreinte → relecture au prochain appel — fraîcheur
+    /// exacte après mutation, aucun TTL à régler.
+    async fn metrics_items(&self, bin: &str, ws: &Path) -> Option<Arc<Vec<Task>>> {
+        let fp = backlog_db_fingerprint();
+        if let Some(items) = self.orch.metrics_items.get(fp) {
+            return Some(items);
+        }
+        let items = Arc::new(self.orch_tasks(bin, ws).await?);
+        self.orch.metrics_items.put(fp, Arc::clone(&items));
+        Some(items)
     }
 
     /// `UsageStats{days,before,limit}` — delta-scan des journaux des
@@ -854,5 +950,47 @@ mod tests {
         assert!(out_edge.len() < edge.len());
         assert_eq!(out_edge.first(), edge.first());
         assert_eq!(out_edge.last(), edge.last());
+    }
+
+    /// L'empreinte DB change à chaque mutation des fichiers SQLite —
+    /// c'est elle qui invalide le cache `backlog_metrics` : création
+    /// du `-wal`, puis réécriture du fichier principal. Idempotente à
+    /// état égal (sinon le cache ne servirait jamais).
+    #[test]
+    fn db_fingerprint_suit_les_mutations() {
+        let dir = std::env::temp_dir().join(format!("ac-metrics-db-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let db = dir.join("backlog.db");
+        std::fs::write(&db, b"sqlite-header").unwrap();
+        let f1 = db_fingerprint(&db);
+        // Le -wal apparaît (première connexion WAL) → empreinte change.
+        std::fs::write(dir.join("backlog.db-wal"), b"wal-frame").unwrap();
+        let f2 = db_fingerprint(&db);
+        assert_ne!(f1, f2);
+        // Réécriture du fichier principal (checkpoint) → change encore.
+        std::fs::write(&db, b"sqlite-header-v2-longer").unwrap();
+        let f3 = db_fingerprint(&db);
+        assert_ne!(f2, f3);
+        assert_eq!(f3, db_fingerprint(&db));
+        // DB absente : empreinte stable, pas de panic.
+        let missing = dir.join("absent.db");
+        assert_eq!(db_fingerprint(&missing), db_fingerprint(&missing));
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    /// Le cache ne sert que sous la même empreinte ; `put` remplace —
+    /// une file mutée ne peut pas resservir l'ancienne liste.
+    #[test]
+    fn items_cache_invalide_par_empreinte() {
+        let cache = ItemsCache::default();
+        let items = Arc::new(vec![json!({"id": 1})]);
+        assert!(cache.get(1).is_none());
+        cache.put(1, Arc::clone(&items));
+        assert!(Arc::ptr_eq(&cache.get(1).unwrap(), &items));
+        assert!(cache.get(2).is_none());
+        let items2 = Arc::new(vec![json!({"id": 2})]);
+        cache.put(2, Arc::clone(&items2));
+        assert!(Arc::ptr_eq(&cache.get(2).unwrap(), &items2));
+        assert!(cache.get(1).is_none());
     }
 }

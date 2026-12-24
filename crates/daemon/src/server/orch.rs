@@ -474,6 +474,10 @@ pub struct OrchProbe {
     /// Appends au journal métriques depuis la dernière compaction —
     /// déclencheur périodique de la rotation (server/metrics.rs).
     pub(crate) metrics_appends: AtomicU64,
+    /// Cache des items `agentbacklog --list --all` pour
+    /// `backlog_metrics` (server/metrics.rs) — invalidé par
+    /// l'empreinte mtime+taille des fichiers de la DB partagée.
+    pub(crate) metrics_items: metrics::ItemsCache,
 }
 
 impl OrchProbe {
@@ -509,6 +513,7 @@ impl OrchProbe {
             manager_lock: tokio::sync::Mutex::new(()),
             wake: tokio::sync::Notify::new(),
             metrics_appends: AtomicU64::new(0),
+            metrics_items: metrics::ItemsCache::default(),
             cfg: RwLock::new(cfg),
         }
     }
