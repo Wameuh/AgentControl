@@ -170,6 +170,11 @@ pub(crate) async fn connect(app: AppHandle, state: State<'_, AppState>, cfg: Con
     // un `false` hérité blacklisterait la pagination jusqu'au restart.
     state.list_page.lock().await.remove(&key);
     state.pr_page.lock().await.remove(&key);
+    state.sessions_delta.lock().await.remove(&key);
+    // Le cache sessions_delta est indexé par `rev` de contenu : une
+    // nouvelle gen de client peut pointer sur un autre daemon/root —
+    // purge conservatrice comme pr_cache/catalogs_cache.
+    state.sessions_cache.lock().await.remove(&key);
     // Le cache pr_list est indexé par version : une nouvelle gen de
     // client peut pointer sur un autre daemon/root — purge conservatrice.
     state

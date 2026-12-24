@@ -1208,6 +1208,24 @@ pub enum ReqKind {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         offset: Option<u64>,
     },
+    /// Delta de `list_sessions` (#564) : le client envoie les
+    /// révisions `id → rev` de son dernier fetch complet (chaque
+    /// entrée de `list_sessions_page` porte son `rev`) ; le démon ne
+    /// renvoie que les sessions ajoutées/modifiées (métas complètes +
+    /// `rev`), les ids supprimés et `more` si la borne octets a
+    /// tronqué le diff — le client ré-applique et re-demande avec son
+    /// cache à jour jusqu'à `more: false`. À état inchangé la réponse
+    /// tient en ~50 octets au lieu de re-télécharger la liste à
+    /// chaque tick sidebar. Requête inconnue des vieux démons
+    /// (`parse: unknown variant`) → le client retombe sur la
+    /// pagination `list_sessions_page`.
+    ListSessionsDelta {
+        /// Révisions connues : id de session → `rev` de la dernière
+        /// entrée reçue. Vide = tout est « nouveau » (le démon sert
+        /// alors la liste complète par tranches bornées).
+        #[serde(default)]
+        known: std::collections::HashMap<String, String>,
+    },
     ListAgents,
     /// Capacités détaillées d'UN profil agent ({"agent", "caps"} —
     /// `caps` null quand rien n'a été annoncé/moissonné). Complète
@@ -2313,6 +2331,7 @@ impl ReqKind {
             Self::AttachSession { .. } => "attach_session",
             Self::ListSessions => "list_sessions",
             Self::ListSessionsPage { .. } => "list_sessions_page",
+            Self::ListSessionsDelta { .. } => "list_sessions_delta",
             Self::ListAgents => "list_agents",
             Self::AgentCaps { .. } => "agent_caps",
             Self::ModelCosts { .. } => "model_costs",
@@ -2432,6 +2451,7 @@ pub const RPC_METHODS: &[&str] = &[
     "attach_session",
     "list_sessions",
     "list_sessions_page",
+    "list_sessions_delta",
     "list_agents",
     "agent_caps",
     "model_costs",

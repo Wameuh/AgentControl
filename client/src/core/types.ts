@@ -104,6 +104,11 @@ export interface SessionMeta {
    *  vieux démons ; dans session_info il reste au niveau racine de la
    *  réponse, pas dans meta. */
   alive?: boolean;
+  /** Révision de l'entrée de liste (#564) — empreinte du JSON servi,
+   *  renvoyée au démon dans `known` de list_sessions_delta ; le
+   *  client la garde dans son cache, l'UI ne s'en sert pas. Absent
+   *  sur les vieux démons. */
+  rev?: string;
 }
 
 /** Registre PR ↔ session du démon (prs.json) — badge sidebar. */
