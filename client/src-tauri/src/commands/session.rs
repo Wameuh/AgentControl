@@ -77,9 +77,14 @@ async fn list_sessions_all(app: &AppHandle, k: &str, c: &Arc<Client>) -> Result<
                         .lock()
                         .await
                         .insert(k.to_string(), false);
-                } else {
+                } else if !msg.contains("round limit") {
                     return Err(e);
                 }
+                // « round limit » : diff pathologique qui ne converge
+                // pas — la pagination remplit le cache et le prochain
+                // refresh retentera un delta avec des rev fraîches
+                // (#564 revue). Le cache n'a pas été touché (merge sur
+                // copie de travail), la pagination le remplace.
             }
         }
     }

@@ -279,6 +279,10 @@ class WsClient {
     this.prCache.clear();
     this.catalogsCache.clear();
     this.sessionsCache.clear();
+    // Nouvelle socket = possiblement un autre démon : la capacité
+    // delta est ré-évaluée (un « unknown variant » mémorisé ne doit
+    // pas survivre à un upgrade du démon, #564 revue).
+    this.sessionsDeltaOk = true;
     this.failAll(new Error(t("conn_offline")));
   }
 
@@ -317,6 +321,7 @@ class WsClient {
     this.prCache.clear();
     this.catalogsCache.clear();
     this.sessionsCache.clear();
+    this.sessionsDeltaOk = true;
     this.failAll(new Error(t("conn_offline")));
     this.emit("conn-dead", { conn: WEB_CONN, why: "websocket closed" });
     void this.reverifyToken();
@@ -508,10 +513,16 @@ class WsClient {
         return await this.listSessionsDelta();
       } catch (e) {
         const msg = e instanceof Error ? e.message : String(e);
-        if (!isUnknownVariant(msg, "list_sessions_delta")) throw e;
-        // Vieux démon : plus jamais d'essai delta sur cette socket —
-        // la pagination (qui remplit le cache) prend le relais.
-        this.sessionsDeltaOk = false;
+        if (isUnknownVariant(msg, "list_sessions_delta")) {
+          // Vieux démon : plus jamais d'essai delta sur cette socket —
+          // la pagination (qui remplit le cache) prend le relais.
+          this.sessionsDeltaOk = false;
+        } else if (!msg.includes("round limit")) {
+          throw e;
+        }
+        // « round limit » : diff pathologique qui ne converge pas —
+        // la pagination remplit le cache et le prochain refresh
+        // retentera un delta avec des rev fraîches (#564 revue).
       }
     }
     const pageMethod = `${method}_page`;

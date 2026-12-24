@@ -1469,6 +1469,80 @@ async fn list_sessions_delta_flow() {
         .unwrap();
 }
 
+/// #564 (revue) : la borne octets du delta couvre `removed` +
+/// `sessions` — des suppressions qui consomment le budget ne doivent
+/// pas laisser passer une première session hors borne (sinon la
+/// réponse dépassait la frame sans que `more` ne tronque).
+#[tokio::test]
+async fn list_sessions_delta_mixed_truncation() {
+    use super::sessions::sessions_delta_diff;
+    use std::collections::HashMap;
+
+    let d = daemon_test("sdelta-trunc").await;
+    for id in ["s-a", "s-b", "s-c"] {
+        let meta = test_meta(id);
+        let dir = crate::session::Session::create_dir(&d.root, &meta).unwrap();
+        let s =
+            crate::session::Session::open(dir, &d.compact, std::sync::Arc::clone(&d.caps)).unwrap();
+        d.sessions.write().await.insert(id.into(), s);
+    }
+    // Revs « connues » = état initial complet (known plein).
+    let list0 = d.sorted_session_metas().await.unwrap();
+    let (all, _, more) = sessions_delta_diff(&list0, &HashMap::new(), usize::MAX).unwrap();
+    assert!(!more);
+    assert_eq!(all.len(), 3);
+    let known: HashMap<String, String> = all
+        .iter()
+        .map(|v| {
+            (
+                v["id"].as_str().unwrap().to_string(),
+                v["rev"].as_str().unwrap().to_string(),
+            )
+        })
+        .collect();
+    // Mutations : titre de s-a (servie), suppression de s-b (removed),
+    // s-c inchangée (absente du diff).
+    {
+        let s = d.sessions.read().await.get("s-a").unwrap().clone();
+        s.meta.lock().unwrap().title = "renommée".into();
+    }
+    d.sessions.write().await.remove("s-b");
+    let list1 = d.sorted_session_metas().await.unwrap();
+    // Diff complet sans borne : calibrage des tailles réelles.
+    let (full_sessions, full_removed, more) =
+        sessions_delta_diff(&list1, &known, usize::MAX).unwrap();
+    assert!(!more);
+    assert_eq!(full_removed, vec!["s-b".to_string()]);
+    assert_eq!(full_sessions.len(), 1, "{full_sessions:?}");
+    assert_eq!(full_sessions[0]["id"], "s-a");
+    let entry_sz = serde_json::to_string(&full_sessions[0]).unwrap().len() + 4;
+    let removed_sz = "s-b".len() + 4;
+    // Budget : `removed` rentre, la session non — elle doit être
+    // différée (`more`), pas émise hors borne.
+    let (sessions, removed, more) =
+        sessions_delta_diff(&list1, &known, removed_sz + entry_sz - 1).unwrap();
+    assert_eq!(removed, vec!["s-b".to_string()]);
+    assert!(
+        sessions.is_empty(),
+        "session hors borne émise : {sessions:?}"
+    );
+    assert!(more, "diff tronqué sans more");
+    // Round suivant : le client n'a digéré que `removed` (s-b sortie
+    // de son known, s-a garde sa vieille rev) → s-a est resservie
+    // seule, `more` retombe.
+    let known2: HashMap<String, String> = known
+        .iter()
+        .filter(|(id, _)| id.as_str() != "s-b")
+        .map(|(id, rev)| (id.clone(), rev.clone()))
+        .collect();
+    let (sessions, removed, more) =
+        sessions_delta_diff(&list1, &known2, removed_sz + entry_sz).unwrap();
+    assert!(removed.is_empty());
+    assert_eq!(sessions.len(), 1, "{sessions:?}");
+    assert_eq!(sessions[0]["id"], "s-a");
+    assert!(!more);
+}
+
 /// Méta de session minimale pour les fixtures events (#465).
 fn test_meta(id: &str) -> proto::SessionMeta {
     proto::SessionMeta {

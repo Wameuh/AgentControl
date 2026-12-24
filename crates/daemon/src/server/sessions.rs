@@ -34,7 +34,9 @@ impl Daemon {
     /// L'Arc<Session> accompagne la meta pour que les sérialisations
     /// puissent joindre `last_event_ts` sans re-scanner les sessions non
     /// retournées (la page n'en lit que la tranche servie).
-    async fn sorted_session_metas(self: &Arc<Self>) -> Result<Vec<(SessionMeta, Arc<Session>)>> {
+    pub(super) async fn sorted_session_metas(
+        self: &Arc<Self>,
+    ) -> Result<Vec<(SessionMeta, Arc<Session>)>> {
         let sessions = self.sessions.read().await;
         let mut list: Vec<(SessionMeta, Arc<Session>)> = sessions
             .values()
@@ -166,67 +168,19 @@ impl Daemon {
     /// (`session_rev`) — pas de flag dirty à maintenir ; les champs
     /// volatils réels (state, last_event_ts, queue_len, alive,
     /// context_used…) invalident leur session seule, jamais la liste.
-    /// `more` garantit la progression : au moins une entrée du diff
-    /// tient toujours dans la borne (garde par entrée identique à la
-    /// page) — jamais de réponse vide alors que le diff n'est pas vide.
+    /// `more` garantit la progression : au moins un item du diff
+    /// tient toujours dans la borne (removed+sessions partagent le
+    /// budget, cf. `sessions_delta_diff`) — jamais de réponse vide
+    /// alors que le diff n'est pas vide.
     pub(super) async fn h_list_sessions_delta(
         self: &Arc<Self>,
         known: std::collections::HashMap<String, String>,
     ) -> Result<Value> {
         let list = self.sorted_session_metas().await?;
-        // Ids courants — calculés depuis les metas seules (pas besoin
-        // de sérialiser pour le diff des suppressions).
-        let current: std::collections::HashSet<&str> =
-            list.iter().map(|(m, _)| m.id.as_str()).collect();
-        // Suppressions : ids connus absents de la liste courante,
-        // triés pour une réponse déterministe.
-        let mut removed: Vec<String> = known
-            .keys()
-            .filter(|id| !current.contains(id.as_str()))
-            .cloned()
-            .collect();
-        removed.sort();
-        // Sessions ajoutées/modifiées dans l'ordre de tri servi ; la
-        // borne octets s'applique à l'ensemble de la réponse (removed
-        // puis sessions) — `more` couvre les deux files.
-        let mut sessions: Vec<Value> = Vec::new();
-        let mut removed_out: Vec<String> = Vec::new();
-        let mut bytes = 0usize;
-        let mut more = false;
-        for id in &removed {
-            let sz = id.len() + 4;
-            if !removed_out.is_empty() && bytes + sz > SESSION_DELTA_BYTES {
-                more = true;
-                break;
-            }
-            bytes += sz;
-            removed_out.push(id.clone());
-        }
-        if !more {
-            for (m, s) in &list {
-                let v = session_entry_json(m, s)?;
-                let rev = v
-                    .get("rev")
-                    .and_then(Value::as_str)
-                    .unwrap_or_default()
-                    .to_string();
-                if known.get(&m.id).map(String::as_str) == Some(rev.as_str()) {
-                    continue;
-                }
-                let sz = serde_json::to_string(&v)?.len() + 4;
-                if !sessions.is_empty() && bytes + sz > SESSION_DELTA_BYTES {
-                    more = true;
-                    break;
-                }
-                bytes += sz;
-                sessions.push(v);
-            }
-            // `removed` tronquée OU sessions tronquées → plus à servir.
-            more = more || removed_out.len() < removed.len();
-        }
+        let (sessions, removed, more) = sessions_delta_diff(&list, &known, SESSION_DELTA_BYTES)?;
         Ok(json!({
             "sessions": sessions,
-            "removed": removed_out,
+            "removed": removed,
             "more": more,
             "total": list.len(),
         }))
@@ -2980,9 +2934,13 @@ const SESSION_DELTA_BYTES: usize = 44 * 1024;
 /// Pas de quantification de `wait.secs` pour la `rev` (#564) : l'âge
 /// du waiter est recalculé à chaque sérialisation — sans quantification
 /// une session garée sous ac-wait serait « changée » à chaque tick et
-/// le delta ne gagnerait rien sur elle. 30 s reste sous la granularité
-/// d'affichage (`fmtDur` passe à la minute au-delà de 60 s) : l'âge
-/// servi (précis) peut diverger de la rev d'un pas au plus.
+/// le delta ne gagnerait rien sur elle. Compromis assumé : l'âge servi
+/// (précis) peut diverger de la rev d'un pas, donc une entrée dont
+/// SEUL wait.secs bouge n'est pas resservie — le tooltip « depuis N s »
+/// peut afficher une valeur figée jusqu'à ~30 s pendant la première
+/// minute (puis `fmtDur` passe à la minute et l'écart devient
+/// invisible). Le coût : ~1 refresh de meta par tranche de 30 s sur
+/// les sessions garées — négligeable vs le tick à l'état inchangé.
 const WAIT_SECS_REV_BUCKET: f64 = 30.0;
 
 /// Révision courte d'une entrée de liste (#564) : empreinte du JSON
@@ -3011,6 +2969,79 @@ pub(super) fn session_rev(v: &Value) -> String {
     };
     body.hash(&mut h);
     format!("{:016x}", h.finish())
+}
+
+/// Calcule le diff `list_sessions_delta` (#564) sur une liste déjà
+/// triée : `known` = id → rev côté client. Retourne
+/// `(sessions, removed, more)` — sessions = entrées ajoutées/
+/// modifiées dans l'ordre servi, removed = ids disparus (triés),
+/// more = la borne `budget` a tronqué le diff (le client ré-applique
+/// puis re-demande avec ses rev fraîches jusqu'à `more: false`).
+/// La borne s'applique à l'ENSEMBLE removed+sessions : la première
+/// entrée peut dépasser le budget seulement si AUCUN item du diff
+/// n'a encore été émis — sinon une réponse faite d'ids supprimés
+/// plus une grosse meta pathologique dépasserait la frame (#564
+/// revue). `more` garantit la progression : au moins un item du
+/// diff tient toujours dans la borne.
+pub(super) fn sessions_delta_diff(
+    list: &[(SessionMeta, Arc<Session>)],
+    known: &std::collections::HashMap<String, String>,
+    budget: usize,
+) -> Result<(Vec<Value>, Vec<String>, bool)> {
+    // Ids courants — calculés depuis les metas seules (pas besoin
+    // de sérialiser pour le diff des suppressions).
+    let current: std::collections::HashSet<&str> =
+        list.iter().map(|(m, _)| m.id.as_str()).collect();
+    // Suppressions : ids connus absents de la liste courante,
+    // triés pour une réponse déterministe.
+    let mut removed: Vec<String> = known
+        .keys()
+        .filter(|id| !current.contains(id.as_str()))
+        .cloned()
+        .collect();
+    removed.sort();
+    // Sessions ajoutées/modifiées dans l'ordre de tri servi ; la
+    // borne octets s'applique à l'ensemble de la réponse (removed
+    // puis sessions) — `more` couvre les deux files.
+    let mut sessions: Vec<Value> = Vec::new();
+    let mut removed_out: Vec<String> = Vec::new();
+    let mut bytes = 0usize;
+    let mut more = false;
+    for id in &removed {
+        let sz = id.len() + 4;
+        if !removed_out.is_empty() && bytes + sz > budget {
+            more = true;
+            break;
+        }
+        bytes += sz;
+        removed_out.push(id.clone());
+    }
+    if !more {
+        for (m, s) in list {
+            let v = session_entry_json(m, s)?;
+            let rev = v
+                .get("rev")
+                .and_then(Value::as_str)
+                .unwrap_or_default()
+                .to_string();
+            if known.get(&m.id).map(String::as_str) == Some(rev.as_str()) {
+                continue;
+            }
+            let sz = serde_json::to_string(&v)?.len() + 4;
+            // Hors borne toléré seulement pour le TOUT premier item
+            // du diff (garantie de progression, miroir de la page) —
+            // `bytes` inclut déjà les `removed` servis.
+            if !(sessions.is_empty() && removed_out.is_empty()) && bytes + sz > budget {
+                more = true;
+                break;
+            }
+            bytes += sz;
+            sessions.push(v);
+        }
+        // `removed` tronquée OU sessions tronquées → plus à servir.
+        more = more || removed_out.len() < removed.len();
+    }
+    Ok((sessions, removed_out, more))
 }
 
 /// Entrée de liste complète : meta sérialisée + joints runtime
