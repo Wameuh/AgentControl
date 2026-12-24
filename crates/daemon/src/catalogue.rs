@@ -20,7 +20,6 @@ const TTL: Duration = Duration::from_secs(3600);
 /// provider à chaque set_model — une sonde cassée ne doit pas faire
 /// patienter chaque changement de modèle jusqu'au timeout.
 const FAIL_TTL: Duration = Duration::from_secs(60);
-const PROBE_TIMEOUT: Duration = Duration::from_secs(25);
 
 struct Entry {
     at: Instant,
@@ -144,52 +143,8 @@ fn argv_of(cmd: &str) -> Option<Vec<String>> {
     (!argv.is_empty()).then_some(argv)
 }
 
-/// Exécute la commande catalogue avec borne de temps ; stdout lu sur un
-/// thread dédié (un catalogue plus gros que le buffer du pipe bloquerait
-/// l'enfant). stdin null : jamais de session/création implicite.
 fn probe(argv: &[String]) -> Option<CatalogList> {
-    use std::io::Read;
-    use std::process::{Command, Stdio};
-    let mut command = Command::new(&argv[0]);
-    command
-        .args(&argv[1..])
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::null());
-    // Groupe dédié + marqueur : un timeout ne doit pas laisser
-    // d'orphelin (même classe de fuite que les adaptateurs, #546).
-    crate::procgroup::isolate_std(&mut command);
-    let (mk, mv) = crate::procgroup::marker();
-    command.env(mk, mv);
-    let mut child = command.spawn().ok()?;
-    let mut out = child.stdout.take()?;
-    let reader = std::thread::spawn(move || {
-        let mut b = Vec::new();
-        let _ = out.read_to_end(&mut b);
-        b
-    });
-    let deadline = Instant::now() + PROBE_TIMEOUT;
-    let status = loop {
-        match child.try_wait() {
-            Ok(Some(s)) => break s,
-            Ok(None) if Instant::now() < deadline => {
-                std::thread::sleep(Duration::from_millis(50));
-            }
-            _ => {
-                crate::procgroup::kill_tree_std(&mut child);
-                let _ = reader.join();
-                return None;
-            }
-        }
-    };
-    // Leader sorti mais des descendants peuvent tenir le pipe
-    // (reader.join() pendrait) et survivre dans le groupe isolé —
-    // même purge qu'au timeout (#546).
-    crate::procgroup::kill_tree_std(&mut child);
-    let bytes = reader.join().unwrap_or_default();
-    if !status.success() {
-        return None;
-    }
+    let bytes = crate::model_probe::run(argv)?;
     Some(parse_catalog(&String::from_utf8_lossy(&bytes)))
 }
 
@@ -198,22 +153,9 @@ fn probe(argv: &[String]) -> Option<CatalogList> {
 /// pas. Un uid = token [a-z0-9._-]+ en tête de ligne indentée.
 fn parse_catalog(out: &str) -> CatalogList {
     let mut list = CatalogList::new();
-    for line in out.lines() {
-        if !line.starts_with(' ') && !line.starts_with('\t') {
-            continue;
-        }
-        let t = line.trim();
-        let mut it = t.split_whitespace();
-        let Some(uid) = it.next() else { continue };
-        if !uid
-            .chars()
-            .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || matches!(c, '.' | '_' | '-'))
-        {
-            continue;
-        }
+    for (uid, rest) in crate::model_probe::model_rows(out) {
         // Nom affiché = reste avant le bracket de détails, sinon le
         // reste brut ; jamais vide (uid seul → label=uid).
-        let rest = t[uid.len()..].trim();
         let label = rest
             .find('[')
             .map(|i| rest[..i].trim())
@@ -249,6 +191,10 @@ Pass a family slug to `--model`.
         assert_eq!(m[0].label, "SWE-2 High");
         assert_eq!(m[1].value, "swe-2-flash-max");
         assert_eq!(m[1].label, "SWE-2 Flash Max");
+        let rows = parse_catalog("unindented\n  BAD\n\tmodel_1.2-x\n  id Name [tier] [Free]");
+        assert_eq!(rows.len(), 2);
+        assert_eq!(rows[0].label, "model_1.2-x");
+        assert_eq!(rows[1].label, "Name");
     }
 
     #[test]
