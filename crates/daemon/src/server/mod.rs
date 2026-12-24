@@ -1451,6 +1451,7 @@ impl Daemon {
             ReqKind::ListSessionsPage { limit, offset } => {
                 self.h_list_sessions_page(limit, offset).await
             }
+            ReqKind::ListSessionsDelta { known } => self.h_list_sessions_delta(known).await,
             ReqKind::NewSession {
                 agent,
                 cwd,

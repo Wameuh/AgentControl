@@ -48,6 +48,17 @@ pub(crate) struct AppState {
     /// `list_page` (item #367 : le registre PR dépassait 1,9 Mo en une
     /// ligne → saturation transport).
     pub(crate) pr_page: Mutex<std::collections::HashMap<String, bool>>,
+    /// Capacité `list_sessions_delta` par clé de connexion — même
+    /// motif que `list_page` (#564) : un `false` mémorisé évite de
+    /// repayer l'aller-retour « unknown variant » à chaque refresh.
+    pub(crate) sessions_delta: Mutex<std::collections::HashMap<String, bool>>,
+    /// Dernière liste `list_sessions` complète par clé de connexion :
+    /// lignes (avec leur `rev` #564). `list_sessions_delta` n'envoie
+    /// que le diff `id → rev` — un refresh à état inchangé ne
+    /// re-télécharge plus les métas. Purge au (re)connect comme
+    /// `pr_cache` : un cache survivant pourrait viser un autre
+    /// démon/session sous la même clé.
+    pub(crate) sessions_cache: Mutex<std::collections::HashMap<String, Vec<Value>>>,
     /// Dernier `pr_list` fusionné par clé "conn\0session" : (version,
     /// tableau). `if_version` du prochain appel → `unchanged` rend le
     /// cache sans aucun transfert quand registre + reviews n'ont pas

@@ -19,15 +19,27 @@ const LIST_PAGE_SIZE: u32 = 25;
 /// Garde-fou ~1000 sessions : au-delà on échoue (le prochain refresh
 /// repagine) plutôt que rendre une liste tronquée pour complète.
 const LIST_PAGE_MAX: u64 = 40;
+/// Au-delà de ~1000 sessions connues, la map `known` du delta
+/// approcherait le cap de frame en REQUÊTE — le delta est sauté et la
+/// pagination (sans `known`) reste le chemin (#564).
+const SESSIONS_DELTA_MAX_KNOWN: usize = 1000;
 
 /// `list_sessions` paginé quand le démon connaît `list_sessions_page`,
 /// sinon la réponse unique historique — la capacité est mémorisée par
 /// clé de connexion (`AppState::list_page`) : un vieux démon répond
 /// `parse: unknown variant` une seule fois puis on reste sur
 /// ListSessions. Retourne le tableau JSON, comme `ListSessions`.
+///
+/// Avec un cache `sessions_cache` non vide et la capacité
+/// `list_sessions_delta` (#564), le refresh passe par le delta : le
+/// client n'envoie que les `rev` connues et le démon ne sert que les
+/// entrées ajoutées/modifiées/supprimées — ~50 octets à état inchangé
+/// au lieu de re-télécharger la liste à chaque tick sidebar. Repli
+/// transparent sur la pagination (capacité mémorisée, inconnu → essai
+/// unique puis `false`).
 async fn list_sessions_all(app: &AppHandle, k: &str, c: &Arc<Client>) -> Result<Value> {
-    let supported = app
-        .state::<AppState>()
+    let st = app.state::<AppState>();
+    let supported = st
         .list_page
         .lock()
         .await
@@ -36,6 +48,45 @@ async fn list_sessions_all(app: &AppHandle, k: &str, c: &Arc<Client>) -> Result<
         .unwrap_or(true);
     if !supported {
         return legacy_list(c, ReqKind::ListSessions).await;
+    }
+    // Delta : seulement avec un cache peuplé (le 1er fetch reste la
+    // pagination) et sous le plafond `known` — la map de révisions
+    // voyage dans la REQUÊTE, elle aussi bornée par le cap de frame.
+    let delta_ok = st
+        .sessions_delta
+        .lock()
+        .await
+        .get(k)
+        .copied()
+        .unwrap_or(true);
+    let cached = st.sessions_cache.lock().await.get(k).cloned();
+    if delta_ok
+        && cached.as_ref().is_some_and(|v| {
+            !v.is_empty() && v.len() <= SESSIONS_DELTA_MAX_KNOWN
+        })
+    {
+        match sessions_delta_all(app, k, c, cached.unwrap()).await {
+            Ok(v) => return Ok(v),
+            Err(e) => {
+                let msg = format!("{e:#}");
+                // « variante inconnue » exacte → vieux démon : le
+                // `false` mémorisé évite de repayer l'aller-retour à
+                // chaque refresh, la pagination prend le relais.
+                if pagination::unsupported(&msg, "list_sessions_delta") {
+                    st.sessions_delta
+                        .lock()
+                        .await
+                        .insert(k.to_string(), false);
+                } else if !msg.contains("round limit") {
+                    return Err(e);
+                }
+                // « round limit » : diff pathologique qui ne converge
+                // pas — la pagination remplit le cache et le prochain
+                // refresh retentera un delta avec des rev fraîches
+                // (#564 revue). Le cache n'a pas été touché (merge sur
+                // copie de travail), la pagination le remplace.
+            }
+        }
     }
     let mut all: Vec<Value> = Vec::new();
     let mut offset = 0u64;
@@ -59,7 +110,15 @@ async fn list_sessions_all(app: &AppHandle, k: &str, c: &Arc<Client>) -> Result<
                 all.extend_from_slice(items);
                 match next {
                     Some(n) => offset = n,
-                    None => return Ok(json!(all)),
+                    // Liste complète validée : elle devient le cache du
+                    // delta (#564) — les entrées portent leur `rev`.
+                    None => {
+                        st.sessions_cache
+                            .lock()
+                            .await
+                            .insert(k.to_string(), all.clone());
+                        return Ok(json!(all));
+                    }
                 }
             }
             Err(e) => {
@@ -81,6 +140,121 @@ async fn list_sessions_all(app: &AppHandle, k: &str, c: &Arc<Client>) -> Result<
         }
     }
     anyhow::bail!("list_sessions_page: page limit exceeded")
+}
+
+/// `list_sessions` via `list_sessions_delta` (#564) : `cached` =
+/// dernière liste complète (lignes avec `rev`) ; chaque round envoie
+/// `known` = id → rev du cache de travail et applique le diff
+/// (`apply_sessions_delta`). `more: true` → le démon a tronqué
+/// le diff à sa borne octets : les `rev` fraîchement reçues font
+/// sortir les entrées servies du diff suivant — convergence garantie
+/// (le démon sert au moins une entrée par round). Le cache n'est
+/// remplacé qu'au `more: false` validé : un delta interrompu ne doit
+/// jamais éroder la dernière liste connue bonne. Tri final identique
+/// au démon (created_at décroissant, id croissant).
+async fn sessions_delta_all(
+    app: &AppHandle,
+    k: &str,
+    c: &Arc<Client>,
+    cached: Vec<Value>,
+) -> Result<Value> {
+    let mut by_id = sessions_by_id(cached);
+    for _ in 0..LIST_PAGE_MAX {
+        let known: std::collections::HashMap<String, String> = by_id
+            .iter()
+            .filter_map(|(id, v)| {
+                v.get("rev")
+                    .and_then(Value::as_str)
+                    .map(|r| (id.clone(), r.to_string()))
+            })
+            .collect();
+        let v = c.call(ReqKind::ListSessionsDelta { known }).await?;
+        if !apply_sessions_delta(&mut by_id, &v)? {
+            let rows = sorted_session_rows(by_id, v.get("total"))?;
+            app.state::<AppState>()
+                .sessions_cache
+                .lock()
+                .await
+                .insert(k.to_string(), rows.clone());
+            return Ok(json!(rows));
+        }
+    }
+    anyhow::bail!("list_sessions_delta: round limit exceeded")
+}
+
+/// Cache de travail du delta : id → ligne (les lignes sans `id`
+/// exploitable sont ignorées — elles ne peuvent pas être suivies).
+fn sessions_by_id(rows: Vec<Value>) -> std::collections::HashMap<String, Value> {
+    let mut by_id = std::collections::HashMap::with_capacity(rows.len());
+    for row in rows {
+        if let Some(id) = row.get("id").and_then(Value::as_str) {
+            by_id.insert(id.to_string(), row);
+        }
+    }
+    by_id
+}
+
+/// Applique une réponse `list_sessions_delta` au cache de travail —
+/// formes validées avant application (`sessions` = lignes objets,
+/// `removed` = ids, `more` booléen) : une réponse malformée est une
+/// erreur, jamais un merge partiel. Retourne `more` (faut-il un
+/// round suivant). Même contrat que `applySessionsDelta` du client
+/// web (src/core/sessions-delta.ts).
+fn apply_sessions_delta(
+    by_id: &mut std::collections::HashMap<String, Value>,
+    v: &Value,
+) -> Result<bool> {
+    let items = v
+        .get("sessions")
+        .and_then(Value::as_array)
+        .filter(|a| a.iter().all(Value::is_object))
+        .ok_or_else(|| anyhow::anyhow!("list_sessions_delta: malformed sessions"))?;
+    let removed = v
+        .get("removed")
+        .and_then(Value::as_array)
+        .filter(|a| a.iter().all(Value::is_string))
+        .ok_or_else(|| anyhow::anyhow!("list_sessions_delta: malformed removed"))?;
+    let more = v
+        .get("more")
+        .and_then(Value::as_bool)
+        .ok_or_else(|| anyhow::anyhow!("list_sessions_delta: missing more"))?;
+    for id in removed {
+        if let Some(id) = id.as_str() {
+            by_id.remove(id);
+        }
+    }
+    for s in items {
+        if let Some(id) = s.get("id").and_then(Value::as_str) {
+            by_id.insert(id.to_string(), s.clone());
+        }
+    }
+    Ok(more)
+}
+
+/// Liste triée (created_at décroissant, id croissant — même ordre que
+/// le démon) prête à servir ; `total` du démon vérifié quand présent :
+/// un écart signale un protocole incohérent, jamais une liste
+/// tronquée rendue pour complète.
+fn sorted_session_rows(
+    by_id: std::collections::HashMap<String, Value>,
+    total: Option<&Value>,
+) -> Result<Vec<Value>> {
+    let mut rows: Vec<Value> = by_id.into_values().collect();
+    rows.sort_by(|a, b| {
+        let ca = a.get("created_at").and_then(Value::as_str).unwrap_or("");
+        let cb = b.get("created_at").and_then(Value::as_str).unwrap_or("");
+        cb.cmp(ca).then_with(|| {
+            let ia = a.get("id").and_then(Value::as_str).unwrap_or("");
+            let ib = b.get("id").and_then(Value::as_str).unwrap_or("");
+            ia.cmp(ib)
+        })
+    });
+    if let Some(t) = total.and_then(Value::as_u64) {
+        if rows.len() as u64 != t {
+            anyhow::bail!("list_sessions_delta: total mismatch");
+        }
+    }
+    Ok(rows)
 }
 
 /// PRs par page `pr_list_page` — borne le poids d'une ligne NDJSON :
@@ -1094,5 +1268,63 @@ mod tests {
         let e = req_from("no_such_method", json!({})).unwrap_err();
         assert!(e.starts_with("client dispatch:"), "{e}");
         assert!(e.contains("no_such_method"), "{e}");
+    }
+
+    /// #564 : merge du delta `list_sessions_delta` — inchangé,
+    /// mutation unitaire, suppression, tri identique au démon et
+    /// garde `total`.
+    #[test]
+    fn sessions_delta_merge() {
+        let row = |id: &str, ts: &str, rev: &str| {
+            json!({"id": id, "created_at": ts, "rev": rev, "state": "idle"})
+        };
+        // Cache de départ : deux sessions.
+        let mut by_id = sessions_by_id(vec![
+            row("s-a", "2026-01-01T00:00:02Z", "ra"),
+            row("s-b", "2026-01-01T00:00:01Z", "rb"),
+        ]);
+        // Inchangé : diff vide → more=false, rien ne bouge.
+        let v = json!({"sessions": [], "removed": [], "more": false, "total": 2});
+        assert!(!apply_sessions_delta(&mut by_id, &v).unwrap());
+        let rows = sorted_session_rows(by_id.clone(), v.get("total")).unwrap();
+        assert_eq!(rows.len(), 2);
+        assert_eq!(rows[0]["id"], "s-a"); // created_at décroissant
+        assert_eq!(rows[1]["id"], "s-b");
+        // Mutation unitaire : seul s-a est servie, upsertée.
+        let mut by_id = sessions_by_id(vec![
+            row("s-a", "2026-01-01T00:00:02Z", "ra"),
+            row("s-b", "2026-01-01T00:00:01Z", "rb"),
+        ]);
+        let v = json!({
+            "sessions": [row("s-a", "2026-01-01T00:00:02Z", "ra2")],
+            "removed": ["s-b"],
+            "more": true,
+            "total": 1,
+        });
+        assert!(apply_sessions_delta(&mut by_id, &v).unwrap());
+        assert_eq!(by_id.len(), 1);
+        assert_eq!(by_id["s-a"]["rev"], "ra2");
+        // Round suivant : diff vide → tri + total OK.
+        let v = json!({"sessions": [], "removed": [], "more": false, "total": 1});
+        assert!(!apply_sessions_delta(&mut by_id, &v).unwrap());
+        let rows = sorted_session_rows(by_id, v.get("total")).unwrap();
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0]["id"], "s-a");
+        // `total` incohérent → erreur (jamais de liste tronquée pour
+        // complète).
+        let mut by_id = sessions_by_id(vec![row("s-a", "t", "r")]);
+        let v = json!({"sessions": [], "removed": [], "more": false, "total": 5});
+        apply_sessions_delta(&mut by_id, &v).unwrap();
+        assert!(sorted_session_rows(by_id, v.get("total")).is_err());
+        // Formes malformées → erreur avant toute mutation.
+        let mut by_id = sessions_by_id(vec![row("s-a", "t", "r")]);
+        for bad in [
+            json!({"sessions": "x", "removed": [], "more": false}),
+            json!({"sessions": [], "removed": [1], "more": false}),
+            json!({"sessions": [], "removed": []}),
+        ] {
+            assert!(apply_sessions_delta(&mut by_id, &bad).is_err(), "{bad}");
+            assert_eq!(by_id.len(), 1);
+        }
     }
 }

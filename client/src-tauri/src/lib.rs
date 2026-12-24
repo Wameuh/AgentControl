@@ -171,6 +171,8 @@ pub fn run() {
             next_gen: std::sync::atomic::AtomicU64::new(0),
             list_page: Mutex::new(std::collections::HashMap::new()),
             pr_page: Mutex::new(std::collections::HashMap::new()),
+            sessions_delta: Mutex::new(std::collections::HashMap::new()),
+            sessions_cache: Mutex::new(std::collections::HashMap::new()),
             pr_cache: Mutex::new(std::collections::HashMap::new()),
             catalogs_cache: Mutex::new(std::collections::HashMap::new()),
         })

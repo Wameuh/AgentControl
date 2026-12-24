@@ -1309,6 +1309,240 @@ async fn list_sessions_exposes_queue_len() {
         .unwrap();
 }
 
+/// #564 : `session_rev` — `wait.secs` (âge écoulé du waiter,
+/// recalculé à chaque sérialisation) est quantifié par pas de
+/// WAIT_SECS_REV_BUCKET pour ne pas invalider la rev à chaque tick ;
+/// tout autre champ est un vrai changement.
+#[test]
+fn session_rev_wait_secs_bucketed() {
+    let v = |secs: f64| serde_json::json!({"id": "s", "wait": {"secs": secs, "name": "w"}});
+    // Même pas de 30 s → même rev (le tick ~10 s ne doit pas
+    // re-télécharger la meta d'une session garée sous waiter).
+    assert_eq!(
+        super::sessions::session_rev(&v(5.0)),
+        super::sessions::session_rev(&v(20.0))
+    );
+    // Pas suivant → rev différente.
+    assert_ne!(
+        super::sessions::session_rev(&v(5.0)),
+        super::sessions::session_rev(&v(40.0))
+    );
+    // Pas de wait → empreinte stable du contenu.
+    let a = serde_json::json!({"id": "s", "state": "idle"});
+    let b = serde_json::json!({"id": "s", "state": "idle"});
+    assert_eq!(
+        super::sessions::session_rev(&a),
+        super::sessions::session_rev(&b)
+    );
+    let c = serde_json::json!({"id": "s", "state": "working"});
+    assert_ne!(
+        super::sessions::session_rev(&a),
+        super::sessions::session_rev(&c)
+    );
+}
+
+/// #564 : `list_sessions_delta` — chaque entrée de
+/// `list_sessions_page` porte `rev` ; à état inchangé la réponse
+/// tient en ~50 octets (vs la liste complète re-téléchargée à
+/// chaque tick) ; une mutation unitaire ne sert que sa session ;
+/// une suppression remonte dans `removed` ; une création dans
+/// `sessions` ; `more`/`total` cohérents.
+#[tokio::test]
+#[allow(unused_assignments)]
+async fn list_sessions_delta_flow() {
+    let d = daemon_test("sdelta").await;
+    for id in ["s-a", "s-b"] {
+        let meta = test_meta(id);
+        let dir = crate::session::Session::create_dir(&d.root, &meta).unwrap();
+        let s =
+            crate::session::Session::open(dir, &d.compact, std::sync::Arc::clone(&d.caps)).unwrap();
+        d.sessions.write().await.insert(id.into(), s);
+    }
+
+    let (client, server) = tokio::io::duplex(4 * 1024 * 1024);
+    let mut serve = {
+        let d = Arc::clone(&d);
+        tokio::spawn(async move {
+            d.serve_conn(server, "unix#sdelta", None, super::conn_meta())
+                .await
+        })
+    };
+    let (rd, mut wr) = tokio::io::split(client);
+    let mut rd = BufReader::new(rd);
+    let mut next_id = 1u64;
+    macro_rules! call {
+        ($body:expr) => {{
+            let id = next_id;
+            next_id += 1;
+            rpc_call(&mut rd, &mut wr, &mut serve, id, $body).await
+        }};
+    }
+
+    // 1. Page complète : chaque entrée porte sa `rev`.
+    let (_, page) = call!(r#""req":"list_sessions_page","limit":50,"offset":0"#);
+    assert_eq!(page["ok"], true, "{page}");
+    let entries = page["result"]["sessions"].as_array().unwrap();
+    assert_eq!(entries.len(), 2, "{page}");
+    let rev_of = |entries: &[serde_json::Value], id: &str| {
+        entries
+            .iter()
+            .find(|e| e["id"] == id)
+            .unwrap_or_else(|| panic!("{id} absente"))["rev"]
+            .as_str()
+            .unwrap()
+            .to_string()
+    };
+    let ra = rev_of(entries, "s-a");
+    let rb = rev_of(entries, "s-b");
+    assert!(!ra.is_empty() && ra != rb);
+
+    // 2. Delta à état inchangé : sessions/removed vides, ~50 octets.
+    let (dlen, unchanged) = call!(&format!(
+        r#""req":"list_sessions_delta","known":{{"s-a":"{ra}","s-b":"{rb}"}}"#
+    ));
+    assert_eq!(unchanged["ok"], true, "{unchanged}");
+    let r = &unchanged["result"];
+    assert_eq!(r["sessions"].as_array().unwrap().len(), 0, "{r}");
+    assert_eq!(r["removed"].as_array().unwrap().len(), 0, "{r}");
+    assert_eq!(r["more"], false, "{r}");
+    assert_eq!(r["total"], 2, "{r}");
+    assert!(dlen < 1024, "delta inchangé = {dlen} o");
+
+    // 3. Mutation unitaire (titre de s-a) : seule s-a est servie,
+    //    avec une nouvelle rev ; s-b inchangée n'apparaît pas.
+    {
+        let s = d.sessions.read().await.get("s-a").unwrap().clone();
+        s.meta.lock().unwrap().title = "renommée".into();
+    }
+    let (_, mutd) = call!(&format!(
+        r#""req":"list_sessions_delta","known":{{"s-a":"{ra}","s-b":"{rb}"}}"#
+    ));
+    let sess = mutd["result"]["sessions"].as_array().unwrap();
+    assert_eq!(sess.len(), 1, "{mutd}");
+    assert_eq!(sess[0]["id"], "s-a", "{mutd}");
+    assert_eq!(sess[0]["title"], "renommée", "{mutd}");
+    let ra2 = sess[0]["rev"].as_str().unwrap().to_string();
+    assert!(!ra2.is_empty() && ra2 != ra, "{mutd}");
+
+    // 4. Suppression de s-b : `removed` la porte, sessions vide avec
+    //    les revs à jour.
+    d.sessions.write().await.remove("s-b");
+    let (_, deld) = call!(&format!(
+        r#""req":"list_sessions_delta","known":{{"s-a":"{ra2}","s-b":"{rb}"}}"#
+    ));
+    let r = &deld["result"];
+    assert_eq!(r["sessions"].as_array().unwrap().len(), 0, "{r}");
+    assert_eq!(r["removed"], serde_json::json!(["s-b"]), "{r}");
+    assert_eq!(r["total"], 1, "{r}");
+
+    // 5. Création de s-c : servie seule dans `sessions`.
+    {
+        let meta = test_meta("s-c");
+        let dir = crate::session::Session::create_dir(&d.root, &meta).unwrap();
+        let s =
+            crate::session::Session::open(dir, &d.compact, std::sync::Arc::clone(&d.caps)).unwrap();
+        d.sessions.write().await.insert("s-c".into(), s);
+    }
+    let (_, addd) = call!(&format!(
+        r#""req":"list_sessions_delta","known":{{"s-a":"{ra2}"}}"#
+    ));
+    let r = &addd["result"];
+    let sess = r["sessions"].as_array().unwrap();
+    assert_eq!(sess.len(), 1, "{r}");
+    assert_eq!(sess[0]["id"], "s-c", "{r}");
+    assert_eq!(r["removed"].as_array().unwrap().len(), 0, "{r}");
+    assert_eq!(r["total"], 2, "{r}");
+
+    // 6. `known` vide = liste complète par diff (convergence `more`).
+    let (_, full) = call!(r#""req":"list_sessions_delta","known":{}"#);
+    let r = &full["result"];
+    assert_eq!(r["more"], false, "{r}");
+    assert_eq!(r["sessions"].as_array().unwrap().len(), 2, "{r}");
+    assert_eq!(r["removed"].as_array().unwrap().len(), 0, "{r}");
+
+    drop(wr);
+    drop(rd);
+    tokio::time::timeout(std::time::Duration::from_secs(5), serve)
+        .await
+        .expect("serve_conn stuck")
+        .expect("serve_conn task")
+        .unwrap();
+}
+
+/// #564 (revue) : la borne octets du delta couvre `removed` +
+/// `sessions` — des suppressions qui consomment le budget ne doivent
+/// pas laisser passer une première session hors borne (sinon la
+/// réponse dépassait la frame sans que `more` ne tronque).
+#[tokio::test]
+async fn list_sessions_delta_mixed_truncation() {
+    use super::sessions::sessions_delta_diff;
+    use std::collections::HashMap;
+
+    let d = daemon_test("sdelta-trunc").await;
+    for id in ["s-a", "s-b", "s-c"] {
+        let meta = test_meta(id);
+        let dir = crate::session::Session::create_dir(&d.root, &meta).unwrap();
+        let s =
+            crate::session::Session::open(dir, &d.compact, std::sync::Arc::clone(&d.caps)).unwrap();
+        d.sessions.write().await.insert(id.into(), s);
+    }
+    // Revs « connues » = état initial complet (known plein).
+    let list0 = d.sorted_session_metas().await.unwrap();
+    let (all, _, more) = sessions_delta_diff(&list0, &HashMap::new(), usize::MAX).unwrap();
+    assert!(!more);
+    assert_eq!(all.len(), 3);
+    let known: HashMap<String, String> = all
+        .iter()
+        .map(|v| {
+            (
+                v["id"].as_str().unwrap().to_string(),
+                v["rev"].as_str().unwrap().to_string(),
+            )
+        })
+        .collect();
+    // Mutations : titre de s-a (servie), suppression de s-b (removed),
+    // s-c inchangée (absente du diff).
+    {
+        let s = d.sessions.read().await.get("s-a").unwrap().clone();
+        s.meta.lock().unwrap().title = "renommée".into();
+    }
+    d.sessions.write().await.remove("s-b");
+    let list1 = d.sorted_session_metas().await.unwrap();
+    // Diff complet sans borne : calibrage des tailles réelles.
+    let (full_sessions, full_removed, more) =
+        sessions_delta_diff(&list1, &known, usize::MAX).unwrap();
+    assert!(!more);
+    assert_eq!(full_removed, vec!["s-b".to_string()]);
+    assert_eq!(full_sessions.len(), 1, "{full_sessions:?}");
+    assert_eq!(full_sessions[0]["id"], "s-a");
+    let entry_sz = serde_json::to_string(&full_sessions[0]).unwrap().len() + 4;
+    let removed_sz = "s-b".len() + 4;
+    // Budget : `removed` rentre, la session non — elle doit être
+    // différée (`more`), pas émise hors borne.
+    let (sessions, removed, more) =
+        sessions_delta_diff(&list1, &known, removed_sz + entry_sz - 1).unwrap();
+    assert_eq!(removed, vec!["s-b".to_string()]);
+    assert!(
+        sessions.is_empty(),
+        "session hors borne émise : {sessions:?}"
+    );
+    assert!(more, "diff tronqué sans more");
+    // Round suivant : le client n'a digéré que `removed` (s-b sortie
+    // de son known, s-a garde sa vieille rev) → s-a est resservie
+    // seule, `more` retombe.
+    let known2: HashMap<String, String> = known
+        .iter()
+        .filter(|(id, _)| id.as_str() != "s-b")
+        .map(|(id, rev)| (id.clone(), rev.clone()))
+        .collect();
+    let (sessions, removed, more) =
+        sessions_delta_diff(&list1, &known2, removed_sz + entry_sz).unwrap();
+    assert!(removed.is_empty());
+    assert_eq!(sessions.len(), 1, "{sessions:?}");
+    assert_eq!(sessions[0]["id"], "s-a");
+    assert!(!more);
+}
+
 /// Méta de session minimale pour les fixtures events (#465).
 fn test_meta(id: &str) -> proto::SessionMeta {
     proto::SessionMeta {

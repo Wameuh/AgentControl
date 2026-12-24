@@ -34,7 +34,9 @@ impl Daemon {
     /// L'Arc<Session> accompagne la meta pour que les sérialisations
     /// puissent joindre `last_event_ts` sans re-scanner les sessions non
     /// retournées (la page n'en lit que la tranche servie).
-    async fn sorted_session_metas(self: &Arc<Self>) -> Result<Vec<(SessionMeta, Arc<Session>)>> {
+    pub(super) async fn sorted_session_metas(
+        self: &Arc<Self>,
+    ) -> Result<Vec<(SessionMeta, Arc<Session>)>> {
         let sessions = self.sessions.read().await;
         let mut list: Vec<(SessionMeta, Arc<Session>)> = sessions
             .values()
@@ -115,6 +117,8 @@ impl Daemon {
     /// de Ko), elle monopolise le socket et fait expirer les petits RPC
     /// (sonde incluse). Le client pagine pour laisser les appels légers
     /// s'intercaler entre les pages ; `next_offset` null = fin.
+    /// Chaque entrée porte `rev` — la révision servie dont le client a
+    /// besoin pour le delta `list_sessions_delta` (#564).
     pub(super) async fn h_list_sessions_page(
         self: &Arc<Self>,
         limit: Option<u32>,
@@ -122,14 +126,6 @@ impl Daemon {
     ) -> Result<Value> {
         const DEFAULT_PAGE: u64 = 25;
         const MAX_PAGE: u64 = 200;
-        /// Budget OCTETS d'une page en plus du count : les SessionMeta
-        /// (available_commands, config_options, modèles…) pèsent ~30 Ko
-        /// pièce — une page de 25 entrées faisait ~750 Ko de frame
-        /// NDJSON indivisible, re-téléchargée à chaque poll sur les
-        /// connexions lentes (#415). La borne en octets rend la
-        /// pagination robuste quelle que soit la corpulence des metas ;
-        /// toujours au moins une entrée par page.
-        const PAGE_BYTES: usize = 48 * 1024;
         let limit = limit
             .map(|l| l as u64)
             .unwrap_or(DEFAULT_PAGE)
@@ -143,18 +139,9 @@ impl Daemon {
         let mut end = start;
         while end < list.len() && (sessions.len() as u64) < limit {
             let (m, s) = &list[end];
-            let mut v = session_meta_json(m, s)?;
-            // Garde-fou par entrée (#421) : la borne `!sessions.is_empty()`
-            // laisse passer la PREMIÈRE entrée quelle que soit sa taille —
-            // une meta pathologique produisait des pages de 400 Ko,
-            // frames rejetées par le cap. Au-delà du budget, on réduit
-            // aux scalaires essentiels : une entrée ne doit JAMAIS à
-            // elle seule dépasser la frame.
-            if serde_json::to_string(&v)?.len() > PAGE_BYTES {
-                v = minimal_session_json(m, s)?;
-            }
+            let v = session_entry_json(m, s)?;
             let sz = serde_json::to_string(&v)?.len();
-            if !sessions.is_empty() && bytes + sz > PAGE_BYTES {
+            if !sessions.is_empty() && bytes + sz > SESSION_PAGE_BYTES {
                 break;
             }
             bytes += sz;
@@ -166,6 +153,36 @@ impl Daemon {
             "sessions": sessions,
             "next_offset": next,
             "total": total,
+        }))
+    }
+
+    /// Delta de list_sessions (#564) : le client envoie les `rev`
+    /// connues (`known` = id → rev de sa dernière liste complète) ; le
+    /// démon ne renvoie que les entrées ajoutées/modifiées, les ids
+    /// supprimés, et `more` quand la borne octets a tronqué le diff —
+    /// le client ré-applique puis re-demande avec son cache à jour
+    /// (les `rev` fraîchement reçues sortent du diff suivant) jusqu'à
+    /// `more: false`. À état inchangé la réponse tient en ~50 octets
+    /// là où la pagination re-téléchargeait la liste entière à chaque
+    /// tick sidebar (~10 s). La `rev` est une empreinte du JSON servi
+    /// (`session_rev`) — pas de flag dirty à maintenir ; les champs
+    /// volatils réels (state, last_event_ts, queue_len, alive,
+    /// context_used…) invalident leur session seule, jamais la liste.
+    /// `more` garantit la progression : au moins un item du diff
+    /// tient toujours dans la borne (removed+sessions partagent le
+    /// budget, cf. `sessions_delta_diff`) — jamais de réponse vide
+    /// alors que le diff n'est pas vide.
+    pub(super) async fn h_list_sessions_delta(
+        self: &Arc<Self>,
+        known: std::collections::HashMap<String, String>,
+    ) -> Result<Value> {
+        let list = self.sorted_session_metas().await?;
+        let (sessions, removed, more) = sessions_delta_diff(&list, &known, SESSION_DELTA_BYTES)?;
+        Ok(json!({
+            "sessions": sessions,
+            "removed": removed,
+            "more": more,
+            "total": list.len(),
         }))
     }
 
@@ -2897,6 +2914,158 @@ fn default_session_title(prompt: Option<&str>, cwd: &str) -> String {
         .map(|n| n.to_string_lossy().into_owned())
         .filter(|n| !n.is_empty())
         .unwrap_or_else(|| "session".into())
+}
+
+/// Budget OCTETS d'une page `list_sessions_page` en plus du count :
+/// les SessionMeta (commandes, options, modèles…) pèsent ~30 Ko pièce
+/// — une page de 25 entrées faisait ~750 Ko de frame NDJSON
+/// indivisible, re-téléchargée à chaque poll sur les connexions
+/// lentes (#415). La borne en octets rend la pagination robuste quelle
+/// que soit la corpulence des metas ; toujours au moins une entrée
+/// par page.
+const SESSION_PAGE_BYTES: usize = 48 * 1024;
+
+/// Budget OCTETS de la réponse `list_sessions_delta` (#564) : sous
+/// proto::MAX_FRAME_BYTES (64 Kio) avec l'enveloppe — le diff
+/// changed+removed est tronqué (`more`) plutôt que de produire une
+/// frame rejetée quand beaucoup de sessions bougent d'un coup.
+const SESSION_DELTA_BYTES: usize = 44 * 1024;
+
+/// Pas de quantification de `wait.secs` pour la `rev` (#564) : l'âge
+/// du waiter est recalculé à chaque sérialisation — sans quantification
+/// une session garée sous ac-wait serait « changée » à chaque tick et
+/// le delta ne gagnerait rien sur elle. Compromis assumé : l'âge servi
+/// (précis) peut diverger de la rev d'un pas, donc une entrée dont
+/// SEUL wait.secs bouge n'est pas resservie — le tooltip « depuis N s »
+/// peut afficher une valeur figée jusqu'à ~30 s pendant la première
+/// minute (puis `fmtDur` passe à la minute et l'écart devient
+/// invisible). Le coût : ~1 refresh de meta par tranche de 30 s sur
+/// les sessions garées — négligeable vs le tick à l'état inchangé.
+const WAIT_SECS_REV_BUCKET: f64 = 30.0;
+
+/// Révision courte d'une entrée de liste (#564) : empreinte du JSON
+/// réellement servi — `if_version` par session pour le delta
+/// `list_sessions_delta`. `DefaultHasher::new()` est déterministe
+/// (clés nulles) et serde_json trie les clés d'objet (Map = BTreeMap,
+/// pas de feature preserve_order) : la rev survit aux rechargements
+/// et reste comparable d'une ouverture à l'autre. Même motif que
+/// `catalogs_version`/`pr_list_version`. `wait.secs` est quantifié
+/// (cf. WAIT_SECS_REV_BUCKET) — seul champ volatile à la
+/// sérialisation ; tout autre champ (state, last_event_ts, queue_len,
+/// alive, context_used…) est un vrai changement et invalide sa
+/// session seule.
+pub(super) fn session_rev(v: &Value) -> String {
+    use std::hash::{Hash, Hasher};
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    let body = match v.pointer("/wait/secs").and_then(Value::as_f64) {
+        Some(secs) => {
+            let mut nv = v.clone();
+            if let Some(o) = nv.pointer_mut("/wait").and_then(Value::as_object_mut) {
+                o.insert("secs".into(), json!((secs / WAIT_SECS_REV_BUCKET).floor()));
+            }
+            serde_json::to_string(&nv).unwrap_or_default()
+        }
+        None => serde_json::to_string(v).unwrap_or_default(),
+    };
+    body.hash(&mut h);
+    format!("{:016x}", h.finish())
+}
+
+/// Calcule le diff `list_sessions_delta` (#564) sur une liste déjà
+/// triée : `known` = id → rev côté client. Retourne
+/// `(sessions, removed, more)` — sessions = entrées ajoutées/
+/// modifiées dans l'ordre servi, removed = ids disparus (triés),
+/// more = la borne `budget` a tronqué le diff (le client ré-applique
+/// puis re-demande avec ses rev fraîches jusqu'à `more: false`).
+/// La borne s'applique à l'ENSEMBLE removed+sessions : la première
+/// entrée peut dépasser le budget seulement si AUCUN item du diff
+/// n'a encore été émis — sinon une réponse faite d'ids supprimés
+/// plus une grosse meta pathologique dépasserait la frame (#564
+/// revue). `more` garantit la progression : au moins un item du
+/// diff tient toujours dans la borne.
+pub(super) fn sessions_delta_diff(
+    list: &[(SessionMeta, Arc<Session>)],
+    known: &std::collections::HashMap<String, String>,
+    budget: usize,
+) -> Result<(Vec<Value>, Vec<String>, bool)> {
+    // Ids courants — calculés depuis les metas seules (pas besoin
+    // de sérialiser pour le diff des suppressions).
+    let current: std::collections::HashSet<&str> =
+        list.iter().map(|(m, _)| m.id.as_str()).collect();
+    // Suppressions : ids connus absents de la liste courante,
+    // triés pour une réponse déterministe.
+    let mut removed: Vec<String> = known
+        .keys()
+        .filter(|id| !current.contains(id.as_str()))
+        .cloned()
+        .collect();
+    removed.sort();
+    // Sessions ajoutées/modifiées dans l'ordre de tri servi ; la
+    // borne octets s'applique à l'ensemble de la réponse (removed
+    // puis sessions) — `more` couvre les deux files.
+    let mut sessions: Vec<Value> = Vec::new();
+    let mut removed_out: Vec<String> = Vec::new();
+    let mut bytes = 0usize;
+    let mut more = false;
+    for id in &removed {
+        let sz = id.len() + 4;
+        if !removed_out.is_empty() && bytes + sz > budget {
+            more = true;
+            break;
+        }
+        bytes += sz;
+        removed_out.push(id.clone());
+    }
+    if !more {
+        for (m, s) in list {
+            let v = session_entry_json(m, s)?;
+            let rev = v
+                .get("rev")
+                .and_then(Value::as_str)
+                .unwrap_or_default()
+                .to_string();
+            if known.get(&m.id).map(String::as_str) == Some(rev.as_str()) {
+                continue;
+            }
+            let sz = serde_json::to_string(&v)?.len() + 4;
+            // Hors borne toléré seulement pour le TOUT premier item
+            // du diff (garantie de progression, miroir de la page) —
+            // `bytes` inclut déjà les `removed` servis.
+            if !(sessions.is_empty() && removed_out.is_empty()) && bytes + sz > budget {
+                more = true;
+                break;
+            }
+            bytes += sz;
+            sessions.push(v);
+        }
+        // `removed` tronquée OU sessions tronquées → plus à servir.
+        more = more || removed_out.len() < removed.len();
+    }
+    Ok((sessions, removed_out, more))
+}
+
+/// Entrée de liste complète : meta sérialisée + joints runtime
+/// (`last_event_ts`, `queue_len`, `alive`), catalogues élagués,
+/// garde-fou minimal par entrée (#421) et `rev` (#564) — le `rev` est
+/// calculé AVANT son insertion : l'empreinte couvre le contenu servi,
+/// pas la clé qui le porte (le client la renvoie dans `known`, le
+/// démon la recalcule à l'identique).
+fn session_entry_json(m: &SessionMeta, s: &Arc<Session>) -> Result<Value> {
+    let mut v = session_meta_json(m, s)?;
+    // Garde-fou par entrée (#421) : la borne `!sessions.is_empty()`
+    // laisse passer la PREMIÈRE entrée quelle que soit sa taille —
+    // une meta pathologique produisait des pages de 400 Ko,
+    // frames rejetées par le cap. Au-delà du budget, on réduit
+    // aux scalaires essentiels : une entrée ne doit JAMAIS à
+    // elle seule dépasser la frame.
+    if serde_json::to_string(&v)?.len() > SESSION_PAGE_BYTES {
+        v = minimal_session_json(m, s)?;
+    }
+    let rev = session_rev(&v);
+    if let Some(o) = v.as_object_mut() {
+        o.insert("rev".into(), json!(rev));
+    }
+    Ok(v)
 }
 
 /// Méta réduite aux scalaires — garde-fou par entrée (#421) : même

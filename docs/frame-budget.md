@@ -54,7 +54,8 @@ course de taupe #302/#367/#415/#421/#429.
 | `auth`, `auth_agent_*` | Requêtes/réponses courtes par construction (inputs ≤ 8 Kio) |
 | `new_session`, `attach_session`, `resume_session`, `fork_session`, `clear_session`, `sleep_session`, `rename_session`, `set_session_group`, `set_session_parent`, `delete_session`, `kill_session`, `session_set_steps`, `session_set_cwd`, `session_notice`, `set_mode`, `set_model`, `set_advisor`, `set_config_option`, `respond`, `peer_send`, `peer_spawn`, `cancel`, `subscribe` | Accusés courts `{session}` / échos — bornés par construction |
 | `list_sessions` | Garde proto-aware : dégradé scalaires puis erreur « use list_sessions_page » (#429) |
-| `list_sessions_page` | Page bornée en octets (#415/#367) + entrées sans catalogues (proto ≥ 2) |
+| `list_sessions_page` | Page bornée en octets (#415/#367) + entrées sans catalogues (proto ≥ 2) + `rev` par entrée (#564) |
+| `list_sessions_delta` | Diff borné en octets (~44 Kio, `removed`+`sessions` partagent le budget, `more` → rounds client) (#564) |
 | `list_native_sessions` | `bound_native_list` : troncature du plus grand tableau sous ~44 Kio (#429) |
 | `session_info` | Catalogues élidés proto ≥ 2 + `bound_catalogs` (#421) |
 | `session_catalogs` | `bound_catalogs` (#421) + `if_version` → `unchanged` sur empreinte du contenu (#551) |

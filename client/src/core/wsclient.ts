@@ -15,6 +15,13 @@
 import { t } from "../i18n";
 import { $, esc } from "./dom";
 import { perfProbes } from "./probe";
+import {
+  SESSIONS_DELTA_MAX_KNOWN,
+  SESSIONS_DELTA_MAX_ROUNDS,
+  applySessionsDelta,
+  deltaKnown,
+  sortedSessionRows,
+} from "./sessions-delta";
 
 type Pending = {
   resolve: (v: unknown) => void;
@@ -42,8 +49,8 @@ const DEDUP_METHODS = new Set([
   "component_logs", "component_catalog", "component_query",
   "component_choices",
   "forge_list", "pr_list", "pr_list_page", "pr_sync", "backlog_metrics",
-  "usage_stats", "list_sessions_page", "session_catalogs",
-  "subscribe",
+  "usage_stats", "list_sessions_page", "list_sessions_delta",
+  "session_catalogs", "subscribe",
 ]);
 
 type Row = Record<string, unknown>;
@@ -116,6 +123,18 @@ class WsClient {
     string,
     { version: string; cat: Record<string, unknown> }
   >();
+  /** Cache delta des `list_sessions` (#564, miroir de
+   *  `sessions_cache` du bridge Tauri, state.rs) : id → dernière
+   *  ligne reçue (avec son `rev`). `list_sessions_delta` n'envoie
+   *  que `known` = id→rev et le démon ne sert que le diff — un
+   *  refresh à état inchangé ne re-télécharge plus les métas à
+   *  chaque tick sidebar. Purgé à chaque mort de socket comme
+   *  `prCache`/`catalogsCache`. */
+  private sessionsCache = new Map<string, Row>();
+  /** Capacité `list_sessions_delta` : false = vieux démon
+   *  (« unknown variant » mémorisé — la pagination prend le relais
+   *  sans repayer l'aller-retour à chaque refresh). */
+  private sessionsDeltaOk = true;
   private lastNet = { at: 0, rx: 0, tx: 0 };
   /** Dernier octet reçu — du trafic entrant récent prouve le transport
    *  vivant même quand une requête expire (démon lent ≠ lien mort). */
@@ -259,6 +278,11 @@ class WsClient {
     }
     this.prCache.clear();
     this.catalogsCache.clear();
+    this.sessionsCache.clear();
+    // Nouvelle socket = possiblement un autre démon : la capacité
+    // delta est ré-évaluée (un « unknown variant » mémorisé ne doit
+    // pas survivre à un upgrade du démon, #564 revue).
+    this.sessionsDeltaOk = true;
     this.failAll(new Error(t("conn_offline")));
   }
 
@@ -296,6 +320,8 @@ class WsClient {
     this.ws = null;
     this.prCache.clear();
     this.catalogsCache.clear();
+    this.sessionsCache.clear();
+    this.sessionsDeltaOk = true;
     this.failAll(new Error(t("conn_offline")));
     this.emit("conn-dead", { conn: WEB_CONN, why: "websocket closed" });
     void this.reverifyToken();
@@ -466,11 +492,39 @@ class WsClient {
    *  rows mémorisées sans transfert. Le cache n'est remplacé qu'à la
    *  page terminale validée : une page malformée ou une pagination
    *  interrompue ne doit jamais empoisonner la dernière liste connue
-   *  bonne. */
+   *  bonne.
+   *
+   *  `list_sessions` passe par `list_sessions_delta` (#564) quand le
+   *  cache `sessionsCache` est peuplé : `known` = id→rev, le démon ne
+   *  sert que le diff — ~50 octets à état inchangé. « unknown variant »
+   *  → `sessionsDeltaOk = false` mémorisé et repli pagination ; le
+   *  plafond `known` garde la requête sous le cap de frame. */
   private async listAll(
     method: "pr_list" | "list_sessions",
     params: Record<string, unknown>,
   ): Promise<Row[]> {
+    if (
+      method === "list_sessions" &&
+      this.sessionsDeltaOk &&
+      this.sessionsCache.size > 0 &&
+      this.sessionsCache.size <= SESSIONS_DELTA_MAX_KNOWN
+    ) {
+      try {
+        return await this.listSessionsDelta();
+      } catch (e) {
+        const msg = e instanceof Error ? e.message : String(e);
+        if (isUnknownVariant(msg, "list_sessions_delta")) {
+          // Vieux démon : plus jamais d'essai delta sur cette socket —
+          // la pagination (qui remplit le cache) prend le relais.
+          this.sessionsDeltaOk = false;
+        } else if (!msg.includes("round limit")) {
+          throw e;
+        }
+        // « round limit » : diff pathologique qui ne converge pas —
+        // la pagination remplit le cache et le prochain refresh
+        // retentera un delta avec des rev fraîches (#564 revue).
+      }
+    }
     const pageMethod = `${method}_page`;
     const field = method === "pr_list" ? "prs" : "sessions";
     const cacheKey = method === "pr_list" ? JSON.stringify(params) : "";
@@ -552,11 +606,48 @@ class WsClient {
             rows: all.map((r) => ({ ...r })),
           });
         }
+        if (method === "list_sessions") {
+          // Liste complète validée : cache du delta (#564) — chaque
+          // entrée porte son `rev` (vieux démon : absent → la map
+          // `known` l'ignore et le delta, s'il existe, les resert).
+          this.sessionsCache.clear();
+          for (const r of all) {
+            const id = r.id;
+            if (typeof id === "string") this.sessionsCache.set(id, { ...r });
+          }
+        }
         return all;
       }
       offset = next;
     }
     throw new Error(`${pageMethod}: page limit exceeded`);
+  }
+
+  /** `list_sessions` via `list_sessions_delta` (#564) : chaque round
+   *  envoie `known` = id→rev du cache de travail et applique le diff
+   *  (`applySessionsDelta` — module sessions-delta). `more: true` =
+   *  le démon a tronqué le diff à sa borne octets : les `rev`
+   *  fraîchement reçues sortent les entrées servies du diff suivant,
+   *  convergence garantie. Le cache n'est remplacé qu'au `more: false`
+   *  validé : un delta interrompu n'érode jamais la dernière liste
+   *  connue bonne. */
+  private async listSessionsDelta(): Promise<Row[]> {
+    const byId = new Map<string, Row>();
+    for (const [id, row] of this.sessionsCache) byId.set(id, { ...row });
+    for (let round = 0; round < SESSIONS_DELTA_MAX_ROUNDS; round++) {
+      const v = await this.callInner<Record<string, unknown>>(
+        "list_sessions_delta",
+        { known: deltaKnown(byId) },
+      );
+      const more = applySessionsDelta(byId, v);
+      if (!more) {
+        const out = sortedSessionRows(byId, v?.total);
+        this.sessionsCache.clear();
+        for (const [id, row] of byId) this.sessionsCache.set(id, row);
+        return out;
+      }
+    }
+    throw new Error("list_sessions_delta: round limit exceeded");
   }
 
   private async callInner<T>(method: string, params: Record<string, unknown>): Promise<T> {

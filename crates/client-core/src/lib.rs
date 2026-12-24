@@ -1557,6 +1557,7 @@ fn req_heavy(name: &str) -> bool {
         name,
         "list_sessions"
             | "list_sessions_page"
+            | "list_sessions_delta"
             | "session_catalogs"
             | "pr_list"
             | "pr_list_page"
@@ -1586,6 +1587,7 @@ fn req_dedupable(name: &str) -> bool {
         "daemon_status"
             | "list_sessions"
             | "list_sessions_page"
+            | "list_sessions_delta"
             | "session_catalogs"
             | "list_agents"
             | "agent_caps"

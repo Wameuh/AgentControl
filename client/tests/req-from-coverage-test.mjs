@@ -51,6 +51,10 @@ const EXCEPTIONS = {
   // (list_sessions_all / pr_list_all) ; wsclient pagine côté web.
   // Le frontend n'appelle jamais ces variantes via `call`.
   list_sessions_page: "pagination interne du bridge Rust / wsclient web",
+  // Delta interne du bridge Rust / wsclient web (#564) : le frontend
+  // ne l'appelle jamais via `call` — list_sessions_all /
+  // listAll l'orchestrent avec repli sur la pagination.
+  list_sessions_delta: "delta interne du bridge Rust / wsclient web",
   pr_list_page: "pagination interne du bridge Rust / wsclient web",
   // Commande Tauri dédiée (commands/connect.rs::subscribe), pas le
   // pont `call` — le push d'événements a son propre canal.
