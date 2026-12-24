@@ -372,6 +372,43 @@ const subs9 = await waitSubs(9);
 check("t7b borne soldée : after_seq = 20", subs9[8] === "s1@20",
   JSON.stringify(subs9));
 
+// t8 — recovery interrompue puis ouverture à froid par replay initial :
+// la borne skipped ne doit PAS survivre. Pages events tenues →
+// recoverReplay de la reprise reste pendu ; le journal « grandit »
+// au-delà de REPLAY_WINDOW → la réouverture n'a plus de cache
+// couvrable (gap) et reconstruit la fenêtre via le replay initial —
+// même soldure que renderHistory/loadLatest. Sans elle, after_seq
+// resterait cloué à 20 et chaque flap re-téléchargerait le trou.
+await p.evaluate(() => {
+  window.__holdEvents = true; // pages events (limit≥100) retenues
+  for (let s = 21; s <= 30; s++) {
+    window.__J.push({ seq: s, ts: "x", type: "agent_text", text: "m" + s });
+  }
+  window.__lastSeq = 30;
+  window.__skipReplay = 25;   // reprise : seuls 25..30 poussés → skipped
+});
+await p.evaluate(() => window.__dead());
+const subs10 = await waitSubs(10);
+check("t8 reprise après_seq = 20 (borne skipped posée)",
+  subs10[9] === "s1@20", JSON.stringify(subs10));
+await sleep(500); // pushes 25..30 reçus (rxTop=30), recoverReplay en vol
+await p.evaluate(() => {
+  for (let s = 31; s <= 600; s++) {
+    window.__J.push({ seq: s, ts: "x", type: "agent_text", text: "g" + s });
+  }
+  window.__lastSeq = 600; // last_seq - curseur > REPLAY_WINDOW → gap → froid
+});
+await p.evaluate(() => window.__dead());
+const subs11 = await waitSubs(11);
+check("t8 ouverture à froid : replay initial after_seq = 400",
+  subs11[10] === "s1@400", JSON.stringify(subs11));
+await sleep(800); // 200 events de replay poussés → rxTop = 600
+await p.evaluate(() => window.__dead());
+const subs12 = await waitSubs(12);
+check("t8b borne soldée par replay initial : after_seq = 600",
+  subs12[11] === "s1@600", JSON.stringify(subs12));
+await p.evaluate(() => { window.__holdEvents = false; window.__releaseEvents(); });
+
 console.log(`${pass} PASS, ${fail} FAIL`);
 if (fail) {
   console.log("== subLog ==", JSON.stringify(await subLog()));

@@ -1198,6 +1198,14 @@ export class ChatView {
         this.replayBudget = Number(subRes.replay_events ?? 0);
         this.replayCounted = subRes.replay_events != null;
         this.replayFirstNoted = false;
+        // Fenêtre initiale = replay subscribe : reconstruction de queue
+        // à part entière — même soldure que renderHistory/loadLatest.
+        // Sans ça, une borne skipped ou des trous rxHoles survivant à
+        // une recovery interrompue gèleraient after_seq à chaque flap
+        // suivant. Plancher = replay_after : ≤ plancher = historique
+        // paginable ; les marqueurs dans la fenêtre (floor..ceil]
+        // restent bornants jusqu'à ce que leur contenu arrive.
+        if (initialReplay) this.settleRxThrough(floor);
       }
       if (telemetryActive() && annEv > 0) {
         this.replayAnn = annEv;
