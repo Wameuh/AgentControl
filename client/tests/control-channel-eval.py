@@ -10,10 +10,12 @@ Scénario : démon jetable (AGENTCONTROL_HOME temporaire) + session
 synthétique au journal ~520 Kio ; proxy TCP limitant le débit
 daemon->client ; client NDJSON qui subscribe (replay borné 500 events /
 512 Kio côté démon) puis envoie 12 sondes daemon_status espacées de 1,5 s.
-Le débit NEST PAS compressé — c'est le pire cas (SSH sans -C, TCP direct) ;
-le mode web avec permessage-deflate divise le volume par ~10.
+Le débit N'EST PAS compressé — c'est le pire cas (SSH sans -C, TCP
+direct) ; le mode web avec permessage-deflate divise le volume par ~10.
+Le bucket du proxy démarre plein : chaque mesure autorise une rafale
+initiale d'environ une seconde de débit.
 
-Usage : cargo build -p agentcontrol-daemon &&
+Usage : cargo build --release -p agentcontrol-daemon &&
         python3 client/tests/control-channel-eval.py [débit...]   # défaut 65536 32768 16384
 Env   : AC_DAEMON (défaut target/release/agentcontrol-daemon).
 Sortie : tableau des latences par sonde — mesure, pas un gate CI.
@@ -70,14 +72,12 @@ def free_port():
         return s.getsockname()[1]
 
 
-def start_proxy(rate, daemon_port, proxy_port, stop):
+def start_proxy(rate, daemon_port, listen_sock, stop):
     """Une connexion proxy->daemon ; débit daemon->client limité à `rate`
-    octets/s (bucket 1 s), client->daemon non limité."""
-    srv = socket.socket()
-    srv.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
-    srv.bind(("127.0.0.1", proxy_port))
-    srv.listen(1)
-    cli, _ = srv.accept()
+    octets/s (bucket 1 s), client->daemon non limité. `listen_sock` est
+    lié/écoute par l'appelant avant le thread — un bind raté lève là,
+    pas en silence ici."""
+    cli, _ = listen_sock.accept()
     up = socket.create_connection(("127.0.0.1", daemon_port))
     for s in (cli, up):
         s.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
@@ -184,23 +184,23 @@ class Client:
         return None
 
 
-def measure(rate, daemon_port, token, proxy_port):
-    """Un run : subscribe puis N_PROBES sondes pendant le flood."""
+def measure(rate, daemon_port, token):
+    """Un run : subscribe puis N_PROBES sondes pendant le flood.
+    Le socket d'écoute du proxy est bindé ici (port libre dédié à ce
+    run) — jamais de port deviné ni de collision avec un service local."""
+    listen_sock = socket.socket()
+    listen_sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+    listen_sock.bind(("127.0.0.1", 0))
+    listen_sock.listen(1)
+    proxy_port = listen_sock.getsockname()[1]
+
     stop = threading.Event()
     proxy_thread = threading.Thread(
-        target=lambda: start_proxy(rate, daemon_port, proxy_port, stop),
+        target=start_proxy, args=(rate, daemon_port, listen_sock, stop),
         daemon=True)
     proxy_thread.start()
-    # retry : le listen du proxy peut ne pas être armé à la 1re tentative
-    cli = None
-    for _ in range(50):
-        try:
-            cli = socket.create_connection(("127.0.0.1", proxy_port), timeout=30)
-            break
-        except OSError:
-            time.sleep(0.1)
-    if cli is None:
-        raise RuntimeError("proxy injoignable")
+
+    cli = socket.create_connection(("127.0.0.1", proxy_port), timeout=30)
     cli.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
     c = Client(cli, token)
 
@@ -211,7 +211,6 @@ def measure(rate, daemon_port, token, proxy_port):
     # sondes espacées — latence = réponse - envoi de CETTE sonde
     sent = []
     for _ in range(N_PROBES):
-        rid_holder = {}
         with c.lock:
             c.n += 1
             rid = c.n
@@ -236,6 +235,7 @@ def measure(rate, daemon_port, token, proxy_port):
     c.stop.set()
     try:
         cli.close()
+        listen_sock.close()
     except OSError:
         pass
     stop.set()
@@ -258,14 +258,13 @@ def measure(rate, daemon_port, token, proxy_port):
 
 def main():
     if not os.path.exists(DAEMON):
-        print(f"daemon introuvable: {DAEMON} — cargo build -p agentcontrol-daemon")
+        print(f"daemon introuvable: {DAEMON} — cargo build --release -p agentcontrol-daemon")
         sys.exit(2)
     rates = [int(x) for x in sys.argv[1:]] or [65536, 32768, 16384]
 
     home = tempfile.mkdtemp(prefix="ac-saturation-home-")
     PORT[0] = free_port()
     make_home(home)
-    proxy_base = free_port()
 
     env = dict(os.environ, AGENTCONTROL_HOME=home, HOME=home)
     daemon = subprocess.Popen([DAEMON], env=env,
@@ -292,9 +291,8 @@ def main():
             print("listener introuvable après 15 s")
             sys.exit(2)
 
-        # warm-up : auth seul pour valider le chemin
-        for i, rate in enumerate(rates):
-            r = measure(rate, PORT[0], token, proxy_base + i)
+        for rate in rates:
+            r = measure(rate, PORT[0], token)
             print(f"rate={r['rate']}B/s sub={r['replay_events']}ev/"
                   f"{r['replay_bytes']}B rx={r['rx']} pushes={r['pushes']} "
                   f"probes ok={r['ok']}/{r['n']}", flush=True)

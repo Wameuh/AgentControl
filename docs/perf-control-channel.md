@@ -1,6 +1,7 @@
-# Canal de contrôle séparé — évaluation (#563, suite C5 de perf-analysis)
+# Canal de contrôle séparé — évaluation (#563, suite C5 de l'analyse perf)
 
-Question posée par l'analyse perf (constat C5) : les réponses RPC sont
+Question posée par l'analyse perf du 2026-12-22 (constat C5, document
+local non commité `perf-analysis.md`) : les réponses RPC sont
 prioritaires dans la file userland du démon, mais une fois des centaines
 de Ko de replay copiés dans les buffers kernel/TCP/tunnel, une sonde
 `daemon_status` ne peut plus les doubler. Faut-il une **voie de contrôle
@@ -28,10 +29,12 @@ la question.
 
 Harnais : `client/tests/control-channel-eval.py`. Démon jetable +
 session synthétique au journal ~520 Kio ; proxy TCP limitant le débit
-daemon→client ; client NDJSON qui `subscribe` (replay borné à
-500 events / 512 Kio côté démon) puis envoie 12 sondes
-`daemon_status` espacées de 1,5 s. **Débit non compressé** = pire cas
-(SSH sans `-C`, TCP direct) ; le mode web divise le volume par ~10.
+daemon→client (bucket 1 s **démarrant plein** — une rafale initiale
+d'environ une seconde de débit est autorisée à chaque mesure) ; client
+NDJSON qui `subscribe` (replay borné à 500 events / 512 Kio côté démon)
+puis envoie 12 sondes `daemon_status` espacées de 1,5 s. **Débit non
+compressé** = pire cas (SSH sans `-C`, TCP direct) ; le mode web divise
+le volume par ~10.
 
 Résultat sur `next_release` (post-#624), replay de 507 830 o / 341 events :
 
@@ -121,7 +124,7 @@ Réévaluer un canal de contrôle si l'un de ces cas se produit :
 ## Reproduire
 
 ```sh
-cargo build -p agentcontrol-daemon   # ou AC_DAEMON=…/agentcontrol-daemon
+cargo build --release -p agentcontrol-daemon   # ou AC_DAEMON=…/agentcontrol-daemon
 python3 client/tests/control-channel-eval.py [65536 32768 16384]
 ```
 
