@@ -2638,9 +2638,21 @@ impl Daemon {
     /// `agentbacklog --list --all --json` → items, None si la lecture
     /// a échoué (le cycle avorte : aucune décision sur du flou).
     pub(crate) async fn orch_tasks(&self, bin: &str, ws: &Path) -> Option<Vec<Task>> {
-        let (rc, out, err) = run_out(&[bin, "--list", "--all", "--json"], ws)
-            .await
-            .ok()?;
+        self.tasks_list(bin, ws, &[]).await
+    }
+
+    /// `orch_tasks` avec `--db <path>` explicite — même lecture mais
+    /// DB désignée (server/metrics.rs : l'empreinte de cache et la
+    /// lecture visent structurellement le même fichier).
+    pub(crate) async fn orch_tasks_db(&self, bin: &str, ws: &Path, db: &Path) -> Option<Vec<Task>> {
+        let db_arg = db.to_string_lossy().into_owned();
+        self.tasks_list(bin, ws, &["--db", db_arg.as_str()]).await
+    }
+
+    async fn tasks_list(&self, bin: &str, ws: &Path, extra: &[&str]) -> Option<Vec<Task>> {
+        let mut argv = vec![bin, "--list", "--all", "--json"];
+        argv.extend_from_slice(extra);
+        let (rc, out, err) = run_out(&argv, ws).await.ok()?;
         if rc != 0 {
             warn!("orchestrator: agentbacklog --list rc={rc} err={err}");
             return None;

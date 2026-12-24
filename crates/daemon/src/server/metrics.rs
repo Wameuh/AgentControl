@@ -362,29 +362,93 @@ impl ItemsCache {
     }
 }
 
-/// Empreinte de la DB lue par `agentbacklog --list` : (mtime_ns,
-/// taille) de `backlog.db` et de ses fichiers WAL (`-wal`, `-shm`).
-/// En mode WAL toute écriture committée fait croître `-wal` ; le
-/// checkpoint périodique le tronque et met à jour `backlog.db` —
-/// l'un des trois bouge à chaque mutation, l'empreinte est donc une
-/// invalidation réelle. Le chemin est résolu comme le CLI :
-/// `$AGENTBACKLOG_DB` sinon `~/.agentbacklog/backlog.db`
-/// (`orch_tasks` ne passe pas de `--db` — même résolution, même DB).
-fn backlog_db_fingerprint() -> u64 {
-    let db = std::env::var_os("AGENTBACKLOG_DB")
-        .map(PathBuf::from)
-        .or_else(|| {
-            std::env::var_os("HOME").map(|h| Path::new(&h).join(".agentbacklog").join("backlog.db"))
-        });
-    db.as_deref().map(db_fingerprint).unwrap_or(0)
+/// Chemin de la DB agentbacklog, résolu comme le CLI et passé en
+/// `--db` explicite au `--list` : l'empreinte de cache et la lecture
+/// visent structurellement le même fichier (revue #628 — un chemin
+/// non expandé côté empreinte gèlerait le cache sur `~`/relatif).
+///
+/// Résolution = `Path(os.environ.get("AGENTBACKLOG_DB",
+/// DEFAULT_DB)).expanduser()` côté Python, les relatifs étant
+/// résolus par le sous-processus dans son cwd (`ws`) :
+///   - `AGENTBACKLOG_DB` prime, sinon `~/.agentbacklog/backlog.db`
+///     (`std::env::home_dir` = HOME puis repli passwd, comme
+///     `Path.home()`) ;
+///   - `~`/`~user` expandé (`expand_user` — `os.path.expanduser`) ;
+///   - relatif → joint à `ws`, le cwd du sous-processus.
+fn agentbacklog_db_path(ws: &Path) -> Option<PathBuf> {
+    let raw = match std::env::var_os("AGENTBACKLOG_DB") {
+        Some(v) => PathBuf::from(v),
+        None => std::env::home_dir()?
+            .join(".agentbacklog")
+            .join("backlog.db"),
+    };
+    let expanded = expand_user(&raw);
+    Some(if expanded.is_absolute() {
+        expanded
+    } else {
+        ws.join(expanded)
+    })
+}
+
+/// `os.path.expanduser` : `~` → home de l'utilisateur courant
+/// (`std::env::home_dir` = HOME puis repli passwd) ; `~user` → home
+/// de `user` via passwd. Python renvoie l'entrée inchangée quand le
+/// user est inconnu → idem ici : le chemin reste relatif à `ws`,
+/// exactement comme le CLI le résoudrait.
+fn expand_user(raw: &Path) -> PathBuf {
+    let Some(s) = raw.to_str() else {
+        return raw.to_path_buf();
+    };
+    let Some(rest) = s.strip_prefix('~') else {
+        return raw.to_path_buf();
+    };
+    let (user, tail) = match rest.find('/') {
+        Some(i) => (&rest[..i], &rest[i + 1..]),
+        None => (rest, ""),
+    };
+    let home = match user {
+        "" => std::env::home_dir(),
+        name => named_home(name),
+    };
+    match home {
+        Some(h) => h.join(tail),
+        None => raw.to_path_buf(),
+    }
+}
+
+/// Home d'un utilisateur nommé — `getpwnam`, comme le `pwd` de
+/// Python. `None` hors unix ou user inconnu.
+#[cfg(unix)]
+fn named_home(name: &str) -> Option<PathBuf> {
+    use std::ffi::CString;
+    use std::os::unix::ffi::OsStrExt;
+    let c = CString::new(name.as_bytes()).ok()?;
+    // SAFETY: getpwnam retourne un pointeur statique ou NULL ; on ne
+    // retient que pw_dir copié en PathBuf avant de rendre.
+    unsafe {
+        let pw = libc::getpwnam(c.as_ptr());
+        if pw.is_null() {
+            return None;
+        }
+        let dir = std::ffi::CStr::from_ptr((*pw).pw_dir);
+        Some(PathBuf::from(std::ffi::OsStr::from_bytes(dir.to_bytes())))
+    }
+}
+
+#[cfg(not(unix))]
+fn named_home(_name: &str) -> Option<PathBuf> {
+    None
 }
 
 /// Empreinte (mtime_ns, taille) des trois fichiers SQLite d'un chemin
-/// db — un fichier absent compte dans le hash (`None`), pas ignoré :
-/// la création du `-wal` change l'empreinte.
+/// db, préfixée par le chemin lui-même — deux DB distinctes ne
+/// partagent jamais d'empreinte. Un fichier absent compte dans le
+/// hash (`None`), pas ignoré : la création du `-wal` change
+/// l'empreinte.
 fn db_fingerprint(db: &Path) -> u64 {
     use std::hash::{Hash, Hasher};
     let mut h = std::collections::hash_map::DefaultHasher::new();
+    db.as_os_str().as_encoded_bytes().hash(&mut h);
     for suffix in ["", "-wal", "-shm"] {
         let mut p = db.as_os_str().to_os_string();
         p.push(suffix);
@@ -584,16 +648,19 @@ impl Daemon {
     /// Items `agentbacklog --list --all` pour les agrégats de
     /// `backlog_metrics`, via `ItemsCache` : hit = 3 `stat` sur les
     /// fichiers SQLite (~µs) au lieu du sous-processus + parse de
-    /// ~1,8 Mio ; miss = fetch complet puis mise en cache. Une
-    /// écriture committée sur la DB (append WAL ou checkpoint)
-    /// change l'empreinte → relecture au prochain appel — fraîcheur
-    /// exacte après mutation, aucun TTL à régler.
+    /// ~1,8 Mio ; miss = fetch complet puis mise en cache. Le chemin
+    /// DB est résolu une fois (`agentbacklog_db_path`, fidèle au CLI)
+    /// et passé en `--db` explicite : empreinte et lecture visent
+    /// structurellement le même fichier. Une écriture committée sur
+    /// la DB (append WAL ou checkpoint) change l'empreinte → relecture
+    /// au prochain appel — fraîcheur exacte après mutation, aucun TTL.
     async fn metrics_items(&self, bin: &str, ws: &Path) -> Option<Arc<Vec<Task>>> {
-        let fp = backlog_db_fingerprint();
+        let db = agentbacklog_db_path(ws)?;
+        let fp = db_fingerprint(&db);
         if let Some(items) = self.orch.metrics_items.get(fp) {
             return Some(items);
         }
-        let items = Arc::new(self.orch_tasks(bin, ws).await?);
+        let items = Arc::new(self.orch_tasks_db(bin, ws, &db).await?);
         self.orch.metrics_items.put(fp, Arc::clone(&items));
         Some(items)
     }
@@ -976,6 +1043,51 @@ mod tests {
         let missing = dir.join("absent.db");
         assert_eq!(db_fingerprint(&missing), db_fingerprint(&missing));
         std::fs::remove_dir_all(&dir).ok();
+    }
+
+    /// Résolution du chemin DB fidèle au CLI (`expanduser` + relatif
+    /// → cwd du sous-processus) — revue #628 : une empreinte calculée
+    /// sur le chemin brut gèlerait le cache pour `~`/relatif.
+    #[test]
+    fn expand_user_resout_comme_le_cli() {
+        // `~` → home (HOME env dans les tests).
+        let home = std::env::home_dir().unwrap();
+        assert_eq!(expand_user(Path::new("~")), home);
+        assert_eq!(
+            expand_user(Path::new("~/backlog/x.db")),
+            home.join("backlog/x.db")
+        );
+        // Chemin déjà absolu ou sans `~` → inchangé.
+        assert_eq!(
+            expand_user(Path::new("/tmp/x.db")),
+            PathBuf::from("/tmp/x.db")
+        );
+        assert_eq!(
+            expand_user(Path::new("relatif/x.db")),
+            PathBuf::from("relatif/x.db")
+        );
+        // `~user` connu → son home ; inconnu → inchangé (Python
+        // renvoie l'entrée telle quelle → relative au cwd du CLI).
+        #[cfg(unix)]
+        {
+            use std::os::unix::ffi::OsStrExt;
+            let pw = unsafe { libc::getpwuid(libc::getuid()) };
+            assert!(!pw.is_null());
+            let me = unsafe { std::ffi::CStr::from_ptr((*pw).pw_dir) };
+            let expected = PathBuf::from(std::ffi::OsStr::from_bytes(me.to_bytes()));
+            // Le login de l'uid courant — pas $USER (souvent absent ou
+            // différent du nom passwd, ex. conteneur root).
+            let name = unsafe { std::ffi::CStr::from_ptr((*pw).pw_name) };
+            let user = name.to_str().unwrap();
+            assert_eq!(
+                expand_user(Path::new(&format!("~{user}/x.db"))),
+                expected.join("x.db")
+            );
+        }
+        assert_eq!(
+            expand_user(Path::new("~ac566-no-such-user/x.db")),
+            PathBuf::from("~ac566-no-such-user/x.db")
+        );
     }
 
     /// Le cache ne sert que sous la même empreinte ; `put` remplace —
