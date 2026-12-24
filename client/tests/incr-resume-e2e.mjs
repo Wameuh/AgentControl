@@ -10,10 +10,15 @@
 //       curseur = 72).
 //  t2 — conn-dead + reconnect : le subscribe suivant doit partir de
 //       after_seq=72 (curseur), pas 61 (dernier seq rendu).
-//  t3 — marqueur refetch (push géant) non comblé + mort en vol : le
-//       trou borne le curseur → after_seq=72 tant que seq 73 n'est
-//       pas revenu avec contenu ; une fois la page events rendue,
-//       le curseur repasse à 73.
+//  t3 — marqueur refetch (push géant) + mort en vol pendant le
+//       rechargement : la vue est vide → rechargement honnête depuis
+//       after_seq=0, aucun event perdu ni dupliqué.
+//  t5 — reset de journal (nativeId) : after_seq=0, nouveau cycle seul.
+//  t6/t7 — replay `skipped` sur reprise : la borne rxSkipBound empêche
+//       le curseur de sauter le trou tant que recoverReplay n'a pas
+//       reconstruit la fenêtre ; une fois soldée, le skipped devient
+//       de l'historique paginable et la reconnexion repart de la queue
+//       (15 puis 20), sans retransmettre le trou à chaque flap.
 //
 // Usage : npm run build && node tests/incr-resume-e2e.mjs
 import puppeteer from "puppeteer-core";
@@ -227,7 +232,8 @@ await p.evaluate(() => document.querySelector('.sess[data-sid="s1"]')?.click());
 check("t1 subscribe initial", await waitFor(async () =>
   (await subLog()).length === 1));
 check("t1 data-seq max = 61 (updates sans nœud)",
-  (await lastDomSeq()) === 61, "dom=" + (await lastDomSeq()));
+  await waitFor(async () => (await lastDomSeq()) === 61),
+  "dom=" + (await lastDomSeq()));
 
 // t2 — reconnexion : after_seq = curseur 72, pas dernier rendu 61.
 await p.evaluate(() => window.__dead());
@@ -325,9 +331,10 @@ check("t5 DOM = nouveau journal seul (max seq 5)",
 
 // t6 — replay `skipped` sur reprise : curseur 5, journal 6..15, mais
 // le rejeu borné ne livre que le suffixe 12..15 (6..11 « skipped »).
-// Les seqs 6,7 sont de plus compactés (absents des pages events) :
-// le trou au curseur+1 ne pourra JAMAIS être comblé — rxCursor doit
-// rester borné à 5 (honnête) au lieu de sauter à 15 et perdre 6..11.
+// recoverReplay reconstruit la fenêtre 8..15 (6,7 compactés) : le
+// skipped devient de l'historique paginable → la borne est soldée et
+// la SECONDE reconnexion repart du curseur de la queue (15), pas du
+// curseur d'origine — sinon chaque flap re-téléchargerait le trou.
 await p.evaluate(() => {
   for (let s = 6; s <= 15; s++) {
     window.__J.push({ seq: s, ts: "x", type: "agent_text", text: "j" + s });
@@ -343,22 +350,27 @@ check("t6 reprise après_seq = curseur 5", subs6[5] === "s1@5",
 await sleep(600); // pushes + recoverReplay (pages 8..15) écoulés
 await p.evaluate(() => window.__dead());
 const subs7 = await waitSubs(7);
-check("t6b curseur borné à 5 : trou skipped+compacté non comblable",
-  subs7[6] === "s1@5", JSON.stringify(subs7));
+check("t6b borne soldée : after_seq = 15 (queue reconstruite)",
+  subs7[6] === "s1@15", JSON.stringify(subs7));
 
-// t7 — décompaction : seqs 6,7 de nouveau lisibles. La prochaine
-// récupération (pages events) livre le seq troué → rxHoles se lève →
-// le curseur repasse à 15.
-await p.evaluate(() => { window.__compactBefore = 0; });
+// t7 — nouveau skipped sur la suite : borne reposée à 15 puis soldée
+// à nouveau par la récupération — le cycle ne fige jamais le curseur.
+await p.evaluate(() => {
+  for (let s = 16; s <= 20; s++) {
+    window.__J.push({ seq: s, ts: "x", type: "agent_text", text: "k" + s });
+  }
+  window.__lastSeq = 20;
+  window.__skipReplay = 18; // rejoue ≥18 seulement → 16,17 skipped
+});
 await p.evaluate(() => window.__dead());
 const subs8 = await waitSubs(8);
-check("t7 reprise encore bornée à 5 (trou pas encore comblé)",
-  subs8[7] === "s1@5", JSON.stringify(subs8));
-await sleep(600); // recoverReplay lit 6..15 → trou levé
+check("t7 reprise après_seq = 15 (curseur courant)", subs8[7] === "s1@15",
+  JSON.stringify(subs8));
+await sleep(600);
 await p.evaluate(() => window.__dead());
 const subs9 = await waitSubs(9);
-check("t7b after_seq = 15 (trou skipped comblé par page events)",
-  subs9[8] === "s1@15", JSON.stringify(subs9));
+check("t7b borne soldée : after_seq = 20", subs9[8] === "s1@20",
+  JSON.stringify(subs9));
 
 console.log(`${pass} PASS, ${fail} FAIL`);
 if (fail) {

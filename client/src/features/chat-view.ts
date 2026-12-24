@@ -107,6 +107,11 @@ interface ConvCache {
    *  refetch, tête d'un replay `skipped`). */
   rxTop: number;
   rxHoles: number[];
+  /** Borne du trou `skipped` non récupéré (#562) — after_seq à ne pas
+   *  dépasser tant que recoverReplay n'a pas reconstruit la fenêtre ;
+   *  soldée par une récupération réussie (le skipped devient alors de
+   *  l'historique paginable, plus un trou à rejouer). */
+  rxSkipBound: number;
   scrollTop: number;
   /** « Stuck » au moment du stash : l'utilisateur était collé en bas —
    *  la restauration réépingle (et guérit l'écart de croissance async). */
@@ -133,18 +138,20 @@ export class ChatView {
    *  (swapé avec ConvCache comme renderedSeqs) : `rxTop` = plus haut seq
    *  observé via appendEvent (rendu, tamponné, coalescé — tout chemin) ;
    *  `rxHoles` = seqs dont le contenu n'est PAS reçu mais reste
-   *  récupérable : marqueur `refetch` (push >256 Kio remplacé) et tête
-   *  d'un replay `skipped` non récupéré — le curseur reste borné sous
-   *  eux jusqu'à ce qu'une page events les livre. PAS de détection de
-   *  sauts de seq : la continuité n'est pas un invariant (replay
-   *  coalescé, compaction du journal) — un « trou » ainsi détecté
-   *  pourrait ne jamais se combler et gelerait le curseur. after_seq à
-   *  la réouverture = rxCursor(), pas le dernier seq rendu : les
-   *  tool_call_update et les events tamponnés ne laissent aucune trace
-   *  dans data-seq — s'en servir rejouerait inutilement une queue
-   *  d'events déjà reçus. */
+   *  récupérable : marqueur `refetch` (push >256 Kio remplacé) — le
+   *  curseur reste borné sous eux jusqu'à ce qu'une page events les
+   *  livre. `rxSkipBound` = borne du trou `skipped` d'un replay borné
+   *  sur reprise : soldée par recoverReplay (le skipped devient de
+   *  l'historique paginable). PAS de détection de sauts de seq : la
+   *  continuité n'est pas un invariant (replay coalescé, compaction du
+   *  journal) — un « trou » ainsi détecté pourrait ne jamais se combler
+   *  et gelerait le curseur. after_seq à la réouverture = rxCursor(),
+   *  pas le dernier seq rendu : les tool_call_update et les events
+   *  tamponnés ne laissent aucune trace dans data-seq — s'en servir
+   *  rejouerait inutilement une queue d'events déjà reçus. */
   private rxTop = 0;
   private rxHoles = new Set<number>();
+  private rxSkipBound = 0;
   private renderedCount = 0;
   // Seqs des events présents dans le DOM — dédup anti re-rendu (voir
   // appendEvent) ; swapé avec ConvCache comme le reste de l'état de vue.
@@ -666,6 +673,7 @@ export class ChatView {
       lastSeq,
       rxTop: this.rxTop,
       rxHoles: [...this.rxHoles],
+      rxSkipBound: this.rxSkipBound,
       scrollTop: scroll,
       atBottom,
       ts: Date.now(),
@@ -720,6 +728,7 @@ export class ChatView {
     this.maxRendered = c.lastSeq; // dernier seq rendu = borne haute du cache
     this.rxTop = c.rxTop;
     this.rxHoles = new Set(c.rxHoles);
+    this.rxSkipBound = c.rxSkipBound;
     this.renderedCount = c.renderedCount;
     this.hasMoreHistory = c.hasMoreHistory;
     this.hasMoreNewer = c.hasMoreNewer;
@@ -1221,14 +1230,15 @@ export class ChatView {
     // events les plus vieux du trou n'ont PAS été reçus — le suffixe
     // seul ne suffit pas. Si recoverReplay est abandonné (open périmé,
     // changement de session), le curseur ne doit pas avoir franchi ce
-    // manque : trou explicite au premier seq après le curseur — le
-    // prochain after_seq rejoue tout le trou (dédup au rendu), borné
-    // par la fenêtre de rattrapage du démon. Le trou se lève dès
-    // qu'une page events livre ce seq (recoverReplay, scroll-up) ;
-    // sans ça il borne le curseur — honnête, jamais de perte.
+    // manque : borne explicite à afterSeq — le prochain after_seq
+    // rejoue tout le trou (dédup au rendu), borné par la fenêtre de
+    // rattrapage du démon. Une récupération RÉUSSIE solde la borne :
+    // le skipped devient de l'historique paginable (comme avant la
+    // fenêtre reconstruite), plus un trou à rejouer à chaque flap.
     const skippedResume = !initialReplay && !eventsWindow && afterSeq > 0 &&
       Number(subRes?.skipped ?? 0) > 0;
-    if (skippedResume) this.rxHoles.add(afterSeq + 1);
+    if (skippedResume && (!this.rxSkipBound || afterSeq < this.rxSkipBound))
+      this.rxSkipBound = afterSeq;
     // À froid, le suffixe borné EST la fenêtre initiale (#619). Seul
     // un suffixe ajouté à un historique existant laisserait un trou.
     if (skippedResume && this.jumpSeq === jump) {
@@ -1345,6 +1355,9 @@ export class ChatView {
       if (stale()) return;
       this.hasMoreNewer = false;
       this.renderHistory(chunks, head);
+      // Fenêtre reconstruite : le skipped du replay borné est soldé —
+      // livré s'il était dedans, relégué à la pagination sinon.
+      this.rxSkipBound = 0;
       if (!this.opening) this.flushPendingLive();
     } catch (e) {
       if (stale()) return;
@@ -2282,10 +2295,11 @@ export class ChatView {
    *  curseur sous lui tant que son contenu n'est pas revenu par une
    *  page events — sinon le subscribe sauterait l'event géant. */
   private rxCursor(): number {
-    if (!this.rxHoles.size) return this.rxTop;
-    let m = Infinity;
-    for (const h of this.rxHoles) if (h < m) m = h;
-    return m - 1;
+    let m = this.rxTop;
+    if (this.rxSkipBound > 0 && this.rxSkipBound < m) m = this.rxSkipBound;
+    if (!this.rxHoles.size) return m;
+    for (const h of this.rxHoles) if (h - 1 < m) m = h - 1;
+    return m;
   }
 
   /** Reset du curseur de reprise — changement de conversation ou de
@@ -2294,6 +2308,7 @@ export class ChatView {
   private resetRx() {
     this.rxTop = 0;
     this.rxHoles.clear();
+    this.rxSkipBound = 0;
   }
 
   /** Enregistre un event observé pour le curseur de reprise — appelé à
@@ -2789,7 +2804,7 @@ export class ChatView {
     try {
       for (const ev of events) {
         // Contenu reçu même si le nœud est dédupliqué ou sans rendu
-        // propre — noteRx lève les trous rxHoles/rxGaps correspondants.
+        // propre — noteRx lève les trous rxHoles correspondants.
         this.noteRx(ev);
         if (this.renderedSeqs.has(ev.seq)) continue;
         if (ev.seq < this.minRendered) this.minRendered = ev.seq;
