@@ -1215,7 +1215,12 @@ export class ChatView {
         this.replayFloor = floor;
         // Drain de replay en cours → prefetch suspendu (#565) : soldé
         // au plafond dans appendEvent ou borné par REPLAY_DRAIN_MAX_MS.
-        this.replayDraining = true;
+        // Déjà écoulé ? Les events poussés pendant l'open (la pompe
+        // subscribe émet avant la réponse invoke — course Tauri
+        // documentée plus bas) ont déjà passé noteRx : rxTop ≥ plafond
+        // = tout le rattrapage est reçu, télémétrie on ou off — ne pas
+        // suspendre le prefetch jusqu'à la borne pour rien.
+        this.replayDraining = this.rxTop < ceil;
         this.replayDrainAt = Date.now();
         this.replayExact = subRes.replay_to != null;
         this.replayBudget = Number(subRes.replay_events ?? 0);

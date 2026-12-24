@@ -11,6 +11,7 @@ register(new URL("./lib/ts-ext-loader.mjs", import.meta.url));
 
 const {
   PrefetchPlanner,
+  PrefetchScheduler,
   ConnMeter,
   budgetFactor,
   candidateScore,
@@ -288,6 +289,96 @@ function pass(planner, now, sessions, currentId) {
   ok(bigLaunched, `grosse session candidate (ordre: ${keys})`);
   ok(launches.length <= 3, `${launches.length} lancés avec big à 200Kio`);
   ok(deferred.budget > 0, `${deferred.budget} reportés à cause de big`);
+}
+
+// --- Cas 11 : scheduler — la concurrence ne gaspille plus les reports --
+// MAX_INFLIGHT borne les vols : les candidates au-delà des slots
+// attendent leur tour et reçoivent leur reserve() (budget + streak)
+// au moment du lancement — avant, elles restaient invisibles et les
+// mêmes sessions gagnaient à chaque passe (#565 revue).
+{
+  const planner = new PrefetchPlanner({ now: () => T0 });
+  const sessions = Array.from({ length: 12 }, (_, i) =>
+    sess(`s${i}`, { active: true, ageMs: 1000 * (12 - i) }),
+  );
+  const launched = [];
+  const drains = [];
+  const sched = new PrefetchScheduler(
+    (c, now) => planner.reserve(c, now),
+    (c, l) => launched.push({ key: c.key, l }),
+    { maxInflight: 3, now: () => T0, onDrain: (s) => drains.push(s) },
+  );
+  sched.submit(planner.plan(T0, sessions));
+  ok(launched.length === 3, `3 vols max au tick (eu ${launched.length})`);
+  // Solde chaque vol terminé → done() libère un slot → la file avance.
+  // Settle au montant réservé : le budget reste le facteur limitant.
+  const doneKeys = new Set();
+  let guard = 0;
+  while (guard++ < 50) {
+    const f = launched.find((x) => !doneKeys.has(x.key));
+    if (!f) break;
+    doneKeys.add(f.key);
+    f.l.settle(PREFETCH_EST_BYTES, T0);
+    sched.done(f.key);
+  }
+  ok(launched.length === 8, `${launched.length} tentés (budget = 8 vols)`);
+  ok(drains.length === 1, `onDrain appelé une fois (eu ${drains.length})`);
+  ok(
+    drains[0]?.launched === 8 && drains[0]?.deferredBudget === 4,
+    `stats exactes : 8 lancés / 4 reportés budget ` +
+      `(eu ${drains[0]?.launched}/${drains[0]?.deferredBudget})`,
+  );
+  // Les 4 reportés ont leur streak → à la passe suivante ils passent
+  // devant (rotation de bout en bout, plus de famine).
+  const deferredKeys = new Set(
+    sessions.map((s) => `default:${s.id}`).filter(
+      (k) => !launched.some((x) => x.key === k),
+    ),
+  );
+  // La passe 2 est bornée pareil : on solde pour tout tenter.
+  const l2 = [];
+  const drains2 = [];
+  const sched3 = new PrefetchScheduler(
+    (c, now) => planner.reserve(c, now),
+    (c, l) => l2.push({ key: c.key, l }),
+    { maxInflight: 3, now: () => T0 + 60_000, onDrain: (s) => drains2.push(s) },
+  );
+  sched3.submit(planner.plan(T0 + 120_000, sessions));
+  const done2 = new Set();
+  guard = 0;
+  while (guard++ < 50) {
+    const f = l2.find((x) => !done2.has(x.key));
+    if (!f) break;
+    done2.add(f.key);
+    f.l.settle(PREFETCH_EST_BYTES, T0 + 120_000);
+    sched3.done(f.key);
+  }
+  const l2keys = new Set(l2.map((x) => x.key));
+  ok(
+    [...deferredKeys].every((k) => l2keys.has(k)),
+    "les reportés de la passe 1 passent à la passe 2 (scheduler)",
+  );
+}
+
+// --- Cas 12 : scheduler — busy conserve la file, rien ne part ---------
+{
+  const planner = new PrefetchPlanner({ now: () => T0 });
+  const sessions = [
+    sess("b1", { active: true }),
+    sess("b2", { active: true, ageMs: 2000 }),
+  ];
+  let busy = true;
+  const launched = [];
+  const sched = new PrefetchScheduler(
+    (c, now) => planner.reserve(c, now),
+    (c) => launched.push(c.key),
+    { isBusy: () => busy, now: () => T0 },
+  );
+  sched.submit(planner.plan(T0, sessions));
+  ok(launched.length === 0, "busy → aucun lancement");
+  busy = false;
+  sched.done("default:b1"); // libère un slot (aucun vol réel) → pump
+  ok(launched.length === 2, `file reprise après busy (${launched.length})`);
 }
 
 console.log(fails ? `\n${fails} échec(s)` : "\nTous les tests passent");

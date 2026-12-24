@@ -13,7 +13,7 @@
 
 import { invoke } from "./bridge";
 import { logUi, showErr } from "./dom";
-import { noteRpcLatency } from "./linkq";
+import { isLightRpc, noteRpcLatency } from "./linkq";
 import { perfProbes, wireBytes } from "./probe";
 import { t } from "../i18n";
 import type { ConnLive } from "./types";
@@ -160,7 +160,11 @@ export async function call<T = unknown>(
     // Horloge toujours armée : la latence des RPC légères alimente le
     // signal de congestion du prefetch (core/linkq, #565) — indépendante
     // de la télémétrie, un performance.now() par appel ne coûte rien.
+    // Seuls les appels réellement légers (isLightRpc — petites pages
+    // events incluses, historiques exclus) mesurent la santé du lien.
     const rt0 = performance.now();
+    const linkKey = ck || currentConn() || "";
+    const light = isLightRpc(method, p);
     const t1 = probe ? rt0 : 0;
     const txB = probe ? wireBytes(p) : 0;
     flight?.(1);
@@ -169,14 +173,14 @@ export async function call<T = unknown>(
       r = await invoke<T>("call", { method, params: p });
     } catch (e) {
       probe?.(method, performance.now() - t1, 0, txB);
-      noteRpcLatency(ck || currentConn() || "", method, performance.now() - rt0);
+      if (light) noteRpcLatency(linkKey, performance.now() - rt0);
       throw e;
     } finally {
       flight?.(-1);
     }
     const rxB = probe ? wireBytes(r) : 0;
     probe?.(method, performance.now() - t1, rxB, txB);
-    noteRpcLatency(ck || currentConn() || "", method, performance.now() - rt0);
+    if (light) noteRpcLatency(linkKey, performance.now() - rt0);
     if (traced) {
       const sid =
         r && typeof r === "object" && "session" in r

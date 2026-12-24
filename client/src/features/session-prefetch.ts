@@ -25,6 +25,7 @@ import type { AcEvent, SessionMeta } from "../core/types";
 import type { TailCache } from "./tail-cache";
 import {
   PrefetchPlanner,
+  PrefetchScheduler,
   type Launch,
   type PlanSession,
 } from "./prefetch-budget";
@@ -49,8 +50,8 @@ export function prefetchIntervalMs(): number {
 export class SessionPrefetch {
   private timer: number | undefined;
   private lastRun = 0;
-  private inflight = new Map<string, Launch>();
   private planner: PrefetchPlanner;
+  private scheduler: PrefetchScheduler;
   private tails: TailCache;
   /** Session visible en chargement/replay (injecté par chat-view) :
    *  tant qu'elle est vraie aucune requête de prefetch ne part — le
@@ -70,6 +71,32 @@ export class SessionPrefetch {
       // fusionnée — les grosses sessions réserve leur vraie taille.
       tailEstimate: (id) => tails.peek(id)?.rxBytes,
     });
+    // File de lancement (#565 revue) : MAX_INFLIGHT borne les vols, les
+    // candidates en attente sont tentées dès qu'un slot se libère —
+    // chacune reçoit son reserve() (budget, streak anti-starvation,
+    // télémétrie) au lieu d'être invisible jusqu'à la passe suivante.
+    this.scheduler = new PrefetchScheduler(
+      (c, now) => this.planner.reserve(c, now),
+      (c, l) => void this.fetch(c.session as SessionMeta, c.key, c.conn, l),
+      {
+        maxInflight: MAX_INFLIGHT,
+        isBusy: () => this.isBusy(),
+        // Télémétrie bornée (#565) : une ligne par passe au plus, et
+        // seulement quand quelque chose a été reporté — de quoi vérifier
+        // les octets économisés sans noyer client.log.
+        onDrain: (s) => {
+          const dn =
+            s.deferredBudget + s.deferredLink + s.deferredCongested;
+          if (dn === 0) return;
+          logUi(
+            "debug",
+            `prefetch: ${s.launched} lancés, ${dn} reportés ` +
+              `(budget ${s.deferredBudget}, lien ${s.deferredLink}, ` +
+              `congestion ${s.deferredCongested})`,
+          );
+        },
+      },
+    );
   }
 
   start() {
@@ -80,7 +107,7 @@ export class SessionPrefetch {
     this.timer = window.setInterval(() => void this.tick(), TICK_MS);
   }
 
-  private async tick() {
+  private tick() {
     const ms = prefetchIntervalMs();
     const now = Date.now();
     if (!ms) {
@@ -93,43 +120,16 @@ export class SessionPrefetch {
     // revérifie toutes les 5 s et l'intervalle reste consommé : pas de
     // rafale de rattrapage à la fin du replay non plus.
     if (this.isBusy()) return;
-    await this.run(now);
+    this.run(now);
   }
 
-  private async run(now: number) {
+  private run(now: number) {
     const candidates = this.planner.plan(
       now,
       app.lastSessions as PlanSession[],
       app.current?.id,
     );
-    let launched = 0;
-    const deferred = { budget: 0, link: 0, congested: 0 };
-    for (const c of candidates) {
-      if (this.inflight.size >= MAX_INFLIGHT) break;
-      if (this.inflight.has(c.key)) continue;
-      const r = this.planner.reserve(c, now);
-      if (!r.ok) {
-        if (r.reason === "link") deferred.link++;
-        else if (r.reason === "congested") deferred.congested++;
-        else deferred.budget++;
-        continue;
-      }
-      this.inflight.set(c.key, r.launch);
-      launched++;
-      void this.fetch(c.session as SessionMeta, c.key, c.conn, r.launch);
-    }
-    // Télémétrie bornée (#565) : une ligne par passe au plus, et
-    // seulement quand quelque chose a été différé — de quoi vérifier
-    // les octets économisés sans noyer client.log.
-    const deferredN = deferred.budget + deferred.link + deferred.congested;
-    if (deferredN > 0 || launched === 0) {
-      logUi(
-        "debug",
-        `prefetch: ${launched} lancés, ${deferredN} reportés ` +
-          `(budget ${deferred.budget}, lien ${deferred.link}, ` +
-          `congestion ${deferred.congested})`,
-      );
-    }
+    this.scheduler.submit(candidates);
   }
 
   private async fetch(
@@ -165,7 +165,7 @@ export class SessionPrefetch {
       if (!isConnLost(e, conn)) logUi("warn", `prefetch ${k}: ${e}`);
     } finally {
       launch.settle(bytes, Date.now());
-      this.inflight.delete(k);
+      this.scheduler.done(k);
     }
   }
 }

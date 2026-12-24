@@ -373,3 +373,109 @@ export class PrefetchPlanner {
     };
   }
 }
+
+/** Stats d'une passe, remises une fois la file vide — télémétrie
+ *  bornée (logUi debug côté session-prefetch). */
+export interface RunStats {
+  launched: number;
+  deferredBudget: number;
+  deferredLink: number;
+  deferredCongested: number;
+}
+
+export interface SchedulerOpts {
+  /** Requêtes simultanées max (défaut 3 — l'ancien MAX_INFLIGHT). */
+  maxInflight?: number;
+  /** Vrai tant que la session visible charge/rejoue : les lancements
+   *  en attente sont conservés, pas perdus — repris au prochain
+   *  done()/submit quand la disponibilité revient. */
+  isBusy?: () => boolean;
+  /** Appelé une fois par passe quand la file est vide. */
+  onDrain?: (stats: RunStats) => void;
+  now?: () => number;
+}
+
+/** File de lancement du prefetch (#565 revue) : les candidates d'une
+ *  passe ne sont PAS toutes tentées d'un coup — la borne de
+ *  concurrence (maxInflight) ne laisse partir que quelques fetches au
+ *  tick ; les suivantes attendent qu'un slot se libère (done()) et
+ *  reçoivent alors leur reserve() — budget, streak anti-starvation et
+ *  télémétrie restent exacts. Sans ça les candidates hors top-N ne
+ *  voyaient jamais d'échec de budget (donc pas de bonus de report) et
+ *  les mêmes sessions gagnantes étaient reforcées par le bonus inTail
+ *  — famine durable des autres. */
+export class PrefetchScheduler {
+  private pending: Candidate[] = [];
+  private inflight = new Set<string>();
+  private launched = 0;
+  private deferred = { budget: 0, link: 0, congested: 0 };
+  private drained = false;
+  private readonly reserveFn: (
+    c: Candidate,
+    now: number,
+  ) => ReserveResult;
+  private readonly startFetch: (c: Candidate, launch: Launch) => void;
+  private readonly opts: SchedulerOpts;
+
+  constructor(
+    reserveFn: (c: Candidate, now: number) => ReserveResult,
+    startFetch: (c: Candidate, launch: Launch) => void,
+    opts: SchedulerOpts = {},
+  ) {
+    this.reserveFn = reserveFn;
+    this.startFetch = startFetch;
+    this.opts = opts;
+  }
+
+  /** Nouvelle passe : remplace la file en attente (les vols en cours
+   *  survivent — leur done() libérera un slot pour la suite). */
+  submit(candidates: Candidate[]): void {
+    this.pending = candidates.filter((c) => !this.inflight.has(c.key));
+    this.launched = 0;
+    this.deferred = { budget: 0, link: 0, congested: 0 };
+    this.drained = false;
+    this.pump();
+  }
+
+  /** Un fetch s'est terminé — succès ou échec : libère son slot et
+   *  tente la candidate suivante de la file. */
+  done(key: string): void {
+    this.inflight.delete(key);
+    this.pump();
+  }
+
+  /** Tente de lancer les candidates en attente tant que des slots et
+   *  du budget existent. Chaque reserve() est fait AU MOMENT du
+   *  lancement : les settles des fetchs terminés entre-temps ont déjà
+   *  libéré la fenêtre — plus de candidate gaspillées par un plafond
+   *  de concurrence qui n'est pas une contrainte budgétaire. */
+  private pump(): void {
+    if (this.opts.isBusy?.()) return;
+    const now = this.opts.now?.() ?? Date.now();
+    const max = this.opts.maxInflight ?? 3;
+    while (this.pending.length && this.inflight.size < max) {
+      const c = this.pending.shift()!;
+      if (this.inflight.has(c.key)) continue;
+      const r = this.reserveFn(c, now);
+      if (!r.ok) {
+        if (r.reason === "link") this.deferred.link++;
+        else if (r.reason === "congested") this.deferred.congested++;
+        else this.deferred.budget++;
+        continue;
+      }
+      this.inflight.add(c.key);
+      this.launched++;
+      this.startFetch(c, r.launch);
+    }
+    if (!this.drained && !this.pending.length) {
+      this.drained = true;
+      const d = this.deferred;
+      this.opts.onDrain?.({
+        launched: this.launched,
+        deferredBudget: d.budget,
+        deferredLink: d.link,
+        deferredCongested: d.congested,
+      });
+    }
+  }
+}
