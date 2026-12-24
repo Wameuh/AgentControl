@@ -217,17 +217,28 @@ pub enum DecompressFail {
     TooLarge,
 }
 
+/// Fenêtre LZ77 DEFLATE — 32 Kio de plaintext historique conservés
+/// pour être réinjectés comme dictionnaire après un `BFINAL`
+/// (RFC 7692 §7.2.2 : la continuité de fenêtre n'a pas d'exception
+/// pour les blocs finalisés).
+const LZ77_WINDOW: usize = 32 * 1024;
+
 /// Décompresseur côté serveur ← client. Symétrique : la fenêtre est
 /// conservée entre messages ; le client peut aussi envoyer un message
 /// non compressé (RSV1 absent) — ce cas ne passe pas par ici.
 pub struct PmdDecompress {
     d: Decompress,
+    /// Derniers ≤32 Kio de plaintext produit — fenêtre de secours
+    /// réinjectée via `set_dictionary` quand un flux `BFINAL` force
+    /// un `reset` (l'état inflate est terminé, pas la fenêtre LZ77).
+    hist: Vec<u8>,
 }
 
 impl PmdDecompress {
     pub fn new() -> Self {
         Self {
             d: Decompress::new(false),
+            hist: Vec::new(),
         }
     }
 
@@ -254,15 +265,14 @@ impl PmdDecompress {
     ///
     /// `BFINAL=1` : la RFC 7692 §7.2.3.4/§7.2.3.5 autorise des blocs
     /// DEFLATE finalisés au sein d'un message — `decompress_vec` rend
-    /// alors `Status::StreamEnd` avant la fin de l'entrée. Les octets
-    /// restants (padding + éventuel nouveau flux) sont traités après
-    /// `reset(false)` : un pair qui clôt son flux par `BFINAL` a
-    /// forcément terminé son propre compresseur (zlib `deflateReset`)
-    /// et ne peut pas référencer l'historique d'avant sans
-    /// dictionnaire, que PMD ne définit pas — la fenêtre LZ77 repart
-    /// donc vide des deux côtés. Comme un récepteur zlib, on ignore
-    /// le reliquat s'il ne forme pas un flux valide (padding après la
-    /// fin de stream) ; s'il forme un vrai flux, il est décodé.
+    /// alors `Status::StreamEnd` avant la fin de l'entrée. Le flux
+    /// inflate est terminé mais PAS la fenêtre LZ77 (RFC 7692 §7.2.2
+    /// — le context takeover survit aux frontières de flux) : on
+    /// `reset(false)` puis on réinjecte les derniers 32 Kio de
+    /// plaintext via `set_dictionary`, et les octets restants (blocs
+    /// suivants du message) sont décodés normalement. Le seul reliquat
+    /// toléré est notre propre queue `SYNC_TAIL` ; toute autre entrée
+    /// invalide ou tronquée est `Corrupt`.
     ///
     /// Les compteurs `total_in/out` sont lus en deltas PAR APPEL :
     /// `reset` les remet à zéro en cours de message.
@@ -275,55 +285,70 @@ impl PmdDecompress {
         // Même politique de réserve que compress() : petit au départ,
         // 64 Kio ensuite.
         let mut quantum = CHUNK_RESERVE.min(msg.len().saturating_mul(8).saturating_add(512));
-        // Vrai dès qu'un flux DEFLATE complet (BFINAL) a été vu : le
-        // reliquat d'entrée devient alors du padding ou un nouveau
-        // flux facultatif — plus besoin de l'exiger intégralement.
+        // Vrai dès qu'un flux DEFLATE complet (BFINAL) a été vu.
         let mut stream_done = false;
+        // Portion d'`out` déjà pliée dans `self.hist`.
+        let mut hist_fed = 0usize;
         loop {
+            // Après un StreamEnd, si le seul reliquat est notre queue
+            // SyncFlush elle est dénuée de sens (le flux est terminé)
+            // — on la saute au lieu de la parser en bloc incomplet.
+            if stream_done && pos + SYNC_TAIL.len() == input.len() && input[pos..] == SYNC_TAIL[..]
+            {
+                pos = input.len();
+                break;
+            }
             out.reserve(quantum);
             quantum = CHUNK_RESERVE;
             let spare = out.capacity() - out.len();
             let (tin, tout) = (self.d.total_in(), self.d.total_out());
-            let status = match self
+            let status = self
                 .d
                 .decompress_vec(&input[pos..], &mut out, FlushDecompress::Sync)
-            {
-                Ok(s) => s,
-                Err(_) if stream_done => break, // padding après StreamEnd
-                Err(_) => return Err(DecompressFail::Corrupt),
-            };
+                .map_err(|_| DecompressFail::Corrupt)?;
             pos += (self.d.total_in() - tin) as usize;
             let produced = (self.d.total_out() - tout) as usize;
+            // Plie la sortie dans l'historique LZ77 (32 Kio max) —
+            // nécessaire si un BFINAL survient en cours de message.
+            self.hist.extend_from_slice(&out[hist_fed..]);
+            hist_fed = out.len();
+            if self.hist.len() > LZ77_WINDOW {
+                let excess = self.hist.len() - LZ77_WINDOW;
+                self.hist.drain(..excess);
+            }
             if out.len() > max_out {
                 return Err(DecompressFail::TooLarge);
             }
             if matches!(status, Status::StreamEnd) {
                 stream_done = true;
                 self.d.reset(false);
+                // Restaure la fenêtre LZ77 : sans dictionnaire, les
+                // back-references au-delà de la frontière BFINAL
+                // (légales, §7.2.2) échoueraient — et l'erreur serait
+                // avalée ou corromprait le message.
+                if !self.hist.is_empty() {
+                    let h = &self.hist[..];
+                    self.d
+                        .set_dictionary(h)
+                        .map_err(|_| DecompressFail::Corrupt)?;
+                }
                 continue;
             }
             if pos >= input.len() && produced < spare {
                 break; // entrée consommée, sortie drainée
             }
             if self.d.total_in() == tin && self.d.total_out() == tout {
-                if pos >= input.len() || stream_done {
-                    break; // fin normale (éventuellement padding)
+                if pos >= input.len() {
+                    break; // entrée vide : fin normale du message
                 }
                 return Err(DecompressFail::Corrupt);
             }
         }
-        if !stream_done && pos != input.len() {
+        if pos != input.len() {
             return Err(DecompressFail::Corrupt);
         }
         if out.len() > max_out {
             return Err(DecompressFail::TooLarge);
-        }
-        if stream_done {
-            // Le reliquat toléré peut laisser l'inflater au milieu d'un
-            // bloc (padding incomplet) — on repart sur un état propre.
-            // Fenêtre vide : cohérent avec un pair qui a clos son flux
-            // par BFINAL (son compresseur a été reset des deux côtés).
-            self.d.reset(false);
         }
         Ok(out)
     }
@@ -649,6 +674,65 @@ mod tests {
         let mut c2 = PmdCompress::new();
         let p2 = c2.compress(b"again").unwrap();
         assert_eq!(d.decompress(&p2, 1 << 20).unwrap(), b"again");
+    }
+
+    /// La fenêtre LZ77 survit à un BFINAL (RFC 7692 §7.2.2) : un pair
+    /// peut clôturer son flux DEFLATE tout en gardant son historique —
+    /// les back-references au-delà de la frontière restent valides,
+    /// dans le même message comme au suivant.
+    #[test]
+    fn decompress_bfinal_preserves_lz77_window() {
+        let mut d = PmdDecompress::new();
+        // Message 1 : historique compressé ordinaire (~9 Kio).
+        let hist_text = "the quick brown fox jumps over the lazy dog. ".repeat(200);
+        let m1 = format!("{{\"line\":\"{hist_text}\"}}");
+        let mut c1 = PmdCompress::new();
+        let p1 = c1.compress(m1.as_bytes()).unwrap();
+        assert_eq!(d.decompress(&p1, 1 << 20).unwrap(), m1.as_bytes());
+
+        // Message 2 : le pair reset son flux (BFINAL via Finish) mais
+        // GARDE sa fenêtre LZ77 → set_dictionary côté compresseur.
+        let mut c2 = Compress::new(Compression::default(), false);
+        c2.set_dictionary(&d.hist).unwrap();
+        let m2 = b"and again the quick brown fox jumps over the lazy dog";
+        let mut p2 = Vec::with_capacity(8192);
+        c2.compress_vec(m2, &mut p2, FlushCompress::Finish).unwrap();
+        // Sanity : les back-references dans le dictionnaire doivent
+        // réellement servir, sinon le test ne prouve rien.
+        assert!(
+            p2.len() < m2.len(),
+            "pas de backref : {} >= {}",
+            p2.len(),
+            m2.len()
+        );
+        assert_eq!(d.decompress(&p2, 1 << 20).unwrap(), m2);
+
+        // Message 3 : context takeover après BFINAL — nouveau flux
+        // (sync-flush) référençant l'historique m1+m2.
+        let mut c3 = Compress::new(Compression::default(), false);
+        c3.set_dictionary(&d.hist).unwrap();
+        let m3 = b"the quick brown fox";
+        let mut p3 = Vec::with_capacity(8192);
+        c3.compress_vec(m3, &mut p3, FlushCompress::Sync).unwrap();
+        // Retire la queue SyncFlush comme le fait le codec PMD.
+        p3.truncate(p3.len() - SYNC_TAIL.len());
+        assert_eq!(d.decompress(&p3, 1 << 20).unwrap(), m3);
+    }
+
+    /// Après un StreamEnd, une entrée qui n'est ni un flux valide ni
+    /// notre queue SyncFlush est de la corruption — pas du padding.
+    #[test]
+    fn decompress_bfinal_then_garbage_is_corrupt() {
+        let mut d = PmdDecompress::new();
+        let v1: &[u8] = &[0xf3, 0x48, 0xcd, 0xc9, 0xc9, 0x07, 0x00, 0x00];
+        assert_eq!(d.decompress(v1, 1 << 20).unwrap(), b"Hello");
+        // Même message allongé de garbage après le bloc BFINAL.
+        let mut bad = v1.to_vec();
+        bad.extend_from_slice(&[0xff; 8]);
+        assert!(matches!(
+            d.decompress(&bad, 1 << 20),
+            Err(DecompressFail::Corrupt)
+        ));
     }
 
     /// Mesure avant/après sur un journal NDJSON réel — ignorée par
