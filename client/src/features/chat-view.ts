@@ -1024,6 +1024,11 @@ export class ChatView {
         this.tails.delete(id);
         tail = undefined;
         journalReset = true;
+        // Reset de journal détecté via la queue tail seule (cache
+        // absent ou déjà traité) : le curseur de l'ancien cycle
+        // sauterait le nouveau — même remise à zéro que le chemin
+        // cache ci-dessus (idempotent si déjà appliquée).
+        this.resetRx();
       }
       if (tail && tailLastSeq && info.last_seq - tailLastSeq <= REPLAY_WINDOW) {
         // Queue brute encore fraîche → réaffichage instantané ; le
@@ -2421,14 +2426,35 @@ export class ChatView {
     // flush » (le coût perçu pendant le stream).
     const t0 = telemetryActive() ? performance.now() : -1;
     // Coalescing par frame : les tool_call_update d'un même call_id sont
-    // des snapshots cumulés de la sortie — seul le dernier est jamais
-    // visible, rendre les intermédiaires coûtetrait un layout chacun
-    // pour rien. Leur seq avance quand même maxRendered (replay/trou
-    // comblé en dépendent).
-    const lastUpd = new Map<string, number>();
-    for (let i = 0; i < q.length; i++) {
-      const ev = q[i];
-      if (ev.type === "tool_call_update") lastUpd.set(ev.call_id as string, i);
+    // des snapshots cumulés de la sortie — les intermédiaires sans
+    // contenu nouveau ne sont jamais visibles, les rendre coûterait un
+    // layout chacun pour rien. Leurs seq avancent quand même
+    // maxRendered (replay/trou comblé en dépendent). Mêmes règles que
+    // journal/coalesce.rs côté démon : par call_id on garde le DERNIER
+    // update, le DERNIER porteur de sortie (excerpt/blob/size) et le
+    // DERNIER porteur de diff (canal indépendant — un update diff-only
+    // ne supplante jamais le porteur d'excerpt). Sans ça, une
+    // transition terminale sans contenu ferait perdre la sortie
+    // accumulée de façon durable : rxTop a déjà compté le seq droppé
+    // comme reçu, aucune reconnexion ne le rejouerait.
+    const updKeep = new Set<number>();
+    {
+      const marks = new Map<string, { last: number; out?: number; diff?: number }>();
+      for (let i = 0; i < q.length; i++) {
+        const ev = q[i];
+        if (ev.type !== "tool_call_update") continue;
+        const cid = String(ev.call_id ?? "");
+        let m = marks.get(cid);
+        if (!m) marks.set(cid, (m = { last: i }));
+        m.last = i;
+        if (ev.excerpt != null || ev.blob != null || ev.size != null) m.out = i;
+        if (ev.diff != null || ev.diff_blob != null || ev.diff_size != null) m.diff = i;
+      }
+      for (const m of marks.values()) {
+        updKeep.add(m.last);
+        if (m.out != null) updKeep.add(m.out);
+        if (m.diff != null) updKeep.add(m.diff);
+      }
     }
     // …sauf dans la fenêtre du replay `subscribe` : le backlog arrive en
     // pushes live et le démon y conserve volontairement PLUSIEURS updates
@@ -2455,7 +2481,7 @@ export class ChatView {
           ev.seq > rxFloor && ev.seq <= rxCeil;
         if (
           ev.type === "tool_call_update" && !inRxWin &&
-          lastUpd.get(ev.call_id as string) !== i
+          !updKeep.has(i)
         ) {
           if (ev.seq > this.maxRendered) this.maxRendered = ev.seq;
           continue;

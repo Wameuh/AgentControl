@@ -409,6 +409,37 @@ check("t8b borne soldée par replay initial : after_seq = 600",
   subs12[11] === "s1@600", JSON.stringify(subs12));
 await p.evaluate(() => { window.__holdEvents = false; window.__releaseEvents(); });
 
+// t9 — coalescing live : dans la même frame, un tool_call_update
+// porteur de sortie suivi d'une transition terminale SANS contenu.
+// L'ancien coalescing ne gardait que le dernier → l'excerpt était
+// perdu alors que rxTop avait compté son seq comme reçu (perte
+// durable). Désormais les règles de journal/coalesce.rs s'appliquent
+// aussi au live : dernier porteur de sortie conservé.
+await p.evaluate(() => {
+  const evs = [
+    { seq: 601, ts: "x", type: "tool_call", call_id: "c9",
+      title: "Run", status: "running" },
+    { seq: 602, ts: "x", type: "tool_call_update", call_id: "c9",
+      status: "running", excerpt: "sortie-partielle-42" },
+    { seq: 603, ts: "x", type: "tool_call_update", call_id: "c9",
+      status: "completed" }, // terminal sans contenu
+  ];
+  for (const e of evs) { window.__J.push(e); window.__push("s1", e, false); }
+  window.__lastSeq = 603;
+});
+await sleep(500); // frame flush : coalescing appliqué
+const excerptC9 = () => p.evaluate(() =>
+  document.querySelector('.ev[data-call-id="c9"] .tool-out')
+    ?.textContent?.includes("sortie-partielle-42") ?? false);
+check("t9 excerpt conservé malgré coalescing live (update+terminal)",
+  await excerptC9());
+await p.evaluate(() => window.__dead());
+const subs13 = await waitSubs(13);
+check("t9b reconnexion after_seq = 603 (rien à rejouer)",
+  subs13[12] === "s1@603", JSON.stringify(subs13));
+await sleep(500);
+check("t9c sortie toujours rendue après reconnexion", await excerptC9());
+
 console.log(`${pass} PASS, ${fail} FAIL`);
 if (fail) {
   console.log("== subLog ==", JSON.stringify(await subLog()));
