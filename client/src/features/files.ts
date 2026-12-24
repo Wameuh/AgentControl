@@ -1906,6 +1906,32 @@ export class FileExplorer {
     box.appendChild(node);
   }
 
+  /** « Télécharger » d'un .flink du fil (chemin nu, lien md ou
+   *  inline-code — relatif, absolu ou ~…) : même pipeline que
+   *  downloadEntry. `~…` est d'abord résolu par le démon via read_file
+   *  (limit 0 = sonde de chemin, aucune donnée lue — le client ne
+   *  connaît pas le home du démon) ; tout le reste part tel quel à
+   *  download_path, qui reste borné au workspace par resolve_in_cwd :
+   *  un chemin hors workspace est refusé par le démon avec une erreur
+   *  explicite — la borne n'est jamais contournée côté client. */
+  async downloadLinkPath(raw: string) {
+    if (!app.current) return;
+    let path = raw;
+    if (raw.startsWith("~")) {
+      const sid = app.current.id;
+      const conn = app.current.conn;
+      const r = await call<{ path?: string }>("read_file", {
+        session: sid, conn, path: raw, binary: false, offset: 0, limit: 0,
+      }).catch((e) => {
+        showErr(String(e));
+        return null;
+      });
+      if (!r?.path) return;
+      path = r.path;
+    }
+    await this.downloadEntry(path);
+  }
+
   /** Télécharge un fichier/dossier du workspace vers le disque local :
    *  infos (nom suggéré — .zip pour un dossier) → Android : session
    *  de téléchargement (MediaStore API 29+, dossier externe app sinon)
@@ -1914,13 +1940,13 @@ export class FileExplorer {
    *  un changement de
    *  session en cours de route n'envoie pas les tranches sur le mauvais
    *  serveur (la sysline disparaît au switch, le téléchargement finit). */
-  private async downloadEntry(rel: string) {
+  private async downloadEntry(path: string) {
     if (!app.current) return;
     const sid = app.current.id;
     const conn = app.current.conn;
     const info = await call<{ name: string; dir: boolean; size: number | null }>(
       "download_path",
-      { session: sid, conn, path: rel, offset: 0, limit: 0 },
+      { session: sid, conn, path, offset: 0, limit: 0 },
     ).catch((e) => {
       showErr(String(e));
       return null;
@@ -1930,7 +1956,7 @@ export class FileExplorer {
       // Navigateur : téléchargement HTTP natif via /download — le
       // navigateur gère dossier de destination, progression, reprise.
       const q = new URLSearchParams({
-        session: sid, path: rel, token: wsClient.token() ?? "",
+        session: sid, path, token: wsClient.token() ?? "",
       });
       const a = document.createElement("a");
       a.href = `/download?${q}`;
@@ -1966,7 +1992,7 @@ export class FileExplorer {
       for (;;) {
         const c = await call<{ total: number; data: string; archive?: string }>(
           "download_path",
-          { session: sid, conn, path: rel, offset, limit: 1 << 20, archive },
+          { session: sid, conn, path, offset, limit: 1 << 20, archive },
         );
         archive ??= c.archive;
         let n: number;
