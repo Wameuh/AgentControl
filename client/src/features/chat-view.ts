@@ -275,6 +275,13 @@ export class ChatView {
    *  télémétrie (replayDoneSent n'existe que si elle est ON). */
   private replayDraining = false;
   private replayDrainAt = 0;
+  /** Plus haut seq poussé depuis l'émission du subscribe COURANT —
+   *  highwater propre à l'open (#565 revue) : rxTop seul ne suffit pas,
+   *  il survit aux réouvertures et ses trous rxHoles le rendent non
+   *  contigu — un rxTop ≥ ceil peut masquer un replay à retélécharger
+   *  (force reload, trou refetch comblé par after_seq). Réinitialisé à
+   *  chaque openInner, soldé à la réponse subscribe. */
+  private subRxTop = 0;
   /** Events live reçus pendant l'open AVANT l'armement — course Tauri :
    *  la pompe subscribe émet le replay avant que la réponse invoke ne
    *  resolve. Réconciliés une fois à l'arm (seq ∈ (afterSeq, ceil]). */
@@ -838,6 +845,7 @@ export class ChatView {
     this.replayFirstNoted = false;
     this.replayHeadPending = false;
     this.openPendingRx = [];
+    this.subRxTop = 0;
     const prevId = app.current?.id;
     const prevConn = app.current?.conn ?? "default";
     // La meta démon ne porte pas sa conn (notion client) — la reprendre de
@@ -1119,6 +1127,7 @@ export class ChatView {
     if (stale()) return;
     const subConn = app.current?.conn ?? connHint;
     const jump = this.jumpSeq;
+    this.subRxTop = 0; // highwater du drain — les pushes pré-réponse comptent
     const subRes = await connOp(subConn, () =>
       invoke<Record<string, unknown>>("subscribe", {
         session: id,
@@ -1215,12 +1224,14 @@ export class ChatView {
         this.replayFloor = floor;
         // Drain de replay en cours → prefetch suspendu (#565) : soldé
         // au plafond dans appendEvent ou borné par REPLAY_DRAIN_MAX_MS.
-        // Déjà écoulé ? Les events poussés pendant l'open (la pompe
+        // Déjà écoulé ? Les pushes émis pendant l'open (la pompe
         // subscribe émet avant la réponse invoke — course Tauri
-        // documentée plus bas) ont déjà passé noteRx : rxTop ≥ plafond
-        // = tout le rattrapage est reçu, télémétrie on ou off — ne pas
-        // suspendre le prefetch jusqu'à la borne pour rien.
-        this.replayDraining = this.rxTop < ceil;
+        // documentée plus bas) ont déjà passé subRxTop : ≥ plafond =
+        // tout le rattrapage de CETTE ouverture est reçu — ne pas
+        // suspendre le prefetch jusqu'à la borne pour rien. Le
+        // highwater est propre à l'open : rxTop survivrait à un
+        // force reload ou masquerait un trou rxHoles.
+        this.replayDraining = this.subRxTop < ceil;
         this.replayDrainAt = Date.now();
         this.replayExact = subRes.replay_to != null;
         this.replayBudget = Number(subRes.replay_events ?? 0);
@@ -2384,6 +2395,16 @@ export class ChatView {
 
   appendEvent(ev: AcEvent, live: boolean) {
     this.noteRx(ev);
+    // Highwater du subscribe courant (#565) — indépendant de la
+    // télémétrie et des trous : tout event poussé pendant l'open compte,
+    // même bufferisé ou dédupliqué ensuite.
+    if (
+      this.opening &&
+      typeof ev.seq === "number" &&
+      ev.seq > this.subRxTop
+    ) {
+      this.subRxTop = ev.seq;
+    }
     // Solde du drain de replay (#565) — volontairement HORS du garde
     // telemetryActive() : la suspension du prefetch ne dépend pas de la
     // télémétrie. Le plafond atteint = tout le rattrapage est passé.

@@ -161,10 +161,14 @@ export async function call<T = unknown>(
     // signal de congestion du prefetch (core/linkq, #565) — indépendante
     // de la télémétrie, un performance.now() par appel ne coûte rien.
     // Seuls les appels réellement légers (isLightRpc — petites pages
-    // events incluses, historiques exclus) mesurent la santé du lien.
+    // events incluses, historiques exclus) ET routés sur une conn
+    // explicite mesurent la santé du lien : une sonde fusionnée
+    // multi-conns (daemon_status du watchdog, sans conn) agrège les
+    // timeouts de toutes les conns — l'attribuer à une seule
+    // congestionnerait son budget à tort (#565 revue).
     const rt0 = performance.now();
-    const linkKey = ck || currentConn() || "";
-    const light = isLightRpc(method, p);
+    const linkKey = ck;
+    const light = ck !== "" && isLightRpc(method, p);
     const t1 = probe ? rt0 : 0;
     const txB = probe ? wireBytes(p) : 0;
     flight?.(1);

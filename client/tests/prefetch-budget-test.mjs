@@ -22,6 +22,7 @@ const {
   LINK_SLOW_MS,
   LINK_VERY_SLOW_MS,
 } = await import("../src/features/prefetch-budget.ts");
+const { isLightRpc } = await import("../src/core/linkq.ts");
 
 let fails = 0;
 const ok = (c, n) => {
@@ -379,6 +380,21 @@ function pass(planner, now, sessions, currentId) {
   busy = false;
   sched.done("default:b1"); // libère un slot (aucun vol réel) → pump
   ok(launched.length === 2, `file reprise après busy (${launched.length})`);
+}
+
+// --- Cas 13 : isLightRpc — seules les lectures réellement légères -----
+// Le signal de congestion ne doit pas être pollué par les grosses
+// pages events ni les méthodes lourdes (#565 revue).
+{
+  ok(isLightRpc("daemon_status", {}), "daemon_status léger");
+  ok(isLightRpc("session_info", {}), "session_info léger");
+  ok(isLightRpc("events", { limit: 5 }), "events limit=5 léger (prefetch)");
+  ok(!isLightRpc("events", { limit: 50 }), "events limit=50 exclu (PAGE)");
+  ok(!isLightRpc("events", { limit: 200 }), "events limit=200 exclu");
+  ok(!isLightRpc("events", {}), "events sans limit exclu");
+  ok(!isLightRpc("events", { limit: 0 }), "events limit=0 exclu");
+  ok(!isLightRpc("pr_sync", {}), "pr_sync exclu");
+  ok(!isLightRpc("list_sessions", {}), "list_sessions exclu");
 }
 
 console.log(fails ? `\n${fails} échec(s)` : "\nTous les tests passent");
