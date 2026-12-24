@@ -101,9 +101,11 @@ export class SessionPrefetch {
 
   start() {
     if (this.timer !== undefined) return;
-    // Pas de rafale au démarrage (#565) : la première passe attend un
-    // intervalle complet — le boot a déjà son propre trafic.
-    this.lastRun = Date.now();
+    // lastRun reste 0 : la première passe part au premier tick (~5 s)
+    // — une seule passe bornée par le budget, pas une rafale ; la
+    // protection du boot vient de isBusy (session visible en
+    // chargement/replay) et non d'un délai, qui désynchroniserait les
+    // E2E et retarderait le switch instantané sans gain réel (#565).
     this.timer = window.setInterval(() => void this.tick(), TICK_MS);
   }
 
@@ -111,15 +113,17 @@ export class SessionPrefetch {
     const ms = prefetchIntervalMs();
     const now = Date.now();
     if (!ms) {
-      this.lastRun = now;
+      this.lastRun = 0;
       return;
     }
     if (now - this.lastRun < ms) return;
-    this.lastRun = now;
-    // Passe sauté tant que la session visible charge/rejoue — le tick
-    // revérifie toutes les 5 s et l'intervalle reste consommé : pas de
-    // rafale de rattrapage à la fin du replay non plus.
+    // Passe suspendue tant que la session visible charge/rejoue — le
+    // tick revérifie toutes les 5 s et la passe n'est PAS consommée :
+    // elle part au premier tick libre (≤5 s après la fin du replay)
+    // plutôt qu'après un intervalle complet — une passe = budget
+    // borné, pas une rafale de rattrapage.
     if (this.isBusy()) return;
+    this.lastRun = now;
     this.run(now);
   }
 

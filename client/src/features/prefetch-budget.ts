@@ -314,10 +314,14 @@ export class PrefetchPlanner {
       });
     }
     this.prev = next;
-    // Les budgets des conns qui n'ont plus de candidate sont purgés —
-    // une conn supprimée ne doit pas garder sa fenêtre à vie.
-    for (const k of this.meters.keys()) {
-      if (!conns.has(k)) this.meters.delete(k);
+    // Les budgets des conns qui n'ont plus de candidate ne sont purgés
+    // que lorsque leur fenêtre est vide : une session active → idle →
+    // active dans les 5 min doit retrouver SES octets encore engagés,
+    // sinon le plafond glissant serait réinitialisé à chaque trou de
+    // candidat (#565 revue). usedBytes() élague les charges expirées —
+    // 0 = meter réellement vide, suppression sans perte.
+    for (const [k, m] of this.meters) {
+      if (!conns.has(k) && m.usedBytes(now) === 0) this.meters.delete(k);
     }
     for (const conn of conns) {
       this.meterFor(conn).beginRun(budgetFactor(this.hooks.linkLatency(conn)));

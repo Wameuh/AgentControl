@@ -397,5 +397,32 @@ function pass(planner, now, sessions, currentId) {
   ok(!isLightRpc("list_sessions", {}), "list_sessions exclu");
 }
 
+// --- Cas 14 : meter sans candidate — la fenêtre survit -----------------
+// active → idle → active dans les 5 min : les octets déjà engagés
+// doivent encore compter, sinon le plafond glissant est réinitialisé
+// à chaque trou de candidat (#565 revue).
+{
+  const planner = new PrefetchPlanner({ now: () => T0 });
+  const mk = (active) =>
+    Array.from({ length: 8 }, (_, i) =>
+      sess(`w${i}`, { active, ageMs: 60_000 + i }));
+  // Passe 1 : actives → 8 vols soldés à 90 Kio → fenêtre ~720 Kio.
+  const p1 = pass(planner, T0, mk(true));
+  ok(p1.launches.length === 8, `p1 : ${p1.launches.length} vols`);
+  for (const l of p1.launches) l.settle(90_000, T0);
+  // Passe 2 : transition idle — encore candidates, fenêtre quasi pleine.
+  pass(planner, T0 + 60_000, mk(false));
+  // Passe 3 : idle inchangées → plus aucune candidate → purge ?
+  pass(planner, T0 + 120_000, mk(false));
+  const used = planner.usedBytes("default", T0 + 120_000);
+  ok(used > 700_000, `fenêtre préservée sans candidate (${used})`);
+  // Passe 4 : réactivation dans la fenêtre → budget toujours saturé.
+  const p4 = pass(planner, T0 + 180_000, mk(true));
+  ok(
+    p4.launches.length === 0 && p4.deferred.budget === 8,
+    `p4 : fenêtre encore pleine → 0 lancé/${p4.deferred.budget} reportés`,
+  );
+}
+
 console.log(fails ? `\n${fails} échec(s)` : "\nTous les tests passent");
 process.exit(fails ? 1 : 0);
