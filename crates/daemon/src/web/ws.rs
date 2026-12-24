@@ -490,6 +490,19 @@ mod tests {
         assert_eq!(lines, vec![line.to_string()]);
     }
 
+    /// Non-régression review round 3 : plaintext dont la sortie
+    /// décompressée remplit la capacité de drain EXACTEMENT (64 Kio)
+    /// — ne doit ni tronquer ni fermer en 1002.
+    #[tokio::test]
+    async fn read_compressed_message_exact_chunk_boundary() {
+        let mut c = pmd::PmdCompress::new();
+        let line = "x".repeat(64 * 1024);
+        let payload = c.compress(line.as_bytes()).unwrap();
+        let frame = client_frame(0x1, true, true, &payload, [5, 5, 5, 5]);
+        let lines = read_lines(frame, true, 1).await;
+        assert_eq!(lines, vec![line]);
+    }
+
     #[tokio::test]
     async fn read_rejects_rsv1_without_negotiation() {
         let frame = client_frame(0x1, true, true, b"{}", [0, 0, 0, 0]);

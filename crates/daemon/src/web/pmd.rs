@@ -234,6 +234,14 @@ impl PmdDecompress {
     /// spare s'épuise pile en fin de message. Une entrée non
     /// intégralement consommée (queue tronquée ou octets parasites)
     /// est rejetée : `Corrupt`.
+    ///
+    /// Cas limite : la sortie peut remplir la capacité spare EXACTEMENT
+    /// en fin de message (`produced == spare`). L'itération suivante
+    /// reçoit une entrée vide et inflate n'a légitimement plus rien à
+    /// produire (le flux n'est jamais finalisé — il attend le bloc
+    /// suivant) : un appel sans progrès sur entrée vide est donc la
+    /// fin NORMALE du message, pas une corruption. `Corrupt` n'est
+    /// réservé qu'à l'absence de progrès alors qu'il reste de l'entrée.
     pub fn decompress(&mut self, msg: &[u8], max_out: usize) -> Result<Vec<u8>, DecompressFail> {
         let mut input = Vec::with_capacity(msg.len() + SYNC_TAIL.len());
         input.extend_from_slice(msg);
@@ -257,6 +265,9 @@ impl PmdDecompress {
                 break; // entrée consommée, sortie drainée
             }
             if self.d.total_in() == tin && self.d.total_out() == tout {
+                if fed >= input.len() {
+                    break; // entrée vide : fin normale du message
+                }
                 return Err(DecompressFail::Corrupt);
             }
         }
@@ -527,6 +538,33 @@ mod tests {
         let back = d.decompress(&p, 1 << 20).unwrap();
         assert_eq!(back, msg);
         assert!(msg.len() > 64 * 1024);
+    }
+
+    /// Non-régression review round 3 : une sortie qui remplit la
+    /// capacité spare EXACTEMENT en fin de message (`produced ==
+    /// spare`, entrée déjà consommée) ne doit pas être prise pour une
+    /// corruption — le message PMD n'est jamais finalisé, inflate
+    /// attend légitimement le bloc suivant. Tailles calées sur les
+    /// frontières de CHUNK_RESERVE (64 Kio) ±1.
+    #[test]
+    fn decompress_exact_buffer_boundary() {
+        let mut c = PmdCompress::new();
+        let mut d = PmdDecompress::new();
+        for n in [
+            64 * 1024 - 1,
+            64 * 1024,
+            64 * 1024 + 1,
+            128 * 1024 - 1,
+            128 * 1024,
+            128 * 1024 + 1,
+        ] {
+            // Contenu compressible → payload minuscule, grosse sortie.
+            let msg = vec![b'x'; n];
+            let p = c.compress(&msg).unwrap();
+            let back = d.decompress(&p, 1 << 20).unwrap();
+            assert_eq!(back.len(), n, "taille {n} tronquée/rejetée");
+            assert_eq!(back, msg, "taille {n} corrompue");
+        }
     }
 
     /// Mesure avant/après sur un journal NDJSON réel — ignorée par
