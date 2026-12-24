@@ -460,7 +460,7 @@ export const fr: Record<Key, string> = {
   ctx_copy: "Copier le contenu", ctx_copy_path: "Copier le chemin absolu",
   ctx_copy_path_rel: "Copier le chemin relatif",
   ctx_copy_link: "Copier le lien", ctx_copy_link_text: "Copier le texte du lien",
-  ctx_open_link: "Ouvrir dans le navigateur",
+  ctx_open_link: "Ouvrir dans le navigateur", ctx_open_file: "Ouvrir",
   ctx_download: "Télécharger", ctx_delete: "Supprimer", ctx_confirm: "confirmer la suppression ?",
   ctx_edit: "Éditer", ctx_new_file: "Nouveau fichier", ctx_new_folder: "Nouveau dossier",
   new_file_ph: "nom du fichier", new_folder_ph: "nom du dossier",

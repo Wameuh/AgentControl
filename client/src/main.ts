@@ -247,6 +247,10 @@ chat.bind(renderer, {
   capsCapable: (c) => conns.rpcCapable(c, "refresh_agent_caps", "agent_caps"),
   authCapable: (c) => conns.rpcCapable(c, "auth_agent_status", "auth_agents"),
   replayCapable: (c) => conns.cap(c)?.subscribe_replay === true,
+  // Menu « Ouvrir / Télécharger » des .flink du fil — mêmes actions
+  // que le clic gauche et le menu de l'explorateur.
+  openFile: (p) => void files.openFilePanel(p),
+  downloadFile: (p) => void files.downloadLinkPath(p),
   pinsMark: (el) => pins.markNode(el),
   afterHeader: () => { renderSessionBar(); syncChatHead(); updateQuotaBadge(); },
 });

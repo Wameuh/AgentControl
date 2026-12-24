@@ -319,6 +319,14 @@ export class ChatView {
      *  badge d'état « au repos » d'une session idle serait contradictoire
      *  — on affiche « étape en cours » à la place (revue galerie m-3). */
     stepsActive: (): boolean => false,
+    /** « Ouvrir » du menu .flink : même action que le clic gauche —
+     *  viewer/panneau fichiers (jamais file:// local : le chemin vit
+     *  côté démon). */
+    openFile: (_path: string) => {},
+    /** « Télécharger » du menu .flink : pipeline de l'explorateur
+     *  (download_path borné workspace, progression, zip dossier,
+     *  MediaStore Android / /download web / save dialog desktop). */
+    downloadFile: (_path: string) => {},
   };
 
   bind(renderer: EventRenderer, d: Partial<typeof this.deps>) {
@@ -2801,14 +2809,25 @@ export class ChatView {
   }
 
   /** Clic droit / appui long sur un chemin de fichier du fil (.flink —
-   *  lien [texte](path), chemin auto-linké, refs dans les messages) :
-   *  copie du chemin sans avoir à l'ouvrir ni le sélectionner. Deux
-   *  variantes quand le cwd de la session permet de résoudre :
-   *  absolu (ctx_copy_path, comme le menu de l'explorateur) puis
-   *  relatif au cwd. `~…` ou cwd inconnu → copie du chemin tel quel. */
+   *  lien [texte](path), chemin auto-linké, chemin en inline-code,
+   *  refs dans les messages) : ouvrir dans le viewer AC, télécharger
+   *  (même chaîne que l'explorateur), copier le chemin sans avoir à
+   *  l'ouvrir ni le sélectionner. Deux variantes de copie quand le cwd
+   *  de la session permet de résoudre : absolu (ctx_copy_path, comme le
+   *  menu de l'explorateur) puis relatif au cwd. `~…` ou cwd inconnu →
+   *  copie du chemin tel quel (ouverture/téléchargement délèguent la
+   *  résolution au démon — download_path reste borné au workspace). */
   private openFileLinkCtx(x: number, y: number, raw: string) {
     const ctx = this.selCtx;
     ctx.innerHTML = "";
+    menuBtn(ctx, t("ctx_open_file"), "", () => {
+      hideMenu(ctx, "evctx");
+      this.deps.openFile(raw);
+    });
+    menuBtn(ctx, t("ctx_download"), "", () => {
+      hideMenu(ctx, "evctx");
+      void this.deps.downloadFile(raw);
+    });
     const cwd = app.current?.cwd ?? "";
     const abs = flinkAbsPath(raw, cwd);
     if (abs) {

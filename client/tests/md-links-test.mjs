@@ -116,5 +116,45 @@ h = linkify("https://a.b/c.");
 has(h, 'href="https://a.b/c"', "linkify : '.' final retiré");
 has(h, "/c</a>.", "linkify : '.' rendu après le lien");
 
+// --- chemins en inline-code (#557) : span ENTIER = chemin → .flink
+//     en gardant le style md-ic ; sinon code inerte ---
+// Échantillon réel (session s-d41182e1) : chemin mp4 entre backticks.
+h = mdRender("`/home/dev/Afferent/video-promo/renders/previews/entreprise_apercu_v10.mp4`");
+has(h, 'class="md-ic flink" data-path="/home/dev/Afferent/video-promo/renders/previews/entreprise_apercu_v10.mp4"',
+  "inline-code : chemin absolu mp4 → flink stylé code");
+for (const [src, path] of [
+  ["`src/core/format.ts`", "src/core/format.ts"],
+  ["`~/notes.md`", "~/notes.md"],
+  ["`./client.ts`", "./client.ts"],
+  ["`../AGENTS.md`", "../AGENTS.md"],
+  ["`rel/path/sans-ext`", "rel/path/sans-ext"],
+  ["`file.mp4`", "file.mp4"],
+  ["`C:\\docs\\f.txt`", "C:\\docs\\f.txt"],
+]) {
+  h = mdRender(src);
+  has(h, `class="md-ic flink" data-path="${path}"`, `inline-code chemin ${src}`);
+}
+// Le label affiché reste le chemin, échappé comme avant.
+h = mdRender("`/a/b/c d.mp4`");
+notHas(h, 'class="flink"', "inline-code avec espace → pas de flink");
+// Commandes / code arbitraire : JAMAIS de lien.
+for (const src of [
+  "`cat /tmp/x`",
+  "`git status`",
+  "`npm run build`",
+  "`file.rs:12`",
+  "`https://example.com/x`",
+  "`/single`",
+  "`Makefile`",
+]) {
+  h = mdRender(src);
+  notHas(h, 'class="flink"', `inline-code non-chemin ${src} → pas de flink`);
+  has(h, 'class="md-ic"', `inline-code non-chemin ${src} → reste md-ic`);
+}
+// Bloc fenced : contenu jamais linkifié (comportement inchangé).
+h = mdRender("```\n/home/dev/x.mp4\n```");
+notHas(h, 'class="flink"', "bloc fenced → pas de flink");
+has(h, 'class="md-code"', "bloc fenced → reste md-code");
+
 console.log(fails ? `\n${fails} FAIL` : "\nALL PASS");
 process.exit(fails ? 1 : 0);

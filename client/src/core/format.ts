@@ -159,8 +159,37 @@ export function refreshImgPolicy(root: ParentNode = document): void {
 }
 
 // Chemins de fichiers cliquables → panneau latéral (read_file côté démon)
-const FILE_RE =
-  /((?:\/[\w.\-~]+){2,}|[\w.\-]+(?:\/[\w.\-]+){2,}|[\w.\-/]+\.(?:rs|ts|tsx|js|jsx|py|toml|json|md|html?|css|ya?ml|sh|c|cpp|h|hpp|go|java|rb|txt|log|svg|cfg|ini|sql|vue|svelte|lock|service|png|jpe?g|gif|webp|bmp|ico|avif|mp4|m4v|mov|webm|mkv|ogv|avi))(?::(\d+))?/g;
+const FILE_EXTS =
+  "rs|ts|tsx|js|jsx|py|toml|json|md|html?|css|ya?ml|sh|c|cpp|h|hpp|go|java|rb|txt|log|svg|cfg|ini|sql|vue|svelte|lock|service|png|jpe?g|gif|webp|bmp|ico|avif|mp4|m4v|mov|webm|mkv|ogv|avi";
+const FILE_RE = new RegExp(
+  `((?:\\/[\\w.\\-~]+){2,}|[\\w.\\-]+(?:\\/[\\w.\\-]+){2,}|[\\w.\\-/]+\\.(?:${FILE_EXTS}))(?::(\\d+))?`,
+  "g",
+);
+
+// Un span `code` inline n'est un chemin que si TOUT son contenu en est
+// un — les agents citent souvent le chemin entre backticks (`/abs/f.mp4`,
+// `src/x.ts`, `~/notes.md`, `C:\…`) ; une commande (`cat /tmp/x`) ou du
+// code arbitraire ne doit JAMAIS devenir un lien. Même inventaire
+// d'extensions que FILE_RE pour le nom seul ; sinon un séparateur de
+// chemin est exigé (ou un préfixe / ~/ ./ ../ / lettre de lecteur).
+const IC_FILE_EXT_RE = new RegExp(`\\.(?:${FILE_EXTS})$`, "i");
+const IC_PATH_CHARS = /^[\w.\-~\\/]+$/;
+export function icFilePath(raw: string): string | null {
+  const s = raw.trim().replace(/[\\/]+$/, "");
+  if (!s || /\s/.test(s)) return null;
+  // `:` n'est admis que comme lettre de lecteur Windows (C:\…, C:/…) —
+  // `http://x` ou `fichier:12` ne sont pas des chemins.
+  const body = /^[a-zA-Z]:[\\/]/.test(s) ? s.slice(2) : s;
+  if (body.includes(":") || !IC_PATH_CHARS.test(body)) return null;
+  if (/^[a-zA-Z]:[\\/]/.test(s)) return s;
+  if (s.startsWith("/")) {
+    // /a/b minimum — '/x' seul n'est pas linkifié non plus par FILE_RE.
+    return s.split("/").filter(Boolean).length >= 2 ? s : null;
+  }
+  if (/^~[\\/]/.test(s) || /^\.{1,2}[\\/]/.test(s)) return s;
+  if (s.includes("/") || s.includes("\\")) return s;
+  return IC_FILE_EXT_RE.test(s) ? s : null;
+}
 
 export function linkify(escaped: string): string {
   // URLs d'abord → vrais liens (placeholder \x00U pour ne pas être re-matchées
@@ -551,7 +580,18 @@ export function mdRender(src: string): string {
   let work = src
     .replace(/```(\w*)[ \t]*\n?([\s\S]*?)(?:```|$)/g, (_m, lang: string, code: string) =>
       stash(`<pre class="md-code">${highlight(code.replace(/\n$/, ""), lang.toLowerCase())}</pre>`))
-    .replace(/`([^`\n]+)`/g, (_m, c: string) => stash(`<code class="md-ic">${esc(c)}</code>`));
+    .replace(/`([^`\n]+)`/g, (_m, c: string) => {
+      // Chemin cité entre backticks → .flink en gardant le style
+      // inline-code (chip monospace) : même action au clic que les
+      // chemins nus (viewer/panneau fichiers). Seul un span dont TOUT
+      // le contenu est le chemin devient interactif (icFilePath).
+      const p = icFilePath(c);
+      return stash(
+        p
+          ? `<code class="md-ic flink" data-path="${q(p)}">${esc(p)}</code>`
+          : `<code class="md-ic">${esc(c)}</code>`,
+      );
+    });
 
   // 2) échappement du reste
   work = esc(work);

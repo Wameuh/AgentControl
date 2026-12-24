@@ -460,7 +460,7 @@ export const en = {
   ctx_copy: "Copy content", ctx_copy_path: "Copy absolute path",
   ctx_copy_path_rel: "Copy relative path",
   ctx_copy_link: "Copy link", ctx_copy_link_text: "Copy link text",
-  ctx_open_link: "Open in browser",
+  ctx_open_link: "Open in browser", ctx_open_file: "Open",
   ctx_download: "Download", ctx_delete: "Delete", ctx_confirm: "confirm delete?",
   ctx_edit: "Edit", ctx_new_file: "New file", ctx_new_folder: "New folder",
   new_file_ph: "file name", new_folder_ph: "folder name",
