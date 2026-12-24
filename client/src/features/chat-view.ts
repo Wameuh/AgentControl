@@ -102,10 +102,13 @@ interface ConvCache {
   pendingLive: AcEvent[];
   unseenBelow: number;
   lastSeq: number;
-  /** Curseur de reprise (#562) — see rxTop/rxHoles côté vue : plus haut
-   *  seq observé et seqs reçus sans contenu (marqueurs refetch). */
+  /** Curseur de reprise (#562) — see rxTop/rxHoles/rxGaps côté vue :
+   *  plus haut seq observé, seqs reçus sans contenu (marqueurs
+   *  refetch) et intervalles de seqs jamais observés (replay `skipped`,
+   *  resync Lagged). */
   rxTop: number;
   rxHoles: number[];
+  rxGaps: { lo: number; hi: number; got: number[] }[];
   scrollTop: number;
   /** « Stuck » au moment du stash : l'utilisateur était collé en bas —
    *  la restauration réépingle (et guérit l'écart de croissance async). */
@@ -135,9 +138,14 @@ export class ChatView {
    *  pompe Tauri, push >256 Kio remplacé). after_seq à la réouverture =
    *  rxCursor(), pas le dernier seq rendu : les tool_call_update et les
    *  events tamponnés ne laissent aucune trace dans data-seq — s'en
-   *  servir rejouerait inutilement une queue d'events déjà reçus. */
+   *  servir rejouerait inutilement une queue d'events déjà reçus.
+   *  `rxGaps` = intervalles de seqs SAUTÉS à la réception (un push
+   *  d'arrière de replay `skipped` ou un resync Lagged fait bondir
+   *  rxTop) : tant qu'un seq du trou n'est pas revenu, le curseur reste
+   *  sous lui — sinon after_seq sauterait un event jamais reçu. */
   private rxTop = 0;
   private rxHoles = new Set<number>();
+  private rxGaps: { lo: number; hi: number; got: Set<number> }[] = [];
   private renderedCount = 0;
   // Seqs des events présents dans le DOM — dédup anti re-rendu (voir
   // appendEvent) ; swapé avec ConvCache comme le reste de l'état de vue.
@@ -659,6 +667,7 @@ export class ChatView {
       lastSeq,
       rxTop: this.rxTop,
       rxHoles: [...this.rxHoles],
+      rxGaps: this.rxGaps.map((g) => ({ lo: g.lo, hi: g.hi, got: [...g.got] })),
       scrollTop: scroll,
       atBottom,
       ts: Date.now(),
@@ -713,6 +722,7 @@ export class ChatView {
     this.maxRendered = c.lastSeq; // dernier seq rendu = borne haute du cache
     this.rxTop = c.rxTop;
     this.rxHoles = new Set(c.rxHoles);
+    this.rxGaps = c.rxGaps.map((g) => ({ lo: g.lo, hi: g.hi, got: new Set(g.got) }));
     this.renderedCount = c.renderedCount;
     this.hasMoreHistory = c.hasMoreHistory;
     this.hasMoreNewer = c.hasMoreNewer;
@@ -2264,10 +2274,10 @@ export class ChatView {
    *  curseur sous lui tant que son contenu n'est pas revenu par une
    *  page events — sinon le subscribe sauterait l'event géant. */
   private rxCursor(): number {
-    if (!this.rxHoles.size) return this.rxTop;
     let m = Infinity;
+    for (const g of this.rxGaps) if (g.lo < m) m = g.lo;
     for (const h of this.rxHoles) if (h < m) m = h;
-    return m - 1;
+    return m === Infinity ? this.rxTop : m - 1;
   }
 
   /** Reset du curseur de reprise — changement de conversation ou de
@@ -2276,6 +2286,7 @@ export class ChatView {
   private resetRx() {
     this.rxTop = 0;
     this.rxHoles.clear();
+    this.rxGaps = [];
   }
 
   /** Enregistre un event observé pour le curseur de reprise — appelé à
@@ -2293,6 +2304,29 @@ export class ChatView {
       this.rxHoles.add(s);
     } else {
       this.rxHoles.delete(s);
+    }
+    // Saut de seq : des events du journal n'ont JAMAIS été observés —
+    // replay `skipped` (suffixe borné, les plus vieux omis), resync
+    // Lagged, queue tail trouée. Le trou reste ouvert tant que chaque
+    // seq n'est pas revenu (replay suivant, page events) : sans ça
+    // rxTop seul prétendrait une continuité qui n'existe pas et
+    // after_seq sauterait le manque à la prochaine réouverture.
+    // rxTop=0 = premier event observé : aucune base de comparaison
+    // (une ouverture fenêtrée commence au milieu du journal).
+    if (this.rxTop > 0 && s > this.rxTop + 1) {
+      this.rxGaps.push({ lo: this.rxTop + 1, hi: s - 1, got: new Set() });
+    } else {
+      for (const g of this.rxGaps) {
+        if (s < g.lo || s > g.hi) continue;
+        g.got.add(s);
+        while (g.got.has(g.lo)) {
+          g.got.delete(g.lo);
+          g.lo++;
+        }
+        if (g.lo > g.hi) g.lo = 0; // trou comblé — lo=0 = inerte
+        break;
+      }
+      this.rxGaps = this.rxGaps.filter((g) => g.lo > 0);
     }
     if (s > this.rxTop) this.rxTop = s;
   }
@@ -2770,6 +2804,9 @@ export class ChatView {
     this.renderer.inPrepend = true;
     try {
       for (const ev of events) {
+        // Contenu reçu même si le nœud est dédupliqué ou sans rendu
+        // propre — noteRx lève les trous rxHoles/rxGaps correspondants.
+        this.noteRx(ev);
         if (this.renderedSeqs.has(ev.seq)) continue;
         if (ev.seq < this.minRendered) this.minRendered = ev.seq;
         if (ev.type === "tool_call_update") {

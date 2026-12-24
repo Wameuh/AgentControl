@@ -314,6 +314,34 @@ check("t5 DOM = nouveau journal seul (max seq 5)",
   await waitFor(async () => (await lastDomSeq()) === 5),
   "dom=" + (await lastDomSeq()));
 
+// t6 — saut de seq (resync Lagged / replay skipped) : le journal a
+// 6..11 mais le client n'a reçu en direct que 10 et 11 — 6..9 sont
+// perdus côté flux. rxTop sauterait à 11 en prétendant la continuité
+// : le curseur doit rester borné sous le trou (after_seq = 5, pas 11)
+// pour que le subscribe rejoue le manque.
+await p.evaluate(() => {
+  for (let s = 6; s <= 11; s++) {
+    window.__J.push({ seq: s, ts: "x", type: "agent_text", text: "j" + s });
+  }
+  window.__lastSeq = 11;
+  // Seuls 10 et 11 arrivent en live — 6..9 jamais observés.
+  window.__push("s1", { seq: 10, ts: "x", type: "agent_text", text: "s10" });
+  window.__push("s1", { seq: 11, ts: "x", type: "agent_text", text: "s11" });
+});
+await sleep(400);
+await p.evaluate(() => window.__dead());
+const subs6 = await waitSubs(6);
+check("t6 after_seq borné à 5 par le trou 6..9",
+  subs6[5] === "s1@5", JSON.stringify(subs6));
+
+// t7 — le replay après_seq=5 a livré 6..9 : le trou est comblé, le
+// curseur suivant repart de 11.
+await sleep(500); // pushes du subscribe rejoués
+await p.evaluate(() => window.__dead());
+const subs7 = await waitSubs(7);
+check("t7 after_seq = 11 (trou comblé par le replay)", subs7[6] === "s1@11",
+  JSON.stringify(subs7));
+
 console.log(`${pass} PASS, ${fail} FAIL`);
 if (fail) {
   console.log("== subLog ==", JSON.stringify(await subLog()));
