@@ -15,9 +15,10 @@
 //!
 //! Compatibilité : négocié uniquement si le client l'offre
 //! (`Sec-WebSocket-Extensions: permessage-deflate`) ; sinon le chemin
-//! historique non compressé est strictement identique. Côté serveur
-//! flate2/miniz_oxide est déjà une dépendance (self-update) — pas de
-//! nouvel arbre de deps, pas de C.
+//! historique non compressé est strictement identique. Backend
+//! flate2/zlib-rs — pur Rust, déjà dans l'arbre (self-update), pas de
+//! C. `zlib-rs` est requis pour `set_dictionary` : réinjection de la
+//! fenêtre LZ77 après un bloc `BFINAL` (RFC 7692 §7.2.2).
 
 use anyhow::{bail, Context, Result};
 use flate2::{Compress, Compression, Decompress, FlushCompress, FlushDecompress, Status};
@@ -52,9 +53,8 @@ const CHUNK_RESERVE: usize = 64 * 1024;
 /// - `client_max_window_bits=N` exige N ∈ 8..=15 (notre décompresseur
 ///   à fenêtre 15 couvre toutes les fenêtres inférieures) ;
 /// - `server_max_window_bits` exige une valeur et seule 15 est
-///   honorée : flate2/miniz_oxide ne produit qu'une fenêtre LZ77 de 15
-///   (`new_with_window_bits` exige le backend zlib-C, absent ici) —
-///   `=15` est repris dans la réponse, comme l'exige la RFC ;
+///   honorée : notre compresseur produit une fenêtre LZ77 de 15
+///   fixes — `=15` est repris dans la réponse, comme l'exige la RFC ;
 /// - `server_no_context_takeover` n'est PAS supporté (on garde le
 ///   contexte glissant — c'est lui qui fait le ratio) → l'élément
 ///   est sauté : l'accepter sans l'honorer établirait une
@@ -387,8 +387,8 @@ mod tests {
     fn offered_rejects_absent_or_incompatible() {
         assert!(offered(&[]).is_none());
         assert!(offered(&headers("x-custom")).is_none());
-        // Fenêtre serveur bornée sous 15 : non honorables (on produit
-        // toujours une fenêtre 15 — flate2/miniz_oxide).
+        // Fenêtre serveur bornée sous 15 : non honorables (notre
+        // compresseur produit toujours une fenêtre 15).
         for v in ["10", "12", "14"] {
             assert!(offered(&headers(&format!(
                 "permessage-deflate; server_max_window_bits={v}"

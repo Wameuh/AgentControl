@@ -75,7 +75,9 @@ export const perfProbes: {
   /** Appel RPC en vol : +1 au départ, -1 à l'issue — jauge de
    *  concurrence (les timeouts sous flood se lisent avec le vol). */
   rpcFlight: ((delta: 1 | -1) => void) | null;
-  /** Message WS reçu (mode web) : octets de la trame + durée JSON.parse. */
+  /** Message WS reçu (mode web) : octets de la charge utile + durée
+   *  JSON.parse. C'est la charge *décompressée* — avec
+   *  permessage-deflate (#561), ce n'est plus le volume sur le fil. */
   wsMsg: ((bytes: number, parseMs: number) => void) | null;
   /** Livraison d'un event Tauri au listener (mode desktop/Android) ;
    *  `bytes` = taille estimée du payload quand connue (#554). */
