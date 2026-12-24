@@ -475,9 +475,9 @@ pub struct OrchProbe {
     /// déclencheur périodique de la rotation (server/metrics.rs).
     pub(crate) metrics_appends: AtomicU64,
     /// Cache des items `agentbacklog --list --all` pour
-    /// `backlog_metrics` (server/metrics.rs) — invalidé par
+    /// `backlog_metrics` (server/metrics_items.rs) — invalidé par
     /// l'empreinte mtime+taille des fichiers de la DB partagée.
-    pub(crate) metrics_items: metrics::ItemsCache,
+    pub(crate) metrics_items: metrics_items::ItemsCache,
 }
 
 impl OrchProbe {
@@ -513,7 +513,7 @@ impl OrchProbe {
             manager_lock: tokio::sync::Mutex::new(()),
             wake: tokio::sync::Notify::new(),
             metrics_appends: AtomicU64::new(0),
-            metrics_items: metrics::ItemsCache::default(),
+            metrics_items: metrics_items::ItemsCache::default(),
             cfg: RwLock::new(cfg),
         }
     }
@@ -2642,11 +2642,14 @@ impl Daemon {
     }
 
     /// `orch_tasks` avec `--db <path>` explicite — même lecture mais
-    /// DB désignée (server/metrics.rs : l'empreinte de cache et la
-    /// lecture visent structurellement le même fichier).
+    /// DB désignée (server/metrics_items.rs : l'empreinte de cache et
+    /// la lecture visent structurellement le même fichier).
     pub(crate) async fn orch_tasks_db(&self, bin: &str, ws: &Path, db: &Path) -> Option<Vec<Task>> {
-        let db_arg = db.to_string_lossy().into_owned();
-        self.tasks_list(bin, ws, &["--db", db_arg.as_str()]).await
+        // `to_str` et non `to_string_lossy` : un chemin non UTF-8
+        // corrompu ouvrirait une autre DB que celle fingerprintée —
+        // le caller (metrics_items) garantit l'UTF-8 en amont.
+        let db_arg = db.to_str()?;
+        self.tasks_list(bin, ws, &["--db", db_arg]).await
     }
 
     async fn tasks_list(&self, bin: &str, ws: &Path, extra: &[&str]) -> Option<Vec<Task>> {
