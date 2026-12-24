@@ -75,9 +75,12 @@ const MOCK = `(function () {
                  last_seq: window.__lastSeq };
       case "events": {
         const lim = args.limit ?? 200;
-        let pool = J;
-        if (args.before_seq) pool = J.filter((e) => e.seq < args.before_seq);
-        else if (args.after_seq) pool = J.filter((e) => e.seq > args.after_seq);
+        // Compaction simulée : les seqs < __compactBefore ont été
+        // physiquement supprimés du journal (tête compactée).
+        const cb = window.__compactBefore ?? 0;
+        let pool = J.filter((e) => e.seq >= cb);
+        if (args.before_seq) pool = pool.filter((e) => e.seq < args.before_seq);
+        else if (args.after_seq) pool = pool.filter((e) => e.seq > args.after_seq);
         const page = { events: pool.slice(-lim), last_seq: window.__lastSeq,
                        more: false };
         // Fenêtre de chargement retenue : le test tue la conn pendant
@@ -148,14 +151,20 @@ const MOCK = `(function () {
           const after = Number(args.afterSeq ?? args.after_seq ?? 0);
           const sid = args.session ?? "s1";
           window.__subLog.push(sid + "@" + after);
-          const evs = J.filter((e) => e.seq > after);
+          // Rejeu borné simulé : __skipReplay = seq de coupure — les
+          // events plus vieux (mais > after) sont « skipped », seul le
+          // suffixe est poussé (comme SUBSCRIBE_REPLAY_MAX_BYTES).
+          const cut = window.__skipReplay ?? 0;
+          const all = J.filter((e) => e.seq > after);
+          const evs = cut ? all.filter((e) => e.seq >= cut) : all;
+          const skipped = all.length - evs.length;
           window.__txLog.push(after + ":" +
             evs.reduce((a, e) => a + JSON.stringify(e).length, 0));
           setTimeout(() => {
             for (const ev of evs) window.__push(sid, ev, true);
           }, 0);
           return p.then(() => ({ replay_capable: true,
-            replay_events: evs.length, replay_bytes: 0, skipped: 0,
+            replay_events: evs.length, replay_bytes: 0, skipped,
             last_seq: window.__lastSeq, replay_after: after,
             replay_to: evs.length ? evs[evs.length - 1].seq : after }));
         }
@@ -269,7 +278,7 @@ await p.evaluate(() => {
   window.__holdEvents = true; // les pages du rechargement restent en vol
 });
 await sleep(600); // open(force) a consommé eventsWindowFor, attend ses pages
-await p.evaluate(() => window.__dead());
+await p.evaluate(() => { window.__holdEvents = false; window.__dead(); });
 const subs3 = await waitSubs(3);
 check("t3 open forcé refetch : subscribe queue seule (after=73)",
   subs3[2] === "s1@73", JSON.stringify(subs3));
@@ -314,33 +323,42 @@ check("t5 DOM = nouveau journal seul (max seq 5)",
   await waitFor(async () => (await lastDomSeq()) === 5),
   "dom=" + (await lastDomSeq()));
 
-// t6 — saut de seq (resync Lagged / replay skipped) : le journal a
-// 6..11 mais le client n'a reçu en direct que 10 et 11 — 6..9 sont
-// perdus côté flux. rxTop sauterait à 11 en prétendant la continuité
-// : le curseur doit rester borné sous le trou (after_seq = 5, pas 11)
-// pour que le subscribe rejoue le manque.
+// t6 — replay `skipped` sur reprise : curseur 5, journal 6..15, mais
+// le rejeu borné ne livre que le suffixe 12..15 (6..11 « skipped »).
+// Les seqs 6,7 sont de plus compactés (absents des pages events) :
+// le trou au curseur+1 ne pourra JAMAIS être comblé — rxCursor doit
+// rester borné à 5 (honnête) au lieu de sauter à 15 et perdre 6..11.
 await p.evaluate(() => {
-  for (let s = 6; s <= 11; s++) {
+  for (let s = 6; s <= 15; s++) {
     window.__J.push({ seq: s, ts: "x", type: "agent_text", text: "j" + s });
   }
-  window.__lastSeq = 11;
-  // Seuls 10 et 11 arrivent en live — 6..9 jamais observés.
-  window.__push("s1", { seq: 10, ts: "x", type: "agent_text", text: "s10" });
-  window.__push("s1", { seq: 11, ts: "x", type: "agent_text", text: "s11" });
+  window.__lastSeq = 15;
+  window.__skipReplay = 12;   // subscribe ne rejoue que ≥12
+  window.__compactBefore = 8; // seqs 6,7 supprimés du journal
 });
-await sleep(400);
 await p.evaluate(() => window.__dead());
 const subs6 = await waitSubs(6);
-check("t6 after_seq borné à 5 par le trou 6..9",
-  subs6[5] === "s1@5", JSON.stringify(subs6));
-
-// t7 — le replay après_seq=5 a livré 6..9 : le trou est comblé, le
-// curseur suivant repart de 11.
-await sleep(500); // pushes du subscribe rejoués
+check("t6 reprise après_seq = curseur 5", subs6[5] === "s1@5",
+  JSON.stringify(subs6));
+await sleep(600); // pushes + recoverReplay (pages 8..15) écoulés
 await p.evaluate(() => window.__dead());
 const subs7 = await waitSubs(7);
-check("t7 after_seq = 11 (trou comblé par le replay)", subs7[6] === "s1@11",
-  JSON.stringify(subs7));
+check("t6b curseur borné à 5 : trou skipped+compacté non comblable",
+  subs7[6] === "s1@5", JSON.stringify(subs7));
+
+// t7 — décompaction : seqs 6,7 de nouveau lisibles. La prochaine
+// récupération (pages events) livre le seq troué → rxHoles se lève →
+// le curseur repasse à 15.
+await p.evaluate(() => { window.__compactBefore = 0; });
+await p.evaluate(() => window.__dead());
+const subs8 = await waitSubs(8);
+check("t7 reprise encore bornée à 5 (trou pas encore comblé)",
+  subs8[7] === "s1@5", JSON.stringify(subs8));
+await sleep(600); // recoverReplay lit 6..15 → trou levé
+await p.evaluate(() => window.__dead());
+const subs9 = await waitSubs(9);
+check("t7b after_seq = 15 (trou skipped comblé par page events)",
+  subs9[8] === "s1@15", JSON.stringify(subs9));
 
 console.log(`${pass} PASS, ${fail} FAIL`);
 if (fail) {
