@@ -1354,10 +1354,8 @@ export class ChatView {
       const { chunks, head } = await this.historyChunks(id, conn);
       if (stale()) return;
       this.hasMoreNewer = false;
+      // renderHistory solde rxSkipBound/rxHoles via settleRxThrough.
       this.renderHistory(chunks, head);
-      // Fenêtre reconstruite : le skipped du replay borné est soldé —
-      // livré s'il était dedans, relégué à la pagination sinon.
-      this.rxSkipBound = 0;
       if (!this.opening) this.flushPendingLive();
     } catch (e) {
       if (stale()) return;
@@ -2302,6 +2300,22 @@ export class ChatView {
     return m;
   }
 
+  /** Solde le curseur après reconstruction réussie de la fenêtre de
+   *  queue (recoverReplay, loadInitialWindow, loadLatest…) : la borne
+   *  `skipped` tombe — le trou est livré s'il était dans la fenêtre,
+   *  relégué à la pagination sinon — et les trous rxHoles ≤ topSeq
+   *  deviennent pareil : leur contenu a été livré par les pages (sinon
+   *  le trou serait déjà levé), est compacté ou est simplement plus
+   *  ancien que la fenêtre → plus rien à borner, sinon chaque flap
+   *  re-téléchargerait la même plage. Les trous > topSeq (marqueurs
+   *  reçus pendant la reconstruction, au-delà de la fenêtre lue)
+   *  restent bornants. */
+  private settleRxThrough(topSeq: number) {
+    this.rxSkipBound = 0;
+    if (topSeq <= 0) return;
+    for (const h of [...this.rxHoles]) if (h <= topSeq) this.rxHoles.delete(h);
+  }
+
   /** Reset du curseur de reprise — changement de conversation ou de
    *  cycle de journal (les seqs repartent à 1 : l'ancien curseur
    *  sauterait le nouveau journal). */
@@ -2998,6 +3012,11 @@ export class ChatView {
       this.renderer.setToolSuspended(false);
       this.scrollBottom();
       this.flushPendingLive();
+      // Retour au présent = fenêtre de queue reconstruite : même
+      // soldure du curseur que renderHistory (page events couvre la
+      // fin du journal ; les trous ≤ son dernier seq sont soldés).
+      const top = page.events.reduce((m, e) => Math.max(m, e.seq), 0);
+      if (top) this.settleRxThrough(top);
     } catch (e) {
       // Échec : la vue est vide — les events tamponnés avant l'appel
       // retournent dans le buffer, ⇥ reste actif pour réessayer.
@@ -3163,7 +3182,11 @@ export class ChatView {
       this.showHistEnd();
     }
     this.scrollBottom();
-    return head.length ? head[head.length - 1].seq : undefined;
+    const top = head.length ? head[head.length - 1].seq : undefined;
+    // Fenêtre de queue reconstruite par pages : soldure centralisée du
+    // curseur (borne skipped + trous rxHoles couverts ou paginables).
+    if (top != null) this.settleRxThrough(top);
+    return top;
   }
 
   /** Fenêtre d'historique bornée : la borne OCTETS du démon (#415)
