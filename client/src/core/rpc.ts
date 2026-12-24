@@ -13,6 +13,7 @@
 
 import { invoke } from "./bridge";
 import { logUi, showErr } from "./dom";
+import { noteRpcLatency } from "./linkq";
 import { perfProbes, wireBytes } from "./probe";
 import { t } from "../i18n";
 import type { ConnLive } from "./types";
@@ -57,6 +58,12 @@ function connLostErr(): Error {
   const e = new Error(t("conn_offline"));
   (e as { connLost?: boolean }).connLost = true;
   return e;
+}
+
+/** État live d'une conn pour les décisions de fond (undefined = ok,
+ *  même convention que les appelants `?? "ok"`). */
+export function connLiveState(ck: string): ConnLive | undefined {
+  return connState(ck);
 }
 
 /** Échec de transport transitoire ? Flag fast-fail, libellés connus du
@@ -150,7 +157,11 @@ export async function call<T = unknown>(
     // Sonde capturée une fois par appel : un toggle télémétrie en vol
     // ne doit pas désapparier le +1/-1 (le handler garde `enabled`).
     const flight = perfProbes.rpcFlight;
-    const t1 = probe ? performance.now() : 0;
+    // Horloge toujours armée : la latence des RPC légères alimente le
+    // signal de congestion du prefetch (core/linkq, #565) — indépendante
+    // de la télémétrie, un performance.now() par appel ne coûte rien.
+    const rt0 = performance.now();
+    const t1 = probe ? rt0 : 0;
     const txB = probe ? wireBytes(p) : 0;
     flight?.(1);
     let r: T;
@@ -158,12 +169,14 @@ export async function call<T = unknown>(
       r = await invoke<T>("call", { method, params: p });
     } catch (e) {
       probe?.(method, performance.now() - t1, 0, txB);
+      noteRpcLatency(ck || currentConn() || "", method, performance.now() - rt0);
       throw e;
     } finally {
       flight?.(-1);
     }
     const rxB = probe ? wireBytes(r) : 0;
     probe?.(method, performance.now() - t1, rxB, txB);
+    noteRpcLatency(ck || currentConn() || "", method, performance.now() - rt0);
     if (traced) {
       const sid =
         r && typeof r === "object" && "session" in r
