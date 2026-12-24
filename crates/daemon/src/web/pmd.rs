@@ -36,93 +36,99 @@ const CHUNK_RESERVE: usize = 64 * 1024;
 /// renvoie la valeur de l'en-tête de réponse à émettre (`None` =
 /// extension non acceptée, transport inchangé).
 ///
-/// Règles appliquées (RFC 7692 §7.1) :
-/// - un seul `permessage-deflate` dans l'offre (doublon → refus) ;
+/// RFC 7692 §5 : une offre peut contenir PLUSIEURS éléments
+/// `permessage-deflate` — ce sont des configurations alternatives en
+/// ordre de préférence (`pmd; server_max_window_bits=10, pmd` = « je
+/// préfère la fenêtre 10, sinon sans contrainte »). Chaque élément
+/// est évalué indépendamment et le premier supportable est retenu ;
+/// un élément invalide ou non supporté est simplement sauté, sans
+/// empoisonner les suivants.
+///
+/// Contraintes honorées par élément :
 /// - paramètres limités à la liste enregistrée
 ///   (`client_max_window_bits`, `server_max_window_bits`,
 ///   `client_no_context_takeover`, `server_no_context_takeover`), sans
-///   doublon et sans valeur inattendue — un inconnu invalide l'offre ;
-/// - `client_max_window_bits=N` exige N ∈ 8..=15 ;
+///   doublon dans l'élément et sans valeur inattendue ;
+/// - `client_max_window_bits=N` exige N ∈ 8..=15 (notre décompresseur
+///   à fenêtre 15 couvre toutes les fenêtres inférieures) ;
 /// - `server_max_window_bits` exige une valeur et seule 15 est
 ///   honorée : flate2/miniz_oxide ne produit qu'une fenêtre LZ77 de 15
 ///   (`new_with_window_bits` exige le backend zlib-C, absent ici) —
-///   toute autre borne fait refuser l'extension entière plutôt que
-///   violer la contrainte annoncée. `=15` est alors repris dans la
-///   réponse, comme l'exige la RFC.
+///   `=15` est repris dans la réponse, comme l'exige la RFC ;
+/// - `server_no_context_takeover` n'est PAS supporté (on garde le
+///   contexte glissant — c'est lui qui fait le ratio) → l'élément
+///   est sauté : l'accepter sans l'honorer établirait une
+///   configuration que le pair a explicitement refusée (RFC 7692
+///   §7.1.1.1) ;
+/// - `client_no_context_takeover` est accepté sans écho : il borne le
+///   compresseur du client lui-même, sans effet sur notre fenêtre.
 pub fn offered(headers: &[(String, String)]) -> Option<String> {
-    let mut accepted = false;
-    let mut echo_smbw = false;
-    for (_n, v) in headers
+    headers
         .iter()
         .filter(|(n, _)| n == "sec-websocket-extensions")
-    {
-        for ext in v.split(',') {
-            let mut it = ext.split(';');
-            let Some(name) = it.next() else { continue };
-            if !name.trim().eq_ignore_ascii_case("permessage-deflate") {
-                continue;
-            }
-            if accepted {
-                return None; // extension en double → offre invalide
-            }
-            let mut seen = std::collections::HashSet::new();
-            let mut smbw = false;
-            let mut ok = true;
-            for param in it {
-                let param = param.trim();
-                let (k, val) = match param.split_once('=') {
-                    Some((k, v)) => (k.trim(), Some(v.trim())),
-                    None => (param, None),
-                };
-                if !seen.insert(k.to_ascii_lowercase()) {
-                    ok = false;
-                    break;
-                }
-                match k.to_ascii_lowercase().as_str() {
-                    "client_max_window_bits" => match val {
-                        None => {}
-                        Some(v) => match v.parse::<u8>() {
-                            Ok(n) if (8..=15).contains(&n) => {}
-                            _ => {
-                                ok = false;
-                                break;
-                            }
-                        },
-                    },
-                    "server_max_window_bits" => match val.and_then(|v| v.parse::<u8>().ok()) {
-                        Some(15) => smbw = true,
-                        _ => {
-                            ok = false;
-                            break;
-                        }
-                    },
-                    "client_no_context_takeover" | "server_no_context_takeover" => {
-                        if val.is_some() {
-                            ok = false;
-                            break;
-                        }
-                    }
-                    _ => {
-                        ok = false;
-                        break;
-                    }
-                }
-            }
-            if !ok {
-                return None;
-            }
-            accepted = true;
-            echo_smbw = smbw;
-        }
-    }
-    if !accepted {
+        .flat_map(|(_, v)| v.split(','))
+        .find_map(offer_element)
+}
+
+/// Évalue UN élément d'offre d'extension : `Some(valeur_de_réponse)`
+/// s'il s'agit d'un `permessage-deflate` dont la configuration est
+/// intégralement supportable, `None` sinon (élément ignoré — la
+/// recherche continue sur l'élément suivant).
+fn offer_element(ext: &str) -> Option<String> {
+    let mut it = ext.split(';');
+    let name = it.next()?.trim();
+    if !name.eq_ignore_ascii_case("permessage-deflate") {
         return None;
     }
-    Some(if echo_smbw {
+    let mut seen = std::collections::HashSet::new();
+    let mut smbw = false;
+    for param in it {
+        let param = param.trim();
+        let (k, val) = match param.split_once('=') {
+            Some((k, v)) => (k.trim(), Some(v.trim())),
+            None => (param, None),
+        };
+        if !seen.insert(k.to_ascii_lowercase()) {
+            return None; // paramètre dupliqué dans l'élément
+        }
+        match k.to_ascii_lowercase().as_str() {
+            "client_max_window_bits" => match val {
+                None => {}
+                Some(v) => match dec_u8(v) {
+                    Some(n) if (8..=15).contains(&n) => {}
+                    _ => return None,
+                },
+            },
+            "server_max_window_bits" => match val.and_then(dec_u8) {
+                Some(15) => smbw = true,
+                _ => return None,
+            },
+            "client_no_context_takeover" => {
+                if val.is_some() {
+                    return None;
+                }
+            }
+            // Contrainte sur NOTRE compresseur qu'on ne sait pas
+            // honorer → cet élément d'offre est intenable.
+            "server_no_context_takeover" => return None,
+            _ => return None, // paramètre inconnu → offre invalide
+        }
+    }
+    Some(if smbw {
         "permessage-deflate; server_max_window_bits=15".to_string()
     } else {
         "permessage-deflate".to_string()
     })
+}
+
+/// Entier décimal strict : chiffres uniquement, pas de zéro initial
+/// (hors "0" seul) — la prose RFC n'autorise pas `+15` ni `015`.
+fn dec_u8(v: &str) -> Option<u8> {
+    if v.is_empty() || !v.bytes().all(|b| b.is_ascii_digit()) || (v.len() > 1 && v.starts_with('0'))
+    {
+        return None;
+    }
+    v.parse().ok()
 }
 
 /// Compresseur côté serveur → client. Un seul exemplaire par
@@ -310,27 +316,82 @@ mod tests {
             offered(&headers("permessage-deflate; server_max_window_bits=15")).as_deref(),
             Some("permessage-deflate; server_max_window_bits=15")
         );
-        // Valeur exotique ou absente → refus (l'ABNF exige une valeur).
-        for v in ["abc", "99", "0", "16"] {
+        // Valeur exotique ou absente → refus (l'ABNF exige une valeur,
+        // digits décimaux sans zéro initial).
+        for v in ["abc", "99", "0", "16", "015", "+15"] {
             assert!(offered(&headers(&format!(
                 "permessage-deflate; server_max_window_bits={v}"
             )))
             .is_none());
         }
         assert!(offered(&headers("permessage-deflate; server_max_window_bits")).is_none());
-        // Paramètre inconnu, doublon de paramètre ou de extension → refus.
+        // Paramètre inconnu ou doublon DANS UN ÉLÉMENT → cet élément
+        // est intenable.
         assert!(offered(&headers("permessage-deflate; foo=1")).is_none());
         assert!(offered(&headers(
             "permessage-deflate; client_max_window_bits=12; client_max_window_bits=12"
         ))
         .is_none());
-        assert!(offered(&headers("permessage-deflate, permessage-deflate")).is_none());
         // client_max_window_bits : valeur hors 8..=15 invalide.
         assert!(offered(&headers("permessage-deflate; client_max_window_bits=20")).is_none());
         assert!(offered(&headers("permessage-deflate; client_max_window_bits=10")).is_some());
         // no_context_takeover n'accepte pas de valeur.
         assert!(offered(&headers("permessage-deflate; client_no_context_takeover=1")).is_none());
         assert!(offered(&headers("permessage-deflate; client_no_context_takeover")).is_some());
+        // server_no_context_takeover : non supporté → l'élément est
+        // sauté, la compression n'est pas proposée.
+        assert!(offered(&headers("permessage-deflate; server_no_context_takeover")).is_none());
+    }
+
+    #[test]
+    fn offered_multiple_elements_are_alternatives() {
+        // RFC 7692 §5 : plusieurs éléments = configurations alternatives
+        // en ordre de préférence — le premier supportable gagne.
+        assert_eq!(
+            offered(&headers("permessage-deflate, permessage-deflate")).as_deref(),
+            Some("permessage-deflate")
+        );
+        assert_eq!(
+            offered(&headers(
+                "permessage-deflate; server_max_window_bits=10, permessage-deflate"
+            ))
+            .as_deref(),
+            Some("permessage-deflate")
+        );
+        // Le premier élément supportable l'emporte, même si un élément
+        // ultérieur serait différent.
+        assert_eq!(
+            offered(&headers(
+                "permessage-deflate; server_max_window_bits=15, permessage-deflate"
+            ))
+            .as_deref(),
+            Some("permessage-deflate; server_max_window_bits=15")
+        );
+        // Un élément intenable (ici : contrainte serveur non supportée)
+        // ne fait pas échouer les alternatives suivantes.
+        assert_eq!(
+            offered(&headers(
+                "permessage-deflate; server_no_context_takeover, permessage-deflate"
+            ))
+            .as_deref(),
+            Some("permessage-deflate")
+        );
+        // Paramètre dupliqué dans le 1er élément → sauté, le 2e tient.
+        assert_eq!(
+            offered(&headers(
+                "permessage-deflate; client_max_window_bits=12; client_max_window_bits=12, permessage-deflate"
+            ))
+            .as_deref(),
+            Some("permessage-deflate")
+        );
+        // Un autre nom d'extension est ignoré sans effet.
+        assert_eq!(
+            offered(&headers(
+                "x-permessage-foo, permessage-deflate; client_max_window_bits=10"
+            ))
+            .as_deref(),
+            Some("permessage-deflate")
+        );
     }
 
     /// Ligne NDJSON représentative du trafic réel (enveloppe + texte
@@ -446,6 +507,26 @@ mod tests {
         let msg = vec![b'a'; 1 << 20];
         let p = c.compress(&msg).unwrap();
         assert!(d.decompress(&p, 10).is_err());
+    }
+
+    /// Non-régression review : sortie > CHUNK_RESERVE (64 Kio) et <
+    /// MSG_MAX — la boucle de drain doit itérer plusieurs fois sans
+    /// tronquer le payload.
+    #[test]
+    fn decompress_drains_multi_chunk_output() {
+        let mut c = PmdCompress::new();
+        let mut d = PmdDecompress::new();
+        // ~200 Kio très compressible → payload compressé minuscule mais
+        // sortie multi-chunks.
+        let mut msg = Vec::new();
+        for i in 0..2000 {
+            msg.extend_from_slice(&sample_line(i));
+            msg.push(b'\n');
+        }
+        let p = c.compress(&msg).unwrap();
+        let back = d.decompress(&p, 1 << 20).unwrap();
+        assert_eq!(back, msg);
+        assert!(msg.len() > 64 * 1024);
     }
 
     /// Mesure avant/après sur un journal NDJSON réel — ignorée par

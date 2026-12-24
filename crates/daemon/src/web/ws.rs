@@ -288,7 +288,9 @@ fn close_payload(code: u16) -> Vec<u8> {
 
 /// Writer WS : lignes NDJSON de `src` (sortie serve_conn) → frames
 /// texte ; messages de contrôle `ctl` (pong/close) prioritaires. Avec
-/// `pmd`, chaque message part compressé (RSV1) quand c'est rentable.
+/// `pmd`, chaque message part compressé (RSV1) — systématiquement :
+/// un message non compressé désynchroniserait la fenêtre LZ77 du pair
+/// (RFC 7692 §7.2.3.2).
 async fn write_frames<W>(
     mut wr: W,
     src: tokio::io::DuplexStream,
