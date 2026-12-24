@@ -20,7 +20,7 @@
 //! nouvel arbre de deps, pas de C.
 
 use anyhow::{bail, Context, Result};
-use flate2::{Compress, Compression, Decompress, FlushCompress, FlushDecompress};
+use flate2::{Compress, Compression, Decompress, FlushCompress, FlushDecompress, Status};
 
 /// Queue DEFLATE produite par SyncFlush, retirée à l'émission (RFC
 /// 7692 §7.2.1.1) et rajoutée à la réception.
@@ -148,11 +148,13 @@ impl PmdCompress {
     /// Compresse `msg` en payload PMD (queue SyncFlush retirée).
     ///
     /// Toujours compressé une fois l'extension négociée — y compris
-    /// quand le résultat est plus gros que l'entrée : un message non
-    /// compressé (RSV1=0) n'entre PAS dans la fenêtre LZ77 du
-    /// décompresseur du pair (RFC 7692 §7.2.3.2), alors que notre
-    /// compresseur l'y a déjà ingéré → le moindre repli désynchronise
-    /// le contexte glissant et corrompt les messages suivants.
+    /// quand le résultat est plus gros que l'entrée. Un repli RSV1=0
+    /// serait licite côté RFC (un message non compressé n'affecte pas
+    /// la fenêtre du pair, §7.2.3.2) MAIS seulement si le compresseur
+    /// ne l'ingérait pas non plus : flate2 ne permet pas de sauter une
+    /// entrée, notre fenêtre contiendrait donc des octets que celle du
+    /// pair n'a jamais vus → le moindre repli désynchronise le
+    /// contexte glissant et corrompt les messages suivants.
     ///
     /// La boucle ne s'arrête que quand l'entrée est consommée ET que
     /// la sortie est drainée : `compress_vec` n'écrit que dans la
@@ -163,6 +165,11 @@ impl PmdCompress {
     /// (Boucler sur « plus de progrès » ne marche pas : un SyncFlush
     /// sur entrée vide ré-émet le marqueur `00 00 00 ff ff` à chaque
     /// appel — progression infinie.)
+    ///
+    /// La première réserve est proportionnée à la taille du message
+    /// (les RPC font ~200 o — une alloc 64 Kio par message serait de
+    /// la pression allocateur inutile) ; les itérations suivantes
+    /// prennent la pleine QUANTUM.
     pub fn compress(&mut self, msg: &[u8]) -> Result<Vec<u8>> {
         let base = self.c.total_in();
         // deflateBound : la sortie worst-case d'un DEFLATE raw — une
@@ -171,8 +178,10 @@ impl PmdCompress {
         let bound = msg.len() + (msg.len() >> 12) + (msg.len() >> 14) + (msg.len() >> 25) + 64;
         let mut out = Vec::with_capacity(bound);
         let mut fed = 0usize;
+        let mut quantum = CHUNK_RESERVE.min(msg.len().saturating_mul(8).saturating_add(512));
         loop {
-            out.reserve(CHUNK_RESERVE);
+            out.reserve(quantum);
+            quantum = CHUNK_RESERVE;
             let spare = out.capacity() - out.len();
             let (tin, tout) = (self.c.total_in(), self.c.total_out());
             self.c
@@ -242,40 +251,79 @@ impl PmdDecompress {
     /// suivant) : un appel sans progrès sur entrée vide est donc la
     /// fin NORMALE du message, pas une corruption. `Corrupt` n'est
     /// réservé qu'à l'absence de progrès alors qu'il reste de l'entrée.
+    ///
+    /// `BFINAL=1` : la RFC 7692 §7.2.3.4/§7.2.3.5 autorise des blocs
+    /// DEFLATE finalisés au sein d'un message — `decompress_vec` rend
+    /// alors `Status::StreamEnd` avant la fin de l'entrée. Les octets
+    /// restants (padding + éventuel nouveau flux) sont traités après
+    /// `reset(false)` : un pair qui clôt son flux par `BFINAL` a
+    /// forcément terminé son propre compresseur (zlib `deflateReset`)
+    /// et ne peut pas référencer l'historique d'avant sans
+    /// dictionnaire, que PMD ne définit pas — la fenêtre LZ77 repart
+    /// donc vide des deux côtés. Comme un récepteur zlib, on ignore
+    /// le reliquat s'il ne forme pas un flux valide (padding après la
+    /// fin de stream) ; s'il forme un vrai flux, il est décodé.
+    ///
+    /// Les compteurs `total_in/out` sont lus en deltas PAR APPEL :
+    /// `reset` les remet à zéro en cours de message.
     pub fn decompress(&mut self, msg: &[u8], max_out: usize) -> Result<Vec<u8>, DecompressFail> {
         let mut input = Vec::with_capacity(msg.len() + SYNC_TAIL.len());
         input.extend_from_slice(msg);
         input.extend_from_slice(&SYNC_TAIL);
-        let base = self.d.total_in();
         let mut out = Vec::with_capacity(msg.len().saturating_mul(2).min(1 << 20) + 128);
-        let mut fed = 0usize;
+        let mut pos = 0usize;
+        // Même politique de réserve que compress() : petit au départ,
+        // 64 Kio ensuite.
+        let mut quantum = CHUNK_RESERVE.min(msg.len().saturating_mul(8).saturating_add(512));
+        // Vrai dès qu'un flux DEFLATE complet (BFINAL) a été vu : le
+        // reliquat d'entrée devient alors du padding ou un nouveau
+        // flux facultatif — plus besoin de l'exiger intégralement.
+        let mut stream_done = false;
         loop {
-            out.reserve(CHUNK_RESERVE);
+            out.reserve(quantum);
+            quantum = CHUNK_RESERVE;
             let spare = out.capacity() - out.len();
             let (tin, tout) = (self.d.total_in(), self.d.total_out());
-            self.d
-                .decompress_vec(&input[fed..], &mut out, FlushDecompress::Sync)
-                .map_err(|_| DecompressFail::Corrupt)?;
-            fed = (self.d.total_in() - base) as usize;
+            let status = match self
+                .d
+                .decompress_vec(&input[pos..], &mut out, FlushDecompress::Sync)
+            {
+                Ok(s) => s,
+                Err(_) if stream_done => break, // padding après StreamEnd
+                Err(_) => return Err(DecompressFail::Corrupt),
+            };
+            pos += (self.d.total_in() - tin) as usize;
             let produced = (self.d.total_out() - tout) as usize;
             if out.len() > max_out {
                 return Err(DecompressFail::TooLarge);
             }
-            if fed >= input.len() && produced < spare {
+            if matches!(status, Status::StreamEnd) {
+                stream_done = true;
+                self.d.reset(false);
+                continue;
+            }
+            if pos >= input.len() && produced < spare {
                 break; // entrée consommée, sortie drainée
             }
             if self.d.total_in() == tin && self.d.total_out() == tout {
-                if fed >= input.len() {
-                    break; // entrée vide : fin normale du message
+                if pos >= input.len() || stream_done {
+                    break; // fin normale (éventuellement padding)
                 }
                 return Err(DecompressFail::Corrupt);
             }
         }
-        if fed != input.len() {
+        if !stream_done && pos != input.len() {
             return Err(DecompressFail::Corrupt);
         }
         if out.len() > max_out {
             return Err(DecompressFail::TooLarge);
+        }
+        if stream_done {
+            // Le reliquat toléré peut laisser l'inflater au milieu d'un
+            // bloc (padding incomplet) — on repart sur un état propre.
+            // Fenêtre vide : cohérent avec un pair qui a clos son flux
+            // par BFINAL (son compresseur a été reset des deux côtés).
+            self.d.reset(false);
         }
         Ok(out)
     }
@@ -565,6 +613,42 @@ mod tests {
             assert_eq!(back.len(), n, "taille {n} tronquée/rejetée");
             assert_eq!(back, msg, "taille {n} corrompue");
         }
+    }
+
+    /// Vecteurs RFC 7692 §7.2.3.4/§7.2.3.5 : blocs DEFLATE avec
+    /// `BFINAL=1` — `StreamEnd` en cours de message, puis padding.
+    #[test]
+    fn decompress_bfinal_rfc_vectors() {
+        let mut d = PmdDecompress::new();
+        // §7.2.3.4 : "Hello" via un bloc BFINAL=1 + octet d'en-tête.
+        let v1: &[u8] = &[0xf3, 0x48, 0xcd, 0xc9, 0xc9, 0x07, 0x00, 0x00];
+        assert_eq!(d.decompress(v1, 1 << 20).unwrap(), b"Hello");
+        // §7.2.3.5 : deux blocs DEFLATE dans un même message.
+        let v2: &[u8] = &[
+            0xf2, 0x48, 0x05, 0x00, 0x00, 0x00, 0xff, 0xff, 0xca, 0xc9, 0xc9, 0x07, 0x00,
+        ];
+        assert_eq!(d.decompress(v2, 1 << 20).unwrap(), b"Hello");
+    }
+
+    /// Un message BFINAL ne doit pas casser les suivants : le
+    /// décompresseur est réinitialisé sur `StreamEnd` et le message
+    /// d'après (flux `Finish`, fenêtre repartie vide) passe.
+    #[test]
+    fn decompress_message_after_streamend() {
+        let mut d = PmdDecompress::new();
+        let v1: &[u8] = &[0xf3, 0x48, 0xcd, 0xc9, 0xc9, 0x07, 0x00, 0x00];
+        assert_eq!(d.decompress(v1, 1 << 20).unwrap(), b"Hello");
+        // Pair qui clôt aussi par BFINAL (FlushCompress::Finish) —
+        // sa fenêtre s'est réinitialisée des deux côtés.
+        let mut c = Compress::new(Compression::default(), false);
+        let mut p = Vec::with_capacity(64);
+        c.compress_vec(b"world", &mut p, FlushCompress::Finish)
+            .unwrap();
+        assert_eq!(d.decompress(&p, 1 << 20).unwrap(), b"world");
+        // Et un message sync-flush classique juste après.
+        let mut c2 = PmdCompress::new();
+        let p2 = c2.compress(b"again").unwrap();
+        assert_eq!(d.decompress(&p2, 1 << 20).unwrap(), b"again");
     }
 
     /// Mesure avant/après sur un journal NDJSON réel — ignorée par
