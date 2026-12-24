@@ -75,7 +75,8 @@ interface Agg {
   flushNodes: number; // nœuds .ev ajoutés sur la fenêtre
   fit: Reservoir; // fitInput() (ms)
   wsN: number; // messages WS reçus (mode web)
-  wsBytes: number; // octets reçus
+  wsBytes: number; // octets de charge utile reçus (décompressée si
+                   // permessage-deflate est négocié, #561)
   parse: Reservoir; // durée JSON.parse (ms)
   pushN: number; // deliveries d'events Tauri (desktop/Android)
   pushBytes: number; // octets estimés des pushes (#554)

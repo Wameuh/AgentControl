@@ -37,6 +37,7 @@
 mod http;
 mod media;
 mod plugin;
+mod pmd;
 mod ws;
 
 use anyhow::{Context, Result};

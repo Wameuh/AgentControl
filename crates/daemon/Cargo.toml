@@ -35,7 +35,9 @@ portable-pty = "0.9"
 zip = { version = "=9.6.0", default-features = false, features = ["deflate-flate2"] }
 # Self-update : download https (rustls — pas d'openssl/C) + tar.gz
 ureq = { version = "2.12", default-features = false, features = ["tls"] }
-flate2 = "1"
+# Backend zlib-rs (pur Rust) : expose set_dictionary, requis pour
+# réinjecter la fenêtre LZ77 après un BFINAL (RFC 7692 §7.2.2).
+flate2 = { version = "1", features = ["zlib-rs"] }
 tar = "0.4"
 # Hash Sec-WebSocket-Accept du handshake WS (RFC 6455) — serveur web.
 sha1 = "0.11"
