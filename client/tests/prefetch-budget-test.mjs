@@ -424,5 +424,41 @@ function pass(planner, now, sessions, currentId) {
   );
 }
 
+// --- Cas 15 : inTail réel — la rotation peut demander une passe de plus -
+// Les sessions effectivement préfetchées entrent dans la LRU des queues
+// → bonus « proche du switch » comparable au bonus de report : la
+// rotation des reportées peut prendre une passe de plus, jamais de
+// famine (#565 revue, note non bloquante).
+{
+  const tailIds = new Set();
+  const planner = new PrefetchPlanner({
+    inTail: (id) => tailIds.has(id),
+    now: () => T0,
+  });
+  const mk = () =>
+    Array.from({ length: 12 }, (_, i) =>
+      sess(`t${i}`, { active: true, ageMs: 1000 * (12 - i) }));
+  const p1 = pass(planner, T0, mk());
+  const winners = new Set(
+    p1.launches.map((l) => l.candidate.session.id));
+  for (const l of p1.launches) l.settle(2_000, T0);
+  for (const id of winners) tailIds.add(id); // préfetchées → LRU
+  const p2 = pass(planner, T0 + 60_000, mk());
+  const deferred = new Set(
+    p1.cands
+      .map((c) => c.key)
+      .filter((k) => !p1.launches.some((l) => l.candidate.key === k)));
+  const p2keys = new Set(p2.launches.map((l) => l.candidate.key));
+  const p2missed = [...deferred].filter((k) => !p2keys.has(k));
+  for (const l of p2.launches) l.settle(2_000, T0 + 60_000);
+  const p3 = pass(planner, T0 + 120_000, mk());
+  const p3keys = new Set(p3.launches.map((l) => l.candidate.key));
+  ok(
+    p2missed.every((k) => p3keys.has(k)),
+    `reportées passent au plus tard à la passe 3 ` +
+      `(${p2missed.length} manquées à p2)`,
+  );
+}
+
 console.log(fails ? `\n${fails} échec(s)` : "\nTous les tests passent");
 process.exit(fails ? 1 : 0);

@@ -2396,9 +2396,13 @@ export class ChatView {
   appendEvent(ev: AcEvent, live: boolean) {
     this.noteRx(ev);
     // Highwater du subscribe courant (#565) — indépendant de la
-    // télémétrie et des trous : tout event poussé pendant l'open compte,
-    // même bufferisé ou dédupliqué ensuite.
+    // télémétrie et des trous : tout PUSH reçu pendant l'open compte,
+    // même bufferisé ou dédupliqué ensuite. Limité à live=true : les
+    // pages `events` (recoverReplay, loadInitialWindow, scroll) passent
+    // par ici avec live=false et ne doivent ni lever le plafond ni
+    // solder le drain — leur contenu n'est pas le flux subscribe.
     if (
+      live &&
       this.opening &&
       typeof ev.seq === "number" &&
       ev.seq > this.subRxTop
@@ -2407,8 +2411,11 @@ export class ChatView {
     }
     // Solde du drain de replay (#565) — volontairement HORS du garde
     // telemetryActive() : la suspension du prefetch ne dépend pas de la
-    // télémétrie. Le plafond atteint = tout le rattrapage est passé.
+    // télémétrie. Le plafond atteint CÔTÉ PUSH = tout le rattrapage
+    // subscribe est passé ; une page events (live=false) peut porter un
+    // seq ≥ plafond sans que le flux replay soit vide.
     if (
+      live &&
       this.replayDraining &&
       typeof ev.seq === "number" &&
       ev.seq >= this.replayCeil
