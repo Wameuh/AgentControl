@@ -32,44 +32,98 @@ const SYNC_TAIL: [u8; 4] = [0x00, 0x00, 0xff, 0xff];
 const CHUNK_RESERVE: usize = 64 * 1024;
 
 /// Vrai si les en-têtes de la requête d'upgrade offrent
-/// `permessage-deflate` dans des termes que ce codec sait honorer.
+/// `permessage-deflate` dans des termes que ce codec sait honorer ;
+/// renvoie la valeur de l'en-tête de réponse à émettre (`None` =
+/// extension non acceptée, transport inchangé).
 ///
-/// flate2/miniz_oxide ne sait produire qu'une fenêtre LZ77 de 15 bits
-/// (`new_with_window_bits` exige le backend zlib-C, absent ici). Un
-/// `server_max_window_bits` explicite < 15 bornerait notre
-/// compresseur sous la fenêtre annoncée — on refuse alors l'extension
-/// entière plutôt que violer la borne. Sans valeur, le paramètre est
-/// indicatif et n'ajoute pas de contrainte.
-pub fn offered(headers: &[(String, String)]) -> bool {
-    headers
+/// Règles appliquées (RFC 7692 §7.1) :
+/// - un seul `permessage-deflate` dans l'offre (doublon → refus) ;
+/// - paramètres limités à la liste enregistrée
+///   (`client_max_window_bits`, `server_max_window_bits`,
+///   `client_no_context_takeover`, `server_no_context_takeover`), sans
+///   doublon et sans valeur inattendue — un inconnu invalide l'offre ;
+/// - `client_max_window_bits=N` exige N ∈ 8..=15 ;
+/// - `server_max_window_bits` exige une valeur et seule 15 est
+///   honorée : flate2/miniz_oxide ne produit qu'une fenêtre LZ77 de 15
+///   (`new_with_window_bits` exige le backend zlib-C, absent ici) —
+///   toute autre borne fait refuser l'extension entière plutôt que
+///   violer la contrainte annoncée. `=15` est alors repris dans la
+///   réponse, comme l'exige la RFC.
+pub fn offered(headers: &[(String, String)]) -> Option<String> {
+    let mut accepted = false;
+    let mut echo_smbw = false;
+    for (_n, v) in headers
         .iter()
         .filter(|(n, _)| n == "sec-websocket-extensions")
-        .flat_map(|(_, v)| v.split(','))
-        .any(|ext| {
-            let mut params = ext.split(';');
-            params
-                .next()
-                .is_some_and(|t| t.trim().eq_ignore_ascii_case("permessage-deflate"))
-                && params.all(window_ok)
-        })
-}
-
-/// Un paramètre d'offre permessage-deflate est acceptable sauf
-/// `server_max_window_bits=N` avec N < 15 (fenêtre imposable).
-fn window_ok(param: &str) -> bool {
-    let Some((k, v)) = param.split_once('=') else {
-        return true;
-    };
-    if !k.trim().eq_ignore_ascii_case("server_max_window_bits") {
-        return true;
+    {
+        for ext in v.split(',') {
+            let mut it = ext.split(';');
+            let Some(name) = it.next() else { continue };
+            if !name.trim().eq_ignore_ascii_case("permessage-deflate") {
+                continue;
+            }
+            if accepted {
+                return None; // extension en double → offre invalide
+            }
+            let mut seen = std::collections::HashSet::new();
+            let mut smbw = false;
+            let mut ok = true;
+            for param in it {
+                let param = param.trim();
+                let (k, val) = match param.split_once('=') {
+                    Some((k, v)) => (k.trim(), Some(v.trim())),
+                    None => (param, None),
+                };
+                if !seen.insert(k.to_ascii_lowercase()) {
+                    ok = false;
+                    break;
+                }
+                match k.to_ascii_lowercase().as_str() {
+                    "client_max_window_bits" => match val {
+                        None => {}
+                        Some(v) => match v.parse::<u8>() {
+                            Ok(n) if (8..=15).contains(&n) => {}
+                            _ => {
+                                ok = false;
+                                break;
+                            }
+                        },
+                    },
+                    "server_max_window_bits" => match val.and_then(|v| v.parse::<u8>().ok()) {
+                        Some(15) => smbw = true,
+                        _ => {
+                            ok = false;
+                            break;
+                        }
+                    },
+                    "client_no_context_takeover" | "server_no_context_takeover" => {
+                        if val.is_some() {
+                            ok = false;
+                            break;
+                        }
+                    }
+                    _ => {
+                        ok = false;
+                        break;
+                    }
+                }
+            }
+            if !ok {
+                return None;
+            }
+            accepted = true;
+            echo_smbw = smbw;
+        }
     }
-    v.trim().parse::<u8>().is_ok_and(|n| n == 15)
+    if !accepted {
+        return None;
+    }
+    Some(if echo_smbw {
+        "permessage-deflate; server_max_window_bits=15".to_string()
+    } else {
+        "permessage-deflate".to_string()
+    })
 }
-
-/// Valeur de l'en-tête de réponse quand l'extension est acceptée.
-/// Volontairement sans `*_no_context_takeover` : le contexte glissant
-/// est conservé (cf. en-tête du module).
-pub const RESPONSE_VALUE: &str = "permessage-deflate";
 
 /// Compresseur côté serveur → client. Un seul exemplaire par
 /// connexion : la fenêtre DEFLATE survit aux messages (context
@@ -86,33 +140,55 @@ impl PmdCompress {
     }
 
     /// Compresse `msg` en payload PMD (queue SyncFlush retirée).
-    /// `None` quand le compacté n'est pas strictement plus petit que
-    /// l'entrée — un message PMD peut voyager non compressé (RSV1
-    /// absent), c'est légal et évite l'expansion sur les petites
-    /// lignes déjà denses ou les payloads incompressibles.
-    pub fn compress(&mut self, msg: &[u8]) -> Result<Option<Vec<u8>>> {
+    ///
+    /// Toujours compressé une fois l'extension négociée — y compris
+    /// quand le résultat est plus gros que l'entrée : un message non
+    /// compressé (RSV1=0) n'entre PAS dans la fenêtre LZ77 du
+    /// décompresseur du pair (RFC 7692 §7.2.3.2), alors que notre
+    /// compresseur l'y a déjà ingéré → le moindre repli désynchronise
+    /// le contexte glissant et corrompt les messages suivants.
+    ///
+    /// La boucle ne s'arrête que quand l'entrée est consommée ET que
+    /// la sortie est drainée : `compress_vec` n'écrit que dans la
+    /// capacité spare du Vec — une tranche peut se terminer pile au
+    /// bord des 64 Kio réservés avec du flush encore pendant. Le
+    /// critère de fin est « sortie non saturée » : si deflate avait
+    /// encore quelque chose à écrire, il aurait rempli le buffer.
+    /// (Boucler sur « plus de progrès » ne marche pas : un SyncFlush
+    /// sur entrée vide ré-émet le marqueur `00 00 00 ff ff` à chaque
+    /// appel — progression infinie.)
+    pub fn compress(&mut self, msg: &[u8]) -> Result<Vec<u8>> {
         let base = self.c.total_in();
-        let mut out = Vec::with_capacity(msg.len() / 2 + 128);
+        // deflateBound : la sortie worst-case d'un DEFLATE raw — une
+        // seule itération dans le cas courant, la boucle ne sert que
+        // de garde si la borne était trop juste.
+        let bound = msg.len() + (msg.len() >> 12) + (msg.len() >> 14) + (msg.len() >> 25) + 64;
+        let mut out = Vec::with_capacity(bound);
         let mut fed = 0usize;
         loop {
             out.reserve(CHUNK_RESERVE);
+            let spare = out.capacity() - out.len();
             let (tin, tout) = (self.c.total_in(), self.c.total_out());
             self.c
                 .compress_vec(&msg[fed..], &mut out, FlushCompress::Sync)
                 .context("permessage-deflate compress")?;
             fed = (self.c.total_in() - base) as usize;
-            if fed >= msg.len() {
-                break;
+            let produced = (self.c.total_out() - tout) as usize;
+            if fed >= msg.len() && produced < spare {
+                break; // entrée consommée, sortie drainée
             }
             if self.c.total_in() == tin && self.c.total_out() == tout {
                 bail!("permessage-deflate compress stalled");
             }
         }
+        if fed != msg.len() {
+            bail!("permessage-deflate compress: input not fully consumed");
+        }
         if !out.ends_with(&SYNC_TAIL) {
             bail!("permessage-deflate: sync-flush tail missing");
         }
         out.truncate(out.len() - SYNC_TAIL.len());
-        Ok((out.len() < msg.len()).then_some(out))
+        Ok(out)
     }
 }
 
@@ -145,6 +221,13 @@ impl PmdDecompress {
     /// bombes : la sortie est vérifiée à chaque tour de boucle.
     /// La queue `00 00 ff ff` est rajoutée avant décompression (le
     /// pair l'a retirée à l'émission).
+    ///
+    /// Comme côté compression, la boucle ne s'arrête que quand
+    /// l'entrée est consommée ET la sortie drainée — sinon la fin du
+    /// plaintext peut être silencieusement tronquée quand la capacité
+    /// spare s'épuise pile en fin de message. Une entrée non
+    /// intégralement consommée (queue tronquée ou octets parasites)
+    /// est rejetée : `Corrupt`.
     pub fn decompress(&mut self, msg: &[u8], max_out: usize) -> Result<Vec<u8>, DecompressFail> {
         let mut input = Vec::with_capacity(msg.len() + SYNC_TAIL.len());
         input.extend_from_slice(msg);
@@ -154,20 +237,25 @@ impl PmdDecompress {
         let mut fed = 0usize;
         loop {
             out.reserve(CHUNK_RESERVE);
+            let spare = out.capacity() - out.len();
             let (tin, tout) = (self.d.total_in(), self.d.total_out());
             self.d
                 .decompress_vec(&input[fed..], &mut out, FlushDecompress::Sync)
                 .map_err(|_| DecompressFail::Corrupt)?;
             fed = (self.d.total_in() - base) as usize;
-            if fed >= input.len() {
-                break;
-            }
+            let produced = (self.d.total_out() - tout) as usize;
             if out.len() > max_out {
                 return Err(DecompressFail::TooLarge);
+            }
+            if fed >= input.len() && produced < spare {
+                break; // entrée consommée, sortie drainée
             }
             if self.d.total_in() == tin && self.d.total_out() == tout {
                 return Err(DecompressFail::Corrupt);
             }
+        }
+        if fed != input.len() {
+            return Err(DecompressFail::Corrupt);
         }
         if out.len() > max_out {
             return Err(DecompressFail::TooLarge);
@@ -186,48 +274,63 @@ mod tests {
 
     #[test]
     fn offered_accepts_plain_offer() {
-        assert!(offered(&headers("permessage-deflate")));
-        assert!(offered(&headers(
-            "permessage-deflate; client_max_window_bits"
-        )));
+        assert_eq!(
+            offered(&headers("permessage-deflate")).as_deref(),
+            Some("permessage-deflate")
+        );
+        assert!(offered(&headers("permessage-deflate; client_max_window_bits")).is_some());
         // Plusieurs extensions dans la même liste, dans le désordre.
         assert!(offered(&headers(
             "x-custom, permessage-deflate; client_max_window_bits, y-other"
-        )));
+        ))
+        .is_some());
         // En-tête dupliqué.
         let mut h = headers("x-custom");
         h.push((
             "sec-websocket-extensions".into(),
             "permessage-deflate".into(),
         ));
-        assert!(offered(&h));
+        assert!(offered(&h).is_some());
     }
 
     #[test]
     fn offered_rejects_absent_or_incompatible() {
-        assert!(!offered(&[]));
-        assert!(!offered(&headers("x-custom")));
-        // Fenêtre serveur bornée sous 15 : non honorables.
-        assert!(!offered(&headers(
-            "permessage-deflate; server_max_window_bits=10"
-        )));
-        assert!(!offered(&headers(
-            "permessage-deflate; server_max_window_bits=12"
-        )));
-        // 15 = la fenêtre produite : ok. Sans valeur : indicatif, ok.
+        assert!(offered(&[]).is_none());
+        assert!(offered(&headers("x-custom")).is_none());
+        // Fenêtre serveur bornée sous 15 : non honorables (on produit
+        // toujours une fenêtre 15 — flate2/miniz_oxide).
+        for v in ["10", "12", "14"] {
+            assert!(offered(&headers(&format!(
+                "permessage-deflate; server_max_window_bits={v}"
+            )))
+            .is_none());
+        }
+        // 15 = la fenêtre produite : accepté ET repris dans la réponse.
+        assert_eq!(
+            offered(&headers("permessage-deflate; server_max_window_bits=15")).as_deref(),
+            Some("permessage-deflate; server_max_window_bits=15")
+        );
+        // Valeur exotique ou absente → refus (l'ABNF exige une valeur).
+        for v in ["abc", "99", "0", "16"] {
+            assert!(offered(&headers(&format!(
+                "permessage-deflate; server_max_window_bits={v}"
+            )))
+            .is_none());
+        }
+        assert!(offered(&headers("permessage-deflate; server_max_window_bits")).is_none());
+        // Paramètre inconnu, doublon de paramètre ou de extension → refus.
+        assert!(offered(&headers("permessage-deflate; foo=1")).is_none());
         assert!(offered(&headers(
-            "permessage-deflate; server_max_window_bits=15"
-        )));
-        assert!(offered(&headers(
-            "permessage-deflate; server_max_window_bits"
-        )));
-        // Valeur exotique → refus prudent.
-        assert!(!offered(&headers(
-            "permessage-deflate; server_max_window_bits=abc"
-        )));
-        assert!(!offered(&headers(
-            "permessage-deflate; server_max_window_bits=99"
-        )));
+            "permessage-deflate; client_max_window_bits=12; client_max_window_bits=12"
+        ))
+        .is_none());
+        assert!(offered(&headers("permessage-deflate, permessage-deflate")).is_none());
+        // client_max_window_bits : valeur hors 8..=15 invalide.
+        assert!(offered(&headers("permessage-deflate; client_max_window_bits=20")).is_none());
+        assert!(offered(&headers("permessage-deflate; client_max_window_bits=10")).is_some());
+        // no_context_takeover n'accepte pas de valeur.
+        assert!(offered(&headers("permessage-deflate; client_no_context_takeover=1")).is_none());
+        assert!(offered(&headers("permessage-deflate; client_no_context_takeover")).is_some());
     }
 
     /// Ligne NDJSON représentative du trafic réel (enveloppe + texte
@@ -248,14 +351,10 @@ mod tests {
         for i in 0..200 {
             let msg = sample_line(i);
             total_raw += msg.len();
-            match c.compress(&msg).unwrap() {
-                Some(p) => {
-                    total_wire += p.len();
-                    let back = d.decompress(&p, 1 << 20).unwrap();
-                    assert_eq!(back, msg, "message {i} corrompu");
-                }
-                None => total_wire += msg.len(),
-            }
+            let p = c.compress(&msg).unwrap();
+            total_wire += p.len();
+            let back = d.decompress(&p, 1 << 20).unwrap();
+            assert_eq!(back, msg, "message {i} corrompu");
         }
         // Le contexte glissant doit produire un vrai gain sur du
         // NDJSON répétitif — sinon le test ne prouve rien.
@@ -265,37 +364,68 @@ mod tests {
         );
     }
 
-    #[test]
-    fn incompressible_falls_back_to_none() {
-        let mut c = PmdCompress::new();
-        // Octets pleins d'entropropie (xorshift64*) : la compression
-        // ne doit jamais s'appliquer (le repli non compressé est géré
-        // par ws.rs).
-        let mut s = 0x9E3779B97F4A7C15u64;
-        let msg: Vec<u8> = (0..4096)
+    /// Octets pleins d'entropie (xorshift64*) — le pire cas.
+    fn random_bytes(n: usize, seed: u64) -> Vec<u8> {
+        let mut s = seed;
+        (0..n)
             .map(|_| {
                 s ^= s >> 12;
                 s ^= s << 25;
                 s ^= s >> 27;
                 (s.wrapping_mul(0x2545F4914F6CDD1D) >> 56) as u8
             })
-            .collect();
-        assert!(c.compress(&msg).unwrap().is_none());
+            .collect()
+    }
+
+    #[test]
+    fn incompressible_still_compressed() {
+        // Pas de repli non compressé : un message RSV1=0 n'entrerait
+        // pas dans la fenêtre LZ77 du pair alors que le nôtre l'a
+        // ingéré → désync du contexte (RFC 7692 §7.2.3.2). Même un
+        // payload incompressible part compressé, et le roundtrip
+        // reste intègre.
+        let mut c = PmdCompress::new();
+        let mut d = PmdDecompress::new();
+        let msg = random_bytes(4096, 0x9E3779B97F4A7C15);
+        let p = c.compress(&msg).unwrap();
+        assert_eq!(d.decompress(&p, 1 << 20).unwrap(), msg);
+    }
+
+    /// Non-régression review : une suite mêlant compressible et
+    /// incompressible reste décodable de bout en bout — le contexte
+    /// glissant ne doit jamais se désynchroniser, quel que soit le
+    /// contenu des messages intermédiaires.
+    #[test]
+    fn context_survives_mixed_messages() {
+        let mut c = PmdCompress::new();
+        let mut d = PmdDecompress::new();
+        for i in 0..50 {
+            let msg = if i % 3 == 0 {
+                sample_line(i)
+            } else {
+                random_bytes(512 + i * 7, 0xDEADBEEF + i as u64)
+            };
+            let p = c.compress(&msg).unwrap();
+            let back = d.decompress(&p, 1 << 20).unwrap();
+            assert_eq!(back, msg, "message {i} corrompu");
+        }
+        // Et un message compressible APRÈS les aléatoires doit encore
+        // profiter du contexte accumulé avant eux.
+        let m1 = sample_line(1000);
+        let p1 = c.compress(&m1).unwrap();
+        assert_eq!(d.decompress(&p1, 1 << 20).unwrap(), m1);
     }
 
     #[test]
     fn empty_message_roundtrips() {
         let mut c = PmdCompress::new();
         let mut d = PmdDecompress::new();
-        // Chaîne vide : compress() renvoie None (0 < 0 faux) — le
-        // message part brut ; on vérifie quand même qu'un flux PMD
-        // vide reste décodable pour un pair externe.
+        // Message vide : compressé comme les autres (RSV1=1) — le
+        // roundtrip doit donner une chaîne vide.
         let p = c.compress(b"").unwrap();
-        assert!(p.is_none());
-        // Message réel d'abord pour amorcer le contexte, puis un
-        // payload compressé vide ne devrait pas arriver (RSV1=0).
+        assert!(d.decompress(&p, 1 << 20).unwrap().is_empty());
         let m = sample_line(0);
-        let cp = c.compress(&m).unwrap().unwrap();
+        let cp = c.compress(&m).unwrap();
         assert_eq!(d.decompress(&cp, 1 << 20).unwrap(), m);
     }
 
@@ -314,7 +444,7 @@ mod tests {
         // 1 Mio de 'a' compressés → quelques Ko ; max_out=10 doit
         // sauter en erreur (bombe décompressée).
         let msg = vec![b'a'; 1 << 20];
-        let p = c.compress(&msg).unwrap().unwrap();
+        let p = c.compress(&msg).unwrap();
         assert!(d.decompress(&p, 10).is_err());
     }
 
@@ -340,20 +470,16 @@ mod tests {
                 continue;
             }
             raw += line.len() as u64;
-            match c.compress(line).unwrap() {
-                Some(p) => {
-                    compressed_msgs += 1;
-                    wire += p.len() as u64 + frame_overhead(p.len());
-                }
-                None => wire += line.len() as u64 + frame_overhead(line.len()),
-            }
+            let p = c.compress(line).unwrap();
+            compressed_msgs += 1;
+            wire += p.len() as u64 + frame_overhead(p.len());
         }
         let cpu = t0.elapsed();
         // Sonde de contrôle : ~200 o de JSON, émise après la rafale.
         let probe = b"{\"req\":\"daemon_status\",\"id\":1}";
-        let probe_wire = match c.compress(probe).unwrap() {
-            Some(p) => p.len() as u64 + frame_overhead(p.len()),
-            None => probe.len() as u64 + frame_overhead(probe.len()),
+        let probe_wire = {
+            let p = c.compress(probe).unwrap();
+            p.len() as u64 + frame_overhead(p.len())
         };
         println!(
             "journal: {} ({} lignes)",
@@ -382,10 +508,7 @@ mod tests {
         let t1 = std::time::Instant::now();
         let mut sink = 0usize;
         for _ in 0..n {
-            sink += c
-                .compress(&sample)
-                .unwrap()
-                .map_or(sample.len(), |p| p.len());
+            sink += c.compress(&sample).unwrap().len();
         }
         let per = t1.elapsed() / n;
         println!(

@@ -66,12 +66,12 @@ pub async fn upgrade_and_serve(
     // permessage-deflate (RFC 7692) : accepté seulement si le client
     // l'offre dans des termes honorables (cf. pmd::offered) — sinon
     // le transport reste non compressé, inchangé.
-    let pmd = pmd::offered(&head.headers);
-    let ext = if pmd {
-        format!("Sec-WebSocket-Extensions: {}\r\n", pmd::RESPONSE_VALUE)
-    } else {
-        String::new()
-    };
+    let pmd_ext = pmd::offered(&head.headers);
+    let ext = pmd_ext
+        .as_ref()
+        .map(|v| format!("Sec-WebSocket-Extensions: {v}\r\n"))
+        .unwrap_or_default();
+    let pmd = pmd_ext.is_some();
     let rsp = format!(
         "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: {}\r\n{ext}\r\n",
         accept_key(key)
@@ -317,11 +317,12 @@ where
             l = lines.next_line() => {
                 match l.context("reading serve_conn")? {
                     Some(line) => {
-                        // PMD : compresser le message entier ; repli
-                        // sur le brut si le compacté n'est pas plus
-                        // petit (petites lignes, incompressible).
+                        // PMD : TOUJOURS compresser — un message RSV1=0
+                        // n'entrerait pas dans la fenêtre LZ77 du pair
+                        // alors que le nôtre l'a ingéré → désync du
+                        // contexte glissant (RFC 7692 §7.2.3.2).
                         let compressed = match comp.as_mut() {
-                            Some(c) => c.compress(line.as_bytes())?,
+                            Some(c) => Some(c.compress(line.as_bytes())?),
                             None => None,
                         };
                         match compressed {
@@ -461,7 +462,7 @@ mod tests {
         let mut c = pmd::PmdCompress::new();
         // Assez long et répétitif pour que le compacté soit plus petit.
         let line = "{\"seq\":1,\"type\":\"tool_call_update\",\"params\":{\"call_id\":\"c1\",\"output\":\"running 421 tests\\n.... test result: ok\\n\"}}";
-        let payload = c.compress(line.as_bytes()).unwrap().unwrap();
+        let payload = c.compress(line.as_bytes()).unwrap();
         let frame = client_frame(0x1, true, true, &payload, [9, 8, 7, 6]);
         let lines = read_lines(frame, true, 1).await;
         assert_eq!(lines, vec![line.to_string()]);
@@ -473,7 +474,7 @@ mod tests {
         // continuations sans RSV1 — le payload agrégé est décompressé.
         let mut c = pmd::PmdCompress::new();
         let line = "{\"seq\":42,\"type\":\"tool_call_update\",\"params\":{\"call_id\":\"c9\",\"output\":\"fragmented payload with enough repetition to compress well\"}}";
-        let payload = c.compress(line.as_bytes()).unwrap().unwrap();
+        let payload = c.compress(line.as_bytes()).unwrap();
         let mid = payload.len() / 2;
         let mut frames = client_frame(0x1, true, false, &payload[..mid], [1, 1, 1, 1]);
         frames.extend(client_frame(
