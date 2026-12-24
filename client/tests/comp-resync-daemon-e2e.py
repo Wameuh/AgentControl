@@ -7,9 +7,11 @@ avant le fix, un composant installé avant l'enrichissement de l'entrée
 (params_schema/render/healthcheck…) gardait l'ancienne surface à vie.
 
 Scénario : components.toml avec
-  1. une spec « agentbacklog » vieux format (sans catalog/params_schema,
-     healthcheck « d'époque ») + params utilisateur (valeur à conserver,
-     clé zombie) — au boot du démon isolé :
+  1. une spec « agentbacklog » adossée au catalogue (`catalog =
+     "agentbacklog"`, marque posée par materialize_spec à l'install)
+     mais snapshot d'époque (sans params_schema, healthcheck «
+     d'époque ») + params utilisateur (valeur à conserver, clé
+     zombie) — au boot du démon isolé :
        - les champs catalogue-owned sont rafraîchis (catalog =
          "agentbacklog", params_schema avec `install_spec`, healthcheck
          renvoyé à la valeur de l'entrée),
@@ -18,12 +20,18 @@ Scénario : components.toml avec
        - la clé zombie est purgée (component chargé quand même),
        - components.toml N'EST PAS réécrit au boot (merge en mémoire),
        - `component_set_params` accepte ensuite `install_spec`.
+     NB : seules les specs MARQUÉES sont resynchronisées — une spec
+     homonyme déclarée à la main n'est jamais écrasée par l'entrée
+     catalogue (#544, voir le point 4).
   2. une spec « agentreviewer » orpheline — entrée catalogue retirée du
      binaire (la review PR est désormais interne, orch_review) : la spec
      reste un composant ordinaire (catalog:false, params conservés,
      origine `catalog` purgée), sans crash du démon.
   3. une spec « freetool » hors catalogue (sans schéma) : ses params
      libres sont préservés.
+  4. une spec « devin-quota-autopilot » homonyme d'une entrée catalogue
+     mais SANS marque `catalog` (déclarée à la main) : aucun resync —
+     command/healthcheck/params/autostart custom préservés tels quels.
 
 Usage : cargo build --release -p agentcontrol-daemon &&
         python3 client/tests/comp-resync-daemon-e2e.py
@@ -115,9 +123,11 @@ def main():
     with open(os.path.join(home, "config.toml"), "w") as f:
         f.write('bind_tcp = "127.0.0.1:%d"\n' % port)
 
-    # Spec « agentbacklog » vieux format : ni catalog/params_schema —
-    # healthcheck « d'époque » + params posés « à la main » (valeur à
-    # garder, clé zombie) + description/autostart choix utilisateur.
+    # Spec « agentbacklog » adossée au catalogue mais snapshot d'avant
+    # l'enrichissement de l'entrée : marque `catalog` posée (comme
+    # materialize_spec à l'install), ni params_schema — healthcheck
+    # « d'époque » + params posés « à la main » (valeur à garder, clé
+    # zombie) + description/autostart choix utilisateur.
     components_toml = os.path.join(home, "components.toml")
     with open(components_toml, "w") as f:
         f.write(
@@ -125,6 +135,7 @@ def main():
             'name = "agentbacklog"\n'
             'kind = "tool"\n'
             'command = ["agentbacklog", "--version"]\n'
+            'catalog = "agentbacklog"\n'
             'autostart = false\n'
             'description = "File FIFO custom descr"\n'
             '\n'
@@ -164,6 +175,25 @@ def main():
             '\n'
             '[components.params]\n'
             'meta = "free-note"\n'
+            '\n'
+            # Homonyme d'une entrée catalogue (« devin-quota-autopilot »)
+            # déclaré à la main SANS marque `catalog` : le resync ne doit
+            # PAS le toucher — command/healthcheck/params custom sont
+            # préservés (protection #544 contre le détournement d'une
+            # spec utilisateur par l'entrée homonyme).
+            '[[components]]\n'
+            'name = "devin-quota-autopilot"\n'
+            'kind = "process"\n'
+            'command = ["my-local-autopilot", "--run"]\n'
+            'autostart = false\n'
+            'description = "Homonyme déclaré à la main"\n'
+            '\n'
+            '[components.healthcheck]\n'
+            'kind = "command"\n'
+            'argv = ["/bin/true"]\n'
+            '\n'
+            '[components.params]\n'
+            'foo = "bar"\n'
         )
 
     env = dict(os.environ, AGENTCONTROL_HOME=home, HOME=home)
@@ -239,6 +269,29 @@ def main():
         check("params orphelins préservés (pas de resync)",
               oparams.get("repo") == "o/r" and oparams.get("zombie") == "x",
               str(oparams))
+
+        # --- Homonyme non marqué : jamais resynchronisé (#544) --------
+        hm = c.result("component_info", name="devin-quota-autopilot")
+        hspec = hm.get("spec", {})
+        # `item.catalog` reflète l'existence d'une entrée catalogue
+        # HOMONYME (entry_named(spec.name)) — pas la marque de la spec :
+        # il reste true ici, seule la spec fait foi (catalog absent,
+        # champs custom préservés).
+        check("homonyme non marqué : item.catalog reflète le nom",
+              hm.get("catalog") is True, str(hm.get("catalog")))
+        check("homonyme non marqué : pas d'origine catalogue",
+              not hspec.get("catalog"), str(hspec.get("catalog")))
+        check("homonyme non marqué : command préservée",
+              hspec.get("command") == ["my-local-autopilot", "--run"],
+              str(hspec.get("command")))
+        check("homonyme non marqué : healthcheck custom préservé",
+              hspec.get("healthcheck", {}).get("argv") == ["/bin/true"],
+              str(hspec.get("healthcheck")))
+        check("homonyme non marqué : params libres préservés",
+              hspec.get("params", {}).get("foo") == "bar",
+              str(hspec.get("params")))
+        check("homonyme non marqué : autostart préservé",
+              hspec.get("autostart") is False, str(hspec.get("autostart")))
 
         # --- Le param déclaré reste utilisable (le bug : « non déclaré »)
         r = c.result("component_set_params", name="agentbacklog",

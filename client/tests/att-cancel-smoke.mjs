@@ -23,9 +23,23 @@ const MOCK = `(function () {
     host: { cpu: 1, mem_used_mb: 100, mem_total_mb: 1024, load1: 0.1, rss_mb: 10 } };
   window.__UP = { writes: [], deleted: [], created: [] };
   window.__rpc = [];
-  // Latence proportionnelle à la charge : simule un lien ~10-15 Mo/s
-  // (tranche 4 Mio ≈ 300 ms — le régime pour lequel l'annulation
-  // était invisible avant les tranches adaptatives).
+  // Horloge virtuelle : performance.now() n'avance que via les latences
+  // programmées des write_file — le dt mesuré par le calibrage des
+  // tranches (CHUNK_TARGET_MS) vaut exactement la latence posée, sans
+  // le jitter machine. En CI headless, base64 + scheduling gonflaient
+  // le dt réel (~270 ms sur un appel « rapide ») : la 2e tranche ne
+  // doublait pas et l'assertion « adaptative » échouait par à-coups
+  // (runs 51552816992, 51045125532). Les autres consommateurs de
+  // performance.now() (sondes telemetry, mesh-bg via le timestamp rAF)
+  // ne sont pas impactés par une horloge figée entre les écritures.
+  let vt = 0;
+  performance.now = () => vt;
+  // Latence virtuelle par appel write_file : le 1er simule un lien
+  // rapide (dt=50 ms → la tranche suivante doit croître, bornée à
+  // CHUNK_MAX), les suivants un lien lent (dt=2 s → le calibrage
+  // redescend — l'upload est de toute façon annulé avant).
+  const WRITE_LATENCY_MS = [50, 2000];
+  let writeIdx = 0;
   const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
   async function rpc(method, args) {
     window.__rpc.push({ method, args });
@@ -42,7 +56,13 @@ const MOCK = `(function () {
         return { path: "/w/" + p.path, dir: !!p.dir };
       case "write_file":
         window.__UP.writes.push({ path: p.path, offset: p.offset, chars: p.data.length });
-        await sleep(25 + p.data.length / 25000);
+        vt += WRITE_LATENCY_MS[Math.min(writeIdx++, WRITE_LATENCY_MS.length - 1)];
+        // Latence RÉELLE de pacing : sans elle la tranche resolverait en
+        // ~1 ms et la fenêtre « annulation… » (classe .att-cancel, le
+        // temps de la tranche en vol) serait trop courte pour être
+        // observée par le polling du test. Elle ne participe PAS au dt
+        // mesuré par le calibrage — celui-ci lit l'horloge virtuelle.
+        await sleep(100);
         return { path: "/w/" + p.path, size: 1, mtime_ms: 1 };
       case "delete_path":
         window.__UP.deleted.push(p.path);
@@ -172,7 +192,10 @@ check("fichier distant créé puis supprimé (delete_path)",
   JSON.stringify({ created: stats.created, deleted: stats.deleted }));
 
 // 4) Tranches adaptatives : la 1re est petite (1 Mio → ~1,4 M chars
-//    base64), les suivantes montent quand le lien encaisse.
+//    base64), les suivantes montent quand le lien encaisse. Le mock
+//    pilote une horloge virtuelle (cf. WRITE_LATENCY_MS) : le 1er
+//    write_file mesure 50 ms → la 2e tranche vise CHUNK_MAX (4 Mio →
+//    ~5,6 M chars) — déterministe, plus de jitter CI.
 const chars = stats.writes.map((w) => w.chars);
 check("tranche initiale petite puis adaptative",
   chars.length >= 2 && chars[0] < 2_000_000 && Math.max(...chars) > chars[0] * 2,
