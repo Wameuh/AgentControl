@@ -19,6 +19,9 @@ mod agents_install;
 pub(crate) mod auth;
 mod cfg;
 mod components;
+/// Métriques par connexion (`daemon_status.conns` — item #567) :
+/// compteurs Outbox/writer par conn, registre à cycle de vie borné.
+pub(crate) mod connstats;
 /// Watch FS de l'explorateur (auto-refresh) — cycle de vie borné à la
 /// connexion, debounce+coalesce anti-rafale, jamais journalisé.
 mod dirwatch;
@@ -231,8 +234,8 @@ fn giant_line_label(s: &str) -> String {
 /// un client durablement plus lent que la production est refermé pareil.
 #[derive(Clone)]
 pub(crate) struct Outbox {
-    hi: mpsc::UnboundedSender<String>,
-    lo: mpsc::UnboundedSender<String>,
+    hi: mpsc::UnboundedSender<(String, std::time::Instant)>,
+    lo: mpsc::UnboundedSender<(String, std::time::Instant)>,
     dead: watch::Sender<bool>,
     /// Octets actuellement en file (les deux voies) — décrémenté par la
     /// tâche d'écriture à chaque ligne drainée (comptage approximatif
@@ -245,6 +248,9 @@ pub(crate) struct Outbox {
     /// remplie à l'auth (TCP) ou à la 1re requête (unix/WS), lue
     /// uniquement quand une frame dépasse le cap strict.
     meta: ConnMeta,
+    /// Compteurs par connexion (item #567) — alimentés à chaque
+    /// enfile/défile ; snapshot via daemon_status.conns.
+    stats: Arc<connstats::ConnStats>,
 }
 
 impl Outbox {
@@ -252,7 +258,7 @@ impl Outbox {
     /// réponses). File pleine/fermée → la connexion est signalée morte
     /// (toute la boucle se démonte, lecteur inclus).
     fn line(&self, v: &impl serde::Serialize) -> Result<()> {
-        self.enqueue(&self.lo, v, None)
+        self.enqueue(connstats::Lane::Lo, &self.lo, v, None)
     }
 
     /// Enfile une réponse (voie prioritaire — drainée avant les pushes).
@@ -261,30 +267,37 @@ impl Outbox {
     /// la remplace par une erreur (l'id seul ne dit pas QUEL appel a
     /// produit la charge — aveuglement corrigé par #415).
     fn line_resp(&self, v: &impl serde::Serialize, method: &str) -> Result<()> {
-        self.enqueue(&self.hi, v, Some(method))
+        self.enqueue(connstats::Lane::Hi, &self.hi, v, Some(method))
     }
 
     /// Enfile une ligne DÉJÀ sérialisée (voie pushes) — le producteur
     /// a pu la caviarder avant envoi (push event remplacé par un
     /// marqueur quand l'event historique dépasse le cap, #415).
     fn line_raw(&self, s: String) -> Result<()> {
-        self.enqueue_serialized(&self.lo, s, None)
+        self.enqueue_serialized(connstats::Lane::Lo, &self.lo, s, None)
     }
 
     /// Enfile une ligne JSON terminée par '\n' sur `ch`.
     fn enqueue(
         &self,
-        ch: &mpsc::UnboundedSender<String>,
+        lane: connstats::Lane,
+        ch: &mpsc::UnboundedSender<(String, std::time::Instant)>,
         v: &impl serde::Serialize,
         method: Option<&str>,
     ) -> Result<()> {
-        self.enqueue_serialized(ch, serde_json::to_string(v)?, method)
+        // Coût de production de la frame (sérialisation) — compté par
+        // connexion pour daemon_status.conns.produce_us_avg.
+        let t0 = std::time::Instant::now();
+        let s = serde_json::to_string(v)?;
+        self.stats.note_produce(t0.elapsed());
+        self.enqueue_serialized(lane, ch, s, method)
     }
 
     /// Enfile une ligne JSON (sans '\n' final) terminée par '\n' sur `ch`.
     fn enqueue_serialized(
         &self,
-        ch: &mpsc::UnboundedSender<String>,
+        lane: connstats::Lane,
+        ch: &mpsc::UnboundedSender<(String, std::time::Instant)>,
         mut s: String,
         method: Option<&str>,
     ) -> Result<()> {
@@ -363,8 +376,20 @@ impl Outbox {
             let _ = self.dead.send(true);
             anyhow::bail!("outbound queue saturated");
         }
-        if ch.send(s).is_err() {
+        // L'instant d'enfilement voyage avec la frame : la tâche
+        // d'écriture en déduit l'âge de tête (head-of-line vécu) pour
+        // les métriques par connexion (#567). Les compteurs de file
+        // sont posés AVANT le send — la frame est dequeueable dès que
+        // send rend la main, un note_enqueued post-send pourrait
+        // passer après le fetch_sub du writer (sous-compte
+        // transitoire). Send en échec = conn morte : seul
+        // queued_bytes est annulé.
+        let lane_stats = self.stats.lane(lane);
+        lane_stats.note_enqueued(len);
+        let enq_at = std::time::Instant::now();
+        if ch.send((s, enq_at)).is_err() {
             self.queued.fetch_sub(len, Ordering::Relaxed);
+            lane_stats.note_enq_failed(len);
             let _ = self.dead.send(true);
             anyhow::bail!("outbound queue closed");
         }
@@ -583,6 +608,12 @@ pub struct Daemon {
     /// list_agents est appelé souvent, on ne veut pas empiler les
     /// sondes `auth status` des agents.
     pub auth_refresh_running: std::sync::atomic::AtomicBool,
+    /// Métriques par connexion vivante (item #567) — enregistrées par
+    /// `serve_conn`, retirées à sa fermeture ; servies par
+    /// `daemon_status.conns`.
+    pub(crate) conns: connstats::ConnRegistry,
+    /// Prochain id de connexion — clé du registre `conns`.
+    next_conn_id: std::sync::atomic::AtomicU64,
     /// Barrière de shutdown (#546) : posé par `kill_all_session_trees`
     /// AVANT la passe de kill (update/restart/rollback/arrêt). Le
     /// même `Arc` est partagé avec chaque `Session` (open_with) —
@@ -722,6 +753,8 @@ impl Daemon {
             auth_flows: std::sync::Mutex::new(HashMap::new()),
             auth_status_cache: std::sync::Mutex::new(HashMap::new()),
             auth_refresh_running: std::sync::atomic::AtomicBool::new(false),
+            conns: Arc::new(std::sync::Mutex::new(HashMap::new())),
+            next_conn_id: std::sync::atomic::AtomicU64::new(0),
             shutdown: Arc::new(std::sync::atomic::AtomicBool::new(false)),
         });
         d.pr_verify.spawn_worker();
@@ -1814,6 +1847,15 @@ impl Daemon {
     where
         S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send + 'static,
     {
+        // Métriques par connexion (#567) : enregistrées pour toute la
+        // durée de serve_conn — la garde les retire à TOUTES les issues
+        // (retours anticipés auth/HTTP, erreur, fermeture client).
+        let conn_id = self
+            .next_conn_id
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let stats = Arc::new(connstats::ConnStats::new(conn_id, peer, Arc::clone(&meta)));
+        let _stats_guard = connstats::ConnStatsGuard::register(&self.conns, Arc::clone(&stats));
+
         let (read, write) = tokio::io::split(stream);
         let mut reader = BufReader::new(read);
         // Fragment de ligne en cours — persiste entre les appels bornés
@@ -1826,8 +1868,8 @@ impl Daemon {
         // requêtes de la conn timeout côté client → rafale de reconnects
         // (chaque replay subscribe re-saturait le lien). Découplé : la
         // file absorbe les bursts, et pleine = connexion refermée.
-        let (wtx, mut wrx) = mpsc::unbounded_channel::<String>();
-        let (wtx_hi, mut wrx_hi) = mpsc::unbounded_channel::<String>();
+        let (wtx, mut wrx) = mpsc::unbounded_channel::<(String, std::time::Instant)>();
+        let (wtx_hi, mut wrx_hi) = mpsc::unbounded_channel::<(String, std::time::Instant)>();
         let (dead_tx, mut wdead) = watch::channel(false);
         let outbox = Outbox {
             hi: wtx_hi,
@@ -1836,6 +1878,7 @@ impl Daemon {
             queued: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
             giant_warn: Arc::new(std::sync::atomic::AtomicU64::new(0)),
             meta: Arc::clone(&meta),
+            stats: Arc::clone(&stats),
         };
         // Guard : au retour de serve_conn (client parti, dead signalé,
         // erreur) le writer est avorté — dead = fermer maintenant, pas
@@ -1849,6 +1892,7 @@ impl Daemon {
         }
         let _writer = AbortOnDrop({
             let queued = Arc::clone(&outbox.queued);
+            let wstats = Arc::clone(&stats);
             tokio::spawn(async move {
                 let mut w = BufWriter::new(write);
                 loop {
@@ -1858,13 +1902,18 @@ impl Daemon {
                     // None sur une voie = sender droppé → break : les deux
                     // senders vivent/moururent ensemble dans l'Outbox,
                     // dont un clone survit à la boucle (relays, dispatch).
-                    let line = tokio::select! {
+                    // La voie gagnante est nommée pour les compteurs
+                    // hi/lo par connexion (#567).
+                    let item = tokio::select! {
                         biased;
-                        l = wrx_hi.recv() => l,
-                        l = wrx.recv() => l,
+                        l = wrx_hi.recv() => l.map(|(s, t)| (s, t, connstats::Lane::Hi)),
+                        l = wrx.recv() => l.map(|(s, t)| (s, t, connstats::Lane::Lo)),
                     };
-                    let Some(line) = line else { break };
+                    let Some((line, enq_at, lane)) = item else {
+                        break;
+                    };
                     queued.fetch_sub(line.len(), std::sync::atomic::Ordering::Relaxed);
+                    wstats.lane(lane).note_written(line.len(), enq_at.elapsed());
                     let wr = tokio::time::timeout(WRITE_TIMEOUT, async {
                         w.write_all(line.as_bytes()).await?;
                         w.flush().await
@@ -2164,6 +2213,10 @@ impl Daemon {
                                     gen,
                                     s.dir.clone(),
                                 ));
+                                // Métriques conn (#567) : session
+                                // souscrite + compteur de subscribes.
+                                stats.note_subscribe();
+                                stats.set_subscribed(Some(session.as_str()));
                             }
                             Err(e) => {
                                 Self::send_resp(&outbox, &Response::err(req.id, format!("{e:#}")), "subscribe")?;
@@ -2322,7 +2375,10 @@ impl Daemon {
                                 Self::send_push(&outbox, sid, &s.dir, &event, true)?;
                             }
                         }
-                        Err(_) => { sub = None; }
+                        Err(_) => {
+                            sub = None;
+                            stats.set_subscribed(None);
+                        }
                     }
                 }
                 // Flux PTY terminé (shell mort ou reader coupé) ou
@@ -2453,6 +2509,22 @@ impl Daemon {
     /// non-live) — sinon ~200 events rejoués déclencheraient une
     /// rafale de RPC `queue_list`/`list_sessions` (#555, revue).
     fn send_push(
+        w: &Outbox,
+        session: &str,
+        dir: &std::path::Path,
+        ev: &proto::Event,
+        replay: bool,
+    ) -> Result<()> {
+        // Coût de production du push (sérialisation + bornage/copie
+        // event→blob le cas échéant) — agrégé par connexion dans
+        // daemon_status.conns.produce_us_avg (#567).
+        let t0 = std::time::Instant::now();
+        let r = Self::push_frame(w, session, dir, ev, replay);
+        w.stats.note_produce(t0.elapsed());
+        r
+    }
+
+    fn push_frame(
         w: &Outbox,
         session: &str,
         dir: &std::path::Path,

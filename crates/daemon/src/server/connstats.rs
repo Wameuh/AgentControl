@@ -1,0 +1,251 @@
+//! Métriques par connexion (item #567 — suite de perf-analysis C8/C10).
+//!
+//! Chaque `serve_conn` enregistre un `ConnStats` dans le registre du
+//! démon ; l'`Outbox` et la tâche d'écriture l'alimentent à chaque frame
+//! (octets en file par voie hi/lo, frames et octets écrits, âge de la
+//! frame de tête à sa sortie de file, temps de production/sérialisation,
+//! session souscrite). `daemon_status.conns` expose le tout — compteurs
+//! uniquement : ni contenu, ni chemin, ni secret.
+//!
+//! Coût par frame : quelques `fetch_add`/`store` atomiques et un
+//! `Instant` par frame — négligeable devant la sérialisation JSON.
+//! L'âge de tête est ÉCHANTILLONNÉ à la déqueue (le writer connaît
+//! l'instant d'enfilement de chaque frame via le tuple de la file) :
+//! il mesure le délai vécu par la frame la plus vieille au moment où
+//! elle part, pas un instantané continu de la file.
+
+use serde_json::{json, Value};
+use std::collections::HashMap;
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+
+use super::ConnMeta;
+
+/// Voie d'émission d'une connexion : `hi` = réponses RPC (drainées en
+/// priorité), `lo` = pushes (replay, term_data, dir_changed).
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Lane {
+    Hi,
+    Lo,
+}
+
+/// Compteurs d'UNE voie (hi ou lo) d'une connexion.
+#[derive(Default)]
+pub(crate) struct LaneStats {
+    /// Octets actuellement en file (incrémenté à l'enfile, décrémenté
+    /// par la tâche d'écriture à la déqueue).
+    queued_bytes: AtomicUsize,
+    frames_enq: AtomicU64,
+    bytes_enq: AtomicU64,
+    frames_written: AtomicU64,
+    bytes_written: AtomicU64,
+    /// Âge de la frame de tête à sa sortie de file, dernier
+    /// échantillon et max observé (ms) — head-of-line vécu.
+    head_age_ms: AtomicU64,
+    head_age_max_ms: AtomicU64,
+}
+
+impl LaneStats {
+    pub(crate) fn note_enqueued(&self, len: usize) {
+        self.queued_bytes.fetch_add(len, Ordering::Relaxed);
+        self.frames_enq.fetch_add(1, Ordering::Relaxed);
+        self.bytes_enq.fetch_add(len as u64, Ordering::Relaxed);
+    }
+
+    /// Send en échec après réservation : la frame n'entre jamais en
+    /// file — seul le backlog est annulé (la connexion est condamnée,
+    /// les compteurs cumulatifs ne sont plus lus).
+    pub(crate) fn note_enq_failed(&self, len: usize) {
+        self.queued_bytes.fetch_sub(len, Ordering::Relaxed);
+    }
+
+    pub(crate) fn note_written(&self, len: usize, head_age: Duration) {
+        self.queued_bytes.fetch_sub(len, Ordering::Relaxed);
+        self.frames_written.fetch_add(1, Ordering::Relaxed);
+        self.bytes_written.fetch_add(len as u64, Ordering::Relaxed);
+        let ms = head_age.as_millis() as u64;
+        self.head_age_ms.store(ms, Ordering::Relaxed);
+        // fetch_max : pic de latence de file observable même entre deux
+        // lectures de daemon_status.
+        let mut cur = self.head_age_max_ms.load(Ordering::Relaxed);
+        while ms > cur {
+            match self.head_age_max_ms.compare_exchange_weak(
+                cur,
+                ms,
+                Ordering::Relaxed,
+                Ordering::Relaxed,
+            ) {
+                Ok(_) => break,
+                Err(c) => cur = c,
+            }
+        }
+    }
+
+    pub(crate) fn snapshot(&self) -> Value {
+        json!({
+            "queued_bytes": self.queued_bytes.load(Ordering::Relaxed),
+            "frames_enq": self.frames_enq.load(Ordering::Relaxed),
+            "bytes_enq": self.bytes_enq.load(Ordering::Relaxed),
+            "frames_written": self.frames_written.load(Ordering::Relaxed),
+            "bytes_written": self.bytes_written.load(Ordering::Relaxed),
+            "head_age_ms": self.head_age_ms.load(Ordering::Relaxed),
+            "head_age_max_ms": self.head_age_max_ms.load(Ordering::Relaxed),
+        })
+    }
+}
+
+/// Compteurs d'une connexion — partagés entre `serve_conn`, l'`Outbox`
+/// (producteurs, clones dispatchés) et la tâche d'écriture (consommateur).
+/// Retiré du registre à la fermeture de la connexion (garde Drop) :
+/// aucune entrée ne survit à la conn.
+pub(crate) struct ConnStats {
+    pub(crate) id: u64,
+    peer: String,
+    opened: Instant,
+    /// Identité client (auth TCP / 1re requête / pont WS) — lue au
+    /// snapshot seulement, jamais sur le chemin chaud.
+    meta: ConnMeta,
+    /// Session actuellement souscrite (subscribe) — None sinon.
+    subscribed: Mutex<Option<String>>,
+    /// Nombre de `subscribe` honorés sur la vie de la connexion.
+    subscribes: AtomicU64,
+    /// Temps cumulé de production des frames (sérialisation JSON +
+    /// bornage/copie des pushes) et nombre d'appels — sert à repérer
+    /// une conn qui coûte cher à nourrir (replay d'un gros journal).
+    produce_ns: AtomicU64,
+    produce_calls: AtomicU64,
+    pub(crate) hi: LaneStats,
+    pub(crate) lo: LaneStats,
+}
+
+impl ConnStats {
+    pub(crate) fn new(id: u64, peer: &str, meta: ConnMeta) -> Self {
+        Self {
+            id,
+            peer: peer.to_string(),
+            opened: Instant::now(),
+            meta,
+            subscribed: Mutex::new(None),
+            subscribes: AtomicU64::new(0),
+            produce_ns: AtomicU64::new(0),
+            produce_calls: AtomicU64::new(0),
+            hi: LaneStats::default(),
+            lo: LaneStats::default(),
+        }
+    }
+
+    pub(crate) fn lane(&self, lane: Lane) -> &LaneStats {
+        match lane {
+            Lane::Hi => &self.hi,
+            Lane::Lo => &self.lo,
+        }
+    }
+
+    pub(crate) fn note_produce(&self, d: Duration) {
+        self.produce_ns
+            .fetch_add(d.as_nanos() as u64, Ordering::Relaxed);
+        self.produce_calls.fetch_add(1, Ordering::Relaxed);
+    }
+
+    /// `Some(sid)` à la prise d'un subscribe, `None` quand la
+    /// subscription tombe (broadcast fermé).
+    pub(crate) fn set_subscribed(&self, sid: Option<&str>) {
+        *self.subscribed.lock().unwrap_or_else(|e| e.into_inner()) = sid.map(str::to_string);
+    }
+
+    /// Compteur de `subscribe` honorés sur la vie de la connexion —
+    /// un resubscribe (session différente ou replay après reset)
+    /// s'incrémente, aidant à repérer les boucles de reconnexion.
+    pub(crate) fn note_subscribe(&self) {
+        self.subscribes.fetch_add(1, Ordering::Relaxed);
+    }
+
+    /// Instantané JSON pour `daemon_status.conns` — compteurs et
+    /// étiquettes seulement (peer = "tcp addr" / "unix#n" / "ws addr",
+    /// identité client déjà assainie par ClientIdentity::sanitized).
+    pub(crate) fn snapshot(&self) -> Value {
+        let client = self
+            .meta
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .as_ref()
+            .map(|i| i.describe());
+        let subscribed = self
+            .subscribed
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone();
+        let calls = self.produce_calls.load(Ordering::Relaxed);
+        let produce_us = if calls > 0 {
+            self.produce_ns.load(Ordering::Relaxed) / 1_000 / calls
+        } else {
+            0
+        };
+        json!({
+            "id": self.id,
+            "peer": self.peer,
+            "client": client,
+            "uptime_s": self.opened.elapsed().as_secs(),
+            "subscribed": subscribed,
+            "subscribes": self.subscribes.load(Ordering::Relaxed),
+            "produce_us_avg": produce_us,
+            "hi": self.hi.snapshot(),
+            "lo": self.lo.snapshot(),
+        })
+    }
+}
+
+/// Registre conn_id → compteurs vivants. Les entrées sont posées au
+/// début de `serve_conn` et retirées par la garde à TOUTES ses issues
+/// (retours anticipés, erreurs, panic en unwinding).
+pub(crate) type ConnRegistry = Arc<Mutex<HashMap<u64, Arc<ConnStats>>>>;
+
+/// Retire l'entrée du registre à la mort de `serve_conn` — drop
+/// explicite ou avortement de la tâche.
+pub(crate) struct ConnStatsGuard {
+    registry: ConnRegistry,
+    id: u64,
+}
+
+impl ConnStatsGuard {
+    pub(crate) fn register(registry: &ConnRegistry, stats: Arc<ConnStats>) -> Self {
+        registry
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(stats.id, Arc::clone(&stats));
+        Self {
+            registry: Arc::clone(registry),
+            id: stats.id,
+        }
+    }
+}
+
+impl Drop for ConnStatsGuard {
+    fn drop(&mut self) {
+        self.registry
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(&self.id);
+    }
+}
+
+/// Tableau `daemon_status.conns` : une entrée par connexion vivante.
+pub(crate) fn snapshot(registry: &ConnRegistry) -> Value {
+    let map = registry.lock().unwrap_or_else(|e| e.into_inner());
+    let mut v: Vec<Value> = map.values().map(|s| s.snapshot()).collect();
+    // Ordre stable pour les diffs de diagnostic : le plus bruyant
+    // (octets en file + écrits) d'abord — la connexion saturée remonte
+    // en tête au lieu d'être noyée parmi les idle.
+    v.sort_by_key(|e| {
+        std::cmp::Reverse(
+            e["hi"]["queued_bytes"]
+                .as_u64()
+                .unwrap_or(0)
+                .saturating_add(e["lo"]["queued_bytes"].as_u64().unwrap_or(0))
+                .saturating_add(e["hi"]["bytes_written"].as_u64().unwrap_or(0))
+                .saturating_add(e["lo"]["bytes_written"].as_u64().unwrap_or(0)),
+        )
+    });
+    Value::Array(v)
+}

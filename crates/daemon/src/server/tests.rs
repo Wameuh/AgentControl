@@ -4265,3 +4265,142 @@ async fn peer_spawn_cap_refused_fresh_keeps_native_context() {
         "le flag force_new_context ne doit pas survivre au refus"
     );
 }
+
+/// Métriques par connexion (#567) : une connexion saturée par le
+/// replay d'un `subscribe` est visible dans `daemon_status.conns`
+/// (file lo garnie, session souscrite, frames écrites en retard)
+/// pendant qu'une seconde connexion reste saine ; à la fermeture de
+/// la première, son entrée disparaît — aucune fuite de structure.
+#[tokio::test]
+async fn conn_stats_replay_sature_puis_menage() {
+    let d = daemon_test("connstats").await;
+    // Session factice en base : meta + journal écrits à la main,
+    // insérée dans la map — aucun agent à spawner.
+    let s = insert_meta_session(&d, "s-connstats", "idle", None).await;
+    // ~400 events ≈ 60-100 Kio de pushes : bien au-delà du buffer
+    // duplex de la conn A — le writer se bloque sur flush et la file
+    // lo se garnit (borne 8 Mio non atteinte).
+    for i in 0..400u64 {
+        s.emit(proto::EventKind::sys(
+            "connstats_probe",
+            serde_json::json!({"i": i}),
+            format!("probe {i}"),
+        ));
+    }
+
+    // Conn A « saturée » : on ne lit JAMAIS ses réponses — le buffer
+    // sortant (8 Kio) se remplit et la file lo gonfle.
+    let (client_a, server_a) = tokio::io::duplex(8 * 1024);
+    let serve_a = {
+        let d = Arc::clone(&d);
+        tokio::spawn(async move {
+            d.serve_conn(server_a, "test#sat", None, super::conn_meta())
+                .await
+        })
+    };
+    let (_rd_a, mut wr_a) = tokio::io::split(client_a);
+    wr_a.write_all(
+        b"{\"id\":1,\"req\":\"subscribe\",\"session\":\"s-connstats\",\"after_seq\":0}\n",
+    )
+    .await
+    .unwrap();
+    wr_a.flush().await.unwrap();
+
+    // Conn B « saine » : ses daemon_status servent de sonde.
+    let (client_b, server_b) = tokio::io::duplex(64 * 1024);
+    let mut serve_b = {
+        let d = Arc::clone(&d);
+        tokio::spawn(async move {
+            d.serve_conn(server_b, "test#ok", None, super::conn_meta())
+                .await
+        })
+    };
+    let (rd_b, mut wr_b) = tokio::io::split(client_b);
+    let mut rd_b = BufReader::new(rd_b);
+
+    // Poll : la conn saturée doit apparaître avec file lo garnie et
+    // session souscrite — pendant que B reste lisible.
+    let mut next_id = 1u64;
+    let mut sat = None;
+    for _ in 0..100 {
+        let id = next_id;
+        next_id += 1;
+        let (_len, v) = rpc_call(
+            &mut rd_b,
+            &mut wr_b,
+            &mut serve_b,
+            id,
+            "\"req\":\"daemon_status\"",
+        )
+        .await;
+        let conns = v["result"]["conns"].as_array().unwrap();
+        if let Some(e) = conns.iter().find(|e| e["peer"] == "test#sat") {
+            let lo = &e["lo"];
+            if lo["queued_bytes"].as_u64().unwrap_or(0) > 0
+                && e["subscribed"].as_str() == Some("s-connstats")
+            {
+                sat = Some(e.clone());
+                break;
+            }
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+    }
+    let sat = sat.expect("conn saturée jamais visible dans daemon_status.conns");
+    // Les deux voies sont comptées séparément : la réponse subscribe
+    // est passée par hi, le replay par lo.
+    assert!(sat["hi"]["frames_written"].as_u64().unwrap() >= 1, "{sat}");
+    assert!(sat["lo"]["bytes_enq"].as_u64().unwrap() > 0, "{sat}");
+    assert!(sat["lo"]["frames_enq"].as_u64().unwrap() > 0, "{sat}");
+    assert_eq!(sat["subscribes"].as_u64().unwrap(), 1, "{sat}");
+    // B, elle, ne montre aucune file garnie — la métrique distingue
+    // bien la conn malade de la saine.
+    let (_len, v) = rpc_call(
+        &mut rd_b,
+        &mut wr_b,
+        &mut serve_b,
+        next_id,
+        "\"req\":\"daemon_status\"",
+    )
+    .await;
+    next_id += 1;
+    let ok = v["result"]["conns"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|e| e["peer"] == "test#ok")
+        .expect("conn saine absente de daemon_status.conns")
+        .clone();
+    assert_eq!(ok["lo"]["queued_bytes"].as_u64().unwrap(), 0, "{ok}");
+
+    // Fermeture de la conn saturée : l'entrée est retirée du registre
+    // (garde Drop de serve_conn) — pas de fuite.
+    drop(wr_a);
+    drop(_rd_a);
+    tokio::time::timeout(std::time::Duration::from_secs(10), serve_a)
+        .await
+        .expect("serve_conn A stuck")
+        .expect("serve_conn A task")
+        .unwrap();
+    let (_len, v) = rpc_call(
+        &mut rd_b,
+        &mut wr_b,
+        &mut serve_b,
+        next_id,
+        "\"req\":\"daemon_status\"",
+    )
+    .await;
+    let conns = v["result"]["conns"].as_array().unwrap();
+    assert!(
+        !conns.iter().any(|e| e["peer"] == "test#sat"),
+        "entrée résiduelle après fermeture: {conns:?}"
+    );
+    assert_eq!(conns.len(), 1, "{conns:?}");
+
+    drop(wr_b);
+    drop(rd_b);
+    tokio::time::timeout(std::time::Duration::from_secs(10), serve_b)
+        .await
+        .expect("serve_conn B stuck")
+        .expect("serve_conn B task")
+        .unwrap();
+}
