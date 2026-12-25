@@ -161,6 +161,19 @@ impl ConnStats {
         self.subscribes.fetch_add(1, Ordering::Relaxed);
     }
 
+    /// Backlog instantané total (hi+lo) — critère de tri du snapshot :
+    /// la connexion qui sature remonte en tête, pas la plus ancienne
+    /// ni la plus volumineuse sur sa vie.
+    pub(crate) fn queued_total(&self) -> usize {
+        self.hi.queued_bytes.load(Ordering::Relaxed) + self.lo.queued_bytes.load(Ordering::Relaxed)
+    }
+
+    /// Trafic cumulé écrit (hi+lo) — départage du tri.
+    fn written_total(&self) -> u64 {
+        self.hi.bytes_written.load(Ordering::Relaxed)
+            + self.lo.bytes_written.load(Ordering::Relaxed)
+    }
+
     /// Instantané JSON pour `daemon_status.conns` — compteurs et
     /// étiquettes seulement (peer = "tcp addr" / "unix#n" / "ws addr",
     /// identité client déjà assainie par ClientIdentity::sanitized).
@@ -230,22 +243,58 @@ impl Drop for ConnStatsGuard {
     }
 }
 
-/// Tableau `daemon_status.conns` : une entrée par connexion vivante.
+/// Borne du snapshot `daemon_status.conns` — le nombre de connexions
+/// acceptées n'est pas plafonné et l'entrée est enregistrée avant
+/// l'auth : sans borne, une tempête de conns (ou des sockets TCP
+/// jusqu'au timeout auth) ferait croître la réponse linéairement
+/// jusqu'à dépasser `proto::MAX_FRAME_BYTES` — `daemon_status` (et
+/// `acctl status`, les sondes watchdog) basculerait alors en
+/// « response too large » exactement pendant l'incident que ces
+/// métriques servent à diagnostiquer. Double garde : nombre d'entrées
+/// ET budget sérialisé, dimensionnés très en dessous du cap strict.
+pub(crate) const CONN_SNAPSHOT_MAX: usize = 32;
+const CONN_SNAPSHOT_BUDGET: usize = 24 * 1024;
+
+/// Instantané borné pour `daemon_status.conns` :
+/// `{"total", "omitted", "entries":[…]}` — les connexions les plus
+/// pertinentes d'abord (backlog en file décroissant, trafic écrit en
+/// départage), au plus CONN_SNAPSHOT_MAX entrées et ~CONN_SNAPSHOT_BUDGET
+/// octets sérialisés. `total`/`omitted` gardent la visibilité du
+/// volume réel sans jamais sérialiser une liste non bornée.
 pub(crate) fn snapshot(registry: &ConnRegistry) -> Value {
     let map = registry.lock().unwrap_or_else(|e| e.into_inner());
-    let mut v: Vec<Value> = map.values().map(|s| s.snapshot()).collect();
-    // Ordre stable pour les diffs de diagnostic : le plus bruyant
-    // (octets en file + écrits) d'abord — la connexion saturée remonte
-    // en tête au lieu d'être noyée parmi les idle.
-    v.sort_by_key(|e| {
-        std::cmp::Reverse(
-            e["hi"]["queued_bytes"]
-                .as_u64()
-                .unwrap_or(0)
-                .saturating_add(e["lo"]["queued_bytes"].as_u64().unwrap_or(0))
-                .saturating_add(e["hi"]["bytes_written"].as_u64().unwrap_or(0))
-                .saturating_add(e["lo"]["bytes_written"].as_u64().unwrap_or(0)),
-        )
+    let mut stats: Vec<Arc<ConnStats>> = map.values().cloned().collect();
+    stats.sort_by(|a, b| {
+        b.queued_total()
+            .cmp(&a.queued_total())
+            .then_with(|| b.written_total().cmp(&a.written_total()))
     });
-    Value::Array(v)
+    let total = stats.len();
+    let mut entries = Vec::new();
+    // ~2 octets de structure « [] » + une virgule par entrée.
+    let mut size = 2usize;
+    let mut omitted = 0usize;
+    for s in stats {
+        if entries.len() >= CONN_SNAPSHOT_MAX {
+            omitted += 1;
+            continue;
+        }
+        let v = s.snapshot();
+        // La taille réelle est mesurée sur la forme sérialisée — le
+        // budget est une borne dure, pas une estimation de champs.
+        let n = serde_json::to_string(&v)
+            .map(|x| x.len() + 1)
+            .unwrap_or(usize::MAX);
+        if size + n > CONN_SNAPSHOT_BUDGET {
+            omitted += 1;
+            continue;
+        }
+        size += n;
+        entries.push(v);
+    }
+    json!({
+        "total": total,
+        "omitted": omitted,
+        "entries": entries,
+    })
 }

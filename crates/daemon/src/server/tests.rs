@@ -4333,7 +4333,7 @@ async fn conn_stats_replay_sature_puis_menage() {
             "\"req\":\"daemon_status\"",
         )
         .await;
-        let conns = v["result"]["conns"].as_array().unwrap();
+        let conns = v["result"]["conns"]["entries"].as_array().unwrap();
         if let Some(e) = conns.iter().find(|e| e["peer"] == "test#sat") {
             let lo = &e["lo"];
             if lo["queued_bytes"].as_u64().unwrap_or(0) > 0
@@ -4363,7 +4363,7 @@ async fn conn_stats_replay_sature_puis_menage() {
     )
     .await;
     next_id += 1;
-    let ok = v["result"]["conns"]
+    let ok = v["result"]["conns"]["entries"]
         .as_array()
         .unwrap()
         .iter()
@@ -4389,7 +4389,7 @@ async fn conn_stats_replay_sature_puis_menage() {
         "\"req\":\"daemon_status\"",
     )
     .await;
-    let conns = v["result"]["conns"].as_array().unwrap();
+    let conns = v["result"]["conns"]["entries"].as_array().unwrap();
     assert!(
         !conns.iter().any(|e| e["peer"] == "test#sat"),
         "entrée résiduelle après fermeture: {conns:?}"
@@ -4402,5 +4402,69 @@ async fn conn_stats_replay_sature_puis_menage() {
         .await
         .expect("serve_conn B stuck")
         .expect("serve_conn B task")
+        .unwrap();
+}
+
+/// `daemon_status.conns` est borné par construction (revue #629) :
+/// un registre plein de connexions factices ne doit jamais faire
+/// dépasser la frame au cap strict — `total`/`omitted` rapportent le
+/// volume réel, `entries` reste ≤ CONN_SNAPSHOT_MAX.
+#[tokio::test]
+async fn conn_stats_snapshot_borne() {
+    let d = daemon_test("connstats-bound").await;
+    // 300 connexions factices — très au-delà du pic plausible, et
+    // assez pour exploser le cap de frame sans la borne.
+    {
+        let mut reg = d.conns.lock().unwrap();
+        for i in 0..300u64 {
+            reg.insert(
+                1000 + i,
+                Arc::new(super::connstats::ConnStats::new(
+                    1000 + i,
+                    &format!("fake#{i}"),
+                    super::conn_meta(),
+                )),
+            );
+        }
+    }
+    let (client, server) = tokio::io::duplex(4 * 1024 * 1024);
+    let mut serve = {
+        let d = Arc::clone(&d);
+        tokio::spawn(async move {
+            d.serve_conn(server, "unix#bound", None, super::conn_meta())
+                .await
+        })
+    };
+    let (rd, mut wr) = tokio::io::split(client);
+    let mut rd = BufReader::new(rd);
+    let (len, v) = rpc_call(&mut rd, &mut wr, &mut serve, 1, "\"req\":\"daemon_status\"").await;
+    // La réponse ENTIÈRE tient sous le cap strict — daemon_status
+    // reste servi même avec des centaines de connexions.
+    assert!(
+        len < proto::MAX_FRAME_BYTES,
+        "daemon_status = {len} o ≥ cap {}",
+        proto::MAX_FRAME_BYTES
+    );
+    let conns = &v["result"]["conns"];
+    let entries = conns["entries"].as_array().unwrap();
+    assert_eq!(conns["total"].as_u64().unwrap(), 301, "{conns}");
+    assert_eq!(
+        conns["omitted"].as_u64().unwrap(),
+        301 - entries.len() as u64
+    );
+    assert!(
+        entries.len() <= super::connstats::CONN_SNAPSHOT_MAX,
+        "{}",
+        entries.len()
+    );
+    // Le tri par backlog : les factices (file vide) passent après la
+    // vraie conn si celle-ci a du trafic — ici toutes à 0, l'ordre
+    // exact n'est pas garanti, seul le bornage compte.
+    drop(wr);
+    drop(rd);
+    tokio::time::timeout(std::time::Duration::from_secs(10), serve)
+        .await
+        .expect("serve_conn stuck")
+        .expect("serve_conn task")
         .unwrap();
 }
