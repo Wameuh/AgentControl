@@ -13,6 +13,7 @@
 
 import { invoke } from "./bridge";
 import { logUi, showErr } from "./dom";
+import { isLightRpc, noteRpcLatency } from "./linkq";
 import { perfProbes, wireBytes } from "./probe";
 import { t } from "../i18n";
 import type { ConnLive } from "./types";
@@ -57,6 +58,12 @@ function connLostErr(): Error {
   const e = new Error(t("conn_offline"));
   (e as { connLost?: boolean }).connLost = true;
   return e;
+}
+
+/** État live d'une conn pour les décisions de fond (undefined = ok,
+ *  même convention que les appelants `?? "ok"`). */
+export function connLiveState(ck: string): ConnLive | undefined {
+  return connState(ck);
 }
 
 /** Échec de transport transitoire ? Flag fast-fail, libellés connus du
@@ -150,7 +157,19 @@ export async function call<T = unknown>(
     // Sonde capturée une fois par appel : un toggle télémétrie en vol
     // ne doit pas désapparier le +1/-1 (le handler garde `enabled`).
     const flight = perfProbes.rpcFlight;
-    const t1 = probe ? performance.now() : 0;
+    // Horloge toujours armée : la latence des RPC légères alimente le
+    // signal de congestion du prefetch (core/linkq, #565) — indépendante
+    // de la télémétrie, un performance.now() par appel ne coûte rien.
+    // Seuls les appels réellement légers (isLightRpc — petites pages
+    // events incluses, historiques exclus) ET routés sur une conn
+    // explicite mesurent la santé du lien : une sonde fusionnée
+    // multi-conns (daemon_status du watchdog, sans conn) agrège les
+    // timeouts de toutes les conns — l'attribuer à une seule
+    // congestionnerait son budget à tort (#565 revue).
+    const rt0 = performance.now();
+    const linkKey = ck;
+    const light = ck !== "" && isLightRpc(method, p);
+    const t1 = probe ? rt0 : 0;
     const txB = probe ? wireBytes(p) : 0;
     flight?.(1);
     let r: T;
@@ -158,12 +177,14 @@ export async function call<T = unknown>(
       r = await invoke<T>("call", { method, params: p });
     } catch (e) {
       probe?.(method, performance.now() - t1, 0, txB);
+      if (light) noteRpcLatency(linkKey, performance.now() - rt0);
       throw e;
     } finally {
       flight?.(-1);
     }
     const rxB = probe ? wireBytes(r) : 0;
     probe?.(method, performance.now() - t1, rxB, txB);
+    if (light) noteRpcLatency(linkKey, performance.now() - rt0);
     if (traced) {
       const sid =
         r && typeof r === "object" && "session" in r

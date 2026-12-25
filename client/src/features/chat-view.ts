@@ -58,6 +58,11 @@ const JUMP_AFTER = 40; // … et après
 // côté démon : un trou plus grand n'est pas rejoué (cache jeté + dernière
 // page rechargée, l'historique restant paginable via events/before_seq).
 const REPLAY_WINDOW = 500;
+// Borne du drain de replay pour la suspension du prefetch (#565) : le
+// replay subscribe est borné (~512 Kio côté démon) — 2 min couvre même
+// un lien très lent ; au-delà on considère le drain soldé (ou mort)
+// pour ne pas couper le préchargement indéfiniment.
+const REPLAY_DRAIN_MAX_MS = 120_000;
 const CACHE_TTL = 10 * 60_000;
 const CACHE_MAX = 6;
 
@@ -131,7 +136,7 @@ export class ChatView {
   // live ET par le prefetch d'arrière-plan (sessions jamais visitées
   // comprises, #419) ; voir tail-cache.ts.
   private tails = new TailCache();
-  private prefetch = new SessionPrefetch(this.tails);
+  private prefetch = new SessionPrefetch(this.tails, () => this.prefetchBusy());
   private minRendered = Number.MAX_SAFE_INTEGER;
   private maxRendered = 0;
   /** Curseur de reprise incrémentale (#562) — par conversation affichée
@@ -263,6 +268,20 @@ export class ChatView {
   /** Fenêtre armée : la réponse subscribe est arrivée — les events
    *  live suivants sont comptés directement à appendEvent. */
   private replayArmed = false;
+  /** Drain du replay `subscribe` en cours (#565) : armé par la réponse
+   *  (plafond > plancher), soldé au premier event ≥ plafond ou après
+   *  REPLAY_DRAIN_MAX_MS — alimente la suspension du prefetch pour que
+   *  le lien serve d'abord la session visible. Indépendant de la
+   *  télémétrie (replayDoneSent n'existe que si elle est ON). */
+  private replayDraining = false;
+  private replayDrainAt = 0;
+  /** Plus haut seq poussé depuis l'émission du subscribe COURANT —
+   *  highwater propre à l'open (#565 revue) : rxTop seul ne suffit pas,
+   *  il survit aux réouvertures et ses trous rxHoles le rendent non
+   *  contigu — un rxTop ≥ ceil peut masquer un replay à retélécharger
+   *  (force reload, trou refetch comblé par after_seq). Réinitialisé à
+   *  chaque openInner, soldé à la réponse subscribe. */
+  private subRxTop = 0;
   /** Events live reçus pendant l'open AVANT l'armement — course Tauri :
    *  la pompe subscribe émet le replay avant que la réponse invoke ne
    *  resolve. Réconciliés une fois à l'arm (seq ∈ (afterSeq, ceil]). */
@@ -816,6 +835,8 @@ export class ChatView {
     // timeline de la suivante (openRec et ces champs sont partagés).
     this.replayAnn = 0;
     this.replayArmed = false;
+    this.replayDraining = false;
+    this.replayDrainAt = 0;
     this.replayCeil = 0;
     this.replayFloor = 0;
     this.replayExact = false;
@@ -824,6 +845,7 @@ export class ChatView {
     this.replayFirstNoted = false;
     this.replayHeadPending = false;
     this.openPendingRx = [];
+    this.subRxTop = 0;
     const prevId = app.current?.id;
     const prevConn = app.current?.conn ?? "default";
     // La meta démon ne porte pas sa conn (notion client) — la reprendre de
@@ -1105,6 +1127,7 @@ export class ChatView {
     if (stale()) return;
     const subConn = app.current?.conn ?? connHint;
     const jump = this.jumpSeq;
+    this.subRxTop = 0; // highwater du drain — les pushes pré-réponse comptent
     const subRes = await connOp(subConn, () =>
       invoke<Record<string, unknown>>("subscribe", {
         session: id,
@@ -1199,6 +1222,17 @@ export class ChatView {
       if (subRes && ceil > floor) {
         this.replayCeil = ceil;
         this.replayFloor = floor;
+        // Drain de replay en cours → prefetch suspendu (#565) : soldé
+        // au plafond dans appendEvent ou borné par REPLAY_DRAIN_MAX_MS.
+        // Déjà écoulé ? Les pushes émis pendant l'open (la pompe
+        // subscribe émet avant la réponse invoke — course Tauri
+        // documentée plus bas) ont déjà passé subRxTop : ≥ plafond =
+        // tout le rattrapage de CETTE ouverture est reçu — ne pas
+        // suspendre le prefetch jusqu'à la borne pour rien. Le
+        // highwater est propre à l'open : rxTop survivrait à un
+        // force reload ou masquerait un trou rxHoles.
+        this.replayDraining = this.subRxTop < ceil;
+        this.replayDrainAt = Date.now();
         this.replayExact = subRes.replay_to != null;
         this.replayBudget = Number(subRes.replay_events ?? 0);
         this.replayCounted = subRes.replay_events != null;
@@ -1286,6 +1320,8 @@ export class ChatView {
     this.replayBudget = 0;
     this.replayCounted = false;
     this.replayHeadPending = false;
+    this.replayDraining = false;
+    this.replayDrainAt = 0;
     // Nouveau cycle de journal : le curseur de reprise de l'ancien ne
     // vaut plus (seqs reparties à 1).
     this.resetRx();
@@ -2359,6 +2395,33 @@ export class ChatView {
 
   appendEvent(ev: AcEvent, live: boolean) {
     this.noteRx(ev);
+    // Highwater du subscribe courant (#565) — indépendant de la
+    // télémétrie et des trous : tout PUSH reçu pendant l'open compte,
+    // même bufferisé ou dédupliqué ensuite. Limité à live=true : les
+    // pages `events` (recoverReplay, loadInitialWindow, scroll) passent
+    // par ici avec live=false et ne doivent ni lever le plafond ni
+    // solder le drain — leur contenu n'est pas le flux subscribe.
+    if (
+      live &&
+      this.opening &&
+      typeof ev.seq === "number" &&
+      ev.seq > this.subRxTop
+    ) {
+      this.subRxTop = ev.seq;
+    }
+    // Solde du drain de replay (#565) — volontairement HORS du garde
+    // telemetryActive() : la suspension du prefetch ne dépend pas de la
+    // télémétrie. Le plafond atteint CÔTÉ PUSH = tout le rattrapage
+    // subscribe est passé ; une page events (live=false) peut porter un
+    // seq ≥ plafond sans que le flux replay soit vide.
+    if (
+      live &&
+      this.replayDraining &&
+      typeof ev.seq === "number" &&
+      ev.seq >= this.replayCeil
+    ) {
+      this.replayDraining = false;
+    }
     // Marque « first visible » de la timeline d'ouverture (#555) : le
     // premier event du rattrapage subscribe reçu — indication de
     // time-to-first-event, indépendante du rendu (frame suivante).
@@ -3519,5 +3582,18 @@ export class ChatView {
     // Prefetch des queues des sessions actives (#419) — intervalle
     // réglable (ac-prefetch-ms, 0 = off), relu à chaque tick.
     this.prefetch.start();
+  }
+
+  /** Vrai tant que la session visible charge ou rejoue — le prefetch
+   *  (#565) suspend ses requêtes de fond pendant ce temps. Le drain du
+   *  replay subscribe est borné par REPLAY_DRAIN_MAX_MS pour ne pas
+   *  couper le préchargement si le plafond n'est jamais atteint
+   *  (events perdus, drain mort-né). */
+  private prefetchBusy(): boolean {
+    if (this.opening || this.replayRecovering) return true;
+    return (
+      this.replayDraining &&
+      Date.now() - this.replayDrainAt < REPLAY_DRAIN_MAX_MS
+    );
   }
 }

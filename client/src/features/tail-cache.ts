@@ -21,6 +21,9 @@ export interface TailEntry {
   /** Entrée née du prefetch (jamais rendue) : à l'ouverture on rend la
    *  queue puis on complète la fenêtre d'historique en arrière-plan. */
   prefetchOnly?: boolean;
+  /** Octets de la dernière page fusionnée (prefetch) — estimation du
+   *  coût du prochain fetch pour le budget adaptatif (#565). */
+  rxBytes?: number;
   ts: number;
 }
 
@@ -36,6 +39,13 @@ export class TailCache {
     this.map.delete(id);
     this.map.set(id, t);
     return t;
+  }
+
+  /** Lecture sans toucher la LRU — sonde de priorité du prefetch
+   *  (#565) : « session proche du switch » sans récompenser la
+   *  fraîcheur par un hit. */
+  peek(id: string): TailEntry | undefined {
+    return this.map.get(id);
   }
 
   private touch(id: string, t: TailEntry) {
@@ -55,6 +65,7 @@ export class TailCache {
     conn: string,
     evs: AcEvent[],
     nativeId?: string,
+    rxBytes?: number,
   ): void {
     if (!evs.length) return;
     let t = this.map.get(id);
@@ -65,6 +76,7 @@ export class TailCache {
     this.touch(id, t);
     t.conn = connKey(conn);
     t.ts = Date.now();
+    if (rxBytes != null) t.rxBytes = rxBytes;
     // Nouveau cycle natif : les seqs repartent à 1 — l'ancienne queue
     // ne doit pas fusionner avec le nouveau journal.
     if (t.nativeId && nativeId && t.nativeId !== nativeId) {
