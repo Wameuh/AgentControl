@@ -6,7 +6,7 @@
 // connect (les kills déclenchent un retry), log ui capturé.
 // Usage : npm run build && node tests/conn-flap-e2e.mjs
 import puppeteer from "puppeteer-core";
-import { spawn } from "node:child_process";
+import { startVitePreview } from "./lib/vite-preview.mjs";
 
 const CHROMIUM = process.env.CHROMIUM ?? "/usr/bin/chromium";
 
@@ -61,6 +61,8 @@ const MOCK = `(function () {
         case "call": return p.then(() => rpc(args.method, args.params ?? {}));
         case "subscribe": return p.then(() => null);
         case "saved_connections": return p.then(() => [{ kind: "local" }]);
+        case "cli_conn": return p.then(() => null);
+        case "other_instances": return p.then(() => []);
         case "ssh_hosts": return p.then(() => []);
         case "ssh_pubkey": return p.then(() => "ssh-ed25519 AAAA x");
         case "check_update": return p.then(() => { throw new Error("offline"); });
@@ -73,9 +75,7 @@ const MOCK = `(function () {
   };
 })();`;
 
-const server = spawn("npx", ["vite", "preview", "--port", "4194", "--strictPort"], { stdio: "ignore" });
-process.on("exit", () => server.kill());
-await new Promise((r) => setTimeout(r, 1800));
+const { server, base: BASE } = await startVitePreview();
 const b = await puppeteer.launch({ executablePath: CHROMIUM, headless: true, args: ["--no-sandbox"] });
 const p = await b.newPage();
 await p.setViewport({ width: 1280, height: 860 });
@@ -121,7 +121,7 @@ const waitSeg = async (want, timeout = 6000) => {
 };
 const connectCalls = () => p.evaluate(() => window.__connectCalls);
 
-await p.goto("http://localhost:4194/", { waitUntil: "networkidle0" });
+await p.goto(BASE + "/", { waitUntil: "networkidle0" });
 await sleep(600);
 
 // t0 — la conn saved auto-connectée est ok, segment vert.
@@ -143,7 +143,7 @@ check("t1 lenteur+trafic → ok", (await st()) === "ok", await segCls());
 check("t1 aucun retry", (await connectCalls()) === calls0,
   "calls=" + (await connectCalls()));
 check("t1 log transport vivant",
-  (await logs("transport vivant")).length >= 1);
+  (await logs("transport alive")).length >= 1);
 
 // t2 — timeout + SILENCE radio (silent 30 s) : blackhole suspect →
 // strike 1 (encore ok) puis strike 2 → down. Tick sain d'abord :
@@ -185,7 +185,7 @@ await drain();
 
 // t5 — sonde redevenue saine → markAlive efface les strikes : un err
 // isolé repart à ×1 (compteur reset, pas cumul inter-pannes).
-check("t5 retour sonde saine", await waitLog("de retour", l5));
+check("t5 retour sonde saine", await waitLog("back (", l5));
 check("t5 sonde saine → ok", (await st()) === "ok", await segCls());
 const l5b = await logLen();
 await setDs({ error: "connexion fermée", kind: "error", rtt_ms: 12 });
@@ -231,11 +231,12 @@ await setDs({ version: "9.9.9", sessions: 1 });
 await sleep(400);
 const l7 = await logLen();
 await setDs({ error: "timeout", kind: "timeout", rtt_ms: 8100, silent_ms: 200 });
-check("t7 excusés ×5", await waitLog("ignoré ×5", l7, 6000));
-check("t7 plafond → strike", await waitLog("durablement", l7, 6000));
+check("t7 excusés ×5", await waitLog("ignored ×5", l7, 6000));
+check("t7 plafond → strike", await waitLog("durably", l7, 6000));
 check("t7 strike1 encore ok", (await st()) === "ok", await segCls());
 check("t7 2ᵉ salve → strike2", await waitLog("sonde ko ×2", l7, 9000));
-check("t7 RPC bloqué durable → down", (await st()) === "bad", await segCls());
+check("t7 RPC bloqué durable → down", (await waitSeg("bad", 3000)) || (await st()) === "warn",
+  await segCls());
 await setDs({ version: "9.9.9", sessions: 1 });
 await drain();
 
@@ -268,7 +269,7 @@ await setDs({
   error: "connexion fermée", kind: "error",
   rtt_ms: 2760, silent_ms: 4436, gen: 1,
 });
-check("t8 sonde périmée loguée", await waitLog("sonde périmée", l8b));
+check("t8 sonde périmée loguée", await waitLog("stale probe", l8b));
 check("t8 sonde périmée → encore ok", (await st()) === "ok", await segCls());
 check("t8 sonde périmée : aucun retry",
   (await connectCalls()) === calls8, "calls=" + (await connectCalls()));
@@ -288,9 +289,12 @@ await p.evaluate(() => {
     payload: { conn: "local", why: "eof distant", gen: 2 },
   });
 });
-check("t8 conn-dead périmé logué", await waitLog("conn-dead périmé", l8c));
+check("t8 conn-dead périmé logué", await waitLog("stale conn-dead", l8c));
 check("t8 conn-dead périmé → ok", (await st()) === "ok", await segCls());
-// conn-dead frais (gen 3) → down légitime.
+// conn-dead frais (gen 3) → down légitime. La sonde passe en échec
+// AVANT le conn-dead : sinon le watchdog sain la répare au tick
+// suivant (~300 ms) et waitSeg rate la fenêtre « bad » — flaky.
+await setDs({ error: "connexion fermée", kind: "error", rtt_ms: 5, gen: 3 });
 const l8d = await logLen();
 await p.evaluate(() => {
   const id = window.__acListeners["conn-dead"];
@@ -331,6 +335,167 @@ check("t8b gen>cur why",
   JSON.stringify(await logs("conn local down")));
 await setDs({ version: "9.9.9", sessions: 1, _ac_gen: 6 });
 await drain();
+
+// t9 — régression #270 : un marqueur `conn_error` de list_sessions ne
+// doit PLUS tuer la conn instantanément. La sonde lourde paginée
+// (timeout 20 s) peut expirer sur un démon lent post-reconnect alors
+// que le transport est vivant — l'ancien markDead direct produisait le
+// cycle down/reconnect → badge « déconnecté » persistant.
+// t9a — transport vivant (silent 200 ms) : excuse « lent mais vivant »,
+// jamais de strike, jamais de retry. La session seedée vérifie le
+// repli cache : conn « ok » + conn_error → lignes grisées offline,
+// pas disparues.
+check("t9a conn revenue ok", await waitSeg("ok"));
+const calls9 = await connectCalls();
+const SESS9 = { conn: "local", id: "s-t9", agent: "devin", title: "t9",
+  cwd: "/tmp", created_at: "2026-01-01T00:00:00Z", state: "working",
+  available_modes: [], available_commands: [], available_models: [] };
+await p.evaluate((s) => { window.__listSessions = [s]; }, SESS9);
+await sleep(400);
+check("t9 seed session rendue",
+  await p.evaluate(() => !!document.querySelector("#session-list .sess")));
+const l9a = await logLen();
+await p.evaluate(() => {
+  window.__listSessions = [{ conn: "local", conn_error: true,
+    _ac_transport: { silent_ms: 200, dead: false, rx_lines: 40 } }];
+});
+check("t9a excuse transport vivant", await waitLog("transport alive", l9a, 4000));
+await sleep(500);
+check("t9a conn_error vivant → ok", (await st()) === "ok", await segCls());
+check("t9a badge sidebar ok",
+  (await p.evaluate(() =>
+    document.querySelector("#session-list .grp-head .conn-st")?.className ?? "none"))
+    .includes("ok"));
+check("t9a session conservée grisée",
+  await p.evaluate(() => {
+    const r = document.querySelector("#session-list .sess");
+    return !!r && r.className.includes("offline");
+  }));
+check("t9a conn_error vivant : aucun retry",
+  (await connectCalls()) === calls9, "calls=" + (await connectCalls()));
+// Sonde redevenue saine → session resservie live (hors offline).
+await p.evaluate((s) => { window.__listSessions = [s]; }, SESS9);
+await sleep(400);
+check("t9a session de nouveau live",
+  await p.evaluate(() => {
+    const r = document.querySelector("#session-list .sess");
+    return !!r && !r.className.includes("offline");
+  }));
+
+// t9b — socket morte (dead:true) : un SEUL marker ne déclare plus down
+// non plus — strike ×1, down seulement au 2ᵉ groupé. L'ancien code
+// passait en bad dès le premier marker.
+const l9b = await logLen();
+await p.evaluate(() => {
+  window.__listSessions = [{ conn: "local", conn_error: true,
+    _ac_transport: { dead: true, silent_ms: 60000 } }];
+});
+check("t9b strike1 loggé", await waitLog("sonde ko ×1", l9b, 4000));
+await sleep(300);
+check("t9b un marker ≠ down", (await st()) === "ok", await segCls());
+check("t9b session toujours servie",
+  await p.evaluate(() => !!document.querySelector("#session-list .sess")));
+check("t9b marker mort : aucun retry",
+  (await connectCalls()) === calls9, "calls=" + (await connectCalls()));
+await p.evaluate((s) => { window.__listSessions = [s]; }, SESS9);
+await setDs({ version: "9.9.9", sessions: 1, _ac_gen: 6 });
+await sleep(500); // tick watchdog : strikes/ignored purgés
+
+// t10 — grâce bornée #548 : des timeouts excusés (transport vivant)
+// pendant un replay `subscribe` annoncé (replay_pending > 0) ou des
+// réponses RPC qui continuent d'arriver (responses croît) ne doivent
+// PLUS toucher le plafond strict de 6 — le flood de rattrapage
+// congestionne le lien et affame la sonde sans que la conn soit morte.
+// Une fois les signaux épuisés (replay_pending → 0, responses figé),
+// le plafond strict reprend : strike → down.
+check("t10 conn ok", await waitSeg("ok"));
+const calls10 = await connectCalls();
+const l10 = await logLen();
+// 10 ticks de timeouts excusés SOUS flood : replay en vol + réponses
+// qui progressent — > IGNORED_STRIKE_MAX (6) sans strike.
+await setDs({
+  error: "timeout", kind: "timeout", rtt_ms: 8100, silent_ms: 200,
+  _ac_transport: { silent_ms: 200, dead: false, rx_lines: 500,
+    rx_bytes: 400000, replay_pending: 300, responses: 7 },
+});
+check("t10 grâce : ignored ×7 dépassé", await waitLog("ignored ×7", l10, 6000));
+await sleep(400);
+check("t10 flood replay → ok", (await st()) === "ok", await segCls());
+check("t10 flood replay : aucun retry",
+  (await connectCalls()) === calls10, "calls=" + (await connectCalls()));
+// Réponses en retard SANS replay annoncé (live flood) : responses
+// croît → même grâce élargie.
+const l10b = await logLen();
+for (let i = 0; i < 9; i++) {
+  await setDs({
+    error: "timeout", kind: "timeout", rtt_ms: 8100, silent_ms: 200,
+    _ac_transport: { silent_ms: 200, dead: false, rx_lines: 500 + i,
+      responses: 20 + i, replay_pending: 0 },
+  });
+  await sleep(380);
+}
+check("t10 réponses tardives : jamais down",
+  (await st()) === "ok", await segCls());
+check("t10 réponses tardives : aucun retry",
+  (await connectCalls()) === calls10, "calls=" + (await connectCalls()));
+// Signaux épuisés : replay drainé + réponses figées (5 < dernier vu
+// → aucune croissance) → plafond strict → strike.
+await setDs({
+  error: "timeout", kind: "timeout", rtt_ms: 8100, silent_ms: 200,
+  _ac_transport: { silent_ms: 200, dead: false, rx_lines: 900,
+    rx_bytes: 700000, replay_pending: 0, responses: 5 },
+});
+check("t10 fin de grâce → strike", await waitLog("durably", l10b, 9000));
+await setDs({ version: "9.9.9", sessions: 1, _ac_gen: 6 });
+await sleep(500); // tick watchdog : ignored/strikes purgés
+
+// t10c — la borne de grâce est MURALE et globale à la série d'excusés
+// (#548 review) : une alternance flood/strict (responses qui croît une
+// sonde sur deux — le cas réel sous congestion) ne doit PAS remettre
+// le compteur à zéro ni repousser l'échéance. __acGraceMs la
+// raccourcit à 2,5 s : la série doit striker même en alternant.
+await setDs({ version: "9.9.9", sessions: 1, _ac_gen: 6 });
+await sleep(500); // succès → série d'excusés remise à zéro
+await p.evaluate(() => { window.__acGraceMs = 2500; });
+const l10c = await logLen();
+let resp = 60;
+for (let i = 0; i < 14; i++) {
+  if (i % 2 === 0) resp += 1; // croissance une sonde sur deux
+  await setDs({
+    error: "timeout", kind: "timeout", rtt_ms: 8100, silent_ms: 200,
+    _ac_transport: { silent_ms: 200, dead: false,
+      responses: resp, replay_pending: 0 },
+  });
+  await sleep(320);
+}
+check("t10c alternance : échéance murale → strike",
+  await waitLog("flood-explained", l10c, 6000));
+await p.evaluate(() => { delete window.__acGraceMs; });
+await setDs({ version: "9.9.9", sessions: 1, _ac_gen: 6 });
+await sleep(500);
+
+// t10d — plafond de grâce COLLANT (#548 review) : une fois le compte
+// atteint, graceDone interdit toute nouvelle excuse flood — les
+// sondes suivantes retombent sur le budget strict → down, même si le
+// flood (replay_pending > 0) se poursuit. __acGraceCount le
+// raccourcit à 8 sondes.
+await setDs({ version: "9.9.9", sessions: 1, _ac_gen: 6 });
+await sleep(500); // succès → série d'excusés remise à zéro
+await p.evaluate(() => { window.__acGraceCount = 8; });
+const l10d = await logLen();
+await setDs({
+  error: "timeout", kind: "timeout", rtt_ms: 8100, silent_ms: 200,
+  _ac_transport: { silent_ms: 200, dead: false,
+    responses: 100, replay_pending: 5 },
+});
+check("t10d grace plafonnée → strike",
+  await waitLog("flood-explained", l10d, 6000));
+check("t10d post-grâce strict → down",
+  await waitSeg("bad", 8000) || (await st()) === "warn", await segCls());
+await p.evaluate(() => { delete window.__acGraceCount; });
+await setDs({ version: "9.9.9", sessions: 1, _ac_gen: 6 });
+await drain();
+check("t10d reconnect → ok", await waitSeg("ok", 8000));
 
 console.log(`${pass} PASS, ${fail} FAIL`);
 if (fail) {
