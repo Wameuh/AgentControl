@@ -101,9 +101,11 @@ fn resolve_db_path(raw: Option<PathBuf>, ws: &Path) -> Option<PathBuf> {
 
 /// `os.path.expanduser` : `~` → home de l'utilisateur courant
 /// (`std::env::home_dir` = HOME puis repli passwd) ; `~user` → home
-/// de `user` via passwd. Python renvoie l'entrée inchangée quand le
-/// user est inconnu → idem ici : le chemin reste relatif à `ws`,
-/// exactement comme le CLI le résoudrait.
+/// de `user` via `server::home_of` (getpwnam_r — le buffer statique
+/// de getpwnam n'est pas thread-safe dans un démon async). Python
+/// renvoie l'entrée inchangée quand le user est inconnu → idem ici :
+/// le chemin reste relatif à `ws`, exactement comme le CLI le
+/// résoudrait.
 fn expand_user(raw: &Path) -> PathBuf {
     let Some(s) = raw.to_str() else {
         return raw.to_path_buf();
@@ -117,36 +119,12 @@ fn expand_user(raw: &Path) -> PathBuf {
     };
     let home = match user {
         "" => std::env::home_dir(),
-        name => named_home(name),
+        name => super::home_of(name),
     };
     match home {
         Some(h) => h.join(tail),
         None => raw.to_path_buf(),
     }
-}
-
-/// Home d'un utilisateur nommé — `getpwnam`, comme le `pwd` de
-/// Python. `None` hors unix ou user inconnu.
-#[cfg(unix)]
-fn named_home(name: &str) -> Option<PathBuf> {
-    use std::ffi::CString;
-    use std::os::unix::ffi::OsStrExt;
-    let c = CString::new(name.as_bytes()).ok()?;
-    // SAFETY: getpwnam retourne un pointeur statique ou NULL ; on ne
-    // retient que pw_dir copié en PathBuf avant de rendre.
-    unsafe {
-        let pw = libc::getpwnam(c.as_ptr());
-        if pw.is_null() {
-            return None;
-        }
-        let dir = std::ffi::CStr::from_ptr((*pw).pw_dir);
-        Some(PathBuf::from(std::ffi::OsStr::from_bytes(dir.to_bytes())))
-    }
-}
-
-#[cfg(not(unix))]
-fn named_home(_name: &str) -> Option<PathBuf> {
-    None
 }
 
 /// Empreinte (mtime_ns, taille) des trois fichiers SQLite d'un chemin
@@ -254,19 +232,21 @@ mod tests {
         );
         // `~user` connu → son home ; inconnu → inchangé (Python
         // renvoie l'entrée telle quelle → relative au cwd du CLI).
+        // Attendu via `home_of` (getpwnam_r) — la référence du test,
+        // pas une seconde implémentation NSS.
         #[cfg(unix)]
         {
-            use std::os::unix::ffi::OsStrExt;
-            let pw = unsafe { libc::getpwuid(libc::getuid()) };
-            assert!(!pw.is_null());
-            let me = unsafe { std::ffi::CStr::from_ptr((*pw).pw_dir) };
-            let expected = PathBuf::from(std::ffi::OsStr::from_bytes(me.to_bytes()));
             // Le login de l'uid courant — pas $USER (souvent absent ou
             // différent du nom passwd, ex. conteneur root).
-            let name = unsafe { std::ffi::CStr::from_ptr((*pw).pw_name) };
-            let user = name.to_str().unwrap();
+            let pw = unsafe { libc::getpwuid(libc::getuid()) };
+            assert!(!pw.is_null());
+            let name = unsafe { std::ffi::CStr::from_ptr((*pw).pw_name) }
+                .to_str()
+                .unwrap()
+                .to_string();
+            let expected = crate::server::home_of(&name).unwrap();
             assert_eq!(
-                expand_user(Path::new(&format!("~{user}/x.db"))),
+                expand_user(Path::new(&format!("~{name}/x.db"))),
                 expected.join("x.db")
             );
         }
