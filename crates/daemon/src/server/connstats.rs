@@ -190,11 +190,14 @@ impl ConnStats {
             .unwrap_or_else(|e| e.into_inner())
             .clone();
         let calls = self.produce_calls.load(Ordering::Relaxed);
-        let produce_us = if calls > 0 {
-            self.produce_ns.load(Ordering::Relaxed) / 1_000 / calls
-        } else {
-            0
-        };
+        // ns → µs puis moyenne par frame ; calls=0 → 0 (pas de frame
+        // produite ne peut pas avoir accumulé du temps).
+        let produce_us = self
+            .produce_ns
+            .load(Ordering::Relaxed)
+            .checked_div(1_000)
+            .and_then(|us| us.checked_div(calls))
+            .unwrap_or(0);
         json!({
             "id": self.id,
             "peer": self.peer,
