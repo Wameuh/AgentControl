@@ -174,8 +174,14 @@ function pass(planner, now, sessions, currentId) {
     sess("b1", { conn: "fast", active: true }),
     sess("b2", { conn: "fast", active: true, ageMs: 2000 }),
   ];
-  const { launches, deferred } = pass(planner, T0, sessions);
-  ok(deferred.congested === 1, `1 reporté congestion (eu ${deferred.congested})`);
+  const { launches, deferred, cands } = pass(planner, T0, sessions);
+  // La conn à latence ≥ LINK_VERY_SLOW est exclue du plan AVANT la
+  // borne TAIL_MAX — elle ne peut pas évincer les candidates saines.
+  ok(
+    cands.every((c) => c.conn !== "slow"),
+    "conn très lente absente du plan",
+  );
+  ok(deferred.congested === 0, `${deferred.congested} reporté congestion`);
   ok(launches.length === 2, `${launches.length} lancés sur la conn saine`);
 
   // Latence moyenne → budget réduit : 256K×0,25 = 64K → 2 vols d'EST.
@@ -202,8 +208,12 @@ function pass(planner, now, sessions, currentId) {
     sess("o1", { conn: "ok", active: true }),
     sess("o2", { conn: "ok", active: true, ageMs: 2000 }),
   ];
-  const { launches, deferred } = pass(planner, T0, sessions);
-  ok(deferred.link === 1, `1 reporté lien down (eu ${deferred.link})`);
+  const { launches, deferred, cands } = pass(planner, T0, sessions);
+  ok(
+    cands.every((c) => c.conn !== "dead"),
+    "conn down absente du plan",
+  );
+  ok(deferred.link === 0, `${deferred.link} reporté lien down`);
   ok(launches.length === 2, "les conns ok continuent");
 }
 
@@ -403,17 +413,18 @@ function pass(planner, now, sessions, currentId) {
 // à chaque trou de candidat (#565 revue).
 {
   const planner = new PrefetchPlanner({ now: () => T0 });
-  const mk = (active) =>
+  const mk = (active, ageMs = 60_000) =>
     Array.from({ length: 8 }, (_, i) =>
-      sess(`w${i}`, { active, ageMs: 60_000 + i }));
+      sess(`w${i}`, { active, ageMs: ageMs + i }));
   // Passe 1 : actives → 8 vols soldés à 90 Kio → fenêtre ~720 Kio.
   const p1 = pass(planner, T0, mk(true));
   ok(p1.launches.length === 8, `p1 : ${p1.launches.length} vols`);
   for (const l of p1.launches) l.settle(90_000, T0);
   // Passe 2 : transition idle — encore candidates, fenêtre quasi pleine.
   pass(planner, T0 + 60_000, mk(false));
-  // Passe 3 : idle inchangées → plus aucune candidate → purge ?
-  pass(planner, T0 + 120_000, mk(false));
+  // Passe 3 : dormantes (>15 min) → ni transition ni report actif
+  // (streak exige recentInactive) → plus aucune candidate → purge ?
+  pass(planner, T0 + 120_000, mk(false, 20 * 60_000));
   const used = planner.usedBytes("default", T0 + 120_000);
   ok(used > 700_000, `fenêtre préservée sans candidate (${used})`);
   // Passe 4 : réactivation dans la fenêtre → budget toujours saturé.
@@ -457,6 +468,54 @@ function pass(planner, now, sessions, currentId) {
     p2missed.every((k) => p3keys.has(k)),
     `reportées passent au plus tard à la passe 3 ` +
       `(${p2missed.length} manquées à p2)`,
+  );
+}
+
+// --- Cas 16 : reportée inactive reste candidate jusqu'à passer --------
+// Une session inactive récente qui perd la passe par budget voyait son
+// akey consommé par plan() : à la passe suivante seen.key === akey →
+// exclue, le bonus anti-starvation ne jouait que pour les actives.
+// Désormais la série de report la maintient candidate (#565 revue).
+{
+  const planner = new PrefetchPlanner({ now: () => T0 });
+  const sessions = [
+    ...Array.from({ length: 8 }, (_, i) =>
+      sess(`a${i}`, { active: true, ageMs: 1000 * (8 - i) })),
+    ...Array.from({ length: 4 }, (_, i) =>
+      sess(`i${i}`, { ageMs: 5000 + i })), // idle récentes
+  ];
+  const p1 = pass(planner, T0, sessions);
+  ok(p1.launches.length === 8, `p1 : ${p1.launches.length} actives lancées`);
+  const deferredKeys = p1.cands
+    .map((c) => c.key)
+    .filter((k) => !p1.launches.some((l) => l.candidate.key === k));
+  ok(deferredKeys.length === 4, `${deferredKeys.length} inactives reportées`);
+  for (const l of p1.launches) l.settle(2_000, T0);
+  // Passe 2 : les reportées inactives doivent être de retour candidates
+  // (streak > 0 + récentes) — et le streak les fait finir par passer.
+  const p2 = pass(planner, T0 + 60_000, sessions);
+  const p2cands = new Set(p2.cands.map((c) => c.key));
+  ok(
+    deferredKeys.every((k) => p2cands.has(k)),
+    "reportées inactives toujours candidates à p2",
+  );
+  for (const l of p2.launches) l.settle(2_000, T0 + 60_000);
+  // Le bonus +10 min/passe finit par dépasser le bonus « active »
+  // (+30 min). Une fois lancée la série est soldée et la session
+  // repasse sous les règles normales — on accumule donc les lancés de
+  // chaque passe : chaque reportée doit avoir été tentée au plus tard
+  // à la passe 5.
+  const got = new Set(p2.launches.map((l) => l.candidate.key));
+  for (let p = 3; p <= 5 && !deferredKeys.every((k) => got.has(k)); p++) {
+    const r = pass(planner, T0 + p * 60_000, sessions);
+    for (const l of r.launches) {
+      got.add(l.candidate.key);
+      l.settle(2_000, T0 + p * 60_000);
+    }
+  }
+  ok(
+    deferredKeys.every((k) => got.has(k)),
+    "reportées inactives lancées au plus tard à la passe 5",
   );
 }
 

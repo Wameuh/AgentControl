@@ -291,16 +291,21 @@ export class PrefetchPlanner {
       const seen = this.prev.get(k);
       const recentInactive =
         !active && now - lastActivityMs(s) <= INACTIVE_WINDOW_MS;
+      const streak = this.deferStreak.get(k) ?? 0;
       const include =
-        active || seen?.active === true || (recentInactive && seen?.key !== akey);
+        active ||
+        seen?.active === true ||
+        (recentInactive && seen?.key !== akey) ||
+        // Reportée au budget, au lien ou à la congestion : tant que son
+        // rapport n'est pas soldé par un lancement, elle reste candidate
+        // — sinon le bonus anti-starvation ne servirait qu'aux sessions
+        // déjà éligibles et une fin de session reportée ne repasserait
+        // jamais (#565 revue).
+        (streak > 0 && recentInactive);
       next.set(k, { active, key: akey });
       if (!include || s.id === currentId) continue;
       const conn = connOf(s);
       conns.add(conn);
-      const streak = Math.min(
-        this.deferStreak.get(k) ?? 0,
-        DEFER_STREAK_MAX,
-      );
       candidates.push({
         session: s,
         key: k,
@@ -310,10 +315,15 @@ export class PrefetchPlanner {
             lastActivityMs(s),
             active,
             this.hooks.inTail(s.id),
-          ) + streak * SCORE_DEFER_MS,
+          ) + Math.min(streak, DEFER_STREAK_MAX) * SCORE_DEFER_MS,
       });
     }
     this.prev = next;
+    // Sessions disparues de la liste : leur série de report tombe —
+    // une session supprimée ne doit pas garder son bonus à vie.
+    for (const k of this.deferStreak.keys()) {
+      if (!next.has(k)) this.deferStreak.delete(k);
+    }
     // Les budgets des conns qui n'ont plus de candidate ne sont purgés
     // que lorsque leur fenêtre est vide : une session active → idle →
     // active dans les 5 min doit retrouver SES octets encore engagés,
@@ -323,12 +333,27 @@ export class PrefetchPlanner {
     for (const [k, m] of this.meters) {
       if (!conns.has(k) && m.usedBytes(now) === 0) this.meters.delete(k);
     }
+    // Conn éligible = état live « ok » ET facteur de congestion > 0.
+    // Les candidates des conns suspendues sont exclues AVANT la borne
+    // TAIL_MAX : sinon une conn congestionnée remplissant le top-12
+    // affamerait les candidates saines au-delà du slice (#565 revue).
+    // reserve() garde son garde-fou pour les changements d'état en
+    // cours de passe.
+    const eligible = new Set<string>();
     for (const conn of conns) {
-      this.meterFor(conn).beginRun(budgetFactor(this.hooks.linkLatency(conn)));
+      const factor = budgetFactor(this.hooks.linkLatency(conn));
+      this.meterFor(conn).beginRun(factor);
+      if (
+        factor > 0 &&
+        (this.hooks.connState(conn) ?? "ok") === "ok"
+      ) {
+        eligible.add(conn);
+      }
     }
     // Les plus pertinentes d'abord, bornées au LRU des queues.
-    candidates.sort((a, b) => b.score - a.score);
-    return candidates.slice(0, TAIL_MAX);
+    const ranked = candidates.filter((c) => eligible.has(c.conn));
+    ranked.sort((a, b) => b.score - a.score);
+    return ranked.slice(0, TAIL_MAX);
   }
 
   /** Octets engagés dans la fenêtre glissante d'une conn (log borné). */
@@ -336,15 +361,23 @@ export class PrefetchPlanner {
     return this.meters.get(conn)?.usedBytes(now) ?? 0;
   }
 
-  /** Tente de réserver le budget pour une candidate. Un report
-   *  « budget » incrémente la série de la session (bonus de score à
-   *  la prochaine passe — anti-starvation) ; un lancement la solde. */
+  /** Tente de réserver le budget pour une candidate. Tout échec —
+   *  budget, lien, congestion — incrémente la série de la session :
+   *  elle reste candidate (plan) et gagne du score jusqu'à passer,
+   *  hors « trop gros pour un tick » qui ne sera jamais lançable. */
   reserve(c: Candidate, now: number): ReserveResult {
     const conn = c.conn;
+    const defer = () =>
+      this.deferStreak.set(
+        c.key,
+        Math.min((this.deferStreak.get(c.key) ?? 0) + 1, DEFER_STREAK_MAX),
+      );
     if ((this.hooks.connState(conn) ?? "ok") !== "ok") {
+      defer();
       return { ok: false, reason: "link" };
     }
     if (budgetFactor(this.hooks.linkLatency(conn)) === 0) {
+      defer();
       return { ok: false, reason: "congested" };
     }
     const meter = this.meterFor(conn);
@@ -359,10 +392,7 @@ export class PrefetchPlanner {
     // le score pour rien et louperait les autres candidates).
     if (est > PREFETCH_RUN_BYTES) return { ok: false, reason: "budget" };
     if (!meter.canLaunch(now, est)) {
-      this.deferStreak.set(
-        c.key,
-        Math.min((this.deferStreak.get(c.key) ?? 0) + 1, DEFER_STREAK_MAX),
-      );
+      defer();
       return { ok: false, reason: "budget" };
     }
     this.deferStreak.delete(c.key);
