@@ -416,3 +416,4 @@ sha:71fcbdf871390152ae3de8661e3fc1da87e2e3f7: ACP-only session modes (plan/smart
 626: Session tail prefetching is now byte-budgeted and link-aware — it yields to the visible session while it loads or replays, throttles or pauses on congested connections, and prioritizes the sessions most likely to be switched to next.
 627: [skip] internal perf evaluation only — decision doc + measurement harness, no runtime change.
 628: The Backlog metrics view no longer re-downloads the whole agent queue on every refresh — the daemon caches the item list and only refetches it when the queue database actually changes, cutting ~200 ms of repeated work per call.
+629: daemon_status now reports per-connection counters — queued/written bytes on each priority lane, frame counts, head-of-line frame age, frame production cost and the subscribed session — so a connection saturated by a replay stands out from healthy ones during incident diagnosis; counters only, no content.

@@ -112,6 +112,13 @@ impl Daemon {
                 "token_path": self.root.join("daemon.token").display().to_string(),
             },
             "host": host,
+            // Métriques par connexion vivante (#567) — compteurs
+            // outbox/writer (files hi/lo, bytes, âge de tête,
+            // production, session souscrite). Additif : les vieux
+            // clients ignorent le champ. Borné par construction
+            // (connstats::CONN_SNAPSHOT_MAX + budget octets) —
+            // {total, omitted, entries} trié par backlog décroissant.
+            "conns": connstats::snapshot(&self.conns),
             // Versions de démon conservées par le cache update
             // (agentcontrol-versions/, #422) — la liste des cibles
             // rollback proposées par l'UI ; vide avant le premier

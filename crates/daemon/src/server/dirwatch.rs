@@ -488,10 +488,14 @@ mod tests {
 
     /// Outbox factice : la voie pushes (`lo`) est lisible par le test
     /// pour constater les frames `dir_changed` émises par le debounce.
-    fn test_outbox() -> (Outbox, mpsc::UnboundedReceiver<String>) {
+    fn test_outbox() -> (
+        Outbox,
+        mpsc::UnboundedReceiver<(String, std::time::Instant)>,
+    ) {
         let (hi, _hi_rx) = mpsc::unbounded_channel();
         let (lo, lo_rx) = mpsc::unbounded_channel();
         let (dead, _dead_rx) = watch::channel(false);
+        let meta = Arc::new(std::sync::Mutex::new(None));
         (
             Outbox {
                 hi,
@@ -499,7 +503,8 @@ mod tests {
                 dead,
                 queued: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
                 giant_warn: Arc::new(std::sync::atomic::AtomicU64::new(0)),
-                meta: Arc::new(std::sync::Mutex::new(None)),
+                meta: Arc::clone(&meta),
+                stats: Arc::new(crate::server::connstats::ConnStats::new(0, "test", meta)),
             },
             lo_rx,
         )
@@ -528,7 +533,7 @@ mod tests {
                 .await
                 .expect("no dir_changed push within 5 s")
                 .unwrap();
-            let v: serde_json::Value = serde_json::from_str(&line).unwrap();
+            let v: serde_json::Value = serde_json::from_str(&line.0).unwrap();
             assert_eq!(v["push"], "dir_changed");
             assert_eq!(v["session"], "s1");
             assert_eq!(v["path"], "");
@@ -580,7 +585,7 @@ mod tests {
                 .await
                 .expect("one push per rel expected")
                 .unwrap();
-            let v: serde_json::Value = serde_json::from_str(&line).unwrap();
+            let v: serde_json::Value = serde_json::from_str(&line.0).unwrap();
             assert_eq!(v["push"], "dir_changed");
             paths.push(v["path"].as_str().unwrap().into());
         }
@@ -595,7 +600,7 @@ mod tests {
             .await
             .expect("the remaining rel should still push")
             .unwrap();
-        let v: serde_json::Value = serde_json::from_str(&line).unwrap();
+        let v: serde_json::Value = serde_json::from_str(&line.0).unwrap();
         assert_eq!(v["path"], "b");
 
         // Dernier rel parti : wd relâché, compteur rendu.
