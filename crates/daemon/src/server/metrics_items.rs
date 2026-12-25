@@ -76,6 +76,7 @@ fn agentbacklog_db_path(ws: &Path) -> Option<PathBuf> {
 ///     interprété par le subprocess DANS `ws`, donc un résultat
 ///     encore relatif (workspace lui-même relatif) serait joint une
 ///     seconde fois (revue #628).
+///
 /// `None` si le chemin final n'est pas UTF-8 — `--db` passe par argv
 /// `&str` et `to_string_lossy` corromprait la cible : le caller
 /// retombe alors sur la résolution naturelle du CLI, sans cache.
