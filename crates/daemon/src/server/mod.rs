@@ -1913,11 +1913,11 @@ impl Daemon {
                         break;
                     };
                     queued.fetch_sub(line.len(), std::sync::atomic::Ordering::Relaxed);
-                    // Âge de tête mesuré à la déqueue (attente en file) ;
-                    // les compteurs « written » ne sont posés qu'après
-                    // un write+flush réussi — une frame perdue au
-                    // timeout/EOF n'est pas comptée comme écrite.
+                    // Déqueue : le backlog fond tout de suite et l'âge
+                    // de tête (attente en file) est observé —
+                    // indépendamment de l'issue du write+flush.
                     let head_age = enq_at.elapsed();
+                    wstats.lane(lane).note_dequeued(line.len(), head_age);
                     let wr = tokio::time::timeout(WRITE_TIMEOUT, async {
                         w.write_all(line.as_bytes()).await?;
                         w.flush().await
@@ -1926,7 +1926,8 @@ impl Daemon {
                     if wr.is_err() || matches!(wr, Ok(Err(_))) {
                         break;
                     }
-                    wstats.lane(lane).note_written(line.len(), head_age);
+                    // « Écrit » = write+flush réellement réussis.
+                    wstats.lane(lane).note_written(line.len());
                 }
                 let _ = dead_tx.send(true);
             })
@@ -2135,6 +2136,12 @@ impl Daemon {
                     if let ReqKind::Subscribe { ref session, after_seq } = req.req {
                         match self.get_session(session).await {
                             Ok(s) => {
+                                // Métriques conn (#567) : posées à
+                                // l'acceptation — la session est
+                                // visible dans daemon_status.conns
+                                // pendant tout le replay, pas après.
+                                stats.note_subscribe();
+                                stats.set_subscribed(Some(session.as_str()));
                                 // Receiver créé AVANT toute lecture :
                                 // un reset pendant le setup (read_tail
                                 // = I/O disque) déposerait sinon son
@@ -2218,10 +2225,6 @@ impl Daemon {
                                     gen,
                                     s.dir.clone(),
                                 ));
-                                // Métriques conn (#567) : session
-                                // souscrite + compteur de subscribes.
-                                stats.note_subscribe();
-                                stats.set_subscribed(Some(session.as_str()));
                             }
                             Err(e) => {
                                 Self::send_resp(&outbox, &Response::err(req.id, format!("{e:#}")), "subscribe")?;

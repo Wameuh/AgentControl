@@ -33,8 +33,10 @@ pub(crate) enum Lane {
 /// Compteurs d'UNE voie (hi ou lo) d'une connexion.
 #[derive(Default)]
 pub(crate) struct LaneStats {
-    /// Octets actuellement en file (incrémenté à l'enfile, décrémenté
-    /// par la tâche d'écriture à la déqueue).
+    /// Octets actuellement DANS le channel (incrémenté à l'enfile,
+    /// décrémenté à la déqueue par la tâche d'écriture — la frame en
+    /// cours d'écriture n'y compte plus : `write_all`/`flush` peut
+    /// piétiner jusqu'au timeout pendant que la file est vide).
     queued_bytes: AtomicUsize,
     frames_enq: AtomicU64,
     bytes_enq: AtomicU64,
@@ -60,10 +62,11 @@ impl LaneStats {
         self.queued_bytes.fetch_sub(len, Ordering::Relaxed);
     }
 
-    pub(crate) fn note_written(&self, len: usize, head_age: Duration) {
+    /// Sortie du channel : le backlog fond immédiatement (la frame
+    /// n'y est plus) et l'âge de tête est observé — l'attente vécue
+    /// en file, indépendamment de l'issue de l'écriture qui suit.
+    pub(crate) fn note_dequeued(&self, len: usize, head_age: Duration) {
         self.queued_bytes.fetch_sub(len, Ordering::Relaxed);
-        self.frames_written.fetch_add(1, Ordering::Relaxed);
-        self.bytes_written.fetch_add(len as u64, Ordering::Relaxed);
         let ms = head_age.as_millis() as u64;
         self.head_age_ms.store(ms, Ordering::Relaxed);
         // fetch_max : pic de latence de file observable même entre deux
@@ -80,6 +83,13 @@ impl LaneStats {
                 Err(c) => cur = c,
             }
         }
+    }
+
+    /// `write_all`+`flush` réussis : la frame a réellement quitté le
+    /// démon — seuls ces compteurs disent « écrit ».
+    pub(crate) fn note_written(&self, len: usize) {
+        self.frames_written.fetch_add(1, Ordering::Relaxed);
+        self.bytes_written.fetch_add(len as u64, Ordering::Relaxed);
     }
 
     pub(crate) fn snapshot(&self) -> Value {
@@ -265,8 +275,13 @@ const CONN_SNAPSHOT_BUDGET: usize = 24 * 1024;
 /// octets sérialisés. `total`/`omitted` gardent la visibilité du
 /// volume réel sans jamais sérialiser une liste non bornée.
 pub(crate) fn snapshot(registry: &ConnRegistry) -> Value {
-    let map = registry.lock().unwrap_or_else(|e| e.into_inner());
-    let mut stats: Vec<Arc<ConnStats>> = map.values().cloned().collect();
+    // Copie des Arc sous le guard puis RELÂCHEMENT : le tri et les
+    // sérialisations ne doivent pas bloquer les ouvertures/fermetures
+    // de connexions — précisément le scénario de tempête visé.
+    let mut stats: Vec<Arc<ConnStats>> = {
+        let map = registry.lock().unwrap_or_else(|e| e.into_inner());
+        map.values().cloned().collect()
+    };
     stats.sort_by(|a, b| {
         b.queued_total()
             .cmp(&a.queued_total())
@@ -300,4 +315,42 @@ pub(crate) fn snapshot(registry: &ConnRegistry) -> Value {
         "omitted": omitted,
         "entries": entries,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::atomic::Ordering;
+
+    /// Sémantique file vs écriture (revue #629) : `queued_bytes` fond
+    /// à la DÉQUEUE du channel — une frame bloquée en write+flush ne
+    /// compte plus comme « en file » ; `frames_written` n'est posé
+    /// qu'après flush réussi. L'âge de tête est observé à la déqueue.
+    #[test]
+    fn lane_backlog_vs_written() {
+        let lane = LaneStats::default();
+        lane.note_enqueued(100);
+        lane.note_enqueued(50);
+        assert_eq!(lane.queued_bytes.load(Ordering::Relaxed), 150);
+        assert_eq!(lane.frames_enq.load(Ordering::Relaxed), 2);
+
+        // Déqueue : le backlog fond même si le flush va piétiner.
+        lane.note_dequeued(100, Duration::from_millis(7));
+        assert_eq!(lane.queued_bytes.load(Ordering::Relaxed), 50);
+        assert_eq!(lane.head_age_ms.load(Ordering::Relaxed), 7);
+        assert_eq!(lane.frames_written.load(Ordering::Relaxed), 0);
+        assert_eq!(lane.bytes_written.load(Ordering::Relaxed), 0);
+
+        // Écriture réussie : seuls les compteurs « written » bougent.
+        lane.note_written(100);
+        assert_eq!(lane.frames_written.load(Ordering::Relaxed), 1);
+        assert_eq!(lane.bytes_written.load(Ordering::Relaxed), 100);
+        assert_eq!(lane.queued_bytes.load(Ordering::Relaxed), 50);
+
+        // pic d'âge conservé pour le diagnostic.
+        lane.note_dequeued(50, Duration::from_millis(3));
+        assert_eq!(lane.head_age_ms.load(Ordering::Relaxed), 3);
+        assert_eq!(lane.head_age_max_ms.load(Ordering::Relaxed), 7);
+        assert_eq!(lane.queued_bytes.load(Ordering::Relaxed), 0);
+    }
 }

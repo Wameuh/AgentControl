@@ -73,7 +73,8 @@ course de taupe #302/#367/#415/#421/#429.
 | `model_costs` | Paginé `offset`/`limit` + budget ~44 Kio/page (proto ≥ 3) ; forme legacy complète sinon (plafond 8 Mio) (#429) |
 | `model_catalog` | Paginé `offset`/`limit` → `next_offset`/`total`, budget ~44 Kio/page mesuré en octets sérialisés (proto ≥ 4, #465) ; entrée unique > budget → value/label tronqués ; forme legacy complète sinon (plafond 8 Mio) |
 | `refresh_agent_caps` | `{agent, caps, sessions}` — même borne `bound_agent_caps` qu'`agent_caps` (caps non borné à la source, #505 revue) : `caps_bounded` si dégradé |
-| `install_agent_adapter`, `update_daemon`, `rollback_daemon`, `token_rotate`, `daemon_status`, `daemon_log_tail`, `forge_list`, `pr_sync`, `pr_track`, `pr_untrack` | Accusés/statuts courts (log_tail cappé 24 Kio) |
+| `install_agent_adapter`, `update_daemon`, `rollback_daemon`, `token_rotate`, `daemon_log_tail`, `forge_list`, `pr_sync`, `pr_track`, `pr_untrack` | Accusés/statuts courts (log_tail cappé 24 Kio) |
+| `daemon_status` | Borné par construction (#567) : `conns` = `{total, omitted, entries}` — ≤ 32 entrées ET ~24 Kio sérialisés mesurés sur la forme réelle, tri par backlog décroissant ; compteurs par connexion uniquement (pas de contenu) |
 | `pr_list` | Garde proto-aware : erreur « use pr_list_page » (#429) |
 | `pr_list_page` | Page bornée en octets (#367) |
 | `list_components` | Items allégés sans `spec` (`has_params`/`queries`) proto ≥ 3 — plus de params_schema dans la liste (#429) |
@@ -115,6 +116,9 @@ course de taupe #302/#367/#415/#421/#429.
   préservé, forme terminale minimale, entrée géante bornée (#465).
 - `journal::tests::write_blob_once_concurrent_idempotent` —
   externalisation concurrente : pas de doublon ni de partiel (#465).
+- `server::tests::conn_stats_snapshot_borne` — `daemon_status` reste
+  sous `MAX_FRAME_BYTES` avec 300 connexions factices ; `conns`
+  borné à 32 entrées / ~24 Kio (#567).
 - `server::tests::list_agents_caps_split_and_degrade` — `caps` hors
   liste proto ≥ 5 + `agent_caps` par profil, dégradé sans caps pour
   proto ≥ FRAME_CAP < 5 quand la frame déborde, forme complète legacy
