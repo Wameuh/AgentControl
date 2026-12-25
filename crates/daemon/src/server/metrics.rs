@@ -21,7 +21,11 @@
 //! vide — jamais d'erreur sur le journal) et calcule les agrégats à la
 //! volée sur les timestamps des items AgentBacklog
 //! (`--list --all` : created/started/done → lead time, attente file,
-//! items terminés/jour) + le pic de workers de la série. Les mêmes
+//! items terminés/jour) + le pic de workers de la série. Les items
+//! sont servis par un cache (`ItemsCache`) invalidé par l'empreinte
+//! mtime+taille de la DB — un refresh de la vue Backlog ne repaie
+//! plus le sous-processus et la sérialisation de ~1,8 Mio tant que
+//! la file n'a pas bougé. Les mêmes
 //! agrégats sont calculés sur la fenêtre PRÉCÉDENTE de même durée
 //! (`aggregates_prev`, `null` pour « all ») pour les tendances des
 //! cartes. Un agentbacklog indisponible ne prive pas la réponse de la
@@ -460,18 +464,22 @@ impl Daemon {
         let (samples, prev_samples) = split_windows(all, since, prev_since);
         // Items = source des agrégats lead-time/attente — best-effort :
         // binaire non résolvable ou --list en échec → agrégats null.
+        // `metrics_items` sert le cache invalidé par l'empreinte de la
+        // DB : ~200 ms de sous-processus + ~1,8 Mio de JSON évités tant
+        // que la file n'a pas bougé (fraîcheur exacte, pas de TTL).
         let items = match self.orch_agentbacklog_bin().await {
             Some(bin) => {
                 let ws = PathBuf::from(&self.orch.cfg.read().unwrap().workspace);
-                self.orch_tasks(&bin, &ws).await
+                self.metrics_items(&bin, &ws).await
             }
             None => None,
         };
+        let items = items.as_deref().map(Vec::as_slice);
         // Agrégats calculés sur la série COMPLÈTE — `samples` servi au
         // client est décimé sous le cap de frame (#429 : ~1 Mo de
         // JSONL → « response too large »). Le tracé n'a besoin que
         // de la forme (~800 points côté client).
-        let agg = aggregates(items.as_deref(), &samples, since, span, None, now);
+        let agg = aggregates(items, &samples, since, span, None, now);
         // Fenêtre PRÉCÉDENTE de même durée → `aggregates_prev` alimente
         // les tendances des cartes (▲/▼). Fenêtre « all » non bornée →
         // pas de base de comparaison (null). Les items sont réutilisés
@@ -480,7 +488,7 @@ impl Daemon {
         // courante.
         let aggregates_prev = match (since, span) {
             (Some(cur_since), Some(sp)) => Some(aggregates(
-                items.as_deref(),
+                items,
                 &prev_samples,
                 Some(cur_since - sp),
                 Some(sp),

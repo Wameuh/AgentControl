@@ -474,6 +474,10 @@ pub struct OrchProbe {
     /// Appends au journal métriques depuis la dernière compaction —
     /// déclencheur périodique de la rotation (server/metrics.rs).
     pub(crate) metrics_appends: AtomicU64,
+    /// Cache des items `agentbacklog --list --all` pour
+    /// `backlog_metrics` (server/metrics_items.rs) — invalidé par
+    /// l'empreinte mtime+taille des fichiers de la DB partagée.
+    pub(crate) metrics_items: metrics_items::ItemsCache,
 }
 
 impl OrchProbe {
@@ -509,6 +513,7 @@ impl OrchProbe {
             manager_lock: tokio::sync::Mutex::new(()),
             wake: tokio::sync::Notify::new(),
             metrics_appends: AtomicU64::new(0),
+            metrics_items: metrics_items::ItemsCache::default(),
             cfg: RwLock::new(cfg),
         }
     }
@@ -2633,9 +2638,24 @@ impl Daemon {
     /// `agentbacklog --list --all --json` → items, None si la lecture
     /// a échoué (le cycle avorte : aucune décision sur du flou).
     pub(crate) async fn orch_tasks(&self, bin: &str, ws: &Path) -> Option<Vec<Task>> {
-        let (rc, out, err) = run_out(&[bin, "--list", "--all", "--json"], ws)
-            .await
-            .ok()?;
+        self.tasks_list(bin, ws, &[]).await
+    }
+
+    /// `orch_tasks` avec `--db <path>` explicite — même lecture mais
+    /// DB désignée (server/metrics_items.rs : l'empreinte de cache et
+    /// la lecture visent structurellement le même fichier).
+    pub(crate) async fn orch_tasks_db(&self, bin: &str, ws: &Path, db: &Path) -> Option<Vec<Task>> {
+        // `to_str` et non `to_string_lossy` : un chemin non UTF-8
+        // corrompu ouvrirait une autre DB que celle fingerprintée —
+        // le caller (metrics_items) garantit l'UTF-8 en amont.
+        let db_arg = db.to_str()?;
+        self.tasks_list(bin, ws, &["--db", db_arg]).await
+    }
+
+    async fn tasks_list(&self, bin: &str, ws: &Path, extra: &[&str]) -> Option<Vec<Task>> {
+        let mut argv = vec![bin, "--list", "--all", "--json"];
+        argv.extend_from_slice(extra);
+        let (rc, out, err) = run_out(&argv, ws).await.ok()?;
         if rc != 0 {
             warn!("orchestrator: agentbacklog --list rc={rc} err={err}");
             return None;

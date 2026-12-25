@@ -30,6 +30,9 @@ pub(crate) mod forges_cfg;
 /// Métriques backlog : journal JSONL échantillonné par le tick
 /// orchestrateur + RPC `backlog_metrics` (série + agrégats).
 pub(crate) mod metrics;
+/// Cache des items agentbacklog pour `backlog_metrics` — résolution
+/// du chemin DB fidèle au CLI + invalidation par empreinte SQLite.
+pub(crate) mod metrics_items;
 /// `command_available` est réutilisé par la détection du catalogue
 /// (components/catalog.rs) et par la garde AgentBacklog de
 /// l'orchestrateur natif.
