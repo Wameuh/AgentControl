@@ -6,17 +6,52 @@
 **Mission control for your coding agents — they run on your server, you
 drive them from anywhere.**
 
-AgentControl is a lightweight desktop & mobile app that pilots AI coding
-agents running **detached** on your own Linux server. Close the app:
-nothing dies — the agents keep working. Reopen it on your laptop, your
-phone, another machine: every session is there, full history, pending
-questions, mid-task.
+AgentControl is a desktop & mobile app that pilots AI coding agents
+running **detached** on your own Linux server. Close the app, close the
+laptop, lose the network: nothing dies — the agents keep working, and
+every session is waiting for you on the next screen you open.
 
-Run several agents in parallel, on one server or many. Organize them,
-queue their work, let them delegate to each other — and supervise the
-whole fleet from your desk or your couch.
+- **Nothing dies when you walk away** — agents are detached processes on
+  your server, not terminal tabs. Full history, pending questions and
+  mid-task state survive every disconnect.
+- **One fleet, every screen** — desktop, phone, second machine: same
+  sessions, same queues, same pull requests, live.
+- **Orchestrate, don't just watch** — a built-in backlog orchestrator
+  drains a shared work queue with worker and reviewer sessions, and
+  tracks the PRs your agents open.
 
-How the pieces fit together:
+**[Download the app](https://github.com/Wameuh/AgentControl/releases)** ·
+[Quickstart](#quickstart) · [How it works](#how-it-fits-together)
+
+![AgentControl desktop and Android clients side by side](docs/screenshots/hero.png)
+
+## Why AgentControl
+
+A terminal multiplexer or a plain SSH session can *run* an agent. It
+can't *supervise* a fleet of them. AgentControl adds the layer a
+one-shot CLI doesn't have:
+
+- **Detached, resumable sessions.** Agents live on the server under the
+  daemon, not inside your terminal. Kill the app, reboot your machine,
+  even let the daemon itself crash — working sessions are resumed
+  automatically, context intact.
+- **Pick up anywhere.** Pair a phone by QR code, open a second desktop,
+  tunnel from a browser: every device sees the same sessions, the same
+  pending permissions, the same prompt queues. An approval prompt waits
+  for you across disconnects.
+- **Orchestrate the backlog.** The built-in orchestrator drains the
+  shared `agentbacklog` queue on its own — one worker session per item,
+  an optional plan → review → implementation pipeline, and PR reviews
+  that watch your pull requests and post verdicts as comments.
+- **Any agent that speaks ACP.** Devin and Cursor ship as built-in
+  profiles; Claude, Codex, Gemini and other ACP adapters are
+  auto-discovered — install one and its profile appears with no config.
+  Custom `[agents.*]` profiles cover anything else.
+- **Permissions you actually control.** Approval prompts, permission
+  modes and orchestrator triggers are yours to tune — and the security
+  model is documented, not implied (see [Security model](#security-model)).
+
+## How it fits together
 
 ```mermaid
 flowchart LR
@@ -40,27 +75,28 @@ flowchart LR
 
 ## Screenshots
 
-Markdown chat with expandable tool calls, pending permissions, session
-groups, a prompt queue and pull-request tracking — desktop:
+Markdown chat with expandable tool calls, mid-turn steering, a prompt
+queue and pull-request tracking — approve a permission from your phone
+while the agent keeps working:
 
-![AgentControl desktop — agent chat](docs/screenshots/desktop-chat.png)
+![AgentControl — agent chat](docs/screenshots/desktop-chat.png)
 
-Browse the remote workspace: file tree, in-app editing, image, video and
-PDF preview:
+The remote workspace, inside the app: file tree, in-place editing,
+image, video and PDF preview — no separate SSH session needed:
 
-![AgentControl desktop — remote file explorer](docs/screenshots/desktop-files.png)
+![AgentControl — remote file explorer](docs/screenshots/desktop-files.png)
 
-Pair a phone (or a second machine) by QR — a one-shot key on the server,
-the device keeps its own:
+Pair a phone (or a second machine) by QR — a one-shot key on the
+server, the device keeps its own:
 
 ![AgentControl — pair a device by QR](docs/screenshots/desktop-pair.png)
 
-| Watch the shared backlog — queue, in-flight work, throughput | Tune the feel — themes, accents, sounds, notifications |
+| Watch the shared backlog drain — queue, in-flight work, throughput | Tune the feel — themes, accents, sounds, notifications |
 |:-:|:-:|
 | ![AgentControl — backlog panel](docs/screenshots/desktop-backlog.png) | ![AgentControl — settings](docs/screenshots/desktop-settings.png) |
 
-Configure the backlog orchestrator from the app — worker team, plan and
-PR reviews — and check every change before it is applied:
+Configure the backlog orchestrator from the app — worker team, plan
+and PR reviews — and check every change before it is applied:
 
 ![AgentControl — orchestrator configuration](docs/screenshots/desktop-orchestrator.png)
 
@@ -70,72 +106,92 @@ Same sessions, same agents — native mobile UI on Android:
 |:-:|:-:|:-:|
 | ![Android chat](docs/screenshots/android-chat.png) | ![Android home](docs/screenshots/android-home.png) | ![Android files](docs/screenshots/android-files.png) |
 
-## Install
+## Three workflows you can run today
 
-### You need
+- **Run a worker fleet on a shared queue.** Fill `agentbacklog` with
+  items, let the orchestrator spawn one session per item, and let PR
+  reviews follow the branches your workers push — you supervise the
+  whole pipeline instead of babysitting terminals.
+- **Supervise from the couch.** The Android app shows the same
+  sessions: chat with an agent, answer its permission prompts, watch
+  PR and CI badges — while the work itself happens on the server.
+- **Resume across devices.** Start a session at your desk, keep it on
+  your phone on the train: queue a message, steer the agent mid-turn,
+  attach a file — the journal is shared, so nothing is lost between
+  screens.
 
-- **A Linux server** (x86_64 or aarch64) reachable over SSH — that's
-  where the agents run. Run it on a server account you don't share
-  (see [Security model](#security-model)).
-- **At least one coding agent** on that server. Anything that speaks
-  [ACP](https://agentclientprotocol.com) over stdio works: Devin
-  (`devin acp`) and Cursor (`cursor-agent acp`) natively, Codex and
-  Claude through small adapters.
-- **The app** on your machine — pick yours on the
-  [**releases** page](https://github.com/Wameuh/AgentControl/releases):
+## Quickstart
 
-  | Platform | Download |
-  |---|---|
-  | Windows | NSIS installer (`.exe`), `.msi`, or portable `.exe` |
-  | macOS (Apple Silicon) | `.dmg` |
-  | Ubuntu / Linux | `.deb`, AppImage, or the standalone binary |
-  | Android | `.apk` (arm64) — allow installs from this source |
+1. **You need a Linux server and an agent.** A server (x86_64 or
+   aarch64) reachable over SSH, on an account you don't share (see
+   [Security model](#security-model)), plus at least one coding agent
+   that speaks [ACP](https://agentclientprotocol.com) over stdio —
+   `devin acp`, `cursor-agent acp`, or an adapter for Claude, Codex,
+   Gemini… Pick the app for your machine on the
+   [**releases** page](https://github.com/Wameuh/AgentControl/releases).
+2. **Connect.** Open the app → **New connection** → type
+   `user@your-server`. No daemon there? AgentControl offers to
+   **install it for you** over SSH — binaries deployed and auto-started
+   in seconds.
+3. **First agent.** Hit **New agent**, choose the agent, a working
+   directory, a model — send your first prompt. You can close the app
+   now: the agent doesn't care, it keeps going.
 
-  The Windows and macOS apps are **not code-signed yet** (no Apple
-  notarization, no SmartScreen certificate) — the OS warns on first
-  launch, and that's expected. Verify the download against the signed
-  checksums below, then bypass the warning:
+SSH uses your existing keys and `~/.ssh/config`. No keys on that
+server? The built-in SSH transport takes a password, or generates a
+dedicated app key for you to authorize.
 
-  - **macOS 15+**: open the app once — it is refused — then go to
-    **System Settings → Privacy & Security** and click **Open Anyway**
-    next to AgentControl (right-click → *Open* no longer bypasses
-    Gatekeeper for unnotarized apps). If the app is reported as
-    *"damaged"*, remove the quarantine flag instead:
-    `xattr -dr com.apple.quarantine /Applications/AgentControl.app`
-    (adjust the path if the app lives elsewhere).
-  - **Windows 11**: on the *"Windows protected your PC"* SmartScreen
-    prompt, click **More info → Run anyway**.
+<details>
+<summary><b>Install details</b> — platforms, signatures, first-launch warnings</summary>
 
-  Every release is signed — `SHA256SUMS` + `SHA256SUMS.minisig`
-  (minisign/Ed25519) plus GitHub build-provenance attestations. The
-  app and the daemon verify the signature before installing anything;
-  to check a download by hand:
+### Platforms
 
-  ```bash
-  minisign -Vm SHA256SUMS -P "$(grep -v '^untrusted' packaging/agentcontrol.pub | head -n1)"
-  sha256sum -c SHA256SUMS --ignore-missing
-  ```
+| Platform | Download |
+|---|---|
+| Windows | NSIS installer (`.exe`), `.msi`, or portable `.exe` |
+| macOS (Apple Silicon) | `.dmg` |
+| Ubuntu / Linux | `.deb`, AppImage, or the standalone binary |
+| Android | `.apk` (arm64) — allow installs from this source |
 
-  (`packaging/agentcontrol.pub` ships the public key. Releases older
-  than signed publishing have no manifest and are refused unless
-  `AGENTCONTROL_ALLOW_UNSIGNED=1` — troubleshooting only.)
+### Unsigned-app warnings (expected on first launch)
 
-  Rather compile it yourself? See [build from source](#for-developers).
+The Windows and macOS apps are **not code-signed yet** (no Apple
+notarization, no SmartScreen certificate) — the OS warns on first
+launch, and that's expected. Verify the download against the signed
+checksums below, then bypass the warning:
 
-### First launch
+- **macOS 15+**: open the app once — it is refused — then go to
+  **System Settings → Privacy & Security** and click **Open Anyway**
+  next to AgentControl (right-click → *Open* no longer bypasses
+  Gatekeeper for unnotarized apps). If the app is reported as
+  *"damaged"*, remove the quarantine flag instead:
+  `xattr -dr com.apple.quarantine /Applications/AgentControl.app`
+  (adjust the path if the app lives elsewhere).
+- **Windows 11**: on the *"Windows protected your PC"* SmartScreen
+  prompt, click **More info → Run anyway**.
 
-1. Open the app → **New connection** → type `user@your-server`.
-2. No daemon there? AgentControl offers to **install it for you** over
-   SSH — binaries deployed and auto-started in seconds.
-3. Hit **New agent**, choose the agent, a working directory, a model —
-   send your first prompt. You can close the app now: the agent doesn't
-   care, it keeps going.
+### Signed releases
 
-SSH uses your existing keys and `~/.ssh/config`. No keys on that server?
-The built-in SSH transport takes a password, or generates a dedicated
-app key for you to authorize.
+Every release is signed — `SHA256SUMS` + `SHA256SUMS.minisig`
+(minisign/Ed25519) plus GitHub build-provenance attestations. The
+app and the daemon verify the signature before installing anything;
+to check a download by hand:
 
-### Pairing a phone (or a second machine) by QR code
+```bash
+minisign -Vm SHA256SUMS -P "$(grep -v '^untrusted' packaging/agentcontrol.pub | head -n1)"
+sha256sum -c SHA256SUMS --ignore-missing
+```
+
+(`packaging/agentcontrol.pub` ships the public key. Releases older
+than signed publishing have no manifest and are refused unless
+`AGENTCONTROL_ALLOW_UNSIGNED=1` — troubleshooting only.)
+
+Rather compile it yourself? See [build from source](#for-developers).
+
+</details>
+
+<details>
+<summary><b>Pairing a phone (or a second machine) by QR code</b></summary>
 
 On a saved SSH connection, hit the **QR button** to pair a device in
 seconds — on the other side, **Scan QR** in the connection form does
@@ -172,6 +228,8 @@ automatically at the first pairing; pairings also trigger a sweep.
 `~/.agentcontrol/pair.log` records timestamps, nonces, statuses and
 fingerprints — never secrets — and paired devices can be revoked from
 the dialog's *Paired devices* list.
+
+</details>
 
 ## What you can do
 
