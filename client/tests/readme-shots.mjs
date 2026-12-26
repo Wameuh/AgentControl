@@ -56,17 +56,31 @@ const overlay = `(() => {
   const ti = window.__TAURI_INTERNALS__;
   if (!ti) return;
   const inv = ti.invoke.bind(ti);
+  // Capacités d'un démon COURANT (cf. CAPS_PATCH de ui-gallery.mjs) :
+  // le mock partagé ne déclare pas frame_cap — sans ce patch le client
+  // affiche la bannière « démon obsolète », impropre aux captures README.
+  const CUR = {
+    frame_cap: true, supervised: true, queue_clear: true, queue_get: true,
+    model_costs: true, usage_stats: true, agent_caps: true,
+    daemon_logs: true, agent_install: true, model_catalog: true,
+    steps: true, rollback: true, auth_agents: true,
+  };
+  const patchStatus = (s) =>
+    s && typeof s === "object" && typeof s.version === "string"
+      ? { ...s, ...CUR, version: V } : s;
+  const patchStatusResp = (r) => {
+    if (!r || typeof r !== "object") return r;
+    if (r.local && typeof r.local === "object")
+      return { ...r, local: patchStatus(r.local) };
+    return patchStatus(r);
+  };
   ti.invoke = (cmd, args, opts) => {
     if (cmd === "app_version") return Promise.resolve(V);
     const r = inv(cmd, args, opts);
     // Les RPC démon passent par invoke("call", { method, params }).
     const name = cmd === "call" ? args?.method : cmd;
-    if (name === "daemon_status" || name === "connect") {
-      return r.then((s) => {
-        for (const c of [s, s?.local]) if (c?.version) c.version = V;
-        return s;
-      });
-    }
+    if (name === "daemon_status" || name === "connect")
+      return r.then(patchStatusResp);
     if (name !== "list_components") return r;
     return r.then((list) => {
       for (const c of list ?? []) {
