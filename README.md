@@ -36,9 +36,9 @@ one-shot CLI doesn't have:
   even let the daemon itself crash — working sessions are resumed
   automatically, context intact.
 - **Pick up anywhere.** Pair a phone by QR code, open a second desktop,
-  tunnel from a browser: every device sees the same sessions, the same
-  pending permissions, the same prompt queues. An approval prompt waits
-  for you across disconnects.
+  use the browser UI through a tunnel: every device sees the same
+  sessions, the same pending permissions, the same prompt queues. An
+  approval prompt waits for you across disconnects.
 - **Orchestrate the backlog.** The built-in orchestrator drains the
   shared `agentbacklog` queue on its own — one worker session per item,
   an optional plan → review → implementation pipeline, and PR reviews
