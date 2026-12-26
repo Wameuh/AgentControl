@@ -34,7 +34,19 @@ const versionedPage = (rows, next, version) => ({
 const badConn = [{ conn: "web", conn_error: true }];
 const stamped = (...ids) => ids.map((id) => ({ id, conn: "web" }));
 
-function mock(replies) {
+// Le singleton conserve sessionsCache/sessionsDeltaOk entre appels
+// (#564) : sans remise à zéro, un list_sessions réussi en amont
+// enverrait les scénarios suivants sur list_sessions_delta alors que
+// leurs mocks servent des pages `*_page`. Chaque mock repart donc
+// d'un état delta vierge — les scénarios delta (section dédiée plus
+// bas) le remplissent explicitement via keepSessionsDelta.
+function resetSessionsDelta() {
+  wsClient.sessionsCache.clear();
+  wsClient.sessionsDeltaOk = true;
+}
+
+function mock(replies, { keepSessionsDelta = false } = {}) {
+  if (!keepSessionsDelta) resetSessionsDelta();
   const calls = [];
   const queue = [...replies];
   wsClient.callInner = async (m, p) => {
@@ -48,8 +60,8 @@ function mock(replies) {
 
 // Échec attendu du chemin fusionné : conn_error, N appels, logs [ws]
 // neutralisés le temps de l'appel.
-async function expectFailure(method, params, replies, count) {
-  const calls = mock(replies);
+async function expectFailure(method, params, replies, count, opts) {
+  const calls = mock(replies, opts);
   const log = console.error;
   try {
     console.error = () => {};
@@ -149,6 +161,117 @@ for (const [method, field, limit] of [
     assert.deepEqual(await wsClient.call(method, explicit), [row("l")], method);
     assert.deepEqual(calls.map((c) => c[0]), [pageM, method], method);
   }
+}
+
+// --- Delta list_sessions_delta (#564) ----------------------------------
+// sessionsCache peuplé par une pagination réussie → les list_sessions
+// suivants passent par list_sessions_delta : `known` = id→rev, le
+// démon ne sert que le diff (sessions/removed/more). Le cache n'est
+// remplacé qu'au `more:false` validé — un delta interrompu n'érode
+// jamais la dernière liste connue bonne.
+
+const drow = (id, ts, rev) => ({ id, created_at: ts, rev, state: "idle" });
+const delta = (sessions, removed, more, total) => ({
+  sessions,
+  removed,
+  more,
+  ...(total === undefined ? {} : { total }),
+});
+
+// Remplit sessionsCache via le chemin pagination : le mock remet
+// l'état delta à zéro, la 1re page part forcément en `*_page` et la
+// réponse terminale validée alimente le cache.
+async function primeSessionsCache(rows) {
+  mock([page("sessions", rows, null)]);
+  const out = await wsClient.call("list_sessions", {});
+  assert.deepEqual(out.map((r) => r.id), rows.map((r) => r.id));
+  assert.ok(out.every((r) => r.conn === "web"));
+}
+
+// Delta nominal multi-rounds : `more:true` force un round suivant
+// dont `known` porte les rev fraîchement reçues ; tri final identique
+// au démon (created_at décroissant).
+{
+  await primeSessionsCache([
+    drow("s1", "2026-01-01T00:00:02Z", "r1"),
+    drow("s2", "2026-01-01T00:00:01Z", "r2"),
+  ]);
+  const calls = mock(
+    [
+      delta([drow("s3", "2026-01-01T00:00:03Z", "r3")], ["s2"], true, 2),
+      delta([], [], false, 2),
+    ],
+    { keepSessionsDelta: true },
+  );
+  const out = await wsClient.call("list_sessions", {});
+  assert.deepEqual(out.map((r) => r.id), ["s3", "s1"]);
+  assert.deepEqual(calls.map((c) => c[0]), ["list_sessions_delta", "list_sessions_delta"]);
+  assert.deepEqual(calls[0][1].known, { s1: "r1", s2: "r2" });
+  // Round 2 : s2 retiré, s3 déjà servi avec sa rev fraîche.
+  assert.deepEqual(calls[1][1].known, { s1: "r1", s3: "r3" });
+}
+
+// Vieux démon : « unknown variant » sur list_sessions_delta →
+// sessionsDeltaOk=false mémorisé — la pagination prend le relais DANS
+// le même appel, puis les suivants ne retentent plus le delta.
+{
+  await primeSessionsCache([drow("s1", "2026-01-01T00:00:01Z", "r1")]);
+  const calls = mock(
+    [unknown("list_sessions_delta"), page("sessions", [drow("s1", "2026-01-01T00:00:01Z", "r1")], null)],
+    { keepSessionsDelta: true },
+  );
+  const out = await wsClient.call("list_sessions", {});
+  assert.deepEqual(out.map((r) => r.id), ["s1"]);
+  assert.deepEqual(calls.map((c) => c[0]), ["list_sessions_delta", "list_sessions_page"]);
+
+  const calls2 = mock([page("sessions", [], null)], { keepSessionsDelta: true });
+  assert.deepEqual(await wsClient.call("list_sessions", {}), []);
+  assert.deepEqual(calls2.map((c) => c[0]), ["list_sessions_page"]);
+}
+
+// Delta malformé → conn_error, jamais de liste partielle ni de cache
+// touché (le merge travaille sur une copie, sessionsCache n'est
+// remplacé qu'au `more:false` validé).
+{
+  await primeSessionsCache([drow("s1", "2026-01-01T00:00:01Z", "r1")]);
+  await expectFailure(
+    "list_sessions",
+    {},
+    [{ sessions: [], more: false }], // `removed` absent
+    1,
+    { keepSessionsDelta: true },
+  );
+  await expectFailure(
+    "list_sessions",
+    {},
+    [{ sessions: [], removed: [] }], // `more` absent
+    1,
+    { keepSessionsDelta: true },
+  );
+}
+
+// Delta interrompu après un round `more:true` : l'échec ne doit pas
+// empoisonner sessionsCache — le delta suivant repart des rev
+// d'origine, pas du diff partiellement appliqué.
+{
+  await primeSessionsCache([
+    drow("s1", "2026-01-01T00:00:02Z", "r1"),
+    drow("s2", "2026-01-01T00:00:01Z", "r2"),
+  ]);
+  await expectFailure(
+    "list_sessions",
+    {},
+    [
+      delta([drow("s1", "2026-01-01T00:00:02Z", "r1b")], ["s2"], true, 1),
+      { sessions: "oops" },
+    ],
+    2,
+    { keepSessionsDelta: true },
+  );
+  const calls = mock([delta([], [], false, 2)], { keepSessionsDelta: true });
+  const out = await wsClient.call("list_sessions", {});
+  assert.deepEqual(out.map((r) => r.id).sort(), ["s1", "s2"]);
+  assert.deepEqual(calls[0][1].known, { s1: "r1", s2: "r2" });
 }
 
 // Cache versionné de pr_list : une pagination complète et versionnée
