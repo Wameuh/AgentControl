@@ -158,10 +158,36 @@ jobs:
             echo "=== $t"
             node "$t"
           done
-      # Lint d'overflow (#453) : la galerie rend les 180 écrans
-      # (scénarios × vues × thèmes) et fait échouer la suite si un
-      # élément déborde de son conteneur — régression CSS impossible
-      # à rater. vite preview sur port éphémère (helper partagé).
+
+  # -----------------------------------------------------------------
+  # Lint d'overflow (#453) : la galerie parcourt les ~180 écrans
+  # (scénarios × vues × thèmes) et fait échouer la suite si un élément
+  # déborde de son conteneur — régression CSS impossible à rater.
+  # Job séparé du job js (#571) : la galerie grandit à chaque écran
+  # ajouté et dépassait le budget de 20 min partagé avec les smokes/
+  # E2E puppeteer (~10 min à elle seule) — chaque partie a désormais
+  # son propre timeout. vite preview sur port éphémère (helper
+  # partagé, même infra que les tests puppeteer du job js).
+  # -----------------------------------------------------------------
+  ui-lint:
+    if: github.event.pull_request.draft != true
+    timeout-minutes: 30
+    runs-on: ubuntu-latest
+    env:
+      CHROMIUM: /usr/bin/google-chrome
+      CHROME_BIN: /usr/bin/google-chrome
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+          cache-dependency-path: client/package-lock.json
+      - run: npm ci
+        working-directory: client
+      - name: Build client (vite preview de la galerie)
+        working-directory: client
+        run: npm run build
       - name: Lint overflow (galerie UI)
         working-directory: client
         run: node tests/ui-gallery.mjs --lint
