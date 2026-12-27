@@ -29,6 +29,16 @@ changes included) with the merge-base of `origin/next_release`.
 While iterating, narrow the run with `--only session,permission`. All
 options are in the header of `client/tests/visual-check.mjs`.
 
+A full run takes about 2.5 minutes the first time on a given base, then
+1 to 2 minutes. Delegate it like any other wait (`ac-wait`, background
+task) rather than blocking a turn.
+
+**You disagree with a finding?** Write the trade-off in the commit message
+and run again: the judge reads the full messages as the stated intent
+("the label gives way to an icon below 380 px"). If it still objects, keep
+the finding in the PR body with one line of justification. The reviewer
+decides, not the tool.
+
 ## What it does
 
 1. **Capture.** `dist/` of the merge-base and of HEAD, served locally and

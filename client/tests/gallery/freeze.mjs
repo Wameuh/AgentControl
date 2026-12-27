@@ -67,10 +67,15 @@ export async function freezePage(page, lang) {
  *  plus tôt depuis l'appel. Remplace les pauses fixes du harnais, dont la
  *  durée devient un plafond. */
 export async function quiet(page, max) {
-  await page.waitForFunction((t0) => {
-    t0.at ??= performance.now();
-    return performance.now() - Math.max(t0.at, window.__vcMut) > 250;
-  }, { timeout: max, polling: 40 }, await page.evaluateHandle(() => ({}))).catch(() => {});
+  await page.evaluate((max) => new Promise((done) => {
+    const t0 = performance.now();
+    const id = setInterval(() => {
+      const t = performance.now();
+      if (t - Math.max(t0, window.__vcMut) < 250 && t - t0 < max) return;
+      clearInterval(id);
+      done();
+    }, 40);
+  }), max).catch(() => { /* navigation en cours : la suite tranchera */ });
 }
 
 /** Attend le régime établi du client. Barre d'état hôte, bouton des

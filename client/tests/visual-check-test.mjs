@@ -88,8 +88,9 @@ await test("débordement du lint → finding avec boîte", () => {
 const DOM = [el({ sel: "#perm > button.primary", ctl: true, text: "Autoriser une fois", x: 100, y: 100, w: 140, h: 35 }),
   el({ sel: "#perm > button.ref", ctl: true, text: "Refuser", x: 20, y: 100, w: 70, h: 35 })];
 await test("ancrage : bon élément, texte inventé repéré", () => {
-  assert.deepEqual(anchor({ x: 101, y: 101, w: 138, h: 33 }, "Autoriser une fo", DOM),
-    { selector: "#perm > button.primary", scrolled: false, grounded: true });
+  const { score, ...hit } = anchor({ x: 101, y: 101, w: 138, h: 33 }, "Autoriser une fo", DOM);
+  assert.ok(score > 1);
+  assert.deepEqual(hit, { selector: "#perm > button.primary", scrolled: false, grounded: true });
   assert.equal(anchor({ x: 101, y: 101, w: 138, h: 33 }, "Au…", DOM).grounded, true);
   assert.equal(anchor({ x: 101, y: 101, w: 138, h: 33 }, "Supprimer définitivement", DOM).grounded, false);
 });
@@ -105,6 +106,12 @@ await test("attribution : introduit seulement si absent avant ET pixels modifié
   assert.equal(one({ tiles: [{ x: 800, y: 800 }] }, {}).origin, "preexistant");
   assert.equal(one({ before: null, tiles: [] }, {}).origin, "introduit"); // écran nouveau
   assert.deepEqual([one({}, {}, false).origin, one({}, {}, false).blocking], ["audit", false]);
+});
+await test("élément disparu : ancré sur le DOM d'avant", () => {
+  const gone = { dom: [DOM[1]], domBefore: DOM };
+  const f = one(gone, { categorie: "regression" });
+  assert.deepEqual([f.selector, f.grounded, f.blocking], ["#perm > button.primary", true, true]);
+  assert.notEqual(one(gone, { categorie: "contraste" }).selector, "#perm > button.primary");
 });
 await test("coupure par une zone défilante : ramenée à mineur", () => {
   const dom = DOM.map((e) => ({ ...e, scrolled: true }));
@@ -214,10 +221,13 @@ try {
 await test("rapport : md et html, texte de page échappé", () => {
   const f = { ...one({}, { titre: "<b>T</b>" }), file: "a.png", crop: "crops/x.png", crop_before: null };
   const r = { verdict: "echec", base: "a".repeat(40), head: "b".repeat(40), dirty: true, generated_at: "2026", gaps: [{ capture: "k", reason: "plafond" }],
+    base_missing: [{ capture: "neuf", reason: "écran absent" }],
     stats: { captured: 3, changed: 1, added: 0, judged: 1, covered: 0 }, judge: { model: "m", calls: 1, cached: 0, cost_usd: 0.05 },
     findings: [f], screens: [{ title: "Demande", contexts: ["desktop-light"], links: [{ label: "l", file: "a.png" }], change: "a | b" }] };
   const md = markdown(r);
-  assert.match(md, /## À corriger[\s\S]*#perm > button\.primary/); assert.match(md, /## Non couvert[\s\S]*plafond/); assert.match(md, /a \\\| b/);
+  assert.match(md, /## À corriger[\s\S]*#perm > button\.primary/); assert.match(md, /## Non couvert[\s\S]*plafond/); assert.match(md, /a \\\| b/); assert.match(md, /## Sans avant[\s\S]*neuf/);
+  const audit = markdown({ ...r, base: null, findings: [{ ...f, blocking: false, origin: "audit" }] });
+  assert.match(audit, /# Audit visuel : 1 constat[\s\S]*## Bloquants et majeurs/); assert.ok(!audit.includes("Changements vus"));
   const h = html({ ...r, before: [], views: { [f.capture]: { w: 1440, h: 900 } } });
   assert.ok(!h.includes("<b>T</b>") && h.includes("&lt;b&gt;T&lt;/b&gt;"));
 });

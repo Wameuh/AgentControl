@@ -63,6 +63,7 @@ function parseArgs(argv) {
 }
 
 const log = (s) => console.log(s);
+const screens = (n) => `${n} écran${n > 1 ? "s" : ""}`;
 
 async function main() {
   const o = parseArgs(process.argv.slice(2));
@@ -85,10 +86,10 @@ async function main() {
     baseDir = shotsDir(range.base, o.lang);
     if (o["no-cache"]) rmSync(baseDir, { recursive: true, force: true });
     const dist = baseDist(range.base, log);
-    log(`base ${range.base.slice(0, 8)} : ${cells.length} écrans`);
+    log(`base ${range.base.slice(0, 8)} : ${screens(cells.length)}`);
     baseFailed = await captureTo(baseDir, cells, { dist, lang: o.lang, jobs: +o.jobs, reuse: true, log });
   }
-  log(`HEAD ${range.head.slice(0, 8)}${range.dirty ? " + modifications locales" : ""} : ${cells.length} écrans`);
+  log(`HEAD ${range.head.slice(0, 8)}${range.dirty ? " + modifications locales" : ""} : ${screens(cells.length)}`);
   const afterDir = join(out, "after");
   for (const [k, reason] of await captureTo(afterDir, cells, { lang: o.lang, jobs: +o.jobs, log }))
     gaps.push({ capture: k, reason: `capture : ${reason}` });
@@ -134,7 +135,8 @@ async function main() {
     stats: { captured, changed: touched.filter((t) => t.changed).length,
       added: compare ? touched.filter((t) => !t.before).length : 0,
       judged: judged?.verdicts.size ?? 0, covered: judged ? coveredBy.size : 0 },
-    judge: judged && { model: judged.model, calls: judged.calls, cached: judged.cached, cost_usd: Math.round(judged.cost * 1e4) / 1e4 },
+    judge: o.judge === "none" ? null : { model: judged?.model ?? o.model, calls: judged?.calls ?? 0,
+      cached: judged?.cached ?? 0, cost_usd: Math.round((judged?.cost ?? 0) * 1e4) / 1e4 },
     gaps, findings,
     screens: groups.map((g) => ({ screen: g.key, title: g.title,
       contexts: g.contexts.map((c) => `${c.cell.view}-${c.cell.theme}`),
@@ -148,9 +150,12 @@ async function main() {
     before: touched.filter((t) => t.before).map((t) => t.key),
     views: Object.fromEntries(touched.map((t) => [t.key, { w: VIEW[t.cell.view].w, h: VIEW[t.cell.view].h }])) }));
 
+  const count = (s) => findings.filter((f) => f.severity === s).length;
   const n = findings.filter((f) => f.blocking).length;
-  log(`\n${result.verdict.toUpperCase()} — ${n} à corriger, ${findings.filter((f) => !f.blocking && f.origin !== "preexistant").length} à vérifier, ${gaps.length} non couvert${gaps.length > 1 ? "s" : ""}`);
-  for (const f of findings.filter((x) => x.blocking)) log(`  [${f.severity} · ${f.category}] ${f.title} — ${f.capture}`);
+  log(compare
+    ? `\n${result.verdict.toUpperCase()} — ${n} à corriger, ${findings.filter((f) => !f.blocking && f.origin !== "preexistant").length} à vérifier, ${gaps.length} non couvert${gaps.length > 1 ? "s" : ""}`
+    : `\nAUDIT — ${count("bloquant")} bloquant(s), ${count("majeur")} majeur(s), ${count("mineur")} mineur(s), ${gaps.length} non couvert(s)`);
+  for (const f of findings.filter((x) => (compare ? x.blocking : x.severity !== "mineur"))) log(`  [${f.severity} · ${f.category}] ${f.title} — ${f.capture}`);
   log(`Rapport : ${join(out, "report.md")} · ${join(out, "report.html")}`);
   return EXIT[result.verdict];
 }

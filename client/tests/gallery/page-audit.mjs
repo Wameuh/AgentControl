@@ -190,8 +190,7 @@ export function domMap() {
     if (!own && !ctl) continue;
     if (!e.checkVisibility?.({ opacityProperty: true, visibilityProperty: true })) continue;
     const r = e.getBoundingClientRect();
-    let x0 = Math.max(0, r.left), y0 = Math.max(0, r.top);
-    let x1 = Math.min(innerWidth, r.right), y1 = Math.min(innerHeight, r.bottom);
+    let x0 = r.left, y0 = r.top, x1 = r.right, y1 = r.bottom;
     let opacity = 1, scrolled = false;
     for (let a = e; a && a !== document.documentElement; a = a.parentElement) {
       const cs = getComputedStyle(a);
@@ -199,12 +198,16 @@ export function domMap() {
       if (a === e || (cs.overflowX === "visible" && cs.overflowY === "visible")) continue;
       const b = a.getBoundingClientRect();
       // Coupé par un ancêtre qui défile sur cet axe : le geste le révèle.
-      const scrolls = (o) => o === "auto" || o === "scroll";
-      scrolled ||= (scrolls(cs.overflowX) && (r.left < b.left - 1 || r.right > b.right + 1)) ||
-        (scrolls(cs.overflowY) && (r.top < b.top - 1 || r.bottom > b.bottom + 1));
+      // Mesuré sur la boîte déjà rognée — ce qu'un conteneur fixe a coupé
+      // plus bas ne se rattrape pas en défilant.
+      const scrolls = (o, over) => (o === "auto" || o === "scroll") && over > 1;
+      scrolled ||= (scrolls(cs.overflowX, a.scrollWidth - a.clientWidth) && (x0 < b.left - 1 || x1 > b.right + 1)) ||
+        (scrolls(cs.overflowY, a.scrollHeight - a.clientHeight) && (y0 < b.top - 1 || y1 > b.bottom + 1));
       x0 = Math.max(x0, b.left); x1 = Math.min(x1, b.right);
       y0 = Math.max(y0, b.top); y1 = Math.min(y1, b.bottom);
     }
+    x0 = Math.max(0, x0); y0 = Math.max(0, y0);
+    x1 = Math.min(innerWidth, x1); y1 = Math.min(innerHeight, y1);
     if (x1 - x0 < 2 || y1 - y0 < 2) continue;
     // Recouvert en son centre par un élément étranger (dialogue, menu) :
     // ses pixels ne sont pas les siens.

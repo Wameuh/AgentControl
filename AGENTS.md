@@ -33,9 +33,9 @@
   npm run visual-check` before opening the PR: it captures the key
   screens before/after your change and has a vision model review what
   changed. Exit 0 = pass; 1 = fix what `visual-check/report.md` lists
-  and re-run; 2 = incomplete coverage, never a pass — fix the cause or
-  state the gap in the PR. Options, findings format, cost:
-  [docs/visual-check.md](docs/visual-check.md).
+  and re-run, or justify it in the PR; 2 = incomplete coverage, never
+  a pass: fix the cause or state the gap in the PR. Options, findings
+  format, cost: [docs/visual-check.md](docs/visual-check.md).
 - UI screenshot gallery (manual review tool, no CI): `cd client &&
   npm run gallery` — matrix scenario × agent × viewport × theme,
   per-cell failure tolerant, navigable index in `ui-gallery/`

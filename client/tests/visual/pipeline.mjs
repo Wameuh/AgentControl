@@ -26,7 +26,8 @@ function examine(cells, { beforeDir, afterDir }) {
     for (const { key: k, ...d } of domFindings(after, dpr))
       raw.push({ ...d, source: "dom", capture: key, also: [], grounded: true,
         origin: !beforeDir ? "audit" : known.has(k) ? "preexistant" : "introduit" });
-    touched.push({ key, cell, dpr, dom: after.dom, before: before?.shot ?? null, after: after.shot,
+    touched.push({ key, cell, dpr, dom: after.dom, domBefore: before?.dom ?? null,
+      before: before?.shot ?? null, after: after.shot,
       changed: !!diff, tiles: diff?.tiles ?? [], regions: diff?.regions ?? [], diff,
       label: `${VIEW[cell.view].label}, thème ${THEME[cell.theme]}` });
   }

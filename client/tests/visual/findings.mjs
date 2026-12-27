@@ -37,7 +37,7 @@ export function anchor(box, text, dom) {
   // Préfixe accepté : un texte tronqué à l'image est cité tronqué (« Ma… »).
   const found = cited.filter((c) => pool.some((p) => p.startsWith(c)));
   return {
-    selector: score > 0.1 ? best.sel : null,
+    score, selector: score > 0.1 ? best.sel : null,
     scrolled: score > 0.1 && !!best.scrolled,
     grounded: !cited.length || found.length >= cited.length / 2,
   };
@@ -49,22 +49,29 @@ export const touches = (box, tiles) =>
 
 /** Verdicts du juge → findings. Un défaut n'est « introduit » que si le
  *  juge ne l'a pas vu dans l'avant ET si ses pixels ont changé.
- *  @param {object} group  groupe jugé (contexts[] : key, dom, dpr, before, tiles)
+ *  @param {object} group  groupe jugé (contexts[] : key, dpr, before, tiles,
+ *                         dom, domBefore)
  *  @param {object} out    sortie du juge */
 export function visionFindings(group, out, { compare }) {
   return (out.findings ?? []).map((f) => {
-    const at = (l) => group.contexts["ABCDEFGHIJ".indexOf(l)];
-    const c = at(f.contexte);
+    const context = (l) => group.contexts["ABCDEFGHIJ".indexOf(l)];
+    const c = context(f.contexte);
     if (!c) return null;
     const box = Object.fromEntries(Object.entries(f.boite).map(([k, v]) => [k, Math.round(v / c.dpr)]));
-    const { selector, grounded, scrolled } = anchor(box, f.texte, c.dom);
+    let at = anchor(box, f.texte, c.dom);
+    if (f.categorie === "regression" && c.domBefore) {
+      // Un élément disparu n'existe plus que dans l'avant.
+      const was = anchor(box, f.texte, c.domBefore);
+      if (was.score > at.score) at = was;
+    }
+    const { selector, grounded, scrolled } = at;
     // Coupure par une zone défilante : finition, l'utilisateur y accède.
     const reachable = scrolled && ["troncature", "debordement"].includes(f.categorie);
     const fresh = !c.before || (f.avant !== "identique" && touches(f.boite, c.tiles));
     return {
       severity: reachable ? "mineur" : f.gravite, category: f.categorie, source: "vision", confidence: f.confiance,
       origin: !compare ? "audit" : fresh ? "introduit" : "preexistant",
-      capture: c.key, also: f.aussi.map((l) => at(l)?.key).filter((k) => k && k !== c.key),
+      capture: c.key, also: f.aussi.map((l) => context(l)?.key).filter((k) => k && k !== c.key),
       box, selector, text: f.texte, title: f.titre,
       observed: f.constat + (reachable ? " (Zone défilante : reste accessible.)" : ""), grounded,
     };
