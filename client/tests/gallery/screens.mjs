@@ -22,6 +22,8 @@ const goSec = (sec) => async (c) => {
 // (visual-check.mjs). `expect: { <scénario>: [sélecteur, texte?] }` =
 // preuve que la capture montre bien l'état de son titre — la cellule
 // échoue sinon. À poser sur tout écran dont le contenu vient du mock.
+// Doit tenir pour CHAQUE agent : --lint (job ui-lint) les parcourt tous,
+// et la fixture varie (sans mode plan, r15 montre une permission simple).
 // `agents: true` = écran dépendant de l'agent de la session ouverte
 // (fil, sélecteurs mode/modèle/effort, permissions, syslines) — capturé
 // une fois par agent de --agents dans le scénario real. Les écrans
@@ -37,7 +39,7 @@ export const SCREENS = [
   { id: "session", key: true, expect: { real: ["#events .ev", "C.est bouclé"] }, title: "Session — bas du fil", views: D, agents: true, run: async (c) => { await c.open(c.s.main); await c.scroll("bottom"); } },
   { id: "session-debut", title: "Session — début du fil", views: ["desktop"], agents: true, run: async (c) => { await c.open(c.s.main); await c.scroll("top"); } },
   { id: "permission", key: true, expect: { real: ["#perm-dock", "cargo test"] }, title: "Demande de permission", views: D, agents: true, run: async (c) => { await c.open(c.s.wait); await c.scroll("bottom"); } },
-  { id: "permission-plan", key: true, expect: { real: ["#perm-dock", "plan"] }, title: "Sortie de plan (ExitPlanMode)", views: D, agents: true, scen: ["real"], run: async (c) => { await c.open(c.s.plan); await c.scroll("bottom"); } },
+  { id: "permission-plan", key: true, expect: { real: ["#perm-dock", "plan|docs/maintainer"] }, title: "Sortie de plan (ExitPlanMode)", views: D, agents: true, scen: ["real"], run: async (c) => { await c.open(c.s.plan); await c.scroll("bottom"); } },
   { id: "demarrage", title: "Session en démarrage (reprise longue)", views: ["desktop"], scen: ["real"], agents: true, run: async (c) => { await c.open(c.s.starting); } },
   { id: "session-morte", key: true, expect: { real: ["#events .ev", "timer de raid"] }, title: "Session morte", views: ["desktop"], agents: true, run: async (c) => { await c.open(c.s.dead); await c.scroll("bottom"); } },
   { id: "session-erreur", key: true, expect: { real: ["#events .ev", "429 Too Many"] }, title: "Session en erreur (rate limit)", views: ["desktop"], scen: ["real"], agents: true, run: async (c) => { await c.open(c.s.error); await c.scroll("bottom"); } },

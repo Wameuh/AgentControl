@@ -73,15 +73,18 @@ Measured on 2026-12-27:
   #552, fails on a badge at 2.95:1 that #555 later fixed. Five of the
   eleven (#553, #585, #604, #605, #606) were never used to tune anything;
   they took 2 to 9 calls each, 0.09 to 0.52 $ of API-equivalent quota.
+  On #553, six captures were refused because that build predates the
+  screens they show: the real command would have exited 2 there.
 - **Calibration** (injected defects and harmless changes, see below):
 
 | Model | Defects caught as expected | Harmless changes accepted | Per call |
 | --- | --- | --- | --- |
 | `opus` (default) | 11/11 | 24/24 | ≈ 0.04 $ |
-| `sonnet` | 11/11 | 6/6 | ≈ 0.03 $ |
+| `sonnet` | 10/11 | 6/6 | ≈ 0.03 $ |
 | `haiku` | 18/22 | 12/12 | ≈ 0.002 $ |
 
-Haiku sees most defects but underrates some. It is a cheap choice while
+Sonnet's miss was an anchoring bug, fixed since and re-checked on that case
+only. Haiku sees most defects but underrates some. It is a cheap choice while
 iterating (`--model haiku`); keep the default for the run that goes in the
 PR.
 
@@ -137,6 +140,7 @@ covered and why) and `screens` (one sentence per changed screen).
   `key: true` if every UI PR should cover it, and give it an `expect`: the
   proof that the capture shows the state its title announces. Without one,
   a mock that drifts from the client renders another screen and stays green.
+  It must hold for every agent: the `ui-lint` CI job walks all of them.
 - **Judge too strict or too lax.** Edit `client/tests/visual/rubric.md`
   (what counts as a defect, severities, deliberate design choices).
 - **After touching the rubric, the default model or the thresholds**, run
