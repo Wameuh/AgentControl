@@ -1,8 +1,8 @@
 # Audit sécurité — protocole d'appairage QR par forced-command SSH
 
 Revue de `pairing-exploration.md` (protocole **B** recommandé, replis A/H/G).
-Document de travail daté (record interne, `docs/internal/`), à côté
-de l'original.
+Document de travail daté **2026-10-31** (record interne,
+`docs/internal/`), à côté de l'original.
 
 **Choix éditorial** : l'original reste inchangé (c'est la baseline de
 l'exploration, référencée par le backlog). Toutes les corrections de

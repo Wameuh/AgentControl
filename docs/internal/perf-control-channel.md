@@ -1,5 +1,8 @@
 # Canal de contrôle séparé — évaluation (#563, suite C5 de l'analyse perf)
 
+> **Date** : 2026-12-25 — décision datée (record interne,
+> `docs/internal/`), non tenue à jour.
+
 Question posée par l'analyse perf du 2026-12-22 (constat C5,
 `docs/internal/perf-analysis.md`) : les réponses RPC sont
 prioritaires dans la file userland du démon, mais une fois des centaines

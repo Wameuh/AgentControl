@@ -1,8 +1,8 @@
 # Appairage téléphone ↔ serveur par QR — exploration des protocoles
 
-Document d'exploration daté (record interne, `docs/internal/`) —
-backlog #104, remplace #102/#103 (implémentés sur `feat/qr-pairing`,
-jamais mergés, superseded).
+Document d'exploration daté **2026-10-31** (record interne,
+`docs/internal/`) — backlog #104, remplace #102/#103 (implémentés sur
+`feat/qr-pairing`, jamais mergés, superseded).
 
 ## 1. Contexte et invariants
 
