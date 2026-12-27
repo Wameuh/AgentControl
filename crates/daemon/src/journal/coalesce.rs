@@ -1,5 +1,5 @@
 //! Coalescence sémantique des `tool_call_update` pour le replay
-//! (subscribe) — #552 / perf-analysis C2.
+//! (subscribe) — #552 / docs/internal/perf-analysis.md C2.
 
 use proto::{Event, EventKind};
 use std::collections::{HashMap, HashSet};

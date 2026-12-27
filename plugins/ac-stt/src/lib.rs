@@ -2,7 +2,7 @@
 // Squelette de spike (backlog #131) : une commande bidon `stt_ping` pour
 // valider l'inclusion gradle + la permission RECORD_AUDIO. La vraie
 // capture/décode (AudioRecord → sherpa-onnx) arrive dans les chantiers
-// suivants (voir stt-exploration.md §7).
+// suivants (voir docs/internal/stt-exploration.md §7).
 
 mod commands;
 mod error;

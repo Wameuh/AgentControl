@@ -1,4 +1,4 @@
-//! Métriques par connexion (item #567 — suite de perf-analysis C8/C10).
+//! Métriques par connexion (item #567 — suite de docs/internal/perf-analysis.md C8/C10).
 //!
 //! Chaque `serve_conn` enregistre un `ConnStats` dans le registre du
 //! démon ; l'`Outbox` et la tâche d'écriture l'alimentent à chaque frame

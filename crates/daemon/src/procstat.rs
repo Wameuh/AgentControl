@@ -2,7 +2,7 @@
 //! scan complet de `/proc` que sysinfo effectue même avec
 //! `ProcessesToUpdate::Some` (il liste et recurse dans `task/` de
 //! chaque pid avant de filtrer — ~25 ms sur un hôte à ~300 pids,
-//! cf. perf-analysis C6). Sous Linux on lit directement
+//! cf. docs/internal/perf-analysis.md C6). Sous Linux on lit directement
 //! `/proc/self/stat` + `/proc/self/status` ; l'appelant retombe sur
 //! sysinfo si un fichier est illisible.
 

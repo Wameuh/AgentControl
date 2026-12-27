@@ -798,6 +798,17 @@ Manual off-PR: `python3 client/tools/bump_version.py [major|minor|patch|x.y.z]`.
 - **Tests**: no unit tests required — favor integration tests that
   validate real flows (daemon ↔ client, ACP calls, SSH, …).
 
+## Documentation — où vont les analyses
+
+- `docs/` = documentation **vivante** (à jour, normative pour le
+  produit : maintainer.md, forges.md, frame-budget.md…).
+- `docs/internal/` = analyses/audits **datés** (spikes, explorations,
+  études perf, audits) — instantanés assumés, non tenus à jour ; voir
+  `docs/internal/README.md`. **Tout document d'analyse produit par une
+  session doit y être commité** (jamais de `.md` d'analyse non tracké
+  à la racine du workspace) dès lors que du code ou un autre doc peut
+  le citer — sinon la référence pend pour tout clone frais.
+
 ## Files protocol (viewer/editor)
 
 - `read_file{path, offset, limit}`: with `limit` → paged response
