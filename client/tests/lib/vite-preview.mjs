@@ -29,12 +29,15 @@ const freePort = () =>
     });
   });
 
-export const startVitePreview = async () => {
+/** @param {{outDir?: string}} [o] build à servir — défaut : dist/ du cwd
+ *  (visual-check.mjs sert aussi le build de la base). */
+export const startVitePreview = async ({ outDir } = {}) => {
   const port = await freePort();
   const base = `http://127.0.0.1:${port}`;
   const server = spawn(
     "node",
-    ["node_modules/vite/bin/vite.js", "preview", "--host", "127.0.0.1", "--port", String(port), "--strictPort"],
+    ["node_modules/vite/bin/vite.js", "preview", "--host", "127.0.0.1", "--port", String(port), "--strictPort",
+      ...(outDir ? ["--outDir", outDir] : [])],
     { stdio: ["ignore", "pipe", "pipe"], detached: true },
   );
   let out = "";

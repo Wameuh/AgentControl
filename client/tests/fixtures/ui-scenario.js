@@ -762,6 +762,16 @@
     // connexion passe down/reconnecting côté client (états déconnecté).
     if (cmd === "call" && GAL.offline)
       return Promise.reject(new Error("ssh: connect to host pi5.local port 22: Connection refused"));
+    // Aucune connexion : les RPC fusionnées rendent du vide (session.rs),
+    // les autres n'ont pas de cible. Sans quoi le parc apparaissait dans
+    // la sidebar du « premier lancement » au premier tour du watchdog.
+    if (cmd === "call" && GAL.noConns) {
+      if (args?.method === "list_sessions" || args?.method === "pr_list")
+        return Promise.resolve([]);
+      if (args?.method === "daemon_status")
+        return Promise.resolve({ servers: 0, sessions: 0 });
+      return Promise.reject(new Error("not connected"));
+    }
     if (cmd === "call") {
       const m = args?.method;
       const a = args?.params ?? args ?? {};
