@@ -1,7 +1,10 @@
 # Canal de contrôle séparé — évaluation (#563, suite C5 de l'analyse perf)
 
-Question posée par l'analyse perf du 2026-12-22 (constat C5, document
-local non commité `perf-analysis.md`) : les réponses RPC sont
+> **Date** : 2026-12-25 — décision datée (record interne,
+> `docs/internal/`), non tenue à jour.
+
+Question posée par l'analyse perf du 2026-12-22 (constat C5,
+`docs/internal/perf-analysis.md`) : les réponses RPC sont
 prioritaires dans la file userland du démon, mais une fois des centaines
 de Ko de replay copiés dans les buffers kernel/TCP/tunnel, une sonde
 `daemon_status` ne peut plus les doubler. Faut-il une **voie de contrôle

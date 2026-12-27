@@ -2,7 +2,7 @@
 //! (server/metrics.rs) — la réponse RPC agrège lead-time/attente sur
 //! les timestamps des items, mais les relire à chaque appel coûte un
 //! sous-processus + ~1,8 Mio de JSON (~200 ms sur une file de ~550
-//! items, perf-analysis C9) pour des données qui ne changent qu'à la
+//! items, docs/internal/perf-analysis.md C9) pour des données qui ne changent qu'à la
 //! mutation de la DB.
 //!
 //! Stratégie : le chemin de la DB est résolu comme le CLI

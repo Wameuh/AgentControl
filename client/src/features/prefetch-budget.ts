@@ -1,6 +1,6 @@
 // ---------------------------------------------------------------------------
 // Budget d'octets adaptatif du prefetch de fins de session (#565 —
-// suite C7 de perf-analysis.md). Module PUR : aucune dépendance
+// suite C7 de docs/internal/perf-analysis.md). Module PUR : aucune dépendance
 // DOM/Tauri, testable sous Node (tests/prefetch-budget-test.mjs).
 //
 // Modèle : par connexion, deux plafonds qui gèrent la portée —

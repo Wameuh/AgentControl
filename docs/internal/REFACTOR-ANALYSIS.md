@@ -1,5 +1,9 @@
 # AgentControl : analyse et refactor ciblé
 
+> **Date** : 2026-12-17 → 2026-12-24 — analyse ponctuelle (record
+> interne, `docs/internal/`), non tenue à jour ; les numéros de lignes
+> cités sont ceux de la base figée ci-dessous.
+
 Base : `origin/next_release` à `7518ee2e`. **Les lignes citées sont celles
 de cette base**, avant extraction. Pour relire un passage : `git show
 7518ee2e:crates/daemon/src/costs.rs | nl -ba`.

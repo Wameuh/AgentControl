@@ -182,7 +182,7 @@ impl Daemon {
         // rss_mb + daemon_cpu : sous Linux, lecture directe de
         // /proc/self (stat + status) — sysinfo liste tout /proc et
         // recurse dans task/ même avec ProcessesToUpdate::Some
-        // (~25 ms/sonde, perf-analysis C6). Fallback sysinfo sur les
+        // (~25 ms/sonde, docs/internal/perf-analysis.md C6). Fallback sysinfo sur les
         // autres plateformes ou si /proc est illisible.
         #[cfg(target_os = "linux")]
         let self_proc = crate::procstat::self_stats();

@@ -1,5 +1,8 @@
 # Audit de découplage environnement — AgentControl
 
+> **Date** : 2026-11-21 — audit ponctuel (record interne,
+> `docs/internal/`), non tenu à jour.
+
 **Item** : #308 — audit de tout ce qui lie AgentControl à l'environnement
 de l'auteur (repo `Wameuh/AgentControl`, workflow `next_release` → `main`,
 chemins `/workspace`, outils perso `agentbacklog`/`ac-wait`/`gh`).

@@ -389,7 +389,7 @@ AgentControl assumes **one trusted user per server account**.
 AgentControl is a Rust workspace (daemon, protocol, client core, CLI)
 plus a Tauri 2 front end (vanilla TypeScript).
 
-- Architecture, protocol and design rationale: [ANALYSE.md](ANALYSE.md)
+- Architecture, protocol and design rationale: [docs/internal/ANALYSE.md](docs/internal/ANALYSE.md)
 - Managed components model:
   [docs/components-integration.md](docs/components-integration.md)
 - Review registry across forges (GitHub/GitLab/Gerrit):

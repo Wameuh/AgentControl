@@ -4,7 +4,7 @@
 Évalue si un canal de contrôle séparé reste nécessaire APRÈS compression
 (#611 SSH opt-in, #624 permessage-deflate web), coalescence replay (#615),
 grâce watchdog bornée (#612) et reprise incrémentale (#623). Résultat et
-décision : docs/perf-control-channel.md.
+décision : docs/internal/perf-control-channel.md.
 
 Scénario : démon jetable (AGENTCONTROL_HOME temporaire) + session
 synthétique au journal ~520 Kio ; proxy TCP limitant le débit
