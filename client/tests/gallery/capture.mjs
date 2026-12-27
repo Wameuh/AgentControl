@@ -72,9 +72,12 @@ function expectVisible(sel, text) {
  *  deux gestes (fixe, ou calme du DOM en captures figées). Stricts : un clic sans
  *  effet ne doit plus passer pour un ✓ — l'élément absent ou l'écran
  *  attendu manquant = échec de la capture (retentée une fois, puis ✗). */
-function stage(p, scen, pause) {
+function stage(p, scen, pause, freeze) {
   return {
     p, s: SCEN[scen],
+    // Avant un geste sur une vue que son sondage redessine (infobulle d'un
+    // graphe) : laisse passer les tours anticipés de freeze.mjs.
+    polled: () => sleep(freeze ? 1200 : 400),
     hclick: async (id) => {
       const found = await p.evaluate((i) => {
         const e = document.getElementById(i);
@@ -305,7 +308,7 @@ export async function startCapture({ dist, lang = "fr", freeze = false, image = 
       // Un `settle` déclaré par l'écran est une durée voulue (sonde réseau,
       // dialogue différé) : jamais raccourcie.
       await (sc.settle ? sleep(sc.settle) : pause(700));
-      await sc.run(stage(p, scen, pause));
+      await sc.run(stage(p, scen, pause, freeze));
       await (sc.settle2 ? sleep(sc.settle2) : pause(450));
       // Preuve d'état : sans elle, un mock désaligné du client rend un
       // autre écran que celui du titre et la cellule reste verte (vécu

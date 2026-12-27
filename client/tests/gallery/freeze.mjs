@@ -2,7 +2,7 @@
 // les mêmes pixels, sinon aucune comparaison avant/après n'a de sens.
 // Sources neutralisées : horloge (âges, comptes à rebours, fixtures datées
 // sur Date.now()), Math.random, fuseau et locale du poste, fond animé et
-// gemmes, transitions, caret.
+// gemmes, transitions, caret, réseau extérieur.
 
 /** Instant figé des captures — postérieur aux dates en dur des fixtures. */
 export const FROZEN_AT = Date.UTC(2026, 11, 15, 9, 0, 0);
@@ -60,6 +60,11 @@ export async function freezePage(page, lang) {
   await page.emulateTimezone(TIMEZONE);
   const cdp = await page.createCDPSession();
   await cdp.send("Emulation.setLocaleOverride", { locale: LOCALES[lang] ?? lang });
+  // Le client interroge les releases GitHub : à la prochaine publication,
+  // une pastille « mise à jour » apparaîtrait d'un seul côté d'une
+  // comparaison. Seul le preview local (http) répond.
+  await cdp.send("Network.enable");
+  await cdp.send("Network.setBlockedURLs", { urls: ["https://*"] });
   await page.evaluateOnNewDocument(FREEZE_JS);
 }
 

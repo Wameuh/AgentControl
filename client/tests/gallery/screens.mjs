@@ -70,14 +70,14 @@ export const SCREENS = [
   { id: "backlog", key: true, title: "Onglet Backlog", views: D, run: async (c) => { await c.hclick("sv-backlog"); } },
   // Section « Activité » (#541) : le graphe est en bas de la file —
   // scroll du conteneur puis survol au ~62 % → crosshair + tooltip.
-  { id: "backlog-graphe", title: "Backlog — activité (axes, survol)", views: D, run: async (c) => {
+  { id: "backlog-graphe", expect: { real: [".bl-m-tip"], demo: [".bl-m-tip"] }, title: "Backlog — activité (axes, survol)", views: D, run: async (c) => {
     await c.hclick("sv-backlog");
     await c.p.waitForSelector("#bl-mcanvas", { timeout: 9000 });
     await c.p.evaluate(() => {
       const el = document.querySelector("#backlog-list");
       el.scrollTop = el.scrollHeight;
     });
-    await sleep(400);
+    await c.polled();
     const box = await c.p.evaluate(() => {
       const r = document.querySelector("#bl-mcanvas").getBoundingClientRect();
       return { x: r.left + r.width * 0.62, y: r.top + r.height / 2 };
@@ -152,14 +152,14 @@ export const SCREENS = [
   { id: "m-repos", key: true, title: "Dépôts", views: A, run: async (c) => { await c.hclick("sv-repos"); } },
   { id: "m-backlog", key: true, title: "Backlog", views: A, run: async (c) => { await c.hclick("sv-backlog"); } },
   // Tap tactile sur le canvas → même tooltip que le survol souris.
-  { id: "m-backlog-tip", title: "Backlog — activité (tap)", views: A, run: async (c) => {
+  { id: "m-backlog-tip", expect: { real: [".bl-m-tip"], demo: [".bl-m-tip"] }, title: "Backlog — activité (tap)", views: A, run: async (c) => {
     await c.hclick("sv-backlog");
     await c.p.waitForSelector("#bl-mcanvas", { timeout: 9000 });
     await c.p.evaluate(() => {
       const el = document.querySelector("#backlog-list");
       el.scrollTop = el.scrollHeight;
     });
-    await sleep(400);
+    await c.polled();
     const box = await c.p.evaluate(() => {
       const r = document.querySelector("#bl-mcanvas").getBoundingClientRect();
       return { x: r.left + r.width * 0.62, y: r.top + r.height / 2 };
