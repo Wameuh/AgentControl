@@ -52,7 +52,7 @@ decides, not the tool.
    contrast against the pixels actually painted behind the text.
 4. **Judge.** `claude -p`, no tools, JSON constrained by a schema. One call
    per changed screen, all its themes and widths together, before and
-   after. The commit subjects are given as the stated intent.
+   after. The commit messages are given as the stated intent.
 5. **Verdict.** Findings are anchored to a DOM element, attributed, merged
    across screens.
 
@@ -60,7 +60,30 @@ A finding is **introduced** only if the judge did not see it in the
 "before" image *and* its box touches changed pixels. Pre-existing defects
 are listed but never fail the run. A finding below 0.5 confidence, or
 quoting text that is not on the page, is reported as "à vérifier" and does
-not block.
+not block. Text cut by an area that scrolls is capped at `mineur`.
+
+## How far to trust it
+
+Measured on 2026-12-27:
+
+- **Same build captured twice**, minutes apart: 0 of 75 screens changed.
+- **Past visual-fix PRs replayed backwards** (#552, #554, #555, #558, #559,
+  #562), so that the defect comes back: 6 of 6 fail, on the right defect.
+- **Accepted UI PRs replayed forwards**: 10 of 11 pass. The other one,
+  #552, fails on a badge at 2.95:1 that #555 later fixed. Five of the
+  eleven (#553, #585, #604, #605, #606) were never used to tune anything;
+  they took 2 to 9 calls each, 0.09 to 0.52 $ of API-equivalent quota.
+- **Calibration** (injected defects and harmless changes, see below):
+
+| Model | Defects caught as expected | Harmless changes accepted | Per call |
+| --- | --- | --- | --- |
+| `opus` (default) | 11/11 | 24/24 | ≈ 0.04 $ |
+| `sonnet` | 11/11 | 6/6 | ≈ 0.03 $ |
+| `haiku` | 18/22 | 12/12 | ≈ 0.002 $ |
+
+Haiku sees most defects but underrates some. It is a cheap choice while
+iterating (`--model haiku`); keep the default for the run that goes in the
+PR.
 
 ## Findings format
 

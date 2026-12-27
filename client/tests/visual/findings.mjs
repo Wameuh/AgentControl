@@ -25,12 +25,13 @@ const grow = (b, d) => ({ x: b.x - d, y: b.y - d, w: b.w + 2 * d, h: b.h + 2 * d
  *  une zone qui défile, ce qu'une image ne dit pas. */
 export function anchor(box, text, dom) {
   const cited = words(text);
-  const near = dom.filter((e) => !e.covered && overlap(grow(box, 24), e) > 0);
+  const near = dom.filter((e) => overlap(grow(box, 24), e) > 0);
   let best = null, score = 0;
   for (const e of near) {
     const w = new Set(words(e.text));
     const hit = cited.length ? cited.filter((c) => w.has(c)).length / cited.length : 0;
-    const s = iou(box, e) + hit * 0.8 + (e.ctl ? 0.05 : 0);
+    // Un élément recouvert (derrière un dialogue) ne l'emporte qu'à défaut.
+    const s = iou(box, e) + hit * 0.8 + (e.ctl ? 0.05 : 0) - (e.covered ? 0.3 : 0);
     if (s > score) { best = e; score = s; }
   }
   const pool = near.flatMap((e) => words(e.text));

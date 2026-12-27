@@ -107,6 +107,11 @@ await test("attribution : introduit seulement si absent avant ET pixels modifié
   assert.equal(one({ before: null, tiles: [] }, {}).origin, "introduit"); // écran nouveau
   assert.deepEqual([one({}, {}, false).origin, one({}, {}, false).blocking], ["audit", false]);
 });
+await test("chevauchement : citer le texte masqué est légitime", () => {
+  const dom = [{ ...DOM[0], covered: true }, el({ sel: "#dock", text: "Refuser", x: 90, y: 90, w: 400, h: 60 })];
+  const f = one({ dom }, { categorie: "chevauchement" });
+  assert.deepEqual([f.grounded, f.blocking], [true, true]);
+});
 await test("élément disparu : ancré sur le DOM d'avant", () => {
   const gone = { dom: [DOM[1]], domBefore: DOM };
   const f = one(gone, { categorie: "regression" });
