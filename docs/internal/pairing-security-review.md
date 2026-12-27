@@ -1,6 +1,7 @@
 # Audit sécurité — protocole d'appairage QR par forced-command SSH
 
-Revue de `pairing-exploration.md` (protocole **B** recommandé, replis A/H/G).
+Revue de [`pairing-exploration.md`](pairing-exploration.md) (protocole
+**B** recommandé, replis A/H/G).
 Document de travail daté **2026-10-31** (record interne,
 `docs/internal/`), à côté de l'original.
 

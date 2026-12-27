@@ -1,7 +1,7 @@
 # STT vocal on-device (Android) — exploration
 
-Document d'exploration daté (record interne, `docs/internal/`) —
-backlog #127. Objectif :
+Document d'exploration daté **2026-11-01** (record interne,
+`docs/internal/`) — backlog #127. Objectif :
 commander les agents à la voix depuis le client Android — **dictée live
 (partials en continu) ou push-to-talk → texte injecté dans le composer**
 (pas de wake word en v1, cf. §8). MAJ 2026-11-01 : live streaming
