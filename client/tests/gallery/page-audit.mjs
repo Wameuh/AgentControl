@@ -192,12 +192,16 @@ export function domMap() {
     const r = e.getBoundingClientRect();
     let x0 = Math.max(0, r.left), y0 = Math.max(0, r.top);
     let x1 = Math.min(innerWidth, r.right), y1 = Math.min(innerHeight, r.bottom);
-    let opacity = 1;
+    let opacity = 1, scrolled = false;
     for (let a = e; a && a !== document.documentElement; a = a.parentElement) {
       const cs = getComputedStyle(a);
       opacity *= +cs.opacity;
       if (a === e || (cs.overflowX === "visible" && cs.overflowY === "visible")) continue;
       const b = a.getBoundingClientRect();
+      // Coupé par un ancêtre qui défile sur cet axe : le geste le révèle.
+      const scrolls = (o) => o === "auto" || o === "scroll";
+      scrolled ||= (scrolls(cs.overflowX) && (r.left < b.left - 1 || r.right > b.right + 1)) ||
+        (scrolls(cs.overflowY) && (r.top < b.top - 1 || r.bottom > b.bottom + 1));
       x0 = Math.max(x0, b.left); x1 = Math.min(x1, b.right);
       y0 = Math.max(y0, b.top); y1 = Math.min(y1, b.bottom);
     }
@@ -210,7 +214,7 @@ export function domMap() {
     out.push({
       sel: path(e), ctl,
       text: (own || e.value || e.placeholder || e.getAttribute("aria-label") || e.title || "").slice(0, 160),
-      own: !!own, covered,
+      own: !!own, covered, scrolled,
       x: Math.round(x0), y: Math.round(y0), w: Math.round(x1 - x0), h: Math.round(y1 - y0),
       color: cs.color, opacity: Math.round(opacity * 100) / 100,
       px: parseFloat(cs.fontSize), bold: +cs.fontWeight >= 600,

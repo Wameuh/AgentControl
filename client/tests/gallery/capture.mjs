@@ -12,7 +12,7 @@ import {
 } from "./contexts.mjs";
 import { SCREENS, sleep } from "./screens.mjs";
 import { measure, lintOverflow, sanity, domMap } from "./page-audit.mjs";
-import { freezePage, stableShot, steadyState } from "./freeze.mjs";
+import { freezePage, quiet, stableShot, steadyState } from "./freeze.mjs";
 
 /** Binaire Chromium : CHROME / CHROME_BIN / CHROMIUM, sinon le
  *  chrome-headless-shell du cache puppeteer, sinon /usr/bin/chromium. */
@@ -68,10 +68,11 @@ function expectVisible(sel, text) {
   });
 }
 
-/** Helpers de mise en scène passés à `run(c)`. Stricts : un clic sans
+/** Helpers de mise en scène passés à `run(c)`. `pause(ms)` : attente entre
+ *  deux gestes (fixe, ou calme du DOM en captures figées). Stricts : un clic sans
  *  effet ne doit plus passer pour un ✓ — l'élément absent ou l'écran
  *  attendu manquant = échec de la capture (retentée une fois, puis ✗). */
-function stage(p, scen) {
+function stage(p, scen, pause) {
   return {
     p, s: SCEN[scen],
     hclick: async (id) => {
@@ -82,9 +83,9 @@ function stage(p, scen) {
         return true;
       }, id);
       if (!found) throw new Error(`hclick: #${id} absent du DOM`);
-      await sleep(500);
+      await pause(500);
     },
-    tap: async (sel) => { await p.waitForSelector(sel, { visible: true, timeout: 6000 }); await p.tap(sel); await sleep(450); },
+    tap: async (sel) => { await p.waitForSelector(sel, { visible: true, timeout: 6000 }); await p.tap(sel); await pause(450); },
     clickText: async (sel, re) => {
       const found = await p.evaluate((s, r) => {
         const el = [...document.querySelectorAll(s)].find((e) => new RegExp(r, "i").test(e.textContent));
@@ -93,11 +94,11 @@ function stage(p, scen) {
         return true;
       }, sel, re);
       if (!found) throw new Error(`clickText: «${re}» introuvable dans ${sel}`);
-      await sleep(400);
+      await pause(400);
     },
     waitSel: async (sel, ms = 6000) => {
       await p.waitForSelector(sel, { visible: true, timeout: ms });
-      await sleep(350);
+      await pause(350);
     },
     // Appui long tactile (msg-actions Android) : touchStart → attente
     // → touchEnd via CDP — le tap() de puppeteer est trop court pour
@@ -113,14 +114,14 @@ function stage(p, scen) {
       await sleep(ms);
       await cdp.send("Input.dispatchTouchEvent",
         { type: "touchEnd", touchPoints: [] });
-      await sleep(450);
+      await pause(450);
     },
     key: async (combo) => {
       const [mod, k] = combo.split("+");
       if (mod) await p.keyboard.down(mod === "ctrl" ? "Control" : mod);
       await p.keyboard.press(k);
       if (mod) await p.keyboard.up(mod === "ctrl" ? "Control" : mod);
-      await sleep(400);
+      await pause(400);
     },
     open: async (sid) => {
       const found = await p.evaluate((id) => {
@@ -130,7 +131,7 @@ function stage(p, scen) {
         return true;
       }, sid);
       if (!found) throw new Error(`open: session ${sid} absente de la sidebar`);
-      await sleep(1200);
+      await pause(1200);
       // L'ouverture pose .active sur la ligne cliquée (setActiveRow,
       // chat-view.openInner) — son absence = la session ne s'est pas
       // ouverte, pas un état à capturer.
@@ -146,7 +147,7 @@ function stage(p, scen) {
         return true;
       }, where);
       if (!has) throw new Error("scroll: #events absent (aucune session ouverte ?)");
-      await sleep(400);
+      await pause(400);
     },
     // Clic droit contextuel : le vrai mouse.right, puis vérification
     // que le menu attendu est bien apparu — sinon repli sur un
@@ -173,7 +174,7 @@ function stage(p, scen) {
         if (!(await opened(1500)))
           throw new Error(`ctx: menu ${menu} ne s'est pas ouvert (${sel})`);
       }
-      await sleep(350);
+      await pause(350);
     },
   };
 }
@@ -300,9 +301,12 @@ export async function startCapture({ dist, lang = "fr", freeze = false, image = 
         await p.waitForSelector(bootSel, { visible: true, timeout: 15000 });
       });
       if (freeze) await steadyState(p);
-      await sleep(sc.settle ?? 700);
-      await sc.run(stage(p, scen));
-      await sleep(sc.settle2 ?? 450);
+      const pause = freeze ? (ms) => quiet(p, ms) : sleep;
+      // Un `settle` déclaré par l'écran est une durée voulue (sonde réseau,
+      // dialogue différé) : jamais raccourcie.
+      await (sc.settle ? sleep(sc.settle) : pause(700));
+      await sc.run(stage(p, scen, pause));
+      await (sc.settle2 ? sleep(sc.settle2) : pause(450));
       // Preuve d'état : sans elle, un mock désaligné du client rend un
       // autre écran que celui du titre et la cellule reste verte (vécu
       // #619 : fil démo dans toutes les sessions du scénario réaliste).

@@ -39,3 +39,5 @@ graphify-out/
 
 # Captures de la galerie UI (npm run gallery — sortie locale)
 ui-gallery/
+# Rapport du contrôle visuel (npm run visual-check — sortie locale)
+/visual-check/

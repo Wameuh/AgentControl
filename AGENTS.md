@@ -29,6 +29,13 @@
 - Touched `client/`? `cd client && npm run build` (tsc + vite);
   `client/src-tauri/` → also `cd client && npm run check`.
 - Full app bundle: `cd client && npm install && npx tauri build`.
+- Touched the UI (`client/src`, `client/index.html`)? `cd client &&
+  npm run visual-check` before opening the PR: it captures the key
+  screens before/after your change and has a vision model review what
+  changed. Exit 0 = pass; 1 = fix what `visual-check/report.md` lists
+  and re-run; 2 = incomplete coverage, never a pass — fix the cause or
+  state the gap in the PR. Options, findings format, cost:
+  [docs/visual-check.md](docs/visual-check.md).
 - UI screenshot gallery (manual review tool, no CI): `cd client &&
   npm run gallery` — matrix scenario × agent × viewport × theme,
   per-cell failure tolerant, navigable index in `ui-gallery/`
@@ -43,6 +50,8 @@
 - A user-visible `feat`/`fix`/`perf` PR adds one line to
   `client/tools/release_notes_en.txt`: `<PR number>: <english note>`
   (`<PR>: [skip] <reason>` for internal changes).
+- A UI PR carries its `visual-check/report.md` in the body (verdict,
+  findings, what changed on each screen).
 - CI builds all artifacts on PRs; the required checks are the
   `daemon-linux` ×2, `client` ×2, `client-android`, `client-macos`
   build jobs plus `rust` (test.yml) — `js`/`audit` stay advisory.

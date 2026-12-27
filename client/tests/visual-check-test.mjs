@@ -1,0 +1,225 @@
+// Tests du contrôle visuel sans navigateur ni modèle : diff par tuiles,
+// contraste, ancrage DOM, attribution introduit/préexistant, dédoublonnage,
+// verdict, et protocole du juge contre une fausse commande `claude`.
+//   node tests/visual-check-test.mjs
+import assert from "node:assert/strict";
+import { chmodSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { PNG } from "pngjs";
+import { cropPng, diffShots, pickCells, readPng } from "./visual/diff.mjs";
+import { contrast, contrastFaults, domFindings, parseColor } from "./visual/dom-checks.mjs";
+import { anchor, EXIT, finalize, mergeFindings, verdict, visionFindings } from "./visual/findings.mjs";
+import { judge } from "./visual/judge.mjs";
+import { html, markdown } from "./visual/report.mjs";
+
+let n = 0;
+const test = async (name, fn) => { await fn(); n++; console.log(`✓ ${name}`); };
+
+/** Image unie avec des rectangles peints par-dessus. */
+function image(w, h, bg, rects = []) {
+  const p = new PNG({ width: w, height: h });
+  const paint = (x0, y0, x1, y1, c) => {
+    for (let y = y0; y < y1; y++) for (let x = x0; x < x1; x++) p.data.set([...c, 255], (y * w + x) * 4);
+  };
+  paint(0, 0, w, h, bg);
+  for (const [x, y, rw, rh, c] of rects) paint(x, y, x + rw, y + rh, c);
+  return PNG.sync.write(p);
+}
+const el = (o) => ({ sel: "#x", ctl: false, own: true, covered: false, off: false, text: "Texte",
+  x: 0, y: 0, w: 40, h: 20, color: "rgb(0, 0, 0)", opacity: 1, px: 14, bold: false, ...o });
+
+// ---------- diff ----------
+const GREY = [40, 40, 40], RED = [200, 40, 40];
+await test("diff : images identiques → null", () => {
+  assert.equal(diffShots(image(64, 64, GREY), image(64, 64, GREY)), null);
+});
+await test("diff : bruit d'anticrénelage ignoré, vrai changement localisé", () => {
+  const a = image(320, 160, GREY);
+  assert.equal(diffShots(a, image(320, 160, GREY, [[10, 10, 30, 1, [52, 52, 52]]])), null);
+  const d = diffShots(a, image(320, 160, GREY, [[100, 50, 40, 20, RED]]));
+  assert.deepEqual(d.regions, [{ x: 96, y: 48, w: 48, h: 32 }]);
+});
+await test("diff : glissement léger mais étendu détecté", () => {
+  assert.ok(diffShots(image(64, 64, GREY), image(64, 64, [46, 46, 46])));
+});
+await test("diff : dimensions différentes → tout est modifié", () => {
+  assert.equal(diffShots(image(64, 64, GREY), image(64, 80, GREY)).ratio, 1);
+});
+await test("sélection : un changement identique sur deux écrans n'est jugé qu'une fois", () => {
+  const before = image(320, 160, GREY), bar = [0, 0, 32, 160, RED];
+  const both = diffShots(before, image(320, 160, GREY, [bar, [200, 40, 32, 32, RED]]), "desktop");
+  const bare = diffShots(before, image(320, 160, GREY, [bar]), "desktop");
+  const other = diffShots(before, image(320, 160, GREY, [bar]), "narrow");
+  const { picked, coveredBy } = pickCells([{ key: "bare", diff: bare }, { key: "both", diff: both }, { key: "other", diff: other }]);
+  assert.deepEqual([...picked].sort(), ["both", "other"]); // autre vue = autre rendu
+  assert.equal(coveredBy.get("bare"), "both");
+});
+await test("recadrage borné à l'image", () => {
+  const c = readPng(cropPng(image(100, 100, GREY), { x: 90, y: 90, w: 30, h: 30 }, 5));
+  assert.deepEqual([c.width, c.height], [15, 15]);
+});
+
+// ---------- contrôles DOM ----------
+await test("contraste : formats de couleur et ratio WCAG", () => {
+  assert.deepEqual(parseColor("rgba(255, 0, 10, 0.5)"), [255, 0, 10, 0.5]);
+  assert.deepEqual(parseColor("color(srgb 1 0 0.5 / 0.25)"), [255, 0, 127.5, 0.25]);
+  assert.equal(Math.round(contrast([0, 0, 0], [255, 255, 255])), 21);
+});
+await test("contraste : texte pâle signalé, désactivé et recouvert exemptés", () => {
+  const shot = image(200, 100, [240, 236, 226]);
+  const pale = { color: "rgb(255, 254, 248)" };
+  const faults = contrastFaults([el({ ...pale, text: "Autoriser" }), el({ ...pale, off: true }),
+    el({ ...pale, covered: true }), el({ ...pale, text: "›" }), el({ text: "Net" })], shot, 1);
+  assert.deepEqual(faults.map((f) => f.text), ["Autoriser"]);
+  assert.ok(faults[0].ratio < 1.3);
+});
+await test("contraste : l'opacité du texte compte", () => {
+  const shot = image(200, 100, [255, 255, 255]);
+  assert.equal(contrastFaults([el({ opacity: 0.3 })], shot, 1).length, 1);
+});
+await test("débordement du lint → finding avec boîte", () => {
+  const [f] = domFindings({ rec: { lint: [{ kind: "spill-x", sel: "div#bar", text: "abc", detail: "90>40", box: { x: 1, y: 2, w: 3, h: 4 } }] },
+    dom: [], shot: image(8, 8, GREY) }, 1);
+  assert.deepEqual([f.category, f.severity, f.box.x], ["debordement", "majeur", 1]);
+});
+
+// ---------- findings ----------
+const DOM = [el({ sel: "#perm > button.primary", ctl: true, text: "Autoriser une fois", x: 100, y: 100, w: 140, h: 35 }),
+  el({ sel: "#perm > button.ref", ctl: true, text: "Refuser", x: 20, y: 100, w: 70, h: 35 })];
+await test("ancrage : bon élément, texte inventé repéré", () => {
+  assert.deepEqual(anchor({ x: 101, y: 101, w: 138, h: 33 }, "Autoriser une fo", DOM),
+    { selector: "#perm > button.primary", scrolled: false, grounded: true });
+  assert.equal(anchor({ x: 101, y: 101, w: 138, h: 33 }, "Au…", DOM).grounded, true);
+  assert.equal(anchor({ x: 101, y: 101, w: 138, h: 33 }, "Supprimer définitivement", DOM).grounded, false);
+});
+const ctx = (o) => ({ key: "real/claude/desktop-light/permission", dpr: 1, dom: DOM, before: Buffer.alloc(1),
+  tiles: [{ x: 96, y: 96 }], ...o });
+const out = (o) => ({ findings: [{ contexte: "A", aussi: [], categorie: "contraste", gravite: "bloquant", titre: "T", constat: "C",
+  texte: "Autoriser une fois", boite: { x: 100, y: 100, w: 140, h: 35 }, avant: "absent", confiance: 0.9, ...o }] });
+const one = (c, o, compare = true) => finalize(visionFindings({ contexts: [ctx(c)] }, out(o), { compare }))[0];
+await test("attribution : introduit seulement si absent avant ET pixels modifiés", () => {
+  assert.deepEqual([one({}, {}).origin, one({}, {}).blocking], ["introduit", true]);
+  assert.equal(one({}, { avant: "moindre" }).origin, "introduit");
+  assert.equal(one({}, { avant: "identique" }).blocking, false);
+  assert.equal(one({ tiles: [{ x: 800, y: 800 }] }, {}).origin, "preexistant");
+  assert.equal(one({ before: null, tiles: [] }, {}).origin, "introduit"); // écran nouveau
+  assert.deepEqual([one({}, {}, false).origin, one({}, {}, false).blocking], ["audit", false]);
+});
+await test("coupure par une zone défilante : ramenée à mineur", () => {
+  const dom = DOM.map((e) => ({ ...e, scrolled: true }));
+  const cut = one({ dom }, { categorie: "troncature", gravite: "majeur" });
+  assert.deepEqual([cut.severity, cut.blocking], ["mineur", false]);
+  assert.equal(one({ dom }, {}).severity, "bloquant"); // le contraste, lui, ne se défile pas
+});
+await test("jamais bloquant : peu sûr, mineur ou texte introuvable", () => {
+  assert.equal(one({}, { confiance: 0.4 }).blocking, false);
+  assert.equal(one({}, { gravite: "mineur" }).blocking, false);
+  assert.equal(one({}, { texte: "Libellé imaginaire" }).blocking, false);
+});
+await test("boîte ramenée en px CSS sur un écran à densité 2", () => {
+  const dom = DOM.map((e) => ({ ...e }));
+  const f = one({ dpr: 2, dom, tiles: [{ x: 208, y: 208 }] }, { boite: { x: 200, y: 200, w: 280, h: 70 } });
+  assert.deepEqual([f.box, f.selector], [{ x: 100, y: 100, w: 140, h: 35 }, "#perm > button.primary"]);
+});
+await test("fusion : vision + DOM sur une capture, même défaut entre écrans", () => {
+  const v = visionFindings({ contexts: [ctx({})] }, out({}), { compare: true })[0];
+  const d = { ...v, source: "dom", severity: "majeur", selector: "#perm > button.primary > span", confidence: 1 };
+  const elsewhere = { ...v, capture: "real/claude/desktop-dark/permission", severity: "mineur" };
+  const m = mergeFindings([elsewhere, d, v]);
+  assert.equal(m.length, 1);
+  assert.deepEqual([m[0].severity, m[0].source, m[0].also], ["bloquant", "vision+dom", ["real/claude/desktop-dark/permission"]]);
+});
+await test("identité stable et unique", () => {
+  const v = visionFindings({ contexts: [ctx({})] }, out({}), { compare: true })[0];
+  const ids = finalize([v, { ...v }]).map((f) => f.id);
+  assert.equal(new Set(ids).size, 2);
+  assert.ok(ids.includes(finalize([v])[0].id));
+});
+await test("verdict : un trou de couverture n'est jamais un feu vert", () => {
+  const gap = [{ capture: "x", reason: "y" }];
+  assert.equal(EXIT[verdict([], [])], 0);
+  assert.equal(EXIT[verdict([{ blocking: false }], [])], 0);
+  assert.equal(EXIT[verdict([{ blocking: true }], gap)], 1);
+  assert.equal(EXIT[verdict([], gap)], 2);
+});
+
+// ---------- juge (fausse commande claude) ----------
+const dir = mkdtempSync(join(tmpdir(), "vc-test-"));
+const PATH = process.env.PATH;
+/** Installe un `claude` factice : journalise ses entrées, rend `body`. */
+function fakeClaude(body) {
+  writeFileSync(join(dir, "claude"), `#!/usr/bin/env node
+const fs = require("fs");
+fs.appendFileSync(${JSON.stringify(join(dir, "log"))}, JSON.stringify({ argv: process.argv.slice(2),
+  nested: "CLAUDECODE" in process.env, input: JSON.parse(fs.readFileSync(0, "utf8")) }) + "\\n");
+${body}`);
+  chmodSync(join(dir, "claude"), 0o755);
+  rmSync(join(dir, "log"), { force: true });
+}
+const calls = () => { try { return readFileSync(join(dir, "log"), "utf8").trim().split("\n").map((l) => JSON.parse(l)); } catch { return []; } };
+const reply = (o) => `console.log(JSON.stringify(${JSON.stringify({ type: "result", total_cost_usd: 0.01, ...o })}));`;
+const G = (key) => ({ key, id: "permission", title: "Demande", contexts: [{ label: "Desktop", before: Buffer.from("a"), after: Buffer.from(key), regions: [{ x: 1, y: 2, w: 3, h: 4 }] }] });
+const VERDICT = { changement: "Rien.", findings: [] };
+try {
+  process.env.PATH = `${dir}:${PATH}`;
+  process.env.CLAUDECODE = "1";
+  await test("juge : avant/après étiquetés, intention, session parente non héritée", async () => {
+    fakeClaude(reply({ structured_output: VERDICT, modelUsage: { "claude-opus-x": {} } }));
+    const r = await judge([G("a")], { intent: "- fix: bouton" });
+    assert.deepEqual([r.verdicts.get("a"), r.failed.size, r.model], [VERDICT, 0, "claude-opus-x"]);
+    const [c] = calls();
+    const said = c.input.message.content.filter((p) => p.type === "text").map((p) => p.text).join("\n");
+    assert.match(said, /fix: bouton/); assert.match(said, /A, AVANT[\s\S]*A, APRÈS/); assert.match(said, /x=1 y=2 l=3 h=4/);
+    assert.equal(c.input.message.content.filter((p) => p.type === "image").length, 2);
+    assert.equal(c.nested, false);
+    assert.equal(c.argv[c.argv.indexOf("--tools") + 1], "");
+  });
+  await test("juge : verdict relu du cache sur mêmes images, redemandé sinon", async () => {
+    fakeClaude(reply({ structured_output: VERDICT }));
+    const cacheDir = join(dir, "cache");
+    await judge([G("a")], { cacheDir });
+    const r = await judge([G("a"), G("b")], { cacheDir });
+    assert.deepEqual([r.cached, r.calls, calls().length], [1, 1, 2]);
+  });
+  await test("juge : plafond d'appels → écrans restants signalés", async () => {
+    fakeClaude(reply({ structured_output: VERDICT }));
+    const r = await judge([G("a"), G("b"), G("c")], { maxCalls: 2 });
+    assert.equal(calls().length, 2);
+    assert.match(r.failed.get("c"), /plafond/);
+  });
+  await test("juge : réponse invalide retentée une fois puis en échec", async () => {
+    fakeClaude(reply({ is_error: true, result: "schema mismatch" }));
+    const r = await judge([G("a")]);
+    assert.equal(calls().length, 2);
+    assert.match(r.failed.get("a"), /schema mismatch/);
+  });
+  await test("juge : quota épuisé → arrêt immédiat, tout est non jugé", async () => {
+    fakeClaude(reply({ is_error: true, result: "Claude usage limit reached" }));
+    const r = await judge([G("a"), G("b"), G("c")], { parallel: 1 });
+    assert.equal(calls().length, 1);
+    assert.equal(r.failed.size, 3);
+  });
+  await test("juge : claude absent du PATH → indisponible, pas de faux vert", async () => {
+    process.env.PATH = join(dir, "vide");
+    const r = await judge([G("a")]);
+    assert.match(r.failed.get("a"), /introuvable/);
+  });
+} finally {
+  process.env.PATH = PATH;
+  rmSync(dir, { recursive: true, force: true });
+}
+
+// ---------- rapport ----------
+await test("rapport : md et html, texte de page échappé", () => {
+  const f = { ...one({}, { titre: "<b>T</b>" }), file: "a.png", crop: "crops/x.png", crop_before: null };
+  const r = { verdict: "echec", base: "a".repeat(40), head: "b".repeat(40), dirty: true, generated_at: "2026", gaps: [{ capture: "k", reason: "plafond" }],
+    stats: { captured: 3, changed: 1, added: 0, judged: 1, covered: 0 }, judge: { model: "m", calls: 1, cached: 0, cost_usd: 0.05 },
+    findings: [f], screens: [{ title: "Demande", contexts: ["desktop-light"], links: [{ label: "l", file: "a.png" }], change: "a | b" }] };
+  const md = markdown(r);
+  assert.match(md, /## À corriger[\s\S]*#perm > button\.primary/); assert.match(md, /## Non couvert[\s\S]*plafond/); assert.match(md, /a \\\| b/);
+  const h = html({ ...r, before: [], views: { [f.capture]: { w: 1440, h: 900 } } });
+  assert.ok(!h.includes("<b>T</b>") && h.includes("&lt;b&gt;T&lt;/b&gt;"));
+});
+
+console.log(`${n} tests ✓`);

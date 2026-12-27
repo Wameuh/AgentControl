@@ -35,6 +35,21 @@ const FREEZE_JS = `(() => {
   };
   if (document.documentElement) hide();
   else document.addEventListener("DOMContentLoaded", hide, { once: true });
+  // Sondages de fond (barre d'état 3 s…) : deux tours anticipés en plus de
+  // la cadence normale. Le monde est figé, un tour précoce rend le même
+  // état — sans attendre 3 s par capture. Les minuteries longues (watchdog
+  // 10 s) comptent leurs tours : intactes.
+  const every = window.setInterval.bind(window);
+  window.setInterval = (fn, ms, ...a) => {
+    const id = every(fn, ms, ...a);
+    if (typeof fn === "function" && ms >= 2000 && ms <= 5000)
+      for (const t of [400, 900]) setTimeout(() => fn(...a), t);
+    return id;
+  };
+  // Dernière mutation du DOM — lue par quiet().
+  window.__vcMut = 0;
+  new MutationObserver(() => { window.__vcMut = performance.now(); })
+    .observe(document, { subtree: true, childList: true, attributes: true, characterData: true });
 })();`;
 
 /** À appeler sur la page neuve, avant tout autre script injecté. */
@@ -48,9 +63,19 @@ export async function freezePage(page, lang) {
   await page.evaluateOnNewDocument(FREEZE_JS);
 }
 
+/** Attend que la page se taise : 250 ms sans mutation du DOM, comptés au
+ *  plus tôt depuis l'appel. Remplace les pauses fixes du harnais, dont la
+ *  durée devient un plafond. */
+export async function quiet(page, max) {
+  await page.waitForFunction((t0) => {
+    t0.at ??= performance.now();
+    return performance.now() - Math.max(t0.at, window.__vcMut) > 250;
+  }, { timeout: max, polling: 40 }, await page.evaluateHandle(() => ({}))).catch(() => {});
+}
+
 /** Attend le régime établi du client. Barre d'état hôte, bouton des
- *  capacités et compteurs ne se remplissent qu'au premier tick de sondage
- *  (~3 s après le boot) : sans attente, une capture sur deux les montre.
+ *  capacités et compteurs ne se remplissent qu'au premier tour de sondage
+ *  abouti : sans attente, une capture sur deux les montre.
  *  Borné : un écran sans démon (premier lancement) n'a jamais ces stats. */
 export async function steadyState(page) {
   await page.waitForFunction(
