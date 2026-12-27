@@ -1002,6 +1002,24 @@
       if (ev && h != null) (GAL.listeners[ev] ??= []).push(h);
       return inv(cmd, args, opts);
     }
+    // Fenêtre initiale par replay subscribe (#619) : le client ne lit
+    // plus le RPC `events` à l'ouverture. Sans cette surcharge, le mock
+    // partagé rejoue SON fil démo dans toutes les sessions du scénario
+    // (permissions, erreurs, plan… remplacés en silence).
+    if (cmd === "subscribe") {
+      const after = Number(args?.afterSeq ?? args?.after_seq ?? 0);
+      const all = EVENTS(args?.session);
+      const evs = all.filter((e) => e.seq > after);
+      const id = window.__acListeners?.["session-event"];
+      if (id != null)
+        for (const event of evs)
+          ti.runCallback(id, { event: "session-event",
+            payload: { session: args.session, event } });
+      return Promise.resolve({
+        replay_capable: true, replay_events: evs.length, replay_bytes: 0,
+        skipped: 0, last_seq: all.length, replay_after: after,
+      });
+    }
     if (cmd === "saved_connections")
       return inv(cmd, args, opts).then((l) => GAL.noConns ? [] : l);
     if (cmd === "pair_poll") return Promise.resolve(GAL.pairPoll);
