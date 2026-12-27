@@ -221,6 +221,10 @@ export async function startCapture({ dist, lang = "fr", freeze = false, image = 
     const errors = [];
     const rec = { scen, view, theme, agent: agent ?? null, id: sc.id, title: sc.title, ok: true, err: "", errors: [], m: null };
     const fail = (err) => { rec.ok = false; rec.err ||= err; };
+    // Preuve d'état : sans elle, un mock désaligné du client rend un autre
+    // écran que celui du titre et la cellule reste verte (vécu #619 : fil
+    // démo dans toutes les sessions du scénario réaliste).
+    const want = sc.expect?.[scen];
     // Contexte de navigation dédié par capture : localStorage (thème,
     // langue, groupes, sessions ouvertes…) est isolé par origine —
     // sans lui, jusqu'à JOBS pages partagent le storage du browser et
@@ -310,10 +314,6 @@ export async function startCapture({ dist, lang = "fr", freeze = false, image = 
       await (sc.settle ? sleep(sc.settle) : pause(700));
       await sc.run(stage(p, scen, pause, freeze));
       await (sc.settle2 ? sleep(sc.settle2) : pause(450));
-      // Preuve d'état : sans elle, un mock désaligné du client rend un
-      // autre écran que celui du titre et la cellule reste verte (vécu
-      // #619 : fil démo dans toutes les sessions du scénario réaliste).
-      const want = sc.expect?.[scen];
       if (want) await p.waitForFunction(expectVisible, { timeout: 4000 }, ...want)
         .catch(() => { throw new Error(`état attendu absent : ${want.join(" ~ ")}`); });
     } catch (e) {
@@ -353,6 +353,10 @@ export async function startCapture({ dist, lang = "fr", freeze = false, image = 
           shot = r.shot;
           rec.stable = r.stable;
         } else shot = await p.screenshot(image);
+        // Un état éphémère (infobulle tactile, 4 s) a pu se refermer entre
+        // la preuve et la photo : elle doit valoir pour l'image rendue.
+        if (rec.ok && want && !(await p.evaluate(expectVisible, ...want)))
+          fail(`état attendu perdu avant la photo : ${want.join(" ~ ")}`);
         if (dom) map = await p.evaluate(domMap);
       } catch (e) { fail(e.message); }
       // Garde-fou « page blanche » : une vraie écran rend des dizaines

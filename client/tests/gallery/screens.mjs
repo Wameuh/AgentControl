@@ -173,7 +173,7 @@ export const SCREENS = [
     await c.clickText("#dlg-session .ss-act", "fichier|files|datei|archiv"); await sleep(700); } },
   { id: "m-parametres", key: true, title: "Paramètres", views: A, run: async (c) => {
     await c.tap("#tb-more"); await c.clickText("#omenu .om-item", "param|settings|einstell|ajustes|régl"); } },
-  { id: "m-stats", title: "Stats d'usage", views: A, run: async (c) => {
+  { id: "m-stats", expect: { real: [".stats-tip"], demo: [".stats-tip"] }, title: "Stats d'usage", views: A, run: async (c) => {
     await c.tap("#tb-more"); await c.clickText("#omenu .om-item", "stats|usage|nutzung|estad"); await sleep(700);
     // Tap tactile sur le graphe → tooltip épinglé (sticky).
     await c.tap("#stats-chart");
