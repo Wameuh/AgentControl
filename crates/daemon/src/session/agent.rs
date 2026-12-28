@@ -80,6 +80,14 @@ const HANDSHAKE_SESSION_TIMEOUT: std::time::Duration = std::time::Duration::from
 const HANDSHAKE_SESSION_IDLE: std::time::Duration = std::time::Duration::from_secs(300);
 const HANDSHAKE_SESSION_MAX: std::time::Duration = std::time::Duration::from_secs(1800);
 
+/// Bornes du session/load — fenêtre idle glissante + plafond absolu,
+/// résolues depuis `[session_load]` (SpawnHints) ou les défauts.
+#[derive(Clone, Copy)]
+struct LoadBounds {
+    idle: std::time::Duration,
+    max: std::time::Duration,
+}
+
 impl Session {
     // -----------------------------------------------------------------------
     // Spawn / ACP
@@ -642,8 +650,10 @@ impl Session {
                 skip_replay,
                 mcp_servers,
                 hints.acp_meta.as_ref(),
-                hints.load_idle.unwrap_or(HANDSHAKE_SESSION_IDLE),
-                hints.load_max.unwrap_or(HANDSHAKE_SESSION_MAX),
+                LoadBounds {
+                    idle: hints.load_idle.unwrap_or(HANDSHAKE_SESSION_IDLE),
+                    max: hints.load_max.unwrap_or(HANDSHAKE_SESSION_MAX),
+                },
             )
             .await;
         let (resp, supports_load, fell_back) = match hs {
@@ -1273,8 +1283,7 @@ impl Session {
         skip_replay: bool,
         mcp_servers: Value,
         acp_meta: Option<&Value>,
-        load_idle: std::time::Duration,
-        load_max: std::time::Duration,
+        load: LoadBounds,
     ) -> Result<(Value, bool, bool)> {
         let t_all = std::time::Instant::now();
         info!("[{}] handshake: initialize…", meta.id);
@@ -1322,8 +1331,8 @@ impl Session {
                 .acp_request_active(
                     "session/load",
                     acp::session_load_params(&native, &meta.cwd, mcp_servers.clone(), acp_meta),
-                    load_idle,
-                    load_max,
+                    load.idle,
+                    load.max,
                 )
                 .await;
             self.end_load_replay();
@@ -1695,9 +1704,8 @@ impl Session {
             // (casser ici sur l'active_at périmé sauterait le relevé).
             // Sans activité nouvelle, la tranche suivante tombe à 0 et
             // la boucle sort par `slice.is_zero()`.
-            match tokio::time::timeout(slice, &mut rx).await {
-                Ok(r) => break Ok(r),
-                Err(_) => {}
+            if let Ok(r) = tokio::time::timeout(slice, &mut rx).await {
+                break Ok(r);
             }
         };
         let res = match res {
