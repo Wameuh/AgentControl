@@ -114,7 +114,9 @@ def _has(w: Wire, req: str) -> bool:
     try:
         w.call(req, limit=1, offset=0)
         return True
-    except RpcError:
+    except RpcError as e:
+        if "unknown variant" not in str(e):
+            raise
         return False
 
 

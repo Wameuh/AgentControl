@@ -17,6 +17,7 @@ from pathlib import Path
 SID = os.environ["AGENTCONTROL_SESSION"]
 BASE = "next_release"
 DEFECT = "DEFAUT"   # présent au premier jet, retiré après la première revue
+HOLD = Path(os.environ["AC_FAKE_FORGE"]) / "hold-reviews"
 
 
 def sh(*argv: str, cwd: str | None = None) -> str:
@@ -115,17 +116,30 @@ def mcp_call(tool: str, args: dict) -> str:
 
 
 def review(prompt: str) -> str:
+    agent = os.getppid()
+    while HOLD.exists():    # le scénario arrête le démon pendant ce temps
+        time.sleep(0.1)
+    if os.getppid() != agent:
+        return ""           # un agent mort avec son démon ne rend rien
     pr = re.search(r"REVIEWER of PR #(\d+)", prompt)[1]
     want = re.search(r"exact head ([0-9a-f]{40})", prompt)[1]
     here = sh("git", "rev-parse", "HEAD")
     diff = sh("git", "diff", f"origin/{BASE}...HEAD")
-    # Une vraie relecture dure ; instantané, le verdict arriverait avant que
-    # l'orchestrateur ait associé cette session à la revue, et serait refusé.
-    time.sleep(3)
     ok = here == want and f"+{DEFECT}" not in diff
-    verdict = "APPROVED" if ok else "CHANGES_REQUESTED"
-    return mcp_call("agentcontrol_report_verdict",
-                    {"verdict": verdict, "body": f"tête relue {here}, attendue {want}, PR {pr}"})
+    return report("APPROVED" if ok else "CHANGES_REQUESTED",
+                  f"tête relue {here}, attendue {want}, PR {pr}")
+
+
+def report(verdict: str, body: str) -> str:
+    """Rend le verdict. Une relecture factice est instantanée : elle peut
+    finir avant que l'orchestrateur ait noté quelle session relit, et le
+    démon refuse alors le verdict en le disant."""
+    for _ in range(60):
+        out = mcp_call("agentcontrol_report_verdict", {"verdict": verdict, "body": body})
+        if "no review in progress" not in out:
+            return out
+        time.sleep(0.5)
+    raise RuntimeError(f"verdict toujours refusé : {out}")
 
 
 def main() -> None:

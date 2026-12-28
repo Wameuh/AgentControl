@@ -8,6 +8,7 @@ vrais ; seuls la forge (fake_gh.py) et le jugement des agents
 """
 from __future__ import annotations
 
+import fcntl
 import json
 import shutil
 import signal
@@ -28,6 +29,7 @@ class Pipeline:
         self.box, self.d = box, d
         self.forge = box.root / "forge"
         self.ws = box.root / "toy"
+        self.hold = self.forge / "hold-reviews"    # tant qu'il existe, aucun verdict
         bare = self.forge / f"{REPO}.git"
         inst = d.install.dir
         py = f"exec {sys.executable} -I"
@@ -73,13 +75,24 @@ class Pipeline:
         return next(t for t in tasks if t["id"] == n)
 
     def state(self) -> dict:
-        return json.loads((self.forge / "state.json").read_text())
+        with (self.forge / "state.json").open() as f:
+            fcntl.flock(f, fcntl.LOCK_SH)    # fake_gh.py le réécrit sur place
+            return json.load(f)
 
     def pr_of(self, n: int) -> dict:
         return next((p for p in self.state()["prs"] if p["branch"] == f"feat/{n}"), {})
 
     def comments(self, pr: int) -> list[str]:
         return [c["body"] for c in self.state()["comments"] if c["pr"] == pr]
+
+    def reviewer(self, n: int) -> str:
+        """Session qui relit la PR de l'item sans avoir rendu son verdict,
+        sinon "". Lu sur disque, donc valable démon arrêté : c'est l'état que
+        trouvera le suivant."""
+        f = self.d.home / "orch/orchestrator-state.json"
+        reviews = json.loads(f.read_text()).get("pr_reviews", {}) if f.exists() else {}
+        e = reviews.get(f"{REPO}#{self.pr_of(n).get('number')}", {})
+        return e.get("sid", "") if e.get("state") == "running" else ""
 
     def sessions(self) -> list[str]:
         with self.d.wire() as w:
@@ -112,10 +125,15 @@ def run(ctx: Ctx) -> None:
         ctx.fact("pipeline complet, deux tours de revue", f"{dt:.0f} s")
         outcome(ctx, p, one, "pipeline")
 
-        # Une mise à jour du démon tombe forcément au milieu d'un pipeline.
+        # Une mise à jour du démon tombe forcément au milieu d'une revue. Le
+        # reviewer est retenu jusqu'à l'arrêt ; le démon suivant doit refaire
+        # la revue, qu'il relance de lui-même au bout de 2 min.
+        p.hold.touch()
         two = p.add("Second item, démon redémarré en route")
-        p.until("revue demandée", lambda: "/mr review" in p.comments(p.pr_of(two).get("number", 0)), 120)
+        p.until("revue en cours", lambda: p.reviewer(two), 120)
         d.stop(signal.SIGTERM)
+        ctx.check("pipeline : démon arrêté en pleine revue", p.reviewer(two))
+        p.hold.unlink()
         d.start()
         dt = p.until("item clos après redémarrage", lambda: p.item(two)["status"] == "done", 400)
         ctx.fact("pipeline avec redémarrage du démon pendant la revue", f"{dt:.0f} s")
