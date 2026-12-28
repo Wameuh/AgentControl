@@ -1,8 +1,10 @@
 """Binaires sous test, et d'où ils viennent.
 
 Le candidat est compilé depuis cet arbre. La version précédente est
-l'archive PUBLIÉE, celle qui tourne chez les utilisateurs. Elle est gardée en
-cache : rejouer le contrôle ne la retélécharge pas.
+l'archive PUBLIÉE, celle qui tourne chez les utilisateurs ; seul `smoke`,
+exemple de la bibliothèque cliente que les archives ne contiennent pas, est
+compilé depuis les sources de son tag. Elle est gardée en cache : rejouer le
+contrôle ne la retélécharge ni ne la recompile.
 """
 from __future__ import annotations
 
@@ -118,34 +120,38 @@ def download(release: dict, suffix: str) -> bytes:
 
 # --- candidat ---------------------------------------------------------------
 
-def build_candidate(dest: Path) -> None:
+def build_candidate(dest: Path, smoke: bool) -> None:
     client = REPO / "client"
     lock, done = client / "package-lock.json", client / "node_modules/.package-lock.json"
     if not done.exists() or done.stat().st_mtime < lock.stat().st_mtime:
         run("npm", "ci", "--no-audit", "--no-fund", cwd=client)
     run("npm", "run", "build", cwd=client)  # la SPA, embarquée dans le démon
     run("cargo", "build", "--release", "-p", "agentcontrol-daemon", "-p", "acctl", "-p", "acp-claude")
+    if smoke:
+        run("cargo", "build", "--release", "-p", "client-core", "--example", "smoke")
     meta = subprocess.run(["cargo", "metadata", "--no-deps", "--format-version", "1"],
                           cwd=REPO, check=True, capture_output=True, text=True).stdout
     built = Path(json.loads(meta)["target_directory"]) / "release"
     dest.mkdir(parents=True, exist_ok=True)
-    for f in ("agentcontrol-daemon", "acctl", "acp-claude"):
+    (dest / "smoke").unlink(missing_ok=True)  # jamais celui d'un autre passage
+    for f in ("agentcontrol-daemon", "acctl", "acp-claude", *(["examples/smoke"] if smoke else [])):
         shutil.copy2(built / f, dest)
     shutil.copy2(REPO / "tools/ac-wait", dest)
 
 
 # --- version précédente -----------------------------------------------------
 
-def fetch_previous(version: str, release: dict) -> Path:
+def fetch_previous(version: str, release: dict, smoke: bool) -> Path:
     final = CACHE / f"v{version}"
-    if final.is_dir():
-        return final
     tmp = CACHE / f".v{version}-{os.getpid()}"
     tmp.mkdir(parents=True)
-    # Finit par un renommage : le cache n'est jamais à moitié plein.
+    # Chaque étape finit par un renommage : le cache n'est jamais à moitié plein.
     try:
-        _unpack(release, tmp / "bin")
-        (tmp / "bin").rename(final)
+        if not final.is_dir():
+            _unpack(release, tmp / "bin")
+            (tmp / "bin").rename(final)
+        if smoke and not (final / "smoke").exists():
+            _build_old_smoke(version, tmp).rename(final / "smoke")
     finally:
         shutil.rmtree(tmp, ignore_errors=True)
     return final
@@ -162,3 +168,17 @@ def _unpack(release: dict, dest: Path) -> None:
             if m.isfile() and name in BINARIES:
                 (dest / name).write_bytes(tar.extractfile(m).read())
                 (dest / name).chmod(0o755)
+
+
+def _build_old_smoke(version: str, tmp: Path) -> Path:
+    tag = f"v{version}"
+    git("fetch", "-q", "origin", f"refs/tags/{tag}:refs/tags/{tag}")
+    src = tmp / "src"
+    src.mkdir()
+    git("archive", "-o", str(tmp / "src.tar"), tag)
+    run("tar", "-xf", str(tmp / "src.tar"), "-C", str(src))
+    # Dossier de compilation à part : partagé avec le candidat, chacun
+    # écraserait l'exemple de l'autre.
+    run("cargo", "build", "--release", "-p", "client-core", "--example", "smoke",
+        cwd=src, env={"CARGO_TARGET_DIR": str(src / "target")})
+    return src / "target/release/examples/smoke"

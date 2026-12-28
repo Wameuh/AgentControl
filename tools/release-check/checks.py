@@ -2,6 +2,8 @@
 from __future__ import annotations
 
 import json
+import re
+import subprocess
 import time
 import traceback
 from dataclasses import asdict, dataclass, field
@@ -47,6 +49,12 @@ class Ctx:
     facts: dict[str, Any] = field(default_factory=dict)
     _scope: tuple[int, str] = (0, "")
 
+    @property
+    def legacy(self) -> bool:
+        """Version précédente d'avant la 0.11 : ni jeton TCP, ni release
+        signée, ni ancien binaire gardé en cache."""
+        return version_key(self.previous_version) < (0, 11)
+
     def say(self, line: str) -> None:
         print(line, flush=True)
 
@@ -67,6 +75,20 @@ class Ctx:
                                  SKIP, why, blocking))
         self.say(f"  {SKIP} {name} — {why}")
 
+    def refused(self, name: str, client: Callable[[], subprocess.CompletedProcess],
+                needle: str, *, surface: int | None = None) -> None:
+        """Le client doit être refusé vite et clairement : ni attente
+        infinie, ni faux succès."""
+        t0 = time.monotonic()
+        try:
+            r = client()
+        except subprocess.TimeoutExpired:
+            self.check(name, False, "le client reste pendu", surface=surface)
+            return
+        dt, out = time.monotonic() - t0, last_line(r)
+        self.check(name, r.returncode != 0 and dt < 15 and needle in r.stderr + r.stdout,
+                   f"{dt:.1f} s, rc={r.returncode} : {out[:160]}", surface=surface)
+
     def fact(self, key: str, value: Any) -> None:
         """Mesure rapportée telle quelle, sans verdict."""
         self.facts[key] = value
@@ -74,6 +96,33 @@ class Ctx:
 
     def sandbox(self, name: str) -> "ScopedSandbox":
         return ScopedSandbox(self, name)
+
+
+def last_line(r: subprocess.CompletedProcess) -> str:
+    """Conclusion d'un client ; ses lignes de journal la précèdent."""
+    return ((r.stderr.strip() or r.stdout.strip()).splitlines() or [""])[-1]
+
+
+def failure(r: subprocess.CompletedProcess) -> str:
+    """Détail d'un client qui devait réussir : rien, sauf s'il a échoué."""
+    return last_line(r)[:160] if r.returncode else ""
+
+
+def old_client(ctx: Ctx, name: str, client: Callable[[], subprocess.CompletedProcess],
+               *, surface: int | None = None) -> None:
+    """Client de la release précédente par TCP ou SSH. Avant la 0.11 il n'a
+    pas de jeton et doit être refusé (rupture assumée, #410) ; depuis, il
+    doit se connecter."""
+    if ctx.legacy:
+        ctx.refused(f"{name} : refus net, faute de jeton", client, "auth-required",
+                    surface=surface)
+        return
+    r = client()
+    ctx.check(name, r.returncode == 0, failure(r), surface=surface)
+
+
+def version_key(v: str) -> tuple[int, ...]:
+    return tuple(int(n) for n in re.findall(r"\d+", v.split("-")[0])[:3])
 
 
 class ScopedSandbox:

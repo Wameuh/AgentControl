@@ -1,8 +1,8 @@
 #!/usr/bin/env python3
 """Contrôle de release : le candidat face à la version précédente.
 
-    tools/release-check/release_check.py                tout, ~15 min
-    tools/release-check/release_check.py --only nested  une partie
+    tools/release-check/release_check.py               tout, ~15 min
+    tools/release-check/release_check.py --only mixed  une partie
 
 Compile l'arbre courant, télécharge la release précédente, joue chaque
 scénario dans un bac jetable et écrit report.md et report.json, à côté des
@@ -30,7 +30,10 @@ from checks import FAIL, PASS, SKIP, Ctx, run_scenario, verdict, write_report
 from sandbox import LiveFleetHit, LiveGuard
 
 # Scénario -> surface. Le garde-fou de la flotte d'abord.
-SCENARIOS = {"nested": 3}
+SCENARIOS = {"nested": 3, "upgrade": 5, "mixed": 1}
+
+# Scénarios qui se servent de la bibliothèque du client desktop.
+NEEDS_SMOKE = {"mixed"}
 
 # Aucun automate ici : reste au mainteneur, liste dans docs/maintainer.md.
 MANUAL = {
@@ -68,10 +71,11 @@ def prepare(a: argparse.Namespace, work: Path) -> tuple[Ctx, dict[str, str]]:
               **artifacts.provenance(published),
               "version précédente": f"v{previous} (archive publiée)",
               "dernière release du cycle": f"v{published}" if published else "aucune"}
-    old = artifacts.fetch_previous(previous, known[previous])
+    smoke = bool(NEEDS_SMOKE & set(a.only))
+    old = artifacts.fetch_previous(previous, known[previous], smoke)
     new = (a.candidate or a.out / "candidate").resolve()
     if not a.candidate:
-        artifacts.build_candidate(new)
+        artifacts.build_candidate(new, smoke)
     return Ctx(work=work, candidate=new, previous=old, previous_version=previous,
                published_version=published), header
 
