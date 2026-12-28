@@ -13,7 +13,8 @@
 //!    stop, sleep, clear, probe, spawn raté) on tue le GROUPE, pas
 //!    seulement l'enfant ;
 //! 3. `find_orphan_agents` — au boot, scan des orphelins (ppid 1,
-//!    parent disparu, ou parent = ancêtre du démon pour les marqués)
+//!    parent disparu, ou parent = ancêtre du démon pour les marqués),
+//!    hors agents d'un démon encore vivant (boot imbriqué, #574),
 //!    qui ressemblent à un agent : marqués `MARKER_ENV` (tout spawn
 //!    post-#546, env héritée par le sous-arbre) ET rattachés à un
 //!    arbre adaptateur prouvé (cmdline de profil ou pgid d'un
@@ -31,9 +32,9 @@ use std::path::Path;
 /// probe caps, catalogue/coûts) : héritée par tout le sous-arbre —
 /// wrapper npm ET binaire natif la portent — elle permet au boot de
 /// distinguer un adaptateur orphelin d'un process utilisateur
-/// quelconque. La valeur est le pid du démon : un orphelin d'une
-/// incarnation précédente porte un pid mort, reconnaissable dans les
-/// logs.
+/// quelconque. La valeur est le pid du démon propriétaire : elle
+/// protège les agents d'un démon encore vivant (`live_owners`) ; un
+/// orphelin d'une incarnation précédente porte un pid mort.
 pub const MARKER_ENV: &str = "AGENTCONTROL_AGENT_TREE";
 
 /// `(clé, valeur)` à insérer dans les envs d'un spawn.
@@ -415,6 +416,27 @@ fn ancestor_pids(self_pid: u32) -> HashSet<u32> {
     out
 }
 
+/// Démons propriétaires encore vivants, parmi les process marqués
+/// `(ppid, owner)` : ceux dont au moins un process a toujours le démon
+/// dans sa chaîne de parents. Les ancêtres d'un orphelin adopté (init,
+/// subreaper) sont plus vieux que son démon : aucun n'a pu recycler son
+/// pid. Seul un descendant de l'orphelin le pourrait, et l'arbre serait
+/// alors épargné à tort — l'erreur sans danger.
+#[cfg(unix)]
+fn live_owners(
+    marked: impl Iterator<Item = (u32, u32)>,
+    parents: &HashMap<u32, u32>,
+) -> HashSet<u32> {
+    marked
+        .filter(|&(ppid, owner)| {
+            std::iter::successors(Some(ppid), |p| parents.get(p).copied())
+                .take(64)
+                .any(|p| p == owner)
+        })
+        .map(|(_, owner)| owner)
+        .collect()
+}
+
 /// « Disparu » pour nos besoins : absent de la table OU zombie non
 /// récolté — en conteneur PID 1 ne reap pas toujours, un leader
 /// mort resterait sinon visible et bloquerait la preuve « groupe
@@ -437,9 +459,13 @@ fn proc_gone(sys: &sysinfo::System, pid: u32) -> bool {
 ///   assume le faux négatif plutôt qu'un SIGKILL hors périmètre ;
 /// - orphelin « soft » (process MARQUÉ seulement) : parent dans la
 ///   chaîne d'ancêtres du démon (adoption par le subreaper — systemd
-///   --user dans l'install packagée). Le pid du marqueur n'est PAS
-///   un critère : un démon mort ne rend pas orphelin un process sous
-///   un parent adoptif étranger et légitime (tmux, shell…) ;
+///   --user dans l'install packagée). Un marqueur MORT ne suffit
+///   pas : la mort du démon ne rend pas orphelin un process sous un
+///   parent adoptif étranger et légitime (tmux, shell…) ;
+/// - démon propriétaire mort (process marqués) : un démon lancé
+///   DEPUIS une session d'agent a le démon hôte pour ancêtre — les
+///   agents de celui-ci ont alors la forme d'orphelins « soft » alors
+///   qu'ils travaillent (#574, voir `live_owners`) ;
 /// - agent : env `MARKER_ENV` présent (spawns post-#546 — tout le
 ///   sous-arbre la porte) OU la cmdline ressemble à une commande de
 ///   profil au sens de `ProfilePatterns` : basename d'argv[0] d'un
@@ -493,6 +519,8 @@ fn find_orphan_agents_inner(
         /// ppid == 1 ou parent disparu — critère orphelin « dur ».
         orphan_base: bool,
         marked: bool,
+        /// Pid du démon qui a spawné l'arbre (valeur du marqueur).
+        owner: Option<u32>,
         pgid: i32,
         args: Vec<String>,
         /// La cmdline matche `ProfilePatterns` — calculé pour les
@@ -516,10 +544,12 @@ fn find_orphan_agents_inner(
         // Le marqueur est hérité par TOUT ce que l'agent lance
         // (`nohup`, tmux, serveurs détachés) : présent = « potentiellement
         // de l'arbre », jamais preuve d'appartenance à lui seul.
-        let marked = p
-            .environ()
-            .iter()
-            .any(|e| e.to_string_lossy().starts_with(&marker_prefix));
+        let marker = p.environ().iter().find_map(|e| {
+            e.to_string_lossy()
+                .strip_prefix(&marker_prefix)
+                .map(str::to_string)
+        });
+        let marked = marker.is_some();
         if !marked && pgid > 0 {
             *unmarked_per_group.entry(pgid).or_default() += 1;
         }
@@ -538,6 +568,7 @@ fn find_orphan_agents_inner(
             ppid,
             orphan_base: ppid == 1 || !parent_alive,
             marked,
+            owner: marker.and_then(|v| v.parse().ok()),
             pgid,
             args,
             pattern_hit: false,
@@ -566,6 +597,14 @@ fn find_orphan_agents_inner(
         .map(|s| s.pgid)
         .collect();
 
+    let live_owners = {
+        let parents: HashMap<u32, u32> = scans.iter().map(|s| (s.pid, s.ppid)).collect();
+        live_owners(
+            scans.iter().filter_map(|s| Some((s.ppid, s.owner?))),
+            &parents,
+        )
+    };
+
     // Preuve d'appartenance à un arbre adaptateur — exigée pour
     // TOUT process marqué, orphelin « dur » compris : le marqueur
     // est hérité (`nohup`, `setsid`, tmux, serveurs détachés) et ne
@@ -581,14 +620,19 @@ fn find_orphan_agents_inner(
 
     let mut out = Vec::new();
     for s in &scans {
+        // Le démon propriétaire vit : ses agents sont à lui, y compris
+        // un éventuel orphelin qu'il nettoiera lui-même.
+        if s.owner.is_some_and(|o| live_owners.contains(&o)) {
+            continue;
+        }
         let proven = s.pattern_hit || anchor_pgids.contains(&s.pgid);
         if s.marked {
             // Orphelin « dur » (ppid 1 / parent disparu) ou « soft »
             // (parent = ancêtre du démon : adoption par le subreaper
-            // de supervision). Le pid du marqueur n'est PAS un
-            // critère : un démon mort ne rend pas orphelin un
-            // process sous parent adoptif étranger et légitime
-            // (tmux, shell interactif…).
+            // de supervision). Un marqueur MORT ne suffit pas : la
+            // mort du démon ne rend pas orphelin un process sous
+            // parent adoptif étranger et légitime (tmux, shell
+            // interactif…).
             if !(s.orphan_base || ancestors.contains(&s.ppid)) || !proven {
                 continue;
             }
