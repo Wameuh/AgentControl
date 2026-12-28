@@ -109,6 +109,25 @@ pub fn run() {
             unsafe { std::env::set_var("WEBKIT_DISABLE_DMABUF_RENDERER", "1") };
         }
     }
+    // IM Linux : le hook gtk de linuxdeploy (AppImage) exporte
+    // GTK_IM_MODULE_FILE vers l'immodules.cache EMBARQUÉ, qui ne liste
+    // ni im-ibus ni im-fcitx → GTK ne charge aucun module IM : dead
+    // keys, compose et IME semblent inertes dans la webview (même
+    // diagnostic que block/buzz-app#2781). Si le cache pointé ne
+    // connaît aucun moteur IM, on retire la variable — GTK retombe
+    // sur le cache du système, où ibus/fcitx sont présents. Posé
+    // avant gtk_init (Builder::run), donc avant tout chargement de
+    // module. Le .deb n'est pas concerné : sa GTK_IM_MODULE_FILE
+    // pointe déjà vers le cache système qui contient les moteurs.
+    #[cfg(target_os = "linux")]
+    if let Ok(f) = std::env::var("GTK_IM_MODULE_FILE") {
+        let has_engine = std::fs::read_to_string(&f)
+            .map(|c| c.contains("ibus") || c.contains("fcitx"))
+            .unwrap_or(false);
+        if !has_engine {
+            unsafe { std::env::remove_var("GTK_IM_MODULE_FILE") };
+        }
+    }
     let context = tauri::generate_context!();
     // AUMID posé avant le Builder (donc avant toute fenêtre) : la valeur
     // suit `identifier` de tauri.conf.json — source unique partagée avec
@@ -158,6 +177,32 @@ pub fn run() {
                     512,
                 );
                 let _ = w.set_icon(img);
+            }
+            // IME Linux : wry force `enable_preedit(false)` sur webkitgtk
+            // (contournement du bug de positionnement fcitx tauri#5986,
+            // posé en wry 0.29) sans opt-out — tauri-apps/wry#1724
+            // n'est pas encore mergé. Sans preedit, les IME à composition
+            // (CJK, dead keys/compose affichés en preedit) semblent
+            // inertes dans le composer. On le réactive quand le webkit
+            // lié est assez récent pour le fix upstream du positionnement
+            // (WebKitGTK ≥ 2.44 — en dessous on garde le comportement
+            // wry pour ne pas réintroduire tauri#5986).
+            #[cfg(target_os = "linux")]
+            if let Some(w) = app.get_webview_window("main") {
+                let _ = w.with_webview(|wv| {
+                    use webkit2gtk::{InputMethodContextExt, WebViewExt};
+                    let (major, minor) = unsafe {
+                        (
+                            webkit2gtk::ffi::webkit_get_major_version(),
+                            webkit2gtk::ffi::webkit_get_minor_version(),
+                        )
+                    };
+                    if major > 2 || (major == 2 && minor >= 44) {
+                        if let Some(im) = wv.inner().input_method_context() {
+                            im.set_enable_preedit(true);
+                        }
+                    }
+                });
             }
             Ok(())
         })
