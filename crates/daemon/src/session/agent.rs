@@ -77,8 +77,8 @@ const HANDSHAKE_SESSION_TIMEOUT: std::time::Duration = std::time::Duration::from
 /// reste borné (#269). Surchargeable par `[session_load]` dans
 /// config.toml (SpawnHints.load_idle/load_max) ; ces constantes sont
 /// le défaut compilé.
-const HANDSHAKE_SESSION_IDLE: std::time::Duration = std::time::Duration::from_secs(300);
-const HANDSHAKE_SESSION_MAX: std::time::Duration = std::time::Duration::from_secs(1800);
+pub(crate) const HANDSHAKE_SESSION_IDLE: std::time::Duration = std::time::Duration::from_secs(300);
+pub(crate) const HANDSHAKE_SESSION_MAX: std::time::Duration = std::time::Duration::from_secs(1800);
 
 /// Bornes du session/load — fenêtre idle glissante + plafond absolu,
 /// résolues depuis `[session_load]` (SpawnHints) ou les défauts.
@@ -197,6 +197,13 @@ impl Session {
         } else {
             resume_native_id
         };
+        // Marqueur « ce spawn recharge le contexte natif » — lu par
+        // wait_revived_or_done APRÈS la fin du spawn (le prompt de
+        // reprise post-crash n'appartient qu'à une vraie reprise,
+        // pas à un /clear ni un --fresh — #575 review). Posé sous le
+        // spawn_lock : toujours la valeur du spawn qui s'exécute.
+        self.last_spawn_resume
+            .store(resume_native_id.is_some(), Ordering::SeqCst);
         // L'opt-in compact (#504) pilote AUSSI la compaction native de
         // l'adaptateur (#525) : acp-claude lit ACPD_AUTO_COMPACT à
         // chaque spawn — la politique courante (session > agent >
@@ -2512,6 +2519,17 @@ impl Session {
     /// (prev_state du RespawnJob) pour le solde d'échec.
     pub fn mark_starting(&self) {
         self.set_state("starting");
+    }
+
+    /// Le dernier spawn a-t-il tenté un session/load du contexte
+    /// natif existant ? Posé par spawn_agent sous le spawn_lock —
+    /// frais dès que le spawn a commencé, stable après sa fin
+    /// jusqu'au spawn suivant. wait_revived_or_done n'envoie le
+    /// prompt « continue please » de la reprise post-crash que pour
+    /// une vraie reprise : un /clear ou un « resume --fresh » ne doit
+    /// pas recevoir la consigne de l'ancien contexte (#575 review).
+    pub fn spawn_was_resume(&self) -> bool {
+        self.last_spawn_resume.load(Ordering::SeqCst)
     }
 
     /// Process agent joignable ET backend vivant : stdin posé et pas

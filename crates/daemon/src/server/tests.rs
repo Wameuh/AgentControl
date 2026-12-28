@@ -2583,6 +2583,61 @@ for line in sys.stdin:
     wait_session_state(&d, "s-arm", "idle").await;
 }
 
+/// #575 review : la reprise post-crash ne doit pas perdre le prompt
+/// « continue please » quand le CLIENT a gagné la course — son resume
+/// matérialise désormais « starting » (avant : « interrupted » pendant
+/// tout le handshake), et wait_revived_or_done doit couvrir les deux
+/// états. Un spawn frais (/clear, --fresh) ne doit PAS recevoir le
+/// prompt de l'ancien contexte.
+#[tokio::test]
+async fn auto_resume_survives_client_spawn_race() {
+    let d = daemon_test("crashrace").await;
+    install_fake_acp(&d, "fakecap").await;
+
+    // Phase 1 — reprise client du MÊME contexte : le prompt de
+    // reprise post-crash doit être livré une fois le load terminé.
+    let s = insert_meta_session(&d, "s-crash", "interrupted", None).await;
+    d.h_resume_session("s-crash".into(), None, false)
+        .await
+        .unwrap();
+    // La reprise auto voit le spawn armé (« starting »/is_spawning)
+    // et doit attendre sa fin au lieu de rendre la main sans prompt.
+    d.resume_after_crash("s-crash").await;
+    wait_session_state(&d, "s-crash", "idle").await;
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    loop {
+        let evs = s.journal.read_page(&s.dir, None, 200).unwrap();
+        if evs.iter().any(|e| {
+            matches!(&e.kind, proto::EventKind::UserMessage { text, .. } if text == "continue please")
+        }) {
+            break;
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "resume prompt « continue please » not journaled"
+        );
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    }
+
+    // Phase 2 — « resume --fresh » pendant la fenêtre : le spawn
+    // aboutit idle mais sur un NOUVEAU contexte — pas de prompt.
+    let s2 = insert_meta_session(&d, "s-fresh", "interrupted", None).await;
+    d.h_resume_session("s-fresh".into(), None, true)
+        .await
+        .unwrap();
+    d.resume_after_crash("s-fresh").await;
+    wait_session_state(&d, "s-fresh", "idle").await;
+    // Laisse le drain passer puis vérifie l'absence du prompt.
+    tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+    let evs = s2.journal.read_page(&s2.dir, None, 200).unwrap();
+    assert!(
+        !evs.iter().any(|e| {
+            matches!(&e.kind, proto::EventKind::UserMessage { text, .. } if text == "continue please")
+        }),
+        "fresh-context resume must not receive the crash-resume prompt"
+    );
+}
+
 /// #518 review : un respawn `DeadBackend` qui échoue pendant
 /// session/load (backend mort à chaque tentative) ne doit PAS
 /// `mark_dead()` — l'état « dead » exclut la session de
