@@ -12,6 +12,8 @@ donc exercés comme avec un agent réel. Il se pilote par le prompt :
                                 le démon garde ce prompt et le rejoue à la reprise
     #stub recall                cite les prompts qu'il a en mémoire
     #stub sh <commande>         exécute une commande et rend sa sortie
+    #stub child                 lance un process enfant sans fin, comme un serveur
+                                MCP, et rend son pid
 
 Sans directive il répond en écho, ou passe le prompt à `AC_STUB_HOOK`
 (commande) dont la sortie devient sa réponse — sauf les lignes
@@ -159,6 +161,9 @@ def act(s: Session, prompt: str) -> str:
         s.say("mémoire: " + json.dumps(seen[:-1], ensure_ascii=False))
     elif verb == "sh":
         s.say(shell(rest))
+    elif verb == "child":
+        quiet = dict.fromkeys(("stdin", "stdout", "stderr"), subprocess.DEVNULL)
+        s.say(str(subprocess.Popen(["sleep", "100000"], **quiet).pid))
     elif HOOK:
         said = []
         for l in shell(HOOK, prompt).splitlines():

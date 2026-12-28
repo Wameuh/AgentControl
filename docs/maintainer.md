@@ -651,8 +651,10 @@ tools/release-check/release_check.py
 It builds the tree, downloads the previous **published** stable release
 and plays each scenario in a throwaway sandbox (own `HOME`,
 `AGENTCONTROL_HOME`, ports and process tree). It never talks to an
-existing daemon, and aborts if a scenario makes agents outside its
-sandboxes disappear. Exit code: 0 nothing blocking, 1 NO-GO, 2 aborted.
+existing daemon, and aborts if a scenario takes down several agents outside
+its sandboxes at once, at least half of them. Exit code: 0 nothing blocking,
+1 NO-GO, 2 aborted. Interrupting it (Ctrl-C, closed terminal) also closes
+its sandboxes.
 
 The report (`target/release-check/report.md`) names the commit tested
 and how far it is from `next_release` and from the rc. **The verdict only
@@ -665,6 +667,9 @@ holds for that code**: head moved, run it again. A missing tool gives
 | `nested` | a booting daemon cleans real orphans and nothing else |
 | `upgrade` | sessions, journals, PR registry, pins, components, settings of a production-sized home written by the previous release: read back after upgrade, **and after rollback** |
 | `mixed` | previous CLI and client library ↔ candidate daemon, and the reverse; protocol fallbacks actually taken |
+| `ssh` | desktop/Android transport through a real sshd, ssh binary and native stack |
+| `lifecycle` | 20k-event journal, reconnection mid-stream, sleep/wake, kill, clean and brutal stop mid-turn, with an agent that keeps its own context |
+| `selfupdate` | real updater, real releases: previous → rc under supervisord, candidate → rc without, rollback |
 | `orch` | backlog item → worktree → PR → rejected → fixed → approved → merged, then again with the daemon restarted while a review is running (fake forge, real everything else) |
 
 **By hand**, with the rc, on at least one desktop OS and one phone:
@@ -677,7 +682,8 @@ holds for that code**: head moved, run it again. A missing tool gives
    it reconnects and catches up.
 
 **Servers on the rc channel** upgrade from an rc, not from the last
-stable: `--previous X.Y.Z-rc.N --only upgrade,mixed` plays that path.
+stable: `--previous X.Y.Z-rc.N --only upgrade,mixed,ssh,selfupdate` plays
+that path.
 
 **Failures**: `--candidate target/release-check/candidate --only <scenario>
 --keep` replays one without rebuilding and keeps its sandbox (daemon logs

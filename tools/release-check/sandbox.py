@@ -106,12 +106,18 @@ def _exe(pid: int) -> str:
         return ""
 
 
+_given = {LIVE_PORT}
+
+
 def free_port() -> int:
+    """Port libre, jamais rendu deux fois : rien ne le réserve entre ce
+    choix et le démarrage du démon qui l'utilisera."""
     while True:
         with socket.socket() as s:
             s.bind(("127.0.0.1", 0))
             port = s.getsockname()[1]
-        if port != LIVE_PORT:
+        if port not in _given:
+            _given.add(port)
             return port
 
 
@@ -393,6 +399,16 @@ class Daemon:
         """Adaptateurs vivants, enfants directs du démon : pid -> départ."""
         return {p.pid: p.start for p in self.box.survivors()
                 if self.proc and detach.ppid_of(p.pid) == self.proc.pid}
+
+    def strays(self, timeout: float = 5) -> list[int]:
+        """Process du bac autres que ce démon, une fois laissé à ses
+        commandes éphémères (`gh`) le temps de finir."""
+        limit = time.monotonic() + timeout
+        while True:
+            left = [p.pid for p in self.box.survivors() if p != self.proc]
+            if not left or time.monotonic() > limit:
+                return left
+            time.sleep(0.1)
 
     @property
     def sock(self) -> Path:
