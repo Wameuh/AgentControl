@@ -1,6 +1,11 @@
 use super::*;
 use std::collections::HashSet;
 
+/// Pid marqueur d'un démon disparu : au-delà de pid_max, jamais
+/// attribué — aucun process vivant ne peut lui être rattaché.
+#[cfg(target_os = "linux")]
+const DEAD_OWNER: u32 = 4_000_000_000;
+
 #[test]
 fn patterns_skip_generic_basenames() {
     let argvs: Vec<Vec<String>> = vec![
@@ -150,7 +155,7 @@ fn boot_reconcile_kills_only_orphan_agents() {
     let pid_marked = spawn_orphan(
         &dir,
         "marked.pid",
-        &format!("env {MARKER_ENV}=1 {} 300", link.display()),
+        &format!("env {MARKER_ENV}={DEAD_OWNER} {} 300", link.display()),
         true,
     );
     // NÉGATIF « marqué solo » : orphelin dur + marqueur mais
@@ -160,7 +165,7 @@ fn boot_reconcile_kills_only_orphan_agents() {
     let pid_marked_solo = spawn_orphan(
         &dir,
         "marked-solo.pid",
-        &format!("env {MARKER_ENV}=1 {sleep_bin} 300"),
+        &format!("env {MARKER_ENV}={DEAD_OWNER} {sleep_bin} 300"),
         true,
     );
     // NÉGATIF « daemon utilisateur détaché » : sleep marqué,
@@ -176,7 +181,7 @@ fn boot_reconcile_kills_only_orphan_agents() {
         // Le sh interne vit 0,3 s puis meurt : son enfant sleep
         // est alors orphelin dans un groupe sans leader.
         let inner = format!(
-            "env {MARKER_ENV}=1 {sleep_bin} 300 & echo $! > {}; sleep 0.3",
+            "env {MARKER_ENV}={DEAD_OWNER} {sleep_bin} 300 & echo $! > {}; sleep 0.3",
             dl_pidfile.display()
         );
         std::process::Command::new("sh")
@@ -217,7 +222,7 @@ fn boot_reconcile_kills_only_orphan_agents() {
     let pid_plain = spawn_orphan(
         &dir,
         "plain.pid",
-        &format!("env {MARKER_ENV}=1 {sleep_bin} 300"),
+        &format!("env {MARKER_ENV}={DEAD_OWNER} {sleep_bin} 300"),
         true,
     );
     // Wrapper interprété POSITIF : `python3 …/node_modules/pkg/
@@ -231,7 +236,10 @@ fn boot_reconcile_kills_only_orphan_agents() {
     let pid_wrapper = spawn_orphan(
         &dir,
         "wrapper.pid",
-        &format!("env {MARKER_ENV}=1 python3 {}", fake_py.display()),
+        &format!(
+            "env {MARKER_ENV}={DEAD_OWNER} python3 {}",
+            fake_py.display()
+        ),
         true,
     );
     // NÉGATIF 1 : `python3 /projet/codex-acp-orph546/server.py`
@@ -244,7 +252,10 @@ fn boot_reconcile_kills_only_orphan_agents() {
     let pid_proj = spawn_orphan(
         &dir,
         "proj.pid",
-        &format!("env {MARKER_ENV}=1 python3 {}", proj_py.display()),
+        &format!(
+            "env {MARKER_ENV}={DEAD_OWNER} python3 {}",
+            proj_py.display()
+        ),
         true,
     );
     // NÉGATIF 2 : `python3 server.py codex-acp-orph546` — nom de
@@ -255,7 +266,7 @@ fn boot_reconcile_kills_only_orphan_agents() {
         &dir,
         "arg.pid",
         &format!(
-            "env {MARKER_ENV}=1 python3 {} codex-acp-orph546",
+            "env {MARKER_ENV}={DEAD_OWNER} python3 {} codex-acp-orph546",
             plain_py.display()
         ),
         true,
@@ -271,7 +282,10 @@ fn boot_reconcile_kills_only_orphan_agents() {
     let pid_checkout = spawn_orphan(
         &dir,
         "checkout.pid",
-        &format!("env {MARKER_ENV}=1 python3 {}", checkout_py.display()),
+        &format!(
+            "env {MARKER_ENV}={DEAD_OWNER} python3 {}",
+            checkout_py.display()
+        ),
         true,
     );
     // CLI généraliste POSITIF/NÉGATIF : argv[0] = « devin-orph547 »
@@ -287,13 +301,16 @@ fn boot_reconcile_kills_only_orphan_agents() {
     let pid_cli_acp = spawn_orphan(
         &dir,
         "cli-acp.pid",
-        &format!("env {MARKER_ENV}=1 bash {} acp", cli_sh.display()),
+        &format!(
+            "env {MARKER_ENV}={DEAD_OWNER} bash {} acp",
+            cli_sh.display()
+        ),
         true,
     );
     let pid_cli_plain = spawn_orphan(
         &dir,
         "cli-plain.pid",
-        &format!("env {MARKER_ENV}=1 bash {}", cli_sh.display()),
+        &format!("env {MARKER_ENV}={DEAD_OWNER} bash {}", cli_sh.display()),
         true,
     );
     // Shim npm global : `bin/codex-acp-orph546` est un symlink
@@ -310,7 +327,7 @@ fn boot_reconcile_kills_only_orphan_agents() {
     let pid_shim = spawn_orphan(
         &dir,
         "shim.pid",
-        &format!("env {MARKER_ENV}=1 python3 {}", shim.display()),
+        &format!("env {MARKER_ENV}={DEAD_OWNER} python3 {}", shim.display()),
         true,
     );
     // Arbre legacy : wrapper `codex-acp-orph546` (exec -a) avec un
@@ -330,7 +347,7 @@ fn boot_reconcile_kills_only_orphan_agents() {
     let pid_wrap = spawn_orphan(
         &dir,
         "wrap.pid",
-        &format!("env {MARKER_ENV}=1 bash {}", wrap_sh.display()),
+        &format!("env {MARKER_ENV}={DEAD_OWNER} bash {}", wrap_sh.display()),
         true,
     );
     let mut pid_wrap_child = 0u32;
@@ -347,7 +364,7 @@ fn boot_reconcile_kills_only_orphan_agents() {
     // Témoin non-orphelin : marqué mais fils direct du test (ppid
     // vivant) — doit survivre.
     let mut child_alive = std::process::Command::new("env")
-        .arg(format!("{MARKER_ENV}=1"))
+        .arg(format!("{MARKER_ENV}={DEAD_OWNER}"))
         .arg(&sleep_bin)
         .arg("300")
         .spawn()
@@ -358,7 +375,7 @@ fn boot_reconcile_kills_only_orphan_agents() {
     // sans preuve d'appartenance à un arbre adaptateur, il doit
     // survivre.
     let mut child_deadmark = std::process::Command::new("env")
-        .arg(format!("{MARKER_ENV}=4000000000"))
+        .arg(format!("{MARKER_ENV}={DEAD_OWNER}"))
         .arg(&sleep_bin)
         .arg("300")
         .spawn()
@@ -368,7 +385,7 @@ fn boot_reconcile_kills_only_orphan_agents() {
     // un shell/tmux hérité de l'agent après restart du démon —
     // parent légitime vivant, pas orphelin : il doit survivre.
     let mut child_pattern_alive = std::process::Command::new("env")
-        .arg(format!("{MARKER_ENV}=4000000000"))
+        .arg(format!("{MARKER_ENV}={DEAD_OWNER}"))
         .arg(&link)
         .arg("300")
         .spawn()
@@ -609,10 +626,6 @@ fn boot_reconcile_sees_subreaper_adopted_orphans() {
     let link = dir.join("codex-acp-sub546");
     std::os::unix::fs::symlink(&sleep_bin, &link).unwrap();
 
-    // Pid « démon mort » garanti : au-delà de pid_max, jamais
-    // attribué — le marqueur pointe un daemon disparu.
-    let dead_pid: u32 = 4_000_000_000;
-
     // Le sh interne spawnde DEUX orphelins-candidats puis meurt :
     // le pattern nu (adoption → ancêtres, mais NON marqué →
     // jamais candidat) et le marqué (adoption → ancêtres +
@@ -620,7 +633,7 @@ fn boot_reconcile_sees_subreaper_adopted_orphans() {
     let pf_pat = dir.join("adopted-pattern.pid");
     let pf_mk = dir.join("adopted-marked.pid");
     let inner = format!(
-        "{} 300 & echo $! > {}; env {MARKER_ENV}={dead_pid} {} 300 & echo $! > {}; sleep 0.5",
+        "{} 300 & echo $! > {}; env {MARKER_ENV}={DEAD_OWNER} {} 300 & echo $! > {}; sleep 0.5",
         link.display(),
         pf_pat.display(),
         link.display(),
@@ -725,4 +738,91 @@ fn boot_reconcile_sees_subreaper_adopted_orphans() {
     }
     let _ = sub.wait();
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Démon imbriqué : lancé DEPUIS une session d'agent (`cargo test`, un
+/// worker qui essaie son build…), il a pour ancêtres l'adaptateur et le
+/// démon hôte. Les agents de l'hôte ont donc un parent dans sa chaîne
+/// d'ancêtres — la forme d'une adoption par subreaper — mais leur
+/// démon est vivant : aucun n'est orphelin. Sans ce garde-fou, chaque
+/// boot imbriqué tuait toute la flotte de l'hôte (#574).
+#[cfg(target_os = "linux")]
+#[test]
+fn nested_boot_spares_live_daemon_fleet() {
+    let dir = std::env::temp_dir().join(format!("ac-nested-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    // Adaptateur (cmdline de profil) et son sous-process, lui aussi
+    // reconnaissable : `acp-claude` → `claude`.
+    let adapter = dir.join("adapter.sh");
+    std::fs::write(
+        &adapter,
+        "#!/bin/bash\nbash -c 'exec -a acp-nested574 sleep 300' &\necho $! > \"$1\"\n\
+         exec -a acp-nested574 sleep 300\n",
+    )
+    .unwrap();
+    // Le test joue le démon hôte : marqueur = son pid, agents = ses
+    // enfants directs, isolés dans leur groupe comme au vrai spawn.
+    let host = std::process::id();
+    let spawn = |tag: &str| {
+        let pidfile = dir.join(tag);
+        let mut cmd = std::process::Command::new("bash");
+        cmd.arg(&adapter)
+            .arg(&pidfile)
+            .env(MARKER_ENV, host.to_string());
+        isolate_std(&mut cmd);
+        let mut child = cmd.spawn().unwrap();
+        for _ in 0..200 {
+            let sub = std::fs::read_to_string(&pidfile)
+                .ok()
+                .and_then(|t| t.trim().parse::<u32>().ok());
+            // exec -a posé des deux côtés, sinon la cmdline est encore
+            // celle de bash et le scan ne prouverait rien.
+            let named = |pid: u32| {
+                std::fs::read(format!("/proc/{pid}/cmdline"))
+                    .is_ok_and(|c| c.starts_with(b"acp-nested574\0"))
+            };
+            if let Some(sub) = sub.filter(|s| named(*s) && named(child.id())) {
+                return (child, sub);
+            }
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+        kill_tree_std(&mut child);
+        panic!("adapter {tag} never ready");
+    };
+    let (mut caller, caller_sub) = spawn("caller");
+    let (mut sibling, sibling_sub) = spawn("sibling");
+
+    let patterns = ProfilePatterns::from_commands(
+        [vec!["acp-nested574".to_string()]]
+            .iter()
+            .map(Vec::as_slice),
+    );
+    // Vue du démon imbriqué, lancé par `caller_sub`.
+    let ancestors: HashSet<u32> = [caller_sub, caller.id(), host].into_iter().collect();
+    let found = find_orphan_agents_inner(&patterns, DEAD_OWNER - 1, &ancestors);
+
+    let fleet = [caller.id(), caller_sub, sibling.id(), sibling_sub];
+    let hit: Vec<_> = found.iter().filter(|o| fleet.contains(&o.pid)).collect();
+    for c in [&mut caller, &mut sibling] {
+        kill_tree_std(c);
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+    assert!(hit.is_empty(), "live fleet taken for orphans: {hit:?}");
+}
+
+/// `live_owners` : rattachement direct, via l'adaptateur, démon en PID 1
+/// (conteneur sans superviseur) ; un orphelin adopté ne compte pas.
+#[cfg(unix)]
+#[test]
+fn live_owners_requires_attachment() {
+    // 1 ─ 50 (démon) ─ 60 (adaptateur) ─ 70 ; 1 ─ 80 (orphelin de 40).
+    let parents: HashMap<u32, u32> = [(50, 1), (60, 50), (70, 60), (80, 1)].into();
+    let of = |marked: &[(u32, u32)]| live_owners(marked.iter().copied(), &parents);
+    assert_eq!(of(&[(50, 50)]), HashSet::from([50]));
+    assert_eq!(of(&[(60, 50)]), HashSet::from([50]));
+    assert_eq!(of(&[(1, 40)]), HashSet::new());
+    assert_eq!(of(&[(1, 1)]), HashSet::from([1]));
+    // Un seul agent rattaché suffit à protéger les autres du même démon.
+    assert_eq!(of(&[(1, 50), (50, 50)]), HashSet::from([50]));
 }
