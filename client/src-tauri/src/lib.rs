@@ -122,15 +122,27 @@ pub fn run() {
     // Sans cache hôte couvrant le moteur demandé, on garde l'embarqué.
     #[cfg(target_os = "linux")]
     if std::env::var_os("APPDIR").is_some() {
-        // Moteur demandé via GTK_IM_MODULE ; « simple »/« wayland »
-        // sont builtin GTK (pas des modules du cache) → besoin = les
-        // ponts usuels ibus/fcitx.
-        let want = std::env::var("GTK_IM_MODULE")
-            .ok()
-            .filter(|s| !s.is_empty() && s != "simple" && s != "wayland");
-        let covers = |cache: &str| match want.as_deref() {
-            Some(m) => cache.contains(&format!("\"{m}\"")),
-            None => cache.contains("\"ibus\"") || cache.contains("\"fcitx\""),
+        // GTK_IM_MODULE peut être une liste de repli « a:b:c » (ex.
+        // « wayland:ibus » sur Fedora) — on ne retient que les modules
+        // chargeables : « simple »/« wayland »/« none » sont builtin
+        // GTK ou backend, pas des entrées du cache.
+        let want: Vec<String> = std::env::var("GTK_IM_MODULE")
+            .map(|v| {
+                v.split(':')
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty() && *s != "simple" && *s != "wayland" && *s != "none")
+                    .map(str::to_string)
+                    .collect()
+            })
+            .unwrap_or_default();
+        // Un cache « couvre » le besoin si un moteur demandé y figure,
+        // ou — GTK_IM_MODULE absent — s'il connaît ibus/fcitx.
+        let covers = |cache: &str| {
+            if want.is_empty() {
+                cache.contains("\"ibus\"") || cache.contains("\"fcitx\"")
+            } else {
+                want.iter().any(|m| cache.contains(&format!("\"{m}\"")))
+            }
         };
         let bundled = std::env::var("GTK_IM_MODULE_FILE")
             .ok()
@@ -138,24 +150,47 @@ pub fn run() {
             .unwrap_or_default();
         if !covers(&bundled) {
             // immodules.cache hôte : <libdir>/gtk-3.0/3.0.0/, libdir
-            // pouvant être multiarch (/usr/lib/<triplet>, /usr/lib64…).
-            let mut cands: Vec<std::path::PathBuf> = Vec::new();
+            // pouvant être multiarch. Triplets natifs d'abord — un
+            // cache 32 bits sur un processus 64 bits ne charge pas.
+            let arch = std::env::consts::ARCH;
+            let mut libdirs: Vec<std::path::PathBuf> = Vec::new();
+            for t in [
+                format!("{arch}-linux-gnu"),
+                format!("{arch}-pc-linux-gnu"),
+                format!("{arch}-linux-musl"),
+            ] {
+                libdirs.push(std::path::Path::new("/usr/lib").join(&t));
+                libdirs.push(std::path::Path::new("/usr/local/lib").join(&t));
+            }
             for base in ["/usr/lib", "/usr/local/lib", "/usr/lib64", "/lib", "/lib64"] {
                 let b = std::path::Path::new(base);
-                cands.push(b.join("gtk-3.0/3.0.0/immodules.cache"));
+                libdirs.push(b.to_path_buf());
                 if let Ok(rd) = std::fs::read_dir(b) {
                     for e in rd.flatten() {
-                        cands.push(e.path().join("gtk-3.0/3.0.0/immodules.cache"));
+                        libdirs.push(e.path());
                     }
                 }
             }
-            for c in cands {
+            let mut repointed = false;
+            for d in libdirs {
+                let c = d.join("gtk-3.0/3.0.0/immodules.cache");
                 if let Ok(host) = std::fs::read_to_string(&c) {
                     if covers(&host) {
                         unsafe { std::env::set_var("GTK_IM_MODULE_FILE", &c) };
+                        client_core::log(
+                            client_core::Level::Info,
+                            format!("GTK_IM_MODULE_FILE → cache hôte {}", c.display()),
+                        );
+                        repointed = true;
                         break;
                     }
                 }
+            }
+            if !repointed {
+                client_core::log(
+                    client_core::Level::Warn,
+                    "AppImage : aucun immodules.cache hôte ne couvre le moteur IM demandé — cache embarqué conservé",
+                );
             }
         }
     }
