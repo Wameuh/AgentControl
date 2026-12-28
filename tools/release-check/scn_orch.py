@@ -98,6 +98,10 @@ class Pipeline:
         with self.d.wire() as w:
             return [s["title"] for s in w.sessions() if s["title"].startswith(PREFIXES)]
 
+    def registry(self) -> dict[int, str]:
+        with self.d.wire() as w:
+            return {e["pr"]: e.get("status") for e in w.paged("pr_list_page", "prs")}
+
     def until(self, what: str, cond, timeout: float) -> float:
         """Attend `cond` ; rend la durée, ou lève avec l'état du pipeline."""
         t0 = time.monotonic()
@@ -109,6 +113,14 @@ class Pipeline:
                                    f"{self.sessions()} ; PR {self.state()['prs']}")
             time.sleep(0.5)
         return time.monotonic() - t0
+
+    def within(self, timeout: float, cond) -> bool:
+        """`until`, pour un contrôle : faux si rien ne vient à temps."""
+        try:
+            self.until("", cond, timeout)
+        except TimeoutError:
+            return False
+        return True
 
 
 def run(ctx: Ctx) -> None:
@@ -154,18 +166,18 @@ def outcome(ctx: Ctx, p: Pipeline, n: int, name: str) -> None:
               ", ".join(verdicts))
     ctx.check(f"{name} : chaque revue faite sur la tête exacte de la PR",
               reviews and all(map(_exact, reviews)) and pr["head"] in reviews[-1])
-    with p.d.wire() as w:
-        reg = {e["pr"]: e.get("status") for e in w.paged("pr_list_page", "prs")}
-    ctx.check(f"{name} : registre PR à jour", reg.get(pr["number"]) == "merged", reg)
+    # L'item est clos pendant le tour de l'agent ; le démon lit la fusion dans
+    # la sortie de ses outils, donc à la fin de ce tour.
+    merged = p.within(30, lambda: p.registry().get(pr["number"]) == "merged")
+    ctx.check(f"{name} : registre PR à jour", merged, p.registry())
 
 
 def cleanup(ctx: Ctx, p: Pipeline) -> None:
-    try:
-        # 240 s de grâce par worker (CLEAN_GRACE_S), même PR fusionnée.
-        dt = p.until("ménage", lambda: not p.sessions(), 330)
-        ctx.check("ménage : sessions workers et reviewers retirées", True, f"{dt:.0f} s")
-    except TimeoutError as e:
-        ctx.check("ménage : sessions workers et reviewers retirées", False, e)
+    # 240 s de grâce par worker (CLEAN_GRACE_S), même PR fusionnée.
+    t0 = time.monotonic()
+    gone = p.within(330, lambda: not p.sessions())
+    ctx.check("ménage : sessions workers et reviewers retirées", gone,
+              f"{time.monotonic() - t0:.0f} s" if gone else p.sessions())
     trees = p.run("git", "worktree", "list").splitlines()
     ctx.check("ménage : aucun worktree laissé", len(trees) == 1, trees[1:] or "")
 

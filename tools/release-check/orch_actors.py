@@ -13,6 +13,7 @@ import subprocess
 import sys
 import time
 from pathlib import Path
+from typing import Any, Callable
 
 SID = os.environ["AGENTCONTROL_SESSION"]
 BASE = "next_release"
@@ -35,9 +36,24 @@ def tool(*argv: str) -> str:
     return out
 
 
+def patient(what: str, attempt: Callable[[], Any]) -> Any:
+    """Réessaie tant que `attempt` rend None. Un vrai agent met des secondes
+    à agir ; celui-ci peut devancer ce que l'orchestrateur n'inscrit qu'après
+    l'avoir lancé."""
+    for _ in range(120):
+        found = attempt()
+        if found is not None:
+            return found
+        time.sleep(0.5)
+    raise TimeoutError(what)
+
+
 def my_item() -> dict:
-    tasks = json.loads(sh("agentbacklog", "--list", "--json"))
-    return next(t for t in tasks if t.get("agent_id") == SID)
+    def look() -> dict | None:
+        tasks = json.loads(sh("agentbacklog", "--list", "--json"))
+        return next((t for t in tasks if t.get("agent_id") == SID), None)
+
+    return patient("aucun item inscrit au nom de cette session", look)
 
 
 def verdicts(pr: str) -> list[str]:
@@ -131,15 +147,11 @@ def review(prompt: str) -> str:
 
 
 def report(verdict: str, body: str) -> str:
-    """Rend le verdict. Une relecture factice est instantanée : elle peut
-    finir avant que l'orchestrateur ait noté quelle session relit, et le
-    démon refuse alors le verdict en le disant."""
-    for _ in range(60):
+    def send() -> str | None:
         out = mcp_call("agentcontrol_report_verdict", {"verdict": verdict, "body": body})
-        if "no review in progress" not in out:
-            return out
-        time.sleep(0.5)
-    raise RuntimeError(f"verdict toujours refusé : {out}")
+        return None if "no review in progress" in out else out
+
+    return patient("verdict refusé : revue jamais associée à cette session", send)
 
 
 def main() -> None:
