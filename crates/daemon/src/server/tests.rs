@@ -2508,6 +2508,79 @@ async fn resume_detached_failure_settles_state() {
         "blocking resume must surface the spawn failure: {r:?}"
     );
     assert!(!blocked.is_spawning());
+    // prev_state « dead » restauré par le solde (mark_starting
+    // l'avait masqué le temps du handshake).
+    assert_eq!(blocked.meta_snapshot().state, "dead");
+}
+
+/// #575 review : un resume depuis un état NON-asleep (dead, error,
+/// interrupted — les cas du bouton « Reprendre ») matérialise
+/// « starting » pendant le handshake détaché : le client (bannière,
+/// bouton « contexte neuf ») et les gardes anti-doublon en ont
+/// besoin. Un second resume simple est dédupliqué (`already`) au
+/// lieu de relancer le même session/load — qui retomberait sur le
+/// même mur déterministe en cas d'échec.
+#[tokio::test]
+async fn resume_armed_starting_dedups_second_call() {
+    let d = daemon_test("resumearm").await;
+    // Agent ACP dont session/load dure ~2 s : la fenêtre « starting »
+    // est observable entre l'armement et la fin du handshake.
+    let dir = d.root.join("fakebin");
+    std::fs::create_dir_all(&dir).unwrap();
+    let script = dir.join("slow-acp.py");
+    std::fs::write(
+        &script,
+        r#"import sys, json, time
+
+def ok(mid, result):
+    print(json.dumps({"jsonrpc": "2.0", "id": mid, "result": result}), flush=True)
+
+for line in sys.stdin:
+    line = line.strip()
+    if not line:
+        continue
+    msg = json.loads(line)
+    mid = msg.get("id")
+    method = msg.get("method")
+    params = msg.get("params") or {}
+    if mid is None:
+        continue
+    if method == "initialize":
+        ok(mid, {"protocolVersion": 1,
+                 "agentCapabilities": {"loadSession": True}})
+    elif method == "session/load":
+        time.sleep(2)
+        ok(mid, {"sessionId": params.get("sessionId")})
+    elif method == "session/new":
+        ok(mid, {"sessionId": "new-native-1"})
+    elif method == "session/prompt":
+        ok(mid, {"stopReason": "end_turn"})
+"#,
+    )
+    .unwrap();
+    let mut profile = advisor_profile(&[]);
+    profile.name = "slowacp".into();
+    profile.commands = vec![vec!["python3".into(), script.display().to_string()]];
+    d.agents.write().await.insert("slowacp".into(), profile);
+
+    // État d'entrée « dead » — le cas principal du bouton Reprendre.
+    let s = insert_meta_session_agent(&d, "s-arm", "dead", None, "slowacp").await;
+    let r = d
+        .h_resume_session("s-arm".into(), None, false)
+        .await
+        .unwrap();
+    assert!(r.get("already").is_none(), "{r}");
+    // Spawn armé → « starting » matérialisé pour un ex-« dead ».
+    assert_eq!(s.meta_snapshot().state, "starting");
+    assert!(s.is_spawning());
+    // Second resume simple pendant le load → dédupliqué.
+    let r2 = d
+        .h_resume_session("s-arm".into(), None, false)
+        .await
+        .unwrap();
+    assert_eq!(r2["already"], true, "{r2}");
+    // Issue : le handshake aboutit → idle.
+    wait_session_state(&d, "s-arm", "idle").await;
 }
 
 /// #518 review : un respawn `DeadBackend` qui échoue pendant

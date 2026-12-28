@@ -36,7 +36,7 @@ pub(super) enum RespawnWhy {
 struct RespawnJob {
     sid: String,
     s: Arc<Session>,
-    /// État persisté avant leave_asleep — solde d'un spawn échoué
+    /// État persisté avant mark_starting — solde d'un spawn échoué
     /// (settle_failed_respawn) quand plus personne d'autre ne possède
     /// le cycle (#575 review).
     prev_state: String,
@@ -768,7 +768,13 @@ impl Daemon {
             info!("session resumed (error restart): {session}");
             return Ok(json!({"session": session, "restarted": true}));
         }
-        if s.is_alive() && native_id.is_none() {
+        // Spawn déjà armé (resume, wake, /clear en vol) : un second
+        // resume simple ne doit pas doubler le handshake — et sur un
+        // load voué à l'échec (timeout déterministe) le second job
+        // retomberait sur le même mur, réintroduisant le retry que
+        // agent_init_no_retry supprime (#575 review). Le rebind
+        // (native_id) et --fresh restent des supplants volontaires.
+        if native_id.is_none() && (s.is_alive() || s.is_spawning()) {
             return Ok(json!({"session": session, "already": true}));
         }
         // Rebind vers une AUTRE session native : le journal local
@@ -1551,10 +1557,10 @@ impl Daemon {
     }
 
     /// Respawn de l'agent sur sa session native (resume / réveil / message
-    /// agent→agent). Sort "asleep" via leave_asleep — sinon le garde
+    /// agent→agent). Sort "asleep" via mark_starting — sinon le garde
     /// anti-respawn de spawn_agent (state==asleep → bail) stopperait le
-    /// réveil ; en cas d'échec la session retourne à "asleep" pour que le
-    /// prochain envoi retente (une session morte, elle, reste morte).
+    /// réveil ; en cas d'échec la session retourne à un état cohérent
+    /// (settle_failed_respawn) pour que le prochain envoi retente.
     pub(super) async fn respawn(
         self: &Arc<Self>,
         s: &Arc<Session>,
@@ -1590,7 +1596,7 @@ impl Daemon {
             meta.mode.as_deref(),
             &meta.id,
         );
-        // État d'entrée capturé AVANT leave_asleep : c'est lui qui
+        // État d'entrée capturé AVANT la transition : c'est lui qui
         // servira à solder un spawn détaché échoué (le RPC a pu
         // répondre — plus d'appelant pour poser l'état final, #575
         // review). Le agent/mode lookup ci-dessus est fallible : un
@@ -1598,7 +1604,13 @@ impl Daemon {
         // en « starting ». Snapshot frais : `meta` date d'avant
         // l'await sur agents et un sleep concurrent a pu passer.
         let prev_state = s.meta_snapshot().state;
-        s.leave_asleep();
+        // « starting » matérialisé pour TOUS les états d'entrée (pas
+        // seulement asleep) : le handshake part en tâche de fond et
+        // peut durer des minutes — le client (bannière, bouton
+        // « contexte neuf ») et les gardes anti-doublon ont besoin du
+        // signal, et un second resume simple bute sur is_spawning
+        // (#575 review). prev_state reste le solde d'échec.
+        s.mark_starting();
         s.mark_spawning();
         drop(slot);
         // Backend mort mais adaptateur zombie (#518) : kill_for_respawn

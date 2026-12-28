@@ -1236,10 +1236,14 @@ fn session_load_timeout_classification() {
         "session/new: acp session/new: timeout — 180 s",
         "session/load: acp session/load: channel closed",
         "session/load: acp session/load: Session not found",
-        // Timeout LOCAL seulement (« timeout — ») : une erreur
-        // applicative transitoire du load reste retentable.
+        // Timeout LOCAL seulement (« acp session/load: timeout — ») :
+        // une erreur applicative transitoire du load reste retentable,
+        // et le repli session/new après perte de contexte garde son
+        // retry borné — son contexte mentionne « session/load » sans
+        // que ce soit la méthode en timeout.
         "session/load: acp session/load: timeout",
         "session/load: timeout waiting for session lock",
+        "session/new (fallback after session/load): acp session/new: timeout — no response after 180 s",
         "agent exited during init",
     ] {
         assert!(!session_load_timeout(m), "{m}");

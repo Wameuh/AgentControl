@@ -2405,24 +2405,24 @@ impl Session {
     /// État final d'un respawn échoué SANS supplant externe (#575
     /// review) : le RPC a pu répondre avant la fin du handshake, donc
     /// l'appelant ne pose plus l'état — c'est respawn_run qui solde,
-    /// depuis `prev_state` (état capturé avant leave_asleep) :
+    /// depuis `prev_state` (état capturé avant mark_starting) :
     /// - « asleep » → retour en veille, le prochain envoi retentera ;
+    /// - un état d'entrée déjà terminal (« dead », « error »,
+    ///   « interrupted »…) → restauré tel quel : mark_starting
+    ///   l'avait masqué pendant le handshake ;
     /// - un état impliquant un process vivant ou un spawn en vol
-    ///   (« starting » = spawn précédent supplanté par celui-ci, « idle »,
-    ///   « working »…) → plus rien ne possède le cycle : « dead », la
-    ///   reprise reste une action explicite ;
-    /// - « dead »/« error »/« interrupted »… : leave_asleep n'y a pas
-    ///   touché, l'état d'entrée fait déjà foi.
+    ///   (« starting », « idle », « working »…) → plus rien ne
+    ///   possède le cycle : « dead », la reprise reste une action
+    ///   explicite.
     pub fn settle_failed_respawn(&self, prev_state: &str) {
         // Ne solder que si l'état courant reflète encore NOTRE cycle :
-        // leave_asleep n'a touché que « asleep » → « starting », les
-        // autres états d'entrée sont restés tels quels, et « dead » ne
-        // peut venir que de la mort du process de ce spawn
-        // (on_agent_exit non supprimée — un kill externe passe par
-        // kill_for_respawn, déjà filtré par supplant_mark). Tout autre
-        // état courant appartient à un autre cycle — un spawn frère
-        // soldé « asleep » pendant que celui-ci avortait sur le garde
-        // endormi, ou une mort backend (« error ») — et ne doit pas
+        // mark_starting n'a posé que « starting » (peu importe l'état
+        // d'entrée), et « dead » ne peut venir que de la mort du
+        // process de ce spawn (on_agent_exit non supprimée — un kill
+        // externe passe par kill_for_respawn, déjà filtré par
+        // supplant_mark). Tout autre état courant appartient à un
+        // autre cycle — un spawn frère soldé « asleep » pendant que
+        // celui-ci avortait sur le garde endormi — et ne doit pas
         // être écrasé par notre prev_state périmé (#575 review).
         let cur = self.meta_snapshot().state;
         if cur != prev_state && cur != "starting" && cur != "dead" {
@@ -2430,11 +2430,17 @@ impl Session {
         }
         match prev_state {
             "asleep" => self.mark_asleep(),
-            "starting" | "idle" | "working" | "waiting_input" | "compacting" | "running" => {
-                self.mark_dead()
-            }
-            _ => {}
+            "dead" | "error" | "interrupted" => self.restore_state(prev_state),
+            _ => self.mark_dead(),
         }
+    }
+
+    /// Ré-applique un état persisté capturé avant un spawn — solde
+    /// d'échec de settle_failed_respawn pour les états d'entrée qui
+    /// font déjà foi (mark_starting les a masqués le temps du
+    /// handshake).
+    pub fn restore_state(&self, state: &str) {
+        self.set_state(state);
     }
 
     /// Mise en sommeil : état persisté "asleep" posé AVANT le kill —
@@ -2488,6 +2494,16 @@ impl Session {
             return true;
         }
         false
+    }
+
+    /// Spawn armé : la session passe en « starting » quel que soit son
+    /// état d'entrée (#575) — le handshake peut durer des minutes en
+    /// tâche de fond, et « starting » est le signal que lisent le
+    /// client (bannière lifecycle, bouton « contexte neuf ») comme les
+    /// gardes anti-doublon. L'état d'entrée reste connu de l'appelant
+    /// (prev_state du RespawnJob) pour le solde d'échec.
+    pub fn mark_starting(&self) {
+        self.set_state("starting");
     }
 
     /// Process agent joignable ET backend vivant : stdin posé et pas
@@ -2673,9 +2689,11 @@ fn session_load_timeout(msg: &str) -> bool {
     // Forme exacte du timeout LOCAL (« acp session/load: timeout — … »,
     // acp_request_active/inner) : une erreur applicative transitoire
     // du type « timeout waiting for session lock » contient « timeout »
-    // mais pas ce tiret long — elle reste retentable via
-    // load_err_keeps_native (#575 review).
-    m.contains("session/load") && m.contains("timeout —")
+    // mais pas « acp session/load: », et le repli session/new après
+    // perte de contexte préfixe « session/new (fallback after
+    // session/load) » — ce « session/load » est du contexte, pas la
+    // méthode en timeout : elle garde son retry borné (#575 review).
+    m.contains("acp session/load: timeout —")
 }
 
 /// session/load en échec : vrai quand l'erreur signale une session
