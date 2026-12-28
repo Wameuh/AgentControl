@@ -320,7 +320,7 @@ impl Daemon {
             return;
         }
         if self
-            .h_resume_session(by.to_string(), None, false)
+            .resume_session_blocking(by.to_string(), None, false)
             .await
             .is_ok()
         {

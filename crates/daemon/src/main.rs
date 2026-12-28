@@ -80,6 +80,12 @@ struct Config {
     /// (session/watch.rs, server::watchdog).
     #[serde(default)]
     watchdog: server::WatchdogCfg,
+    /// Bornes du handshake `session/load` `[session_load]` : idle
+    /// glissant (lignes + CPU du groupe) et plafond absolu — une
+    /// longue session native muette ne doit plus être tuée à 90 s
+    /// (#575).
+    #[serde(default)]
+    session_load: server::SessionLoadCfg,
     /// Skills agents embarqués : synchronisés dans les répertoires
     /// scannés par chaque provider au spawn et au boot (skills.rs) —
     /// `false` désactive globalement, `[agents.<id>] provision_skills
@@ -123,6 +129,7 @@ impl Default for Config {
             review_queue: server::ReviewQueueCfg::default(),
             compact: server::CompactCfg::default(),
             watchdog: server::WatchdogCfg::default(),
+            session_load: server::SessionLoadCfg::default(),
             provision_skills: true,
             forges: Vec::new(),
             catalog: HashMap::new(),
@@ -507,6 +514,7 @@ async fn serve(root: &std::path::Path) -> Result<()> {
         cfg.review_queue.clone(),
         cfg.compact.clone(),
         cfg.watchdog.clone(),
+        cfg.session_load.clone(),
         cfg.provision_skills,
         cfg.catalog.clone(),
         tcp_token,

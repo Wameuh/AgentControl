@@ -178,6 +178,8 @@ export function sysLineText(ev: AcEvent): string {
     // ---- codes paramétrés simples ----------------------------------------
     case "agent_init_retry":
       return T("sys_agent_init_retry", { err: str(p, "err") });
+    case "agent_init_no_retry":
+      return T("sys_agent_init_no_retry", { err: str(p, "err") });
     case "config_dropped":
       return T("sys_config_dropped", {
         id: str(p, "id"), value: str(p, "value"), err: str(p, "err"),

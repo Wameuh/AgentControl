@@ -150,6 +150,34 @@ async fn daemon_test(tag: &str) -> Arc<Daemon> {
         super::ReviewQueueCfg::default(),
         super::CompactCfg::default(),
         super::WatchdogCfg::default(),
+        super::SessionLoadCfg::default(),
+        false,
+        HashMap::new(),
+        std::sync::Arc::from("test-token"),
+    )
+    .await
+    .unwrap();
+    d
+}
+
+/// daemon_test avec une cfg `[session_load]` explicite — les tests des
+/// bornes (sentinelle `max_secs = 0` → illimité) en ont besoin.
+async fn daemon_test_load(tag: &str, session_load: super::SessionLoadCfg) -> Arc<Daemon> {
+    let root = std::env::temp_dir().join(format!("ac-serveconn-{tag}-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&root);
+    std::fs::create_dir_all(&root).unwrap();
+    let (d, _resumable) = Daemon::open(
+        root,
+        HashMap::new(),
+        super::RetentionCfg::default(),
+        super::A2aCfg::default(),
+        Vec::new(),
+        "127.0.0.1:0".into(),
+        super::OrchCfg::default(),
+        super::ReviewQueueCfg::default(),
+        super::CompactCfg::default(),
+        super::WatchdogCfg::default(),
+        session_load,
         false,
         HashMap::new(),
         std::sync::Arc::from("test-token"),
@@ -2426,6 +2454,260 @@ for line in sys.stdin:
     let m = s.meta_snapshot();
     assert!(m.last_error.is_none(), "{:?}", m.last_error);
     assert_eq!(m.native_session_id.as_deref(), Some("native-err-1"));
+}
+
+/// #575 review : un resume DÉTACHÉ qui échoue ne doit pas laisser la
+/// session dans un état qui ment sur le cycle de vie — le RPC a
+/// répondu dès le spawn armé, plus personne ne pose l'état final.
+/// Cas bloquant : session en « starting » (second resume --fresh
+/// pendant un long session/load — le spawn d'origine est supplanté,
+/// plus personne ne possède l'état) + spawn en échec → avant le fix
+/// elle restait « starting » sans process indéfiniment. Attendu :
+/// « dead » (reprise explicite requise). « asleep » retourne en
+/// veille (prochain envoi retentera), « error » garde son état
+/// d'entrée.
+#[tokio::test]
+async fn resume_detached_failure_settles_state() {
+    let d = daemon_test("resumefail").await;
+    // Agent mort-né : le process sort avant toute réponse ACP —
+    // initialize/session/load/session/new échouent, 2 tentatives.
+    let mut profile = advisor_profile(&[]);
+    profile.name = "failagent".into();
+    profile.commands = vec![vec![
+        "python3".into(),
+        "-c".into(),
+        "import sys; sys.exit(1)".into(),
+    ]];
+    d.agents.write().await.insert("failagent".into(), profile);
+
+    let starting = insert_meta_session_agent(&d, "s-start", "starting", None, "failagent").await;
+    let asleep = insert_meta_session_agent(&d, "s-asleep", "asleep", None, "failagent").await;
+    let errored = insert_meta_session_agent(&d, "s-error", "error", None, "failagent").await;
+
+    // s-start : fresh pendant un load en vol (le scénario du review) ;
+    // les deux autres : resume simple sur leurs états d'entrée.
+    d.h_resume_session("s-start".into(), None, true)
+        .await
+        .unwrap();
+    d.h_resume_session("s-asleep".into(), None, false)
+        .await
+        .unwrap();
+    d.h_resume_session("s-error".into(), None, false)
+        .await
+        .unwrap();
+
+    // Le RPC a répondu spawn armé : spawning retombe à la fin de
+    // spawn_agent, le solde d'état suit dans la même tâche.
+    for s in [&starting, &asleep, &errored] {
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(20);
+        while s.is_spawning() {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "{} still spawning",
+                s.meta_snapshot().id
+            );
+            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        }
+    }
+    wait_session_state(&d, "s-start", "dead").await;
+    wait_session_state(&d, "s-asleep", "asleep").await;
+    // « error » : le process meurt de lui-même en plein handshake →
+    // on_agent_exit peut poser « dead » avant le solde du spawn
+    // (mort non supprimée) ; sinon l'état d'entrée « error » fait
+    // foi. Les deux sont des états terminaux honnêtes — jamais un
+    // « starting »/« working » sans process. Attente comme les deux
+    // autres : `spawning` retombe dans spawn_agent AVANT que
+    // respawn_run ne solde l'état — une assertion immédiate lirait
+    // « starting » dans la fenêtre (#575 review).
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(20);
+    loop {
+        let st = errored.meta_snapshot().state;
+        if matches!(st.as_str(), "dead" | "error") {
+            break;
+        }
+        assert!(std::time::Instant::now() < deadline, "s-error state={st}");
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    }
+
+    // Contrat des appelants internes (resume_session_blocking) : le
+    // spawn est attendu — l'échec est rendu à l'appelant, qui peut
+    // alors jouer son repli (spawn de secours, unclaim…) comme avant
+    // le passage du RPC en non bloquant.
+    let blocked = insert_meta_session_agent(&d, "s-block", "dead", None, "failagent").await;
+    let r = d
+        .resume_session_blocking("s-block".into(), None, false)
+        .await;
+    assert!(
+        r.is_err(),
+        "blocking resume must surface the spawn failure: {r:?}"
+    );
+    assert!(!blocked.is_spawning());
+    // prev_state « dead » restauré par le solde (mark_starting
+    // l'avait masqué le temps du handshake).
+    assert_eq!(blocked.meta_snapshot().state, "dead");
+}
+
+/// #575 review : un resume depuis un état NON-asleep (dead, error,
+/// interrupted — les cas du bouton « Reprendre ») matérialise
+/// « starting » pendant le handshake détaché : le client (bannière,
+/// bouton « contexte neuf ») et les gardes anti-doublon en ont
+/// besoin. Un second resume simple est dédupliqué (`already`) au
+/// lieu de relancer le même session/load — qui retomberait sur le
+/// même mur déterministe en cas d'échec.
+#[tokio::test]
+async fn resume_armed_starting_dedups_second_call() {
+    let d = daemon_test("resumearm").await;
+    // Agent ACP dont session/load dure ~2 s : la fenêtre « starting »
+    // est observable entre l'armement et la fin du handshake.
+    let dir = d.root.join("fakebin");
+    std::fs::create_dir_all(&dir).unwrap();
+    let script = dir.join("slow-acp.py");
+    std::fs::write(
+        &script,
+        r#"import sys, json, time
+
+def ok(mid, result):
+    print(json.dumps({"jsonrpc": "2.0", "id": mid, "result": result}), flush=True)
+
+for line in sys.stdin:
+    line = line.strip()
+    if not line:
+        continue
+    msg = json.loads(line)
+    mid = msg.get("id")
+    method = msg.get("method")
+    params = msg.get("params") or {}
+    if mid is None:
+        continue
+    if method == "initialize":
+        ok(mid, {"protocolVersion": 1,
+                 "agentCapabilities": {"loadSession": True}})
+    elif method == "session/load":
+        time.sleep(2)
+        ok(mid, {"sessionId": params.get("sessionId")})
+    elif method == "session/new":
+        ok(mid, {"sessionId": "new-native-1"})
+    elif method == "session/prompt":
+        ok(mid, {"stopReason": "end_turn"})
+"#,
+    )
+    .unwrap();
+    let mut profile = advisor_profile(&[]);
+    profile.name = "slowacp".into();
+    profile.commands = vec![vec!["python3".into(), script.display().to_string()]];
+    d.agents.write().await.insert("slowacp".into(), profile);
+
+    // État d'entrée « dead » — le cas principal du bouton Reprendre.
+    let s = insert_meta_session_agent(&d, "s-arm", "dead", None, "slowacp").await;
+    let r = d
+        .h_resume_session("s-arm".into(), None, false)
+        .await
+        .unwrap();
+    assert!(r.get("already").is_none(), "{r}");
+    // Spawn armé → « starting » matérialisé pour un ex-« dead ».
+    assert_eq!(s.meta_snapshot().state, "starting");
+    assert!(s.is_spawning());
+    // Second resume simple pendant le load → dédupliqué.
+    let r2 = d
+        .h_resume_session("s-arm".into(), None, false)
+        .await
+        .unwrap();
+    assert_eq!(r2["already"], true, "{r2}");
+    // Issue : le handshake aboutit → idle.
+    wait_session_state(&d, "s-arm", "idle").await;
+}
+
+/// #575 review : la reprise post-crash ne doit pas perdre le prompt
+/// « continue please » quand le CLIENT a gagné la course — son resume
+/// matérialise désormais « starting » (avant : « interrupted » pendant
+/// tout le handshake), et wait_revived_or_done doit couvrir les deux
+/// états. Un spawn frais (/clear, --fresh) ne doit PAS recevoir le
+/// prompt de l'ancien contexte.
+#[tokio::test]
+async fn auto_resume_survives_client_spawn_race() {
+    let d = daemon_test("crashrace").await;
+    install_fake_acp(&d, "fakecap").await;
+
+    // Phase 1 — reprise client du MÊME contexte : le prompt de
+    // reprise post-crash doit être livré une fois le load terminé.
+    let s = insert_meta_session(&d, "s-crash", "interrupted", None).await;
+    d.h_resume_session("s-crash".into(), None, false)
+        .await
+        .unwrap();
+    // La reprise auto voit le spawn armé (« starting »/is_spawning)
+    // et doit attendre sa fin au lieu de rendre la main sans prompt.
+    d.resume_after_crash("s-crash").await;
+    wait_session_state(&d, "s-crash", "idle").await;
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    loop {
+        let evs = s.journal.read_page(&s.dir, None, 200).unwrap();
+        if evs.iter().any(|e| {
+            matches!(&e.kind, proto::EventKind::UserMessage { text, .. } if text == "continue please")
+        }) {
+            break;
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "resume prompt « continue please » not journaled"
+        );
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    }
+
+    // Phase 2 — « resume --fresh » pendant la fenêtre : le spawn
+    // aboutit idle mais sur un NOUVEAU contexte — pas de prompt.
+    let s2 = insert_meta_session(&d, "s-fresh", "interrupted", None).await;
+    d.h_resume_session("s-fresh".into(), None, true)
+        .await
+        .unwrap();
+    d.resume_after_crash("s-fresh").await;
+    wait_session_state(&d, "s-fresh", "idle").await;
+    // Laisse le drain passer puis vérifie l'absence du prompt.
+    tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+    let evs = s2.journal.read_page(&s2.dir, None, 200).unwrap();
+    assert!(
+        !evs.iter().any(|e| {
+            matches!(&e.kind, proto::EventKind::UserMessage { text, .. } if text == "continue please")
+        }),
+        "fresh-context resume must not receive the crash-resume prompt"
+    );
+}
+
+/// #575 review : `[session_load] max_secs = 0` (illimité →
+/// Duration::MAX) ne doit PAS faire paniquer wait_revived_or_done —
+/// `load_max + marge` débordait. La tâche de reprise attend sans
+/// borne et le prompt est quand même livré.
+#[tokio::test]
+async fn auto_resume_unlimited_load_max_no_panic() {
+    let d = daemon_test_load(
+        "crashunlim",
+        super::SessionLoadCfg {
+            idle_secs: 300,
+            max_secs: 0,
+        },
+    )
+    .await;
+    install_fake_acp(&d, "fakecap").await;
+    let s = insert_meta_session(&d, "s-unlim", "interrupted", None).await;
+    d.h_resume_session("s-unlim".into(), None, false)
+        .await
+        .unwrap();
+    // Avant le fix : panic « overflow when adding durations » ici.
+    d.resume_after_crash("s-unlim").await;
+    wait_session_state(&d, "s-unlim", "idle").await;
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    loop {
+        let evs = s.journal.read_page(&s.dir, None, 200).unwrap();
+        if evs.iter().any(|e| {
+            matches!(&e.kind, proto::EventKind::UserMessage { text, .. } if text == "continue please")
+        }) {
+            break;
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "resume prompt « continue please » not journaled"
+        );
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    }
 }
 
 /// #518 review : un respawn `DeadBackend` qui échoue pendant

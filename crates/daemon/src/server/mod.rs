@@ -89,7 +89,7 @@ mod term;
 
 pub use cfg::{
     A2aCfg, AgentConf, AgentProfile, AgentVia, CatalogPatch, CompactCfg, CompactPartial,
-    CompactPolicy, CompactSrc, OrchCfg, RetentionCfg, ReviewQueueCfg, WatchdogCfg,
+    CompactPolicy, CompactSrc, OrchCfg, RetentionCfg, ReviewQueueCfg, SessionLoadCfg, WatchdogCfg,
     DEFAULT_MAX_INSTANCES,
 };
 pub(crate) use orch::OrchProbe;
@@ -485,6 +485,16 @@ pub(super) enum SlotNeed<'a> {
     Respawn(&'a Session),
 }
 
+/// `[session_load]` : `0` lève la borne — idle → seul `max_secs`
+/// s'applique, max → load illimité.
+fn load_bound(secs: u64) -> std::time::Duration {
+    if secs == 0 {
+        std::time::Duration::MAX
+    } else {
+        std::time::Duration::from_secs(secs)
+    }
+}
+
 pub struct Daemon {
     pub root: PathBuf,
     pub sessions: RwLock<HashMap<String, Arc<Session>>>,
@@ -560,6 +570,9 @@ pub struct Daemon {
     /// Watchdog « tour silencieux » `[watchdog]` — seuil de silence
     /// sans event agent, nudge « continue », cadence de la boucle.
     pub watchdog: WatchdogCfg,
+    /// Bornes `session/load` `[session_load]` — idle glissant et
+    /// plafond absolu du replay natif (#575).
+    pub session_load: SessionLoadCfg,
     /// Capacités annoncées par profil agent (modes/models/config) —
     /// moissonnées aux handshakes + config_option_update, persistées
     /// agent_caps.json, sondées par refresh_agent_caps (caps.rs).
@@ -639,6 +652,7 @@ impl Daemon {
         rq: cfg::ReviewQueueCfg,
         compact: CompactCfg,
         watchdog: WatchdogCfg,
+        session_load: SessionLoadCfg,
         provision_skills: bool,
         catalog: HashMap<String, CatalogPatch>,
         tcp_token: std::sync::Arc<str>,
@@ -733,6 +747,7 @@ impl Daemon {
             a2a,
             compact,
             watchdog,
+            session_load,
             caps,
             peer_rate: std::sync::Mutex::new(HashMap::new()),
             spawn_rate: std::sync::Mutex::new(HashMap::new()),
@@ -993,8 +1008,9 @@ impl Daemon {
         // h_resume_session pour ne pas doubler le spawn. Mais le resume
         // client est silencieux : sauter toute la reprise laisserait
         // l'agent relancé sans consigne. Attendre la fin d'un spawn en vol
-        // puis livrer le prompt si la session finit idle.
-        if s.is_alive() && self.wait_revived_or_done(&s, sid).await {
+        // puis livrer le prompt si la session finit idle. is_spawning
+        // couvre la fenêtre « armé mais stdin pas encore posé ».
+        if (s.is_alive() || s.is_spawning()) && self.wait_revived_or_done(&s, sid).await {
             return;
         }
         let meta = s.meta_snapshot();
@@ -1014,10 +1030,10 @@ impl Daemon {
         // le spawn_lock de spawn_agent empêche le doublon, mais le
         // prompt de reprise doit quand même être livré si le spawn
         // client finit idle plutôt que sauter toute la reprise.
-        if s.is_alive() && self.wait_revived_or_done(&s, sid).await {
+        if (s.is_alive() || s.is_spawning()) && self.wait_revived_or_done(&s, sid).await {
             return;
         }
-        if !s.is_alive() {
+        if !s.is_alive() && !s.is_spawning() {
             // Cap a2a + place profil sous slot_lock (une fille
             // spawned_by interrompue au crash doit reprendre une
             // place — #536) ; guard tenu jusqu'au mark_spawning.
@@ -1068,38 +1084,74 @@ impl Daemon {
         }
     }
 
-    /// Spawn en vol (is_alive) : attendre sa fin — l'état reste
-    /// "interrupted" pendant tout le handshake et ne passe à "idle"
-    /// qu'après session/load (borne 2 min, réveillé par les events de la
-    /// session) — puis livrer le prompt de reprise si la session finit
-    /// sans travail ; si elle tourne déjà (prompt client, permission
-    /// rejeuée) quelqu'un la pilote → ne rien envoyer.
+    /// Spawn en vol (is_alive/is_spawning) : attendre sa fin — « starting »
+    /// est matérialisé pour TOUS les états d'entrée depuis #575 (avant,
+    /// un spawn de reprise laissait « interrupted » pendant tout le
+    /// handshake ; la boucle doit couvrir les deux) — puis livrer le
+    /// prompt de reprise si la session finit idle ET que le spawn était
+    /// une vraie reprise du contexte natif (spawn_was_resume : un /clear
+    /// ou un --fresh n'héritent pas de la consigne de l'ancien contexte).
+    /// Le budget suit les bornes `[session_load]` configurables — un
+    /// load légitime peut durer load_max (défaut 1800 s).
     /// Renvoie vrai quand la session est traitée — faux si l'agent est
     /// mort entre-temps : l'appelant reprend la main avec son propre spawn.
     async fn wait_revived_or_done(self: &Arc<Self>, s: &Arc<Session>, sid: &str) -> bool {
         let mut ev_rx = s.events_tx.subscribe();
-        let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(120);
-        while s.is_alive() && s.meta_snapshot().state == "interrupted" {
-            if tokio::time::timeout_at(deadline, ev_rx.recv())
-                .await
-                .is_err()
-            {
+        // Budget = plafond absolu du load configuré + marge handshake
+        // (initialize, session/new de repli, settle post-spawn).
+        let meta = s.meta_snapshot();
+        let load_max = self
+            .agents
+            .read()
+            .await
+            .get(&meta.agent)
+            .and_then(|p| self.spawn_hints(p, &meta).load_max)
+            .unwrap_or(crate::session::HANDSHAKE_SESSION_MAX);
+        // saturating/checked : max_secs = 0 → Duration::MAX (« illimité »)
+        // — l'addition déborderait et panquerait la tâche de reprise,
+        // exactement le scénario que cette attente doit couvrir (#575).
+        let budget = load_max.saturating_add(std::time::Duration::from_secs(120));
+        let deadline = tokio::time::Instant::now().checked_add(budget);
+        loop {
+            let st = s.meta_snapshot().state;
+            let in_flight = (s.is_alive() || s.is_spawning())
+                && matches!(st.as_str(), "interrupted" | "starting");
+            if !in_flight {
+                break;
+            }
+            // Pas de borne (« illimité ») : on attend la transition
+            // d'état — le spawn reste borné par ses propres mécanismes
+            // (handshake, kill, shutdown).
+            let expired = match deadline {
+                Some(dl) => tokio::time::timeout_at(dl, ev_rx.recv()).await.is_err(),
+                None => match ev_rx.recv().await {
+                    Ok(_) | Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => false,
+                    Err(tokio::sync::broadcast::error::RecvError::Closed) => true,
+                },
+            };
+            if expired {
                 break; // borne atteinte — spawn très lent ou bloqué
             }
         }
-        if !s.is_alive() {
+        if !s.is_alive() && !s.is_spawning() {
             return false;
         }
         let st = s.meta_snapshot().state;
         match st.as_str() {
-            "idle" => {
+            "idle" if s.spawn_was_resume() => {
                 info!("{sid}: already relaunched — sending « {AUTO_RESUME_PROMPT} »");
                 self.send_resume_prompt(s, sid).await;
             }
-            "interrupted" => {
+            "idle" => {
+                debug!("{sid}: relaunched on a fresh context — auto resume prompt skipped")
+            }
+            "interrupted" | "starting" => {
                 // Le cas que la reprise auto devait couvrir : visible
                 // (le spawn peut être simplement lent, pas bloqué).
-                warn!("{sid}: spawn in flight for over 2 min — resume prompt not sent");
+                warn!(
+                    "{sid}: spawn in flight for over {} s — resume prompt not sent",
+                    budget.as_secs()
+                );
             }
             _ => debug!("{sid}: already relaunched (state {st}) — auto resume skipped"),
         }
@@ -1395,6 +1447,8 @@ impl Daemon {
                 .collect(),
             advisor_models: profile.advisor_models.clone(),
             skills_roots,
+            load_idle: Some(load_bound(self.session_load.idle_secs)),
+            load_max: Some(load_bound(self.session_load.max_secs)),
         }
     }
 

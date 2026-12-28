@@ -2935,7 +2935,10 @@ impl Daemon {
         // La tentative compte même si le resume échoue (spawn en vol,
         // agent non respawnable) : sinon une session irrécupérable
         // retenterait à chaque gap indéfiniment.
-        match self.h_resume_session(sid.to_string(), None, false).await {
+        match self
+            .resume_session_blocking(sid.to_string(), None, false)
+            .await
+        {
             Ok(_) => {
                 if let Ok(s) = self.get_session(sid).await {
                     s.emit(EventKind::sys(
@@ -3010,7 +3013,7 @@ impl Daemon {
             return true;
         }
         if self
-            .h_resume_session(sid.clone(), None, false)
+            .resume_session_blocking(sid.clone(), None, false)
             .await
             .is_ok()
         {

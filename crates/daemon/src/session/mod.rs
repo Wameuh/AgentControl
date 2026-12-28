@@ -20,6 +20,9 @@ mod ratelimit;
 mod steps;
 mod watch;
 
+/// Défauts compilés des bornes session/load — budget d'attente de
+/// wait_revived_or_done quand le spawn en vol n'a pas de hints.
+pub(crate) use agent::HANDSHAKE_SESSION_MAX;
 /// Issue d'un steer_queued — le serveur la traduit en {delivered, reason}.
 pub(crate) use prompt::SteerOutcome;
 
@@ -115,6 +118,11 @@ pub(crate) struct SpawnHints {
     /// `<cwd>/<dir-provider>` — calculés par le serveur depuis le profil
     /// + `provision_skills`, skills.rs). Vide = pas de provisionnement.
     pub skills_roots: Vec<PathBuf>,
+    /// Bornes `session/load` résolues depuis `[session_load]`
+    /// (config.toml — #575) : None = défauts compilés du handshake
+    /// (spawns hors serveur, tests).
+    pub load_idle: Option<std::time::Duration>,
+    pub load_max: Option<std::time::Duration>,
 }
 
 pub struct Session {
@@ -433,6 +441,15 @@ pub struct Session {
     /// avant la fin du handshake : les envois doivent s'enfiler, un drain
     /// livrerait un "Session not found" sur l'agent pas encore prêt.
     spawning: std::sync::atomic::AtomicBool,
+    /// Le DERNIER spawn a-t-on tenté un session/load du contexte
+    /// natif existant (resume_native_id effectif — après
+    /// force_new_context) ? Pose par spawn_agent sous le spawn_lock,
+    /// donc toujours frais quand lu après la fin d'un spawn. Sert à
+    /// wait_revived_or_done : le prompt « continue please » de la
+    /// reprise post-crash n'a de sens que pour une vraie reprise du
+    /// même contexte — un /clear ou un --fresh n'y a pas droit
+    /// (#575 review).
+    last_spawn_resume: std::sync::atomic::AtomicBool,
     /// Clés « mode »/« model » pour lesquelles un appel EXTERNE a été
     /// parqué pendant le spawn en cours (config_parked → pending_config)
     /// — apply_spawn_config ne doit pas ré-imposer la config de
@@ -828,6 +845,7 @@ impl Session {
             catalogue_override_active: std::sync::atomic::AtomicBool::new(false),
             catalogue_apply_lock: tokio::sync::Mutex::new(()),
             spawning: std::sync::atomic::AtomicBool::new(false),
+            last_spawn_resume: std::sync::atomic::AtomicBool::new(false),
             spawn_user_cfg: Mutex::new(std::collections::BTreeSet::new()),
             runner_active: std::sync::atomic::AtomicBool::new(false),
             wake_pending: std::sync::atomic::AtomicBool::new(false),

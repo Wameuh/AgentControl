@@ -539,6 +539,12 @@ authDialog.resumeAuthErrorSessions = async (agent, conn) => {
         s.state === "error",
     )
     .map((s) => s.id);
+  // resume_session répond dès que le spawn est armé (#575) — la
+  // boucle reste séquentielle pour borner le débit RPC, mais les
+  // handshakes partent en parallèle (une session = un spawn, les
+  // caps daemon gouvernent la concurrence réelle). Le .catch
+  // conserve le caractère best-effort : une session refusée
+  // n'empêche pas les suivantes.
   for (const id of ids) {
     await call("resume_session", { session: id, conn }).catch(() => {});
   }

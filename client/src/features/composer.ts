@@ -2013,9 +2013,10 @@ export class Composer {
     $("btn-cancel").onclick = () =>
       app.current && call("cancel", { session: app.current.id }).catch((e) => showErr(String(e)));
 
-    // Reprise d'un agent mort : spawn + session/load peuvent durer
-    // plusieurs secondes — le bouton montre l'attente, l'échec part en
-    // toast persistant (dialogue fermé à ce stade).
+    // Reprise d'un agent mort : resume_session répond dès le spawn
+    // armé (#575) — le session/load long continue en tâche de fond et
+    // sa progression arrive par les events ; l'échec de l'ARMEMENT
+    // part en toast persistant (dialogue fermé à ce stade).
     const resumeBtn = $("btn-resume") as HTMLButtonElement;
     resumeBtn.onclick = async () => {
       if (!app.current) return;

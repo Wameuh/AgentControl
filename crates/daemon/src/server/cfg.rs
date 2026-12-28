@@ -1519,6 +1519,39 @@ impl Default for WatchdogCfg {
     }
 }
 
+/// Bornes du handshake `session/load` (section `[session_load]` de
+/// config.toml, #575) : le replay d'une très longue session native
+/// peut rester des minutes sans émettre une ligne ACP tout en
+/// travaillant — l'idle glissant (lignes émises + jiffies CPU du
+/// groupe de process) doit laisser cette marge sans tuer un agent
+/// vivant, tout en bornant un agent réellement bloqué.
+#[derive(Debug, Clone, serde::Deserialize)]
+pub struct SessionLoadCfg {
+    /// Silence max sans activity agent/CPU pendant `session/load`, en
+    /// secondes (défaut 300 — 90 s tuait les longues sessions muettes).
+    /// `0` = pas de borne idle : seul `max_secs` s'applique.
+    #[serde(default = "d300u64")]
+    pub idle_secs: u64,
+    /// Plafond absolu du `session/load`, en secondes (défaut 1800).
+    /// `0` = illimité (déconseillé : un agent fuité bloquerait le
+    /// spawn indéfiniment).
+    #[serde(default = "d1800u64")]
+    pub max_secs: u64,
+}
+
+fn d1800u64() -> u64 {
+    1800
+}
+
+impl Default for SessionLoadCfg {
+    fn default() -> Self {
+        Self {
+            idle_secs: 300,
+            max_secs: 1800,
+        }
+    }
+}
+
 /// Override `[catalog.<name>]` d'une entrée du catalogue embarqué
 /// (config.toml — relu au démarrage, pas de hot-reload) : repointe les
 /// métadonnées et la source d'installation vers un fork/miroir sans
