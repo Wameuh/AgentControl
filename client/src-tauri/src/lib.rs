@@ -117,15 +117,18 @@ pub fn run() {
     // connaît aucun moteur IM, on retire la variable — GTK retombe
     // sur le cache du système, où ibus/fcitx sont présents. Posé
     // avant gtk_init (Builder::run), donc avant tout chargement de
-    // module. Le .deb n'est pas concerné : sa GTK_IM_MODULE_FILE
-    // pointe déjà vers le cache système qui contient les moteurs.
+    // module. Restreint à l'AppImage (APPDIR posé par linuxdeploy) :
+    // un GTK_IM_MODULE_FILE système pointerait vers un cache
+    // légitime qu'on ne veut pas défaire.
     #[cfg(target_os = "linux")]
-    if let Ok(f) = std::env::var("GTK_IM_MODULE_FILE") {
-        let has_engine = std::fs::read_to_string(&f)
-            .map(|c| c.contains("ibus") || c.contains("fcitx"))
-            .unwrap_or(false);
-        if !has_engine {
-            unsafe { std::env::remove_var("GTK_IM_MODULE_FILE") };
+    if std::env::var_os("APPDIR").is_some() {
+        if let Ok(f) = std::env::var("GTK_IM_MODULE_FILE") {
+            let has_engine = std::fs::read_to_string(&f)
+                .map(|c| c.contains("ibus") || c.contains("fcitx"))
+                .unwrap_or(false);
+            if !has_engine {
+                unsafe { std::env::remove_var("GTK_IM_MODULE_FILE") };
+            }
         }
     }
     let context = tauri::generate_context!();
@@ -185,19 +188,23 @@ pub fn run() {
             // (CJK, dead keys/compose affichés en preedit) semblent
             // inertes dans le composer. On le réactive quand le webkit
             // lié est assez récent pour le fix upstream du positionnement
-            // (WebKitGTK ≥ 2.44 — en dessous on garde le comportement
-            // wry pour ne pas réintroduire tauri#5986).
+            // (WebKitGTK ≥ 2.44.2 — « Avoid notifying an empty cursor
+            // rectangle to input methods » n'arrive qu'en 2.44.2 ; en
+            // dessous on garde le comportement wry pour ne pas
+            // réintroduire tauri#5986).
             #[cfg(target_os = "linux")]
             if let Some(w) = app.get_webview_window("main") {
                 let _ = w.with_webview(|wv| {
                     use webkit2gtk::{InputMethodContextExt, WebViewExt};
-                    let (major, minor) = unsafe {
+                    let (major, minor, micro) = unsafe {
                         (
                             webkit2gtk::ffi::webkit_get_major_version(),
                             webkit2gtk::ffi::webkit_get_minor_version(),
+                            webkit2gtk::ffi::webkit_get_micro_version(),
                         )
                     };
-                    if major > 2 || (major == 2 && minor >= 44) {
+                    // Plancher ≥ (2, 44, 2) — comparaison lexicographique.
+                    if (major, minor, micro) >= (2, 44, 2) {
                         if let Some(im) = wv.inner().input_method_context() {
                             im.set_enable_preedit(true);
                         }
