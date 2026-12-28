@@ -1,16 +1,24 @@
 """Filet de CI du contrôle de release, qui sinon ne s'exécute qu'avant une
-release : il refuse de lancer un démon là où il pourrait tuer des agents
-vivants, et ne laisse aucun process derrière lui.
+release : il s'importe, choisit les bonnes versions, et refuse de lancer un
+démon là où il pourrait tuer des agents vivants.
 """
+import contextlib
+import importlib
+import io
 import subprocess
 import sys
 import tempfile
 import unittest
 from pathlib import Path
+from types import SimpleNamespace
+from unittest import mock
 
 HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE))
 
+import artifacts  # noqa: E402
+import release_check  # noqa: E402
+from checks import FAIL, PASS, SKIP, Check, Ctx, verdict  # noqa: E402
 from sandbox import Sandbox  # noqa: E402
 
 # Prend un nom de process, adopte les orphelins nés sous lui (comme le
@@ -51,7 +59,8 @@ class Detach(unittest.TestCase):
 
 class Bac(unittest.TestCase):
     def test_ferme_aussi_ce_qui_a_perdu_sa_marque(self):
-        # sshd réécrit son environnement pour y afficher son titre.
+        # sshd réécrit son environnement pour y afficher son titre. Ici, `env`
+        # est tout ce que reçoit le process : la marque n'y est pas.
         with tempfile.TemporaryDirectory() as tmp:
             box = Sandbox(Path(tmp) / "bac", "test")
             p = box.spawn(["sleep", "60"], env={"PATH": "/usr/bin:/bin"},
@@ -59,6 +68,41 @@ class Bac(unittest.TestCase):
             self.assertTrue(p.alive())
             box.close()
             self.assertFalse(p.alive())
+
+
+class Versions(unittest.TestCase):
+    KNOWN = ["0.9.0", "0.10.3", "0.11.0-rc.9", "0.11.0-rc.38"]
+
+    def test_derniere_stable_et_derniere_rc(self):
+        self.assertEqual(sorted(reversed(self.KNOWN), key=artifacts.rank), self.KNOWN)
+        self.assertEqual(artifacts.choose(self.KNOWN, "0.11.0"), ("0.10.3", "0.11.0-rc.38"))
+        self.assertEqual(artifacts.choose(self.KNOWN + ["0.11.0"], "0.11.1"), ("0.11.0", None))
+
+    def test_version_pas_encore_montee(self):
+        with self.assertRaises(artifacts.Unprepared):
+            artifacts.choose(self.KNOWN + ["0.11.0"], "0.11.0")
+
+
+class Verdict(unittest.TestCase):
+    def test_un_non_teste_n_est_pas_un_go(self):
+        def of(*cases):
+            return verdict([Check(1, "s", "n", st, blocking=b) for st, b in cases])
+        self.assertEqual(of((PASS, True), (FAIL, False), (SKIP, False)), "GO")
+        self.assertEqual(of((PASS, True), (SKIP, True)), "GO SOUS RÉSERVE")
+        self.assertEqual(of((SKIP, True), (FAIL, True)), "NO-GO")
+
+
+class Scenarios(unittest.TestCase):
+    def test_tous_importables(self):
+        for name in release_check.SCENARIOS:
+            self.assertTrue(callable(importlib.import_module(f"scn_{name}").run), name)
+
+    def test_un_scenario_qui_ne_s_importe_pas_est_un_echec(self):
+        ctx = Ctx(work=HERE, candidate=HERE, previous=HERE, previous_version="0.0.0")
+        with (mock.patch.dict(sys.modules, {"scn_nested": None}),
+              contextlib.redirect_stdout(io.StringIO())):
+            release_check.play(ctx, ["nested"], SimpleNamespace(verify=str))
+        self.assertEqual(verdict(ctx.checks), "NO-GO")
 
 
 if __name__ == "__main__":

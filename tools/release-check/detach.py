@@ -21,7 +21,7 @@ Usage :
 
 `--wait` recopie la sortie et rend le code retour de la commande ; tuer
 `detach.py` n'interrompt pas la commande, sa sortie reste dans son journal.
-Sans `--wait`, imprime `{"pid": …, "start": …}` et rend la main.
+Sans `--wait`, imprime `{"pid": …, "start": …, "log": …}` et rend la main.
 
 Linux uniquement (/proc).
 """
@@ -210,7 +210,7 @@ def run(a: argparse.Namespace, argv: list[str], log: str) -> int:
         print(f"detach: {e}", file=sys.stderr)
         return 121
     if not a.wait:
-        print(json.dumps(info))
+        print(json.dumps({**info, "log": log}))
         return 0
     print(f"detach: pid {info['pid']}, sortie : {log}", file=sys.stderr)
     with open(log, errors="replace") as out:
