@@ -2402,6 +2402,27 @@ impl Session {
         self.set_state("asleep");
     }
 
+    /// État final d'un respawn échoué SANS supplant externe (#575
+    /// review) : le RPC a pu répondre avant la fin du handshake, donc
+    /// l'appelant ne pose plus l'état — c'est respawn_run qui solde,
+    /// depuis `prev_state` (état capturé avant leave_asleep) :
+    /// - « asleep » → retour en veille, le prochain envoi retentera ;
+    /// - un état impliquant un process vivant ou un spawn en vol
+    ///   (« starting » = spawn précédent supplanté par celui-ci, « idle »,
+    ///   « working »…) → plus rien ne possède le cycle : « dead », la
+    ///   reprise reste une action explicite ;
+    /// - « dead »/« error »/« interrupted »… : leave_asleep n'y a pas
+    ///   touché, l'état d'entrée fait déjà foi.
+    pub fn settle_failed_respawn(&self, prev_state: &str) {
+        match prev_state {
+            "asleep" => self.mark_asleep(),
+            "starting" | "idle" | "working" | "waiting_input" | "compacting" | "running" => {
+                self.mark_dead()
+            }
+            _ => {}
+        }
+    }
+
     /// Mise en sommeil : état persisté "asleep" posé AVANT le kill —
     /// accepting_prompts() rend faux dès ici, donc un envoi tombé dans
     /// la fenêtre s'enfile pour le réveil au lieu d'être livré à un

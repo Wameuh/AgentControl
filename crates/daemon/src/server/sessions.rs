@@ -36,7 +36,10 @@ pub(super) enum RespawnWhy {
 struct RespawnJob {
     sid: String,
     s: Arc<Session>,
-    was_asleep: bool,
+    /// État persisté avant leave_asleep — solde d'un spawn échoué
+    /// (settle_failed_respawn) quand plus personne d'autre ne possède
+    /// le cycle (#575 review).
+    prev_state: String,
     gen0: u64,
     cmd: Vec<String>,
     envs: HashMap<String, String>,
@@ -1533,9 +1536,6 @@ impl Daemon {
         slot: tokio::sync::MutexGuard<'_, ()>,
     ) -> Result<RespawnJob> {
         let meta = s.meta_snapshot();
-        // Avant leave_asleep : un refus laisse la session endormie/morte,
-        // pas bloquée en « starting ».
-        let was_asleep = s.leave_asleep();
         let profile = self
             .agents
             .read()
@@ -1549,6 +1549,15 @@ impl Daemon {
             meta.mode.as_deref(),
             &meta.id,
         );
+        // État d'entrée capturé AVANT leave_asleep : c'est lui qui
+        // servira à solder un spawn détaché échoué (le RPC a pu
+        // répondre — plus d'appelant pour poser l'état final, #575
+        // review). Le agent/mode lookup ci-dessus est fallible : un
+        // refus doit laisser la session dans son état d'entrée, pas
+        // en « starting ». Snapshot frais : `meta` date d'avant
+        // l'await sur agents et un sleep concurrent a pu passer.
+        let prev_state = s.meta_snapshot().state;
+        s.leave_asleep();
         s.mark_spawning();
         drop(slot);
         // Backend mort mais adaptateur zombie (#518) : kill_for_respawn
@@ -1571,7 +1580,7 @@ impl Daemon {
         Ok(RespawnJob {
             sid: meta.id.clone(),
             s: Arc::clone(s),
-            was_asleep,
+            prev_state,
             gen0,
             cmd,
             envs,
@@ -1615,15 +1624,17 @@ impl Daemon {
             job.s.kill().await;
             return Ok(());
         }
-        // Rendormir seulement si rien d'externe n'a repris la session
-        // pendant le spawn : les tentatives incrémentent spawn_gen à
-        // chaque essai (generation() != gen0 même sans intervention —
-        // comparaison inutilisable ici), mais seul un kill/rebind
-        // EXTERNE (clear, sleep, delete) pose supplant_mark au-delà de
-        // gen0 — le kill interne d'un handshake raté n'en fait pas
-        // partie et ne doit pas empêcher le retour à asleep.
-        if r.is_err() && job.was_asleep && job.s.supplant_mark() <= job.gen0 {
-            job.s.mark_asleep();
+        // Solde l'état final seulement si rien d'externe n'a repris la
+        // session pendant le spawn : kill_for_respawn pose
+        // supplant_mark au-delà de gen0 (clear, sleep, delete, un
+        // second resume — son propre RespawnJob soldera alors).
+        // L'état restauré dépend de prev_state : « asleep » → veille
+        // (le prochain envoi retentera) ; un état impliquant un
+        // process/spawn → « dead » explicite ; « dead »/« error »…
+        // déjà honnêtes (#575 review — sinon un resume --fresh pendant
+        // un long load laissait la session coincée en « starting »).
+        if r.is_err() && job.s.supplant_mark() <= job.gen0 {
+            job.s.settle_failed_respawn(&job.prev_state);
         }
         // Spawn atterri sur un NOUVEAU sid natif (fallback load→new) :
         // l'override catalogue du sid précédent ne s'applique pas —

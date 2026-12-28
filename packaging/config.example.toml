@@ -72,6 +72,18 @@ auto_resume = true
 # provision_skills = true
 
 # ---------------------------------------------------------------------------
+# session/load bounds — patience during the ACP replay handshake when a
+# session is resumed. `idle_secs`: sliding window without agent output
+# OR CPU activity in the agent's process group before the load is
+# declared stuck (0 = only max_secs applies). `max_secs`: absolute cap.
+# Long native sessions can parse their journal for minutes without
+# emitting a line — keep idle_secs generous.
+# ---------------------------------------------------------------------------
+# [session_load]
+# idle_secs = 300
+# max_secs = 1800
+
+# ---------------------------------------------------------------------------
 # Retention / storage — a janitor enforces these limits periodically.
 # ---------------------------------------------------------------------------
 [retention]

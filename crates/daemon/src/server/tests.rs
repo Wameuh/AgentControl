@@ -2429,6 +2429,73 @@ for line in sys.stdin:
     assert_eq!(m.native_session_id.as_deref(), Some("native-err-1"));
 }
 
+/// #575 review : un resume DÉTACHÉ qui échoue ne doit pas laisser la
+/// session dans un état qui ment sur le cycle de vie — le RPC a
+/// répondu dès le spawn armé, plus personne ne pose l'état final.
+/// Cas bloquant : session en « starting » (second resume --fresh
+/// pendant un long session/load — le spawn d'origine est supplanté,
+/// plus personne ne possède l'état) + spawn en échec → avant le fix
+/// elle restait « starting » sans process indéfiniment. Attendu :
+/// « dead » (reprise explicite requise). « asleep » retourne en
+/// veille (prochain envoi retentera), « error » garde son état
+/// d'entrée.
+#[tokio::test]
+async fn resume_detached_failure_settles_state() {
+    let d = daemon_test("resumefail").await;
+    // Agent mort-né : le process sort avant toute réponse ACP —
+    // initialize/session/load/session/new échouent, 2 tentatives.
+    let mut profile = advisor_profile(&[]);
+    profile.name = "failagent".into();
+    profile.commands = vec![vec![
+        "python3".into(),
+        "-c".into(),
+        "import sys; sys.exit(1)".into(),
+    ]];
+    d.agents.write().await.insert("failagent".into(), profile);
+
+    let starting = insert_meta_session_agent(&d, "s-start", "starting", None, "failagent").await;
+    let asleep = insert_meta_session_agent(&d, "s-asleep", "asleep", None, "failagent").await;
+    let errored = insert_meta_session_agent(&d, "s-error", "error", None, "failagent").await;
+
+    // s-start : fresh pendant un load en vol (le scénario du review) ;
+    // les deux autres : resume simple sur leurs états d'entrée.
+    d.h_resume_session("s-start".into(), None, true)
+        .await
+        .unwrap();
+    d.h_resume_session("s-asleep".into(), None, false)
+        .await
+        .unwrap();
+    d.h_resume_session("s-error".into(), None, false)
+        .await
+        .unwrap();
+
+    // Le RPC a répondu spawn armé : spawning retombe à la fin de
+    // spawn_agent, le solde d'état suit dans la même tâche.
+    for s in [&starting, &asleep, &errored] {
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(20);
+        while s.is_spawning() {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "{} still spawning",
+                s.meta_snapshot().id
+            );
+            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        }
+    }
+    wait_session_state(&d, "s-start", "dead").await;
+    wait_session_state(&d, "s-asleep", "asleep").await;
+    // « error » : le process meurt de lui-même en plein handshake →
+    // on_agent_exit peut poser « dead » avant le solde du spawn
+    // (mort non supprimée) ; sinon l'état d'entrée « error » fait
+    // foi. Les deux sont des états terminaux honnêtes — jamais un
+    // « starting »/« working » sans process.
+    let st = errored.meta_snapshot().state;
+    assert!(
+        matches!(st.as_str(), "dead" | "error"),
+        "s-error state={st}"
+    );
+}
+
 /// #518 review : un respawn `DeadBackend` qui échoue pendant
 /// session/load (backend mort à chaque tentative) ne doit PAS
 /// `mark_dead()` — l'état « dead » exclut la session de
