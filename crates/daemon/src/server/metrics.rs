@@ -69,7 +69,7 @@ pub(crate) fn metrics_path(cfg: &cfg::OrchCfg) -> PathBuf {
 /// (asleep/idle compris — nudgeable n'est pas mort) ; `working` =
 /// sous-ensemble EN ACTIVITÉ — non-asleep et sans waiter ac-wait
 /// vivant (le budget `max_working`, même règle que `counts_as_working`).
-fn build_sample(tasks: &[Task], metas: &[SessionMeta]) -> Value {
+fn build_sample(tasks: &[Task], metas: &[SessionMeta], spec_waiting: usize) -> Value {
     let pending = tasks.iter().filter(|t| task_status(t) == "pending").count();
     let poppable = tasks
         .iter()
@@ -116,6 +116,10 @@ fn build_sample(tasks: &[Task], metas: &[SessionMeta]) -> Value {
         "wip": wip,
         "workers_alive": workers_alive,
         "working": working,
+        // Items spec'd (`agent=`) sans slot compatible ce tick —
+        // une starvation structurelle devient visible dans la série
+        // au lieu de ne vivre que dans le statut instantané (#577).
+        "spec_waiting": spec_waiting,
         "by_repo": by_repo
             .into_iter()
             .map(|(k, (p, w))| (k, json!({ "pending": p, "wip": w })))
@@ -138,9 +142,14 @@ impl OrchProbe {
     /// Concurrence : appelé depuis la tâche `orch_loop` seule →
     /// l'append est séquentiel et la compaction (read→rewrite→rename)
     /// ne peut pas perdre un append concurrent.
-    pub(crate) fn metrics_sample(&self, tasks: &[Task], metas: &[SessionMeta]) {
+    pub(crate) fn metrics_sample(
+        &self,
+        tasks: &[Task],
+        metas: &[SessionMeta],
+        spec_waiting: usize,
+    ) {
         let path = metrics_path(&self.cfg.read().unwrap());
-        let line = match serde_json::to_string(&build_sample(tasks, metas)) {
+        let line = match serde_json::to_string(&build_sample(tasks, metas, spec_waiting)) {
             Ok(l) => l,
             Err(e) => {
                 warn!("metrics: sample serialization: {e}");
@@ -668,7 +677,7 @@ mod tests {
             meta(Some("feature:backlog-manager"), "idle"),
             meta(None, "working"),
         ];
-        let s = build_sample(&tasks, &metas);
+        let s = build_sample(&tasks, &metas, 0);
         assert_eq!(s["pending"], 3);
         assert_eq!(s["poppable"], 2); // le dep-bloqué ne compte pas
         assert_eq!(s["wip"], 1);
@@ -678,6 +687,7 @@ mod tests {
         assert_eq!(s["working"], 1);
         assert_eq!(s["by_repo"]["AgentControl"]["pending"], 2);
         assert_eq!(s["by_repo"]["AgentControl"]["wip"], 1);
+        assert_eq!(s["spec_waiting"], 0);
         assert!(s["ts"].as_f64().unwrap() > 0.0);
     }
 

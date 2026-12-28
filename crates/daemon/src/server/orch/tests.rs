@@ -616,6 +616,28 @@ fn pool_next_entry_for_spec_agent() {
 }
 
 #[test]
+fn spec_wait_reason_distingue_structurel_et_conjoncturel() {
+    // #577 : un item spec'd sur un profil ABSENT du pool est un
+    // problème de configuration (structurel) — la raison affichée ne
+    // doit pas le noyer dans un « slots pleins » générique.
+    let entries = vec![pool_entry("devin", 1)];
+    assert_eq!(
+        spec_wait_reason(&entries, "claude"),
+        "no pool entry declares this agent"
+    );
+    // Profil déclaré → attente conjoncturelle (slots pleins ce tick).
+    let entries = vec![pool_entry("devin", 1), pool_entry("claude", 1)];
+    assert_eq!(
+        spec_wait_reason(&entries, "claude"),
+        "no free slot this tick"
+    );
+    assert_eq!(
+        spec_wait_reason(&entries, "devin"),
+        "no free slot this tick"
+    );
+}
+
+#[test]
 fn err_recover_verdict_bounded_ladder() {
     let now = 10_000.0;
     let empty = json!({});
