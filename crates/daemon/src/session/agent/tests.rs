@@ -1218,6 +1218,182 @@ fn load_err_classification() {
     }
 }
 
+/// #575 : seul le timeout du session/load LUI-MÊME désarme le retry —
+/// une borne déterministe retomberait sur le même mur au second
+/// essai. Les timeouts d'initialize/session/new et les erreurs load
+/// non-timeout gardent le retry borné.
+#[test]
+fn session_load_timeout_classification() {
+    for m in [
+        "session/load: acp session/load: timeout — 300 s without agent or process activity",
+        "session/load: acp session/load: timeout — max 1800 s exceeded",
+        "acp session/load: timeout",
+    ] {
+        assert!(session_load_timeout(m), "{m}");
+    }
+    for m in [
+        "initialize: acp initialize: timeout — 60 s",
+        "session/new: acp session/new: timeout — 180 s",
+        "session/load: acp session/load: channel closed",
+        "session/load: acp session/load: Session not found",
+        "agent exited during init",
+    ] {
+        assert!(!session_load_timeout(m), "{m}");
+    }
+}
+
+/// Faux agent « session/load à comportement scripté » (#575) :
+/// `mode` = "hang" (le load dort sans rien émettre — agent muet ET
+/// inerte) ou "busy" (le load boucle en CPU ~2,5 s sans rien émettre
+/// — agent muet mais vivant). Chaque requête est loguée dans
+/// req.log.
+fn fake_agent_load_mode(dir: &Path, mode: &str) -> PathBuf {
+    let script = dir.join(format!("fake-agent-load-{mode}.py"));
+    let log = dir.join("req.log");
+    let load_branch = match mode {
+        "hang" => r#"time.sleep(60)"#,
+        "busy" => {
+            r#"t0 = time.time()
+        while time.time() - t0 < 2.5:
+            pass"#
+        }
+        other => panic!("unknown load mode {other}"),
+    };
+    std::fs::write(
+        &script,
+        format!(
+            r#"import sys, json, time
+
+LOG = {log:?}
+
+def ok(mid, result):
+    print(json.dumps({{"jsonrpc": "2.0", "id": mid, "result": result}}), flush=True)
+
+def err(mid, message):
+    print(json.dumps({{"jsonrpc": "2.0", "id": mid,
+        "error": {{"code": -32000, "message": message}}}}), flush=True)
+
+for line in sys.stdin:
+    line = line.strip()
+    if not line:
+        continue
+    msg = json.loads(line)
+    mid = msg.get("id")
+    method = msg.get("method")
+    params = msg.get("params") or {{}}
+    if mid is None:
+        continue
+    with open(LOG, "a") as f:
+        f.write(json.dumps({{"method": method}}) + "\n")
+    if method == "initialize":
+        ok(mid, {{"protocolVersion": 1,
+                 "agentCapabilities": {{"loadSession": True}}}})
+    elif method == "session/load":
+        {load_branch}
+        ok(mid, {{"sessionId": params.get("sessionId")}})
+    elif method == "session/new":
+        ok(mid, {{"sessionId": "new-native-1"}})
+    elif method == "session/prompt":
+        ok(mid, {{"stopReason": "end_turn"}})
+"#,
+            log = log.display().to_string(),
+            load_branch = load_branch,
+        ),
+    )
+    .unwrap();
+    script
+}
+
+fn load_bounds(idle_secs: u64, max_secs: u64) -> SpawnHints {
+    SpawnHints {
+        load_idle: Some(std::time::Duration::from_secs(idle_secs)),
+        load_max: Some(std::time::Duration::from_secs(max_secs)),
+        ..Default::default()
+    }
+}
+
+/// #575 : un agent muet ET inerte (ni ligne ACP, ni jiffies CPU)
+/// pendant `load_idle` est tué — et le timeout session/load ne doit
+/// PAS être retenté (même borne déterministe → même échec, burn de
+/// spawns). Un seul session/load dans req.log.
+#[tokio::test]
+async fn load_silent_inert_agent_killed_once() {
+    let Some(py) = python() else {
+        eprintln!("python missing — test skipped");
+        return;
+    };
+    let (s, dir) = tmp_session("loadhang", "native-hang");
+    let agent = fake_agent_load_mode(&dir, "hang");
+    let cmd = vec![py, agent.display().to_string()];
+    let r = s
+        .spawn_agent(
+            &cmd,
+            &Default::default(),
+            Some("native-hang".into()),
+            true,
+            json!([]),
+            None,
+            load_bounds(1, 30),
+        )
+        .await;
+    let e = format!("{:#}", r.unwrap_err());
+    assert!(e.contains("session/load") && e.contains("timeout"), "{e}");
+    assert!(!s.is_alive(), "agent should have been killed");
+    // Une seule tentative : le retry à bornes identiques était voué
+    // au même échec — la sysline agent_init_no_retry le trace.
+    let log = std::fs::read_to_string(dir.join("req.log")).unwrap_or_default();
+    assert_eq!(
+        log.lines().filter(|l| l.contains("session/load")).count(),
+        1,
+        "session/load retried: {log}"
+    );
+    let texts = script_texts(&dir);
+    assert!(
+        texts
+            .iter()
+            .any(|t| t.contains("not retrying the same bounds")),
+        "no-retry sysline missing: {texts:?}"
+    );
+    s.kill().await;
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// #575 : un agent MUET mais qui calcule (jiffies CPU du groupe en
+/// hausse, aucune ligne ACP) survit à `load_idle` — le signal de vie
+/// indépendant de l'émission. Le load aboutit.
+#[tokio::test]
+async fn load_busy_cpu_agent_survives_idle() {
+    let Some(py) = python() else {
+        eprintln!("python missing — test skipped");
+        return;
+    };
+    let (s, dir) = tmp_session("loadbusy", "native-busy");
+    let agent = fake_agent_load_mode(&dir, "busy");
+    let cmd = vec![py, agent.display().to_string()];
+    let t0 = std::time::Instant::now();
+    let ok = s
+        .spawn_agent(
+            &cmd,
+            &Default::default(),
+            Some("native-busy".into()),
+            true,
+            json!([]),
+            None,
+            // idle 1 s < busy-loop 2,5 s : sans le signal CPU le load
+            // serait tué ; le plafond 30 s laisse la marge.
+            load_bounds(1, 30),
+        )
+        .await
+        .unwrap();
+    assert!(ok && s.is_alive());
+    assert!(
+        t0.elapsed() >= std::time::Duration::from_millis(2200),
+        "busy loop should have outlived the 1 s idle bound"
+    );
+    s.kill().await;
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 /// Bug remonté : restart démon → session/load « Session not found »
 /// → session coincée à vie. Le spawn doit dégrader en session/new
 /// sur le même process : session utilisable, journal conservé,

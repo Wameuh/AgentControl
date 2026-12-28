@@ -68,14 +68,16 @@ const EXCERPT: usize = 4 * 1024;
 const HANDSHAKE_INIT_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(60);
 const HANDSHAKE_SESSION_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(180);
 /// session/load d'une très longue session native : le replay ACP peut
-/// durer plusieurs minutes en émettant des session/update en continu.
-/// L'attente devient GLISSANTE — chaque ligne reçue de l'agent
-/// (note_agent_event → watch.last_event) la prolonge — avec un plafond
-/// total : un agent muet > IDLE ou un load > MAX reste borné (#269).
-/// Le plafond est large (30 min) : un journal de ~400 Mo / ~85k events
-/// rejoués peut mettre plusieurs minutes à 10 — la progression est
-/// visible via les syslines « N events rejoués » (#271).
-const HANDSHAKE_SESSION_IDLE: std::time::Duration = std::time::Duration::from_secs(90);
+/// durer plusieurs minutes en émettant des session/update en continu,
+/// ou passer des minutes à parser le store natif SANS rien émettre
+/// (un agent vivant mais muet — #575). L'attente devient GLISSANTE —
+/// chaque ligne reçue de l'agent (note_agent_event → watch.last_event)
+/// la prolonge, et l'activité CPU du groupe de process compte aussi —
+/// avec un plafond total : un agent muet ET inerte ou un load > MAX
+/// reste borné (#269). Surchargeable par `[session_load]` dans
+/// config.toml (SpawnHints.load_idle/load_max) ; ces constantes sont
+/// le défaut compilé.
+const HANDSHAKE_SESSION_IDLE: std::time::Duration = std::time::Duration::from_secs(300);
 const HANDSHAKE_SESSION_MAX: std::time::Duration = std::time::Duration::from_secs(1800);
 
 impl Session {
@@ -324,6 +326,20 @@ impl Session {
                         // trompeuse ni d'attente pour un arrêt volontaire.
                         if self.meta_snapshot().state == "asleep" {
                             return Err(anyhow::anyhow!("session went to sleep during spawn"));
+                        }
+                        // Timeout session/load : les bornes sont
+                        // déterministes pour ce chargement — retenter à
+                        // l'identique brûle un spawn pour le même mur
+                        // (#575). On solde proprement au lieu de boucler.
+                        if session_load_timeout(&format!("{last:#}")) {
+                            self.emit(EventKind::sys(
+                                "agent_init_no_retry",
+                                serde_json::json!({ "err": format!("{last:#}") }),
+                                format!(
+                                    "session/load timed out — not retrying the same bounds ({last:#})"
+                                ),
+                            ));
+                            return Err(last);
                         }
                         self.emit(EventKind::sys(
                             "agent_init_retry",
@@ -626,6 +642,8 @@ impl Session {
                 skip_replay,
                 mcp_servers,
                 hints.acp_meta.as_ref(),
+                hints.load_idle.unwrap_or(HANDSHAKE_SESSION_IDLE),
+                hints.load_max.unwrap_or(HANDSHAKE_SESSION_MAX),
             )
             .await;
         let (resp, supports_load, fell_back) = match hs {
@@ -1255,6 +1273,8 @@ impl Session {
         skip_replay: bool,
         mcp_servers: Value,
         acp_meta: Option<&Value>,
+        load_idle: std::time::Duration,
+        load_max: std::time::Duration,
     ) -> Result<(Value, bool, bool)> {
         let t_all = std::time::Instant::now();
         info!("[{}] handshake: initialize…", meta.id);
@@ -1302,8 +1322,8 @@ impl Session {
                 .acp_request_active(
                     "session/load",
                     acp::session_load_params(&native, &meta.cwd, mcp_servers.clone(), acp_meta),
-                    HANDSHAKE_SESSION_IDLE,
-                    HANDSHAKE_SESSION_MAX,
+                    load_idle,
+                    load_max,
                 )
                 .await;
             self.end_load_replay();
@@ -1602,14 +1622,26 @@ impl Session {
             .await
     }
 
+    /// Jiffies CPU cumulées du groupe de process de l'agent courant —
+    /// le second signal de vie du handshake session/load (#575) : un
+    /// agent qui parse un gros journal natif sans émettre de ligne ACP
+    /// n'est pas muet s'il calcule. `None` si l'enfant n'est pas posé
+    /// ou si /proc est indisponible (non-Linux) : l'attente glissante
+    /// retombe alors sur les seules lignes émises.
+    fn agent_group_jiffies(&self) -> Option<u64> {
+        let pid = self.child.lock().unwrap().as_ref().and_then(|(_, p)| *p)?;
+        crate::procstat::group_jiffies(pid)
+    }
+
     /// Requête ACP à attente GLISSANTE : le délai court (`idle`) est
-    /// recalé à chaque ligne reçue de l'agent (watch.last_event, alimenté
-    /// par note_agent_event), plafonné à `max` au total. Réservée au
-    /// session/load : une très longue session native rejoue son
-    /// historique en notifications continues — une borne fixe tuait le
-    /// spawn en pleine progression alors que le flux était vivant
-    /// (#269). Un agent réellement muet échoue toujours sur `idle`, un
-    /// load infini sur `max`.
+    /// recalé à chaque signe de vie — ligne reçue de l'agent
+    /// (watch.last_event, alimenté par note_agent_event) OU progression
+    /// CPU du groupe de process — plafonné à `max` au total. Réservée
+    /// au session/load : une très longue session native peut rejouer
+    /// son historique en notifications continues, ou passer des
+    /// minutes à parser le store natif SANS rien émettre tout en
+    /// travaillant réellement (#269, #575). Un agent réellement muet
+    /// ET inerte échoue toujours sur `idle`, un load infini sur `max`.
     async fn acp_request_active(
         &self,
         method: &str,
@@ -1626,25 +1658,46 @@ impl Session {
             return Err(e);
         }
         let start = std::time::Instant::now();
+        // Dernier instant de vie observé : lignes agent (via
+        // watch.last_event) et/ou jiffies CPU du groupe. L'idle part
+        // de l'envoi de la requête — un agent silencieux dès le départ
+        // n'a pas de grâce supplémentaire.
+        let mut active_at = start;
+        let mut cpu_last = self.agent_group_jiffies();
         let res = loop {
-            let last = self.watch.lock().unwrap().last_event;
+            let ev = self.watch.lock().unwrap().last_event;
+            if ev > active_at {
+                active_at = ev;
+            }
+            match self.agent_group_jiffies() {
+                Some(j) => {
+                    // Toute hausse de jiffies = le groupe a calculé
+                    // depuis l'échantillon précédent — vie, même sans
+                    // une seule ligne ACP.
+                    if cpu_last.is_some_and(|p| j > p) {
+                        active_at = std::time::Instant::now();
+                    }
+                    cpu_last = Some(j);
+                }
+                None => cpu_last = None,
+            }
             let slice = idle
-                .saturating_sub(last.elapsed())
+                .saturating_sub(active_at.elapsed())
                 .min(max.saturating_sub(start.elapsed()))
                 .min(std::time::Duration::from_secs(5));
             if slice.is_zero() {
                 break Err(());
             }
+            // Timeout de tranche : on REMONTE en tête de boucle pour
+            // ré-échantillonner lignes ET jiffies CPU avant de conclure
+            // — l'activité CPU pendant la tranche doit compter, sinon
+            // le signal « muet mais qui calcule » n'est jamais observé
+            // (casser ici sur l'active_at périmé sauterait le relevé).
+            // Sans activité nouvelle, la tranche suivante tombe à 0 et
+            // la boucle sort par `slice.is_zero()`.
             match tokio::time::timeout(slice, &mut rx).await {
                 Ok(r) => break Ok(r),
-                Err(_) => {
-                    if start.elapsed() >= max {
-                        break Err(());
-                    }
-                    if self.watch.lock().unwrap().last_event.elapsed() >= idle {
-                        break Err(());
-                    }
-                }
+                Err(_) => {}
             }
         };
         let res = match res {
@@ -1654,11 +1707,12 @@ impl Session {
                 // « timeout » en tête : load_err_keeps_native classe le
                 // message comme empêchement TRANSITOIRE — le sid natif
                 // est conservé pour une tentative ultérieure.
-                bail!(
-                    "acp {method}: timeout — {} s without agent activity (max {} s)",
-                    idle.as_secs(),
-                    max.as_secs()
-                );
+                let detail = if start.elapsed() >= max {
+                    format!("max {} s exceeded", max.as_secs())
+                } else {
+                    format!("{} s without agent or process activity", idle.as_secs())
+                };
+                bail!("acp {method}: timeout — {detail}");
             }
         };
         match res {
@@ -2573,6 +2627,15 @@ impl Session {
             });
         }
     }
+}
+
+/// Vrai si l'erreur est un timeout du `session/load` lui-même (idle ou
+/// max) — le seul cas où retenter spawn_attempts à l'identique est
+/// voué au même échec (#575). Les timeouts d'`initialize`/`session/new`
+/// ou les erreurs load non-timeout gardent le retry borné.
+fn session_load_timeout(msg: &str) -> bool {
+    let m = msg.to_lowercase();
+    m.contains("session/load") && m.contains("timeout")
 }
 
 /// session/load en échec : vrai quand l'erreur signale une session

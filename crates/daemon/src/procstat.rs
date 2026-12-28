@@ -34,20 +34,66 @@ fn rss_mb() -> Option<u64> {
     Some(kb / 1024)
 }
 
-/// Parse du contenu de `/proc/self/stat` → utime + stime (champs
-/// 14-15, jiffies). Le nom du process entre parenthèses peut contenir
-/// espaces et `)` : on coupe après la DERNIÈRE `)`, puis l'index 0
-/// est le champ 3 (state) → utime = index 11, stime = index 12.
-fn parse_stat_jiffies(stat: &str) -> Option<u64> {
+/// Parse du contenu de `/proc/<pid>/stat` → (pgrp, utime + stime en
+/// jiffies). Le nom du process entre parenthèses peut contenir espaces
+/// et `)` : on coupe après la DERNIÈRE `)`, puis l'index 0 est le
+/// champ 3 (state) → pgrp = index 2, utime = index 11, stime = index 12.
+fn parse_stat_jiffies_pgrp(stat: &str) -> Option<(i64, u64)> {
     let rest = stat.rsplit_once(')')?.1;
     let fields: Vec<&str> = rest.split_whitespace().collect();
+    let pgrp: i64 = fields.get(2)?.parse().ok()?;
     let utime: u64 = fields.get(11)?.parse().ok()?;
     let stime: u64 = fields.get(12)?.parse().ok()?;
-    Some(utime + stime)
+    Some((pgrp, utime + stime))
+}
+
+/// Parse de `/proc/self/stat` → utime + stime (champs 14-15, jiffies).
+fn parse_stat_jiffies(stat: &str) -> Option<u64> {
+    parse_stat_jiffies_pgrp(stat).map(|(_, j)| j)
 }
 
 fn proc_jiffies() -> Option<u64> {
     parse_stat_jiffies(&std::fs::read_to_string("/proc/self/stat").ok()?)
+}
+
+/// Jiffies CPU cumulées de TOUS les process du groupe `pgid` — le
+/// signal de vie « muet mais qui calcule » du handshake session/load
+/// (#575) : un agent qui parse un gros journal natif sans émettre de
+/// ligne ACP reste vivant si son arbre (wrapper + natif) consomme du
+/// CPU. `None` hors Linux/proc lisible ou groupe vide — l'appelant
+/// retombe alors sur les seules lignes émises. Scan `/proc/*/stat`
+/// réservé à la fenêtre de load (quelques lectures/seconde max), pas
+/// au chemin chaud `daemon_status`.
+#[cfg(target_os = "linux")]
+pub fn group_jiffies(pgid: u32) -> Option<u64> {
+    let want = pgid as i64;
+    let mut total = 0u64;
+    let mut found = false;
+    for e in std::fs::read_dir("/proc").ok()? {
+        let Ok(e) = e else { continue };
+        if !e
+            .file_name()
+            .to_str()
+            .is_some_and(|n| n.bytes().all(|b| b.is_ascii_digit()))
+        {
+            continue;
+        }
+        let Ok(stat) = std::fs::read_to_string(e.path().join("stat")) else {
+            continue;
+        };
+        if let Some((g, j)) = parse_stat_jiffies_pgrp(&stat) {
+            if g == want {
+                total += j;
+                found = true;
+            }
+        }
+    }
+    found.then_some(total)
+}
+
+#[cfg(not(target_os = "linux"))]
+pub fn group_jiffies(_pgid: u32) -> Option<u64> {
+    None
 }
 
 /// Parse de `/proc/stat` → (total jiffies user..steal de la ligne
@@ -128,6 +174,20 @@ mod tests {
         // comm peut contenir espaces et ')'.
         let stat = "1234 (weird ) name) S 1 2 3 4 5 6 7 8 9 10 100 50 0 0";
         assert_eq!(parse_stat_jiffies(stat), Some(150));
+        assert_eq!(parse_stat_jiffies_pgrp(stat), Some((2, 150)));
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn group_jiffies_finds_own_process_group() {
+        // Le groupe du process de test (pgid propre ou celui du
+        // harnais) doit être visible dans /proc — preuve que le scan
+        // somme bien les membres du pgid demandé.
+        let pgid = unsafe { libc::getpgid(0) };
+        assert!(pgid > 0);
+        let j = group_jiffies(pgid as u32).expect("process group must be visible in /proc");
+        assert!(j > 0);
+        assert_eq!(group_jiffies(u32::MAX), None);
     }
 
     #[test]

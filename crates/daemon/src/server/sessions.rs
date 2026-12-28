@@ -27,6 +27,26 @@ pub(super) enum RespawnWhy {
     DeadBackend,
 }
 
+/// Respawn préparé par `respawn_prepare_with_slot` et exécuté par
+/// `respawn_run` — synchrone (`respawn_with_slot`) ou détaché
+/// (`respawn_launch`, #575). Tous les champs sont capturés APRÈS
+/// `mark_spawning` : le snapshot meta du départ ne doit plus être
+/// relu (un rebind/kill concurrently aurait déjà invalidé la
+/// génération).
+struct RespawnJob {
+    sid: String,
+    s: Arc<Session>,
+    was_asleep: bool,
+    gen0: u64,
+    cmd: Vec<String>,
+    envs: HashMap<String, String>,
+    native: Option<String>,
+    skip_replay: bool,
+    mcp: Value,
+    cfg: crate::session::SpawnCfg,
+    hints: crate::session::SpawnHints,
+}
+
 impl Daemon {
     /// Liste triée (created_at décroissant) des metas avec l'état « wait »
     /// dérivé — partagée par list_sessions et sa variante paginée : la
@@ -680,8 +700,10 @@ impl Daemon {
                 serde_json::json!({}),
                 "native context dropped — session restarted on a fresh context",
             ));
-            // respawn gère la transition asleep → starting → idle.
-            self.respawn_with_slot(&s, true, slot).await?;
+            // respawn_launch gère la transition asleep → starting →
+            // idle sans bloquer le RPC : le handshake part en tâche
+            // de fond (#575), la progression arrive par les events.
+            self.respawn_launch_with_slot(&s, true, slot).await?;
             info!("session resumed (fresh context): {session}");
             return Ok(json!({"session": session, "fresh": true}));
         }
@@ -702,7 +724,7 @@ impl Daemon {
             // avant le kill, tenu jusqu'au mark_spawning (#536).
             let slot = self.ensure_respawn_slots(&s).await?;
             s.kill_for_respawn().await;
-            self.respawn_with_slot(&s, true, slot).await?;
+            self.respawn_launch_with_slot(&s, true, slot).await?;
             info!("session resumed (error restart): {session}");
             return Ok(json!({"session": session, "restarted": true}));
         }
@@ -771,11 +793,13 @@ impl Daemon {
         if let Some(nid) = native_id {
             s.set_native_id(&nid);
         }
-        // respawn gère la transition asleep → starting → idle
-        // (resume explicite = réveil d'une session endormie).
+        // respawn_launch gère la transition asleep → starting → idle
+        // (resume explicite = réveil d'une session endormie) SANS
+        // attendre la fin du handshake : le RPC rend la main dès le
+        // spawn armé, le load long continue en tâche de fond (#575).
         match slot {
-            Some(g) => self.respawn_with_slot(&s, !rebind, g).await?,
-            None => self.respawn(&s, !rebind).await?,
+            Some(g) => self.respawn_launch_with_slot(&s, !rebind, g).await?,
+            None => self.respawn_launch(&s, !rebind).await?,
         }
         info!("session resumed: {session}");
         Ok(json!({"session": session}))
@@ -1496,22 +1520,18 @@ impl Daemon {
         self.respawn_with_slot(s, skip_replay, slot).await
     }
 
-    /// `respawn` avec la réservation de places DÉJÀ tenue par
-    /// l'appelant — pour les chemins qui tuent AVANT de respawnner
-    /// (resume --fresh, reprise d'erreur, rebind, changement
-    /// d'advisor) : l'appelant prend `ensure_respawn_slots` avant
-    /// son kill et garde le guard à travers toute la fenêtre —
-    /// sinon la session sort du décompte entre kill_for_respawn et
-    /// mark_spawning et un spawn concurrent prend sa place
-    /// (#536 review). Le guard n'est jamais réentrant : ne pas
-    /// appeler `respawn`/`ensure_respawn_slots` pendant qu'il est
-    /// tenu.
-    pub(super) async fn respawn_with_slot(
+    /// Préparation commune d'un respawn : sortie de veille, admission
+    /// déjà faite par l'appelant, marque `spawning` posée AVANT de
+    /// lâcher la place — puis tout le nécessaire au spawn est capturé
+    /// dans un `RespawnJob`. Les erreurs d'ici (agent inconnu, mort
+    /// zombie à solder) restent synchrones : l'appelant peut encore
+    /// répondre une erreur RPC sans qu'aucun process ne soit lancé.
+    async fn respawn_prepare_with_slot(
         self: &Arc<Self>,
         s: &Arc<Session>,
         skip_replay: bool,
         slot: tokio::sync::MutexGuard<'_, ()>,
-    ) -> Result<()> {
+    ) -> Result<RespawnJob> {
         let meta = s.meta_snapshot();
         // Avant leave_asleep : un refus laisse la session endormie/morte,
         // pas bloquée en « starting ».
@@ -1548,26 +1568,53 @@ impl Daemon {
         // — une baseline antérieure le lirait comme un kill externe
         // et empêcherait le retour à asleep sur échec de spawn.
         let gen0 = s.generation();
+        Ok(RespawnJob {
+            sid: meta.id.clone(),
+            s: Arc::clone(s),
+            was_asleep,
+            gen0,
+            cmd,
+            envs,
+            native: meta.native_session_id.clone(),
+            skip_replay,
+            mcp: self.mcp_servers(&meta.id),
+            cfg: crate::session::SpawnCfg {
+                model: meta.model.clone(),
+                quiet: true,
+                ..Default::default()
+            },
+            hints: self.spawn_hints(&profile, &meta),
+        })
+    }
+
+    /// Exécute le spawn préparé puis solde les post-conditions —
+    /// partagé par le chemin synchrone (`respawn_with_slot`, réveils
+    /// watchdog déjà en tâche de fond) et le lancement détaché de
+    /// `resume_session` (#575). Une session supprimée en vol est tuée
+    /// sans poser d'état ni d'event, comme `spawn_fresh`.
+    async fn respawn_run(self: &Arc<Self>, job: RespawnJob) -> Result<()> {
+        let sid = job.sid.clone();
         // Ré-affirmer le modèle demandé après session/load : le store
         // natif peut avoir persisté un autre modèle (défaut du compte,
         // changement hors démon) — sans push, le résumé tourne sur le
         // modèle restauré tout en affichant meta.model. Le mode est déjà
         // couvert (env re-injectée + restage pending_config d'agent.rs).
-        let r = s
+        let r = job
+            .s
             .spawn_agent(
-                &cmd,
-                &envs,
-                meta.native_session_id.clone(),
-                skip_replay,
-                self.mcp_servers(&meta.id),
-                Some(crate::session::SpawnCfg {
-                    model: meta.model.clone(),
-                    quiet: true,
-                    ..Default::default()
-                }),
-                self.spawn_hints(&profile, &meta),
+                &job.cmd,
+                &job.envs,
+                job.native.clone(),
+                job.skip_replay,
+                job.mcp.clone(),
+                Some(job.cfg.clone()),
+                job.hints.clone(),
             )
             .await;
+        if !self.sessions.read().await.contains_key(&sid) {
+            job.s.kill().await;
+            return Ok(());
+        }
         // Rendormir seulement si rien d'externe n'a repris la session
         // pendant le spawn : les tentatives incrémentent spawn_gen à
         // chaque essai (generation() != gen0 même sans intervention —
@@ -1575,16 +1622,88 @@ impl Daemon {
         // EXTERNE (clear, sleep, delete) pose supplant_mark au-delà de
         // gen0 — le kill interne d'un handshake raté n'en fait pas
         // partie et ne doit pas empêcher le retour à asleep.
-        if r.is_err() && was_asleep && s.supplant_mark() <= gen0 {
-            s.mark_asleep();
+        if r.is_err() && job.was_asleep && job.s.supplant_mark() <= job.gen0 {
+            job.s.mark_asleep();
         }
         // Spawn atterri sur un NOUVEAU sid natif (fallback load→new) :
         // l'override catalogue du sid précédent ne s'applique pas —
         // rejouer contre le nouveau avant de rendre la main.
         if r.is_ok() {
-            self.reapply_catalogue_if_new_sid(s).await;
+            self.reapply_catalogue_if_new_sid(&job.s).await;
         }
         r.map(|_| ())
+    }
+
+    /// `respawn` avec la réservation de places DÉJÀ tenue par
+    /// l'appelant — pour les chemins qui tuent AVANT de respawnner
+    /// (resume --fresh, reprise d'erreur, rebind, changement
+    /// d'advisor) : l'appelant prend `ensure_respawn_slots` avant
+    /// son kill et garde le guard à travers toute la fenêtre —
+    /// sinon la session sort du décompte entre kill_for_respawn et
+    /// mark_spawning et un spawn concurrent prend sa place
+    /// (#536 review). Le guard n'est jamais réentrant : ne pas
+    /// appeler `respawn`/`ensure_respawn_slots` pendant qu'il est
+    /// tenu.
+    pub(super) async fn respawn_with_slot(
+        self: &Arc<Self>,
+        s: &Arc<Session>,
+        skip_replay: bool,
+        slot: tokio::sync::MutexGuard<'_, ()>,
+    ) -> Result<()> {
+        let job = self.respawn_prepare_with_slot(s, skip_replay, slot).await?;
+        self.respawn_run(job).await
+    }
+
+    /// Variante NON BLOQUANTE de `respawn` pour `resume_session` : le
+    /// RPC répond dès que la place est réservée et `spawning` posé —
+    /// le handshake session/load (qui peut durer des dizaines de
+    /// minutes sur une grosse session native, #575) continue en
+    /// tâche de fond et sa progression/remplissage arrivent par les
+    /// events. Une erreur de spawn n'est plus rendue à l'appelant :
+    /// elle est émise en `Error` (le client n'attend plus le RPC).
+    pub(super) async fn respawn_launch(
+        self: &Arc<Self>,
+        s: &Arc<Session>,
+        skip_replay: bool,
+    ) -> Result<()> {
+        let slot = self.ensure_respawn_slots(s).await?;
+        self.respawn_launch_with_slot(s, skip_replay, slot).await
+    }
+
+    /// `respawn_launch` avec la réservation de places déjà tenue —
+    /// mêmes garde-fous que `respawn_with_slot`.
+    pub(super) async fn respawn_launch_with_slot(
+        self: &Arc<Self>,
+        s: &Arc<Session>,
+        skip_replay: bool,
+        slot: tokio::sync::MutexGuard<'_, ()>,
+    ) -> Result<()> {
+        let job = self.respawn_prepare_with_slot(s, skip_replay, slot).await?;
+        let d = Arc::clone(self);
+        let s = Arc::clone(&job.s);
+        let sid = job.sid.clone();
+        let gen0 = job.gen0;
+        tokio::spawn(async move {
+            if let Err(e) = d.respawn_run(job).await {
+                let msg = format!("{e:#}");
+                // Bruit à taire : mort volontaire en vol (sleep,
+                // supplant, shutdown) ou session déjà reprise par un
+                // autre spawn — son état/event fait foi.
+                let voluntary = msg.contains("went to sleep during spawn")
+                    || msg.contains("spawn superseded")
+                    || msg.contains("daemon shutting down");
+                if !voluntary
+                    && d.sessions.read().await.contains_key(&sid)
+                    && s.supplant_mark() <= gen0
+                    && !s.is_spawning()
+                {
+                    s.emit(EventKind::Error {
+                        message: format!("resume failed: {msg}"),
+                    });
+                }
+            }
+        });
+        Ok(())
     }
 
     /// Spawn d'une session fraîche en tâche de fond : la requête de

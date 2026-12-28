@@ -115,6 +115,11 @@ pub(crate) struct SpawnHints {
     /// `<cwd>/<dir-provider>` — calculés par le serveur depuis le profil
     /// + `provision_skills`, skills.rs). Vide = pas de provisionnement.
     pub skills_roots: Vec<PathBuf>,
+    /// Bornes `session/load` résolues depuis `[session_load]`
+    /// (config.toml — #575) : None = défauts compilés du handshake
+    /// (spawns hors serveur, tests).
+    pub load_idle: Option<std::time::Duration>,
+    pub load_max: Option<std::time::Duration>,
 }
 
 pub struct Session {

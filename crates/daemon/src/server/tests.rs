@@ -150,6 +150,7 @@ async fn daemon_test(tag: &str) -> Arc<Daemon> {
         super::ReviewQueueCfg::default(),
         super::CompactCfg::default(),
         super::WatchdogCfg::default(),
+        super::SessionLoadCfg::default(),
         false,
         HashMap::new(),
         std::sync::Arc::from("test-token"),

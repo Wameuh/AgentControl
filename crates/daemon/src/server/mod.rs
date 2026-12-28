@@ -89,7 +89,7 @@ mod term;
 
 pub use cfg::{
     A2aCfg, AgentConf, AgentProfile, AgentVia, CatalogPatch, CompactCfg, CompactPartial,
-    CompactPolicy, CompactSrc, OrchCfg, RetentionCfg, ReviewQueueCfg, WatchdogCfg,
+    CompactPolicy, CompactSrc, OrchCfg, RetentionCfg, ReviewQueueCfg, SessionLoadCfg, WatchdogCfg,
     DEFAULT_MAX_INSTANCES,
 };
 pub(crate) use orch::OrchProbe;
@@ -485,6 +485,16 @@ pub(super) enum SlotNeed<'a> {
     Respawn(&'a Session),
 }
 
+/// `[session_load]` : `0` lève la borne — idle → seul `max_secs`
+/// s'applique, max → load illimité.
+fn load_bound(secs: u64) -> std::time::Duration {
+    if secs == 0 {
+        std::time::Duration::MAX
+    } else {
+        std::time::Duration::from_secs(secs)
+    }
+}
+
 pub struct Daemon {
     pub root: PathBuf,
     pub sessions: RwLock<HashMap<String, Arc<Session>>>,
@@ -560,6 +570,9 @@ pub struct Daemon {
     /// Watchdog « tour silencieux » `[watchdog]` — seuil de silence
     /// sans event agent, nudge « continue », cadence de la boucle.
     pub watchdog: WatchdogCfg,
+    /// Bornes `session/load` `[session_load]` — idle glissant et
+    /// plafond absolu du replay natif (#575).
+    pub session_load: SessionLoadCfg,
     /// Capacités annoncées par profil agent (modes/models/config) —
     /// moissonnées aux handshakes + config_option_update, persistées
     /// agent_caps.json, sondées par refresh_agent_caps (caps.rs).
@@ -639,6 +652,7 @@ impl Daemon {
         rq: cfg::ReviewQueueCfg,
         compact: CompactCfg,
         watchdog: WatchdogCfg,
+        session_load: SessionLoadCfg,
         provision_skills: bool,
         catalog: HashMap<String, CatalogPatch>,
         tcp_token: std::sync::Arc<str>,
@@ -733,6 +747,7 @@ impl Daemon {
             a2a,
             compact,
             watchdog,
+            session_load,
             caps,
             peer_rate: std::sync::Mutex::new(HashMap::new()),
             spawn_rate: std::sync::Mutex::new(HashMap::new()),
@@ -1392,6 +1407,8 @@ impl Daemon {
                 .collect(),
             advisor_models: profile.advisor_models.clone(),
             skills_roots,
+            load_idle: Some(load_bound(self.session_load.idle_secs)),
+            load_max: Some(load_bound(self.session_load.max_secs)),
         }
     }
 
