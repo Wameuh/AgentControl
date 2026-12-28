@@ -421,3 +421,4 @@ sha:71fcbdf871390152ae3de8661e3fc1da87e2e3f7: ACP-only session modes (plan/smart
 631: [skip] CI/test-only change — no user-visible change.
 632: [skip] internal CI change — the UI-gallery overflow lint moves to its own job; no user-visible change.
 633: [skip] internal documentation cleanup — dated analyses moved under docs/internal/; no user-visible change.
+637: Starting a daemon from inside an agent session — for example by running its test suite — no longer kills every live agent of the daemon hosting that session.
