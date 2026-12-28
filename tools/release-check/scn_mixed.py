@@ -13,10 +13,9 @@ import time
 from typing import Callable
 
 from checks import Ctx, failure, old_client
-from fixtures import populate, said
+from fixtures import knows, populate, said
 from sandbox import STALE_TOKEN, Daemon, Install
-from wire import LEGACY_FRAME, MAX_FRAME
-
+from wire import LEGACY_FRAME, MAX_FRAME, Wire
 
 TOUR = ("status, list, agents, events, pr ls, comp ls, new, send, sleep, "
         "réveil par send, kill")
@@ -54,13 +53,22 @@ def cli_tour(d: Daemon, ids: dict[str, str], cli: Install, tcp: bool) -> list[st
         step("send", ["send", sid, "deuxième"], lambda o: True)
         answered(w, sid, "echo: deuxième", bad)
         step("sleep", ["sleep", sid], lambda o: True)
+        becomes(w, sid, "asleep", bad)
         step("send (réveil)", ["send", sid, "#stub recall"], lambda o: True)
         answered(w, sid, '"deuxième"', bad)
         step("kill", ["kill", sid], lambda o: True)
+        becomes(w, sid, "dead", bad)
     return bad
 
 
-def answered(w, sid: str, needle: str, bad: list[str], timeout: float = 20) -> None:
+def becomes(w: Wire, sid: str, state: str, bad: list[str]) -> None:
+    try:
+        w.wait_state(sid, state)
+    except TimeoutError as e:
+        bad.append(str(e))
+
+
+def answered(w: Wire, sid: str, needle: str, bad: list[str], timeout: float = 20) -> None:
     limit = time.monotonic() + timeout
     while time.monotonic() < limit:
         if needle in said(w.events(sid)):
@@ -95,6 +103,9 @@ def run(ctx: Ctx) -> None:
         old_client(ctx, f"acctl {prev} → démon candidat (TCP)",
                    lambda: d_new.acctl("status", install=old, tcp=True))
         if ctx.legacy:
+            with d_old.wire() as w:
+                ctx.check(f"démon {prev} sans liste de PR paginée : le CLI a emprunté son repli",
+                          not knows(w, "pr_list_page"))
             r = d_old.acctl("steps", "set", "a:todo", install=new,
                             AGENTCONTROL_SESSION=ids_old["conf"])
             ctx.check(f"fonction absente du démon {prev} : erreur explicite, pas un faux succès",

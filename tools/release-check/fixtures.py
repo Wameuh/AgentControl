@@ -97,7 +97,7 @@ STABLE = ("title", "agent", "cwd", "group", "model", "mode", "created_at",
 def snapshot(w: Wire) -> dict[str, Any]:
     """État durable, en forme indépendante de la version."""
     metas = {s["id"]: {k: s.get(k) for k in STABLE} for s in w.sessions()}
-    prs = w.paged("pr_list_page", "prs") if _has(w, "pr_list_page") else _legacy_prs(w)
+    prs = w.paged("pr_list_page", "prs") if knows(w, "pr_list_page") else _legacy_prs(w)
     comps = w.call("list_components")
     comps = comps if isinstance(comps, list) else comps["components"]
     return {
@@ -110,7 +110,8 @@ def snapshot(w: Wire) -> dict[str, Any]:
     }
 
 
-def _has(w: Wire, req: str) -> bool:
+def knows(w: Wire, req: str) -> bool:
+    """Le démon connaît-il cette liste paginée ? Sinon ses clients se replient."""
     try:
         w.call(req, limit=1, offset=0)
         return True

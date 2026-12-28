@@ -16,10 +16,17 @@ import subprocess
 import sys
 import time
 from pathlib import Path
+from typing import NoReturn
 
 FORGE = Path(os.environ["AC_FAKE_FORGE"])
 REPO = "example/toy"
 BARE = FORGE / f"{REPO}.git"
+
+
+def unsupported(argv: list[str], why: object) -> NoReturn:
+    with (FORGE / "unknown.log").open("a") as f:
+        f.write(f"{json.dumps(argv)} : {why}\n")
+    sys.exit(f"gh: appel non prévu par la fausse forge : {why}")
 
 
 def git(*args: str) -> str:
@@ -89,7 +96,9 @@ def pr_command(st: dict, a: argparse.Namespace) -> object:
 
 def api(st: dict, endpoint: str) -> object:
     m = re.match(rf"repos/{REPO}/(pulls|issues)/(\d+)(/comments)?(?:\?(.*))?$", endpoint)
-    if not m or int(m[2]) > len(st["prs"]):
+    if not m:
+        raise LookupError("route inconnue")
+    if int(m[2]) > len(st["prs"]):
         sys.exit("gh: Not Found (HTTP 404)")
     if m[1] == "pulls":
         return as_rest(st["prs"][int(m[2]) - 1])
@@ -117,13 +126,14 @@ def main() -> None:
     try:
         a = ap.parse_args(argv)
     except SystemExit:
-        with (FORGE / "unknown.log").open("a") as f:
-            f.write(json.dumps(argv) + "\n")
-        raise
+        unsupported(argv, "arguments")
     with (FORGE / "state.json").open("r+") as f:
         fcntl.flock(f, fcntl.LOCK_EX)
         st = json.load(f)
-        out = pr_command(st, a) if a.cmd == "pr" else api(st, a.endpoint)
+        try:
+            out = pr_command(st, a) if a.cmd == "pr" else api(st, a.endpoint)
+        except Exception as e:  # noqa: BLE001 — ce qu'elle ne sait pas servir doit se voir
+            unsupported(argv, repr(e))
         f.seek(0)
         f.truncate()
         json.dump(st, f)
