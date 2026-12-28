@@ -8,6 +8,7 @@ import io
 import subprocess
 import sys
 import tempfile
+import threading
 import unittest
 from pathlib import Path
 from types import SimpleNamespace
@@ -19,7 +20,7 @@ sys.path.insert(0, str(HERE))
 import artifacts  # noqa: E402
 import release_check  # noqa: E402
 from checks import FAIL, PASS, SKIP, Check, Ctx, verdict  # noqa: E402
-from sandbox import Sandbox  # noqa: E402
+from sandbox import LiveFleetHit, Sandbox  # noqa: E402
 
 # Prend un nom de process, adopte les orphelins nés sous lui (comme le
 # ferait un superviseur), puis demande un lancement détaché.
@@ -99,10 +100,28 @@ class Scenarios(unittest.TestCase):
 
     def test_un_scenario_qui_ne_s_importe_pas_est_un_echec(self):
         ctx = Ctx(work=HERE, candidate=HERE, previous=HERE, previous_version="0.0.0")
-        with (mock.patch.dict(sys.modules, {"scn_nested": None}),
+        with (mock.patch.dict(sys.modules, {f"scn_{release_check.ASIDE}": None}),
               contextlib.redirect_stdout(io.StringIO())):
-            release_check.play(ctx, ["nested"], SimpleNamespace(verify=str))
+            release_check.play(ctx, [release_check.ASIDE], SimpleNamespace(verify=str))
         self.assertEqual(verdict(ctx.checks), "NO-GO")
+
+    def test_un_abandon_ferme_aussi_le_bac_joue_a_cote(self):
+        opened, closed = threading.Event(), threading.Event()
+
+        def scenario(ctx, name):
+            if name == release_check.ASIDE:
+                ctx.boxes.append(SimpleNamespace(close=closed.set))
+                opened.set()
+                closed.wait(5)
+            else:
+                opened.wait(5)
+                raise LiveFleetHit("flotte touchée")
+
+        ctx = Ctx(work=HERE, candidate=HERE, previous=HERE, previous_version="0.0.0")
+        with mock.patch.object(release_check, "scenario", scenario):
+            with self.assertRaises(LiveFleetHit):
+                release_check.play(ctx, ["nested", release_check.ASIDE], guard=None)
+        self.assertTrue(closed.is_set())
 
 
 if __name__ == "__main__":

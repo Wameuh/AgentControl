@@ -1,6 +1,7 @@
 """Cadre des scénarios : contexte partagé, verdicts et rapport."""
 from __future__ import annotations
 
+import functools
 import json
 import re
 import subprocess
@@ -47,6 +48,10 @@ class Ctx:
     published_version: str | None = None
     checks: list[Check] = field(default_factory=list)
     facts: dict[str, Any] = field(default_factory=dict)
+    # Sortie à l'écran ; un scénario joué à côté des autres met la sienne de côté.
+    say: Callable[[str], None] = functools.partial(print, flush=True)
+    # Bacs ouverts, tous scénarios confondus : un abandon les ferme tous.
+    boxes: list[Sandbox] = field(default_factory=list)
     _scope: tuple[int, str] = (0, "")
 
     @property
@@ -54,9 +59,6 @@ class Ctx:
         """Version précédente d'avant la 0.11 : ni jeton TCP, ni release
         signée, ni ancien binaire gardé en cache."""
         return version_key(self.previous_version) < (0, 11)
-
-    def say(self, line: str) -> None:
-        print(line, flush=True)
 
     def scope(self, surface: int, scenario: str) -> None:
         self._scope = (surface, scenario)
@@ -129,13 +131,18 @@ class ScopedSandbox:
     """Bac fermé quoi qu'il arrive, scénario réussi ou non."""
 
     def __init__(self, ctx: Ctx, name: str):
-        self.box = Sandbox(ctx.work / name, f"{name}-{time.time_ns():x}")
+        self.ctx = ctx
+        self.name = name
+        run_id = f"{name}-{time.time_ns():x}"
+        self.box = Sandbox(ctx.work / name, run_id)
 
     def __enter__(self) -> Sandbox:
+        self.ctx.boxes.append(self.box)
         return self.box
 
     def __exit__(self, *_: object) -> None:
         self.box.close()
+        self.ctx.boxes.remove(self.box)
 
 
 def run_scenario(ctx: Ctx, name: str, surface: int,

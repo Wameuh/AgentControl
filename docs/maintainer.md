@@ -665,6 +665,7 @@ holds for that code**: head moved, run it again. A missing tool gives
 | `nested` | a booting daemon cleans real orphans and nothing else |
 | `upgrade` | sessions, journals, PR registry, pins, components, settings of a production-sized home written by the previous release: read back after upgrade, **and after rollback** |
 | `mixed` | previous CLI and client library ↔ candidate daemon, and the reverse; protocol fallbacks actually taken |
+| `orch` | backlog item → worktree → PR → rejected → fixed → approved → merged, then again with a daemon restart in the middle (fake forge, real everything else) |
 
 **By hand**, with the rc, on at least one desktop OS and one phone:
 
