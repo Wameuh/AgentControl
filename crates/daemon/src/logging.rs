@@ -198,6 +198,13 @@ pub fn stderr_level(line: &str) -> Level {
         "info" | "debug" | "trace" => return Level::DEBUG,
         _ => {}
     }
+    // Panique Rust : « thread '…' panicked at … » — « panicked » n'est
+    // pas un mot entier « panic ». Contrôlée AVANT les marqueurs
+    // INFO/DEBUG/TRACE : une panic cite « INFO » dans son payload
+    // reste une ERROR — un crash ne doit jamais être déclassé.
+    if line.contains("panicked") || line.contains("panics at") {
+        return Level::ERROR;
+    }
     // Jeton de niveau en mot entier — le format tracing fmt pose
     // «  INFO cible: msg », « WARN … », « ERROR … » ; la forme
     // « [INFO] msg » est couverte par le suiveur `]`.
@@ -212,11 +219,6 @@ pub fn stderr_level(line: &str) -> Level {
         if has_level_marker(line, tok) {
             return lvl;
         }
-    }
-    // Panique Rust : « thread '…' panicked at … » — « panicked » n'est
-    // pas un mot entier « panic ».
-    if line.contains("panicked") || line.contains("panics at") {
-        return Level::ERROR;
     }
     Level::INFO
 }
@@ -507,6 +509,16 @@ mod tests {
         assert_eq!(stderr_level("WARN rate limit reached"), Level::WARN);
         assert_eq!(
             stderr_level("thread 'main' panicked at src/main.rs:1:1"),
+            Level::ERROR
+        );
+        // Une panic prime sur un marqueur INFO/DEBUG cité dans son
+        // payload — un crash reste visible.
+        assert_eq!(
+            stderr_level("thread 'main' panicked at src/x.rs:1:1: invalid INFO record"),
+            Level::ERROR
+        );
+        assert_eq!(
+            stderr_level("thread 'w' panicked at a.rs:2:2: DEBUG context lost"),
             Level::ERROR
         );
         // Préfixes CLI usuels, casse libre.
