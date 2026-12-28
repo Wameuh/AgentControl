@@ -47,7 +47,8 @@ jobs:
 
   # -----------------------------------------------------------------
   # Tests Python des plugins/components autonomes (stdlib unittest,
-  # pas de dépendance — python3 du runner suffit).
+  # pas de dépendance — python3 du runner suffit), et garde-fous du
+  # contrôle de release, qui lui-même ne tourne qu'avant une release.
   # -----------------------------------------------------------------
   python:
     if: github.event.pull_request.draft != true
@@ -57,6 +58,9 @@ jobs:
       - uses: actions/checkout@v4
       - name: unittest devin-quota-autopilot
         working-directory: components/devin-quota-autopilot
+        run: python3 -m unittest -v
+      - name: unittest release-check
+        working-directory: tools/release-check
         run: python3 -m unittest -v
 
   # -----------------------------------------------------------------

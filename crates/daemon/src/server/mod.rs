@@ -887,8 +887,11 @@ impl Daemon {
     /// appartient à un arbre adaptateur prouvé (cmdline de profil
     /// ou pgid d'un leader prouvé) — le marqueur env
     /// `AGENTCONTROL_AGENT_TREE`, hérité par tout ce que l'agent
-    /// lance, ne suffit pas seul. Les orphelins pré-marqueur passent
-    /// par la cmdline de profil (`ProfilePatterns`).
+    /// lance, ne suffit pas seul. Un démon lancé depuis une session a
+    /// pour ancêtre le démon hôte : les agents d'un démon encore
+    /// vivant sont épargnés (`live_owners`, #574). Les orphelins
+    /// pré-marqueur passent par la cmdline de profil
+    /// (`ProfilePatterns`).
     async fn reconcile_orphan_agents(self: &Arc<Self>) {
         let patterns = {
             let agents = self.agents.read().await;
