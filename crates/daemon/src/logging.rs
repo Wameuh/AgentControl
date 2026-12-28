@@ -173,7 +173,8 @@ fn cut_lines(buf: &[u8], base: u64, drop_head: bool) -> (String, u64) {
 /// valeur diagnostique pour le démon. On trie par NIVEAU de la ligne
 /// (jamais par pattern de contenu fragile) : WARN/ERROR/panic restent
 /// visibles, INFO/DEBUG/TRACE sont déclassés en debug (hors filtre
-/// `info` par défaut → n'apparaissent qu'avec RUST_LOG=debug*).
+/// `info` par défaut → n'apparaissent qu'avec `RUST_LOG=debug` ou une
+/// directive ciblée `RUST_LOG=agentcontrol_daemon=debug`).
 /// Une ligne sans niveau reconnu garde info! : un stderr exotique
 /// (panic partiel, trace C…) ne doit pas devenir invisible.
 pub fn stderr_level(line: &str) -> Level {
