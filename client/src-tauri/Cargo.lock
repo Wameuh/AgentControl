@@ -72,6 +72,7 @@ dependencies = [
  "tokio",
  "ureq",
  "url",
+ "webkit2gtk",
  "windows-sys 0.61.2",
 ]
 

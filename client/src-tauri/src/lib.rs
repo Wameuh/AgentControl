@@ -109,6 +109,91 @@ pub fn run() {
             unsafe { std::env::set_var("WEBKIT_DISABLE_DMABUF_RENDERER", "1") };
         }
     }
+    // IM Linux (AppImage) : le hook gtk de linuxdeploy exporte
+    // GTK_IM_MODULE_FILE vers l'immodules.cache EMBARQUÉ, régénéré au
+    // build sur l'hôte de CI — sans les modules IM de l'utilisateur
+    // (im-ibus, im-fcitx…) → GTK ne charge aucun moteur : dead keys,
+    // compose et IME semblent inertes dans la webview (diagnostic
+    // block/buzz-app#2781). On repart sur le cache de la GTK3 **hôte** :
+    // ses entrées sont des chemins absolus vers les .so système, donc
+    // GTK charge les modules de l'utilisateur même depuis l'AppDir.
+    // Retirer la variable ne suffirait pas : GTK_EXE_PREFIX pointe
+    // aussi dans l'AppDir et le cache par défaut y serait identique.
+    // Sans cache hôte couvrant le moteur demandé, on garde l'embarqué.
+    #[cfg(target_os = "linux")]
+    if std::env::var_os("APPDIR").is_some() {
+        // GTK_IM_MODULE peut être une liste de repli « a:b:c » (ex.
+        // « wayland:ibus » sur Fedora) — on ne retient que les modules
+        // chargeables : « simple »/« wayland »/« none » sont builtin
+        // GTK ou backend, pas des entrées du cache.
+        let want: Vec<String> = std::env::var("GTK_IM_MODULE")
+            .map(|v| {
+                v.split(':')
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty() && *s != "simple" && *s != "wayland" && *s != "none")
+                    .map(str::to_string)
+                    .collect()
+            })
+            .unwrap_or_default();
+        // Un cache « couvre » le besoin si un moteur demandé y figure,
+        // ou — GTK_IM_MODULE absent — s'il connaît ibus/fcitx.
+        let covers = |cache: &str| {
+            if want.is_empty() {
+                cache.contains("\"ibus\"") || cache.contains("\"fcitx\"")
+            } else {
+                want.iter().any(|m| cache.contains(&format!("\"{m}\"")))
+            }
+        };
+        let bundled = std::env::var("GTK_IM_MODULE_FILE")
+            .ok()
+            .and_then(|p| std::fs::read_to_string(p).ok())
+            .unwrap_or_default();
+        if !covers(&bundled) {
+            // immodules.cache hôte : <libdir>/gtk-3.0/3.0.0/, libdir
+            // pouvant être multiarch. Triplets natifs d'abord — un
+            // cache 32 bits sur un processus 64 bits ne charge pas.
+            let arch = std::env::consts::ARCH;
+            let mut libdirs: Vec<std::path::PathBuf> = Vec::new();
+            for t in [
+                format!("{arch}-linux-gnu"),
+                format!("{arch}-pc-linux-gnu"),
+                format!("{arch}-linux-musl"),
+            ] {
+                libdirs.push(std::path::Path::new("/usr/lib").join(&t));
+                libdirs.push(std::path::Path::new("/usr/local/lib").join(&t));
+            }
+            for base in ["/usr/lib", "/usr/local/lib", "/usr/lib64", "/lib", "/lib64"] {
+                let b = std::path::Path::new(base);
+                libdirs.push(b.to_path_buf());
+                if let Ok(rd) = std::fs::read_dir(b) {
+                    for e in rd.flatten() {
+                        libdirs.push(e.path());
+                    }
+                }
+            }
+            let mut repointed = false;
+            for d in libdirs {
+                let c = d.join("gtk-3.0/3.0.0/immodules.cache");
+                if let Ok(host) = std::fs::read_to_string(&c) {
+                    if covers(&host) {
+                        unsafe { std::env::set_var("GTK_IM_MODULE_FILE", &c) };
+                        client_core::log(
+                            client_core::Level::Info,
+                            format!("GTK_IM_MODULE_FILE → cache hôte {}", c.display()),
+                        );
+                        repointed = true;
+                        break;
+                    }
+                }
+            }
+            if !repointed {
+                client_core::log(
+                    client_core::Level::Warn,
+                    "AppImage : aucun immodules.cache hôte ne couvre le moteur IM demandé — cache embarqué conservé",
+                );
+            }
+        }
+    }
     let context = tauri::generate_context!();
     // AUMID posé avant le Builder (donc avant toute fenêtre) : la valeur
     // suit `identifier` de tauri.conf.json — source unique partagée avec
@@ -158,6 +243,36 @@ pub fn run() {
                     512,
                 );
                 let _ = w.set_icon(img);
+            }
+            // IME Linux : wry force `enable_preedit(false)` sur webkitgtk
+            // (contournement du bug de positionnement fcitx tauri#5986,
+            // posé en wry 0.29) sans opt-out — tauri-apps/wry#1724
+            // n'est pas encore mergé. Sans preedit, les IME à composition
+            // (CJK, dead keys/compose affichés en preedit) semblent
+            // inertes dans le composer. On le réactive quand le webkit
+            // lié est assez récent pour le fix upstream du positionnement
+            // (WebKitGTK ≥ 2.44.2 — « Avoid notifying an empty cursor
+            // rectangle to input methods » n'arrive qu'en 2.44.2 ; en
+            // dessous on garde le comportement wry pour ne pas
+            // réintroduire tauri#5986).
+            #[cfg(target_os = "linux")]
+            if let Some(w) = app.get_webview_window("main") {
+                let _ = w.with_webview(|wv| {
+                    use webkit2gtk::{InputMethodContextExt, WebViewExt};
+                    let (major, minor, micro) = unsafe {
+                        (
+                            webkit2gtk::ffi::webkit_get_major_version(),
+                            webkit2gtk::ffi::webkit_get_minor_version(),
+                            webkit2gtk::ffi::webkit_get_micro_version(),
+                        )
+                    };
+                    // Plancher ≥ (2, 44, 2) — comparaison lexicographique.
+                    if (major, minor, micro) >= (2, 44, 2) {
+                        if let Some(im) = wv.inner().input_method_context() {
+                            im.set_enable_preedit(true);
+                        }
+                    }
+                });
             }
             Ok(())
         })

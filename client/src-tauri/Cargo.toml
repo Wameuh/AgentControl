@@ -61,3 +61,9 @@ windows-sys = { version = "0.61", features = ["Win32_UI_Shell"] }
 # la session Wayland (GNOME/KDE) doit être couverte aussi.
 arboard = { version = "3", features = ["wayland-data-control"] }
 png = "0.18"
+# Handle webkit2gtk brut (WebviewWindow::with_webview → inner) pour
+# réactiver le preedit IM que wry désactive en dur — wry 0.57 n'a pas
+# encore l'opt-in de tauri-apps/wry#1724. Version épinglée =2.0 +
+# v2_40 comme tauri-runtime-wry : les types webkit2gtk::WebView sont
+# alors strictement identiques (même crate unifiée par cargo).
+webkit2gtk = { version = "=2.0", features = ["v2_40"] }
