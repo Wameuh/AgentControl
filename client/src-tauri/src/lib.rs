@@ -109,25 +109,53 @@ pub fn run() {
             unsafe { std::env::set_var("WEBKIT_DISABLE_DMABUF_RENDERER", "1") };
         }
     }
-    // IM Linux : le hook gtk de linuxdeploy (AppImage) exporte
-    // GTK_IM_MODULE_FILE vers l'immodules.cache EMBARQUÉ, qui ne liste
-    // ni im-ibus ni im-fcitx → GTK ne charge aucun module IM : dead
-    // keys, compose et IME semblent inertes dans la webview (même
-    // diagnostic que block/buzz-app#2781). Si le cache pointé ne
-    // connaît aucun moteur IM, on retire la variable — GTK retombe
-    // sur le cache du système, où ibus/fcitx sont présents. Posé
-    // avant gtk_init (Builder::run), donc avant tout chargement de
-    // module. Restreint à l'AppImage (APPDIR posé par linuxdeploy) :
-    // un GTK_IM_MODULE_FILE système pointerait vers un cache
-    // légitime qu'on ne veut pas défaire.
+    // IM Linux (AppImage) : le hook gtk de linuxdeploy exporte
+    // GTK_IM_MODULE_FILE vers l'immodules.cache EMBARQUÉ, régénéré au
+    // build sur l'hôte de CI — sans les modules IM de l'utilisateur
+    // (im-ibus, im-fcitx…) → GTK ne charge aucun moteur : dead keys,
+    // compose et IME semblent inertes dans la webview (diagnostic
+    // block/buzz-app#2781). On repart sur le cache de la GTK3 **hôte** :
+    // ses entrées sont des chemins absolus vers les .so système, donc
+    // GTK charge les modules de l'utilisateur même depuis l'AppDir.
+    // Retirer la variable ne suffirait pas : GTK_EXE_PREFIX pointe
+    // aussi dans l'AppDir et le cache par défaut y serait identique.
+    // Sans cache hôte couvrant le moteur demandé, on garde l'embarqué.
     #[cfg(target_os = "linux")]
     if std::env::var_os("APPDIR").is_some() {
-        if let Ok(f) = std::env::var("GTK_IM_MODULE_FILE") {
-            let has_engine = std::fs::read_to_string(&f)
-                .map(|c| c.contains("ibus") || c.contains("fcitx"))
-                .unwrap_or(false);
-            if !has_engine {
-                unsafe { std::env::remove_var("GTK_IM_MODULE_FILE") };
+        // Moteur demandé via GTK_IM_MODULE ; « simple »/« wayland »
+        // sont builtin GTK (pas des modules du cache) → besoin = les
+        // ponts usuels ibus/fcitx.
+        let want = std::env::var("GTK_IM_MODULE")
+            .ok()
+            .filter(|s| !s.is_empty() && s != "simple" && s != "wayland");
+        let covers = |cache: &str| match want.as_deref() {
+            Some(m) => cache.contains(&format!("\"{m}\"")),
+            None => cache.contains("\"ibus\"") || cache.contains("\"fcitx\""),
+        };
+        let bundled = std::env::var("GTK_IM_MODULE_FILE")
+            .ok()
+            .and_then(|p| std::fs::read_to_string(p).ok())
+            .unwrap_or_default();
+        if !covers(&bundled) {
+            // immodules.cache hôte : <libdir>/gtk-3.0/3.0.0/, libdir
+            // pouvant être multiarch (/usr/lib/<triplet>, /usr/lib64…).
+            let mut cands: Vec<std::path::PathBuf> = Vec::new();
+            for base in ["/usr/lib", "/usr/local/lib", "/usr/lib64", "/lib", "/lib64"] {
+                let b = std::path::Path::new(base);
+                cands.push(b.join("gtk-3.0/3.0.0/immodules.cache"));
+                if let Ok(rd) = std::fs::read_dir(b) {
+                    for e in rd.flatten() {
+                        cands.push(e.path().join("gtk-3.0/3.0.0/immodules.cache"));
+                    }
+                }
+            }
+            for c in cands {
+                if let Ok(host) = std::fs::read_to_string(&c) {
+                    if covers(&host) {
+                        unsafe { std::env::set_var("GTK_IM_MODULE_FILE", &c) };
+                        break;
+                    }
+                }
             }
         }
     }
