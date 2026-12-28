@@ -177,8 +177,14 @@ fn cut_lines(buf: &[u8], base: u64, drop_head: bool) -> (String, u64) {
 /// Une ligne sans niveau reconnu garde info! : un stderr exotique
 /// (panic partiel, trace C…) ne doit pas devenir invisible.
 pub fn stderr_level(line: &str) -> Level {
+    // Les agents peuvent colorer leurs niveaux (`\x1b[31mERROR\x1b[0m`
+    // — acp-claude émet du ANSI) : on classe sur la ligne STRIPPÉE,
+    // la ligne journalisée reste inchangée.
+    let line = strip_ansi(line);
+    let line = line.as_ref();
     // Jeton de niveau en mot entier — le format tracing fmt pose
-    // «  INFO cible: msg », « WARN … », « ERROR … ».
+    // «  INFO cible: msg », « WARN … », « ERROR … » ; la forme
+    // « [INFO] msg » est couverte par le suiveur `]`.
     for (tok, lvl) in [
         ("ERROR", Level::ERROR),
         ("FATAL", Level::ERROR),
@@ -210,10 +216,45 @@ pub fn stderr_level(line: &str) -> Level {
     }
 }
 
+/// Retire les séquences ANSI CSI (`ESC [ params final`, SGR `…m`
+/// inclus) — `Cow::Borrowed` quand la ligne est déjà propre.
+fn strip_ansi(s: &str) -> std::borrow::Cow<'_, str> {
+    if !s.contains('\x1b') {
+        return std::borrow::Cow::Borrowed(s);
+    }
+    let b = s.as_bytes();
+    let mut out = String::with_capacity(s.len());
+    let mut i = 0;
+    while i < b.len() {
+        // CSI : ESC '[' … octet final dans 0x40..=0x7E
+        if b[i] == 0x1b && b.get(i + 1) == Some(&b'[') {
+            let mut j = i + 2;
+            while j < b.len() && !(0x40..=0x7e).contains(&b[j]) {
+                j += 1;
+            }
+            i = if j < b.len() { j + 1 } else { b.len() };
+            continue;
+        }
+        // Autre échappement court (ESC + 1 octet) : on saute le ESC.
+        if b[i] == 0x1b {
+            i += 1;
+            continue;
+        }
+        // Copie jusqu'au prochain ESC ou fin — par tranches UTF-8
+        // sûres (on ne coupe jamais au milieu d'un caractère).
+        let start = i;
+        while i < b.len() && b[i] != 0x1b {
+            i += 1;
+        }
+        out.push_str(&s[start..i]);
+    }
+    std::borrow::Cow::Owned(out)
+}
+
 /// `word` apparaît-il dans `hay` comme MARQUEUR de niveau : mot
 /// entier (frontières non-alphanumériques, `_` inclus — un target
 /// `chisel_agent::session_db` ne doit pas matcher un jeton coupé)
-/// ET suivi de ` `/`\t`/`:` ou de la fin de ligne. Le suiveur exclut
+/// ET suivi de ` `/`\t`/`:`/`]` ou de la fin de ligne. Le suiveur exclut
 /// `=` : « Set DEBUG=1 for details » n'est pas une ligne de niveau
 /// DEBUG mais du texte libre — sans cette garde, tout stderr
 /// mentionnant un niveau en prose serait déclassé à tort.
@@ -226,7 +267,7 @@ fn has_level_marker(hay: &str, word: &str) -> bool {
         let before_ok = p == 0 || !is_word_byte(b[p - 1]);
         let after_ok = match b.get(end) {
             None => true,
-            Some(&c) => !is_word_byte(c) && matches!(c, b' ' | b'\t' | b':' | b'\r'),
+            Some(&c) => !is_word_byte(c) && matches!(c, b' ' | b'\t' | b':' | b'\r' | b']'),
         };
         if before_ok && after_ok {
             return true;
@@ -369,7 +410,7 @@ impl WarnLimiter {
                 true
             }
             Verdict::Summarize(n) => {
-                tracing::warn!("{msg} — ×{n} en {}", fmt_window(self.window));
+                tracing::warn!("{msg} — {n} répétition(s) sur {}", fmt_window(self.window));
                 true
             }
             Verdict::Skip => false,
@@ -480,6 +521,23 @@ mod tests {
         // Forme « LEVEL: message » reconnue.
         assert_eq!(stderr_level("INFO: agent notice"), Level::DEBUG);
         assert_eq!(stderr_level("ERROR: auth failed"), Level::ERROR);
+        // Niveaux ANSI (acp-claude coloré) — classés sur la forme
+        // strippée, la ligne journalisée garde ses codes.
+        assert_eq!(
+            stderr_level("\u{1b}[31mERROR\u{1b}[0m backend died"),
+            Level::ERROR
+        );
+        assert_eq!(
+            stderr_level("\u{1b}[33mWARN\u{1b}[0m quota low"),
+            Level::WARN
+        );
+        assert_eq!(
+            stderr_level("\u{1b}[32mINFO\u{1b}[0m chisel_agent::db: close"),
+            Level::DEBUG
+        );
+        // Forme « [LEVEL] message ».
+        assert_eq!(stderr_level("[INFO] routine notice"), Level::DEBUG);
+        assert_eq!(stderr_level("[ERROR] boom"), Level::ERROR);
     }
 
     #[test]
