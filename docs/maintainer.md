@@ -635,6 +635,59 @@ skip-clean with no push.
 Fine-grained PATs expire → renew the secret at expiry
 (otherwise opaque failure at checkout).
 
+## Release validation
+
+The deployed daemon hosts live work: before merging the release PR, play
+the candidate against what users run today. When: the release PR is
+**ready** (version bumped, rc published for its head), not merged yet.
+One command, ~15 min, Linux only, from a clean worktree of that head:
+
+```bash
+git fetch && git worktree add ~/worktrees/ac-release-check origin/next_release
+cd ~/worktrees/ac-release-check
+tools/release-check/release_check.py
+```
+
+It builds the tree, downloads the previous **published** stable release
+and plays each scenario in a throwaway sandbox (own `HOME`,
+`AGENTCONTROL_HOME`, ports and process tree). It never talks to an
+existing daemon, and aborts if a scenario makes agents outside its
+sandboxes disappear. Exit code: 0 nothing blocking, 1 NO-GO, 2 aborted.
+
+The report (`target/release-check/report.md`) names the commit tested
+and how far it is from `next_release` and from the rc. **The verdict only
+holds for that code**: head moved, run it again. A missing tool gives
+« NON TESTÉ », never a silent pass, and the automatic verdict tops out at
+« GO SOUS RÉSERVE »: the manual part below always remains.
+
+| Scenario | What only this shows (CI has client and daemon of the same age) |
+|---|---|
+| `nested` | a booting daemon cleans real orphans and nothing else |
+
+**By hand**, with the rc, on at least one desktop OS and one phone:
+
+1. Install over the previous version, without uninstalling: saved
+   connections and settings are still there.
+2. Connect to an updated server, open a long session, send a message,
+   open a file; same thing against a server still on the previous release.
+3. Leave the phone app in the background for a few minutes, come back:
+   it reconnects and catches up.
+
+**Failures**: `--candidate target/release-check/candidate --only <scenario>
+--keep` replays one without rebuilding and keeps its sandbox (daemon logs
+included). A blocking failure is a backlog item and its own PR. A
+« FAIL (tolérable) », such as a default value that changes under an
+existing server, is announced: a `Migration:` sentence on the release-note
+line of the PR that caused it. Write the dated outcome (verdict,
+anomalies) to `docs/internal/release-validation-<X.Y.Z>.md`.
+
+**From an agent session**: daemons under test are already detached, but
+the run outlives a tool call — start it with
+`tools/release-check/detach.py --log /tmp/rc.log -- tools/release-check/release_check.py`
+and hand the wait to `ac-wait`. `detach.py --wait -- <cmd>` is also the
+safe way to boot any **other** daemon build from a session: rc.35 to
+rc.38 kill every agent of the daemon they are started from (#637).
+
 ## After each push: check CI
 
 Mandatory, don't forget:

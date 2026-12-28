@@ -1,0 +1,134 @@
+#!/usr/bin/env python3
+"""Contrôle de release : le candidat face à la version précédente.
+
+    tools/release-check/release_check.py                tout, ~15 min
+    tools/release-check/release_check.py --only nested  une partie
+
+Compile l'arbre courant, télécharge la release précédente, joue chaque
+scénario dans un bac jetable et écrit report.md et report.json, à côté des
+binaires testés (`candidate/`, à repasser par --candidate pour rejouer sans
+recompiler). Ne touche à aucun démon existant. Procédure :
+docs/maintainer.md § Release validation.
+
+Code retour : 0 rien de bloquant (GO, ou GO SOUS RÉSERVE tant qu'il reste du
+non testé), 1 NO-GO, 2 contrôle interrompu.
+"""
+from __future__ import annotations
+
+import argparse
+import importlib
+import shutil
+import signal
+import sys
+import tempfile
+import time
+from collections import Counter
+from pathlib import Path
+
+import artifacts
+from checks import FAIL, PASS, SKIP, Ctx, run_scenario, verdict, write_report
+from sandbox import LiveFleetHit, LiveGuard
+
+# Scénario -> surface. Le garde-fou de la flotte d'abord.
+SCENARIOS = {"nested": 3}
+
+# Aucun automate ici : reste au mainteneur, liste dans docs/maintainer.md.
+MANUAL = {
+    "application desktop (Linux, Windows, macOS)": "vérification manuelle",
+    "application Android": "vérification manuelle",
+}
+
+
+def options() -> argparse.Namespace:
+    ap = argparse.ArgumentParser(description=__doc__,
+                                 formatter_class=argparse.RawDescriptionHelpFormatter)
+    ap.add_argument("--only", help=f"scénarios à jouer, parmi : {','.join(SCENARIOS)}")
+    ap.add_argument("--candidate", type=Path, metavar="DOSSIER",
+                    help="binaires candidats déjà prêts, au lieu de compiler")
+    ap.add_argument("--previous", metavar="X.Y.Z", help="version de départ (défaut : dernière stable)")
+    ap.add_argument("--out", type=Path, default=artifacts.REPO / "target/release-check",
+                    help="dossier du rapport et des binaires (défaut : %(default)s)")
+    ap.add_argument("--keep", action="store_true", help="garde les bacs même si tout passe")
+    a = ap.parse_args()
+    a.only = a.only.split(",") if a.only else list(SCENARIOS)
+    if unknown := set(a.only) - set(SCENARIOS):
+        ap.error(f"scénario inconnu : {', '.join(sorted(unknown))}")
+    return a
+
+
+def prepare(a: argparse.Namespace, work: Path) -> tuple[Ctx, dict[str, str]]:
+    known = artifacts.releases()
+    version = artifacts.candidate_version()
+    previous, published = artifacts.choose(list(known), version)
+    previous = a.previous or previous
+    if previous not in known:
+        raise artifacts.Unprepared(f"v{previous} n'est pas une release publiée")
+    header = {"date": time.strftime("%Y-%m-%d %H:%M UTC", time.gmtime()),
+              "candidat": f"{version}" + (f", binaires fournis : {a.candidate}" if a.candidate else ""),
+              **artifacts.provenance(published),
+              "version précédente": f"v{previous} (archive publiée)",
+              "dernière release du cycle": f"v{published}" if published else "aucune"}
+    old = artifacts.fetch_previous(previous, known[previous])
+    new = (a.candidate or a.out / "candidate").resolve()
+    if not a.candidate:
+        artifacts.build_candidate(new)
+    return Ctx(work=work, candidate=new, previous=old, previous_version=previous,
+               published_version=published), header
+
+
+def scenario(ctx: Ctx, name: str) -> None:
+    run_scenario(ctx, name, SCENARIOS[name],
+                 lambda c: importlib.import_module(f"scn_{name}").run(c))
+
+
+def play(ctx: Ctx, names: list[str], guard: LiveGuard) -> None:
+    for name, surface in SCENARIOS.items():
+        if name in names:
+            scenario(ctx, name)
+            print(f"  {guard.verify()}", flush=True)
+        else:
+            ctx.scope(surface, name)
+            ctx.skip(f"scénario {name}", "écarté par --only")
+    ctx.scope(6, "manuel")
+    for name, why in MANUAL.items():
+        ctx.skip(name, why)
+
+
+def main() -> int:
+    a = options()
+    # Un arrêt demandé doit fermer les bacs, pas laisser leurs démons.
+    signal.signal(signal.SIGTERM, lambda *_: sys.exit(2))
+    # Chemin court : un socket unix est limité à 108 caractères.
+    work = Path(tempfile.mkdtemp(prefix="ac-rel-"))
+    guard = LiveGuard()
+    print(f"bacs : {work} ; {len(guard.fleet)} agents hors bac à préserver", flush=True)
+    try:
+        ctx, header = prepare(a, work)
+    except artifacts.Unprepared as e:
+        shutil.rmtree(work, ignore_errors=True)
+        print(f"contrôle impossible — {e}", file=sys.stderr)
+        return 2
+    code = 0
+    try:
+        play(ctx, a.only, guard)
+    except LiveFleetHit as e:
+        print(f"\nARRÊT IMMÉDIAT — {e}", file=sys.stderr)
+        ctx.check("agents hors bac préservés", False, e)
+        code = 2
+    report = write_report(ctx, a.out, header)
+    result = verdict(ctx.checks)
+    failed = [c for c in ctx.checks if c.status == FAIL]
+    count = Counter(c.status for c in ctx.checks)
+    print(f"\n{result} — {count[PASS]} réussis, {count[FAIL]} en échec, {count[SKIP]} non testés")
+    print(f"rapport : {report}")
+    for c in failed:
+        print(f"  {'bloquant ' if c.blocking else 'tolérable'} {c.scenario} : {c.name} — {c.detail}")
+    if a.keep or any(c.blocking for c in failed):
+        print(f"bacs gardés : {work}")
+    else:
+        shutil.rmtree(work, ignore_errors=True)
+    return code or (1 if result == "NO-GO" else 0)
+
+
+if __name__ == "__main__":
+    sys.exit(main())
