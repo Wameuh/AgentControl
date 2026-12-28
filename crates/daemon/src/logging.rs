@@ -183,6 +183,21 @@ pub fn stderr_level(line: &str) -> Level {
     // la ligne journalisée reste inchangée.
     let line = strip_ansi(line);
     let line = line.as_ref();
+    // Préfixe de niveau explicite en TÊTE de ligne, casse libre —
+    // évalué AVANT les marqueurs : « error: invalid INFO record »
+    // doit rester ERROR, pas DEBUG. Couvre `eprintln!("error: …")`,
+    // `INFO: …`, `warning: …` des CLI.
+    let first = line
+        .trim_start()
+        .split(|c: char| !(c.is_ascii_alphanumeric() || c == '_'))
+        .next()
+        .unwrap_or("");
+    match first.to_ascii_lowercase().as_str() {
+        "error" | "fatal" | "panic" => return Level::ERROR,
+        "warn" | "warning" => return Level::WARN,
+        "info" | "debug" | "trace" => return Level::DEBUG,
+        _ => {}
+    }
     // Jeton de niveau en mot entier — le format tracing fmt pose
     // «  INFO cible: msg », « WARN … », « ERROR … » ; la forme
     // « [INFO] msg » est couverte par le suiveur `]`.
@@ -203,18 +218,7 @@ pub fn stderr_level(line: &str) -> Level {
     if line.contains("panicked") || line.contains("panics at") {
         return Level::ERROR;
     }
-    // Préfixe de niveau en tête de ligne, casse libre — forme
-    // `eprintln!("error: …")` / `Error: …` / `warning: …` des CLI.
-    let first = line
-        .trim_start()
-        .split(|c: char| !(c.is_ascii_alphanumeric() || c == '_'))
-        .next()
-        .unwrap_or("");
-    match first.to_ascii_lowercase().as_str() {
-        "error" | "fatal" | "panic" => Level::ERROR,
-        "warn" | "warning" => Level::WARN,
-        _ => Level::INFO,
-    }
+    Level::INFO
 }
 
 /// Retire les séquences ANSI CSI (`ESC [ params final`, SGR `…m`
@@ -539,6 +543,18 @@ mod tests {
         // Forme « [LEVEL] message ».
         assert_eq!(stderr_level("[INFO] routine notice"), Level::DEBUG);
         assert_eq!(stderr_level("[ERROR] boom"), Level::ERROR);
+        // Préfixe explicite prioritaire sur les marqueurs cités dans
+        // le message — une ligne error/warn ne doit JAMAIS être
+        // déclassée par un « INFO »/« DEBUG » de son texte.
+        assert_eq!(stderr_level("error: invalid INFO record"), Level::ERROR);
+        assert_eq!(stderr_level("warning: TRACE may leak secrets"), Level::WARN);
+        assert_eq!(
+            stderr_level("error: unrecognized argument INFO"),
+            Level::ERROR
+        );
+        // Préfixes minuscules info:/debug:/trace: déclassés aussi.
+        assert_eq!(stderr_level("info: routine notice"), Level::DEBUG);
+        assert_eq!(stderr_level("debug: verbose detail"), Level::DEBUG);
     }
 
     #[test]
