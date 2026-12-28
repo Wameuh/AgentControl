@@ -421,5 +421,6 @@ sha:71fcbdf871390152ae3de8661e3fc1da87e2e3f7: ACP-only session modes (plan/smart
 631: [skip] CI/test-only change — no user-visible change.
 632: [skip] internal CI change — the UI-gallery overflow lint moves to its own job; no user-visible change.
 633: [skip] internal documentation cleanup — dated analyses moved under docs/internal/; no user-visible change.
+635: Resuming a very long session no longer fails: session/load survives silent-but-working agents (CPU liveness), its idle bound is configurable ([session_load] in config.toml, 300 s default), a load timeout is not retried, and resume_session returns once the spawn is armed so the client's 60 s RPC cap can no longer interrupt the replay.
 636: Daemon logs are far quieter — agent stderr INFO/debug/trace spans are demoted to debug level (warn/error/panic stay visible), and identical cyclic warnings now emit a first occurrence plus a periodic ×N summary instead of repeating every pass.
 637: Starting a daemon from inside an agent session — for example by running its test suite — no longer kills every live agent of the daemon hosting that session.
