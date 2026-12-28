@@ -1090,12 +1090,16 @@ pub(crate) fn pool_next_entry_for<'a>(
 /// Raison d'attente d'un item spec'd `agent=` sans slot compatible —
 /// distinguée pour que la cause soit lisible d'un coup d'œil :
 /// « no pool entry » = structurel (le profil n'est déclaré par
-/// aucune entrée `worker_pool` — la config doit être corrigée, l'item
-/// ne partira jamais seul) ; « no free slot » = conjoncturel (l'entrée
-/// existe mais tous ses slots sont occupés ce tick — l'item repart
-/// dès qu'un slot se libère).
+/// aucune entrée `worker_pool` ACTIVE — `count = 0` est une entrée
+/// inerte qui ne fournira jamais de slot : la config doit être
+/// corrigée, l'item ne partira jamais seul) ; « no free slot » =
+/// conjoncturel (l'entrée existe mais tous ses slots sont occupés ce
+/// tick — l'item repart dès qu'un slot se libère).
 pub(crate) fn spec_wait_reason(entries: &[cfg::WorkerPoolEntry], req_agent: &str) -> &'static str {
-    if entries.iter().any(|e| e.profile == req_agent) {
+    if entries
+        .iter()
+        .any(|e| e.profile == req_agent && e.count > 0)
+    {
         "no free slot this tick"
     } else {
         "no pool entry declares this agent"

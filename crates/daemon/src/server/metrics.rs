@@ -9,7 +9,8 @@
 //!
 //! Journal : JSONL append-only, une ligne par sample —
 //!   {"ts":<epoch_s>, "pending":n, "poppable":n, "wip":n,
-//!    "workers_alive":n, "working":n, "by_repo":{"<repo>":{"pending":n,"wip":n}}}
+//!    "workers_alive":n, "working":n, "spec_waiting":n,
+//!    "by_repo":{"<repo>":{"pending":n,"wip":n}}}
 //! Rétention bornée : 30 jours ET ~100k samples (le premier seuil
 //! atteint tronque, en gardant les plus récents) ; la compaction
 //! réécrit le fichier (atomique `.part` + rename), déclenchée

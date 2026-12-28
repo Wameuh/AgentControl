@@ -635,6 +635,13 @@ fn spec_wait_reason_distingue_structurel_et_conjoncturel() {
         spec_wait_reason(&entries, "devin"),
         "no free slot this tick"
     );
+    // Entrée `count = 0` = inerte : ne fournit jamais de slot → la
+    // cause est structurelle, pas « slots pleins ce tick ».
+    let inert = vec![pool_entry("devin", 1), pool_entry("claude", 0)];
+    assert_eq!(
+        spec_wait_reason(&inert, "claude"),
+        "no pool entry declares this agent"
+    );
 }
 
 #[test]
