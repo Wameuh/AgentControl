@@ -2515,12 +2515,19 @@ async fn resume_detached_failure_settles_state() {
     // on_agent_exit peut poser « dead » avant le solde du spawn
     // (mort non supprimée) ; sinon l'état d'entrée « error » fait
     // foi. Les deux sont des états terminaux honnêtes — jamais un
-    // « starting »/« working » sans process.
-    let st = errored.meta_snapshot().state;
-    assert!(
-        matches!(st.as_str(), "dead" | "error"),
-        "s-error state={st}"
-    );
+    // « starting »/« working » sans process. Attente comme les deux
+    // autres : `spawning` retombe dans spawn_agent AVANT que
+    // respawn_run ne solde l'état — une assertion immédiate lirait
+    // « starting » dans la fenêtre (#575 review).
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(20);
+    loop {
+        let st = errored.meta_snapshot().state;
+        if matches!(st.as_str(), "dead" | "error") {
+            break;
+        }
+        assert!(std::time::Instant::now() < deadline, "s-error state={st}");
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    }
 
     // Contrat des appelants internes (resume_session_blocking) : le
     // spawn est attendu — l'échec est rendu à l'appelant, qui peut

@@ -670,6 +670,14 @@ impl Session {
                 return Err(e);
             }
         };
+        // Le marqueur « vraie reprise » se confirme ici : un repli
+        // session/new (fell_back) ou un agent sans loadSession laisse
+        // un contexte frais — wait_revived_or_done n'y enverra pas le
+        // prompt « continue please » de l'ancien contexte (#575 review).
+        self.last_spawn_resume.store(
+            resume_native_id.is_some() && supports_load && !fell_back,
+            Ordering::SeqCst,
+        );
 
         if let Some(sid) = resp.get("sessionId").and_then(Value::as_str) {
             let mut m = self.meta.lock().unwrap();
@@ -1644,9 +1652,17 @@ impl Session {
     /// n'est pas muet s'il calcule. `None` si l'enfant n'est pas posé
     /// ou si /proc est indisponible (non-Linux) : l'attente glissante
     /// retombe alors sur les seules lignes émises.
+    #[cfg(target_os = "linux")]
     fn agent_group_jiffies(&self) -> Option<u64> {
         let pid = self.child.lock().unwrap().as_ref().and_then(|(_, p)| *p)?;
         crate::procstat::group_jiffies(pid)
+    }
+
+    /// Hors Linux : pas de /proc — le signal CPU est absent, seules
+    /// les lignes émises comptent (module procstat non compilé).
+    #[cfg(not(target_os = "linux"))]
+    fn agent_group_jiffies(&self) -> Option<u64> {
+        None
     }
 
     /// Requête ACP à attente GLISSANTE : le délai court (`idle`) est
