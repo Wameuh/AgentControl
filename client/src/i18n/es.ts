@@ -821,6 +821,7 @@ export const es: Record<Key, string> = {
   life_wake: "Despertar",
   resume_wait: "reanudando el agente…",
   resume_ok: "agente reanudado",
+  resume_armed: "reanudación iniciada — la carga continúa en segundo plano…",
   resume_fail: "falló la reanudación: ",
   conv_load_fail: "No se pudo cargar esta sesión",
   retry_in: "reintento automático en ~{s} s",

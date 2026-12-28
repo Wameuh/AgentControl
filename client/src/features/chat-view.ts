@@ -970,7 +970,15 @@ export class ChatView {
         // trompeuse (leurs events n'avaient pas de statut terminal).
         app.current = info2.meta;
         if (!app.current.conn && connHint) app.current.conn = connHint;
-        sys.innerHTML = `${icon("check")} ${esc(t("resume_ok"))}`;
+        // Le RPC ne signifie plus « agent reparti » mais « spawn armé »
+        // (#575) : sur une longue session le session/load continue en
+        // tâche de fond — « agent resumed » serait un mensonge. État
+        // déjà idle → reprise effective ; sinon la bannière lifecycle
+        // et les syslines du journal (« N events rejoués ») suivent la
+        // progression, un échec arrive en event Error.
+        sys.innerHTML = info2.meta.state === "idle"
+          ? `${icon("check")} ${esc(t("resume_ok"))}`
+          : `${icon("clock")} ${esc(t("resume_armed"))}`;
         this.updateHeader();
       } catch (e) {
         sys.innerHTML = `${icon("warn")} ${esc(`${t("resume_fail")} ${e}`)}`;
@@ -2290,8 +2298,9 @@ export class ChatView {
   }
 
   /** « Relancer » / « Réveiller » du bandeau lifecycle : même chemin que
-   *  #btn-resume — resume_session puis réouverture du journal (le spawn
-   *  peut durer : bouton désarmé pendant l'appel). */
+   *  #btn-resume — resume_session (répond au spawn armé, #575) puis
+   *  réouverture du journal : la bannière et les syslines « N events
+   *  rejoués » suivent le chargement, qui peut durer des minutes. */
   private async lifeResume() {
     const s = app.current;
     if (!s) return;

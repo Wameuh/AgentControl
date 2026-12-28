@@ -1227,7 +1227,7 @@ fn session_load_timeout_classification() {
     for m in [
         "session/load: acp session/load: timeout — 300 s without agent or process activity",
         "session/load: acp session/load: timeout — max 1800 s exceeded",
-        "acp session/load: timeout",
+        "acp session/load: timeout — no response after 60 s",
     ] {
         assert!(session_load_timeout(m), "{m}");
     }
@@ -1236,6 +1236,10 @@ fn session_load_timeout_classification() {
         "session/new: acp session/new: timeout — 180 s",
         "session/load: acp session/load: channel closed",
         "session/load: acp session/load: Session not found",
+        // Timeout LOCAL seulement (« timeout — ») : une erreur
+        // applicative transitoire du load reste retentable.
+        "session/load: acp session/load: timeout",
+        "session/load: timeout waiting for session lock",
         "agent exited during init",
     ] {
         assert!(!session_load_timeout(m), "{m}");

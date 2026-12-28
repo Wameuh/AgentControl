@@ -2494,6 +2494,20 @@ async fn resume_detached_failure_settles_state() {
         matches!(st.as_str(), "dead" | "error"),
         "s-error state={st}"
     );
+
+    // Contrat des appelants internes (resume_session_blocking) : le
+    // spawn est attendu — l'échec est rendu à l'appelant, qui peut
+    // alors jouer son repli (spawn de secours, unclaim…) comme avant
+    // le passage du RPC en non bloquant.
+    let blocked = insert_meta_session_agent(&d, "s-block", "dead", None, "failagent").await;
+    let r = d
+        .resume_session_blocking("s-block".into(), None, false)
+        .await;
+    assert!(
+        r.is_err(),
+        "blocking resume must surface the spawn failure: {r:?}"
+    );
+    assert!(!blocked.is_spawning());
 }
 
 /// #518 review : un respawn `DeadBackend` qui échoue pendant

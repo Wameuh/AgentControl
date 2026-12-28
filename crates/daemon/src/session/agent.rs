@@ -2414,6 +2414,20 @@ impl Session {
     /// - « dead »/« error »/« interrupted »… : leave_asleep n'y a pas
     ///   touché, l'état d'entrée fait déjà foi.
     pub fn settle_failed_respawn(&self, prev_state: &str) {
+        // Ne solder que si l'état courant reflète encore NOTRE cycle :
+        // leave_asleep n'a touché que « asleep » → « starting », les
+        // autres états d'entrée sont restés tels quels, et « dead » ne
+        // peut venir que de la mort du process de ce spawn
+        // (on_agent_exit non supprimée — un kill externe passe par
+        // kill_for_respawn, déjà filtré par supplant_mark). Tout autre
+        // état courant appartient à un autre cycle — un spawn frère
+        // soldé « asleep » pendant que celui-ci avortait sur le garde
+        // endormi, ou une mort backend (« error ») — et ne doit pas
+        // être écrasé par notre prev_state périmé (#575 review).
+        let cur = self.meta_snapshot().state;
+        if cur != prev_state && cur != "starting" && cur != "dead" {
+            return;
+        }
         match prev_state {
             "asleep" => self.mark_asleep(),
             "starting" | "idle" | "working" | "waiting_input" | "compacting" | "running" => {
@@ -2656,7 +2670,12 @@ impl Session {
 /// ou les erreurs load non-timeout gardent le retry borné.
 fn session_load_timeout(msg: &str) -> bool {
     let m = msg.to_lowercase();
-    m.contains("session/load") && m.contains("timeout")
+    // Forme exacte du timeout LOCAL (« acp session/load: timeout — … »,
+    // acp_request_active/inner) : une erreur applicative transitoire
+    // du type « timeout waiting for session lock » contient « timeout »
+    // mais pas ce tiret long — elle reste retentable via
+    // load_err_keeps_native (#575 review).
+    m.contains("session/load") && m.contains("timeout —")
 }
 
 /// session/load en échec : vrai quand l'erreur signale une session

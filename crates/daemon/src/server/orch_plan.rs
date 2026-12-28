@@ -2926,7 +2926,7 @@ impl Daemon {
             return true;
         }
         if self
-            .h_resume_session(sid.to_string(), None, false)
+            .resume_session_blocking(sid.to_string(), None, false)
             .await
             .is_ok()
         {

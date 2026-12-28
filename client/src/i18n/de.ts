@@ -821,6 +821,7 @@ export const de: Record<Key, string> = {
   life_wake: "Aufwecken",
   resume_wait: "Agent wird fortgesetzt…",
   resume_ok: "Agent fortgesetzt",
+  resume_armed: "Fortsetzen gestartet — das Laden läuft im Hintergrund weiter…",
   resume_fail: "Fortsetzen fehlgeschlagen: ",
   conv_load_fail: "Diese Sitzung konnte nicht geladen werden",
   retry_in: "automatischer Wiederversuch in ~{s} s",

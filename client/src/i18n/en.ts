@@ -819,6 +819,7 @@ export const en = {
   life_wake: "Wake up",
   resume_wait: "resuming agent…",
   resume_ok: "agent resumed",
+  resume_armed: "resume launched — replay continues in the background…",
   resume_fail: "resume failed: ",
   conv_load_fail: "Could not load this session",
   retry_in: "auto retry in ~{s} s",

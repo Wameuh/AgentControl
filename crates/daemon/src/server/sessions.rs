@@ -661,6 +661,33 @@ impl Daemon {
         native_id: Option<String>,
         fresh: bool,
     ) -> Result<Value> {
+        self.resume_session_inner(session, native_id, fresh, false)
+            .await
+    }
+
+    /// Variante BLOQUANTE pour les appelants internes (orchestrateur,
+    /// notifications A2A, file de reviews) : ils enchaînent un `h_send`
+    /// et traitent l'`Ok` comme « l'agent est réellement reparti » —
+    /// le spawn doit aller au bout (ou échouer) avant de rendre la
+    /// main, comme avant #575. Le chemin RPC reste non bloquant : le
+    /// client suit la progression par les events.
+    pub(super) async fn resume_session_blocking(
+        self: &Arc<Self>,
+        session: String,
+        native_id: Option<String>,
+        fresh: bool,
+    ) -> Result<Value> {
+        self.resume_session_inner(session, native_id, fresh, true)
+            .await
+    }
+
+    async fn resume_session_inner(
+        self: &Arc<Self>,
+        session: String,
+        native_id: Option<String>,
+        fresh: bool,
+        blocking: bool,
+    ) -> Result<Value> {
         let s = self.get_session(&session).await?;
         // Rebind pendant l'override : process déjà mort (kill
         // sauté) mais journal.reset + set_native_id
@@ -706,7 +733,13 @@ impl Daemon {
             // respawn_launch gère la transition asleep → starting →
             // idle sans bloquer le RPC : le handshake part en tâche
             // de fond (#575), la progression arrive par les events.
-            self.respawn_launch_with_slot(&s, true, slot).await?;
+            // Les appelants internes (blocking) gardent le contrat
+            // synchrone : l'issue du spawn est connue au retour.
+            if blocking {
+                self.respawn_with_slot(&s, true, slot).await?;
+            } else {
+                self.respawn_launch_with_slot(&s, true, slot).await?;
+            }
             info!("session resumed (fresh context): {session}");
             return Ok(json!({"session": session, "fresh": true}));
         }
@@ -727,7 +760,11 @@ impl Daemon {
             // avant le kill, tenu jusqu'au mark_spawning (#536).
             let slot = self.ensure_respawn_slots(&s).await?;
             s.kill_for_respawn().await;
-            self.respawn_launch_with_slot(&s, true, slot).await?;
+            if blocking {
+                self.respawn_with_slot(&s, true, slot).await?;
+            } else {
+                self.respawn_launch_with_slot(&s, true, slot).await?;
+            }
             info!("session resumed (error restart): {session}");
             return Ok(json!({"session": session, "restarted": true}));
         }
@@ -800,9 +837,13 @@ impl Daemon {
         // (resume explicite = réveil d'une session endormie) SANS
         // attendre la fin du handshake : le RPC rend la main dès le
         // spawn armé, le load long continue en tâche de fond (#575).
-        match slot {
-            Some(g) => self.respawn_launch_with_slot(&s, !rebind, g).await?,
-            None => self.respawn_launch(&s, !rebind).await?,
+        // `blocking` (appelants internes) conserve l'attente de
+        // l'issue du spawn — voir resume_session_blocking.
+        match (slot, blocking) {
+            (Some(g), true) => self.respawn_with_slot(&s, !rebind, g).await?,
+            (Some(g), false) => self.respawn_launch_with_slot(&s, !rebind, g).await?,
+            (None, true) => self.respawn(&s, !rebind).await?,
+            (None, false) => self.respawn_launch(&s, !rebind).await?,
         }
         info!("session resumed: {session}");
         Ok(json!({"session": session}))
