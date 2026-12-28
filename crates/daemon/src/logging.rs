@@ -5,7 +5,11 @@
 //! (root bind-mounté) — c'est lui qui permet de comprendre post-mortem
 //! pourquoi le démon s'est arrêté (signal, panic, erreur fatale).
 
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+use tracing::Level;
 use tracing_subscriber::prelude::*;
 use tracing_subscriber::{fmt, EnvFilter};
 
@@ -159,6 +163,196 @@ fn cut_lines(buf: &[u8], base: u64, drop_head: bool) -> (String, u64) {
     }
 }
 
+// ---------------------------------------------------------------------------
+// Stderr des agents
+// ---------------------------------------------------------------------------
+
+/// Niveau de log attribué à une ligne de stderr d'agent. Les agents
+/// (devin, claude…) émettent leurs spans tracing internes sur stderr —
+/// des centaines de lignes `INFO …` par minute en exploitation, sans
+/// valeur diagnostique pour le démon. On trie par NIVEAU de la ligne
+/// (jamais par pattern de contenu fragile) : WARN/ERROR/panic restent
+/// visibles, INFO/DEBUG/TRACE sont déclassés en debug (hors filtre
+/// `info` par défaut → n'apparaissent qu'avec RUST_LOG=debug*).
+/// Une ligne sans niveau reconnu garde info! : un stderr exotique
+/// (panic partiel, trace C…) ne doit pas devenir invisible.
+pub fn stderr_level(line: &str) -> Level {
+    // Jeton de niveau en mot entier — le format tracing fmt pose
+    // «  INFO cible: msg », « WARN … », « ERROR … ».
+    for (tok, lvl) in [
+        ("ERROR", Level::ERROR),
+        ("FATAL", Level::ERROR),
+        ("WARN", Level::WARN),
+        ("INFO", Level::DEBUG),
+        ("DEBUG", Level::DEBUG),
+        ("TRACE", Level::DEBUG),
+    ] {
+        if has_word(line, tok) {
+            return lvl;
+        }
+    }
+    // Panique Rust : « thread '…' panicked at … » — « panicked » n'est
+    // pas un mot entier « panic ».
+    if line.contains("panicked") || line.contains("panics at") {
+        return Level::ERROR;
+    }
+    // Préfixe de niveau en tête de ligne, casse libre — forme
+    // `eprintln!("error: …")` / `Error: …` / `warning: …` des CLI.
+    let first = line
+        .trim_start()
+        .split(|c: char| !(c.is_ascii_alphanumeric() || c == '_'))
+        .next()
+        .unwrap_or("");
+    match first.to_ascii_lowercase().as_str() {
+        "error" | "fatal" | "panic" => Level::ERROR,
+        "warn" | "warning" => Level::WARN,
+        _ => Level::INFO,
+    }
+}
+
+/// `word` apparaît-il dans `hay` comme mot entier (frontières
+/// non-alphanumériques, `_` inclus dans le mot — un target
+/// `chisel_agent::session_db` ne doit pas matcher un jeton coupé).
+fn has_word(hay: &str, word: &str) -> bool {
+    let b = hay.as_bytes();
+    let w = word.as_bytes();
+    let mut i = 0;
+    while let Some(p) = hay[i..].find(word).map(|p| p + i) {
+        let end = p + w.len();
+        let before_ok = p == 0 || !is_word_byte(b[p - 1]);
+        let after_ok = end >= b.len() || !is_word_byte(b[end]);
+        if before_ok && after_ok {
+            return true;
+        }
+        i = p + 1;
+    }
+    false
+}
+
+fn is_word_byte(b: u8) -> bool {
+    b.is_ascii_alphanumeric() || b == b'_'
+}
+
+/// Journalise une ligne de stderr d'agent à son niveau déduit
+/// ([`stderr_level`]) — le miroir stderr du spawn (`session/agent.rs`)
+/// passe par ici pour que la politique de niveau soit centralisée.
+pub fn agent_stderr(sid: &str, line: &str) {
+    match stderr_level(line) {
+        Level::ERROR => tracing::error!("[{sid} stderr] {line}"),
+        Level::WARN => tracing::warn!("[{sid} stderr] {line}"),
+        Level::INFO => tracing::info!("[{sid} stderr] {line}"),
+        _ => tracing::debug!("[{sid} stderr] {line}"),
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Warns cycliques
+// ---------------------------------------------------------------------------
+
+/// Fenêtre du résumé anti-répétition : une clé déjà émise ne produit
+/// qu'un « ×N » par fenêtre au plus — l'incident reste visible sans
+/// qu'une condition permanente ne noie le journal (ex. « usage scan »
+/// à chaque passage du janitor sur une session en échec).
+pub const REPEAT_SUMMARY_WINDOW: Duration = Duration::from_secs(300);
+
+#[derive(Debug)]
+struct WarnRepeat {
+    /// Occurrences depuis le dernier résumé émis.
+    count: u64,
+    last_summary: Instant,
+}
+
+/// Déduplique les warns identiques cycliques ([`WarnLimiter::warn`]).
+/// `Clone` = handle partagé — le store qui le porte (ex.
+/// [`crate::usage::UsageStore`]) clone son Arc interne.
+#[derive(Clone)]
+pub struct WarnLimiter {
+    inner: Arc<Mutex<HashMap<String, WarnRepeat>>>,
+    window: Duration,
+}
+
+impl Default for WarnLimiter {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl WarnLimiter {
+    /// Limiteur à fenêtre par défaut ([`REPEAT_SUMMARY_WINDOW`]).
+    pub fn new() -> Self {
+        Self {
+            inner: Arc::new(Mutex::new(HashMap::new())),
+            window: REPEAT_SUMMARY_WINDOW,
+        }
+    }
+
+    /// Fenêtre custom — pour les tests.
+    #[cfg(test)]
+    pub fn with_window(window: Duration) -> Self {
+        Self {
+            inner: Arc::new(Mutex::new(HashMap::new())),
+            window,
+        }
+    }
+
+    /// `warn!` dédupliqué par `key` (typiquement le message complet) :
+    /// la première occurrence part telle quelle ; les répétitions sont
+    /// comptées et un résumé « (×N en Ts) » n'est émis qu'une fois par
+    /// fenêtre. Retourne true si une ligne a été émise (première
+    /// occurrence ou résumé) — false = répétition silencieuse.
+    pub fn warn(&self, key: &str, msg: &str) -> bool {
+        enum Verdict {
+            Emit,
+            Summarize(u64),
+            Skip,
+        }
+        let now = Instant::now();
+        let verdict = {
+            let mut g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+            // Borne défensive : des clés volatiles (chemins tmp,
+            // timestamps) ne doivent pas faire gonfler le map — au-delà
+            // on repart à neuf, les compteurs sont indicatifs.
+            if g.len() > 1024 {
+                g.clear();
+            }
+            match g.get_mut(key) {
+                None => {
+                    g.insert(
+                        key.to_string(),
+                        WarnRepeat {
+                            count: 0,
+                            last_summary: now,
+                        },
+                    );
+                    Verdict::Emit
+                }
+                Some(r) => {
+                    r.count += 1;
+                    if now.duration_since(r.last_summary) >= self.window {
+                        r.last_summary = now;
+                        let n = r.count;
+                        r.count = 0;
+                        Verdict::Summarize(n)
+                    } else {
+                        Verdict::Skip
+                    }
+                }
+            }
+        };
+        match verdict {
+            Verdict::Emit => {
+                tracing::warn!("{msg}");
+                true
+            }
+            Verdict::Summarize(n) => {
+                tracing::warn!("{msg} — ×{n} en {:?}", self.window);
+                true
+            }
+            Verdict::Skip => false,
+        }
+    }
+}
+
 /// Logge les panics (fichier + stderr via tracing) puis délègue au hook par
 /// défaut qui imprime sur stderr. Sans ça, un panic dans une tâche tokio
 /// tue la tâche silencieusement, et un panic dans main ne laisse qu'une
@@ -222,6 +416,56 @@ mod tests {
         let (d, _) = tail_slice(&p, true, 999, 1024);
         assert!(d.contains("l3"));
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn stderr_level_demotes_agent_info_spans() {
+        // Span tracing interne d'agent — le bruit à 82 % du journal.
+        assert_eq!(
+            stderr_level(
+                "2026-12-28T07:33:22.123Z  INFO chisel_agent::session_db: close time.busy=1.78ms time.idle=74.9µs"
+            ),
+            Level::DEBUG
+        );
+        assert_eq!(stderr_level("DEBUG toolbox::exec: poll"), Level::DEBUG);
+        assert_eq!(stderr_level("  TRACE somewhere: x"), Level::DEBUG);
+        // warn/error/panic restent visibles.
+        assert_eq!(
+            stderr_level("2026-12-28T07:33:22Z ERROR agent: boom"),
+            Level::ERROR
+        );
+        assert_eq!(stderr_level("WARN rate limit reached"), Level::WARN);
+        assert_eq!(
+            stderr_level("thread 'main' panicked at src/main.rs:1:1"),
+            Level::ERROR
+        );
+        // Préfixes CLI usuels, casse libre.
+        assert_eq!(stderr_level("error: connection refused"), Level::ERROR);
+        assert_eq!(stderr_level("Error: auth failed"), Level::ERROR);
+        assert_eq!(stderr_level("warning: deprecated flag"), Level::WARN);
+        // Ligne sans niveau → info! (comportement historique préservé).
+        assert_eq!(stderr_level("plain agent output"), Level::INFO);
+        // Mot entier seulement : « INFORMATION » ne matche pas INFO.
+        assert_eq!(stderr_level("INFORMATION notice"), Level::INFO);
+        // INFO dans le message d'une ligne WARN → WARN gagne (itéré
+        // d'abord) — visible, direction conservative.
+        assert_eq!(stderr_level("WARN foo: got INFO back"), Level::WARN);
+    }
+
+    #[test]
+    fn warn_limiter_first_then_summaries() {
+        let l = WarnLimiter::with_window(Duration::from_millis(30));
+        // 1ʳᵉ occurrence : émise (comportement = warn! normal).
+        assert!(l.warn("k", "boom"));
+        // Répétitions dans la fenêtre : silencieuses.
+        assert!(!l.warn("k", "boom"));
+        assert!(!l.warn("k", "boom"));
+        std::thread::sleep(Duration::from_millis(40));
+        // Fenêtre écoulée : résumé « ×N » puis recompte à zéro.
+        assert!(l.warn("k", "boom"));
+        assert!(!l.warn("k", "boom"));
+        // Clé distincte : toujours émise immédiatement.
+        assert!(l.warn("other", "boom"));
     }
 
     #[test]

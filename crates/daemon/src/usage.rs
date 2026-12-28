@@ -140,6 +140,10 @@ struct Inner {
 pub struct UsageStore {
     path: PathBuf,
     inner: std::sync::Arc<Mutex<Inner>>,
+    /// Déduplique les warns de scan cycliques (journal corrompu
+    /// persistant = même erreur à chaque passage janitor/RPC) —
+    /// 1ʳᵉ occurrence puis résumé « ×N » par fenêtre.
+    warn_limiter: crate::logging::WarnLimiter,
     /// Sérialise TOUTE la séquence snapshot → .tmp → rename : le
     /// temporaire est partagé entre appelants (backfill boot,
     /// janitor, RPC) — deux flush concurrents sur le même .tmp
@@ -161,6 +165,7 @@ impl UsageStore {
             path,
             inner: std::sync::Arc::new(Mutex::new(inner)),
             flush_lock: std::sync::Arc::new(Mutex::new(())),
+            warn_limiter: crate::logging::WarnLimiter::new(),
         }
     }
 
@@ -514,7 +519,8 @@ impl UsageStore {
     pub fn scan_targets(&self, targets: &[ScanTarget]) -> Result<()> {
         for (sid, dir, agent, model) in targets {
             if let Err(e) = self.scan_session(sid, dir, agent, model.as_deref()) {
-                tracing::warn!("usage scan {sid}: {e:#}");
+                let msg = format!("usage scan {sid}: {e:#}");
+                self.warn_limiter.warn(&msg, &msg);
             }
         }
         self.flush()

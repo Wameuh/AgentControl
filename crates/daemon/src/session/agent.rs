@@ -528,13 +528,16 @@ impl Session {
         }
         *self.stdin_tx.lock().unwrap() = Some(tx);
 
-        // Stderr -> journal debug
+        // Stderr -> journal au niveau déduit de la ligne
+        // (logging::stderr_level) : les spans tracing internes de
+        // l'agent (INFO/DEBUG/TRACE, très verbeux) sont déclassés en
+        // debug ; warn/error/panic restent visibles.
         {
             let sid = meta.id.clone();
             tokio::spawn(async move {
                 let mut lines = BufReader::new(stderr).lines();
                 while let Ok(Some(l)) = lines.next_line().await {
-                    info!("[{sid} stderr] {l}");
+                    crate::logging::agent_stderr(&sid, &l);
                 }
             });
         }
