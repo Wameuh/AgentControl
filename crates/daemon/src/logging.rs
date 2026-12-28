@@ -187,7 +187,7 @@ pub fn stderr_level(line: &str) -> Level {
         ("DEBUG", Level::DEBUG),
         ("TRACE", Level::DEBUG),
     ] {
-        if has_word(line, tok) {
+        if has_level_marker(line, tok) {
             return lvl;
         }
     }
@@ -210,17 +210,24 @@ pub fn stderr_level(line: &str) -> Level {
     }
 }
 
-/// `word` apparaît-il dans `hay` comme mot entier (frontières
-/// non-alphanumériques, `_` inclus dans le mot — un target
-/// `chisel_agent::session_db` ne doit pas matcher un jeton coupé).
-fn has_word(hay: &str, word: &str) -> bool {
+/// `word` apparaît-il dans `hay` comme MARQUEUR de niveau : mot
+/// entier (frontières non-alphanumériques, `_` inclus — un target
+/// `chisel_agent::session_db` ne doit pas matcher un jeton coupé)
+/// ET suivi de ` `/`\t`/`:` ou de la fin de ligne. Le suiveur exclut
+/// `=` : « Set DEBUG=1 for details » n'est pas une ligne de niveau
+/// DEBUG mais du texte libre — sans cette garde, tout stderr
+/// mentionnant un niveau en prose serait déclassé à tort.
+fn has_level_marker(hay: &str, word: &str) -> bool {
     let b = hay.as_bytes();
     let w = word.as_bytes();
     let mut i = 0;
     while let Some(p) = hay[i..].find(word).map(|p| p + i) {
         let end = p + w.len();
         let before_ok = p == 0 || !is_word_byte(b[p - 1]);
-        let after_ok = end >= b.len() || !is_word_byte(b[end]);
+        let after_ok = match b.get(end) {
+            None => true,
+            Some(&c) => !is_word_byte(c) && matches!(c, b' ' | b'\t' | b':' | b'\r'),
+        };
         if before_ok && after_ok {
             return true;
         }
@@ -231,6 +238,19 @@ fn has_word(hay: &str, word: &str) -> bool {
 
 fn is_word_byte(b: u8) -> bool {
     b.is_ascii_alphanumeric() || b == b'_'
+}
+
+/// Durée lisible pour les résumés (« 1h », « 30min », « 45s ») —
+/// `{:?}` sur Duration affiche « 3600s », illisible dans un journal.
+fn fmt_window(d: Duration) -> String {
+    let s = d.as_secs();
+    if s % 3600 == 0 {
+        format!("{}h", s / 3600)
+    } else if s % 60 == 0 {
+        format!("{}min", s / 60)
+    } else {
+        format!("{s}s")
+    }
 }
 
 /// Journalise une ligne de stderr d'agent à son niveau déduit
@@ -252,8 +272,12 @@ pub fn agent_stderr(sid: &str, line: &str) {
 /// Fenêtre du résumé anti-répétition : une clé déjà émise ne produit
 /// qu'un « ×N » par fenêtre au plus — l'incident reste visible sans
 /// qu'une condition permanente ne noie le journal (ex. « usage scan »
-/// à chaque passage du janitor sur une session en échec).
-pub const REPEAT_SUMMARY_WINDOW: Duration = Duration::from_secs(300);
+/// à chaque passage du janitor sur une session en échec). Doit rester
+/// SUPÉRIEURE à l'intervalle du janitor (`retention.interval_secs`,
+/// 600 s par défaut) : en dessous, chaque passage ré-émettrait un
+/// résumé et la déduplication ne réduirait rien en configuration
+/// réelle — 1 h ⇒ ~1 ligne/heure au lieu d'1 ligne/10 min.
+pub const REPEAT_SUMMARY_WINDOW: Duration = Duration::from_secs(3600);
 
 #[derive(Debug)]
 struct WarnRepeat {
@@ -345,7 +369,7 @@ impl WarnLimiter {
                 true
             }
             Verdict::Summarize(n) => {
-                tracing::warn!("{msg} — ×{n} en {:?}", self.window);
+                tracing::warn!("{msg} — ×{n} en {}", fmt_window(self.window));
                 true
             }
             Verdict::Skip => false,
@@ -450,6 +474,12 @@ mod tests {
         // INFO dans le message d'une ligne WARN → WARN gagne (itéré
         // d'abord) — visible, direction conservative.
         assert_eq!(stderr_level("WARN foo: got INFO back"), Level::WARN);
+        // « DEBUG=1 » n'est pas un marqueur de niveau — texte libre.
+        assert_eq!(stderr_level("Set DEBUG=1 for details"), Level::INFO);
+        assert_eq!(stderr_level("run with TRACE=1 to see more"), Level::INFO);
+        // Forme « LEVEL: message » reconnue.
+        assert_eq!(stderr_level("INFO: agent notice"), Level::DEBUG);
+        assert_eq!(stderr_level("ERROR: auth failed"), Level::ERROR);
     }
 
     #[test]
