@@ -1,8 +1,9 @@
 #!/usr/bin/env python3
 """Contrôle de release : le candidat face à la version précédente.
 
-    tools/release-check/release_check.py                    tout, ~15 min
-    tools/release-check/release_check.py --only mixed,orch  une partie
+    tools/release-check/release_check.py                 tout, ~15 min
+    tools/release-check/release_check.py --real          + un agent réel (facturé)
+    tools/release-check/release_check.py --only web,ssh  une partie
 
 Compile l'arbre courant, télécharge la release précédente, joue chaque
 scénario dans un bac jetable et écrit report.md et report.json, à côté des
@@ -31,9 +32,9 @@ import artifacts
 from checks import FAIL, PASS, SKIP, Ctx, run_scenario, verdict, write_report
 from sandbox import LiveFleetHit, LiveGuard
 
-# Scénario -> surface. Le garde-fou de la flotte d'abord.
+# Scénario -> surface. Le garde-fou de la flotte d'abord, le facturé à la fin.
 SCENARIOS = {"nested": 3, "upgrade": 5, "mixed": 1, "ssh": 6, "lifecycle": 3,
-             "selfupdate": 2, "orch": 4}
+             "selfupdate": 2, "packages": 6, "orch": 4, "web": 6, "real": 3}
 
 # Passe quatre minutes à attendre le ménage de l'orchestrateur : joué à côté
 # des autres, il ne les ralentit pas et ne rallonge pas le contrôle.
@@ -52,6 +53,7 @@ def options() -> argparse.Namespace:
     ap = argparse.ArgumentParser(description=__doc__,
                                  formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--only", help=f"scénarios à jouer, parmi : {','.join(SCENARIOS)}")
+    ap.add_argument("--real", action="store_true", help="joue aussi un agent Claude réel (facturé)")
     ap.add_argument("--candidate", type=Path, metavar="DOSSIER",
                     help="binaires candidats déjà prêts, au lieu de compiler")
     ap.add_argument("--previous", metavar="X.Y.Z", help="version de départ (défaut : dernière stable)")
@@ -83,7 +85,8 @@ def prepare(a: argparse.Namespace, work: Path) -> tuple[Ctx, dict[str, str]]:
     if not a.candidate:
         artifacts.build_candidate(new, smoke)
     return Ctx(work=work, candidate=new, previous=old, previous_version=previous,
-               published_version=published), header
+               published_version=published,
+               options={"real": a.real, "releases": known}), header
 
 
 def scenario(ctx: Ctx, name: str) -> None:

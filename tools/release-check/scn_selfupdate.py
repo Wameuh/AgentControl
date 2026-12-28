@@ -94,6 +94,7 @@ def run(ctx: Ctx) -> None:
         return
     from_previous(ctx, target)
     from_candidate(ctx, target)
+    under_supervisor(ctx, target)
 
 
 def from_previous(ctx: Ctx, target: str) -> None:
@@ -218,6 +219,31 @@ def from_candidate(ctx: Ctx, target: str) -> None:
                   + (" avec AGENTCONTROL_ALLOW_UNSIGNED=1" if ctx.legacy else ""),
                   v == ctx.previous_version, v)
         intact(ctx, f"retour à {prev}", d, ids)
+
+
+def under_supervisor(ctx: Ctx, target: str) -> None:
+    """Le même updater sur un serveur : il s'arrête et laisse le superviseur
+    relancer, sans démarrer lui-même un second démon."""
+    if not SUPERVISORD:
+        ctx.skip("candidat → nouvelle version sous superviseur", "supervisord absent")
+        return
+    with ctx.sandbox("update-supervised") as box:
+        d = box.daemon("serveur", box.install("serveur", ctx.candidate)).start(supervised=True)
+        ids = seed(d)
+        with d.wire() as w:
+            mine = version(w)
+        for name, req, goal in ((f"candidat → v{target} sous superviseur", "update_daemon", target),
+                                ("retour arrière sous superviseur", "rollback_daemon", mine)):
+            with d.wire() as w:
+                r = w.call(req, version=goal, timeout=180)
+            d.await_restart(90)
+            with d.wire() as w:
+                v = version(w)
+            ctx.check(f"{name} : relancé par lui seul, bonne version",
+                      r.get("restart") == "supervisor" and v == goal
+                      and detach.ppid_of(d.proc.pid) == d.supervisor.pid,
+                      f"{r.get('restart')}, version {v}")
+            intact(ctx, name, d, ids)
 
 
 def _appears(d: Daemon, tool: str, timeout: float = 60) -> bool:

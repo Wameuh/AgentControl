@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import os
 import pwd
+import shutil
 import socket
 import subprocess
 import time
@@ -17,7 +18,8 @@ from checks import Ctx, failure, last_line, old_client
 from fixtures import new_idle
 from sandbox import STALE_TOKEN, Daemon, Sandbox, free_port
 
-SSHD = "/usr/sbin/sshd"
+# Rarement dans le PATH d'un utilisateur, et sshd exige un chemin absolu.
+SSHD = shutil.which("sshd", path=f"{os.environ.get('PATH', '')}:/usr/sbin:/usr/local/sbin")
 CONF = """\
 Port {port}
 ListenAddress 127.0.0.1
@@ -77,8 +79,8 @@ def to_previous(ctx: Ctx, gate: Sshd, lib: Path, native: bool, target: str) -> N
 
 def run(ctx: Ctx) -> None:
     lib, old_lib = ctx.candidate / "smoke", ctx.previous / "smoke"
-    if not (lib.exists() and os.path.exists(SSHD)):
-        ctx.skip("connexion SSH", "sshd ou l'exemple `smoke` absent")
+    if not (lib.exists() and SSHD and shutil.which("ssh") and shutil.which("ssh-keygen")):
+        ctx.skip("connexion SSH", "ssh, ssh-keygen, sshd ou l'exemple `smoke` absent")
         return
     prev = f"v{ctx.previous_version}"
     with ctx.sandbox("ssh") as box:
