@@ -1104,8 +1104,11 @@ impl Daemon {
             .get(&meta.agent)
             .and_then(|p| self.spawn_hints(p, &meta).load_max)
             .unwrap_or(crate::session::HANDSHAKE_SESSION_MAX);
-        let budget = load_max + std::time::Duration::from_secs(120);
-        let deadline = tokio::time::Instant::now() + budget;
+        // saturating/checked : max_secs = 0 → Duration::MAX (« illimité »)
+        // — l'addition déborderait et panquerait la tâche de reprise,
+        // exactement le scénario que cette attente doit couvrir (#575).
+        let budget = load_max.saturating_add(std::time::Duration::from_secs(120));
+        let deadline = tokio::time::Instant::now().checked_add(budget);
         loop {
             let st = s.meta_snapshot().state;
             let in_flight = (s.is_alive() || s.is_spawning())
@@ -1113,10 +1116,17 @@ impl Daemon {
             if !in_flight {
                 break;
             }
-            if tokio::time::timeout_at(deadline, ev_rx.recv())
-                .await
-                .is_err()
-            {
+            // Pas de borne (« illimité ») : on attend la transition
+            // d'état — le spawn reste borné par ses propres mécanismes
+            // (handshake, kill, shutdown).
+            let expired = match deadline {
+                Some(dl) => tokio::time::timeout_at(dl, ev_rx.recv()).await.is_err(),
+                None => match ev_rx.recv().await {
+                    Ok(_) | Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => false,
+                    Err(tokio::sync::broadcast::error::RecvError::Closed) => true,
+                },
+            };
+            if expired {
                 break; // borne atteinte — spawn très lent ou bloqué
             }
         }

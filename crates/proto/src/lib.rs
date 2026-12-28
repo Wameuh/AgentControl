@@ -1157,13 +1157,21 @@ pub enum ReqKind {
         group: Option<String>,
     },
     /// Reprend une session existante (respawn agent + session/load).
+    /// Depuis #575 le RPC répond dès que le spawn est ARMÉ — le
+    /// handshake session/load (qui peut durer des dizaines de minutes
+    /// sur une longue session native) continue en tâche de fond et sa
+    /// progression arrive par les events ; `Ok` ne signifie plus
+    /// « agent reparti » mais « reprise lancée » (sauf erreur de
+    /// préparation, toujours synchrone). Un client externe doit donc
+    /// suivre l'état de session plutôt que bloquer sur la réponse.
     /// native_id : reprendre une AUTRE session native de l'agent.
     /// fresh : abandonner le contexte natif et repartir en session/new
     /// (journal local conservé) — issue explicite quand le replay d'une
     /// très longue session native est trop long ou voué à l'échec
     /// (« resume --fresh », bouton client pendant le chargement).
     /// Ignoré par les démons anciens (dégradation douce : resume
-    /// normal sur le contexte natif).
+    /// normal sur le contexte natif — et pour EUX le RPC restait
+    /// bloquant jusqu'à la fin du handshake).
     ResumeSession {
         session: String,
         #[serde(default)]

@@ -579,6 +579,7 @@ export const es: Record<Key, string> = {
   sys_pol_disabled: "desactivado", sys_pol_inert: "activo pero sin umbral definido",
   sys_pol_tokens: "{n} tokens", sys_pol_pct: "{n} %", sys_pol_or: "o",
   sys_agent_init_retry: "El agente se detuvo durante la init — reintentando ({err})",
+  sys_agent_init_no_retry: "session/load agotó el tiempo — sin reintento con los mismos límites ({err})",
   sys_agent_launch: "Agente lanzado — estableciendo la sesión…",
   sys_agent_respawned: "Agente relanzado — sesión retomada",
   sys_agent_respawned_n: "Agente relanzado — sesión retomada, {n} eventos reproducidos",

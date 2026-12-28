@@ -160,6 +160,33 @@ async fn daemon_test(tag: &str) -> Arc<Daemon> {
     d
 }
 
+/// daemon_test avec une cfg `[session_load]` explicite — les tests des
+/// bornes (sentinelle `max_secs = 0` → illimité) en ont besoin.
+async fn daemon_test_load(tag: &str, session_load: super::SessionLoadCfg) -> Arc<Daemon> {
+    let root = std::env::temp_dir().join(format!("ac-serveconn-{tag}-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&root);
+    std::fs::create_dir_all(&root).unwrap();
+    let (d, _resumable) = Daemon::open(
+        root,
+        HashMap::new(),
+        super::RetentionCfg::default(),
+        super::A2aCfg::default(),
+        Vec::new(),
+        "127.0.0.1:0".into(),
+        super::OrchCfg::default(),
+        super::ReviewQueueCfg::default(),
+        super::CompactCfg::default(),
+        super::WatchdogCfg::default(),
+        session_load,
+        false,
+        HashMap::new(),
+        std::sync::Arc::from("test-token"),
+    )
+    .await
+    .unwrap();
+    d
+}
+
 /// Première ligne HTTP (« METHOD cible HTTP/v ») — signature
 /// byte-level du garde cross-protocol.
 #[test]
@@ -2636,6 +2663,44 @@ async fn auto_resume_survives_client_spawn_race() {
         }),
         "fresh-context resume must not receive the crash-resume prompt"
     );
+}
+
+/// #575 review : `[session_load] max_secs = 0` (illimité →
+/// Duration::MAX) ne doit PAS faire paniquer wait_revived_or_done —
+/// `load_max + marge` débordait. La tâche de reprise attend sans
+/// borne et le prompt est quand même livré.
+#[tokio::test]
+async fn auto_resume_unlimited_load_max_no_panic() {
+    let d = daemon_test_load(
+        "crashunlim",
+        super::SessionLoadCfg {
+            idle_secs: 300,
+            max_secs: 0,
+        },
+    )
+    .await;
+    install_fake_acp(&d, "fakecap").await;
+    let s = insert_meta_session(&d, "s-unlim", "interrupted", None).await;
+    d.h_resume_session("s-unlim".into(), None, false)
+        .await
+        .unwrap();
+    // Avant le fix : panic « overflow when adding durations » ici.
+    d.resume_after_crash("s-unlim").await;
+    wait_session_state(&d, "s-unlim", "idle").await;
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    loop {
+        let evs = s.journal.read_page(&s.dir, None, 200).unwrap();
+        if evs.iter().any(|e| {
+            matches!(&e.kind, proto::EventKind::UserMessage { text, .. } if text == "continue please")
+        }) {
+            break;
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "resume prompt « continue please » not journaled"
+        );
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    }
 }
 
 /// #518 review : un respawn `DeadBackend` qui échoue pendant

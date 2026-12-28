@@ -576,6 +576,7 @@ export const fr: Record<Key, string> = {
   sys_pol_disabled: "désactivé", sys_pol_inert: "actif mais aucun seuil défini",
   sys_pol_tokens: "{n} tokens", sys_pol_pct: "{n} %", sys_pol_or: "ou",
   sys_agent_init_retry: "L'agent s'est arrêté pendant l'init — nouvelle tentative ({err})",
+  sys_agent_init_no_retry: "session/load a expiré — pas de nouvelle tentative avec les mêmes bornes ({err})",
   sys_agent_launch: "Agent lancé — établissement de la session…",
   sys_agent_respawned: "Agent relancé — session reprise",
   sys_agent_respawned_n: "Agent relancé — session reprise, {n} événements rejoués",

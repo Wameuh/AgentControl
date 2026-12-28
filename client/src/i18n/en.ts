@@ -577,6 +577,7 @@ export const en = {
   sys_pol_disabled: "disabled", sys_pol_inert: "active but no threshold set",
   sys_pol_tokens: "{n} tokens", sys_pol_pct: "{n}%", sys_pol_or: "or",
   sys_agent_init_retry: "Agent exited during init — retrying ({err})",
+  sys_agent_init_no_retry: "session/load timed out — not retrying the same bounds ({err})",
   sys_agent_launch: "Agent launched — establishing the session…",
   sys_agent_respawned: "Agent respawned — session resumed",
   sys_agent_respawned_n: "Agent respawned — session resumed, {n} events replayed",

@@ -579,6 +579,7 @@ export const de: Record<Key, string> = {
   sys_pol_disabled: "deaktiviert", sys_pol_inert: "aktiv, aber kein Schwellwert gesetzt",
   sys_pol_tokens: "{n} Tokens", sys_pol_pct: "{n} %", sys_pol_or: "oder",
   sys_agent_init_retry: "Agent während der Initialisierung gestoppt — neuer Versuch ({err})",
+  sys_agent_init_no_retry: "session/load Zeitüberschreitung — kein erneuter Versuch mit denselben Grenzen ({err})",
   sys_agent_launch: "Agent gestartet — Sitzung wird aufgebaut…",
   sys_agent_respawned: "Agent neu gestartet — Sitzung fortgesetzt",
   sys_agent_respawned_n: "Agent neu gestartet — Sitzung fortgesetzt, {n} Events wiederholt",
