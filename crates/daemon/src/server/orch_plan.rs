@@ -1365,8 +1365,8 @@ impl Daemon {
                 ) else {
                     if !req_agent.is_empty() {
                         spec_waiting.push(format!(
-                            "item #{id} requires agent={req_agent} \
-                             (no matching slot)"
+                            "item #{id} requires agent={req_agent} ({})",
+                            spec_wait_reason(&entries, req_agent)
                         ));
                     }
                     continue;

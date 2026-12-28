@@ -36,7 +36,7 @@
 use super::*;
 use crate::server::misc::{command_available, profile_available};
 use proto::{ComponentKind, EventKind, SessionMeta};
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Mutex, RwLock};
@@ -418,6 +418,12 @@ pub(crate) struct OrchPersist {
     /// commentaire. `by` = session demandeuse A2A ("" = utilisateur).
     #[serde(default)]
     pub pr_review_requests: HashMap<String, Value>,
+    /// Items spec'd (`agent=`) sautés au dernier tick faute de slot
+    /// compatible — même contenu que le détail « waiting: … » du
+    /// statut. Sert de baseline aux logs de transition : un warn par
+    /// entrée/sortie d'ensemble, jamais un warn par tick (#577).
+    #[serde(default)]
+    pub spec_waiting: BTreeSet<String>,
 }
 
 /// `stalled_plans` a été une `Vec<u64>` (r1 de la feature) avant le
@@ -666,6 +672,9 @@ impl OrchProbe {
             "planners": st.planners,
             "reviewers": st.reviewers,
             "stalled_plans": persist.stalled_plans.clone(),
+            // Items spec'd en attente d'un slot compatible — visibles
+            // côté client sans lire les logs (#577).
+            "spec_waiting": persist.spec_waiting.iter().cloned().collect::<Vec<_>>(),
             "assignments": persist.assignments.clone(),
             "notes_cycle_done": persist.notes_cycle_done,
             "state_dir": sdir.display().to_string(),
@@ -1076,6 +1085,25 @@ pub(crate) fn pool_next_entry_for<'a>(
         .zip(remaining.iter())
         .find(|(e, r)| **r > 0 && (req_agent.is_empty() || e.profile == req_agent))
         .map(|(e, _)| e)
+}
+
+/// Raison d'attente d'un item spec'd `agent=` sans slot compatible —
+/// distinguée pour que la cause soit lisible d'un coup d'œil :
+/// « no pool entry » = structurel (le profil n'est déclaré par
+/// aucune entrée `worker_pool` ACTIVE — `count = 0` est une entrée
+/// inerte qui ne fournira jamais de slot : la config doit être
+/// corrigée, l'item ne partira jamais seul) ; « no free slot » =
+/// conjoncturel (l'entrée existe mais tous ses slots sont occupés ce
+/// tick — l'item repart dès qu'un slot se libère).
+pub(crate) fn spec_wait_reason(entries: &[cfg::WorkerPoolEntry], req_agent: &str) -> &'static str {
+    if entries
+        .iter()
+        .any(|e| e.profile == req_agent && e.count > 0)
+    {
+        "no free slot this tick"
+    } else {
+        "no pool entry declares this agent"
+    }
 }
 
 /// Sids ayant au moins un waiter ac-wait vivant — scan unique du
@@ -2322,6 +2350,43 @@ impl Daemon {
                     } else {
                         repo.to_string()
                     };
+                    // Spec `agent` de l'item : seules les entrées du
+                    // pool à ce profil sont candidates — sans slot
+                    // compatible l'item est sauté CE tick (un item
+                    // spec'd en tête ne gèle pas les non-spec'd).
+                    // L'éligibilité est vérifiée AVANT le log « →
+                    // spawn » et le compteur : logger un spawn qui
+                    // n'aura pas lieu (ou incrémenter le titre dans
+                    // le vide) est exactement le bug #577.
+                    let req_agent = task_spec_agent(t);
+                    let Some(entry) =
+                        pool_next_entry_for(&entries, &workers, &live_waiters, &[], req_agent)
+                    else {
+                        if req_agent.is_empty() {
+                            // Pool complet pour CE tick (les slots
+                            // globaux ont du mou mais chaque entrée est
+                            // pleine — workers non appariés au pool) :
+                            // ne pas spawner.
+                            break;
+                        }
+                        spec_waiting.push(format!(
+                            "item #{} requires agent={req_agent} ({})",
+                            id,
+                            spec_wait_reason(&entries, req_agent)
+                        ));
+                        continue;
+                    };
+                    // Overrides item > entrée pool (model/effort/mode).
+                    let mut eff = entry.clone();
+                    for (dst, src) in [
+                        (&mut eff.model, task_spec_model(t)),
+                        (&mut eff.effort, task_spec_effort(t)),
+                        (&mut eff.mode, task_spec_mode(t)),
+                    ] {
+                        if !src.is_empty() {
+                            *dst = src.to_string();
+                        }
+                    }
                     let pairs: Vec<(&str, String)> = [
                         ("WS", cwd.clone()),
                         ("REPO", repo_label.clone()),
@@ -2346,39 +2411,6 @@ impl Daemon {
                         repo_label,
                         cwd
                     );
-                    // Spec `agent` de l'item : seules les entrées du
-                    // pool à ce profil sont candidates — sans slot
-                    // compatible l'item est sauté CE tick (un item
-                    // spec'd en tête ne gèle pas les non-spec'd).
-                    let req_agent = task_spec_agent(t);
-                    let Some(entry) =
-                        pool_next_entry_for(&entries, &workers, &live_waiters, &[], req_agent)
-                    else {
-                        if req_agent.is_empty() {
-                            // Pool complet pour CE tick (les slots
-                            // globaux ont du mou mais chaque entrée est
-                            // pleine — workers non appariés au pool) :
-                            // ne pas spawner.
-                            break;
-                        }
-                        spec_waiting.push(format!(
-                            "item #{} requires agent={req_agent} \
-                             (no matching slot)",
-                            id
-                        ));
-                        continue;
-                    };
-                    // Overrides item > entrée pool (model/effort/mode).
-                    let mut eff = entry.clone();
-                    for (dst, src) in [
-                        (&mut eff.model, task_spec_model(t)),
-                        (&mut eff.effort, task_spec_effort(t)),
-                        (&mut eff.mode, task_spec_mode(t)),
-                    ] {
-                        if !src.is_empty() {
-                            *dst = src.to_string();
-                        }
-                    }
                     let Some(sid) = self.orch_spawn(st.counter, &cwd, prompt, &eff).await else {
                         continue;
                     };
@@ -2483,6 +2515,19 @@ impl Daemon {
                 0usize,
             )
         };
+
+        // Attente spec'd : log sur TRANSITION seulement (entrée ou
+        // sortie de l'ensemble persisté) — un item structurellement
+        // inéligible ne produit pas un warn par tick, mais sa cause
+        // reste visible dans le détail de statut entre-temps (#577).
+        let cur_wait: BTreeSet<String> = spec_waiting.iter().cloned().collect();
+        for s in cur_wait.difference(&st.spec_waiting) {
+            warn!("orchestrator: spec_waiting — {s}");
+        }
+        for s in st.spec_waiting.difference(&cur_wait) {
+            info!("orchestrator: spec_waiting cleared — {s}");
+        }
+        st.spec_waiting = cur_wait;
 
         // 4. garde release PR : notes+ready quand vide, draft quand du
         //    travail revient (les items notes ne comptent pas comme du
@@ -2630,7 +2675,7 @@ impl Daemon {
         // Échantillon métriques post-cycle (server/metrics.rs) —
         // best-effort : un journal inscriptible ne casse jamais le tick.
         if cfg.metrics {
-            self.orch.metrics_sample(&tasks, &metas);
+            self.orch.metrics_sample(&tasks, &metas, spec_waiting.len());
         }
         Ok(())
     }
