@@ -814,6 +814,11 @@ Manual off-PR: `python3 client/tools/bump_version.py [major|minor|patch|x.y.z]`.
 ## Before each push (PR branch)
 
 - **Frontend**: `cd client && npm run build` (tsc + vite).
+- **UI**: `cd client && npm run visual-check` — before/after review of
+  the key screens by a vision model, report to paste in the PR body
+  ([visual-check.md](visual-check.md)). It calls the `claude` CLI and
+  spends its quota; `--judge none` keeps the pixel diff and DOM checks
+  only.
 - **Rust client (src-tauri)**: no webkit on the Pi → typecheck via
   the Windows target:
   `cd client/src-tauri && PATH="/tmp/zig-shim:$PATH" cargo check --target x86_64-pc-windows-gnu`

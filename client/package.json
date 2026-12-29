@@ -9,7 +9,8 @@
     "build:bin": "tauri build --no-bundle",
     "check": "tsc && cargo check --manifest-path src-tauri/Cargo.toml",
     "tauri": "tauri",
-    "gallery": "npm run build && node tests/ui-gallery.mjs"
+    "gallery": "npm run build && node tests/ui-gallery.mjs",
+    "visual-check": "npm run build && node tests/visual-check.mjs"
   },
   "dependencies": {
     "@tauri-apps/api": "^2",
@@ -25,6 +26,7 @@
   "devDependencies": {
     "@tauri-apps/cli": "^2",
     "@types/qrcode": "^1.5.6",
+    "pngjs": "^5.0.0",
     "puppeteer-core": "^25.16.0",
     "typescript": "^5",
     "vite": "^6"

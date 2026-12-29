@@ -8,7 +8,8 @@
 
 ## Tests done
 
-<!-- What did you run? e.g. `cargo test --workspace`, `cd client && npm run build`, manual checks -->
+<!-- What did you run? e.g. `cargo test --workspace`, `cd client && npm run build`, manual checks.
+UI change? Run `cd client && npm run visual-check` and paste visual-check/report.md here. -->
 
 ## Release note
 
