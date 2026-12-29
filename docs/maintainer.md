@@ -505,6 +505,10 @@ user, **after [Release validation](#release-validation)**),
 push via GITHUB_TOKEN doesn't trigger workflows, hence the
 dispatch). Idempotent: existing tag → skip, package.json already at
 NEXT → no re-bump. While the PR stays draft, nothing bumps.
+**The release page comes out empty.** Once `v<version>` is published, copy
+the release PR's notes to it; their `Migration:` sentences reach users no
+other way: `gh pr view <N> --json body --jq .body > notes.md`, then
+`gh release edit v<version> --notes-file notes.md`.
 
 **Release candidate**: when the release PR goes ready, `release-bump`
 also pushes a `v<NEXT>-rc.<k>` tag (incremental k, one rc per head
@@ -654,18 +658,17 @@ and plays each scenario in a throwaway sandbox (own `HOME`,
 `AGENTCONTROL_HOME`, ports and process tree; only `--real` lends its agent
 your `HOME`, for the credentials). It never talks to an existing daemon,
 and aborts if a scenario takes down several agents outside its sandboxes at
-once, at least half of them. Exit code: 0 nothing blocking, 1 NO-GO,
-2 aborted. Interrupting it (Ctrl-C, closed terminal) also closes its
-sandboxes.
+once, at least half of them. Interrupting it closes its sandboxes too.
+Exit code: 0 nothing blocking, 1 NO-GO, 2 aborted.
 
 The report (`target/release-check/report.md`) names the commit tested
 and how far it is from `next_release` and from the rc. **The verdict only
 holds for that code**: head moved, run it again. `selfupdate` and
 `packages` play what is **published**: before the rc of that head is out
 they judge the previous one, so replay them with it (`--only
-selfupdate,packages`). A missing tool, or a Claude account out of quota,
-gives « NON TESTÉ », never a silent pass, and the automatic verdict tops
-out at « GO SOUS RÉSERVE »: the manual part below always remains.
+selfupdate,packages`). A missing tool, or a Claude CLI out of quota or
+not logged in, gives « NON TESTÉ », never a silent pass, and the verdict
+tops out at « GO SOUS RÉSERVE »: the manual part below always remains.
 
 | Scenario | What only this shows (CI has client and daemon of the same age) |
 |---|---|
@@ -703,7 +706,7 @@ anomalies) to `docs/internal/release-validation-<X.Y.Z>.md`.
 
 **From an agent session**: daemons under test are already detached, but
 the run outlives a tool call — start it with
-`tools/release-check/detach.py --log /tmp/rc.log -- tools/release-check/release_check.py`
+`tools/release-check/detach.py --log /tmp/rc.log -- tools/release-check/release_check.py [--real]`
 and hand the wait to `ac-wait`. `detach.py --wait -- <cmd>` is also the
 safe way to boot any **other** daemon build from a session: rc.35 to
 rc.38 kill every agent of the daemon they are started from (#637).

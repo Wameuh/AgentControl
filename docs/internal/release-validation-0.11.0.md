@@ -10,8 +10,8 @@ Le code de `2ea1f4f1` est bon pour la release, et le seul défaut bloquant
 trouvé est corrigé (#637). Trois choses restent à faire **avant** de
 fusionner :
 
-1. Publier une rc qui contient #637. La dernière publiée, la rc.38, porte
-   encore le défaut.
+1. Publier une rc qui contient #637 : passer #334 en « ready » suffit. La
+   dernière publiée, la rc.38, porte encore le défaut.
 2. Avec cette rc, rejouer
    `tools/release-check/release_check.py --only selfupdate,packages`. Ces deux
    scénarios éprouvent ce qui est **publié**, archives et signatures : ici
@@ -22,10 +22,12 @@ fusionner :
    (touches mortes, et IBus ou Fcitx si possible) : #640 vient de changer la
    façon dont elle charge les modules de saisie du système.
 
+Et une quatrième **juste après** la sortie de la v0.11.0 : recopier les notes
+de version sur sa page GitHub, publiée vide (voir « À annoncer »).
+
 Si `next_release` avance d'ici là, rejouer le contrôle : ce verdict ne
-couvre que `2ea1f4f1`. #642 et la PR de ce rapport, fusionnées ensuite, ne
-comptent pas : elles n'ajoutent que l'outil, sa documentation et des notes
-de version.
+couvre que `2ea1f4f1`. Les PR de #574 fusionnées ensuite ne comptent pas :
+elles n'ajoutent que l'outil, sa documentation et des notes de version.
 
 ## Ce qui a été testé
 
@@ -108,7 +110,10 @@ rebaser avant d'y lancer les tests depuis une session.
 ## À annoncer aux utilisateurs de la v0.10.3
 
 Ces phrases sont dans les notes de version (« Migration: … »), sur les
-lignes de #401, #410, #411, #413 et #608.
+lignes de #401, #410, #411, #413 et #608. **Elles ne paraissent que dans la
+description de #334** : comme les précédentes, la page GitHub de la v0.11.0
+sortira vide, et l'application n'affiche pas de notes. Les y recopier dès la
+publication, commandes dans [maintainer.md](../maintainer.md).
 
 1. Mettre à jour **les applications d'abord, les serveurs ensuite** : une
    application à jour parle encore à un serveur v0.10.3, pas l'inverse.
