@@ -110,6 +110,33 @@ printf '%s\n' "$adv" | grep -v '^AVERDICT ' || true
 v=$(printf '%s\n' "$res" | awk '/^VERDICT /{print $2}' | tail -1)
 av=$(printf '%s\n' "$adv" | awk '/^AVERDICT /{print $2}' | tail -1)
 
+# Contextes de statut legacy sur le head (StatusContext — le gate
+# lit statusCheckRollup qui contient CheckRun ET StatusContext) :
+# failure/error = rouge, pending/expected = pending. Endpoint
+# illisible = fail-open (le gate verrait simplement moins d'items).
+hs=$(gh api "repos/{owner}/{repo}/commits/$sha/status" \
+  --jq '[.statuses[]? | (.state // "" | ascii_downcase)]
+        | if length == 0 then "NONE"
+          elif any(IN("failure","error")) then "FAIL"
+          elif any(IN("pending","expected")) then "PENDING"
+          else "OK" end' \
+  2>/dev/null) || hs=""
+[ -n "$hs" ] && printf 'HEAD-STATUS %s\n' "$hs"
+# Pire des deux verdicts advisory : FAIL > PENDING > OK/NONE.
+case "$av:$hs" in
+  *FAIL*) av=FAIL ;;
+  PENDING:*|*:PENDING) [ "$av" != FAIL ] && av=PENDING ;;
+esac
+
+# ci-override : bypass TOUT le gate CI — head ET base — même
+# sémantique que block-merge.py (le label engage la responsabilité
+# sur une panne exogène ; les contrôles de mergeabilité — état PR,
+# draft, conflit — restent évalués plus haut).
+if [ "$override" = "true" ]; then
+  echo "DONE PR #$N — ci-override (gate CI bypassé)"
+  exit 0
+fi
+
 # Sonde de la POINTE de la branche de base — même sémantique que
 # base_ci_state() du gate : fail-first (un échec explicite compte même
 # si d'autres checks tournent), pending seul NON bloquant, CI

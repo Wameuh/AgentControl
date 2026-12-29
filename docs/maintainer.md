@@ -51,8 +51,9 @@ failure there counts even while other checks are still pending
 (fail-first; pending alone on the base does not block). An exogenous
 red — advisory DB update, registry 429 — can appear retroactively, no
 push needed. Break-glass: a `ci-override` label on the PR bypasses
-the whole CI gate — head checks AND base tip (not the approval gate)
-— the documented paths are the
+the whole CI gate — head checks AND base tip (not the approval gate);
+the label exists in the repo (created with this policy) — the
+documented paths are the
 fix-forward PR repairing the red and deliberate merges over an
 unfixable external outage. Unreadable CI data fails open. Agents
 should treat `tools/pr-ci-status`'s verdict as the wait condition:

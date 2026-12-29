@@ -43,6 +43,7 @@ case "$mode" in
       *git/ref*)           src="$STUB_DIR/ref.json" ;;
       *basesha*check-runs*) src="$STUB_DIR/baseruns.json" ;;
       *basesha*status*)     src="$STUB_DIR/basestatuses.json" ;;
+      *status*)             src="$STUB_DIR/headstatuses.json" ;;
       *)                    src="$STUB_DIR/runs.json" ;;
     esac ;;
   *)   echo "stub gh: mode inconnu '$mode'" >&2; exit 1 ;;
@@ -191,6 +192,33 @@ t "base pending seule → DONE exit 0" '[ $rc = 0 ] && grep -q "^DONE" "$TMP/out
 rm -f "$STUB_DIR/ref.json"
 "$TOOL" 42 >"$TMP/out" 2>&1; rc=$?
 t "base CI illisible → DONE exit 0 (fail-open)" '[ $rc = 0 ] && grep -q "^DONE" "$TMP/out"'
+
+# --- status contexts du head (StatusContext, lu par le gate) ---------
+# Head vert en check-runs mais StatusContext en échec → FAIL.
+green_runs | runjson
+printf '{"statuses":[{"state":"failure"}]}' >"$STUB_DIR/headstatuses.json"
+mkpr OPEN false MERGEABLE CLEAN "$SHA"
+"$TOOL" 42 >"$TMP/out" 2>&1; rc=$?
+t "head status context rouge → FAIL exit 0" '[ $rc = 0 ] && grep -q "^FAIL" "$TMP/out"'
+
+# StatusContext pending → PENDING (le gate bloquerait aussi).
+printf '{"statuses":[{"state":"pending"}]}' >"$STUB_DIR/headstatuses.json"
+"$TOOL" 42 >"$TMP/out" 2>&1; rc=$?
+t "head status context pending → PENDING exit 1" '[ $rc = 1 ] && grep -q "^PENDING" "$TMP/out"'
+rm -f "$STUB_DIR/headstatuses.json"
+
+# --- ci-override : bypass TOUT le gate CI (head + base), comme le hook
+{ green_runs | sed 's/completed|success|rust/completed|failure|rust/'; } | runjson
+mkpr OPEN false MERGEABLE CLEAN "$SHA" next_release ci-override
+"$TOOL" 42 >"$TMP/out" 2>&1; rc=$?
+t "check requis rouge + ci-override → DONE exit 0" '[ $rc = 0 ] && grep -q "ci-override" "$TMP/out"'
+
+green_runs | runjson
+printf '{"object":{"sha":"basesha"}}' >"$STUB_DIR/ref.json"
+printf '{"check_runs":[{"name":"audit","status":"completed","conclusion":"failure"}]}' >"$STUB_DIR/baseruns.json"
+"$TOOL" 42 >"$TMP/out" 2>&1; rc=$?
+t "base rouge + ci-override (head vert) → DONE exit 0" '[ $rc = 0 ] && grep -q "^DONE" "$TMP/out"'
+rm -f "$STUB_DIR/ref.json" "$STUB_DIR/baseruns.json" "$STUB_DIR/basestatuses.json"
 
 echo "== scénarios pending (exit 1 = le waiter continue) =="
 
