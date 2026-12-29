@@ -11,6 +11,7 @@ import os
 import pwd
 import re
 import shutil
+import subprocess
 import time
 from pathlib import Path
 
@@ -28,6 +29,12 @@ def run(ctx: Ctx) -> None:
     claude = shutil.which("claude") or str(home / ".local/bin/claude")
     if not Path(claude).exists():
         ctx.skip("agent réel (Claude)", "CLI claude absent")
+        return
+    # Demandé avant, et au CLI lui-même : ensuite, « non connecté » voudrait
+    # dire que le démon n'a pas transmis à l'agent de quoi s'identifier.
+    if subprocess.run([claude, "auth", "status"], env={**os.environ, "HOME": str(home)},
+                      stdin=subprocess.DEVNULL, capture_output=True, timeout=30).returncode:
+        ctx.skip("agent réel (Claude)", "CLI claude non connecté (`claude auth login`)")
         return
     with ctx.sandbox("real") as box:
         inst = box.install("candidate", ctx.candidate)
