@@ -46,6 +46,7 @@ class Ctx:
     previous: Path
     previous_version: str
     published_version: str | None = None
+    options: dict[str, Any] = field(default_factory=dict)
     checks: list[Check] = field(default_factory=list)
     facts: dict[str, Any] = field(default_factory=dict)
     # Sortie à l'écran ; un scénario joué à côté des autres met la sienne de côté.
