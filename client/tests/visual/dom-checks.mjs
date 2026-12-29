@@ -116,3 +116,21 @@ export function compareDom(before, after) {
     return { ...d, origin: "introduit", observed: d.observed + (w ? ` Aggravé : ${w.measure} avant.` : "") };
   });
 }
+
+/** Boîtes (px image) des éléments dont l'aspect calculé a changé : texte,
+ *  place, couleur, opacité, corps, graisse. Exact et sans bruit, là où les
+ *  pixels ont un seuil. Le sélecteur n'est pas un aspect. */
+export function restyled(before, after, dpr) {
+  const look = (e) => [e.text, e.x, e.y, e.w, e.h, e.color, e.opacity, e.px, e.bold].join("|");
+  const missing = (from, ref) => {
+    const left = new Map();
+    for (const e of ref) left.set(look(e), (left.get(look(e)) ?? 0) + 1);
+    return from.filter((e) => {
+      const n = left.get(look(e)) ?? 0;
+      left.set(look(e), n - 1);
+      return n <= 0;
+    });
+  };
+  return [...missing(after, before), ...missing(before, after)].filter((e) => !e.covered)
+    .map((e) => ({ x: e.x * dpr, y: e.y * dpr, w: e.w * dpr, h: e.h * dpr }));
+}

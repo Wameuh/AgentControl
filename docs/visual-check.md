@@ -46,8 +46,10 @@ decides, not the tool.
    timezone, animations and background are frozen, so equal builds give
    equal pixels. No reference image is committed: the base is rebuilt on
    the same machine and cached by SHA.
-2. **Diff.** By 16 px tiles. An unchanged screen is never judged. A change
-   that looks the same on several screens (the sidebar) is judged once.
+2. **Diff.** By 16 px tiles, plus the computed style of text (colour, size,
+   place), which catches shifts too faint for the pixel threshold. An
+   unchanged screen is never judged. A change that looks the same on several
+   screens (the sidebar) is judged once.
 3. **DOM checks.** Exact, no model: overflow (the gallery lint) and WCAG
    contrast against the pixels actually painted behind the text.
 4. **Judge.** `claude -p`, no tools, JSON constrained by a schema. One call

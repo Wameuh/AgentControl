@@ -1,25 +1,27 @@
-// Comparaison pixel avant/après, par tuiles. Les captures étant
-// déterministes (gallery/freeze.mjs), seul un bruit d'anticrénelage
-// subsiste d'une fournée à l'autre (≤ 12/255 sur quelques pixels) : les
-// seuils sont posés juste au-dessus.
+// Comparaison avant/après, par tuiles. Les captures étant déterministes
+// (gallery/freeze.mjs), il ne reste d'une fournée à l'autre qu'un rare
+// bruit de rastérisation de Chrome sur des traits fins (≤ 22/255 mesuré).
+// Le seuil de pixels est posé au-dessus ; ce qu'il laisse passer — une
+// teinte de texte à peine changée — se lit dans le DOM (`restyled`).
 import { createHash } from "node:crypto";
 import { PNG } from "pngjs";
 
 /** Côté d'une tuile, en px image. */
 export const TILE = 16;
 /** Écart franc d'un pixel (max des canaux) et nombre requis par tuile. */
-const HARD = 16, HARD_MIN = 4;
+const HARD = 32, HARD_MIN = 4;
 /** Glissement léger mais étendu (fond, voile) : la moitié de la tuile. */
 const SOFT = 3, SOFT_MIN = (TILE * TILE) / 2;
 
 export const readPng = (buf) => PNG.sync.read(Buffer.from(buf));
 
-/** Compare deux captures.
+/** Compare deux captures. `boxes` : zones (px image) à tenir pour modifiées
+ *  quoi qu'en disent les seuils, si les images diffèrent.
  *  @returns {null | {tiles: {x:number,y:number,sig:string}[], regions: Box[], ratio: number}}
  *  null = identiques. `sig` identifie le changement (position + pixels
  *  avant/après) : deux écrans qui partagent la même barre latérale
  *  modifiée portent les mêmes signatures. */
-export function diffShots(before, after, scope = "") {
+export function diffShots(before, after, scope = "", boxes = []) {
   if (Buffer.compare(Buffer.from(before), Buffer.from(after)) === 0) return null;
   const a = readPng(before), b = readPng(after);
   const cols = Math.ceil(b.width / TILE), rows = Math.ceil(b.height / TILE);
@@ -41,10 +43,14 @@ export function diffShots(before, after, scope = "") {
       }
     }
   }
+  const forced = new Set();
+  for (const { x, y, w, h } of boxes)
+    for (let ty = Math.floor(y / TILE); ty * TILE < y + h; ty++)
+      for (let tx = Math.floor(x / TILE); tx * TILE < x + w; tx++) forced.add(ty * cols + tx);
   const tiles = [];
   for (let ty = 0; ty < rows; ty++) for (let tx = 0; tx < cols; tx++) {
     const t = ty * cols + tx;
-    if (!resized && hard[t] < HARD_MIN && soft[t] < SOFT_MIN) continue;
+    if (!resized && hard[t] < HARD_MIN && soft[t] < SOFT_MIN && !forced.has(t)) continue;
     tiles.push({ x: tx * TILE, y: ty * TILE, sig: tileSig(scope, a, b, tx, ty) });
   }
   if (!tiles.length) return null;

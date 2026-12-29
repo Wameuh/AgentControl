@@ -10,7 +10,7 @@ import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { PNG } from "pngjs";
 import { cropPng, diffShots, pickCells, readPng } from "./visual/diff.mjs";
-import { compareDom, contrast, contrastFaults, domFindings, parseColor } from "./visual/dom-checks.mjs";
+import { compareDom, contrast, contrastFaults, domFindings, parseColor, restyled } from "./visual/dom-checks.mjs";
 import { anchor, EXIT, finalize, mergeFindings, verdict, visionFindings } from "./visual/findings.mjs";
 import { judge } from "./visual/judge.mjs";
 import { analyse } from "./visual/pipeline.mjs";
@@ -51,14 +51,24 @@ const GREY = [40, 40, 40], RED = [200, 40, 40];
 await test("diff : images identiques → null", () => {
   assert.equal(diffShots(image(64, 64, GREY), image(64, 64, GREY)), null);
 });
-await test("diff : bruit d'anticrénelage ignoré, vrai changement localisé", () => {
+await test("diff : bruit de rastérisation ignoré, vrai changement localisé", () => {
   const a = image(320, 160, GREY);
-  assert.equal(diffShots(a, image(320, 160, GREY, [[10, 10, 30, 1, [52, 52, 52]]])), null);
+  assert.equal(diffShots(a, image(320, 160, GREY, [[10, 10, 60, 2, [62, 62, 62]]])), null); // 22/255, traits fins
   const d = diffShots(a, image(320, 160, GREY, [[100, 50, 40, 20, RED]]));
   assert.deepEqual(d.regions, [{ x: 96, y: 48, w: 48, h: 32 }]);
 });
 await test("diff : glissement léger mais étendu détecté", () => {
   assert.ok(diffShots(image(64, 64, GREY), image(64, 64, [46, 46, 46])));
+});
+await test("diff : teinte de texte à peine changée, invisible aux pixels, lue dans le DOM", () => {
+  const thin = (c) => image(320, 160, GREY, [[100, 50, 40, 1, c]]);
+  const a = [el({ x: 100, y: 48, color: "rgb(150, 150, 150)" })], b = [{ ...a[0], color: "rgb(125, 125, 125)" }];
+  assert.equal(diffShots(thin([150, 150, 150]), thin([125, 125, 125]), "", restyled(a, a, 1)), null);
+  const d = diffShots(thin([150, 150, 150]), thin([125, 125, 125]), "", restyled(a, b, 1));
+  assert.deepEqual(d.regions, [{ x: 96, y: 48, w: 48, h: 32 }]);
+  // Une classe renommée ou un doublon ne sont pas un changement d'aspect.
+  assert.deepEqual(restyled([a[0], a[0]], [{ ...a[0], sel: ".neuf" }, a[0]], 1), []);
+  assert.equal(restyled(a, [a[0], a[0]], 2)[0].x, 200); // px image
 });
 await test("diff : dimensions différentes → tout est modifié", () => {
   assert.equal(diffShots(image(64, 64, GREY), image(64, 80, GREY)).ratio, 1);

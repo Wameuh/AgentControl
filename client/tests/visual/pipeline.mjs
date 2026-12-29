@@ -5,7 +5,7 @@ import { cellKey } from "../gallery/capture.mjs";
 import { VIEW } from "../gallery/contexts.mjs";
 import { loadShot } from "./baseline.mjs";
 import { diffShots, pickCells } from "./diff.mjs";
-import { compareDom, domFindings } from "./dom-checks.mjs";
+import { compareDom, domFindings, restyled } from "./dom-checks.mjs";
 import { finalize, mergeFindings, visionFindings } from "./findings.mjs";
 import { judge } from "./judge.mjs";
 
@@ -27,7 +27,7 @@ function examine(cells, { beforeDir, afterDir, known, baseFailed, afterFailed })
     // échecs qu'on a bien voulu signaler.
     if (!after) { gaps.push({ capture: key, reason: `capture : ${afterFailed?.get(key) ?? "image absente"}` }); continue; }
     const before = beforeDir ? loadShot(beforeDir, cell) : null;
-    const diff = before ? diffShots(before.shot, after.shot, cell.view) : null;
+    const diff = before ? diffShots(before.shot, after.shot, cell.view, restyled(before.dom, after.dom, dpr)) : null;
     if (before && !diff) continue; // mêmes pixels : rien à dire
     const isNew = !!beforeDir && !before && !!known && !known.has(cell.id);
     const lost = !!beforeDir && !before && !isNew;
