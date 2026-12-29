@@ -38,7 +38,10 @@ async fn start(scenario: Value) -> (Client, tempfile::TempDir) {
         // hérité de la machine de test ne doit pas fuiter dans
         // l'adaptateur (le cas « absent » du test env en dépend).
         .env_remove("DISABLE_AUTO_COMPACT")
-        .env_remove("ACPD_AUTO_COMPACT");
+        .env_remove("ACPD_AUTO_COMPACT")
+        // Idem : un CLAUDE_CODE_DISABLE_1M_CONTEXT hérité de la
+        // machine de test ne doit pas fausser les replis 1M.
+        .env_remove("CLAUDE_CODE_DISABLE_1M_CONTEXT");
     // "_env": {"ACPD_*": "…"} — timings du fallback/watchdog par test.
     if let Some(env) = scenario.get("_env").and_then(Value::as_object) {
         for (k, v) in env {
@@ -1857,6 +1860,71 @@ async fn usage_size_fallback_honors_explicit_1m_lane() {
         sizes,
         vec![1_000_000, 1_000_000, 1_000_000, 1_000_000],
         "lane [1m] non honorée: {sizes:?}"
+    );
+}
+
+// #579 revue r3 : `CLAUDE_CODE_DISABLE_1M_CONTEXT=1` force la
+// fenêtre effective à 200k pour TOUT — modèles 5.x/4.7+ natifs 1M ET
+// lanes `[1m]` (modelUsage.contextWindow le confirmera à 200k).
+// Le repli pré-modelUsage doit suivre la fenêtre effective, pas la
+// nominale — sinon la jauge et le seuil d'auto-compact sont calibrés
+// ~900k sur un budget de 200k.
+// ---------------------------------------------------------------------------
+
+#[tokio::test]
+async fn usage_size_fallback_respects_disable_1m_context_env() {
+    let asst = |model: &str, input: u64| {
+        json!({"type":"assistant","message":{"role":"assistant","model":model,
+            "content":[{"type":"text","text":"x"}],
+            "usage":{"input_tokens":input,"output_tokens":5,
+                "cache_read_input_tokens":1000,
+                "cache_creation_input_tokens":0}}})
+    };
+    let result = json!({"type":"result","subtype":"success","is_error":false,
+        "stop_reason":"end_turn",
+        "usage":{"input_tokens":1,"output_tokens":1},
+        "total_cost_usd":0.0,"modelUsage":{}});
+    let init_evt = |model: &str| {
+        json!({"type":"system","subtype":"init","session_id":"native-1",
+            "permissionMode":"default","model":model})
+    };
+    // Tour 1 : modèle 5.x natif 1M ; tour 2 : lane [1m] 4.6 (init
+    // décoré + stream nu). modelUsage vide → repli seul.
+    let turns = json!([
+        [
+            init_evt("claude-opus-5-6"),
+            asst("claude-opus-5-6", 100),
+            result.clone()
+        ],
+        [
+            init_evt("claude-opus-4-6[1m]"),
+            asst("claude-opus-4-6", 100),
+            result.clone()
+        ]
+    ]);
+    let mut scen = init_scenario(turns);
+    scen["_env"] = json!({"CLAUDE_CODE_DISABLE_1M_CONTEXT": "1"});
+    let (mut c, _d) = start(scen).await;
+    let r = handshake(&mut c).await;
+    let sid = r["sessionId"].as_str().unwrap().to_string();
+
+    send_prompt(&mut c, &sid, "one").await;
+    send_prompt(&mut c, &sid, "two").await;
+
+    let sizes: Vec<u64> = c
+        .notes
+        .lock()
+        .unwrap()
+        .iter()
+        .filter_map(|n| update_of(n, "usage_update"))
+        .filter_map(|u| u["size"].as_u64())
+        .collect();
+    // 200k partout : ni la table 5.x ni la lane [1m] ne doivent
+    // remonter 1M quand le réglage est actif.
+    assert_eq!(
+        sizes,
+        vec![200_000, 200_000, 200_000, 200_000],
+        "CLAUDE_CODE_DISABLE_1M_CONTEXT non honoré: {sizes:?}"
     );
 }
 

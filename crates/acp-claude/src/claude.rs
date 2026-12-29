@@ -2196,6 +2196,17 @@ fn main_model_context_window(shared: &Shared, mu: &serde_json::Map<String, Value
     None
 }
 
+/// `CLAUDE_CODE_DISABLE_1M_CONTEXT` actif ? Claude Code traite alors
+/// les modèles 1M (nativement ou lane `[1m]`) comme une fenêtre 200k
+/// — et `modelUsage.contextWindow` le confirme. Le repli doit suivre
+/// la fenêtre EFFECTIVE, pas la nominale du modèle (#579 revue) ;
+/// lue dans l'env de l'adaptateur, héritée par le claude spawné.
+fn long_context_disabled() -> bool {
+    std::env::var("CLAUDE_CODE_DISABLE_1M_CONTEXT")
+        .map(|v| matches!(v.to_ascii_lowercase().as_str(), "1" | "true" | "on" | "yes"))
+        .unwrap_or(false)
+}
+
 /// Fenêtre de contexte de repli quand modelUsage n'a pas encore
 /// parlé (début de session, result sans modelUsage). Table
 /// RE-MESURÉE sur le CLI 2.1.x via `modelUsage.contextWindow`
@@ -2206,6 +2217,9 @@ fn main_model_context_window(shared: &Shared, mu: &serde_json::Map<String, Value
 /// `[1m]` explicite (`claude-opus-4-6[1m]`, documentée) reste 1M :
 /// la décoration est un choix de lane, pas un modèle.
 fn fallback_context_window(model_id: &str, has_1m_beta: bool) -> u64 {
+    if long_context_disabled() {
+        return 200_000;
+    }
     /// Préfixes d'ids résolus mesurés à 1M (claude 2.1.357,
     /// 2026-12-29). Fable 5.x non mesurable (crédits) — rangé avec
     /// la génération 5.x, le plancher used>size couvre l'erreur.
