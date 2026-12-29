@@ -14,6 +14,18 @@ gh pr merge --admin / to main / without approval / with a divergent
 -R or pull URL. Read-only plumbing (merge-base, merge-file,
 --merges) and git pull are unaffected.
 
+CI GATE — once the verdict+freshness approval passes, the merge is
+still refused while checks are not clean: any failing check on the PR
+head, any check still pending, or a failing check on the TIP of the
+integration branch itself (a red base means the merge lands on a
+broken pipeline — advisory jobs like audit/js count even though they
+are not required-status-checks). A PR labelled `ci-override`
+(CI_OVERRIDE_LABEL, case-insensitive) bypasses the whole CI gate —
+documented break-glass for fix-forward merges and unfixable exogenous
+red; it does NOT bypass the approval requirement. Unreadable CI data
+fails open (a `gh` outage must not deadlock merges); pending checks
+on the BASE branch alone do not block (only explicit failures do).
+
 Tripwire, not a security boundary: lexical tricks (`gh 'pr' 'merge'`)
 are not matched, and a review-shaped comment self-posted under the
 local gh account is indistinguishable from a real review — the hook
@@ -73,6 +85,18 @@ REASON_T = (
     "`{b}` quand la dernière review auto est `Verdict: APPROVED` "
     "postérieure au push du head courant."
 )
+REASON_CI = (
+    "Merge bloqué : checks CI pas verts — aucune check en échec ni en "
+    "cours sur le head de la PR, et la branche `{b}` ne doit pas être "
+    "rouge (sauf PR labellisée `ci-override`)."
+)
+
+# Check-run/status conclusions that mean "red" — same set as
+# forgesync's gh_ci_state (FAILURE family); NEUTRAL/SKIPPED are
+# neither success nor failure.
+CI_FAIL = {"FAILURE", "CANCELLED", "TIMED_OUT", "ACTION_REQUIRED",
+           "STARTUP_FAILURE", "STALE", "ERROR"}
+CI_OVERRIDE_LABEL = "ci-override"
 
 
 def run(cmd, timeout=4):
@@ -285,28 +309,103 @@ def pushed_at(nwo, head, ref):
                 ' | .[0].timestamp // ""'], timeout=8)
 
 
-def approved_base_merge(n, nwo, base):
-    pr = run(["gh", "pr", "view", n, "-R", nwo,
-              "--json", "baseRefName,headRefOid,headRefName"])
+def pr_view(n, nwo):
+    """PR fields needed by the gates — None if unreadable."""
+    out = run(["gh", "pr", "view", n, "-R", nwo,
+               "--json", "baseRefName,headRefOid,headRefName,"
+               "statusCheckRollup,labels"], timeout=8)
     try:
-        pr = json.loads(pr)
+        return json.loads(out)
     except Exception:
-        return False
+        return None
+
+
+def approved_base_merge(n, nwo, base):
+    """The PR dict when base+head+fresh-APPROVED all hold, else None."""
+    pr = pr_view(n, nwo)
+    if not pr:
+        return None
     if pr.get("baseRefName") != base:
-        return False
+        return None
     head = pr.get("headRefOid") or ""
     created_s, verdict = latest_verdict(n, nwo)
     if not created_s or verdict not in merge_verdicts():
-        return False
+        return None
     name = pr.get("headRefName") or ""
     pushed = pushed_at(nwo, head, f"refs/heads/{name}" if name else "")
     if not pushed:
-        return False
+        return None
     try:
-        return datetime.fromisoformat(created_s.replace("Z", "+00:00")) \
+        ok = datetime.fromisoformat(created_s.replace("Z", "+00:00")) \
             >= datetime.fromisoformat(pushed.replace("Z", "+00:00")) - SKEW
     except ValueError:
+        return None
+    return pr if ok else None
+
+
+def ci_state(items):
+    """pending|success|failure|'' over statusCheckRollup-style items
+    ({conclusion} or {state}) — mirrors forgesync gh_ci_state."""
+    pending = failed = ok = False
+    for it in items or []:
+        val = (it.get("conclusion") or it.get("state") or "").upper()
+        if val == "SUCCESS":
+            ok = True
+        elif val in ("NEUTRAL", "SKIPPED"):
+            pass
+        elif val in CI_FAIL:
+            failed = True
+        else:
+            pending = True
+    if pending:
+        return "pending"
+    if failed:
+        return "failure"
+    return "success" if ok else ""
+
+
+def _gh_json(args, timeout=8):
+    out = run(["gh", "api"] + args, timeout=timeout)
+    try:
+        return json.loads(out)
+    except Exception:
+        return None
+
+
+def base_ci_state(nwo, base):
+    """CI state of the integration branch TIP — '' when unreadable
+    (fail-open: a gh outage must not deadlock merges)."""
+    ref = _gh_json([f"repos/{nwo}/git/ref/heads/{base}"])
+    sha = ((ref or {}).get("object") or {}).get("sha") or ""
+    if not sha:
+        return ""
+    vals = []
+    runs = _gh_json([f"repos/{nwo}/commits/{sha}/check-runs"
+                     "?per_page=100"])
+    for r in (runs or {}).get("check_runs") or []:
+        vals.append({"conclusion": r.get("conclusion")
+                     or r.get("status") or ""})
+    st = _gh_json([f"repos/{nwo}/commits/{sha}/status"])
+    for s in (st or {}).get("statuses") or []:
+        vals.append({"state": s.get("state") or ""})
+    return ci_state(vals)
+
+
+def ci_gate_ok(pr, nwo, base):
+    """True when the merge may proceed on CI grounds: `ci-override`
+    label bypasses everything; otherwise the PR head must have no
+    failing/pending check AND the base tip must not be red."""
+    labels = {str(l.get("name", "")).lower()
+              for l in pr.get("labels") or []}
+    if CI_OVERRIDE_LABEL in labels:
+        return True
+    head = ci_state(pr.get("statusCheckRollup"))
+    if head in ("failure", "pending"):
         return False
+    # Base : seuls les échecs explicites bloquent — un run encore en
+    # cours sur next_release ne doit pas geler les merges (la PR
+    # porte ses propres checks).
+    return base_ci_state(nwo, base) != "failure"
 
 
 def main():
@@ -341,7 +440,12 @@ def main():
         if not remote_ref_exists(cwd, base, bool(nwo)):
             continue  # base absent from this repo → inert
         n, ok = pr_target(seg, nwo) if nwo else ("", False)
-        if not (ok and approved_base_merge(n, nwo, base)):
+        pr = approved_base_merge(n, nwo, base) if ok and n else None
+        if pr is not None and not ci_gate_ok(pr, nwo, base):
+            print(json.dumps({"decision": "block",
+                              "reason": REASON_CI.format(b=base)}))
+            return 0
+        if not (ok and pr):
             print(json.dumps({"decision": "block", "reason": reason}))
             return 0
     return 0

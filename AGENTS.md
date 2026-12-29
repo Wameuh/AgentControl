@@ -55,6 +55,25 @@
 - CI builds all artifacts on PRs; the required checks are the
   `daemon-linux` ×2, `client` ×2, `client-android`, `client-macos`
   build jobs plus `rust` (test.yml) — `js`/`audit` stay advisory.
+- **Never merge into a red pipeline** — advisory checks count too:
+  before `gh pr merge`, every check on the PR head must be green
+  (no failure, none pending) AND the `next_release` tip must not be
+  red. `tools/pr-ci-status` now reports advisory failures as `FAIL`
+  for exactly this reason. The `.devin/hooks/block-merge.py` gate
+  enforces this mechanically for agent sessions (fail-open when CI
+  data is unreadable). Two deliberate exceptions, both via the
+  **`ci-override` label** on the PR (break-glass, auditable on the
+  PR itself):
+  - **fix-forward** — the PR repairing the red labels itself
+    `ci-override`: its own head checks must still be green, and its
+    merge is what turns the base green again;
+  - **exogenous red** that can't be fixed promptly (advisory DB
+    update, registry outage) — label, merge, and let the
+    orchestrator's `ci_watch` item track the real fix.
+- If `next_release` goes red, the orchestrator's `ci_watch` probes
+  the integration branch every `ci_watch_secs` (default 300) and
+  auto-creates a prioritized backlog fix item — don't wait for a
+  human report; if you see one, it's already queued.
 - If `next_release` moves and the PR turns `CONFLICTING` while you
   wait on CI, the wait ends with an explicit rebase-required verdict
   (`tools/pr-ci-status`) — don't keep waiting: rebase onto

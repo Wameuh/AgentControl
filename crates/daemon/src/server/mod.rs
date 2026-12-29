@@ -47,6 +47,9 @@ pub(crate) mod orch;
 /// params, validation de patch, persistance config.toml) — partagée
 /// avec `crate::components` (params_schema/params de l'item internal).
 pub(crate) mod orch_cfg;
+/// Watcher CI des branches d'intégration (`ci_watch`) — sonde
+/// `branch_ci` par workspace routé, item backlog auto au rouge.
+pub(crate) mod orch_ci;
 /// Failover provider (item #193) : sessions du composant en backoff
 /// `rate_limit` sur un profil `*_agent` remplacé → respawn sur le
 /// profil courant (worker/planner/reviewer ; PRReview-* dans

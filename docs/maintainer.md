@@ -41,6 +41,34 @@ otherwise the `.devin/` hook blocks (`git merge`, API, GraphQL,
 `Verdict: APPROVED` comment would pass — the rule remains to only
 merge on a real review. PR already merged?
 `git checkout next_release && git pull` to resync.
+
+**CI gate on merge** — approval is necessary but not sufficient:
+`block-merge.py` additionally refuses the merge while the PR head has
+any failing or pending check (advisory `js`/`audit`/`python` included
+— they are not required-status-checks but a red head is still a red
+pipeline) or while the `next_release` tip itself is red (an exogenous
+red — advisory DB update, registry 429 — can appear retroactively, no
+push needed). Break-glass: a `ci-override` label on the PR bypasses
+the CI gate (not the approval gate) — the documented paths are the
+fix-forward PR repairing the red and deliberate merges over an
+unfixable external outage. Unreadable CI data fails open. Agents
+should treat `tools/pr-ci-status`'s verdict as the wait condition:
+it now reports advisory failures/pending as `FAIL`/`PENDING` so the
+wait ends exactly when the merge gate would let it through.
+
+**Red-reaction: `ci_watch`** — the gate stops merges INTO a red
+branch, but a branch can also turn red retroactively (advisory DB
+update, registry outage) with no push to blame. The orchestrator
+probes `ForgeClient::branch_ci` on `integration_branch` for every
+routed workspace every `ci_watch_secs` (default 300, requires
+`watch_prs`; hot-settable via `acctl comp set`, `ci_watch=false`
+disables). On `failure` it auto-creates a bumped backlog item
+(`CI rouge sur …`, `--repo`-tagged per routed workspace, `--no-plan`
+under plan_review) — dedup on any non-done item covering that
+branch. GitHub (gh CLI + REST) and GitLab (REST + glab) implement
+`branch_ci`; Gerrit/git- bare have none → skipped. The item carries
+the fix-forward instructions (label `ci-override` when the gate
+requires it).
 CI builds all artifacts on PRs (APK suffixed `-<sha>`).
 
 **Worktrees**: work in a **dedicated git worktree per task**
@@ -73,9 +101,10 @@ they enforce resolves, first non-empty wins: env
 `next_release`. A resolved name absent from the repo's refs leaves the
 hooks **inert** (`none`/`off` disables explicitly); `block-merge.py`'s
 approving `Verdict:` labels come from `AGENTCONTROL_MERGE_VERDICTS`
-(CSV, default `approved,mergeable`). Copying `.devin/hooks` to another
-repo is safe — nothing triggers until a branch is configured (see each
-script's CONFIGURATION docstring).
+(CSV, default `approved,mergeable`) and its CI gate is bypassed by the
+`ci-override` PR label (`CI_OVERRIDE_LABEL` in the script). Copying
+`.devin/hooks` to another repo is safe — nothing triggers until a
+branch is configured (see each script's CONFIGURATION docstring).
 
 **Waiting = `ac-wait`, never in-turn**: any wait longer than ~1 min
 (CI checks, `/mr review` verdict, merge watch, long builds)

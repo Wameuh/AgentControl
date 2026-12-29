@@ -6,10 +6,13 @@
 #       -- tools/pr-ci-status <N>
 #
 # Sortie 0 = état terminal → le waiter notifie avec la sortie en queue :
-#   DONE                     PR mergée, ou tous les checks requis verts
-#   FAIL …                   check requis rouge, PR fermée, ou repassée
-#                            en draft (le CI ne tourne que sur les PR
-#                            prêtes — attendre serait un attente morte)
+#   DONE                     PR mergée, ou tous les checks verts (requis
+#                            ET advisory — le gate de merge refuse tant
+#                            qu'un check du head est rouge ou pending)
+#   FAIL …                   check requis ou advisory rouge, PR fermée,
+#                            ou repassée en draft (le CI ne tourne que
+#                            sur les PR prêtes — attendre serait une
+#                            attente morte)
 #   REBASE-REQUIRED …        mergeable=CONFLICTING ou
 #                            mergeStateStatus=DIRTY : la base a bougé
 #                            avec conflit, le head va changer (rebase)
@@ -76,12 +79,40 @@ res=$(gh api --paginate \
          else "VERDICT PENDING" end)' \
   2>/dev/null) || { echo "PENDING gh api check-runs a échoué"; exit 1; }
 
+# Checks advisory (js/audit/python/ui-lint/size-guard et tout check
+# hors filtre requis) : le gate de merge (block-merge.py) refuse tant
+# qu'un check du head est rouge OU pending — un « DONE requis verts »
+# ne doit pas notifier « merge » sur une tête encore sale. Un run
+# cancelled/skipped ne compte pas ; aucun run advisory = sans objet.
+adv=$(gh api --paginate \
+  "repos/{owner}/{repo}/commits/$sha/check-runs?per_page=100" \
+  --jq '
+    [.check_runs[]
+      | select(.name | test("^(daemon-linux|client|rust)( |-|$)") | not)
+      | select(.conclusion != "skipped" and .conclusion != "cancelled")]
+    | (map(.status + " " + (.conclusion // "-") + " " + .name) | .[]),
+      (if length == 0 then "AVERDICT NONE"
+       elif any(.status != "completed") then "AVERDICT PENDING"
+       elif any(.conclusion as $c
+                | ["failure","cancelled","timed_out","action_required",
+                   "startup_failure","stale","error"] | index($c))
+            then "AVERDICT FAIL"
+            else "AVERDICT OK" end)' \
+  2>/dev/null) || { echo "PENDING gh api advisory a échoué"; exit 1; }
+
 # Détail par run pour la queue du ping ; le verdict pilote la sortie.
 printf '%s\n' "$res" | grep -v '^VERDICT ' || true
+printf '%s\n' "$adv" | grep -v '^AVERDICT ' || true
 v=$(printf '%s\n' "$res" | awk '/^VERDICT /{print $2}' | tail -1)
+av=$(printf '%s\n' "$adv" | awk '/^AVERDICT /{print $2}' | tail -1)
 
 case "$v" in
-  DONE) echo "DONE PR #$N — checks requis verts"; exit 0 ;;
+  DONE)
+    case "$av" in
+      FAIL)    echo "FAIL PR #$N — check advisory en échec"; exit 0 ;;
+      PENDING) echo "PENDING PR #$N checks advisory en cours"; exit 1 ;;
+      *)       echo "DONE PR #$N — checks verts"; exit 0 ;;
+    esac ;;
   FAIL) echo "FAIL PR #$N — au moins un check requis en échec"; exit 0 ;;
 esac
 

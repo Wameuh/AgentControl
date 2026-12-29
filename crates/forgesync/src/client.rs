@@ -219,6 +219,13 @@ pub trait ForgeClient: Send + Sync {
     fn checks_status(&self, id: &str) -> Option<String> {
         self.get_change(id).map(|c| c.ci).filter(|s| !s.is_empty())
     }
+    /// CI de la TÊTE d'une branche (intégration) : pending|success|
+    /// failure — None = transport sans lecture de branche, branche
+    /// inconnue ou aucune check rattachée. Sondes ponctuelles du
+    /// watcher orchestrateur (`ci_watch`), pas le rollup d'un change.
+    fn branch_ci(&self, _branch: &str) -> Option<String> {
+        None
+    }
     /// Existence-check : Some(true) = la forge connaît la référence,
     /// Some(false) = absent définitif (404, 401 sur hôte lu),
     /// None = indécidable (panne, rate-limit, transport absent).

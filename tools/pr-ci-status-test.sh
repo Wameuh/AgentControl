@@ -135,6 +135,12 @@ t "7 checks verts → DONE exit 0" '[ $rc = 0 ] && grep -q "^DONE" "$TMP/out"'
 "$TOOL" 42 >"$TMP/out" 2>&1; rc=$?
 t "un check requis rouge → FAIL exit 0" '[ $rc = 0 ] && grep -q "^FAIL" "$TMP/out"'
 
+# Advisory rouge (js/audit hors filtre requis) : le gate de merge
+# refuse aussi — le verdict doit être FAIL, pas DONE.
+{ green_runs | sed 's/completed|skipped|audit/completed|failure|audit/'; } | runjson
+"$TOOL" 42 >"$TMP/out" 2>&1; rc=$?
+t "check advisory rouge → FAIL exit 0" '[ $rc = 0 ] && grep -q "advisory" "$TMP/out"'
+
 echo "== scénarios pending (exit 1 = le waiter continue) =="
 
 pending_runs | runjson
@@ -156,6 +162,12 @@ printf 'completed|success|rust\n' | runjson
 mkpr OPEN false MERGEABLE CLEAN "$SHA"
 "$TOOL" 42 >"$TMP/out" 2>&1; rc=$?
 t "moins de 7 runs → PENDING exit 1" '[ $rc = 1 ] && grep -q "^PENDING" "$TMP/out"'
+
+# Requis verts mais advisory encore en cours → PENDING (le merge
+# serait bloqué par le gate tant que le check n'est pas soldé).
+{ green_runs | sed 's/completed|skipped|js/in_progress|-|js/'; } | runjson
+"$TOOL" 42 >"$TMP/out" 2>&1; rc=$?
+t "advisory en cours → PENDING exit 1" '[ $rc = 1 ] && grep -q "advisory" "$TMP/out"'
 
 # gh en échec → pending (retry), jamais de verdict inventé
 cat >"$TMP/bin/gh" <<'EOF'

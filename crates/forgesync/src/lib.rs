@@ -431,6 +431,16 @@ pub(crate) fn gh_ci_state(v: &Value) -> String {
     }
 }
 
+/// Valeurs brutes conclusion/state agrégées (check-runs + contextes
+/// de statut d'un commit) → pending | success | failure | "" — même
+/// classification que `gh_ci_state` appliquée à un rollup
+/// `statusCheckRollup` reconstruit. Sert aux sondes `branch_ci`
+/// (CI de la tête d'une branche, pas d'un change).
+pub(crate) fn ci_state_from_vals(vals: &[String]) -> String {
+    let items: Vec<Value> = vals.iter().map(|c| json!({"conclusion": c})).collect();
+    gh_ci_state(&json!({"statusCheckRollup": items}))
+}
+
 /// Review GitLab : reviewers assignés sur la MR → "requested" (la
 /// réponse MR standard n'a pas d'équivalent `reviewDecision`).
 pub(crate) fn glab_review_state(v: &Value) -> String {
