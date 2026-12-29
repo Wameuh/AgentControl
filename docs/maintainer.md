@@ -56,8 +56,11 @@ the whole CI gate — head checks AND base tip (not the approval gate)
 fix-forward PR repairing the red and deliberate merges over an
 unfixable external outage. Unreadable CI data fails open. Agents
 should treat `tools/pr-ci-status`'s verdict as the wait condition:
-it now reports advisory failures/pending as `FAIL`/`PENDING` so the
-wait ends exactly when the merge gate would let it through.
+it reports advisory failures/pending AND probes the base tip with the
+same fail-first semantics (explicit failure counts even while other
+checks run; pending alone on the base does not block; `ci-override`
+label bypasses) — the wait ends exactly when the merge gate would
+let it through.
 
 **Red-reaction: `ci_watch`** — the gate stops merges INTO a red
 branch, but a branch can also turn red retroactively (advisory DB

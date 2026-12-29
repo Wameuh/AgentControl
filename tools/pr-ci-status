@@ -23,8 +23,9 @@
 # seul — non bloquant tant que strict_required_status_checks_policy
 # est off, ce qui est le cas de ce repo).
 #
-# « Checks requis » = check runs non skipped/cancelled nommés
-# daemon-linux|client|rust (≥7 attendus — js/audit restent advisory).
+# « Checks requis » = check runs non skipped nommés
+# daemon-linux|client|rust (≥7 attendus — js/audit restent advisory ;
+# cancelled compte, comme dans le gate).
 # À lancer depuis la racine d'un clone/worktree du repo : gh déduit
 # owner/repo du cwd (`gh api … {owner}/{repo}` idem). Dépendances :
 # bash + gh.
@@ -34,15 +35,16 @@ set -u
 N="${1:-}"
 [ -n "$N" ] || { echo "usage: pr-ci-status <PR#>" >&2; exit 2; }
 
-# state, isDraft, mergeable, mergeStateStatus, headRefOid — une seule
-# interrogation par poll (les deux champs mergeable sont calculés de
-# façon asynchrone par GitHub : UNKNOWN = à retenter, pas « ok »).
+# state, isDraft, mergeable, mergeStateStatus, headRefOid, baseRefName,
+# labels (ci-override) — une seule interrogation par poll (les deux
+# champs mergeable sont calculés de façon asynchrone par GitHub :
+# UNKNOWN = à retenter, pas « ok »).
 info=$(gh pr view "$N" \
-  --json state,isDraft,mergeable,mergeStateStatus,headRefOid \
-  --jq '[.state, (.isDraft | tostring), .mergeable, .mergeStateStatus, .headRefOid] | @tsv' \
+  --json state,isDraft,mergeable,mergeStateStatus,headRefOid,baseRefName,labels \
+  --jq '[.state, (.isDraft | tostring), .mergeable, .mergeStateStatus, .headRefOid, (.baseRefName // ""), (([.labels // [] | .[].name | ascii_downcase] | any(. == "ci-override")) | tostring)] | @tsv' \
   2>/dev/null) || { echo "PENDING gh pr view a échoué"; exit 1; }
 
-IFS=$'\t' read -r state draft mergeable mstate sha <<<"$info"
+IFS=$'\t' read -r state draft mergeable mstate sha base override <<<"$info"
 
 case "$state" in
   MERGED) echo "DONE PR #$N mergée"; exit 0 ;;
@@ -108,12 +110,47 @@ printf '%s\n' "$adv" | grep -v '^AVERDICT ' || true
 v=$(printf '%s\n' "$res" | awk '/^VERDICT /{print $2}' | tail -1)
 av=$(printf '%s\n' "$adv" | awk '/^AVERDICT /{print $2}' | tail -1)
 
+# Sonde de la POINTE de la branche de base — même sémantique que
+# base_ci_state() du gate : fail-first (un échec explicite compte même
+# si d'autres checks tournent), pending seul NON bloquant, CI
+# illisible = fail-open, label ci-override = bypass. Le gate refuserait
+# le merge sur une base rouge : le verdict doit le voir AVANT de
+# déclarer DONE, sinon le waiter notifie « merge » pour un merge
+# mécaniquement bloqué.
+base_red() { # $1 = nom de branche → rc 0 ssi rouge franc
+  local bref bsha r1 r2
+  bref=$(gh api "repos/{owner}/{repo}/git/ref/heads/$1" \
+    --jq '.object.sha // ""' 2>/dev/null) || return 1
+  [ -n "$bref" ] || return 1
+  # check-runs : cancelled/failure & co comptent ; status brut en
+  # secours pour les runs sans conclusion.
+  r1=$(gh api "repos/{owner}/{repo}/commits/$bref/check-runs?per_page=100" \
+    --jq '[.check_runs[]? | select(.conclusion != "skipped")
+           | ((.conclusion // .status // "") | ascii_downcase
+              | if IN("failure","cancelled","timed_out","action_required",
+                      "startup_failure","stale","error") then "RED" else "ok" end)]
+          | if any(. == "RED") then "RED" else "ok" end' \
+    2>/dev/null) || r1=""
+  # contextes de statut legacy (state success/failure/pending/error).
+  r2=$(gh api "repos/{owner}/{repo}/commits/$bref/status" \
+    --jq '[.statuses[]? | (.state // "" | ascii_downcase
+           | if IN("failure","error") then "RED" else "ok" end)]
+          | if any(. == "RED") then "RED" else "ok" end' \
+    2>/dev/null) || r2=""
+  [ "$r1" = "RED" ] || [ "$r2" = "RED" ]
+}
+
 case "$v" in
   DONE)
     case "$av" in
       FAIL)    echo "FAIL PR #$N — check advisory en échec"; exit 0 ;;
       PENDING) echo "PENDING PR #$N checks advisory en cours"; exit 1 ;;
-      *)       echo "DONE PR #$N — checks verts"; exit 0 ;;
+      *)
+        if [ "$override" != "true" ] && [ -n "$base" ] && base_red "$base"; then
+          echo "FAIL PR #$N — base '$base' rouge : le gate refusera le merge (label ci-override pour déroger, ou attendre le fix-forward)"
+          exit 0
+        fi
+        echo "DONE PR #$N — checks verts"; exit 0 ;;
     esac ;;
   FAIL) echo "FAIL PR #$N — au moins un check requis en échec"; exit 0 ;;
 esac

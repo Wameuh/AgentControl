@@ -27,15 +27,24 @@ cat >"$TMP/bin/gh" <<'EOF'
 set -u
 mode="${1:-}"; shift || true
 jqprog=""
+args=""
 while [ $# -gt 0 ]; do
   case "$1" in
     --jq) jqprog=$2; shift 2 ;;
-    *)    shift ;;
+    *)    args="$args $1"; shift ;;
   esac
 done
 case "$mode" in
   pr)  src="$STUB_DIR/pr.json" ;;
-  api) src="$STUB_DIR/runs.json" ;;
+  api)
+    # Routage par endpoint : la sonde de base frappe git/ref puis
+    # commits/<basesha>/{check-runs,status} — des fixtures dédiées.
+    case "$args" in
+      *git/ref*)           src="$STUB_DIR/ref.json" ;;
+      *basesha*check-runs*) src="$STUB_DIR/baseruns.json" ;;
+      *basesha*status*)     src="$STUB_DIR/basestatuses.json" ;;
+      *)                    src="$STUB_DIR/runs.json" ;;
+    esac ;;
   *)   echo "stub gh: mode inconnu '$mode'" >&2; exit 1 ;;
 esac
 [ -f "$src" ] || { echo "stub gh: fixture absente $src" >&2; exit 1; }
@@ -47,9 +56,18 @@ export STUB_DIR="$TMP/case"
 
 # --- fixtures ----------------------------------------------------------------
 
-mkpr() { # $1=state $2=draft $3=mergeable $4=mstate $5=sha
+mkpr() { # $1=state $2=draft $3=mergeable $4=mstate $5=sha [$6=base] [$7=labels csv]
+  local base="${6:-next_release}" labels="${7:-}"
+  local lj="" l first=1
+  local IFS=','
+  for l in $labels; do
+    [ -n "$l" ] || continue
+    [ $first = 0 ] && lj="$lj,"
+    first=0
+    lj="$lj{\"name\":\"$l\"}"
+  done
   cat >"$STUB_DIR/pr.json" <<EOF
-{"state":"$1","isDraft":$2,"mergeable":"$3","mergeStateStatus":"$4","headRefOid":"$5"}
+{"state":"$1","isDraft":$2,"mergeable":"$3","mergeStateStatus":"$4","headRefOid":"$5","baseRefName":"$base","labels":[$lj]}
 EOF
 }
 
@@ -146,6 +164,33 @@ t "check advisory rouge → FAIL exit 0" '[ $rc = 0 ] && grep -q "advisory" "$TM
 { green_runs | sed 's/completed|skipped|audit/completed|cancelled|audit/'; } | runjson
 "$TOOL" 42 >"$TMP/out" 2>&1; rc=$?
 t "check advisory cancelled → FAIL exit 0" '[ $rc = 0 ] && grep -q "advisory" "$TMP/out"'
+
+# --- sonde de la base (gate : base rouge = merge refusé) ---------------
+# Head vert + base tip rouge → FAIL (le gate refuserait le merge).
+green_runs | runjson
+printf '{"object":{"sha":"basesha"}}' >"$STUB_DIR/ref.json"
+printf '{"check_runs":[{"name":"audit","status":"completed","conclusion":"failure"}]}' >"$STUB_DIR/baseruns.json"
+printf '{"statuses":[]}' >"$STUB_DIR/basestatuses.json"
+mkpr OPEN false MERGEABLE CLEAN "$SHA"
+"$TOOL" 42 >"$TMP/out" 2>&1; rc=$?
+t "base tip rouge → FAIL exit 0" '[ $rc = 0 ] && grep -q "base .next_release. rouge" "$TMP/out"'
+
+# Même base rouge + label ci-override → DONE (bypass documenté).
+mkpr OPEN false MERGEABLE CLEAN "$SHA" next_release ci-override
+"$TOOL" 42 >"$TMP/out" 2>&1; rc=$?
+t "base rouge + ci-override → DONE exit 0" '[ $rc = 0 ] && grep -q "^DONE" "$TMP/out"'
+
+# Base tip avec checks pending seulement → DONE (pending seul non
+# bloquant, fail-first = échec explicite seul compte).
+printf '{"check_runs":[{"name":"rust","status":"in_progress","conclusion":null}]}' >"$STUB_DIR/baseruns.json"
+mkpr OPEN false MERGEABLE CLEAN "$SHA"
+"$TOOL" 42 >"$TMP/out" 2>&1; rc=$?
+t "base pending seule → DONE exit 0" '[ $rc = 0 ] && grep -q "^DONE" "$TMP/out"'
+
+# Base illisible (ref.json absent → stub exit 1) → fail-open DONE.
+rm -f "$STUB_DIR/ref.json"
+"$TOOL" 42 >"$TMP/out" 2>&1; rc=$?
+t "base CI illisible → DONE exit 0 (fail-open)" '[ $rc = 0 ] && grep -q "^DONE" "$TMP/out"'
 
 echo "== scénarios pending (exit 1 = le waiter continue) =="
 

@@ -1219,4 +1219,21 @@ mod tests {
             .iter()
             .all(|n| n.contains("undeclared") || n.contains("not managed")));
     }
+
+    /// `ci_state_branch` (sonde `branch_ci`, fail-first) : un échec
+    /// explicite prime sur pending — contrairement à `gh_ci_state`
+    /// (pending-first, sémantique rollup de PR).
+    #[test]
+    fn ci_state_branch_fail_first() {
+        let s = |v: &[&str]| ci_state_branch(&v.iter().map(|x| x.to_string()).collect::<Vec<_>>());
+        // Échec + pending → failure (le watcher voit le rouge tout de
+        // suite, sans attendre la fin des runs lents).
+        assert_eq!(s(&["failure", "in_progress"]), "failure");
+        assert_eq!(s(&["cancelled", "queued"]), "failure");
+        // Pending seul → pending (non bloquant pour la base).
+        assert_eq!(s(&["in_progress", "success"]), "pending");
+        assert_eq!(s(&["success", "neutral"]), "success");
+        assert_eq!(s(&[]), "");
+        assert_eq!(s(&["skipped"]), "");
+    }
 }

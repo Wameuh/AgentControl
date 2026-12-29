@@ -1802,8 +1802,8 @@ impl Daemon {
 
         // Watcher CI des branches d'intégration (server/orch_ci.rs) :
         // sonde `branch_ci` par workspace routé, item backlog auto au
-        // rouge — avant le dispatch pour qu'un fix atterrisse dans la
-        // même fournée pending que le cycle. Best-effort interne.
+        // rouge — `pending` est déjà matérialisé, l'item ne sera
+        // dispatché qu'au tick suivant. Best-effort interne.
         self.orch_ci_watch(bin, cfg, ws, &tasks, &mut st).await;
 
         // Un `orch off` en vol de cycle arrête tout : les étapes
