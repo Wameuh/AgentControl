@@ -1794,6 +1794,68 @@ async fn usage_size_fallback_uses_measured_window_table() {
     );
 }
 
+// #579 revue : la lane `[1m]` explicite (`claude-opus-4-6[1m]`,
+// `claude-sonnet-4-6[1m]` — documentée Claude Code) est une lane 1M
+// même sur la génération 4.6 dont la forme NUE mesure 200k. La
+// décoration est un choix de lane, pas un modèle : le repli doit
+// l'honorer avant la table 200k des 4.x.
+// ---------------------------------------------------------------------------
+
+#[tokio::test]
+async fn usage_size_fallback_honors_explicit_1m_lane() {
+    let asst = |model: &str, input: u64| {
+        json!({"type":"assistant","message":{"role":"assistant","model":model,
+            "content":[{"type":"text","text":"x"}],
+            "usage":{"input_tokens":input,"output_tokens":5,
+                "cache_read_input_tokens":1000,
+                "cache_creation_input_tokens":0}}})
+    };
+    let result = json!({"type":"result","subtype":"success","is_error":false,
+        "stop_reason":"end_turn",
+        "usage":{"input_tokens":1,"output_tokens":1},
+        "total_cost_usd":0.0,"modelUsage":{}});
+    let init_evt = |model: &str| {
+        json!({"type":"system","subtype":"init","session_id":"native-1",
+            "permissionMode":"default","model":model})
+    };
+    // Re-init vers une autre lane 4.6 à chaque tour (opus puis
+    // sonnet) : isole le repli, modelUsage vide → pré-modelUsage.
+    let turns = json!([
+        [
+            init_evt("claude-opus-4-6[1m]"),
+            asst("claude-opus-4-6[1m]", 100),
+            result.clone()
+        ],
+        [
+            init_evt("claude-sonnet-4-6[1m]"),
+            asst("claude-sonnet-4-6[1m]", 100),
+            result.clone()
+        ]
+    ]);
+    let (mut c, _d) = start(init_scenario(turns)).await;
+    let r = handshake(&mut c).await;
+    let sid = r["sessionId"].as_str().unwrap().to_string();
+
+    send_prompt(&mut c, &sid, "one").await;
+    send_prompt(&mut c, &sid, "two").await;
+
+    let sizes: Vec<u64> = c
+        .notes
+        .lock()
+        .unwrap()
+        .iter()
+        .filter_map(|n| update_of(n, "usage_update"))
+        .filter_map(|u| u["size"].as_u64())
+        .collect();
+    // Sans beta ni modelUsage : la décoration `[1m]` seule doit
+    // donner 1M — jamais les 200k de la lane nue 4.6.
+    assert_eq!(
+        sizes,
+        vec![1_000_000, 1_000_000, 1_000_000, 1_000_000],
+        "lane [1m] non honorée: {sizes:?}"
+    );
+}
+
 // #579 : invariant auto-guérissant — `used` est une borne inférieure
 // de la fenêtre. Si la découverte sous-estime (ici : table 200k pour
 // opus-4-6 alors que l'usage atteint 250k/300k, et modelUsage

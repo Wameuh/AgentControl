@@ -1591,12 +1591,13 @@ async fn handle_result(shared: &Arc<Shared>, v: &Value) {
     // repli. La map est indexée par modèle (principal + sous-agents +
     // appels secondaires) — itérer et écraser faisait osciller size
     // 200k↔1M dans une même session (#508). Seule une preuve
-    // CONSENSUELLE du modèle principal écrit usage_size : le repli
+    // LANE-COMPATIBLE du modèle principal écrit usage_size : le repli
     // « max de la map » n'a vu que les modèles du tour — un result à
     // sous-agents seuls (haiku 200k) régresserait le 1M appris, et un
     // seed faible installerait la fenêtre d'un sous-agent de façon
-    // persistante (#538). Preuve ambiguë (lanes 200k/1M d'un même
-    // modèle) → on n'écrit rien, le repli dynamique tient lieu.
+    // persistante (#538). Preuves contradictoires → la clé exacte du
+    // candidat prioritaire départage (#579) ; lane incertaine → on
+    // n'écrit rien, le repli dynamique tient lieu.
     if let Some(mu) = v.get("modelUsage").and_then(Value::as_object) {
         if let Some(cw) = main_model_context_window(shared, mu) {
             shared.info.lock().unwrap().usage_size = cw;
@@ -2030,11 +2031,10 @@ struct Usage {
 /// courante ; pour chacune, clé exacte puis `canonicalModel` de
 /// l'entrée (les clés peuvent être des alias ou des ids provider).
 ///
-/// La fonction ne rend une fenêtre que sur PREUVE CONSENSUELLE et
-/// LANE-COMPATIBLE : toutes les correspondances admissibles (clé
-/// exacte + canonicalModel) doivent donner la MÊME contextWindow,
-/// et une entrée n'est admissible que si sa clé porte la même
-/// décoration `[…]` que la lane du modèle principal. La lane est
+/// La fonction ne rend une fenêtre que sur preuve LANE-COMPATIBLE :
+/// les correspondances admissibles (clé exacte + canonicalModel)
+/// doivent porter la même décoration `[…]` que la lane du modèle
+/// principal. La lane est
 /// dérivée des seules formes RÉSOLUES — `system/init.model` (conservé
 /// dans `init_model`, même namespace que les clés), `resolvedModel`
 /// du catalogue, dernier modèle du stream ; le sélecteur `i.model`
@@ -2046,7 +2046,11 @@ struct Usage {
 /// épinglé au même modèle de base (`claude-opus-5` 200k pendant que
 /// le principal tourne `claude-opus-5[1m]` 1M) — ni l'une ni l'autre
 /// ne doivent écrire `usage_size` : on retourne None et le repli
-/// dynamique (modèle + tier beta) tient lieu (#538).
+/// dynamique (modèle + tier beta) tient lieu (#538). Preuves
+/// contradictoires DANS la lane (ex. entrée exact-key 1M + entrée
+/// canonicalModel-only 200k) : la clé exacte du candidat prioritaire
+/// départage — mieux vaut une fenêtre probablement juste (le plancher
+/// used>size borne l'erreur, #579) que de ne rien apprendre.
 fn main_model_context_window(shared: &Shared, mu: &serde_json::Map<String, Value>) -> Option<u64> {
     fn deco_of(s: &str) -> &str {
         s.find('[').map(|p| &s[p..]).unwrap_or("")
@@ -2163,10 +2167,9 @@ fn main_model_context_window(shared: &Shared, mu: &serde_json::Map<String, Value
 /// (#579) : toute la génération 5.x (opus/sonnet/fable/haiku) et
 /// opus 4.7/4.8 → 1M SANS beta requis — la fenêtre est une propriété
 /// du modèle, pas du tier compte (1M rapporté sur un compte sans
-/// `context-1m`) ; 4.6 et antérieures → 200k. Le beta ne sert plus
-/// qu'aux modèles hors table (alias, ids inconnus) : la prudence
-/// historique y reste — 1M seulement si system/init l'a annoncé,
-/// jamais par défaut.
+/// `context-1m`) ; lane 4.6 NUE et antérieures → 200k. La lane
+/// `[1m]` explicite (`claude-opus-4-6[1m]`, documentée) reste 1M :
+/// la décoration est un choix de lane, pas un modèle.
 fn fallback_context_window(model_id: &str, has_1m_beta: bool) -> u64 {
     /// Préfixes d'ids résolus mesurés à 1M (claude 2.1.357,
     /// 2026-12-29). Fable 5.x non mesurable (crédits) — rangé avec
@@ -2180,6 +2183,12 @@ fn fallback_context_window(model_id: &str, has_1m_beta: bool) -> u64 {
         "claude-opus-4-8",
     ];
     let id = model_id.to_ascii_lowercase();
+    // Lane longue explicite : l'id résolu/stream porte la
+    // décoration `[1m]` — le CLI l'a sélectionnée, la fenêtre est 1M
+    // quelle que soit la génération (opus/sonnet 4.6 inclus).
+    if id.contains("[1m]") {
+        return 1_000_000;
+    }
     if ONE_M.iter().any(|p| id.starts_with(p)) {
         return 1_000_000;
     }
