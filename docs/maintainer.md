@@ -663,6 +663,9 @@ holds for that code**: head moved, run it again. A missing tool gives
 | Scenario | What only this shows (CI has client and daemon of the same age) |
 |---|---|
 | `nested` | a booting daemon cleans real orphans and nothing else |
+| `upgrade` | sessions, journals, PR registry, pins, components, settings of a production-sized home written by the previous release: read back after upgrade, **and after rollback** |
+| `mixed` | previous CLI and client library ↔ candidate daemon, and the reverse; protocol fallbacks actually taken |
+| `orch` | backlog item → worktree → PR → rejected → fixed → approved → merged, then again with the daemon restarted while a review is running (fake forge, real everything else) |
 
 **By hand**, with the rc, on at least one desktop OS and one phone:
 
@@ -672,6 +675,9 @@ holds for that code**: head moved, run it again. A missing tool gives
    open a file; same thing against a server still on the previous release.
 3. Leave the phone app in the background for a few minutes, come back:
    it reconnects and catches up.
+
+**Servers on the rc channel** upgrade from an rc, not from the last
+stable: `--previous X.Y.Z-rc.N --only upgrade,mixed` plays that path.
 
 **Failures**: `--candidate target/release-check/candidate --only <scenario>
 --keep` replays one without rebuilding and keeps its sandbox (daemon logs

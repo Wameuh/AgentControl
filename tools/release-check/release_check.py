@@ -1,8 +1,8 @@
 #!/usr/bin/env python3
 """Contrôle de release : le candidat face à la version précédente.
 
-    tools/release-check/release_check.py                tout, ~15 min
-    tools/release-check/release_check.py --only nested  une partie
+    tools/release-check/release_check.py                    tout, ~15 min
+    tools/release-check/release_check.py --only mixed,orch  une partie
 
 Compile l'arbre courant, télécharge la release précédente, joue chaque
 scénario dans un bac jetable et écrit report.md et report.json, à côté des
@@ -16,6 +16,7 @@ non testé), 1 NO-GO, 2 contrôle interrompu.
 from __future__ import annotations
 
 import argparse
+import dataclasses
 import importlib
 import shutil
 import signal
@@ -23,6 +24,7 @@ import sys
 import tempfile
 import time
 from collections import Counter
+from concurrent.futures import ThreadPoolExecutor, wait
 from pathlib import Path
 
 import artifacts
@@ -30,7 +32,13 @@ from checks import FAIL, PASS, SKIP, Ctx, run_scenario, verdict, write_report
 from sandbox import LiveFleetHit, LiveGuard
 
 # Scénario -> surface. Le garde-fou de la flotte d'abord.
-SCENARIOS = {"nested": 3}
+SCENARIOS = {"nested": 3, "upgrade": 5, "mixed": 1, "orch": 4}
+
+# Passe quatre minutes à attendre le ménage de l'orchestrateur : joué à côté
+# des autres, il ne les ralentit pas et ne rallonge pas le contrôle.
+ASIDE = "orch"
+# Scénarios qui se servent de la bibliothèque du client desktop.
+NEEDS_SMOKE = {"mixed"}
 
 # Aucun automate ici : reste au mainteneur, liste dans docs/maintainer.md.
 MANUAL = {
@@ -68,10 +76,11 @@ def prepare(a: argparse.Namespace, work: Path) -> tuple[Ctx, dict[str, str]]:
               **artifacts.provenance(published),
               "version précédente": f"v{previous} (archive publiée)",
               "dernière release du cycle": f"v{published}" if published else "aucune"}
-    old = artifacts.fetch_previous(previous, known[previous])
+    smoke = bool(NEEDS_SMOKE & set(a.only))
+    old = artifacts.fetch_previous(previous, known[previous], smoke)
     new = (a.candidate or a.out / "candidate").resolve()
     if not a.candidate:
-        artifacts.build_candidate(new)
+        artifacts.build_candidate(new, smoke)
     return Ctx(work=work, candidate=new, previous=old, previous_version=previous,
                published_version=published), header
 
@@ -82,13 +91,31 @@ def scenario(ctx: Ctx, name: str) -> None:
 
 
 def play(ctx: Ctx, names: list[str], guard: LiveGuard) -> None:
-    for name, surface in SCENARIOS.items():
-        if name in names:
-            scenario(ctx, name)
-            print(f"  {guard.verify()}", flush=True)
-        else:
-            ctx.scope(surface, name)
-            ctx.skip(f"scénario {name}", "écarté par --only")
+    lines: list[str] = []
+    aside = dataclasses.replace(ctx, checks=[], facts={}, say=lines.append)
+    with ThreadPoolExecutor(1) as pool:
+        job = pool.submit(scenario, aside, ASIDE) if ASIDE in names else None
+        try:
+            for name, surface in SCENARIOS.items():
+                if name not in names:
+                    ctx.scope(surface, name)
+                    ctx.skip(f"scénario {name}", "écarté par --only")
+                elif name != ASIDE:
+                    scenario(ctx, name)
+                    print(f"  {guard.verify()}", flush=True)
+            while job and wait([job], timeout=5).not_done:
+                guard.verify()
+        except BaseException:
+            # Sans ses démons, le scénario joué à côté s'arrête de lui-même.
+            for box in list(ctx.boxes):
+                box.close()
+            raise
+    if job:
+        job.result()  # un plantage ne doit pas passer pour une surface sans résultat
+        print("\n".join(lines))
+        print(f"  {guard.verify()}", flush=True)
+        ctx.checks += aside.checks
+        ctx.facts |= aside.facts
     ctx.scope(6, "manuel")
     for name, why in MANUAL.items():
         ctx.skip(name, why)
