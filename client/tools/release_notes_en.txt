@@ -426,5 +426,6 @@ sha:71fcbdf871390152ae3de8661e3fc1da87e2e3f7: ACP-only session modes (plan/smart
 637: Starting a daemon from inside an agent session — for example by running its test suite — no longer kills every live agent of the daemon hosting that session.
 638: [skip] maintainer tool — repeatable pre-release check of the candidate, sandbox and launcher; no user-visible change.
 641: [skip] maintainer tool — pre-release check scenarios: upgrade and rollback, mixed versions, orchestrator; no user-visible change.
+642: [skip] maintainer tool — pre-release check scenarios: SSH transport, session lifecycle, self-update; no user-visible change.
 639: Backlog items pinned to an agent missing from the worker pool no longer spam a fake "spawn" log every cycle — the orchestrator reports the real reason (no pool entry vs slots full), logs it once per state change, and exposes the waiting items in the component status and metrics.
 640: Linux client text input now works with OS input methods again — dead keys, compose sequences and IME preedit (CJK) function in the composer; fixes the AppImage stripping the system GTK IM module cache and re-enables WebKitGTK preedit on webkit ≥ 2.44.2.

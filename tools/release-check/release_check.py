@@ -32,13 +32,14 @@ from checks import FAIL, PASS, SKIP, Ctx, run_scenario, verdict, write_report
 from sandbox import LiveFleetHit, LiveGuard
 
 # Scénario -> surface. Le garde-fou de la flotte d'abord.
-SCENARIOS = {"nested": 3, "upgrade": 5, "mixed": 1, "orch": 4}
+SCENARIOS = {"nested": 3, "upgrade": 5, "mixed": 1, "ssh": 6, "lifecycle": 3,
+             "selfupdate": 2, "orch": 4}
 
 # Passe quatre minutes à attendre le ménage de l'orchestrateur : joué à côté
 # des autres, il ne les ralentit pas et ne rallonge pas le contrôle.
 ASIDE = "orch"
 # Scénarios qui se servent de la bibliothèque du client desktop.
-NEEDS_SMOKE = {"mixed"}
+NEEDS_SMOKE = {"mixed", "ssh"}
 
 # Aucun automate ici : reste au mainteneur, liste dans docs/maintainer.md.
 MANUAL = {
@@ -121,10 +122,24 @@ def play(ctx: Ctx, names: list[str], guard: LiveGuard) -> None:
         ctx.skip(name, why)
 
 
+def stop_cleanly() -> None:
+    """Un arrêt demandé (Ctrl-C, terminal fermé…) ferme les bacs au lieu de
+    laisser leurs démons ; un second n'interrompt pas ce ménage."""
+    def stop(*_: object) -> None:
+        for s in caught:
+            signal.signal(s, signal.SIG_IGN)
+        sys.exit(2)
+
+    # Un signal déjà ignoré (`nohup`) doit le rester.
+    caught = [s for s in (signal.SIGINT, signal.SIGTERM, signal.SIGHUP)
+              if signal.getsignal(s) != signal.SIG_IGN]
+    for s in caught:
+        signal.signal(s, stop)
+
+
 def main() -> int:
     a = options()
-    # Un arrêt demandé doit fermer les bacs, pas laisser leurs démons.
-    signal.signal(signal.SIGTERM, lambda *_: sys.exit(2))
+    stop_cleanly()
     # Chemin court : un socket unix est limité à 108 caractères.
     work = Path(tempfile.mkdtemp(prefix="ac-rel-"))
     guard = LiveGuard()
