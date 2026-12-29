@@ -63,10 +63,18 @@ pub struct Info {
     /// `fable[1m]` alors que les clés restent nues, et inversement
     /// (#538 revue).
     pub init_model: String,
-    /// Tier long-contexte actif : beta `context-1m*` vue dans
-    /// `betas` de system/init — conditionne le repli de fenêtre tant
-    /// que modelUsage n'a pas parlé (#508).
+    /// Tier long-contexte 1M (beta `context-1m*`) vu dans `betas` de
+    /// system/init — ne sert plus qu'au repli des modèles NON
+    /// reconnus de la table mesurée : la fenêtre est une propriété
+    /// du modèle, pas du tier compte (#579).
     pub has_1m_beta: bool,
+    /// Borne inférieure de la fenêtre de contexte : max `used`
+    /// observé sur le stream principal. L'usage d'un appel API ne
+    /// peut pas dépasser la fenêtre — si la découverte
+    /// (modelUsage/repli) sous-estime, `context_size` clampe au
+    /// plancher plutôt que d'afficher une jauge impossible (#579).
+    /// Remis à zéro avec `usage_size` à chaque changement de modèle.
+    pub context_floor: u64,
     /// Dernière occupation contexte émise (snapshot par appel API ou
     /// post-compaction) — JAMAIS dérivée de result.usage, qui est un
     /// agrégat du tour et multi-compterait le préfixe partagé (#410).
@@ -115,6 +123,56 @@ impl Info {
         }
         &self.model
     }
+
+    /// Décoration `[…]` de la lane principale — MÊMES sources que le
+    /// matching `modelUsage` (#538) : `init_model`, `resolvedModel`
+    /// catalogue fiable, `stream_model`. Le stream peut rapporter la
+    /// forme nue (`claude-opus-4-6`) pendant que la lane est décorée
+    /// (`claude-opus-4-6[1m]`) : la décoration vit dans les formes
+    /// RÉSOLUES. Deux décorations distinctes = lane incertaine →
+    /// None ; lane nue → Some("").
+    fn lane_deco(&self) -> Option<String> {
+        let resolved = self
+            .models
+            .iter()
+            .find(|m| m.value == self.model)
+            .map(|m| m.resolved.clone())
+            .unwrap_or_default();
+        // Même garde que main_model_context_window : un resolvedModel
+        // catalogue n'est fiable que s'il correspond à la forme
+        // résolue réellement rapportée (#538 revue r5).
+        let resolved_trusted =
+            resolved.is_empty() || self.init_model.is_empty() || self.init_model == resolved;
+        let forms = [
+            self.init_model.clone(),
+            if resolved_trusted {
+                resolved
+            } else {
+                String::new()
+            },
+            self.stream_model.clone(),
+        ];
+        let mut deco = String::new();
+        let mut conflict = false;
+        for c in forms.iter().filter(|c| !c.is_empty()) {
+            let d = deco_of(c);
+            if d.is_empty() {
+                continue;
+            }
+            if deco.is_empty() {
+                deco = d.to_string();
+            } else if deco != d {
+                conflict = true;
+            }
+        }
+        (!conflict).then_some(deco)
+    }
+}
+
+/// Décoration `[…]` d'un id de modèle (`claude-opus-5[1m]` → `[1m]`,
+/// id nu → `""`).
+fn deco_of(s: &str) -> &str {
+    s.find('[').map(|p| &s[p..]).unwrap_or("")
 }
 
 /// État partagé session : accessible aux handlers ACP et à l'acteur
@@ -376,14 +434,38 @@ impl Shared {
         let _ = c.wait().await;
     }
 
-    /// Fenêtre de contexte pour la jauge : `usage_size` appris via
-    /// modelUsage (> 0), sinon repli par modèle + tier 1M (#508).
+    /// Fenêtre de contexte pour la jauge : fenêtre découverte
+    /// (`usage_size` modelUsage ou repli modèle+beta, #508/#579),
+    /// plancher `context_floor` en garde-fou — jamais sous l'usage
+    /// observé.
     pub fn context_size(&self) -> u64 {
         let i = self.info.lock().unwrap();
-        if i.usage_size > 0 {
-            return i.usage_size;
+        discovered_context_size(&i).max(i.context_floor)
+    }
+
+    /// Enregistre un snapshot d'usage : `context_used` + plancher de
+    /// fenêtre. `used` est une borne inférieure de la vraie fenêtre —
+    /// quand il dépasse la fenêtre découverte, celle-ci est prouvée
+    /// fausse : on clampe et on log (le canari `used > size` ne peut
+    /// plus se produire, #579).
+    fn record_context_used(&self, used: u64) {
+        if used == 0 {
+            return;
         }
-        fallback_context_window(i.window_model(), i.has_1m_beta)
+        let mut i = self.info.lock().unwrap();
+        i.context_used = used;
+        if used <= i.context_floor {
+            return;
+        }
+        i.context_floor = used;
+        let discovered = discovered_context_size(&i);
+        if used > discovered {
+            tracing::warn!(
+                used,
+                discovered,
+                "context window discovery underestimated — size clamped to observed usage"
+            );
+        }
     }
 
     /// session/update typé.
@@ -416,7 +498,9 @@ impl Shared {
             // jusqu'à la prochaine preuve modelUsage, et stream_model
             // (dernier vu sur le stream) est périmé par définition —
             // le prochain message assistant le repeuplera (#538).
+            // Le plancher de fenêtre aussi : borne du NOUVEAU modèle.
             i.usage_size = 0;
+            i.context_floor = 0;
             i.stream_model.clear();
             // init_model = modèle résolu de l'ANCIENNE sélection :
             // périmé aussi — le prochain system/init le repeuplera.
@@ -808,6 +892,7 @@ pub async fn spawn(
             commands: Vec::new(),
             effort: String::new(),
             usage_size: 0,
+            context_floor: 0,
             stream_model: String::new(),
             init_model: String::new(),
             has_1m_beta: false,
@@ -1107,6 +1192,7 @@ async fn handle_system(shared: &Arc<Shared>, v: &Value) {
                 // init_model vide = premier init → rien à réinitialiser.
                 if !i.init_model.is_empty() && i.init_model != resolved {
                     i.usage_size = 0;
+                    i.context_floor = 0;
                     i.stream_model.clear();
                 }
                 // Forme RÉSOLUE rapportée par claude — même namespace
@@ -1179,9 +1265,10 @@ async fn handle_system(shared: &Arc<Shared>, v: &Value) {
             }
             if post > 0 {
                 // usage_size peut être 0 avant le premier result →
-                // même repli que context_usage.
+                // même repli que context_usage ; le plancher se met à
+                // jour AVANT le calcul de size (#579).
+                shared.record_context_used(post);
                 let size = shared.context_size();
-                shared.info.lock().unwrap().context_used = post;
                 shared.emit_usage(post, size, shared.info.lock().unwrap().cost_total);
             }
         }
@@ -1408,7 +1495,6 @@ async fn handle_assistant(shared: &Arc<Shared>, v: &Value) {
             // used=0 qui ferait chuter la jauge puis remonter au
             // prochain vrai snapshot (#538).
             if used > 0 {
-                shared.info.lock().unwrap().context_used = used;
                 let cost = shared.info.lock().unwrap().cost_total;
                 shared.emit_usage(used, size, cost);
             }
@@ -1555,12 +1641,13 @@ async fn handle_result(shared: &Arc<Shared>, v: &Value) {
     // repli. La map est indexée par modèle (principal + sous-agents +
     // appels secondaires) — itérer et écraser faisait osciller size
     // 200k↔1M dans une même session (#508). Seule une preuve
-    // CONSENSUELLE du modèle principal écrit usage_size : le repli
+    // LANE-COMPATIBLE du modèle principal écrit usage_size : le repli
     // « max de la map » n'a vu que les modèles du tour — un result à
     // sous-agents seuls (haiku 200k) régresserait le 1M appris, et un
     // seed faible installerait la fenêtre d'un sous-agent de façon
-    // persistante (#538). Preuve ambiguë (lanes 200k/1M d'un même
-    // modèle) → on n'écrit rien, le repli dynamique tient lieu.
+    // persistante (#538). Preuves contradictoires → la clé exacte du
+    // candidat prioritaire départage (#579) ; lane incertaine → on
+    // n'écrit rien, le repli dynamique tient lieu.
     if let Some(mu) = v.get("modelUsage").and_then(Value::as_object) {
         if let Some(cw) = main_model_context_window(shared, mu) {
             shared.info.lock().unwrap().usage_size = cw;
@@ -1994,11 +2081,10 @@ struct Usage {
 /// courante ; pour chacune, clé exacte puis `canonicalModel` de
 /// l'entrée (les clés peuvent être des alias ou des ids provider).
 ///
-/// La fonction ne rend une fenêtre que sur PREUVE CONSENSUELLE et
-/// LANE-COMPATIBLE : toutes les correspondances admissibles (clé
-/// exacte + canonicalModel) doivent donner la MÊME contextWindow,
-/// et une entrée n'est admissible que si sa clé porte la même
-/// décoration `[…]` que la lane du modèle principal. La lane est
+/// La fonction ne rend une fenêtre que sur preuve LANE-COMPATIBLE :
+/// les correspondances admissibles (clé exacte + canonicalModel)
+/// doivent porter la même décoration `[…]` que la lane du modèle
+/// principal. La lane est
 /// dérivée des seules formes RÉSOLUES — `system/init.model` (conservé
 /// dans `init_model`, même namespace que les clés), `resolvedModel`
 /// du catalogue, dernier modèle du stream ; le sélecteur `i.model`
@@ -2010,11 +2096,12 @@ struct Usage {
 /// épinglé au même modèle de base (`claude-opus-5` 200k pendant que
 /// le principal tourne `claude-opus-5[1m]` 1M) — ni l'une ni l'autre
 /// ne doivent écrire `usage_size` : on retourne None et le repli
-/// dynamique (modèle + tier beta) tient lieu (#538).
+/// dynamique (modèle + tier beta) tient lieu (#538). Preuves
+/// contradictoires DANS la lane (ex. entrée exact-key 1M + entrée
+/// canonicalModel-only 200k) : la clé exacte du candidat prioritaire
+/// départage — mieux vaut une fenêtre probablement juste (le plancher
+/// used>size borne l'erreur, #579) que de ne rien apprendre.
 fn main_model_context_window(shared: &Shared, mu: &serde_json::Map<String, Value>) -> Option<u64> {
-    fn deco_of(s: &str) -> &str {
-        s.find('[').map(|p| &s[p..]).unwrap_or("")
-    }
     let (candidates, lane) = {
         let i = shared.info.lock().unwrap();
         let resolved = i
@@ -2063,23 +2150,11 @@ fn main_model_context_window(shared: &Shared, mu: &serde_json::Map<String, Value
         if selector_trusted && !i.model.is_empty() {
             cands.push(i.model.clone());
         }
-        // Lane attendue : la décoration […] de la première forme
-        // résolue qui en porte une. Deux décorations distinctes =
-        // lane incertaine → None.
-        let mut deco = String::new();
-        let mut conflict = false;
-        for c in &resolved_forms {
-            let d = deco_of(c);
-            if d.is_empty() {
-                continue;
-            }
-            if deco.is_empty() {
-                deco = d.to_string();
-            } else if deco != d {
-                conflict = true;
-            }
-        }
-        (cands, (!conflict).then_some(deco))
+        // Lane attendue : la décoration […] des formes résolues —
+        // mêmes sources et même règle de conflit que le repli de
+        // fenêtre (Info::lane_deco, #579).
+        let lane = i.lane_deco();
+        (cands, lane)
     };
     let main_deco = lane?;
     let cw_of = |m: &Value| m.get("contextWindow").and_then(Value::as_u64);
@@ -2101,22 +2176,74 @@ fn main_model_context_window(shared: &Shared, mu: &serde_json::Map<String, Value
         }
     }
     if proofs.len() == 1 {
-        proofs.iter().next().copied()
-    } else {
-        None
+        return proofs.iter().next().copied();
     }
+    // Preuves contradictoires (même modèle vu sous des fenêtres
+    // différentes — lane secondaire, entrée canonicalModel-only) :
+    // la clé EXACTE du candidat le plus faisant autorité tranche —
+    // c'est la forme que le CLI indexe lui-même dans modelUsage.
+    // Mieux vaut une fenêtre probablement juste (le plancher
+    // used>size borne l'erreur, #579) que de ne rien apprendre.
+    if !proofs.is_empty() {
+        for cand in &candidates {
+            if deco_of(cand) == main_deco {
+                if let Some(cw) = mu.get(cand.as_str()).and_then(cw_of) {
+                    return Some(cw);
+                }
+            }
+        }
+    }
+    None
+}
+
+/// `CLAUDE_CODE_DISABLE_1M_CONTEXT` actif ? Claude Code traite alors
+/// les modèles 1M (nativement ou lane `[1m]`) comme une fenêtre 200k
+/// — et `modelUsage.contextWindow` le confirme. Le repli doit suivre
+/// la fenêtre EFFECTIVE, pas la nominale du modèle (#579 revue) ;
+/// lue dans l'env de l'adaptateur, héritée par le claude spawné.
+fn long_context_disabled() -> bool {
+    std::env::var("CLAUDE_CODE_DISABLE_1M_CONTEXT")
+        .map(|v| matches!(v.to_ascii_lowercase().as_str(), "1" | "true" | "on" | "yes"))
+        .unwrap_or(false)
 }
 
 /// Fenêtre de contexte de repli quand modelUsage n'a pas encore
-/// parlé (début de session, result sans modelUsage). Volontairement
-/// prudente : le tier long-contexte 1M dépend du COMPTE (beta
-/// `context-1m`, grille tarifaire différente au-delà de 200k) — on
-/// ne l'affiche que si system/init l'a annoncé dans `betas`, jamais
-/// par défaut : un compte sans tier ne doit pas voir 1M (#508).
-/// Haiku n'a pas de tier 1M.
+/// parlé (début de session, result sans modelUsage). Table
+/// RE-MESURÉE sur le CLI 2.1.x via `modelUsage.contextWindow`
+/// (#579) : toute la génération 5.x (opus/sonnet/fable/haiku) et
+/// opus 4.7/4.8 → 1M SANS beta requis — la fenêtre est une propriété
+/// du modèle, pas du tier compte (1M rapporté sur un compte sans
+/// `context-1m`) ; lane 4.6 NUE et antérieures → 200k. La lane
+/// `[1m]` explicite (`claude-opus-4-6[1m]`, documentée) reste 1M :
+/// la décoration est un choix de lane, pas un modèle.
 fn fallback_context_window(model_id: &str, has_1m_beta: bool) -> u64 {
+    if long_context_disabled() {
+        return 200_000;
+    }
+    /// Préfixes d'ids résolus mesurés à 1M (claude 2.1.357,
+    /// 2026-12-29). Fable 5.x non mesurable (crédits) — rangé avec
+    /// la génération 5.x, le plancher used>size couvre l'erreur.
+    const ONE_M: &[&str] = &[
+        "claude-opus-5",
+        "claude-sonnet-5",
+        "claude-fable-5",
+        "claude-haiku-5",
+        "claude-opus-4-7",
+        "claude-opus-4-8",
+    ];
     let id = model_id.to_ascii_lowercase();
-    if id.contains("haiku") {
+    // Lane longue explicite : l'id résolu/stream porte la
+    // décoration `[1m]` — le CLI l'a sélectionnée, la fenêtre est 1M
+    // quelle que soit la génération (opus/sonnet 4.6 inclus).
+    if id.contains("[1m]") {
+        return 1_000_000;
+    }
+    if ONE_M.iter().any(|p| id.starts_with(p)) {
+        return 1_000_000;
+    }
+    // Génération 4.x mesurée à 200k — opus 4.7/4.8 (1M) sont captés
+    // par la table ci-dessus avant ce test.
+    if id.starts_with("claude-") && (id.contains("-4-") || id.ends_with("-4")) {
         return 200_000;
     }
     if has_1m_beta && (id.contains("sonnet") || id.contains("opus")) {
@@ -2126,10 +2253,37 @@ fn fallback_context_window(model_id: &str, has_1m_beta: bool) -> u64 {
 }
 
 /// Contexte occupé ≈ input + caches (les tokens du tour courant) ;
-/// size = fenêtre du modèle principal (modelUsage, sinon repli).
+/// size = fenêtre du modèle principal (modelUsage, sinon repli),
+/// plancher `context_floor` inclus (#579).
 fn context_usage(shared: &Shared, u: &Usage) -> (u64, u64) {
     let used = u.input + u.cache_read + u.cache_create;
+    shared.record_context_used(used);
     (used, shared.context_size())
+}
+
+/// Fenêtre « découverte » : `usage_size` appris via modelUsage (> 0),
+/// sinon repli par modèle + tier (#508) — SANS le plancher
+/// `context_floor`, qui n'entre que dans `context_size()`.
+fn discovered_context_size(i: &Info) -> u64 {
+    if i.usage_size > 0 {
+        return i.usage_size;
+    }
+    // La décoration `[…]` de la lane vit dans les formes RÉSOLUES
+    // (init_model / resolvedModel catalogue), pas forcément dans le
+    // stream : `message.model` peut être nu (`claude-opus-4-6`) pendant
+    // que la lane est `claude-opus-4-6[1m]` (#579 revue). On la
+    // compose sur la base window_model — sauf si celle-ci porte déjà
+    // sa propre décoration.
+    let base = i.window_model();
+    let composed;
+    let id = match i.lane_deco() {
+        Some(d) if !d.is_empty() && !base.contains('[') => {
+            composed = format!("{base}{d}");
+            composed.as_str()
+        }
+        _ => base,
+    };
+    fallback_context_window(id, i.has_1m_beta)
 }
 
 /// `mcp_status` → readiness MCP ? Liste absente ou forme inattendue →
