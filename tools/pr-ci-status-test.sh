@@ -141,6 +141,12 @@ t "un check requis rouge → FAIL exit 0" '[ $rc = 0 ] && grep -q "^FAIL" "$TMP/
 "$TOOL" 42 >"$TMP/out" 2>&1; rc=$?
 t "check advisory rouge → FAIL exit 0" '[ $rc = 0 ] && grep -q "advisory" "$TMP/out"'
 
+# Advisory cancelled : le gate (block-merge.py) le classe dans la
+# famille rouge — le waiter doit dire FAIL, pas DONE.
+{ green_runs | sed 's/completed|skipped|audit/completed|cancelled|audit/'; } | runjson
+"$TOOL" 42 >"$TMP/out" 2>&1; rc=$?
+t "check advisory cancelled → FAIL exit 0" '[ $rc = 0 ] && grep -q "advisory" "$TMP/out"'
+
 echo "== scénarios pending (exit 1 = le waiter continue) =="
 
 pending_runs | runjson

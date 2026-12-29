@@ -46,10 +46,13 @@ merge on a real review. PR already merged?
 `block-merge.py` additionally refuses the merge while the PR head has
 any failing or pending check (advisory `js`/`audit`/`python` included
 — they are not required-status-checks but a red head is still a red
-pipeline) or while the `next_release` tip itself is red (an exogenous
+pipeline) or while the `next_release` tip itself is red — an explicit
+failure there counts even while other checks are still pending
+(fail-first; pending alone on the base does not block). An exogenous
 red — advisory DB update, registry 429 — can appear retroactively, no
-push needed). Break-glass: a `ci-override` label on the PR bypasses
-the CI gate (not the approval gate) — the documented paths are the
+push needed. Break-glass: a `ci-override` label on the PR bypasses
+the whole CI gate — head checks AND base tip (not the approval gate)
+— the documented paths are the
 fix-forward PR repairing the red and deliberate merges over an
 unfixable external outage. Unreadable CI data fails open. Agents
 should treat `tools/pr-ci-status`'s verdict as the wait condition:

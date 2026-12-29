@@ -11,8 +11,8 @@ use super::{
     ListQuery,
 };
 use crate::{
-    ci_state_from_vals, gh_api, gh_ci_state, gh_ok, gh_review_state, gh_run, gh_state,
-    github_repo_ok, host_base, http_get, http_send, urlenc, GhCall, Http,
+    ci_state_branch, ci_state_from_vals, gh_api, gh_ci_state, gh_ok, gh_review_state, gh_run,
+    gh_state, github_repo_ok, host_base, http_get, http_send, urlenc, GhCall, Http,
 };
 use serde_json::{json, Value};
 use std::path::Path;
@@ -338,7 +338,8 @@ impl ForgeClient for GhCliClient {
         if !answered {
             return None;
         }
-        Some(ci_state_from_vals(&vals)).filter(|s| !s.is_empty())
+        // Fail-first : échec explicite > pending (cf. ci_state_branch).
+        Some(ci_state_branch(&vals)).filter(|s| !s.is_empty())
     }
 }
 
@@ -403,6 +404,13 @@ impl GhRestClient {
 
     /// Check runs + status contexts du head → pending|success|failure.
     fn rollup(&self, sha: &str) -> String {
+        ci_state_from_vals(&self.rollup_vals(sha))
+    }
+
+    /// Valeurs brutes des checks du commit (conclusion/state) —
+    /// `rollup` les classe pending-first (sémantique change/PR) ;
+    /// `branch_ci` les re-classe fail-first (tête de branche).
+    fn rollup_vals(&self, sha: &str) -> Vec<String> {
         let mut vals: Vec<String> = Vec::new();
         if let Http::Ok(v) = self.get(&format!(
             "/repos/{}/commits/{sha}/check-runs?per_page=100",
@@ -418,7 +426,7 @@ impl GhRestClient {
                 vals.push(s["state"].as_str().unwrap_or("").to_uppercase());
             }
         }
-        ci_state_from_vals(&vals)
+        vals
     }
 
     /// Mutation draft/undraft GraphQL — `mutation` =
@@ -560,7 +568,9 @@ impl ForgeClient for GhRestClient {
         if sha.is_empty() {
             return None;
         }
-        Some(self.rollup(&sha)).filter(|s| !s.is_empty())
+        // Fail-first : un check rouge explicite sur la tête prime sur
+        // pending — le watcher doit voir le rouge dès qu'il existe.
+        Some(ci_state_branch(&self.rollup_vals(&sha))).filter(|s| !s.is_empty())
     }
 
     /// Le listing `?state=` porte déjà `author_association` (mappé

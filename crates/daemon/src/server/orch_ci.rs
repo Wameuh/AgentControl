@@ -161,12 +161,23 @@ impl Daemon {
         branch: &str,
         ws: &Path,
     ) {
+        // Checkout cible AVANT la description : `{WS}` doit pointer le
+        // dépôt routé (repo_workspaces), pas le workspace par défaut —
+        // la mission du worker s'y réfère explicitement.
+        let target_ws = if label.is_empty() {
+            ws.to_path_buf()
+        } else {
+            cfg.repo_workspaces
+                .get(label)
+                .map(|c| ws_path(c))
+                .unwrap_or_else(|| ws.to_path_buf())
+        };
         let short = repo.rsplit('/').next().unwrap_or(repo);
         let title = format!("{CI_ITEM_MARK} `{branch}` — {short}");
         let desc = CI_ITEM_DESC
             .replace("{BRANCH}", branch)
             .replace("{REPO}", repo)
-            .replace("{WS}", &ws.display().to_string());
+            .replace("{WS}", &target_ws.display().to_string());
         let mut argv: Vec<&str> = vec![bin, "--add", &title, "--desc", &desc];
         let repo_arg;
         if !label.is_empty() {
@@ -180,14 +191,6 @@ impl Daemon {
             argv.push("--no-plan");
         }
         argv.push("--json");
-        let target_ws = if label.is_empty() {
-            ws.to_path_buf()
-        } else {
-            cfg.repo_workspaces
-                .get(label)
-                .map(|c| ws_path(c))
-                .unwrap_or_else(|| ws.to_path_buf())
-        };
         let Ok((rc, out, err)) = run_out(&argv, &target_ws).await else {
             return;
         };

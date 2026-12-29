@@ -63,7 +63,8 @@
   enforces this mechanically for agent sessions (fail-open when CI
   data is unreadable). Two deliberate exceptions, both via the
   **`ci-override` label** on the PR (break-glass, auditable on the
-  PR itself):
+  PR itself — it bypasses the WHOLE CI gate, head checks included;
+  the approval requirement still applies):
   - **fix-forward** — the PR repairing the red labels itself
     `ci-override`: its own head checks must still be green, and its
     merge is what turns the base green again;

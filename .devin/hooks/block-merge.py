@@ -343,9 +343,12 @@ def approved_base_merge(n, nwo, base):
     return pr if ok else None
 
 
-def ci_state(items):
+def ci_state(items, fail_first=False):
     """pending|success|failure|'' over statusCheckRollup-style items
-    ({conclusion} or {state}) — mirrors forgesync gh_ci_state."""
+    ({conclusion} or {state}) — mirrors forgesync gh_ci_state.
+    fail_first=True (sonde de base) : un échec explicite prime sur
+    pending — « failure + pending » reste rouge ; pending SEUL ne
+    bloque toujours pas."""
     pending = failed = ok = False
     for it in items or []:
         val = (it.get("conclusion") or it.get("state") or "").upper()
@@ -357,6 +360,8 @@ def ci_state(items):
             failed = True
         else:
             pending = True
+    if failed and fail_first:
+        return "failure"
     if pending:
         return "pending"
     if failed:
@@ -388,7 +393,10 @@ def base_ci_state(nwo, base):
     st = _gh_json([f"repos/{nwo}/commits/{sha}/status"])
     for s in (st or {}).get("statuses") or []:
         vals.append({"state": s.get("state") or ""})
-    return ci_state(vals)
+    # fail_first : un check rouge explicite (ex. audit tombé pendant
+    # que les builds tournent) doit déjà compter — pending seul ne
+    # bloque pas, mais failure + pending = rouge.
+    return ci_state(vals, fail_first=True)
 
 
 def ci_gate_ok(pr, nwo, base):

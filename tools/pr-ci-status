@@ -70,7 +70,7 @@ res=$(gh api --paginate \
   --jq '
     [.check_runs[]
       | select(.name | test("^(daemon-linux|client|rust)( |-|$)"))
-      | select(.conclusion != "skipped" and .conclusion != "cancelled")]
+      | select(.conclusion != "skipped")]
     | (map(.status + " " + (.conclusion // "-") + " " + .name) | .[]),
       (if length >= 7
          then (if all(.status == "completed")
@@ -83,13 +83,15 @@ res=$(gh api --paginate \
 # hors filtre requis) : le gate de merge (block-merge.py) refuse tant
 # qu'un check du head est rouge OU pending — un « DONE requis verts »
 # ne doit pas notifier « merge » sur une tête encore sale. Un run
-# cancelled/skipped ne compte pas ; aucun run advisory = sans objet.
+# skipped ne compte pas ; cancelled compte COMME LE GATE (famille
+# rouge) — l'attente doit finir exactement quand le gate laisse
+# passer ; aucun run advisory = sans objet.
 adv=$(gh api --paginate \
   "repos/{owner}/{repo}/commits/$sha/check-runs?per_page=100" \
   --jq '
     [.check_runs[]
       | select(.name | test("^(daemon-linux|client|rust)( |-|$)") | not)
-      | select(.conclusion != "skipped" and .conclusion != "cancelled")]
+      | select(.conclusion != "skipped")]
     | (map(.status + " " + (.conclusion // "-") + " " + .name) | .[]),
       (if length == 0 then "AVERDICT NONE"
        elif any(.status != "completed") then "AVERDICT PENDING"

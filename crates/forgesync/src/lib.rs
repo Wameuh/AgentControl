@@ -441,6 +441,37 @@ pub(crate) fn ci_state_from_vals(vals: &[String]) -> String {
     gh_ci_state(&json!({"statusCheckRollup": items}))
 }
 
+/// CI de la TÊTE d'une branche → pending | success | failure | "" —
+/// même classification que `gh_ci_state` mais « fail-first » : un
+/// échec explicite prime sur pending. La sonde `branch_ci` (watcher
+/// `ci_watch`) doit remonter le rouge dès le premier check tombé —
+/// sur une branche d'intégration, un job lent en cours ne doit pas
+/// masquer un advisory déjà rouge (pending seul reste non bloquant :
+/// renvoie "pending" seulement s'il n'y a aucun échec).
+pub(crate) fn ci_state_branch(vals: &[String]) -> String {
+    let mut pending = false;
+    let mut failed = false;
+    let mut ok = false;
+    for c in vals {
+        match c.to_uppercase().as_str() {
+            "SUCCESS" => ok = true,
+            "NEUTRAL" | "SKIPPED" => {}
+            "FAILURE" | "CANCELLED" | "TIMED_OUT" | "ACTION_REQUIRED" | "STARTUP_FAILURE"
+            | "STALE" | "ERROR" => failed = true,
+            _ => pending = true,
+        }
+    }
+    if failed {
+        "failure".into()
+    } else if pending {
+        "pending".into()
+    } else if ok {
+        "success".into()
+    } else {
+        String::new()
+    }
+}
+
 /// Review GitLab : reviewers assignés sur la MR → "requested" (la
 /// réponse MR standard n'a pas d'équivalent `reviewDecision`).
 pub(crate) fn glab_review_state(v: &Value) -> String {
