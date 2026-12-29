@@ -1820,15 +1820,19 @@ async fn usage_size_fallback_honors_explicit_1m_lane() {
     };
     // Re-init vers une autre lane 4.6 à chaque tour (opus puis
     // sonnet) : isole le repli, modelUsage vide → pré-modelUsage.
+    // COMBINAISON RÉALISTE : system/init porte la forme résolue
+    // DÉCORÉE (`claude-*-4-6[1m]`) mais message.model rapporte la
+    // forme NUE — la décoration vit dans les formes résolues, pas
+    // dans le stream (#579 revue).
     let turns = json!([
         [
             init_evt("claude-opus-4-6[1m]"),
-            asst("claude-opus-4-6[1m]", 100),
+            asst("claude-opus-4-6", 100),
             result.clone()
         ],
         [
             init_evt("claude-sonnet-4-6[1m]"),
-            asst("claude-sonnet-4-6[1m]", 100),
+            asst("claude-sonnet-4-6", 100),
             result.clone()
         ]
     ]);

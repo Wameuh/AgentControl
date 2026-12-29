@@ -123,6 +123,56 @@ impl Info {
         }
         &self.model
     }
+
+    /// Décoration `[…]` de la lane principale — MÊMES sources que le
+    /// matching `modelUsage` (#538) : `init_model`, `resolvedModel`
+    /// catalogue fiable, `stream_model`. Le stream peut rapporter la
+    /// forme nue (`claude-opus-4-6`) pendant que la lane est décorée
+    /// (`claude-opus-4-6[1m]`) : la décoration vit dans les formes
+    /// RÉSOLUES. Deux décorations distinctes = lane incertaine →
+    /// None ; lane nue → Some("").
+    fn lane_deco(&self) -> Option<String> {
+        let resolved = self
+            .models
+            .iter()
+            .find(|m| m.value == self.model)
+            .map(|m| m.resolved.clone())
+            .unwrap_or_default();
+        // Même garde que main_model_context_window : un resolvedModel
+        // catalogue n'est fiable que s'il correspond à la forme
+        // résolue réellement rapportée (#538 revue r5).
+        let resolved_trusted =
+            resolved.is_empty() || self.init_model.is_empty() || self.init_model == resolved;
+        let forms = [
+            self.init_model.clone(),
+            if resolved_trusted {
+                resolved
+            } else {
+                String::new()
+            },
+            self.stream_model.clone(),
+        ];
+        let mut deco = String::new();
+        let mut conflict = false;
+        for c in forms.iter().filter(|c| !c.is_empty()) {
+            let d = deco_of(c);
+            if d.is_empty() {
+                continue;
+            }
+            if deco.is_empty() {
+                deco = d.to_string();
+            } else if deco != d {
+                conflict = true;
+            }
+        }
+        (!conflict).then_some(deco)
+    }
+}
+
+/// Décoration `[…]` d'un id de modèle (`claude-opus-5[1m]` → `[1m]`,
+/// id nu → `""`).
+fn deco_of(s: &str) -> &str {
+    s.find('[').map(|p| &s[p..]).unwrap_or("")
 }
 
 /// État partagé session : accessible aux handlers ACP et à l'acteur
@@ -2052,9 +2102,6 @@ struct Usage {
 /// départage — mieux vaut une fenêtre probablement juste (le plancher
 /// used>size borne l'erreur, #579) que de ne rien apprendre.
 fn main_model_context_window(shared: &Shared, mu: &serde_json::Map<String, Value>) -> Option<u64> {
-    fn deco_of(s: &str) -> &str {
-        s.find('[').map(|p| &s[p..]).unwrap_or("")
-    }
     let (candidates, lane) = {
         let i = shared.info.lock().unwrap();
         let resolved = i
@@ -2103,23 +2150,11 @@ fn main_model_context_window(shared: &Shared, mu: &serde_json::Map<String, Value
         if selector_trusted && !i.model.is_empty() {
             cands.push(i.model.clone());
         }
-        // Lane attendue : la décoration […] de la première forme
-        // résolue qui en porte une. Deux décorations distinctes =
-        // lane incertaine → None.
-        let mut deco = String::new();
-        let mut conflict = false;
-        for c in &resolved_forms {
-            let d = deco_of(c);
-            if d.is_empty() {
-                continue;
-            }
-            if deco.is_empty() {
-                deco = d.to_string();
-            } else if deco != d {
-                conflict = true;
-            }
-        }
-        (cands, (!conflict).then_some(deco))
+        // Lane attendue : la décoration […] des formes résolues —
+        // mêmes sources et même règle de conflit que le repli de
+        // fenêtre (Info::lane_deco, #579).
+        let lane = i.lane_deco();
+        (cands, lane)
     };
     let main_deco = lane?;
     let cw_of = |m: &Value| m.get("contextWindow").and_then(Value::as_u64);
@@ -2217,10 +2252,24 @@ fn context_usage(shared: &Shared, u: &Usage) -> (u64, u64) {
 /// `context_floor`, qui n'entre que dans `context_size()`.
 fn discovered_context_size(i: &Info) -> u64 {
     if i.usage_size > 0 {
-        i.usage_size
-    } else {
-        fallback_context_window(i.window_model(), i.has_1m_beta)
+        return i.usage_size;
     }
+    // La décoration `[…]` de la lane vit dans les formes RÉSOLUES
+    // (init_model / resolvedModel catalogue), pas forcément dans le
+    // stream : `message.model` peut être nu (`claude-opus-4-6`) pendant
+    // que la lane est `claude-opus-4-6[1m]` (#579 revue). On la
+    // compose sur la base window_model — sauf si celle-ci porte déjà
+    // sa propre décoration.
+    let base = i.window_model();
+    let composed;
+    let id = match i.lane_deco() {
+        Some(d) if !d.is_empty() && !base.contains('[') => {
+            composed = format!("{base}{d}");
+            composed.as_str()
+        }
+        _ => base,
+    };
+    fallback_context_window(id, i.has_1m_beta)
 }
 
 /// `mcp_status` → readiness MCP ? Liste absente ou forme inattendue →
