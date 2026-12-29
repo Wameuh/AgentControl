@@ -9,7 +9,7 @@ import {
   symlinkSync, utimesSync, writeFileSync,
 } from "node:fs";
 import { homedir } from "node:os";
-import { dirname, join } from "node:path";
+import { dirname, join, relative } from "node:path";
 import { CLIENT, HERE } from "../gallery/contexts.mjs";
 import { cellFile, cellKey, findChrome, startCapture } from "../gallery/capture.mjs";
 
@@ -31,6 +31,16 @@ export function resolveRange(ref) {
     intent: git("log", "--format=- %B", "--max-count=12", `${base}..HEAD`)
       .replace(/^(Co-Authored-By|Generated with|Signed-off-by).*$/gim, "").replace(/\n{2,}/g, "\n").trim().slice(0, 4000),
   };
+}
+
+/** Premier fichier source plus récent que le build, ou null. Un dist/ périmé
+ *  ferait conclure « rien n'a changé ». */
+export function staleBuild(client) {
+  const built = statSync(join(client, "dist/index.html")).mtimeMs;
+  const files = ["index.html", ...["src", "public"].flatMap((d) =>
+    readdirSync(join(client, d), { recursive: true, withFileTypes: true }).filter((e) => e.isFile())
+      .map((e) => relative(client, join(e.parentPath, e.name))))];
+  return files.find((f) => statSync(join(client, f)).mtimeMs > built) ?? null;
 }
 
 /** Identifiants d'écrans déclarés dans le source d'une table SCREENS. */

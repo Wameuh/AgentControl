@@ -59,7 +59,9 @@ decides, not the tool.
 A finding is **introduced** if it was absent from the "before" image, or
 clearly less serious there, *and* its box touches changed pixels. The exact
 checks follow the same rule on measures: a contrast going from 3.2:1 to
-2.5:1 is introduced. Pre-existing defects are listed but never fail the run.
+2.5:1 is introduced, while renaming a class or wrapping an element does not
+turn its old defects into new ones. Pre-existing defects are listed but
+never fail the run.
 
 A screen the base harness did not know is **new**: it is reviewed in full
 and everything on it counts as introduced. A known screen whose reference
@@ -72,7 +74,7 @@ scrolls is capped at `mineur`.
 
 ## How far to trust it
 
-Measured on 2026-12-27:
+Measured on 2026-12-27, exact checks replayed on 2026-12-29:
 
 - **Same build captured twice**, minutes apart: 0 of 75 screens changed.
 - **Past visual-fix PRs replayed backwards** (#552, #554, #555, #558, #559,

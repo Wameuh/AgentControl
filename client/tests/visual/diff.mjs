@@ -92,12 +92,13 @@ function regionsOf(tiles, width, height) {
  *  jugé qu'une fois. Glouton, du plus modifié au moins modifié ; un écran
  *  n'est écarté que si TOUTES ses tuiles sont déjà couvertes.
  *  @param {{key:string, diff:{tiles:{sig:string}[]}}[]} changed
- *  @returns {{picked: Set<string>, coveredBy: Map<string,string>}} */
+ *  @returns {{picked: Set<string>, coveredBy: Map<string,string[]>}} coveredBy :
+ *  les écrans qui montrent, ensemble, tout le changement de celui-ci */
 export function pickCells(changed) {
   const owner = new Map(), picked = new Set(), coveredBy = new Map();
   for (const c of [...changed].sort((p, q) => q.diff.tiles.length - p.diff.tiles.length)) {
     const fresh = c.diff.tiles.filter((t) => !owner.has(t.sig));
-    if (!fresh.length) { coveredBy.set(c.key, owner.get(c.diff.tiles[0].sig)); continue; }
+    if (!fresh.length) { coveredBy.set(c.key, [...new Set(c.diff.tiles.map((t) => owner.get(t.sig)))]); continue; }
     picked.add(c.key);
     for (const t of fresh) owner.set(t.sig, c.key);
   }

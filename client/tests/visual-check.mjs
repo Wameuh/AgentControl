@@ -33,7 +33,7 @@ import { existsSync, mkdirSync, rmSync, writeFileSync } from "node:fs";
 import { dirname, join, resolve } from "node:path";
 import { AGENT_LABELS, CLIENT, VIEW } from "./gallery/contexts.mjs";
 import { cellFile, listCells } from "./gallery/capture.mjs";
-import { CACHE, baseDist, captureTo, prune, resolveRange, screensAt, shotsDir } from "./visual/baseline.mjs";
+import { CACHE, baseDist, captureTo, prune, resolveRange, screensAt, shotsDir, staleBuild } from "./visual/baseline.mjs";
 import { cropPng } from "./visual/diff.mjs";
 import { EXIT, verdict } from "./visual/findings.mjs";
 import { analyse } from "./visual/pipeline.mjs";
@@ -54,6 +54,10 @@ function parseArgs(argv) {
     else if (k in VALUES && argv[i + 1] !== undefined) o[k] = argv[++i];
     else throw new Error(`option inconnue ou sans valeur : ${argv[i]}`);
   }
+  for (const [k, min] of [["jobs", 1], ["max-calls", 0]]) {
+    if (!/^\d+$/.test(o[k]) || +o[k] < min) throw new Error(`--${k} : entier ≥ ${min} attendu, reçu « ${o[k]} »`);
+    o[k] = +o[k];
+  }
   for (const k of ["only", "scenarios", "views", "themes", "agents"])
     o[k] = o[k].split(",").map((s) => s.trim()).filter(Boolean);
   for (const [k, ok] of [["views", Object.keys(VIEW)], ["themes", ["dark", "light"]], ["agents", Object.keys(AGENT_LABELS)], ["scenarios", ["real", "demo", "old"]]])
@@ -69,6 +73,8 @@ async function main() {
   const o = parseArgs(process.argv.slice(2));
   const out = resolve(CLIENT, o.out);
   if (!existsSync(join(CLIENT, "dist/index.html"))) throw new Error("dist/ absent — lancer `npm run visual-check` ou `npm run build`");
+  const stale = staleBuild(CLIENT);
+  if (stale) throw new Error(`dist/ plus ancien que ${stale} — lancer \`npm run visual-check\`, qui reconstruit`);
   const cells = listCells({ ...o, key: !o.full });
   if (!cells.length) throw new Error("aucun écran ne correspond aux filtres");
   const compare = !o.audit;
@@ -86,24 +92,24 @@ async function main() {
     if (o["no-cache"]) rmSync(baseDir, { recursive: true, force: true });
     const dist = baseDist(range.base, log);
     log(`base ${range.base.slice(0, 8)} : ${screens(cells.length)}`);
-    baseFailed = await captureTo(baseDir, cells, { dist, lang: o.lang, jobs: +o.jobs, reuse: true, log });
+    baseFailed = await captureTo(baseDir, cells, { dist, lang: o.lang, jobs: o.jobs, reuse: true, log });
   }
   log(`HEAD ${range.head.slice(0, 8)}${range.dirty ? " + modifications locales" : ""} : ${screens(cells.length)}`);
   const afterDir = join(out, "after");
-  const headFailed = await captureTo(afterDir, cells, { lang: o.lang, jobs: +o.jobs, log });
+  const headFailed = await captureTo(afterDir, cells, { lang: o.lang, jobs: o.jobs, log });
 
   // 2. Diff, contrôles DOM, juge.
   const intent = [o.intent ? `- ${o.intent}` : range.intent, range.dirty && "- (modifications locales non commitées)"]
     .filter(Boolean).join("\n");
-  const { touched, groups, coveredBy, judged, added, ...found } = await analyse({
-    cells, beforeDir: baseDir, afterDir, baseFailed, known: compare ? screensAt(range.base) : null,
+  const { captured, touched, groups, coveredBy, judged, added, gaps, ...found } = await analyse({
+    cells, beforeDir: baseDir, afterDir, baseFailed, afterFailed: headFailed,
+    known: compare ? screensAt(range.base) : null,
     judging: o.judge === "none" ? null : {
-      model: o.model, intent, maxCalls: +o["max-calls"],
+      model: o.model, intent, maxCalls: o["max-calls"],
       cacheDir: o["no-cache"] ? null : join(CACHE, "verdicts"),
       onDone: (g, how) => log(`  juge ${g.key} : ${how}`),
     },
   });
-  const gaps = [...[...headFailed].map(([capture, reason]) => ({ capture, reason: `capture : ${reason}` })), ...found.gaps];
   prune(join(CACHE, "verdicts"), 400);
 
   // 3. Recadrages et rapport.
@@ -129,7 +135,7 @@ async function main() {
   const result = {
     schema: 1, generated_at: new Date().toISOString(), verdict: verdict(findings, gaps),
     base: range.base, head: range.head, dirty: range.dirty,
-    stats: { captured: cells.length - headFailed.size, changed: touched.filter((t) => t.changed).length, added: added.length,
+    stats: { captured, changed: touched.filter((t) => t.changed).length, added: added.length,
       judged: judged?.verdicts.size ?? 0, covered: judged ? coveredBy.size : 0 },
     judge: o.judge === "none" ? null : { model: judged?.model ?? o.model, calls: judged?.calls ?? 0,
       cached: judged?.cached ?? 0, cost_usd: Math.round((judged?.cost ?? 0) * 1e4) / 1e4 },

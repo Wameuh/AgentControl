@@ -3,9 +3,11 @@
 // verdict, et protocole du juge contre une fausse commande `claude`.
 //   node tests/visual-check-test.mjs
 import assert from "node:assert/strict";
-import { chmodSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { spawnSync } from "node:child_process";
+import { chmodSync, mkdirSync, mkdtempSync, readFileSync, rmSync, utimesSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
+import { fileURLToPath } from "node:url";
 import { PNG } from "pngjs";
 import { cropPng, diffShots, pickCells, readPng } from "./visual/diff.mjs";
 import { compareDom, contrast, contrastFaults, domFindings, parseColor } from "./visual/dom-checks.mjs";
@@ -14,7 +16,7 @@ import { judge } from "./visual/judge.mjs";
 import { analyse } from "./visual/pipeline.mjs";
 import { cellFile } from "./gallery/capture.mjs";
 import { SCREENS } from "./gallery/screens.mjs";
-import { screenIds, screensAt } from "./visual/baseline.mjs";
+import { screenIds, screensAt, staleBuild } from "./visual/baseline.mjs";
 import { html, markdown } from "./visual/report.mjs";
 
 let n = 0;
@@ -68,7 +70,7 @@ await test("sélection : un changement identique sur deux écrans n'est jugé qu
   const other = diffShots(before, image(320, 160, GREY, [bar]), "narrow");
   const { picked, coveredBy } = pickCells([{ key: "bare", diff: bare }, { key: "both", diff: both }, { key: "other", diff: other }]);
   assert.deepEqual([...picked].sort(), ["both", "other"]); // autre vue = autre rendu
-  assert.equal(coveredBy.get("bare"), "both");
+  assert.deepEqual(coveredBy.get("bare"), ["both"]);
 });
 await test("recadrage borné à l'image", () => {
   const c = readPng(cropPng(image(100, 100, GREY), { x: 90, y: 90, w: 30, h: 30 }, 5));
@@ -109,6 +111,15 @@ await test("DOM : aggravation d'un défaut préexistant → introduit", () => {
   assert.deepEqual(origins(shotOf(170), shotOf(215)), [["majeur", "introduit"]]);     // déjà majeur, bien pire
   assert.deepEqual(origins(shotOf(149), shotOf(150)), [["majeur", "preexistant"]]);   // 3,00 → 2,96 : bruit, même s'il passe le seuil
   assert.deepEqual(origins(shotOf(170), shotOf(140)), [["mineur", "preexistant"]]);   // amélioré, encore sous le seuil
+});
+await test("DOM : balisage remanié, même texte au même contraste → préexistant", () => {
+  const moved = (s) => ({ ...s, dom: s.dom.map((e) => ({ ...e, sel: ".wrap > .age" })) });
+  assert.deepEqual(origins(shotOf(149), moved(shotOf(150))), [["majeur", "preexistant"]]);
+  assert.deepEqual(origins(shotOf(140), moved(shotOf(170))), [["majeur", "introduit"]]); // remanié ET bien pire
+  // L'élément resté en place garde son vis-à-vis : c'est l'autre qui est nouveau.
+  const both = { ...shotOf(140), dom: [...shotOf(140).dom, ...moved(shotOf(140)).dom] };
+  const r = compareDom(domFindings(shotOf(140), 1), domFindings(both, 1));
+  assert.deepEqual(r.map((f) => [f.selector, f.origin]).sort(), [[".age", "preexistant"], [".wrap > .age", "introduit"]]);
 });
 await test("DOM : un défaut qui gagne des éléments n'est pas « préexistant »", () => {
   assert.deepEqual(origins(shotOf(140, [], 1), shotOf(140, [], 2)).map(([, o]) => o).sort(), ["introduit", "preexistant"]);
@@ -227,6 +238,19 @@ await test("écran inconnu de la base → nouveau, jugé en entier, sans trou", 
 await test("liste des écrans de la base illisible → prudence, trou", async () => {
   assert.equal((await run({ beforeDir: store("vide", []), known: null })).gaps.length, 1);
 });
+await test("image à contrôler absente → trou, même sans échec signalé", async () => {
+  const r = await run({ afterDir: store("rien", []), beforeDir: store("pareil", [pale]), known: new Set(["permission"]) });
+  assert.equal(EXIT[verdict(r.findings, r.gaps)], 2);
+  assert.equal(r.captured, 0);
+});
+await test("écran couvert par un autre qui n'a pas pu être jugé → trou lui aussi", async () => {
+  const cells = ["dark", "light"].map((theme) => ({ ...CELL, theme })); // deux captures, même changement
+  const put = (name, shot) => { for (const c of cells) { const f = join(dir, name, cellFile(c, "png")); mkdirSync(dirname(f), { recursive: true });
+    writeFileSync(f, shot); writeFileSync(f.replace(/png$/, "json"), JSON.stringify({ rec: { lint: [] }, dom: [] })); } return join(dir, name); };
+  const r = await analyse({ cells, known: new Set(["permission"]), judging: { maxCalls: 0 },
+    beforeDir: put("av", image(200, 100, GREY)), afterDir: put("ap", image(200, 100, GREY, [[0, 0, 60, 60, RED]])) });
+  assert.deepEqual(r.gaps.map((g) => g.capture).sort(), cells.map((c) => `real/claude/desktop-${c.theme}/permission`).sort());
+});
 await test("mêmes pixels des deux côtés → rien à dire", async () => {
   const r = await run({ beforeDir: store("pareil", [pale]), known: new Set(["permission"]) });
   assert.deepEqual([r.gaps, r.findings, r.touched], [[], [], []]);
@@ -316,6 +340,26 @@ await test("rapport : md et html, texte de page échappé", () => {
   assert.match(audit, /# Audit visuel : 1 constat[\s\S]*## Bloquants et majeurs/); assert.ok(!audit.includes("Changements vus"));
   const h = html({ ...r, before: [], views: { [f.capture]: { w: 1440, h: 900 } } });
   assert.ok(!h.includes("<b>T</b>") && h.includes("&lt;b&gt;T&lt;/b&gt;"));
+});
+
+// ---------- ligne de commande ----------
+const cli = (...a) => spawnSync("node", [fileURLToPath(new URL("./visual-check.mjs", import.meta.url)), ...a], { encoding: "utf8" });
+await test("option invalide : refusée avant toute capture, sortie 3", () => {
+  for (const a of [["--jobs", "abc"], ["--jobs", "0"], ["--max-calls", "-1"], ["--themes", "sepia"], ["--ouate"], ["--base"]]) {
+    const r = cli(...a);
+    assert.equal(r.status, 3, a.join(" "));
+    assert.match(r.stderr, new RegExp(a[0]));
+  }
+});
+await test("build plus vieux que les sources : repéré", () => {
+  const at = (f, s) => { const p = join(tmp, f); mkdirSync(dirname(p), { recursive: true }); writeFileSync(p, ""); utimesSync(p, s, s); };
+  const tmp = mkdtempSync(join(tmpdir(), "vc-dist-"));
+  try {
+    at("index.html", 100); at("src/a.ts", 100); at("src/x/b.css", 100); at("public/f.svg", 100); at("dist/index.html", 200);
+    assert.equal(staleBuild(tmp), null);
+    at("src/x/b.css", 300);
+    assert.equal(staleBuild(tmp), join("src", "x", "b.css"));
+  } finally { rmSync(tmp, { recursive: true, force: true }); }
 });
 
 console.log(`${n} tests ✓`);

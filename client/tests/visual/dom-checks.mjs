@@ -65,15 +65,16 @@ const KIND = {
 
 /** Constats exacts d'une capture, au format commun des findings (hors
  *  identité, posée par findings.mjs). Pour la comparaison base/HEAD :
- *  `key` identifie le constat, `level` le mesure (plus haut = pire),
- *  `slack` est l'écart de mesure sans signification, `measure` se lit. */
+ *  `kind`, le sélecteur et le texte identifient le constat, `level` le
+ *  mesure (plus haut = pire), `slack` est l'écart de mesure sans
+ *  signification, `measure` se lit. */
 export function domFindings({ rec, dom, shot }, dpr) {
   const out = [];
   for (const l of rec.lint ?? []) {
     const el = dom.find((e) => e.sel.endsWith(l.sel) || (l.text && e.text.startsWith(l.text)));
     const [need, has] = l.detail.split(">").map(Number);
     out.push({
-      key: `${l.kind}|${l.sel}|${l.text}`, level: need - has, slack: 2, measure: `${need - has} px`,
+      kind: l.kind, level: need - has, slack: 2, measure: `${need - has} px`,
       category: "debordement", severity: "majeur",
       title: `Débordement : ${KIND[l.kind]}`, observed: `${l.sel} : ${l.detail} px (${l.kind}).`,
       text: l.text, box: l.box ?? (el && { x: el.x, y: el.y, w: el.w, h: el.h }) ?? null, selector: l.sel, confidence: 1,
@@ -82,7 +83,7 @@ export function domFindings({ rec, dom, shot }, dpr) {
   for (const c of contrastFaults(dom, shot, dpr)) {
     const level = c.min / c.ratio, measure = `${String(c.ratio).replace(".", ",")}:1`;
     out.push({
-      key: `contraste|${c.sel}|${c.text}`, level, slack: level * 0.1, measure,
+      kind: "contraste", level, slack: level * 0.1, measure,
       category: "contraste", severity: c.ratio < 3 ? "majeur" : "mineur",
       title: `Contraste ${measure} sur « ${c.text.slice(0, 40)} »`,
       observed: `Texte ${c.px} px à ${measure}, minimum attendu ${c.min}:1.`,
@@ -93,15 +94,24 @@ export function domFindings({ rec, dom, shot }, dpr) {
 }
 
 /** Origine de chaque constat de `after` : introduit s'il n'existait pas
- *  dans `before`, ou s'il est nettement pire. À clé égale (même style sur
- *  plusieurs lignes d'une liste), appariés du pire au moins grave : un
- *  défaut qui gagne des éléments n'est pas « préexistant » non plus. */
+ *  dans `before`, ou s'il est nettement pire. Chaque constat d'avant ne
+ *  sert qu'une fois, du pire au moins grave : un défaut qui gagne des
+ *  éléments n'est pas « préexistant » non plus. */
 export function compareDom(before, after) {
   const worstFirst = (l) => [...l].sort((a, b) => b.level - a.level);
-  const was = new Map();
-  for (const d of worstFirst(before)) was.set(d.key, [...(was.get(d.key) ?? []), d]);
-  return worstFirst(after).map((d) => {
-    const w = was.get(d.key)?.shift();
+  const left = worstFirst(before), list = worstFirst(after), was = new Map();
+  const pair = (same) => {
+    for (const d of list) {
+      const i = was.has(d) ? -1 : left.findIndex((w) => w.kind === d.kind && w.text === d.text && same(w, d));
+      if (i >= 0) was.set(d, left.splice(i, 1)[0]);
+    }
+  };
+  pair((w, d) => w.selector === d.selector);
+  // Balisage remanié (classe renommée, conteneur ajouté) : même texte,
+  // autre sélecteur — le défaut a déménagé, il n'est pas né.
+  pair(() => true);
+  return list.map((d) => {
+    const w = was.get(d);
     if (w && d.level <= w.level + d.slack) return { ...d, origin: "preexistant" };
     return { ...d, origin: "introduit", observed: d.observed + (w ? ` Aggravé : ${w.measure} avant.` : "") };
   });
