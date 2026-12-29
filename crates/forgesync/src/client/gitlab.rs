@@ -92,6 +92,25 @@ fn draft_title(t: &str) -> String {
     }
 }
 
+/// Statut du DERNIER pipeline d'une branche (`pipelines?ref=`) →
+/// pending | success | failure | "" — « skipped »/« manual » = rien
+/// n'a tourné, pas un rouge ; mapping dédié (glab_ci_state lit le
+/// pipeline de tête d'une MR, sémantique différente).
+fn pipeline_ci_state(status: &str) -> &'static str {
+    match status.to_lowercase().as_str() {
+        "success" => "success",
+        "failed" | "canceled" => "failure",
+        "created"
+        | "waiting_for_resource"
+        | "preparing"
+        | "pending"
+        | "running"
+        | "scheduled"
+        | "manual" => "pending",
+        _ => "",
+    }
+}
+
 /// `access_level` GitLab → assoc normalisée : owner (50) → OWNER,
 /// developer+ (≥30) → MEMBER, reporter/guest → NONE. Non-membre → NONE.
 fn member_assoc(level: u64) -> String {
@@ -224,6 +243,20 @@ impl ForgeClient for GitlabRestClient {
     fn get_change(&self, id: &str) -> Option<ChangeInfo> {
         match self.get(&self.proj(&format!("/merge_requests/{id}"))) {
             Http::Ok(v) => Some(mr_change(&v)),
+            _ => None,
+        }
+    }
+
+    /// Dernier pipeline de la branche — `pipelines?ref=&per_page=1`.
+    fn branch_ci(&self, branch: &str) -> Option<String> {
+        match self.get(&self.proj(&format!("/pipelines?ref={}&per_page=1", urlenc(branch)))) {
+            Http::Ok(v) => v
+                .as_array()?
+                .first()?
+                .get("status")?
+                .as_str()
+                .map(|s| pipeline_ci_state(s).to_string())
+                .filter(|s| !s.is_empty()),
             _ => None,
         }
     }
@@ -386,6 +419,22 @@ impl ForgeClient for GlabClient {
             urlenc(&self.target.repo)
         ))
         .map(|v| mr_change(&v))
+    }
+
+    /// Dernier pipeline de la branche — même endpoint que le client
+    /// REST via `glab api`.
+    fn branch_ci(&self, branch: &str) -> Option<String> {
+        self.api_json(&format!(
+            "projects/{}/pipelines?ref={}&per_page=1",
+            urlenc(&self.target.repo),
+            urlenc(branch)
+        ))?
+        .as_array()?
+        .first()?
+        .get("status")?
+        .as_str()
+        .map(|s| pipeline_ci_state(s).to_string())
+        .filter(|s| !s.is_empty())
     }
 
     fn list_comments(&self, id: &str, since: Option<&str>) -> Option<Vec<ChangeComment>> {

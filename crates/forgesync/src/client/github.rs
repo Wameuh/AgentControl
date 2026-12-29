@@ -11,8 +11,8 @@ use super::{
     ListQuery,
 };
 use crate::{
-    gh_api, gh_ci_state, gh_ok, gh_review_state, gh_run, gh_state, github_repo_ok, host_base,
-    http_get, http_send, GhCall, Http,
+    ci_state_branch, ci_state_from_vals, gh_api, gh_ci_state, gh_ok, gh_review_state, gh_run,
+    gh_state, github_repo_ok, host_base, http_get, http_send, urlenc, GhCall, Http,
 };
 use serde_json::{json, Value};
 use std::path::Path;
@@ -28,6 +28,21 @@ const GH_FIELDS: &str = "number,title,body,state,isDraft,headRefName,headRefOid,
 /// `gh --repo` accepte `HOST/OWNER/REPO` (GHES compris) — forme unique.
 fn repo_arg(host: &str, repo: &str) -> String {
     format!("{host}/{repo}")
+}
+
+/// État CI d'un check-run GitHub : `conclusion` si complété, sinon
+/// `status` (IN_PROGRESS, QUEUED…) — même lecture que le rollup REST.
+fn run_state(r: &Value) -> String {
+    let c = r["conclusion"]
+        .as_str()
+        .or_else(|| r["status"].as_str())
+        .unwrap_or("")
+        .to_uppercase();
+    if c == "COMPLETED" {
+        r["conclusion"].as_str().unwrap_or("").to_uppercase()
+    } else {
+        c
+    }
 }
 
 /// Payload `gh pr …` → ChangeInfo normalisé.
@@ -284,6 +299,48 @@ impl ForgeClient for GhCliClient {
             _ => None,
         }
     }
+
+    /// CI de la tête de branche : check-runs + contextes de statut
+    /// du commit (le `ref` de l'endpoint accepte le nom de branche,
+    /// urlencodé pour les `/` internes). None si les deux lectures
+    /// échouent ou si aucune check n'est rattachée.
+    fn branch_ci(&self, branch: &str) -> Option<String> {
+        let b = urlenc(branch);
+        let mut vals: Vec<String> = Vec::new();
+        let mut answered = false;
+        if let GhCall::Ok(body) = gh_api(
+            &self.host,
+            &format!(
+                "repos/{}/commits/{b}/check-runs?per_page=100",
+                self.target.repo
+            ),
+            &[],
+        ) {
+            answered = true;
+            if let Ok(v) = serde_json::from_str::<Value>(&body) {
+                for r in v["check_runs"].as_array().cloned().unwrap_or_default() {
+                    vals.push(run_state(&r));
+                }
+            }
+        }
+        if let GhCall::Ok(body) = gh_api(
+            &self.host,
+            &format!("repos/{}/commits/{b}/status", self.target.repo),
+            &[],
+        ) {
+            answered = true;
+            if let Ok(v) = serde_json::from_str::<Value>(&body) {
+                for s in v["statuses"].as_array().cloned().unwrap_or_default() {
+                    vals.push(s["state"].as_str().unwrap_or("").to_uppercase());
+                }
+            }
+        }
+        if !answered {
+            return None;
+        }
+        // Fail-first : échec explicite > pending (cf. ci_state_branch).
+        Some(ci_state_branch(&vals)).filter(|s| !s.is_empty())
+    }
 }
 
 /// `gh_out` version client — stdout vide accepté.
@@ -347,22 +404,20 @@ impl GhRestClient {
 
     /// Check runs + status contexts du head → pending|success|failure.
     fn rollup(&self, sha: &str) -> String {
+        ci_state_from_vals(&self.rollup_vals(sha))
+    }
+
+    /// Valeurs brutes des checks du commit (conclusion/state) —
+    /// `rollup` les classe pending-first (sémantique change/PR) ;
+    /// `branch_ci` les re-classe fail-first (tête de branche).
+    fn rollup_vals(&self, sha: &str) -> Vec<String> {
         let mut vals: Vec<String> = Vec::new();
         if let Http::Ok(v) = self.get(&format!(
             "/repos/{}/commits/{sha}/check-runs?per_page=100",
             self.target.repo
         )) {
             for r in v["check_runs"].as_array().cloned().unwrap_or_default() {
-                let c = r["conclusion"]
-                    .as_str()
-                    .or_else(|| r["status"].as_str())
-                    .unwrap_or("")
-                    .to_uppercase();
-                vals.push(if c == "COMPLETED" {
-                    r["conclusion"].as_str().unwrap_or("").to_uppercase()
-                } else {
-                    c
-                });
+                vals.push(run_state(&r));
             }
         }
         if let Http::Ok(v) = self.get(&format!("/repos/{}/commits/{sha}/status", self.target.repo))
@@ -371,9 +426,7 @@ impl GhRestClient {
                 vals.push(s["state"].as_str().unwrap_or("").to_uppercase());
             }
         }
-        crate::gh_ci_state(&json!({
-            "statusCheckRollup": vals.iter().map(|c| json!({"conclusion": c})).collect::<Vec<_>>()
-        }))
+        vals
     }
 
     /// Mutation draft/undraft GraphQL — `mutation` =
@@ -502,6 +555,22 @@ impl ForgeClient for GhRestClient {
             return None;
         }
         Some(self.rollup(&sha)).filter(|s| !s.is_empty())
+    }
+
+    /// CI de la tête de branche : sha via `commits/{ref}` puis le même
+    /// rollup check-runs + statuts que les PR.
+    fn branch_ci(&self, branch: &str) -> Option<String> {
+        let b = urlenc(branch);
+        let sha = match self.get(&format!("/repos/{}/commits/{b}", self.target.repo)) {
+            Http::Ok(v) => v["sha"].as_str().unwrap_or("").to_string(),
+            _ => return None,
+        };
+        if sha.is_empty() {
+            return None;
+        }
+        // Fail-first : un check rouge explicite sur la tête prime sur
+        // pending — le watcher doit voir le rouge dès qu'il existe.
+        Some(ci_state_branch(&self.rollup_vals(&sha))).filter(|s| !s.is_empty())
     }
 
     /// Le listing `?state=` porte déjà `author_association` (mappé

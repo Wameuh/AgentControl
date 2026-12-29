@@ -40,6 +40,8 @@ use std::path::Path;
 const KEYS: &[&str] = &[
     "enabled",
     "watch_prs",
+    "ci_watch",
+    "ci_watch_secs",
     "auto_patchnotes",
     "spawn_managers",
     "integration_branch",
@@ -408,6 +410,24 @@ pub(crate) fn params_schema(dyn_: &DynChoices, agents: &[String]) -> Vec<ParamSp
              orphan recovery",
             ParamKind::Bool,
             Some("true"),
+        ),
+        ps(
+            "ci_watch",
+            "CI watch",
+            "probe the integration branch head of every routed \
+             workspace (remote origin → forge) every ci_watch_secs; \
+             a red pipeline auto-creates a backlog fix item (dedup on \
+             open items) — requires watch_prs",
+            ParamKind::Bool,
+            Some("true"),
+        ),
+        ps(
+            "ci_watch_secs",
+            "CI probe period (s)",
+            "cadence of the integration-branch CI probe — independent \
+             of poll_secs (checks only move on pushes)",
+            ParamKind::Int,
+            Some("300"),
         ),
         ps(
             "auto_patchnotes",
@@ -973,6 +993,8 @@ pub(crate) fn params_values(cfg: &super::cfg::OrchCfg) -> HashMap<String, String
     let mut m = HashMap::new();
     m.insert("enabled".into(), cfg.enabled.to_string());
     m.insert("watch_prs".into(), cfg.watch_prs.to_string());
+    m.insert("ci_watch".into(), cfg.ci_watch.to_string());
+    m.insert("ci_watch_secs".into(), cfg.ci_watch_secs.to_string());
     m.insert("auto_patchnotes".into(), cfg.auto_patchnotes.to_string());
     m.insert("spawn_managers".into(), cfg.spawn_managers.to_string());
     m.insert("integration_branch".into(), cfg.integration_branch.clone());
@@ -1388,6 +1410,8 @@ pub(crate) fn apply_patch(
         match k.as_str() {
             "enabled" => cfg.enabled = val_bool(v)?,
             "watch_prs" => cfg.watch_prs = val_bool(v)?,
+            "ci_watch" => cfg.ci_watch = val_bool(v)?,
+            "ci_watch_secs" => cfg.ci_watch_secs = val_u64(v)?,
             "auto_patchnotes" => cfg.auto_patchnotes = val_bool(v)?,
             "spawn_managers" => cfg.spawn_managers = val_bool(v)?,
             "metrics" => cfg.metrics = val_bool(v)?,

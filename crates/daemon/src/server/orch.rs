@@ -418,6 +418,10 @@ pub(crate) struct OrchPersist {
     /// commentaire. `by` = session demandeuse A2A ("" = utilisateur).
     #[serde(default)]
     pub pr_review_requests: HashMap<String, Value>,
+    /// Epoch de la dernière sonde CI du watcher (`ci_watch`) —
+    /// cadence `ci_watch_secs` indépendante du tick.
+    #[serde(default)]
+    pub ci_watch_at: f64,
     /// Items spec'd (`agent=`) sautés au dernier tick faute de slot
     /// compatible — même contenu que le détail « waiting: … » du
     /// statut. Sert de baseline aux logs de transition : un warn par
@@ -1795,6 +1799,12 @@ impl Daemon {
         // cycle (RPC concurrent sur la map vivante) n'est pas écrasé.
         let pr_snap = st.pr_reviews.clone();
         let req_snap = st.pr_review_requests.clone();
+
+        // Watcher CI des branches d'intégration (server/orch_ci.rs) :
+        // sonde `branch_ci` par workspace routé, item backlog auto au
+        // rouge — `pending` est déjà matérialisé, l'item ne sera
+        // dispatché qu'au tick suivant. Best-effort interne.
+        self.orch_ci_watch(bin, cfg, ws, &tasks, &mut st).await;
 
         // Un `orch off` en vol de cycle arrête tout : les étapes
         // suivantes (release, rm, nudge, spawn, garde PR) sont des

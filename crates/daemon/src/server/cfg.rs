@@ -653,6 +653,20 @@ pub struct OrchCfg {
     /// Niveau d'effort (`thought_level`) des reviewers de plan — vide = `thought_level`.
     #[serde(default)]
     pub reviewer_effort: String,
+    /// Watcher CI des branches d'intégration : à chaque
+    /// `ci_watch_secs`, sonde la tête de `integration_branch` de
+    /// chaque workspace routé (remote `origin` → forge résolue) ; un
+    /// passage au rouge crée un item backlog de fix (dédup sur item
+    /// ouvert) — la boucle corrige pendant la nuit au lieu d'attendre
+    /// le signalement humain. `false` = aucune sonde CI. Sous
+    /// `watch_prs` (désactivé = file seule, pas de sonde forge).
+    /// Défaut true.
+    #[serde(default = "dtrue")]
+    pub ci_watch: bool,
+    /// Période de la sonde CI en secondes (défaut 300) — indépendante
+    /// de `poll_secs` : les check-runs ne bougent qu'aux pushes.
+    #[serde(default = "d300")]
+    pub ci_watch_secs: u64,
     /// Reviews PR simultanées max — pool SÉPARÉ de `max_workers` (les
     /// workers en attente d'une review ne doivent jamais affamer les
     /// reviews qu'ils attendent). Défaut 2.
@@ -734,6 +748,9 @@ fn d60() -> u64 {
 }
 fn d900() -> u64 {
     900
+}
+fn d300() -> u64 {
+    300
 }
 fn dprefix() -> String {
     "Backlog-W".into()
@@ -855,6 +872,8 @@ impl Default for OrchCfg {
             planner_effort: String::new(),
             reviewer_model: String::new(),
             reviewer_effort: String::new(),
+            ci_watch: true,
+            ci_watch_secs: 300,
             pr_review_max_parallel: d2(),
             pr_review_timeout: d2700(),
             review_trigger_mode: dtrigmode(),

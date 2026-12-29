@@ -431,6 +431,47 @@ pub(crate) fn gh_ci_state(v: &Value) -> String {
     }
 }
 
+/// Valeurs brutes conclusion/state agrégées (check-runs + contextes
+/// de statut d'un commit) → pending | success | failure | "" — même
+/// classification que `gh_ci_state` appliquée à un rollup
+/// `statusCheckRollup` reconstruit. Sert aux sondes `branch_ci`
+/// (CI de la tête d'une branche, pas d'un change).
+pub(crate) fn ci_state_from_vals(vals: &[String]) -> String {
+    let items: Vec<Value> = vals.iter().map(|c| json!({"conclusion": c})).collect();
+    gh_ci_state(&json!({"statusCheckRollup": items}))
+}
+
+/// CI de la TÊTE d'une branche → pending | success | failure | "" —
+/// même classification que `gh_ci_state` mais « fail-first » : un
+/// échec explicite prime sur pending. La sonde `branch_ci` (watcher
+/// `ci_watch`) doit remonter le rouge dès le premier check tombé —
+/// sur une branche d'intégration, un job lent en cours ne doit pas
+/// masquer un advisory déjà rouge (pending seul reste non bloquant :
+/// renvoie "pending" seulement s'il n'y a aucun échec).
+pub(crate) fn ci_state_branch(vals: &[String]) -> String {
+    let mut pending = false;
+    let mut failed = false;
+    let mut ok = false;
+    for c in vals {
+        match c.to_uppercase().as_str() {
+            "SUCCESS" => ok = true,
+            "NEUTRAL" | "SKIPPED" => {}
+            "FAILURE" | "CANCELLED" | "TIMED_OUT" | "ACTION_REQUIRED" | "STARTUP_FAILURE"
+            | "STALE" | "ERROR" => failed = true,
+            _ => pending = true,
+        }
+    }
+    if failed {
+        "failure".into()
+    } else if pending {
+        "pending".into()
+    } else if ok {
+        "success".into()
+    } else {
+        String::new()
+    }
+}
+
 /// Review GitLab : reviewers assignés sur la MR → "requested" (la
 /// réponse MR standard n'a pas d'équivalent `reviewDecision`).
 pub(crate) fn glab_review_state(v: &Value) -> String {
@@ -1177,5 +1218,22 @@ mod tests {
             .notes
             .iter()
             .all(|n| n.contains("undeclared") || n.contains("not managed")));
+    }
+
+    /// `ci_state_branch` (sonde `branch_ci`, fail-first) : un échec
+    /// explicite prime sur pending — contrairement à `gh_ci_state`
+    /// (pending-first, sémantique rollup de PR).
+    #[test]
+    fn ci_state_branch_fail_first() {
+        let s = |v: &[&str]| ci_state_branch(&v.iter().map(|x| x.to_string()).collect::<Vec<_>>());
+        // Échec + pending → failure (le watcher voit le rouge tout de
+        // suite, sans attendre la fin des runs lents).
+        assert_eq!(s(&["failure", "in_progress"]), "failure");
+        assert_eq!(s(&["cancelled", "queued"]), "failure");
+        // Pending seul → pending (non bloquant pour la base).
+        assert_eq!(s(&["in_progress", "success"]), "pending");
+        assert_eq!(s(&["success", "neutral"]), "success");
+        assert_eq!(s(&[]), "");
+        assert_eq!(s(&["skipped"]), "");
     }
 }
