@@ -3,14 +3,18 @@
 // verdict, et protocole du juge contre une fausse commande `claude`.
 //   node tests/visual-check-test.mjs
 import assert from "node:assert/strict";
-import { chmodSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { chmodSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { dirname, join } from "node:path";
 import { PNG } from "pngjs";
 import { cropPng, diffShots, pickCells, readPng } from "./visual/diff.mjs";
-import { contrast, contrastFaults, domFindings, parseColor } from "./visual/dom-checks.mjs";
+import { compareDom, contrast, contrastFaults, domFindings, parseColor } from "./visual/dom-checks.mjs";
 import { anchor, EXIT, finalize, mergeFindings, verdict, visionFindings } from "./visual/findings.mjs";
 import { judge } from "./visual/judge.mjs";
+import { analyse } from "./visual/pipeline.mjs";
+import { cellFile } from "./gallery/capture.mjs";
+import { SCREENS } from "./gallery/screens.mjs";
+import { screenIds, screensAt } from "./visual/baseline.mjs";
 import { html, markdown } from "./visual/report.mjs";
 
 let n = 0;
@@ -28,6 +32,17 @@ function image(w, h, bg, rects = []) {
 }
 const el = (o) => ({ sel: "#x", ctl: false, own: true, covered: false, off: false, text: "Texte",
   x: 0, y: 0, w: 40, h: 20, color: "rgb(0, 0, 0)", opacity: 1, px: 14, bold: false, ...o });
+
+// ---------- table des écrans ----------
+await test("tout écran clé prouve l'état qu'il montre", () => {
+  const mute = SCREENS.filter((s) => s.key && (s.scen ?? ["real"]).some((scen) => !s.expect?.[scen]));
+  assert.deepEqual(mute.map((s) => s.id), []);
+});
+await test("écrans connus d'un commit : table lue en entier, null si illisible", () => {
+  const src = readFileSync(new URL("./gallery/screens.mjs", import.meta.url), "utf8");
+  assert.deepEqual([...screenIds(src)].sort(), SCREENS.map((s) => s.id).sort());
+  assert.equal(screensAt("0".repeat(40)), null);
+});
 
 // ---------- diff ----------
 const GREY = [40, 40, 40], RED = [200, 40, 40];
@@ -84,6 +99,28 @@ await test("débordement du lint → finding avec boîte", () => {
   assert.deepEqual([f.category, f.severity, f.box.x], ["debordement", "majeur", 1]);
 });
 
+/** Capture factice : un texte à `ratio` sur fond blanc, lint optionnel. */
+const shotOf = (grey, lint = [], n = 1) => ({ rec: { lint }, shot: image(200, 100, [255, 255, 255]),
+  dom: Array.from({ length: n }, () => el({ sel: ".age", text: "17 h", color: `rgb(${grey}, ${grey}, ${grey})` })) });
+const origins = (a, b) => compareDom(domFindings(a, 1), domFindings(b, 1)).map((f) => [f.severity, f.origin]);
+await test("DOM : aggravation d'un défaut préexistant → introduit", () => {
+  assert.deepEqual(origins(shotOf(140), shotOf(140)), [["mineur", "preexistant"]]);   // 3,4:1 inchangé
+  assert.deepEqual(origins(shotOf(140), shotOf(170)), [["majeur", "introduit"]]);     // 3,4 → 2,3:1
+  assert.deepEqual(origins(shotOf(170), shotOf(215)), [["majeur", "introduit"]]);     // déjà majeur, bien pire
+  assert.deepEqual(origins(shotOf(149), shotOf(150)), [["majeur", "preexistant"]]);   // 3,00 → 2,96 : bruit, même s'il passe le seuil
+  assert.deepEqual(origins(shotOf(170), shotOf(140)), [["mineur", "preexistant"]]);   // amélioré, encore sous le seuil
+});
+await test("DOM : un défaut qui gagne des éléments n'est pas « préexistant »", () => {
+  assert.deepEqual(origins(shotOf(140, [], 1), shotOf(140, [], 2)).map(([, o]) => o).sort(), ["introduit", "preexistant"]);
+});
+await test("DOM : débordement qui s'étend → introduit, avec la mesure d'avant", () => {
+  const over = (d) => shotOf(0, [{ kind: "spill-x", sel: "div#bar", text: "abc", detail: d, box: { x: 1, y: 2, w: 3, h: 4 } }]);
+  assert.deepEqual(origins(over("90>40"), over("91>40")), [["majeur", "preexistant"]]);
+  const [f] = compareDom(domFindings(over("50>40"), 1), domFindings(over("140>40"), 1));
+  assert.equal(f.origin, "introduit");
+  assert.match(f.observed, /avant/);
+});
+
 // ---------- findings ----------
 const DOM = [el({ sel: "#perm > button.primary", ctl: true, text: "Autoriser une fois", x: 100, y: 100, w: 140, h: 35 }),
   el({ sel: "#perm > button.ref", ctl: true, text: "Refuser", x: 20, y: 100, w: 70, h: 35 })];
@@ -104,7 +141,9 @@ await test("attribution : introduit seulement si absent avant ET pixels modifié
   assert.equal(one({}, { avant: "moindre" }).origin, "introduit");
   assert.equal(one({}, { avant: "identique" }).blocking, false);
   assert.equal(one({ tiles: [{ x: 800, y: 800 }] }, {}).origin, "preexistant");
-  assert.equal(one({ before: null, tiles: [] }, {}).origin, "introduit"); // écran nouveau
+  assert.equal(one({ before: null, isNew: true, tiles: [] }, {}).origin, "introduit");
+  const lost = one({ before: null, isNew: false, tiles: [] }, {}); // référence impossible à capturer
+  assert.deepEqual([lost.origin, lost.blocking], ["indetermine", false]);
   assert.deepEqual([one({}, {}, false).origin, one({}, {}, false).blocking], ["audit", false]);
 });
 await test("chevauchement : citer le texte masqué est légitime", () => {
@@ -156,8 +195,44 @@ await test("verdict : un trou de couverture n'est jamais un feu vert", () => {
   assert.equal(EXIT[verdict([], gap)], 2);
 });
 
-// ---------- juge (fausse commande claude) ----------
+// ---------- analyse de deux jeux de captures ----------
 const dir = mkdtempSync(join(tmpdir(), "vc-test-"));
+const CELL = { scen: "real", agent: "claude", view: "desktop", theme: "dark", id: "permission", title: "Demande" };
+/** Range des captures factices comme captureTo. */
+function store(name, shots) {
+  const at = join(dir, name);
+  mkdirSync(at, { recursive: true });
+  for (const { rec, dom, shot } of shots) {
+    const f = join(at, cellFile(CELL, "png"));
+    mkdirSync(dirname(f), { recursive: true });
+    writeFileSync(f, shot);
+    writeFileSync(f.replace(/png$/, "json"), JSON.stringify({ rec, dom }));
+  }
+  return at;
+}
+const pale = { rec: { lint: [] }, shot: image(200, 100, [255, 255, 255]), dom: [el({ color: "rgb(200, 200, 200)" })] };
+const run = (o) => analyse({ cells: [CELL], afterDir: store("apres", [pale]), judging: null, ...o });
+await test("référence impossible à capturer sur un écran connu → trou, jamais « ok »", async () => {
+  const r = await run({ beforeDir: store("vide", []), known: new Set(["permission"]), baseFailed: new Map([["real/claude/desktop-dark/permission", "rendu instable"]]) });
+  assert.equal(EXIT[verdict(r.findings, r.gaps)], 2);
+  assert.match(r.gaps[0].reason, /référence.*rendu instable/);
+  assert.deepEqual(r.findings.map((f) => [f.origin, f.blocking]), [["indetermine", false]]);
+  assert.deepEqual(r.added, []);
+});
+await test("écran inconnu de la base → nouveau, jugé en entier, sans trou", async () => {
+  const r = await run({ beforeDir: store("vide", []), known: new Set(["session"]) });
+  assert.deepEqual([r.gaps, r.added], [[], ["real/claude/desktop-dark/permission"]]);
+  assert.deepEqual(r.findings.map((f) => [f.origin, f.blocking]), [["introduit", true]]);
+});
+await test("liste des écrans de la base illisible → prudence, trou", async () => {
+  assert.equal((await run({ beforeDir: store("vide", []), known: null })).gaps.length, 1);
+});
+await test("mêmes pixels des deux côtés → rien à dire", async () => {
+  const r = await run({ beforeDir: store("pareil", [pale]), known: new Set(["permission"]) });
+  assert.deepEqual([r.gaps, r.findings, r.touched], [[], [], []]);
+});
+
+// ---------- juge (fausse commande claude) ----------
 const PATH = process.env.PATH;
 /** Installe un `claude` factice : journalise ses entrées, rend `body`. */
 function fakeClaude(body) {
@@ -200,6 +275,11 @@ try {
     assert.equal(calls().length, 2);
     assert.match(r.failed.get("c"), /plafond/);
   });
+  await test("juge : le plafond compte les appels réels, relances comprises", async () => {
+    fakeClaude(reply({ is_error: true, result: "schema mismatch" }));
+    const r = await judge([G("a"), G("b"), G("c")], { maxCalls: 3 });
+    assert.deepEqual([calls().length, r.calls, r.failed.size], [3, 3, 3]);
+  });
   await test("juge : réponse invalide retentée une fois puis en échec", async () => {
     fakeClaude(reply({ is_error: true, result: "schema mismatch" }));
     const r = await judge([G("a")]);
@@ -226,11 +306,12 @@ try {
 await test("rapport : md et html, texte de page échappé", () => {
   const f = { ...one({}, { titre: "<b>T</b>" }), file: "a.png", crop: "crops/x.png", crop_before: null };
   const r = { verdict: "echec", base: "a".repeat(40), head: "b".repeat(40), dirty: true, generated_at: "2026", gaps: [{ capture: "k", reason: "plafond" }],
-    base_missing: [{ capture: "neuf", reason: "écran absent" }],
+    added: ["neuf"],
     stats: { captured: 3, changed: 1, added: 0, judged: 1, covered: 0 }, judge: { model: "m", calls: 1, cached: 0, cost_usd: 0.05 },
     findings: [f], screens: [{ title: "Demande", contexts: ["desktop-light"], links: [{ label: "l", file: "a.png" }], change: "a | b" }] };
   const md = markdown(r);
-  assert.match(md, /## À corriger[\s\S]*#perm > button\.primary/); assert.match(md, /## Non couvert[\s\S]*plafond/); assert.match(md, /a \\\| b/); assert.match(md, /## Sans avant[\s\S]*neuf/);
+  assert.match(md, /## À corriger[\s\S]*#perm > button\.primary/); assert.match(md, /## Non couvert[\s\S]*plafond/); assert.match(md, /a \\\| b/); assert.match(md, /## Nouveaux écrans[\s\S]*neuf/);
+  assert.match(markdown({ ...r, findings: [{ ...f, blocking: false, origin: "indetermine" }] }), /## À vérifier[\s\S]*origine indéterminée/);
   const audit = markdown({ ...r, base: null, findings: [{ ...f, blocking: false, origin: "audit" }] });
   assert.match(audit, /# Audit visuel : 1 constat[\s\S]*## Bloquants et majeurs/); assert.ok(!audit.includes("Changements vus"));
   const h = html({ ...r, before: [], views: { [f.capture]: { w: 1440, h: 900 } } });

@@ -105,11 +105,24 @@ function settleAnimations() {
   }
 }
 
+/** Dans la page : polices chargées, et prises en compte partout. Un
+ *  <select> affiché avant l'arrivée de la police web (écran de premier
+ *  lancement) garde le centrage vertical calculé sur la police de repli,
+ *  décalé d'une fraction de pixel selon qui gagne la course. */
+async function fontsSettled() {
+  await document.fonts.ready;
+  const st = document.createElement("style");
+  st.textContent = "select{zoom:1.01}";
+  document.head.append(st);
+  document.body.getBoundingClientRect(); // impose la mise en page
+  st.remove();
+}
+
 /** Photographie jusqu'à obtenir deux images consécutives identiques : un
  *  rendu tardif (police, RPC lente, mesure différée) ne passe pas.
  *  @returns {Promise<{shot: Uint8Array, stable: boolean}>} */
 export async function stableShot(page, options, { tries = 10, gap = 120 } = {}) {
-  await page.evaluate(() => document.fonts.ready.then(() => null));
+  await page.evaluate(fontsSettled);
   let prev = null;
   for (let i = 0; i < tries; i++) {
     await page.evaluate(settleAnimations);

@@ -49,9 +49,11 @@ export const touches = (box, tiles) =>
   tiles.some((t) => overlap(grow(box, TILE / 2), { x: t.x, y: t.y, w: TILE, h: TILE }) > 0);
 
 /** Verdicts du juge → findings. Un défaut n'est « introduit » que si le
- *  juge ne l'a pas vu dans l'avant ET si ses pixels ont changé.
- *  @param {object} group  groupe jugé (contexts[] : key, dpr, before, tiles,
- *                         dom, domBefore)
+ *  juge ne l'a pas vu aussi grave dans l'avant ET si ses pixels ont changé,
+ *  ou si l'écran est nouveau. Sans image de référence sur un écran connu,
+ *  l'origine est `indetermine` : signalé, jamais bloquant.
+ *  @param {object} group  groupe jugé (contexts[] : key, dpr, isNew, before,
+ *                         tiles, dom, domBefore)
  *  @param {object} out    sortie du juge */
 export function visionFindings(group, out, { compare }) {
   return (out.findings ?? []).map((f) => {
@@ -68,11 +70,12 @@ export function visionFindings(group, out, { compare }) {
     const { selector, grounded, scrolled } = at;
     // Coupure par une zone défilante : finition, l'utilisateur y accède.
     const reachable = scrolled && ["troncature", "debordement"].includes(f.categorie);
-    const fresh = !c.before || (f.avant !== "identique" && touches(f.boite, c.tiles));
+    const origin = !compare ? "audit"
+      : c.before ? (f.avant !== "identique" && touches(f.boite, c.tiles) ? "introduit" : "preexistant")
+      : c.isNew ? "introduit" : "indetermine";
     return {
       severity: reachable ? "mineur" : f.gravite, category: f.categorie, source: "vision", confidence: f.confiance,
-      origin: !compare ? "audit" : fresh ? "introduit" : "preexistant",
-      capture: c.key, also: f.aussi.map((l) => context(l)?.key).filter((k) => k && k !== c.key),
+      origin, capture: c.key, also: f.aussi.map((l) => context(l)?.key).filter((k) => k && k !== c.key),
       box, selector, text: f.texte, title: f.titre,
       observed: f.constat + (reachable ? " (Zone défilante : reste accessible.)" : ""), grounded,
     };

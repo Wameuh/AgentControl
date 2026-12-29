@@ -21,7 +21,8 @@ const goSec = (sec) => async (c) => {
 // `key: true` = écran clé, périmètre par défaut du contrôle visuel
 // (visual-check.mjs). `expect: { <scénario>: [sélecteur, texte?] }` =
 // preuve que la capture montre bien l'état de son titre — la cellule
-// échoue sinon. À poser sur tout écran dont le contenu vient du mock.
+// échoue sinon. Obligatoire sur un écran clé (visual-check-test.mjs) ;
+// préférer un contenu du mock à un libellé de l'UI, traduit.
 // Doit tenir pour CHAQUE agent : --lint (job ui-lint) les parcourt tous,
 // et la fixture varie (sans mode plan, r15 montre une permission simple).
 // `agents: true` = écran dépendant de l'agent de la session ouverte
@@ -58,7 +59,7 @@ export const SCREENS = [
   // .grp-conn requis : .grp-head seul matche aussi l'en-tête « À
   // traiter » (sidebar.ts) et le clic droit tomberait à côté.
   { id: "menu-connexion", title: "Clic droit sur la connexion", views: ["desktop"], run: async (c) => { await c.ctx(".grp-head.grp-conn"); } },
-  { id: "nouvel-agent", key: true, title: "Dialogue Nouvel agent", views: ["desktop"], run: async (c) => { await c.hclick("btn-new-session"); } },
+  { id: "nouvel-agent", key: true, expect: { real: ["#f-target", "pi5"] }, title: "Dialogue Nouvel agent", views: ["desktop"], run: async (c) => { await c.hclick("btn-new-session"); } },
   { id: "commandes", title: "Commandes « / »", views: ["desktop"], agents: true, run: async (c) => { await c.open(c.s.main); await c.p.click("#input"); await c.p.keyboard.type("/"); } },
   { id: "recherche", title: "Recherche dans l'historique", views: ["desktop"], agents: true, run: async (c) => {
     await c.open(c.s.main); await c.hclick("btn-search"); await c.p.keyboard.type("coût"); await sleep(500); } },
@@ -66,8 +67,8 @@ export const SCREENS = [
   { id: "fichiers", key: true, expect: { real: [".fnode", "README"] }, title: "Explorateur de fichiers", views: D, agents: true, run: async (c) => {
     await c.open(c.s.main); await c.hclick("btn-files"); await sleep(600);
     await c.clickText(".fnode", "README"); await sleep(600); } },
-  { id: "repos", key: true, title: "Onglet Repos (PR)", views: D, run: async (c) => { await c.hclick("sv-repos"); } },
-  { id: "backlog", key: true, title: "Onglet Backlog", views: D, run: async (c) => { await c.hclick("sv-backlog"); } },
+  { id: "repos", key: true, expect: { real: ["#pr-list .pr", "road map T1"] }, title: "Onglet Repos (PR)", views: D, run: async (c) => { await c.hclick("sv-repos"); } },
+  { id: "backlog", key: true, expect: { real: ["#backlog-list .bl-item", "Panneau backlog"] }, title: "Onglet Backlog", views: D, run: async (c) => { await c.hclick("sv-backlog"); } },
   // Section « Activité » (#541) : le graphe est en bas de la file —
   // scroll du conteneur puis survol au ~62 % → crosshair + tooltip.
   { id: "backlog-graphe", expect: { real: [".bl-m-tip"], demo: [".bl-m-tip"] }, title: "Backlog — activité (axes, survol)", views: D, run: async (c) => {
@@ -91,9 +92,9 @@ export const SCREENS = [
     await c.p.click("#bl-m-expand");
     await sleep(500);
   } },
-  { id: "diagramme", key: true, title: "Diagramme", views: D, run: async (c) => { await c.hclick("sv-map"); await sleep(600); } },
-  { id: "parametres", key: true, title: "Paramètres — Général", views: ["desktop"], run: async (c) => { await c.hclick("tb-settings"); } },
-  { id: "parametres-alertes", key: true, title: "Paramètres — Notifications", views: ["desktop"], run: async (c) => {
+  { id: "diagramme", key: true, expect: { real: ["#map-svg .n-sess", "Orchestrator"] }, title: "Diagramme", views: D, run: async (c) => { await c.hclick("sv-map"); await sleep(600); } },
+  { id: "parametres", key: true, expect: { real: ["#s-sec-general"] }, title: "Paramètres — Général", views: ["desktop"], run: async (c) => { await c.hclick("tb-settings"); } },
+  { id: "parametres-alertes", key: true, expect: { real: ["#s-alerts"] }, title: "Paramètres — Notifications", views: ["desktop"], run: async (c) => {
     await c.hclick("tb-settings");
     const nav = await c.p.evaluate(() => {
       const el = document.querySelector('.s-rail-item[data-sec="s-sec-notif"]');
@@ -103,7 +104,7 @@ export const SCREENS = [
     });
     if (!nav) throw new Error("parametres-alertes: entrée Notifications absente");
     await sleep(400); } },
-  { id: "composants", key: true, title: "Composants", views: ["desktop"], run: async (c) => { await c.hclick("tb-components"); } },
+  { id: "composants", key: true, expect: { real: [".comp-name", "review-queue"] }, title: "Composants", views: ["desktop"], run: async (c) => { await c.hclick("tb-components"); } },
   { id: "composant-parametres", title: "Composants — Configurer review-queue", views: ["desktop", "narrow"], run: async (c) => {
     await c.hclick("tb-components"); await sleep(500);
     // review-queue (internal, running, params) n'a qu'une action :
@@ -120,16 +121,16 @@ export const SCREENS = [
     await c.p.waitForSelector("#comp-params .pv-row", { visible: true, timeout: 6000 });
     await sleep(400);
   } },
-  { id: "orchestrateur", key: true, title: "Orchestrateur (Configurer)", views: ["desktop"], run: async (c) => {
+  { id: "orchestrateur", key: true, expect: { real: ["#comp-params .pv-row"] }, title: "Orchestrateur (Configurer)", views: ["desktop"], run: async (c) => {
     await c.hclick("tb-options"); await c.clickText("#tb-menu-pop button", "orchestrat|orchestr");
     await c.p.waitForSelector("#comp-params .pv-row", { visible: true, timeout: 6000 }); } },
-  { id: "connexion", key: true, title: "Connexion au démon", views: ["desktop"], run: async (c) => { await c.hclick("btn-connect"); } },
+  { id: "connexion", key: true, expect: { real: ["#cv-saved .cv-conn", "pi5"] }, title: "Connexion au démon", views: ["desktop"], run: async (c) => { await c.hclick("btn-connect"); } },
   { id: "appairage", title: "Appairer un appareil (QR)", views: ["desktop"], run: async (c) => {
     await c.hclick("btn-connect"); await c.p.waitForSelector(".cv-qr", { visible: true, timeout: 6000 });
     await c.p.click(".cv-qr"); await c.p.waitForSelector("#dlg-qr[open]", { timeout: 6000 });
     await c.p.click("#qr-gen").catch(() => {}); await sleep(800); } },
   { id: "logs", title: "Logs", views: ["desktop"], run: async (c) => { await c.hclick("tb-logs"); } },
-  { id: "stats", key: true, title: "Stats d'usage", views: D, run: async (c) => {
+  { id: "stats", key: true, expect: { real: [".stats-tip"] }, title: "Stats d'usage", views: D, run: async (c) => {
     await c.hclick("tb-stats"); await sleep(700);
     // Déplie le premier jour pour montrer agents/modèles.
     await c.p.evaluate(() => document.querySelector(".stats-day")?.click()); await sleep(300);
@@ -143,14 +144,14 @@ export const SCREENS = [
   } },
   { id: "a-propos", title: "À propos", views: ["desktop"], run: async (c) => { await c.hclick("tb-about"); } },
   // — Android —
-  { id: "m-accueil", key: true, title: "Accueil Agents", views: A, run: async () => {} },
+  { id: "m-accueil", key: true, expect: { real: [".mh-card", "cargo test"] }, title: "Accueil Agents", views: A, run: async () => {} },
   { id: "m-session", key: true, expect: { real: ["#events .ev", "C.est bouclé"] }, title: "Session", views: A, agents: true, run: async (c) => { await c.open(c.s.main); await c.scroll("bottom"); } },
   { id: "m-permission", key: true, expect: { real: ["#perm-dock", "cargo test"] }, title: "Demande de permission", views: A, agents: true, run: async (c) => { await c.open(c.s.wait); await c.scroll("bottom"); } },
   { id: "m-feuille-session", key: true, expect: { real: ["#dlg-session"] }, title: "Feuille Session", views: A, agents: true, run: async (c) => { await c.open(c.s.main); await c.tap("#m-sbar-title"); } },
   { id: "m-menu", title: "Menu ⋮", views: A, run: async (c) => { await c.tap("#tb-more"); } },
-  { id: "m-connexion", key: true, title: "Feuille connexion", views: A, run: async (c) => { await c.tap("#m-conn"); } },
-  { id: "m-repos", key: true, title: "Dépôts", views: A, run: async (c) => { await c.hclick("sv-repos"); } },
-  { id: "m-backlog", key: true, title: "Backlog", views: A, run: async (c) => { await c.hclick("sv-backlog"); } },
+  { id: "m-connexion", key: true, expect: { real: ["#omenu .cs-conn", "pi5"] }, title: "Feuille connexion", views: A, run: async (c) => { await c.tap("#m-conn"); } },
+  { id: "m-repos", key: true, expect: { real: ["#pr-list .pr", "road map T1"] }, title: "Dépôts", views: A, run: async (c) => { await c.hclick("sv-repos"); } },
+  { id: "m-backlog", key: true, expect: { real: ["#backlog-list .bl-item", "Panneau backlog"] }, title: "Backlog", views: A, run: async (c) => { await c.hclick("sv-backlog"); } },
   // Tap tactile sur le canvas → même tooltip que le survol souris.
   { id: "m-backlog-tip", expect: { real: [".bl-m-tip"], demo: [".bl-m-tip"] }, title: "Backlog — activité (tap)", views: A, run: async (c) => {
     await c.hclick("sv-backlog");
@@ -167,11 +168,11 @@ export const SCREENS = [
     await c.p.touchscreen.tap(box.x, box.y);
     await sleep(300);
   } },
-  { id: "m-diagramme", key: true, title: "Diagramme", views: A, run: async (c) => { await c.hclick("sv-map"); await sleep(600); } },
-  { id: "m-fichiers", key: true, title: "Fichiers", views: A, agents: true, run: async (c) => {
+  { id: "m-diagramme", key: true, expect: { real: ["#map-svg .n-sess", "Orchestrator"] }, title: "Diagramme", views: A, run: async (c) => { await c.hclick("sv-map"); await sleep(600); } },
+  { id: "m-fichiers", key: true, expect: { real: [".fnode", "AGENTS"] }, title: "Fichiers", views: A, agents: true, run: async (c) => {
     await c.open(c.s.main); await c.tap("#m-sbar-title");
     await c.clickText("#dlg-session .ss-act", "fichier|files|datei|archiv"); await sleep(700); } },
-  { id: "m-parametres", key: true, title: "Paramètres", views: A, run: async (c) => {
+  { id: "m-parametres", key: true, expect: { real: ["#s-sec-general"] }, title: "Paramètres", views: A, run: async (c) => {
     await c.tap("#tb-more"); await c.clickText("#omenu .om-item", "param|settings|einstell|ajustes|régl"); } },
   { id: "m-stats", expect: { real: [".stats-tip"], demo: [".stats-tip"] }, title: "Stats d'usage", views: A, run: async (c) => {
     await c.tap("#tb-more"); await c.clickText("#omenu .om-item", "stats|usage|nutzung|estad"); await sleep(700);
@@ -361,7 +362,7 @@ export const SCREENS = [
     await sleep(400);
   } },
   // — Menu ⋮ de la session (chat-more : modèle/mode/effort…) —
-  { id: "menu-chat-plus", key: true, title: "Menu ⋮ de la conversation", views: ["desktop"], scen: ["real"], run: async (c) => {
+  { id: "menu-chat-plus", key: true, expect: { real: ["#ch-more-pop button"] }, title: "Menu ⋮ de la conversation", views: ["desktop"], scen: ["real"], run: async (c) => {
     await c.open(c.s.main); await c.scroll("bottom");
     await c.hclick("chat-more");
     await c.waitSel("#ch-more-pop:not([hidden])");
@@ -437,7 +438,7 @@ export const SCREENS = [
       await sleep(1500); // token + navigation iframe
     } },
   // — États connexion —
-  { id: "premier-lancement", key: true, title: "Premier lancement (aucune connexion)", views: D, scen: ["real"],
+  { id: "premier-lancement", key: true, expect: { real: ["#cv-welcome"] }, title: "Premier lancement (aucune connexion)", views: D, scen: ["real"],
     env: { noConns: true }, waitSel: "#c-host", settle: 2500, run: async () => {} },
   { id: "etat-deconnecte", title: "Déconnecté / reconnexion", views: ["desktop"], scen: ["real"],
     env: { offline: true }, waitSel: "body", settle: 4000, run: async () => {} },

@@ -33,7 +33,7 @@ import { existsSync, mkdirSync, rmSync, writeFileSync } from "node:fs";
 import { dirname, join, resolve } from "node:path";
 import { AGENT_LABELS, CLIENT, VIEW } from "./gallery/contexts.mjs";
 import { cellFile, listCells } from "./gallery/capture.mjs";
-import { CACHE, baseDist, captureTo, prune, resolveRange, shotsDir } from "./visual/baseline.mjs";
+import { CACHE, baseDist, captureTo, prune, resolveRange, screensAt, shotsDir } from "./visual/baseline.mjs";
 import { cropPng } from "./visual/diff.mjs";
 import { EXIT, verdict } from "./visual/findings.mjs";
 import { analyse } from "./visual/pipeline.mjs";
@@ -80,8 +80,7 @@ async function main() {
   mkdirSync(join(out, "crops"), { recursive: true });
 
   // 1. Captures. La base d'abord : elle est en cache dès la deuxième fois.
-  const gaps = [];
-  let baseDir = null, baseFailed = new Map();
+  let baseDir = null, baseFailed = null;
   if (compare) {
     baseDir = shotsDir(range.base, o.lang);
     if (o["no-cache"]) rmSync(baseDir, { recursive: true, force: true });
@@ -91,21 +90,20 @@ async function main() {
   }
   log(`HEAD ${range.head.slice(0, 8)}${range.dirty ? " + modifications locales" : ""} : ${screens(cells.length)}`);
   const afterDir = join(out, "after");
-  for (const [k, reason] of await captureTo(afterDir, cells, { lang: o.lang, jobs: +o.jobs, log }))
-    gaps.push({ capture: k, reason: `capture : ${reason}` });
+  const headFailed = await captureTo(afterDir, cells, { lang: o.lang, jobs: +o.jobs, log });
 
   // 2. Diff, contrôles DOM, juge.
   const intent = [o.intent ? `- ${o.intent}` : range.intent, range.dirty && "- (modifications locales non commitées)"]
     .filter(Boolean).join("\n");
-  const { touched, groups, coveredBy, judged, ...found } = await analyse({
-    cells, beforeDir: baseDir, afterDir,
+  const { touched, groups, coveredBy, judged, added, ...found } = await analyse({
+    cells, beforeDir: baseDir, afterDir, baseFailed, known: compare ? screensAt(range.base) : null,
     judging: o.judge === "none" ? null : {
       model: o.model, intent, maxCalls: +o["max-calls"],
       cacheDir: o["no-cache"] ? null : join(CACHE, "verdicts"),
       onDone: (g, how) => log(`  juge ${g.key} : ${how}`),
     },
   });
-  gaps.push(...found.gaps);
+  const gaps = [...[...headFailed].map(([capture, reason]) => ({ capture, reason: `capture : ${reason}` })), ...found.gaps];
   prune(join(CACHE, "verdicts"), 400);
 
   // 3. Recadrages et rapport.
@@ -128,21 +126,18 @@ async function main() {
     }
     return r;
   });
-  const captured = cells.length - gaps.filter((g) => g.reason.startsWith("capture")).length;
   const result = {
     schema: 1, generated_at: new Date().toISOString(), verdict: verdict(findings, gaps),
     base: range.base, head: range.head, dirty: range.dirty,
-    stats: { captured, changed: touched.filter((t) => t.changed).length,
-      added: compare ? touched.filter((t) => !t.before).length : 0,
+    stats: { captured: cells.length - headFailed.size, changed: touched.filter((t) => t.changed).length, added: added.length,
       judged: judged?.verdicts.size ?? 0, covered: judged ? coveredBy.size : 0 },
     judge: o.judge === "none" ? null : { model: judged?.model ?? o.model, calls: judged?.calls ?? 0,
       cached: judged?.cached ?? 0, cost_usd: Math.round((judged?.cost ?? 0) * 1e4) / 1e4 },
-    gaps, findings,
+    gaps, added, findings,
     screens: groups.map((g) => ({ screen: g.key, title: g.title,
       contexts: g.contexts.map((c) => `${c.cell.view}-${c.cell.theme}`),
       links: g.contexts.map((c) => ({ label: `${c.cell.view}-${c.cell.theme}`, file: cellFile(c.cell, "png") })),
       change: judged?.verdicts.get(g.key)?.changement ?? "" })),
-    base_missing: [...baseFailed].map(([capture, reason]) => ({ capture, reason })),
   };
   writeFileSync(join(out, "findings.json"), JSON.stringify(result, null, 1));
   writeFileSync(join(out, "report.md"), markdown(result));

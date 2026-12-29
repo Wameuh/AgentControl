@@ -23,7 +23,7 @@ changes included) with the merge-base of `origin/next_release`.
 | --- | --- | --- |
 | 0 | `ok` | Nothing serious introduced. "À vérifier" may still list minor points |
 | 1 | `echec` | At least one `bloquant` or `majeur` finding introduced by the change |
-| 2 | `incomplet` | A capture failed, the judge was unavailable, or the call cap was reached. **Not a pass**: fix the cause, or state the gap in the PR |
+| 2 | `incomplet` | A capture failed on either side, the judge was unavailable, or the call cap was reached. **Not a pass**: fix the cause, or state the gap in the PR |
 | 3 | none | Bad option, missing build, or the tool itself broke |
 
 While iterating, narrow the run with `--only session,permission`. All
@@ -56,11 +56,19 @@ decides, not the tool.
 5. **Verdict.** Findings are anchored to a DOM element, attributed, merged
    across screens.
 
-A finding is **introduced** only if the judge did not see it in the
-"before" image *and* its box touches changed pixels. Pre-existing defects
-are listed but never fail the run. A finding below 0.5 confidence, or
-quoting text that is not on the page, is reported as "à vérifier" and does
-not block. Text cut by an area that scrolls is capped at `mineur`.
+A finding is **introduced** if it was absent from the "before" image, or
+clearly less serious there, *and* its box touches changed pixels. The exact
+checks follow the same rule on measures: a contrast going from 3.2:1 to
+2.5:1 is introduced. Pre-existing defects are listed but never fail the run.
+
+A screen the base harness did not know is **new**: it is reviewed in full
+and everything on it counts as introduced. A known screen whose reference
+could not be captured is a **gap**, exit 2: it is still reviewed in full, but
+its findings have an undetermined origin and do not block.
+
+A finding below 0.5 confidence, or quoting text that is not on the page, is
+reported as "à vérifier" and does not block. Text cut by an area that
+scrolls is capped at `mineur`.
 
 ## How far to trust it
 
@@ -116,19 +124,21 @@ PR.
 - `severity`: `bloquant` · `majeur` · `mineur`
 - `category`: `troncature` · `debordement` · `chevauchement` · `contraste` ·
   `alignement` · `etat-vide` · `theme` · `mise-en-page` · `regression`
-- `origin`: `introduit` · `preexistant` · `audit` (no comparison)
+- `origin`: `introduit` · `preexistant` · `indetermine` (no usable
+  reference) · `audit` (no comparison)
 - `source`: `vision` · `dom` · `vision+dom`
 - `capture`: `scenario/agent/view-theme/screen`; `box` in CSS pixels
 - `id` is stable between runs as long as the defect stays on the same element
 
 The top level also carries `verdict`, `stats`, `gaps` (what was not
-covered and why) and `screens` (one sentence per changed screen).
+covered and why), `added` (new screens) and `screens` (one sentence per
+changed screen).
 
 ## Cost and data
 
 - The judge runs through the `claude` CLI of the machine and spends its
-  quota. The cap is 24 calls per run (`--max-calls`); past it the run is
-  `incomplet` and lists the screens left out.
+  quota. The cap is 24 calls per run, retries included (`--max-calls`); past
+  it the run is `incomplet` and lists the screens left out.
 - Captures come from the mock (`tauri-mock.js`, `ui-scenario.js`): fictional
   data only. They are sent to Anthropic by the judge. Never point this tool
   at a live daemon: session names and conversations would leave the machine.
@@ -140,7 +150,8 @@ covered and why) and `screens` (one sentence per changed screen).
   `key: true` if every UI PR should cover it, and give it an `expect`: the
   proof that the capture shows the state its title announces. Without one,
   a mock that drifts from the client renders another screen and stays green.
-  It must hold for every agent: the `ui-lint` CI job walks all of them.
+  It is mandatory on key screens, and must hold for every agent: the
+  `ui-lint` CI job walks all of them.
 - **Judge too strict or too lax.** Edit `client/tests/visual/rubric.md`
   (what counts as a defect, severities, deliberate design choices).
 - **After touching the rubric, the default model or the thresholds**, run

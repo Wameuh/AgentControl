@@ -128,8 +128,6 @@ export async function judge(groups, { model = "opus", effort = "medium", compare
       res.verdicts.set(g.key, JSON.parse(readFileSync(file, "utf8")));
       res.cached++;
       onDone(g, "cache");
-    } else if (todo.length >= maxCalls) {
-      res.failed.set(g.key, `plafond de ${maxCalls} appels atteint (--max-calls)`);
     } else todo.push({ g, content, schema, file });
   }
   let next = 0, down = null;
@@ -138,6 +136,11 @@ export async function judge(groups, { model = "opus", effort = "medium", compare
       const { g, content, schema, file } = todo[next++];
       let error = down;
       for (let i = 0; i < 2 && !down; i++) {
+        if (res.calls >= maxCalls) {
+          // Relances comprises : c'est le quota consommé qui est plafonné.
+          error ??= new Error(`plafond de ${maxCalls} appels atteint (--max-calls)`);
+          break;
+        }
         try {
           res.calls++;
           const r = await runClaude({ system, content, schema, model, effort, timeout });

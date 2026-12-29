@@ -33,6 +33,23 @@ export function resolveRange(ref) {
   };
 }
 
+/** Identifiants d'écrans déclarés dans le source d'une table SCREENS. */
+export const screenIds = (src) => new Set([...src.matchAll(/^\s*\{ id: "([\w-]+)"/gm)].map((m) => m[1]));
+
+/** Écrans que le harnais connaissait au commit `sha` : ce qui n'y figure
+ *  pas est réellement nouveau. null si la liste est illisible (commit
+ *  antérieur à la galerie). ui-gallery.mjs portait la table avant son
+ *  découpage. */
+export function screensAt(sha) {
+  for (const f of ["tests/gallery/screens.mjs", "tests/ui-gallery.mjs"]) {
+    try {
+      const ids = screenIds(git("show", `${sha}:./${f}`));
+      if (ids.size) return ids;
+    } catch { /* fichier absent à ce commit */ }
+  }
+  return null;
+}
+
 /** Build du client au commit `sha` (≈ 15 s la première fois). */
 export function baseDist(sha, log) {
   const dir = join(CACHE, "dist", sha);

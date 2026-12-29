@@ -5,6 +5,7 @@ const TITLE = { ok: "rien d'introduit de grave", echec: "défauts introduits", i
 const MARK = { ok: "✅", echec: "❌", incomplet: "⚠️" };
 const box = (b) => (b ? `x ${b.x}, y ${b.y}, ${b.w}×${b.h}` : "—");
 const plural = (n, s) => `${n} ${s}${n > 1 ? "s" : ""}`;
+const UNSURE = (f) => (f.origin === "indetermine" ? " · origine indéterminée, pas d'image de référence" : "");
 /** Ce qui demande une action, puis le reste. En audit rien ne bloque : la
  *  gravité seule sépare. */
 const primary = (r) => r.findings.filter((f) => (r.base ? f.blocking : f.severity !== "mineur"));
@@ -15,7 +16,7 @@ const heading = (r) => (r.base ? `Contrôle visuel : ${TITLE[r.verdict]}`
 function summary(r) {
   const s = r.stats;
   const parts = [plural(s.captured, "écran capturé").replace("écran capturés", "écrans capturés")];
-  if (r.base) parts.push(`${s.changed} modifié${s.changed > 1 ? "s" : ""}`, `${s.added} sans avant`);
+  if (r.base) parts.push(`${s.changed} modifié${s.changed > 1 ? "s" : ""}`, ...(s.added ? [`${s.added} nouveau${s.added > 1 ? "x" : ""}`] : []));
   if (!r.judge) parts.push("juge vision désactivé");
   else if (!r.judge.calls && !r.judge.cached) parts.push("aucun écran à juger");
   else parts.push(`${s.judged} jugé${s.judged > 1 ? "s" : ""}${s.covered ? ` (+${s.covered} couverts par un écran identique)` : ""}`,
@@ -32,9 +33,9 @@ export function markdown(r) {
     `- **Écran** : \`${f.capture}\`${f.also.length ? ` (aussi : ${f.also.slice(0, 4).map((k) => `\`${k}\``).join(", ")}${f.also.length > 4 ? `, +${f.also.length - 4}` : ""})` : ""}`,
     `- **Où** : ${f.selector ? `\`${f.selector}\`` : "élément non identifié"}${f.text ? ` « ${f.text} »` : ""} — ${box(f.box)}`,
     `- **Constat** : ${f.observed}`,
-    `- **Preuve** : ${f.crop ? `\`${f.crop}\`` : "—"} · source ${f.source}, confiance ${f.confidence.toFixed(2)}${f.grounded ? "" : " · texte cité introuvable dans la page"} · \`${f.id}\``, ""];
+    `- **Preuve** : ${f.crop ? `\`${f.crop}\`` : "—"} · source ${f.source}, confiance ${f.confidence.toFixed(2)}${UNSURE(f)}${f.grounded ? "" : " · texte cité introuvable dans la page"} · \`${f.id}\``, ""];
   const line = (f) => `- [${f.severity} · ${f.category}] ${f.title} — \`${f.selector ?? "?"}\`, \`${f.capture}\`${f.also.length ? ` +${f.also.length}` : ""}` +
-    `${f.source === "dom" ? "" : ` : ${f.observed}`} (\`${f.id}\`)`;
+    `${f.source === "dom" ? "" : ` : ${f.observed}`}${UNSURE(f)} (\`${f.id}\`)`;
   const brief = (title, list, max) => {
     if (!list.length) return;
     out.push(`## ${title}`, "", ...list.slice(0, max).map(line));
@@ -44,8 +45,8 @@ export function markdown(r) {
   if (r.gaps.length) {
     out.push("## Non couvert", "", ...r.gaps.map((g) => `- \`${g.capture}\` — ${g.reason}`), "");
   }
-  if (r.base_missing.length)
-    out.push("## Sans avant, jugés en entier", "", ...r.base_missing.map((b) => `- \`${b.capture}\` — absent de la base : ${b.reason}`), "");
+  if (r.added.length)
+    out.push("## Nouveaux écrans, jugés en entier", "", ...r.added.map((k) => `- \`${k}\``), "");
   const fix = primary(r);
   if (fix.length) out.push(r.base ? "## À corriger" : "## Bloquants et majeurs", "", ...fix.flatMap(item));
   brief(r.base ? "À vérifier" : "Mineurs", secondary(r), 30);
