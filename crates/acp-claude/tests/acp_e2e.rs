@@ -1486,12 +1486,13 @@ async fn usage_size_lane_follows_resolved_form_not_selector() {
         .filter_map(|n| update_of(n, "usage_update"))
         .filter_map(|u| u["size"].as_u64())
         .collect();
-    // Le 1er snapshot du tour 1 ignore le repli (fable inconnu → 200k) ;
-    // dès la preuve modelUsage et pour tout le tour 2 : 1M — jamais
-    // les 200k de la lane décorée.
+    // Le 1er snapshot du tour 1 ignore le repli (claude-fable-5 est
+    // dans la table mesurée 1M, #579 — sans beta requis) ;
+    // modelUsage confirme ensuite : 1M partout — jamais les 200k de
+    // la lane décorée.
     assert_eq!(
         sizes,
-        vec![200_000, 1_000_000, 1_000_000, 1_000_000],
+        vec![1_000_000, 1_000_000, 1_000_000, 1_000_000],
         "séquence de tailles inattendue: {sizes:?}"
     );
     // ... et le sélecteur demandé reste annoncé tel quel : i.model
@@ -1721,6 +1722,196 @@ async fn usage_size_resets_on_reinit_after_full_id_model() {
         sizes,
         vec![1_000_000, 1_000_000, 200_000, 200_000],
         "séquence de tailles inattendue: {sizes:?}"
+    );
+}
+
+// ---------------------------------------------------------------------------
+// #579 : vérité terrain CLI 2.1.x — modelUsage.contextWindow mesure
+// 1M pour toute la génération 5.x (et opus 4.7/4.8) SANS beta, 200k
+// pour 4.6 et antérieures. Le repli suit cette table ; le beta
+// `context-1m` ne sert plus qu'aux modèles hors table.
+// ---------------------------------------------------------------------------
+
+#[tokio::test]
+async fn usage_size_fallback_uses_measured_window_table() {
+    let asst = |model: &str, input: u64| {
+        json!({"type":"assistant","message":{"role":"assistant","model":model,
+            "content":[{"type":"text","text":"x"}],
+            "usage":{"input_tokens":input,"output_tokens":5,
+                "cache_read_input_tokens":1000,
+                "cache_creation_input_tokens":0}}})
+    };
+    let result = json!({"type":"result","subtype":"success","is_error":false,
+        "stop_reason":"end_turn",
+        "usage":{"input_tokens":1,"output_tokens":1},
+        "total_cost_usd":0.0,"modelUsage":{}});
+    let init_evt = |model: &str| {
+        json!({"type":"system","subtype":"init","session_id":"native-1",
+            "permissionMode":"default","model":model})
+    };
+    // Re-init vers un autre modèle à chaque tour : isole le repli
+    // (usage_size + plancher réinitialisés, modelUsage vide).
+    let turns = json!([
+        [
+            init_evt("claude-opus-5-6"),
+            asst("claude-opus-5-6", 100),
+            result.clone()
+        ],
+        [
+            init_evt("claude-haiku-5-5"),
+            asst("claude-haiku-5-5", 100),
+            result.clone()
+        ],
+        [
+            init_evt("claude-opus-4-6"),
+            asst("claude-opus-4-6", 100),
+            result.clone()
+        ]
+    ]);
+    let (mut c, _d) = start(init_scenario(turns)).await;
+    let r = handshake(&mut c).await;
+    let sid = r["sessionId"].as_str().unwrap().to_string();
+
+    send_prompt(&mut c, &sid, "one").await;
+    send_prompt(&mut c, &sid, "two").await;
+    send_prompt(&mut c, &sid, "three").await;
+
+    let sizes: Vec<u64> = c
+        .notes
+        .lock()
+        .unwrap()
+        .iter()
+        .filter_map(|n| update_of(n, "usage_update"))
+        .filter_map(|u| u["size"].as_u64())
+        .collect();
+    // Chaque tour émet le snapshot assistant puis la ré-émission du
+    // result : 1M pour les modèles 5.x (opus ET haiku — plus de
+    // 200k pour haiku), 200k pour opus 4.6. Aucun beta dans les init.
+    assert_eq!(
+        sizes,
+        vec![1_000_000, 1_000_000, 1_000_000, 1_000_000, 200_000, 200_000],
+        "repli table mesurée incorrect: {sizes:?}"
+    );
+}
+
+// #579 : invariant auto-guérissant — `used` est une borne inférieure
+// de la fenêtre. Si la découverte sous-estime (ici : table 200k pour
+// opus-4-6 alors que l'usage atteint 250k/300k, et modelUsage
+// confirme même un cw=200k), size est clampe à l'usage observé :
+// la jauge ne peut plus afficher used > size.
+// ---------------------------------------------------------------------------
+
+#[tokio::test]
+async fn usage_size_floor_clamps_underestimated_window() {
+    let asst = |model: &str, input: u64, cache_read: u64| {
+        json!({"type":"assistant","message":{"role":"assistant","model":model,
+            "content":[{"type":"text","text":"x"}],
+            "usage":{"input_tokens":input,"output_tokens":5,
+                "cache_read_input_tokens":cache_read,
+                "cache_creation_input_tokens":0}}})
+    };
+    let init_evt = json!({"type":"system","subtype":"init","session_id":"native-1",
+        "permissionMode":"default","model":"claude-opus-4-6"});
+    let turn = json!([
+        init_evt,
+        asst("claude-opus-4-6", 100000, 150000),   // used = 250k > fenêtre 200k
+        asst("claude-opus-4-6", 150000, 150000),   // used = 300k
+        {"type":"result","subtype":"success","is_error":false,
+            "stop_reason":"end_turn",
+            "usage":{"input_tokens":1,"output_tokens":1},
+            "total_cost_usd":0.0,
+            "modelUsage":{"claude-opus-4-6":{"contextWindow":200000}}}
+    ]);
+    let mut scen = init_scenario(json!([turn]));
+    scen["default_turn"] = json!([]);
+    let (mut c, _d) = start(scen).await;
+    let r = handshake(&mut c).await;
+    let sid = r["sessionId"].as_str().unwrap().to_string();
+
+    send_prompt(&mut c, &sid, "one").await;
+
+    let updates: Vec<Value> = c
+        .notes
+        .lock()
+        .unwrap()
+        .iter()
+        .filter_map(|n| update_of(n, "usage_update").cloned())
+        .collect();
+    assert!(updates.len() >= 3, "usage_update manquantes: {updates:?}");
+    // Jamais used > size : le plancher monte avec l'usage.
+    for u in &updates {
+        let used = u["used"].as_u64().unwrap();
+        let size = u["size"].as_u64().unwrap();
+        assert!(
+            size >= used,
+            "jauge impossible used={used} size={size}: {u}"
+        );
+    }
+    // Snapshot 250k → size clampe à 250k ; snapshot 300k → 300k ;
+    // ré-émission du result (context_used=300k) → 300k.
+    assert_eq!(updates[0]["size"], 250_000, "{updates:?}");
+    assert_eq!(updates[1]["size"], 300_000, "{updates:?}");
+    assert_eq!(
+        *updates.last().unwrap().get("size").unwrap(),
+        json!(300_000)
+    );
+}
+
+// #579 : modelUsage contradictoire — une entrée exact-key du modèle
+// principal (1M) cohabite avec une entrée canonicalModel-only d'une
+// lane secondaire (200k). L'ancienne règle « preuves consensus »
+// rendait None à jamais ; la clé exacte du candidat prioritaire
+// tranche.
+// ---------------------------------------------------------------------------
+
+#[tokio::test]
+async fn usage_size_contradictory_proofs_exact_key_wins() {
+    let asst = |model: &str, input: u64| {
+        json!({"type":"assistant","message":{"role":"assistant","model":model,
+            "content":[{"type":"text","text":"x"}],
+            "usage":{"input_tokens":input,"output_tokens":5,
+                "cache_read_input_tokens":1000,
+                "cache_creation_input_tokens":0}}})
+    };
+    let init_evt = json!({"type":"system","subtype":"init","session_id":"native-1",
+        "permissionMode":"default","model":"claude-opus-9"});
+    let turn = json!([
+        init_evt,
+        asst("claude-opus-9", 1000),
+        {"type":"result","subtype":"success","is_error":false,
+            "stop_reason":"end_turn",
+            "usage":{"input_tokens":1,"output_tokens":1},
+            "total_cost_usd":0.0,
+            "modelUsage":{
+                "claude-opus-9":{"contextWindow":1000000,
+                    "canonicalModel":"claude-opus-9"},
+                "claude-opus-9-lane-b":{"contextWindow":200000,
+                    "canonicalModel":"claude-opus-9"}}}
+    ]);
+    let mut scen = init_scenario(json!([turn]));
+    scen["default_turn"] = json!([]);
+    let (mut c, _d) = start(scen).await;
+    let r = handshake(&mut c).await;
+    let sid = r["sessionId"].as_str().unwrap().to_string();
+
+    send_prompt(&mut c, &sid, "one").await;
+
+    let sizes: Vec<u64> = c
+        .notes
+        .lock()
+        .unwrap()
+        .iter()
+        .filter_map(|n| update_of(n, "usage_update"))
+        .filter_map(|u| u["size"].as_u64())
+        .collect();
+    // Sans beta : le repli pour claude-opus-9 (inconnu) est 200k —
+    // le snapshot l'affiche ; la clé exacte modelUsage doit apprendre
+    // 1M à la fin du tour (avant : preuves contradictoires → None →
+    // 200k pour toujours).
+    assert_eq!(
+        sizes,
+        vec![200_000, 1_000_000],
+        "clé exacte n'a pas départagé: {sizes:?}"
     );
 }
 
