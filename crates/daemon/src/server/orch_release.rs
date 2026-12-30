@@ -633,6 +633,7 @@ impl Daemon {
     /// `true` = item backlog réellement créé — l'appelant ne marque
     /// `release_alarms` que sur ce succès (un échec doit être retenté
     /// à la passe suivante, pas taire l'alarme).
+    #[allow(clippy::too_many_arguments)]
     async fn orch_release_add_item(
         &self,
         bin: &str,
