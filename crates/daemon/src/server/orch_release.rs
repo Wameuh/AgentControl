@@ -11,10 +11,12 @@
 //! les preuves doivent être capturées PENDANT que le run est frais.
 //!
 //! À chaque `ci_watch_secs`, pour chaque workspace routé github.com :
-//! `gh run list` → runs `push`/`workflow_dispatch` sur refs `v*`, on
-//! ne retient QUE le plus récent (un tag plus récent supplante le
-//! précédent — même règle que `tools/tag_release_gap.py` : seul le
-//! rc max du cycle compte). Sur ce run :
+//! `gh api …/actions/runs` paginé sur la fenêtre lookback (tous les
+//! runs — pas de top-N qui laisserait fuir un tag sur repo actif) →
+//! runs `push`/`workflow_dispatch` sur refs `v*`, on ne retient QUE le
+//! plus récent (un tag plus récent supplante le précédent — même
+//! règle que `tools/tag_release_gap.py` : seul le rc max du cycle
+//! compte). Sur ce run :
 //!
 //! - **auto-retry** : toutes les jobs cancelled/failure sans
 //!   `runner_name` (signature « jamais pourvu de runner » — la même
@@ -77,12 +79,14 @@ struct RunJob {
     runner_name: String,
 }
 
-/// Run `gh run list --json` → champs utiles.
+/// Run `actions/runs` → champs utiles.
 #[derive(Debug, Clone)]
 struct TagRun {
     id: u64,
     /// Ref du tag (`vX.Y.Z[-rc.N]`).
     tag: String,
+    /// `push` | `workflow_dispatch` | …
+    event: String,
     status: String,
     /// `run_attempt` — 1 = premier essai.
     attempt: u64,
@@ -167,23 +171,38 @@ fn run_action(run: &TagRun, jobs: &[RunJob], retried: bool, now: f64) -> RunActi
     }
 }
 
-/// Parse une ligne `gh run list --json` → TagRun (horodatages RFC3339
-/// → epoch). None si incomplet.
-fn parse_tag_run(v: &Value) -> Option<TagRun> {
-    let ts = |k: &str| {
-        chrono::DateTime::parse_from_rfc3339(v[k].as_str()?)
+/// Parse une ligne TSV du endpoint `actions/runs` (colonnes :
+/// id, head_branch, event, status, conclusion, run_attempt,
+/// created_at, updated_at, html_url) → TagRun. None si incomplet.
+fn parse_tag_run(l: &str) -> Option<TagRun> {
+    let ts = |s: &str| {
+        chrono::DateTime::parse_from_rfc3339(s)
             .ok()
             .map(|d| d.timestamp_millis() as f64 / 1000.0)
     };
+    let mut it = l.split('\t');
+    let id = it.next()?.parse().ok()?;
+    let tag = it.next()?.to_string();
+    let event = it.next().unwrap_or("").to_string();
+    let status = it.next()?.to_string();
+    let conclusion = it.next().unwrap_or("").to_string();
+    let attempt = it.next().and_then(|s| s.parse().ok()).unwrap_or(1);
+    let created_at = ts(it.next()?)?;
+    // updated_at absent/en échec → created_at (borne conservative :
+    // l'âge « mauvais état » ne peut pas être surestimé à 0).
+    let updated_raw = it.next().unwrap_or("");
+    let updated_at = ts(updated_raw).unwrap_or(created_at);
+    let url = it.next().unwrap_or("").to_string();
     Some(TagRun {
-        id: v["databaseId"].as_u64()?,
-        tag: v["headBranch"].as_str()?.to_string(),
-        status: v["status"].as_str()?.to_string(),
-        attempt: v["attempt"].as_u64().unwrap_or(1),
-        conclusion: v["conclusion"].as_str().unwrap_or("").to_string(),
-        created_at: ts("createdAt")?,
-        updated_at: ts("updatedAt").or_else(|| ts("createdAt")).unwrap_or(0.0),
-        url: v["url"].as_str().unwrap_or("").to_string(),
+        id,
+        tag,
+        event,
+        status,
+        attempt,
+        conclusion,
+        created_at,
+        updated_at,
+        url,
     })
 }
 
@@ -267,27 +286,22 @@ impl Daemon {
         .unwrap_or_default();
 
         for (label, repo, path) in resolved {
-            // Runs de la fenêtre de sondage — `--created` garantit que
-            // le `--limit 60` couvre toute la lookback même sur un
-            // repo à forte cadence de runs.
-            // `--created` accepte la syntaxe search (`>=YYYY-MM-DD`) —
-            // la borne fine reste le filtre client RELEASE_LOOKBACK_S.
+            // TOUS les runs de la fenêtre — endpoint REST paginé
+            // (`--paginate`), pas `gh run list --limit` : un top-N
+            // tronqué laisserait un run v* échapper à l'inspection
+            // sur un repo à forte cadence (runs skipped de PR draft
+            // compris). `created` = borne date (syntaxe search) ; la
+            // borne fine reste le filtre client RELEASE_LOOKBACK_S.
             let since = chrono::DateTime::from_timestamp((now - RELEASE_LOOKBACK_S) as i64, 0)
                 .map(|d| d.format("%Y-%m-%d").to_string())
                 .unwrap_or_default();
-            let Ok((rc, out, err)) = run_out(
+            let Ok((rc, runs_out, err)) = run_out(
                 &[
-                    "gh",
-                    "run",
-                    "list",
-                    "--repo",
-                    &repo,
-                    "--limit",
-                    "60",
-                    "--created",
-                    &format!(">={since}"),
-                    "--json",
-                    "databaseId,headBranch,event,status,conclusion,attempt,createdAt,updatedAt,url",
+                    "gh", "api",
+                    &format!("repos/{repo}/actions/runs?per_page=100&created=%3E%3D{since}"),
+                    "--paginate",
+                    "--jq",
+                    ".workflow_runs[] | [.id, .head_branch, .event, .status, (.conclusion // \"\"), .run_attempt, .created_at, .updated_at, .html_url] | @tsv",
                 ],
                 &path,
             )
@@ -296,26 +310,47 @@ impl Daemon {
                 continue;
             };
             if rc != 0 {
-                warn!("orchestrator: release_watch `gh run list` {repo} rc={rc} err={err}");
+                warn!("orchestrator: release_watch `gh api runs` {repo} rc={rc} err={err}");
                 continue;
             }
-            let Ok(list) = serde_json::from_str::<Value>(&out) else {
+            // Tags `v*` réels du repo — un HEAD de branche nommé `v…`
+            // produirait les mêmes runs `push` sans être une release ;
+            // et un tag supprimé ne doit plus être retouché. Réfs
+            // `refs/tags/v*` (annotated tags inclus), `^{}` élagué.
+            let Ok((rc, tags_out, _)) = run_out(
+                &[
+                    "gh",
+                    "api",
+                    &format!("repos/{repo}/git/matching-refs/tags/v"),
+                ],
+                &path,
+            )
+            .await
+            else {
                 continue;
             };
-            // Run candidat = plus récent run de tag v* — un tag plus
+            if rc != 0 {
+                continue;
+            }
+            let tags: std::collections::HashSet<String> = serde_json::from_str::<Value>(&tags_out)
+                .ok()
+                .and_then(|v| v.as_array().cloned())
+                .unwrap_or_default()
+                .iter()
+                .filter_map(|r| r["ref"].as_str())
+                .filter_map(|r| r.strip_prefix("refs/tags/"))
+                .map(|t| t.trim_end_matches("^{}").to_string())
+                .collect();
+            // Run candidat = plus récent run de TAG v* — un tag plus
             // récent supplante les précédents (release en vol unique).
-            let candidate = list
-                .as_array()
-                .into_iter()
-                .flatten()
-                .filter(|v| {
-                    matches!(
-                        v["event"].as_str(),
-                        Some("push") | Some("workflow_dispatch")
-                    ) && v["headBranch"].as_str().is_some_and(|b| b.starts_with('v'))
-                })
+            let candidate = runs_out
+                .lines()
                 .filter_map(parse_tag_run)
-                .filter(|r| now - r.created_at <= RELEASE_LOOKBACK_S)
+                .filter(|r| {
+                    matches!(r.event.as_str(), "push" | "workflow_dispatch")
+                        && tags.contains(&r.tag)
+                        && now - r.created_at <= RELEASE_LOOKBACK_S
+                })
                 .max_by(|a, b| a.created_at.total_cmp(&b.created_at));
             let Some(run) = candidate else { continue };
             if run.status != "completed" {
@@ -358,7 +393,11 @@ impl Daemon {
             match run_action(&run, &jobs, retried, now) {
                 RunAction::Ignore => {}
                 RunAction::Retry => {
-                    let Ok((rc, _, err)) = run_out(
+                    // Tenter une fois, succès ou refus : un `gh run
+                    // rerun` en échec persistant (permissions, run non
+                    // rejouable) ne doit pas boucler à chaque passe —
+                    // l'alarme grace-path reste le filet.
+                    match run_out(
                         &[
                             "gh",
                             "run",
@@ -371,21 +410,24 @@ impl Daemon {
                         &path,
                     )
                     .await
-                    else {
-                        continue;
-                    };
-                    if rc == 0 {
-                        info!(
-                            "orchestrator: release_watch — rerun --failed {} ({})",
-                            run.id, run.tag
-                        );
-                        st.release_retried.insert(key, now);
-                    } else {
-                        warn!(
-                            "orchestrator: release_watch rerun {} rc={rc} err={err}",
-                            run.id
-                        );
+                    {
+                        Ok((0, _, _)) => {
+                            info!(
+                                "orchestrator: release_watch — rerun --failed {} ({})",
+                                run.id, run.tag
+                            );
+                        }
+                        Ok((rc, _, err)) => {
+                            warn!(
+                                "orchestrator: release_watch rerun {} rc={rc} err={err}",
+                                run.id
+                            );
+                        }
+                        Err(e) => {
+                            warn!("orchestrator: release_watch rerun {} : {e}", run.id);
+                        }
                     }
+                    st.release_retried.insert(key, now);
                 }
                 RunAction::Alarm => {
                     if st.release_alarms.contains_key(&key) {
@@ -410,9 +452,16 @@ impl Daemon {
                     let logdir = self
                         .capture_release_logs(&repo, &path, &run, &jobs, &sdir)
                         .await;
-                    self.orch_release_add_item(bin, cfg, &label, &repo, &run, &jobs, &logdir)
-                        .await;
-                    st.release_alarms.insert(key, now);
+                    // `release_alarms` n'est marqué QUE si l'item a
+                    // réellement été créé — sinon la prochaine passe
+                    // retente (un échec d'`agentbacklog` ne doit pas
+                    // taire l'alarme à jamais).
+                    if self
+                        .orch_release_add_item(bin, cfg, &label, &repo, &run, &jobs, &logdir)
+                        .await
+                    {
+                        st.release_alarms.insert(key, now);
+                    }
                 }
             }
         }
@@ -443,13 +492,16 @@ impl Daemon {
             return None;
         }
         // Métadonnées du run — le diagnostic timing/runner passe par
-        // là même quand les logs sont déjà purgés.
+        // là même quand les logs sont déjà purgés. `--paginate --slurp`
+        // (sans --jq, incompatible) → tableau JSON des pages : un
+        // fichier jobs.json valide quelle que soit la pagination.
         if let Ok((rc, out, _)) = run_out(
             &[
                 "gh",
                 "api",
                 &format!("repos/{repo}/actions/runs/{}/jobs?per_page=100", run.id),
                 "--paginate",
+                "--slurp",
             ],
             cwd,
         )
@@ -508,6 +560,9 @@ impl Daemon {
     /// `agentbacklog --add` de l'item « release rouge » — même patron
     /// que `orch_ci_add_item` : `--repo <label>` pour un workspace
     /// routé, `--bump` en suivi, `--no-plan` sous plan_review.
+    /// `true` = item backlog réellement créé — l'appelant ne marque
+    /// `release_alarms` que sur ce succès (un échec doit être retenté
+    /// à la passe suivante, pas taire l'alarme).
     async fn orch_release_add_item(
         &self,
         bin: &str,
@@ -517,7 +572,7 @@ impl Daemon {
         run: &TagRun,
         jobs: &[RunJob],
         logdir: &Option<PathBuf>,
-    ) {
+    ) -> bool {
         let target_ws = if label.is_empty() {
             cfg.workspace.clone()
         } else {
@@ -600,11 +655,11 @@ impl Daemon {
         argv.push("--json");
         let target = PathBuf::from(&target_ws);
         let Ok((rc, out, err)) = run_out(&argv, &target).await else {
-            return;
+            return false;
         };
         if rc != 0 {
             warn!("orchestrator: release_watch item add rc={rc} err={err}");
-            return;
+            return false;
         }
         let id = serde_json::from_str::<Value>(&out)
             .ok()
@@ -621,6 +676,7 @@ impl Daemon {
         if let Some(id) = id {
             let _ = run_out(&[bin, "--bump", &id.to_string()], &target).await;
         }
+        true
     }
 }
 
@@ -644,6 +700,7 @@ mod tests {
             TagRun {
                 id: 42,
                 tag: "v1.0.0-rc.1".into(),
+                event: "push".into(),
                 status: "completed".into(),
                 attempt,
                 conclusion: concl.into(),

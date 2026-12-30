@@ -425,8 +425,9 @@ pub(crate) fn params_schema(dyn_: &DynChoices, agents: &[String]) -> Vec<ParamSp
         ps(
             "ci_watch_secs",
             "CI probe period (s)",
-            "cadence of the integration-branch CI probe — independent \
-             of poll_secs (checks only move on pushes)",
+            "cadence of the integration-branch AND release/tag-run CI \
+             probes — independent of poll_secs (checks only move on \
+             pushes/tags)",
             ParamKind::Int,
             Some("300"),
         ),
