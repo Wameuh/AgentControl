@@ -422,6 +422,19 @@ pub(crate) struct OrchPersist {
     /// cadence `ci_watch_secs` indépendante du tick.
     #[serde(default)]
     pub ci_watch_at: f64,
+    /// Epoch de la dernière passe du watcher releases
+    /// (`release_watch_at`, server/orch_release.rs) — même cadence
+    /// `ci_watch_secs`, horloge propre pour ne pas sauter une passe.
+    #[serde(default)]
+    pub release_watch_at: f64,
+    /// `repo#run_id` → epoch du `gh run rerun --failed` auto — une
+    /// seule relance automatique par run de tag (puis alarme).
+    #[serde(default)]
+    pub release_retried: HashMap<String, f64>,
+    /// `repo#run_id` → epoch de l'item backlog d'alarme créé — une
+    /// seule alarme par run (la dédup recoupe les items non soldés).
+    #[serde(default)]
+    pub release_alarms: HashMap<String, f64>,
     /// Items spec'd (`agent=`) sautés au dernier tick faute de slot
     /// compatible — même contenu que le détail « waiting: … » du
     /// statut. Sert de baseline aux logs de transition : un warn par
@@ -1805,6 +1818,13 @@ impl Daemon {
         // rouge — `pending` est déjà matérialisé, l'item ne sera
         // dispatché qu'au tick suivant. Best-effort interne.
         self.orch_ci_watch(bin, cfg, ws, &tasks, &mut st).await;
+
+        // Watcher des builds de tag/release (server/orch_release.rs) :
+        // auto-retry unique des annulations plateforme sur le dernier
+        // run `v*`, item backlog au rouge/récidive + capture des logs
+        // avant purge — une branche verte ne garantit pas une release
+        // publiée. Même garde `ci_watch`, cadence propre.
+        self.orch_release_watch(bin, cfg, ws, &tasks, &mut st).await;
 
         // Un `orch off` en vol de cycle arrête tout : les étapes
         // suivantes (release, rm, nudge, spawn, garde PR) sont des

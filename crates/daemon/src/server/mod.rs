@@ -63,6 +63,10 @@ pub(crate) mod orch_gc;
 /// Pipeline plan→review→implémentation de l'orchestrateur
 /// (`plan_review=true`) — sessions planner/reviewer, verdicts, stall.
 pub(crate) mod orch_plan;
+/// Watcher des builds de tag/release (`ci_watch`) — auto-retry des
+/// annulations plateforme et item backlog au rouge (server/orch_ci.rs
+/// couvre les branches, orch_release.rs les tags).
+pub(crate) mod orch_release;
 /// Review de PR servie par le démon (`pr_review`) — passe séparée
 /// d'`orch_plan`, garde-fous propres (allowlist base, pool dédié).
 pub(crate) mod orch_review;

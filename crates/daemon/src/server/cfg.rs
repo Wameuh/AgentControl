@@ -667,6 +667,14 @@ pub struct OrchCfg {
     /// de `poll_secs` : les check-runs ne bougent qu'aux pushes.
     #[serde(default = "d300")]
     pub ci_watch_secs: u64,
+    /// Workflow de release surveillé par la sonde tag du ci_watch :
+    /// nom du fichier sous `.github/workflows/` (défaut `build.yml`).
+    /// Sans filtre, un `workflow_dispatch` manuel d'un autre workflow
+    /// (test.yml…) sur un tag `v*` masquerait le vrai build ou
+    /// déclencherait retry/alarme hors périmètre. `*` = tous les
+    /// workflows.
+    #[serde(default = "drelwf")]
+    pub release_workflow: String,
     /// Reviews PR simultanées max — pool SÉPARÉ de `max_workers` (les
     /// workers en attente d'une review ne doivent jamais affamer les
     /// reviews qu'ils attendent). Défaut 2.
@@ -751,6 +759,9 @@ fn d900() -> u64 {
 }
 fn d300() -> u64 {
     300
+}
+fn drelwf() -> String {
+    "build.yml".into()
 }
 fn dprefix() -> String {
     "Backlog-W".into()
@@ -874,6 +885,7 @@ impl Default for OrchCfg {
             reviewer_effort: String::new(),
             ci_watch: true,
             ci_watch_secs: 300,
+            release_workflow: drelwf(),
             pr_review_max_parallel: d2(),
             pr_review_timeout: d2700(),
             review_trigger_mode: dtrigmode(),
