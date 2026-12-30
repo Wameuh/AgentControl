@@ -240,6 +240,53 @@ fn parse_run_jobs(tsv: &str) -> Vec<RunJob> {
         .collect()
 }
 
+/// Mission du worker embarquée dans la description de l'item —
+/// deux variantes, la sortie doit être TERMINALE : `--release`
+/// remet l'item pending pour un autre worker qui prendrait
+/// exactement la même décision (boucle de workers sur un constat
+/// inchangé). Fix-forward → done_when pr_merged ; vérification →
+/// deliverable + `--done` explicite. Les `{tag}`/`{repo}`/`{run_id}`
+/// sont substitués ICI (format inline) — insérés dans `desc` comme
+/// valeur, ils resteraient littéraux sinon.
+fn release_mission(verify: bool, run: &TagRun, repo: &str) -> String {
+    let tag = run.tag.as_str();
+    let run_id = run.id;
+    if verify {
+        format!(
+            "MISSION (vérification — aucun fix n'est attendu de ta part) :\n\n\
+             1. Check whether the release already exists or a newer tag superseded this run \
+             (`gh release view {tag} --repo {repo}`, `gh run list --repo {repo} --branch {tag}`).\n\
+             2. If resolved or superseded: `agentbacklog --done <ID> --agent-id \"$AGENTCONTROL_SESSION\"` \
+             — terminal, do NOT `--release` (a following worker would reach the same conclusion).\n\
+             3. Otherwise this is the platform-flake recurrence the watcher exists to surface \
+             (runnerless cancellations ~15 min, macOS arm64 capacity — actions/runner#4833): \
+             the evidence is already snapshotted under the logs dir. You MAY try ONE manual \
+             `gh run rerun {run_id} --repo {repo} --failed` if it looks worth it; if it cancels \
+             again, do NOT retry further. Write your findings (timings, runner names, attempt count, \
+             log dir) as a note on the item (`agentbacklog --edit`/`--append-desc`), then \
+             `agentbacklog --done <ID> --agent-id \"$AGENTCONTROL_SESSION\"`.\n\
+             4. If the snapshot shows this is at least the THIRD occurrence of the ~15 min \
+             runnerless pattern, open a GitHub issue on `{repo}` summarizing the evidence \
+             (run ids, timings, log dir paths) BEFORE --done — that is the escalation channel \
+             for a systematic cause.\n\n\
+             Done = item closed via --done after verification (done_when=deliverable)."
+        )
+    } else {
+        format!(
+            "MISSION (fix-forward — un échec RÉEL sur runner, pas du flaky) :\n\n\
+             1. First check whether the release already exists or a newer run already fixed it \
+             (`gh release view {tag} --repo {repo}`, `gh run list --repo {repo} --branch {tag}`) — \
+             if the tag's release is published or superseded by a newer tag, `agentbacklog --done` \
+             the item (criteria met, nothing to merge).\n\
+             2. Otherwise fix forward per the repo's rules (dedicated worktree under the repo's \
+             worktree convention based on the integration branch → branch → push → draft PR → \
+             review → merge). The fix PR's own checks must be green.\n\n\
+             Done when the item's PR is merged (done_when=pr_merged) — or --done if step 1 \
+             showed nothing left to fix."
+        )
+    }
+}
+
 /// Élagage des maps `run → epoch` persistées : rétention 30 j,
 /// plafond 500 entrées (les plus récentes).
 fn prune_release_state(map: &mut HashMap<String, f64>, now: f64) {
@@ -637,41 +684,7 @@ impl Daemon {
         } else {
             label.to_string()
         };
-        // Deux missions distinctes — la sortie doit être TERMINALE :
-        // `--release` remet l'item pending pour un autre worker qui
-        // prendrait exactement la même décision (boucle de workers
-        // sur un constat inchangé). Fix-forward → done_when
-        // pr_merged ; vérification → deliverable + `--done` explicite.
-        let mission = if verify {
-            "MISSION (vérification — aucun fix n'est attendu de ta part) :\n\n\
-             1. Check whether the release already exists or a newer tag superseded this run \
-             (`gh release view {tag} --repo {repo}`, `gh run list --repo {repo} --branch {tag}`).\n\
-             2. If resolved or superseded: `agentbacklog --done <ID> --agent-id \"$AGENTCONTROL_SESSION\"` \
-             — terminal, do NOT `--release` (a following worker would reach the same conclusion).\n\
-             3. Otherwise this is the platform-flake recurrence the watcher exists to surface \
-             (runnerless cancellations ~15 min, macOS arm64 capacity — actions/runner#4833): \
-             the evidence is already snapshotted under the logs dir. You MAY try ONE manual \
-             `gh run rerun {run_id} --repo {repo} --failed` if it looks worth it; if it cancels \
-             again, do NOT retry further. Write your findings (timings, runner names, attempt count, \
-             log dir) as a note on the item (`agentbacklog --edit`/`--append-desc`), then \
-             `agentbacklog --done <ID> --agent-id \"$AGENTCONTROL_SESSION\"`.\n\
-             4. If the snapshot shows this is at least the THIRD occurrence of the ~15 min \
-             runnerless pattern, open a GitHub issue on `{repo}` summarizing the evidence \
-             (run ids, timings, log dir paths) BEFORE --done — that is the escalation channel \
-             for a systematic cause.\n\n\
-             Done = item closed via --done after verification (done_when=deliverable)."
-        } else {
-            "MISSION (fix-forward — un échec RÉEL sur runner, pas du flaky) :\n\n\
-             1. First check whether the release already exists or a newer run already fixed it \
-             (`gh release view {tag} --repo {repo}`, `gh run list --repo {repo} --branch {tag}`) — \
-             if the tag's release is published or superseded by a newer tag, `agentbacklog --done` \
-             the item (criteria met, nothing to merge).\n\
-             2. Otherwise fix forward per the repo's rules (dedicated worktree under the repo's \
-             worktree convention based on the integration branch → branch → push → draft PR → \
-             review → merge). The fix PR's own checks must be green.\n\n\
-             Done when the item's PR is merged (done_when=pr_merged) — or --done if step 1 \
-             showed nothing left to fix."
-        };
+        let mission = release_mission(verify, run, repo);
         let desc = format!(
             "[Item created automatically by backlog-orchestrator: release/tag build stuck or red.]\n\n\
              The orchestrator's release watch probed the LATEST `v*` tag run on `{repo}` \
@@ -836,5 +849,24 @@ mod tests {
         let (r, now) = run(1, "success", 1.0, 0.1);
         let jobs = vec![job("client-macos", "success", "macos-15")];
         assert_eq!(run_action(&r, &jobs, false, now), RunAction::Ignore);
+    }
+
+    #[test]
+    fn mission_substitutes_placeholders() {
+        // Régression review : les `{tag}`/`{repo}`/`{run_id}` de la
+        // mission doivent être RÉELS dans le texte — insérés comme
+        // valeur dans `desc`, ils resteraient littéraux sinon.
+        let (r, _now) = run(2, "cancelled", 1.0, 0.1);
+        for verify in [true, false] {
+            let m = release_mission(verify, &r, "Wameuh/AgentControl");
+            assert!(!m.contains("{tag}"), "placeholder {{tag}} restant");
+            assert!(!m.contains("{repo}"), "placeholder {{repo}} restant");
+            assert!(!m.contains("{run_id}"), "placeholder {{run_id}} restant");
+            assert!(m.contains("v1.0.0-rc.1"));
+            assert!(m.contains("Wameuh/AgentControl"));
+            if verify {
+                assert!(m.contains("gh run rerun 42 --repo Wameuh/AgentControl --failed"));
+            }
+        }
     }
 }
