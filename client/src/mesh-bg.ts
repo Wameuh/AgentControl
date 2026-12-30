@@ -28,9 +28,11 @@
     ember: { base: [21, 19, 18], light: [197, 111, 106], agent: [147, 173, 140] },
     lichen: { base: [16, 21, 18], light: [160, 186, 150], agent: [205, 182, 140] },
     night: { base: [12, 15, 20], light: [116, 138, 172], agent: [147, 173, 140] },
-    // Thème clair : même maillage, fond papier, accents nettement plus
-    // foncés que la base → lumière "négative" (facettes sombres, sobre)
-    paper: { base: [233, 229, 216], light: [138, 111, 62], agent: [88, 118, 78], dark: true },
+    // Thème clair : même maillage, fond papier. Les "lumières" du preset
+    // sont SOUSTRAITES de la base (mood.dark) — des teintes froides
+    // gardent le résidu dans la famille chaude de l'UI (crème/or) au
+    // lieu du gris-lavande qui jurait avec la palette papier.
+    paper: { base: [233, 229, 216], light: [150, 155, 180], agent: [160, 170, 195], dark: true },
   };
   const MAX_AGENTS = 4;
   const IDLE_AFTER_MS = 3000;
@@ -223,8 +225,14 @@
   function frame(time) {
     const dt = Math.min(64, time - lastTime || 16);
     lastTime = time;
-    update(time, dt);
-    draw();
+    // Frappe en cours → la scène gèle : ~600 tris canvas à 60 i/s
+    // volaient les frames de saisie (lag de frappe même session idle,
+    // #294). update() est sauté aussi → la reprise est continue, sans
+    // saut de phase ; le dernier frame reste affiché.
+    if (time >= yieldUntil) {
+      update(time, dt);
+      draw();
+    }
     frameId = window.requestAnimationFrame(frame);
   }
 
@@ -293,6 +301,17 @@
   document.addEventListener("visibilitychange", () => {
     if (document.hidden) stop();
     else start();
+  });
+  // Fenêtre sans focus (autre app, autre bureau) : le rendu continu
+  // continuait pour rien — on gèle, le retour focus reprend.
+  window.addEventListener("blur", stop);
+  window.addEventListener("focus", start);
+  // Rendement à la saisie : tout event `input` (champ message, renommage,
+  // filtre…) repousse l'échéance — le fond décoratif s'efface tant que
+  // l'utilisateur tape, reprend ~1.2 s après la dernière frappe.
+  let yieldUntil = 0;
+  document.addEventListener("input", () => {
+    yieldUntil = performance.now() + 1200;
   });
   const onMotionPreference = () => {
     // Sans préférence explicite, l'état suit le réglage OS.

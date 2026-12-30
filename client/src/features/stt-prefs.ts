@@ -30,7 +30,7 @@ export const setSttLang = (l: SttLang) => localStorage.setItem(LANG_KEY, l);
 /** Moteur : "sherpa" (modèle téléchargé, streaming natif) | "system"
  *  (SpeechRecognizer on-device Android, repli zéro-modèle). Défaut
  *  sherpa — le fallback système est opt-in (qualité/UX variables selon
- *  l'appareil, cf. stt-exploration.md §D). */
+ *  l'appareil, cf. docs/internal/stt-exploration.md §D). */
 export const sttEngine = (): SttEngine =>
   localStorage.getItem(ENGINE_KEY) === "system" ? "system" : "sherpa";
 

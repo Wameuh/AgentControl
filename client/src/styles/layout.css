@@ -1,5 +1,8 @@
 #app { position: relative; z-index: 1; display: flex; flex-direction: column; height: 100%; }
-#app-body { flex: 1; display: flex; min-height: 0; }
+/* relative : containing block du panneau fichiers en mode overlay
+   (.fp-overlay, fichiers.css) — le float s'ancre sous la titlebar et
+   au-dessus du statusbar, sans jamais toucher ni l'un ni l'autre. */
+#app-body { flex: 1; display: flex; min-height: 0; position: relative; }
 
 
 /* Hauteur totale de la titlebar — référence unique pour tout ce qui doit
@@ -26,7 +29,7 @@
 .tb-btns .ic { width: 14px; height: 14px; }
 .tb-btns button:hover { background: rgba(var(--tint-rgb), .1); color: var(--ink); }
 :root.light .tb-btns button:hover { background: rgba(var(--tint-rgb), .08); }
-#tb-close:hover { background: rgba(232, 148, 134, .3) !important; color: var(--red); }
+#tb-close:hover { background: color-mix(in srgb, var(--red) 30%, transparent) !important; color: var(--red); }
 
 /* Zones de resize fenêtre (plus de bordures natives sans decorations) */
 .resize-edge { position: fixed; z-index: 60; }
@@ -41,7 +44,7 @@
 /* Chip update dispo dans la titlebar */
 .tb-update {
   display: inline-flex; align-items: center; gap: 4px;
-  border: 1px solid var(--accent); color: var(--accent); background: transparent;
+  border: 1px solid var(--accent); color: var(--accent-ink); background: transparent;
   padding: 3px 10px; border-radius: 7px; font-size: 11.5px; font-weight: 500;
   cursor: pointer; flex: none; animation: pulse 2s infinite;
 }
@@ -66,10 +69,14 @@
    sous la titlebar, bord gauche de la sidebar, ligne du statusbar et
    titre coloré. Posé/retiré par applyConnChrome (core/chrome.ts). */
 :root.conn-tinted #titlebar { box-shadow: inset 0 -3px 0 var(--accent); }
-:root.conn-tinted #titlebar-title { color: var(--accent); }
+:root.conn-tinted #titlebar-title { color: var(--accent-ink); }
 :root.conn-tinted #sidebar { box-shadow: inset 3px 0 0 var(--accent); }
 :root.conn-tinted #statusbar { box-shadow: inset 0 1px 0 var(--accent); }
 #sb-left .conn-st { font-size:9px }
 #sb-left .conn-seg.clk { cursor:pointer }
 #sb-left .conn-seg.clk:hover { color:var(--ink) }
 .sb-sep { opacity:.4 }
+
+/* Segment `mem` cliquable de #sb-stats → dialogue de répartition. */
+#sb-stats .clk, #sb-stats.clk { cursor:pointer }
+#sb-stats .clk:hover, #sb-stats.clk:hover { color:var(--ink) }

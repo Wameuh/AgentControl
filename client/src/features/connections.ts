@@ -16,6 +16,7 @@ import { connKeyOf, connLabel } from "../core/conn";
 import { accentOf, isAndroid, type Accent } from "../core/chrome";
 import type { ConnLive } from "../core/types";
 import { t } from "../i18n";
+import { probeTransport, probeWatchdog } from "./telemetry";
 import { setAppIcon } from "./status";
 import { icon } from "../ui/icons";
 import { hideMenu, menuBtn, placeMenu } from "../ui/ctxmenu";
@@ -36,6 +37,22 @@ const SILENT_KILL_MS = 8_000;
  *  différentes), la conn serait sinon injouable sans jamais être
  *  recyclée. 6 ≈ 1 min de sondes en échec à 10 s d'intervalle. */
 const IGNORED_STRIKE_MAX = 6;
+/** Plafond élargi quand un flood explique les timeouts (#548) : un
+ *  replay `subscribe` annoncé encore en cours (replay_pending > 0) ou
+ *  des lignes-réponse qui continuent d'arriver (responses croît —
+ *  même tardives/orphelines) prouvent que le démon répond et que le
+ *  lien livre : les sondes expirent derrière la file, pas sur une
+ *  mort. 60 ≈ 10 min à 10 s d'intervalle — backstop en nombre ; la
+ *  borne effective est murale (EXCUSED_GRACE_MAX_MS) car le timeout
+ *  de sonde web vaut 60 s, pas l'intervalle watchdog. */
+const IGNORED_STRIKE_MAX_GRACE = 60;
+/** Borne TEMPS de la grâce flood (#548), calculée depuis la première
+ *  sonde excusée de la série — jamais réinitialisée par un changement
+ *  de régime (alternance flood/strict ne la prolonge pas). 15 min
+ *  couvre le pire transit d'un replay borné (~512 Kio) au-delà de
+ *  ~580 o/s ; au-delà, les pushes fluides avec RPC muet restent le
+ *  cas « injouable » que le plafond doit striker. */
+const EXCUSED_GRACE_MAX_MS = 15 * 60_000;
 
 /** Instantané transport renvoyé par le bridge (`_ac_transport`) : assez
  *  pour journaliser une mort/sonde sans deviner depuis les seuls timeouts. */
@@ -53,6 +70,12 @@ export interface AcTransport {
   /** Octets de la ligne NDJSON en cours de réception — une sonde en
    *  timeout pendant qu'un gros fetch se vide la voit monter. */
   rx_partial?: number;
+  /** Lignes-réponse reçues toutes confondues — croissance = le chemin
+   *  RPC répond en retard sous congestion (#548). */
+  responses?: number;
+  /** Events de replay `subscribe` encore attendus sur le fil —
+   *  > 0 pendant le rattrapage annoncé (#548). */
+  replay_pending?: number;
 }
 
 /** Une ligne compacte pour client.log : les compteurs bruts restent
@@ -69,8 +92,29 @@ export function fmtAcTransport(t?: AcTransport | null): string {
     `silent=${t.silent_ms ?? "?"}ms`,
     `txage=${t.tx_age_ms ?? "?"}ms`,
     `rxpart=${t.rx_partial ?? "?"}B`,
+    `resp=${t.responses ?? "?"}`,
+    `replay=${t.replay_pending ?? "?"}ev`,
   ];
   return ` [${parts.join(" ")}]`;
+}
+
+/** Payload télémétrie (#554) d'un événement watchdog : compteurs et
+ *  octets seulement — `conn` ne sert qu'au tag transport côté
+ *  télémétrie (l'hôte n'est jamais journalisé). */
+function wdInfo(
+  key: string,
+  v: {
+    silent_ms?: number;
+    _ac_transport?: AcTransport;
+    replay_pending?: number;
+  },
+) {
+  return {
+    conn: key,
+    silentMs: v.silent_ms ?? v._ac_transport?.silent_ms,
+    rxBytes: v._ac_transport?.rx_bytes,
+    replayPending: v._ac_transport?.replay_pending ?? v.replay_pending,
+  };
 }
 
 export class ConnectionManager {
@@ -90,10 +134,27 @@ export class ConnectionManager {
    *  ne doit pas déclencher un cycle de reconnexion complet. `conn-dead`
    *  (EOF réel du transport) reste instantané. */
   private strikes = new Map<string, number>();
-  /** Timeouts de sonde excusés d'affilée par conn (transport vivant) —
-   *  plafonnés par IGNORED_STRIKE_MAX : au-delà, le chemin RPC est
-   *  durablement bloqué et l'échec compte malgré le trafic. */
+  /** Timeouts de sonde excusés d'affilée SANS signal de flood (transport
+   *  vivant seul) — plafonnés par IGNORED_STRIKE_MAX : au-delà, le
+   *  chemin RPC est durablement bloqué et l'échec compte. */
   private ignored = new Map<string, number>();
+  /** Timeouts excusés SOUS flood expliqué (#548 : replay_pending > 0
+   *  ou réponses RPC qui progressent) — série séparée plafonnée par
+   *  IGNORED_STRIKE_MAX_GRACE et EXCUSED_GRACE_MAX_MS. */
+  private graceIgnored = new Map<string, number>();
+  /** Horodatage de la première sonde excusée de la série courante —
+   *  l'échéance murale EXCUSED_GRACE_MAX_MS court depuis là et survit
+   *  aux changements de régime flood↔strict (budget global, #548). */
+  private excusedSince = new Map<string, number>();
+  /** Grâce flood épuisée (compteur ou échéance atteints) — collante
+   *  jusqu'à la prochaine sonde saine : sans elle, un compteur remis
+   *  à zéro à chaque franchissement laisserait la grâce se répéter
+   *  indéfiniment sous flood continu (borne réelle = échéance seule). */
+  private graceDone = new Set<string>();
+  /** Dernier compteur `responses` vu par conn — sa croissance entre
+   *  deux sondes en échec prouve que des réponses RPC arrivent encore
+   *  (en retard) : grâce élargie, voir IGNORED_STRIKE_MAX_GRACE. */
+  private respSeen = new Map<string, number>();
   private gone = new Set<string>();
   /** Génération du client Rust courant (`_ac_gen` renvoyé par `connect`)
    *  — sonde / conn_error / conn-dead d'une gen antérieure = résultat
@@ -169,14 +230,46 @@ export class ConnectionManager {
       (k === "default" && this.caps.size === 1 ? [...this.caps.values()][0] : undefined);
   }
 
+  /** Capability par MÉTHODE RPC (#459) : `daemon_status.methods`
+   *  (proto::RPC_METHODS) énumère tout ce que le démon sait
+   *  désérialiser — le gate fiable pour les features récentes, au
+   *  lieu de découvrir « unknown variant » à l'appel.
+   *  `legacyFlag` = repli pour les démons postérieurs à la feature
+   *  mais antérieurs à l'annonce `methods` (flags booléens par
+   *  feature, ex. "usage_stats" pour les builds #448→#459) ; sans
+   *  flag ni liste → false = incapacité (feature récente). */
+  rpcCapable(k: string, method: string, legacyFlag?: string): boolean {
+    const c = this.cap(k);
+    const ms = c?.methods;
+    if (Array.isArray(ms)) return ms.includes(method);
+    return legacyFlag != null && c?.[legacyFlag] === true;
+  }
+
+  /** Signature des capabilities d'une conn — même empreinte que
+   *  capFlags() mais exposée : un panneau peut mémoriser « refusé
+   *  pour CETTE annonce » et purger le refus quand le statut change
+   *  (update du démon → nouvelle tentative licite, #459). */
+  capSig(k: string): string {
+    // Même résolution que cap() (fallback « default » mono-conn) +
+    // version : un upgrade/downgrade change l'empreinte même si les
+    // flags coïncident → le refus « unknown method » est purgé.
+    const c = this.cap(k) ?? {};
+    return `${this.capFlags(c)}|${String(c.version ?? "")}`;
+  }
+
   /** Flags de capability = les champs booléens du daemon_status. La
    *  comparaison évite de notifier capsChanged à chaque tick du watchdog
    *  (updateHeader = RPC queue_list + rebuild des selects, toutes les
    *  10 s sinon — y compris dropdown ouvert). */
   private capFlags(v: Record<string, unknown>): string {
-    return JSON.stringify(
-      Object.fromEntries(Object.entries(v).filter(([, x]) => typeof x === "boolean")),
+    const flags = Object.fromEntries(
+      Object.entries(v).filter(([, x]) => typeof x === "boolean"),
     );
+    // `methods` n'est pas booléen mais EST une capability (#459) :
+    // sans sa trace, un démon qui n'ajoute que la liste (mêmes flags)
+    // ne déclencherait pas capsChanged → gates methods restées figées.
+    if (Array.isArray(v.methods)) flags.__methods = v.methods.length;
+    return JSON.stringify(flags);
   }
   private setCaps(k: string, v: Record<string, unknown>) {
     if (this.capFlags(this.caps.get(k) ?? {}) === this.capFlags(v)) {
@@ -257,6 +350,10 @@ export class ConnectionManager {
       this.attempts.delete(k);
       this.strikes.delete(k);
       this.ignored.delete(k);
+      this.graceIgnored.delete(k);
+      this.excusedSince.delete(k);
+      this.graceDone.delete(k);
+      this.respSeen.delete(k);
       this.gens.delete(k);
       this.downAt.delete(k);
       this.lastTransport.delete(k);
@@ -281,6 +378,19 @@ export class ConnectionManager {
    *  en a une). */
   reapplyChrome() {
     this.chromeForCurrent();
+  }
+
+  /** Édition sans reconnexion (vue connexion « Enregistrer ») : remplace
+   *  la cfg stockée de la clé si elle est liée ici, puis ré-applique le
+   *  chrome — la couleur change sous les yeux, le transport n'est pas
+   *  touché. Faux si la clé n'est pas liée (host/port modifiés = autre
+   *  conn : rien à ré-appliquer, le prochain bind la prendra). */
+  updateBound(cfg: Record<string, unknown>): boolean {
+    const k = this.keyOf(cfg);
+    if (!this.cfg.has(k)) return false;
+    this.cfg.set(k, { ...this.cfg.get(k), ...cfg });
+    this.chromeForCurrent();
+    return true;
   }
 
   /** Tooltip du badge selon l'état (avec prochain essai / nb de
@@ -310,6 +420,10 @@ export class ConnectionManager {
     this.attempts.delete(key);
     this.strikes.delete(key);
     this.ignored.delete(key);
+    this.graceIgnored.delete(key);
+    this.excusedSince.delete(key);
+    this.graceDone.delete(key);
+    this.respSeen.delete(key);
     this.downAt.delete(key);
     this.lastTransport.delete(key);
     const was = this.live.get(key);
@@ -318,7 +432,7 @@ export class ConnectionManager {
       // « de retour » n'a de sens que sur une vraie panne — au premier
       // connect (was undefined) le log serait du bruit.
       if (was !== undefined)
-        logUi("info", `conn ${key} de retour (était ${was})`);
+        logUi("info", `conn ${key} back (was ${was})`);
       this.renderState();
     }
   }
@@ -337,15 +451,19 @@ export class ConnectionManager {
   private probeFailed(key: string, v: {
     error?: string; kind?: string; silent_ms?: number; rtt_ms?: number;
     gen?: number; _ac_transport?: AcTransport;
+    responses?: number; replay_pending?: number;
   }): boolean {
     if (!this.cfg.has(key) || this.gone.has(key)) return false;
     // Sonde démarrée sur un client remplacé depuis — ne pas striker
     // la gen courante (silent/rtt « vieux » typiques de ce cas).
     if (!this.isFresh(key, v.gen)) {
       logUi("info",
-        `conn ${key}: sonde périmée (gen ${v.gen}≠${this.gens.get(key)}) — ignorée`);
+        `conn ${key}: stale probe (gen ${v.gen}≠${this.gens.get(key)}) — ignored`);
       return true; // transport considéré joignable : la gen fraîche l'est
     }
+    // rx_partial de la sonde PRÉCÉDENTE, lu avant l'écrasement par
+    // lastTransport.set — sert à détecter une ligne géante en vidange.
+    const prevRxPartial = this.lastTransport.get(key)?.rx_partial;
     if (v._ac_transport) this.lastTransport.set(key, v._ac_transport);
     const err = v.error ?? "?";
     // kind champ structuré (fusion ≥ cette version) ; repli sur le
@@ -362,23 +480,110 @@ export class ConnectionManager {
           : "socket silencieuse")
         : "transport incertain";
     if (isTimeout && (v.silent_ms ?? Infinity) < SILENT_KILL_MS) {
-      const ni = (this.ignored.get(key) ?? 0) + 1;
-      if (ni < IGNORED_STRIKE_MAX) {
-        this.ignored.set(key, ni);
-        logUi("warn",
-          `conn ${key}: sonde timeout mais transport vivant (${tstate}) ` +
-          `(silent ${v.silent_ms} ms, rtt ${v.rtt_ms ?? "?"} ms)` +
-          fmtAcTransport(v._ac_transport) + ` — ignoré ×${ni}`);
+      // Échéance murale de la série d'excusés : posée à la première
+      // sonde excusée et conservée tel quel à travers les changements
+      // de régime — le budget de grâce est global, pas par régime.
+      const now = Date.now();
+      const since = this.excusedSince.get(key) ?? now;
+      this.excusedSince.set(key, since);
+      // rx_partial croissant entre deux sondes = une ligne NDJSON
+      // géante est en cours de réception : le démon écrit activement —
+      // preuve de vie plus forte que silent_ms, et le RPC bloqué est
+      // juste en file derrière cette frame (head-of-line). Ni excuse
+      // comptée ni strike : le drain aboutit, la conn reste « up ».
+      // rxpart figé/nul avec RPC bloqués → chemin normal ci-dessous.
+      const rxp = v._ac_transport?.rx_partial;
+      if (rxp != null && prevRxPartial != null && rxp > prevRxPartial) {
+        logUi("info",
+          `conn ${key}: giant line in flight (rxpart=${rxp}B, ` +
+          `was ${prevRxPartial}B) — transport alive, drain in progress` +
+          fmtAcTransport(v._ac_transport));
+        probeWatchdog("giant", wdInfo(key, v));
         return true;
       }
-      // Plafond : le RPC est durablement bloqué malgré un transport
-      // vivant — l'échec compte, faute de quoi la conn serait
-      // injouable à jamais sans être recyclée.
-      this.ignored.delete(key);
-      logUi("warn",
-        `conn ${key}: ${ni} timeouts d'affilée malgré un transport ` +
-        `vivant — RPC bloqué durablement → strike` +
-        fmtAcTransport(v._ac_transport));
+      // Signaux de grâce bornée (#548) — le flood de replay ou les
+      // réponses tardives prouvent que le démon répond et que le lien
+      // livre : les timeouts sont de la latence de file derrière des
+      // centaines de pushes, pas une mort. Deux indices, lus dans
+      // _ac_transport (Tauri) ou au premier niveau (web) :
+      //  - replay_pending > 0 : le `subscribe` a annoncé un rattrapage
+      //    pas encore entièrement reçu — le volume attendu borne la
+      //    grâce (il décroît avec les octets reçus, 0 une fois passé) ;
+      //  - responses croît : des lignes-réponse arrivent encore (y
+      //    compris tardives/orphelines — le chemin RPC vit, les sondes
+      //    expirent juste avant leur livraison).
+      // Sans ces signaux le plafond reste strict : pushes fluides avec
+      // RPC durablement muet = cas « injouable » que IGNORED_STRIKE_MAX
+      // bornait déjà.
+      const replayPending =
+        v._ac_transport?.replay_pending ?? v.replay_pending ?? 0;
+      const respNow = v._ac_transport?.responses ?? v.responses;
+      let rpcAlive = false;
+      if (typeof respNow === "number") {
+        const prev = this.respSeen.get(key);
+        this.respSeen.set(key, respNow);
+        rpcAlive = prev != null && respNow > prev;
+      }
+      // Deux compteurs par régime + une échéance murale partagée : la
+      // borne de la grâce flood est en TEMPS réel depuis le début de
+      // la série — les changements de régime (et le timeout de sonde
+      // web à 60 s) ne la prolongent pas (#548). graceDone la rend
+      // collante : une fois le plafond franchi, les sondes retombent
+      // sur le budget strict au lieu de repartir à zéro.
+      const flood = (replayPending > 0 || rpcAlive) && !this.graceDone.has(key);
+      if (flood) {
+        const ng = (this.graceIgnored.get(key) ?? 0) + 1;
+        this.ignored.delete(key);
+        // __acGraceMs / __acGraceCount : bornes raccourcies pour les
+        // harnais e2e.
+        const graceMaxMs =
+          (window as unknown as { __acGraceMs?: number }).__acGraceMs ??
+          EXCUSED_GRACE_MAX_MS;
+        const graceCountMax =
+          (window as unknown as { __acGraceCount?: number }).__acGraceCount ??
+          IGNORED_STRIKE_MAX_GRACE;
+        if (ng < graceCountMax && now - since < graceMaxMs) {
+          this.graceIgnored.set(key, ng);
+          const why = replayPending > 0
+            ? `replay ×${replayPending} restants`
+            : "réponses RPC en retard";
+          logUi("warn",
+            `conn ${key}: probe timeout but ${why} (${tstate}) ` +
+            `(silent ${v.silent_ms} ms, rtt ${v.rtt_ms ?? "?"} ms)` +
+            fmtAcTransport(v._ac_transport) + ` — ignored ×${ng}/${graceCountMax}`);
+          probeWatchdog("grace", wdInfo(key, v));
+          return true;
+        }
+        // Plafond de grâce atteint : collant — les sondes suivantes
+        // (même sous flood) repassent par le budget strict.
+        this.graceDone.add(key);
+        this.graceIgnored.delete(key);
+        logUi("warn",
+          `conn ${key}: ${ng} consecutive timeouts despite flood-explained ` +
+          `transport (grace ${now - since}ms/${graceMaxMs}ms) — ` +
+          `RPC durably blocked → strike` +
+          fmtAcTransport(v._ac_transport));
+      } else {
+        const ni = (this.ignored.get(key) ?? 0) + 1;
+        this.graceIgnored.delete(key);
+        if (ni < IGNORED_STRIKE_MAX) {
+          this.ignored.set(key, ni);
+          logUi("warn",
+            `conn ${key}: probe timeout but transport alive (${tstate}) ` +
+            `(silent ${v.silent_ms} ms, rtt ${v.rtt_ms ?? "?"} ms)` +
+            fmtAcTransport(v._ac_transport) + ` — ignored ×${ni}`);
+          probeWatchdog("excused", wdInfo(key, v));
+          return true;
+        }
+        // Plafond : le RPC est durablement bloqué malgré un transport
+        // vivant — l'échec compte, faute de quoi la conn serait
+        // injouable à jamais sans être recyclée.
+        this.ignored.delete(key);
+        logUi("warn",
+          `conn ${key}: ${ni} consecutive timeouts despite an alive ` +
+          `transport — RPC durably blocked → strike` +
+          fmtAcTransport(v._ac_transport));
+      }
     }
     const n = (this.strikes.get(key) ?? 0) + 1;
     this.strikes.set(key, n);
@@ -387,8 +592,32 @@ export class ConnectionManager {
       `${v.silent_ms != null ? `, silent ${v.silent_ms} ms` : ""}` +
       `${v.rtt_ms != null ? `, rtt ${v.rtt_ms} ms` : ""})` +
       fmtAcTransport(v._ac_transport));
+    probeWatchdog("strike", wdInfo(key, v));
     if (n >= 2) this.markDead(key, `sonde: ${err} ×${n}`, v._ac_transport);
     return false;
+  }
+
+  /** Marqueur `conn_error` de list_sessions (sidebar.refresh) : la sonde
+   * lourde paginée a son propre timeout (20 s) et peut expirer sur un
+   * démon lent SANS que le transport soit mort — avant, UN marker tuait
+   * la conn instantanément (markDead direct) → cycle down/reconnect en
+   * boucle, badge « déconnecté » persistant alors que les appels
+   * passaient. Même politique que les sondes : socket morte (dead) =
+   * strike franc ; socket vivante + trafic récent = lenteur excusée
+   * (bornée par IGNORED_STRIKE_MAX) ; sinon strikes → down au 2ᵉ. */
+  probeListError(key: string, gen: number | undefined, stats?: AcTransport) {
+    const dead = stats?.dead === true;
+    // Le marker ne porte ni kind ni silent_ms/rtt_ms de premier niveau
+    // (tout est dans _ac_transport) : dead explicite = échec de
+    // transport franc ; sinon on rejoue la logique « timeout » — une
+    // erreur démon sur un lien vivant n'est pas une mort non plus.
+    return this.probeFailed(key, {
+      error: "list_sessions: conn_error",
+      kind: dead ? "error" : "timeout",
+      silent_ms: stats?.silent_ms,
+      gen,
+      _ac_transport: stats,
+    });
   }
 
   markDead(key: string, why = "conn-dead (EOF transport)", stats?: AcTransport) {
@@ -400,6 +629,11 @@ export class ConnectionManager {
     const was = this.live.get(key);
     if (!this.downAt.has(key)) this.downAt.set(key, Date.now());
     if (was !== "reconnecting") this.live.set(key, "down");
+    probeWatchdog("dead", {
+      conn: key,
+      rxBytes: stats?.rx_bytes,
+      silentMs: stats?.silent_ms,
+    });
     // La transition est loguée une fois — chaque sonde ko refraîchit
     // son propre log ×N, re-crier « down » à chaque tick est du spam.
     if (was !== "down" && was !== "reconnecting")
@@ -440,8 +674,8 @@ export class ConnectionManager {
     const downMs = downSince != null ? Date.now() - downSince : null;
     const lastT = this.lastTransport.get(key);
     logUi("info",
-      `conn ${key}: reconnect #${attempt} début gen=${genBefore ?? "?"}` +
-      `${downMs != null ? ` transport-mort=${downMs}ms` : ""}` +
+      `conn ${key}: reconnect #${attempt} start gen=${genBefore ?? "?"}` +
+      `${downMs != null ? ` transport-dead=${downMs}ms` : ""}` +
       fmtAcTransport(lastT));
     this.renderState();
     const t0 = Date.now();
@@ -463,18 +697,31 @@ export class ConnectionManager {
       this.markAlive(key);
       logUi("info",
         `conn ${key}: reconnect #${attempt} ok gen=${genAfter ?? "?"}` +
-        `${deadMs != null ? ` transport-mort=${deadMs}ms` : ""} ` +
+        `${deadMs != null ? ` transport-dead=${deadMs}ms` : ""} ` +
         `(${Date.now() - t0} ms)` + fmtAcTransport(lastT));
       // connect retourne déjà daemon_status → capabilities à jour sans RTT.
       if (st && !st.error) this.setCaps(key, st);
       // Réouvrir la session affichée si elle vivait sur cette connexion.
       this.deps.reopenIfConn(key);
-      await this.deps.refresh();
+      // Un refresh en échec APRÈS markAlive n'est pas un échec de
+      // reconnexion : la conn est ok — ne pas la re-planifier ni la
+      // journaliser en « reconnect ko » (sinon cycle down/retry
+      // auto-entretenu alors que le transport est vivant).
+      await this.deps.refresh().catch((e) =>
+        logUi("warn", `conn ${key}: post-reconnect refresh failed — ${e}`));
     } catch (e) {
-      if (this.live.get(key) === "reconnecting") this.live.set(key, "down");
+      // Seul un échec du connect lui-même (ou un throw post-markAlive
+      // imprévu) arrive ici : si markAlive a déjà rendu la conn ok,
+      // le retry/log « ko » serait un faux négatif — journaliser pour
+      // le diagnostic sans re-planifier de retry fantôme.
+      if (this.live.get(key) !== "reconnecting") {
+        logUi("warn", `conn ${key}: post-ok throw on reconnect #${attempt} — ${e}`);
+        return;
+      }
+      this.live.set(key, "down");
       logUi("warn",
-        `conn ${key}: reconnect #${attempt} ko gen=${genBefore ?? "?"}` +
-        `${downMs != null ? ` transport-mort=${downMs}ms` : ""} ` +
+        `conn ${key}: reconnect #${attempt} failed gen=${genBefore ?? "?"}` +
+        `${downMs != null ? ` transport-dead=${downMs}ms` : ""} ` +
         `(${Date.now() - t0} ms) — ${e}` + fmtAcTransport(lastT));
       this.scheduleRetry(key);
       this.renderState();
@@ -560,6 +807,10 @@ export class ConnectionManager {
     this.attempts.delete(conn);
     this.strikes.delete(conn);
     this.ignored.delete(conn);
+    this.graceIgnored.delete(conn);
+    this.excusedSince.delete(conn);
+    this.graceDone.delete(conn);
+    this.respSeen.delete(conn);
     this.gens.delete(conn);
     this.downAt.delete(conn);
     this.lastTransport.delete(conn);
@@ -649,7 +900,11 @@ export class ConnectionManager {
         `${icon(allRe ? "refresh" : "warn")} ` +
         esc(bad.length === 1 ? connLabel(bad[0][0])
           : allRe ? t("reconnecting") : t("conns_down", { n: bad.length }));
-      chip.className = "badge " + (allRe ? "warn" : "st-dead");
+      // st-error (rouge) et non st-dead : le chip signale une panne
+      // involontaire (gone est exclu de `bad`), même sémantique que
+      // .cv-st-down — st-dead est désormais le gris « éteint » des
+      // sessions terminées, pas une alerte.
+      chip.className = "badge " + (allRe ? "warn" : "st-error");
       // tip() suffixe déjà « — reconnecter » sur les conns down ; le chip
       // n'ajoute son propre rappel que si tout est « en essai » (cliquer
       // reste un retry immédiat).
@@ -697,7 +952,7 @@ export class ConnectionManager {
       if (typeof p === "string") return this.markDead(p);
       if (!this.isFresh(p.conn, p.gen)) {
         logUi("info",
-          `conn ${p.conn}: conn-dead périmé (gen ${p.gen}≠${this.gens.get(p.conn)}) — ignoré`);
+          `conn ${p.conn}: stale conn-dead (gen ${p.gen}≠${this.gens.get(p.conn)}) — ignored`);
         return;
       }
       this.markDead(p.conn, p.why ?? "conn-dead (EOF transport)", p._ac_transport);
@@ -725,14 +980,29 @@ export class ConnectionManager {
             }) || anyOk;
           } else {
             anyOk = true;
+            // Sonde saine : la conn est vivante — tag de transport
+            // pour la ligne télémétrie (#554, sans hôte).
+            probeTransport(k);
             // Succès = la série d'échecs est rompue, même si la conn
             // n'avait jamais été déclarée down (1 strike effacé).
             // `_ac_gen` injecté côté Rust → resync si noteGen a régressé.
             this.noteGen(k, v as Record<string, unknown>);
             this.strikes.delete(k);
             this.ignored.delete(k);
+            this.graceIgnored.delete(k);
+            this.excusedSince.delete(k);
+            this.graceDone.delete(k);
+            this.respSeen.delete(k);
             this.setCaps(k, v as Record<string, unknown>);
-            if ((this.live.get(k) ?? "ok") !== "ok") this.markAlive(k);
+            const wasLive = this.live.get(k) ?? "ok";
+            if (wasLive !== "ok") {
+              this.markAlive(k);
+              // Rétablissement vu par la sonde (pas par retryConn, qui
+              // le fait déjà) : la session ouverte n'a pas été
+              // re-souscrite — sans reopen son état reste figé sur le
+              // dernier event reçu avant la panne (#545).
+              this.deps.reopenIfConn(k);
+            }
           }
         }
         // Aucune conn saine → démon(s) injoignable(s), icône grise.

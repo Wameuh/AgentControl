@@ -1,0 +1,145 @@
+name: tag-release-guard
+
+# Filet de sécurité release (incident 2026-12-02 : tags v0.11.0-rc.17
+# et rc.18 créés par version.yml, AUCUNE release publiée — le job
+# client-macos n'a jamais acquis de runner, annulé par la plateforme
+# à 15 min, et le job `release` (needs: tous les builds) est resté
+# skipped : le pipeline échouait en silence).
+#
+# Deux mécanismes :
+#
+# 1. retry-cancelled-jobs (workflow_run sur `build` terminé) : si le
+#    run d'un tag v* contient un job jamais pourvu de runner
+#    (conclusion cancelled/failure SANS runner_name — SEULE signature
+#    de retry : l'annulation plateforme, capacité macOS arm64,
+#    actions/runner#4833), on relance les jobs en échec via
+#    `gh run rerun --failed`. Plafond 3 re-runs espacés
+#    (5/10/15 min) via run_attempt <= 3 — la capacité revient en
+#    minutes. Un échec RÉEL de build (jobs passés sur un runner puis
+#    failed) n'est PAS relancé — il doit rester rouge.
+#
+#    ⚠️ workflow_run n'écoute que les workflows présents sur la
+#    branche par défaut (main) : ce filet ne s'active qu'une fois le
+#    fichier mergé sur main (prochaine release). D'ici là, le secours
+#    reste manuel : `gh run rerun <id> --failed` (docs/maintainer.md).
+#
+# 2. tag-release-gap (cron horaire + dispatch) : détecte les tags v*
+#    de plus de 6 h sans release GitHub associée — fenêtre calibrée
+#    pour couvrir les 3 re-runs du filet ci-dessus : l'issue n'est
+#    ouverte qu'en DERNIER RECOURS, quand la récupération auto a eu
+#    tout loisir d'agir. L'écart « tag sans release » ne passe plus
+#    en silence : issue GitHub ouverte (ou commentée si déjà ouverte)
+#    + run en échec visible.
+
+on:
+  workflow_run:
+    workflows: ["build"]
+    types: [completed]
+  schedule:
+    - cron: "41 * * * *"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  # -----------------------------------------------------------------
+  # Re-run automatique des builds de tag annulés par la plateforme
+  # -----------------------------------------------------------------
+  retry-cancelled-jobs:
+    if: >-
+      github.event_name == 'workflow_run'
+      && startsWith(github.event.workflow_run.head_branch, 'v')
+      && github.event.workflow_run.conclusion != 'success'
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    permissions:
+      actions: write
+      contents: read
+    steps:
+      - uses: actions/checkout@v4
+      - name: Re-run des jobs jamais pourvus de runner
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GH_REPO: ${{ github.repository }}
+          RUN_ID: ${{ github.event.workflow_run.id }}
+        run: |
+          set -euo pipefail
+          # Décision dans tools/tag_build_retry.sh (testée par
+          # tools/tag-build-retry-test.sh) : retry UNIQUEMENT si tous
+          # les jobs failed/cancelled sont sans runner_name — un
+          # échec réel sur runner (fail-fast matrix, compile error,
+          # cancel manuel) bloque la relance. Plafond 3 re-runs.
+          IFS=$'\t' read -r verdict detail \
+            < <(bash tools/tag_build_retry.sh "$RUN_ID")
+          if [ "$verdict" != "retry" ]; then
+            echo "skip : $detail"
+            exit 0
+          fi
+          attempt="$detail"
+          # Espace la tentative : la capacité revient en minutes — un
+          # rerun immédiat retomberait sur la même pénurie. Backoff
+          # progressif 5/10/15 min sur les 3 essais.
+          delay=$((attempt * 300))
+          echo "sleep ${delay}s puis gh run rerun $RUN_ID --failed"
+          sleep "$delay"
+          gh run rerun "$RUN_ID" --failed
+          echo "re-run #$((attempt + 1)) déclenché pour le run $RUN_ID"
+
+  # -----------------------------------------------------------------
+  # Détection « tag sans release » — notification visible
+  # -----------------------------------------------------------------
+  tag-release-gap:
+    if: >-
+      github.event_name == 'schedule'
+      || github.event_name == 'workflow_dispatch'
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: read
+      issues: write
+    steps:
+      - uses: actions/checkout@v4
+      - name: Tags v* sans release publiée
+        id: gaps
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GH_REPO: ${{ github.repository }}
+        # Détection dans tools/tag_release_gap.py : cycle courant
+        # (postérieure à la dernière stable), rc max par version,
+        # grâce 6 h (> durée totale du filet retry → dernier recours).
+        # Sortie : un tag par ligne.
+        run: |
+          set -euo pipefail
+          python3 tools/tag_release_gap.py --grace-hours 6 > /tmp/gaps.txt
+          cat /tmp/gaps.txt
+          if [ -s /tmp/gaps.txt ]; then
+            echo "found=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "found=false" >> "$GITHUB_OUTPUT"
+          fi
+      - name: Ouvrir ou commenter l'issue d'écart
+        if: steps.gaps.outputs.found == 'true'
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          echo "::error::tags sans release publiée :"
+          cat /tmp/gaps.txt
+          # Notification : une issue ouverte « tag sans release » est
+          # commentée à chaque passage tant que l'écart persiste —
+          # pas de doublon, pas de silence.
+          existing=$(gh issue list --state open \
+            --search '"tag sans release" in:title' \
+            --json number --jq '.[0].number // empty')
+          body="Des tags v* existent sans release GitHub associée — le job \`release\` de build.yml est resté skipped (probablement un job plateforme annulé sans runner, capacité macOS : actions/runner#4833, incident #414).\n\nTags en écart :\n\`\`\`\n$(cat /tmp/gaps.txt)\n\`\`\`\n\nSecours manuel : \`gh run list --workflow build.yml\` puis \`gh run rerun <id> --failed\` — cf. docs/maintainer.md § Releases."
+          if [ -n "$existing" ]; then
+            gh issue comment "$existing" --body "$body"
+            echo "issue #$existing commentée"
+          else
+            gh issue create \
+              --title "CI: tag sans release publiée" \
+              --body "$body"
+            echo "issue créée"
+          fi
+          exit 1

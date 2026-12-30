@@ -1,14 +1,15 @@
 // E2E « viewer PDF » — pdf.js embarqué : rendu canvas des pages dans
 // #file-view, scroll continu, zoom +/-, statut « N pages », fallback
-// « ouvrir en externe » au-delà du cap. Mock Tauri avec
-// read_file{binary:true} (format démon {size,data(base64)}).
+// « ouvrir en externe » au-delà du cap. Mock Tauri avec read_file
+// par tranches offset/limit (format démon {path,offset,size,data(base64)},
+// tranche plafonnée à DL_CHUNK — cap de frame #415).
 // Usage : npm run build && node tests/pdf-view-e2e.mjs
 //   (chromium via $CHROMIUM ou chrome-headless-shell du cache puppeteer)
 import puppeteer from "puppeteer-core";
-import { spawn } from "node:child_process";
 import { existsSync, readdirSync } from "node:fs";
 import { homedir } from "node:os";
 import { join } from "node:path";
+import { startVitePreview } from "./lib/vite-preview.mjs";
 
 const CHROMIUM = process.env.CHROMIUM ?? (() => {
   const dir = join(homedir(), ".cache/puppeteer/chrome-headless-shell");
@@ -32,6 +33,17 @@ const MOCK = `(function () {
       config_options: [], state: "idle" },
   ];
   const PDF_B64 = "${PDF_B64}";
+  const DL_CHUNK = 44 * 1024;
+  const PDF_BIN = atob(PDF_B64);
+  const NOTE = "juste une note\\n";
+  const ZERO_CHUNK = btoa("\\0".repeat(DL_CHUNK));
+  const FILES = {
+    "doc.pdf": { size: PDF_BIN.length, slice: (o, n) => btoa(PDF_BIN.slice(o, o + n)) },
+    // Au-delà du cap d'aperçu (PDF_MAX 12 Mio) : contenu sans importance.
+    "big.pdf": { size: 20 * 1024 * 1024,
+                 slice: (o, n) => (n === DL_CHUNK ? ZERO_CHUNK : btoa("\\0".repeat(n))) },
+    "note.txt": { size: NOTE.length, slice: (o, n) => btoa(NOTE.slice(o, o + n)) },
+  };
   const DIRS = {
     "": { dir: "/home/agent/api", entries: [
       { name: "doc.pdf", dir: false, size: 797 },
@@ -47,21 +59,14 @@ const MOCK = `(function () {
       case "events": return { events: [], last_seq: 0 };
       case "list_dir": return DIRS[args.path] ?? { dir: "/home/agent/api/" + args.path, entries: [] };
       case "read_file": {
-        if (args.path === "doc.pdf" && args.binary) {
-          return { path: "/home/agent/api/doc.pdf", size: 797,
-                   truncated: false, data: PDF_B64 };
-        }
-        if (args.path === "big.pdf" && args.binary) {
-          // CAP démon dépassé : pas de data, size + truncated.
-          return { path: "/home/agent/api/big.pdf",
-                   size: 20 * 1024 * 1024, truncated: true };
-        }
-        if (args.path === "note.txt") {
-          const t = "juste une note\\n";
-          return { path: "/home/agent/api/note.txt", offset: 0,
-                   size: t.length, data: btoa(t), mtime_ms: 1 };
-        }
-        throw new Error("no such file " + args.path);
+        // Comme server/files.rs : tranche [offset, offset+min(limit,
+        // DL_CHUNK)) en base64, \`size\` = taille totale du fichier.
+        const f = FILES[args.path];
+        if (!f) throw new Error("no such file " + args.path);
+        const off = args.offset ?? 0;
+        const n = Math.max(0, Math.min(args.limit ?? DL_CHUNK, DL_CHUNK, f.size - off));
+        return { path: "/home/agent/api/" + args.path, offset: off,
+                 size: f.size, data: f.slice(off, n), mtime_ms: 1 };
       }
       case "daemon_status": return { version: "9.9.9", sessions: 1 };
       case "pr_list": return [];
@@ -85,6 +90,7 @@ const MOCK = `(function () {
         case "call": return p.then(() => rpc(args.method, args.params ?? args));
         case "subscribe": return p.then(() => null);
         case "saved_connections": return p.then(() => []);
+        case "other_instances": return p.then(() => []);
         case "ssh_hosts": return p.then(() => []);
         case "ssh_pubkey": return p.then(() => "ssh-ed25519 AAAA x");
         default: return p.then(() => null);
@@ -93,8 +99,7 @@ const MOCK = `(function () {
   };
 })();`;
 
-const server = spawn("npx", ["vite", "preview", "--port", "4187", "--strictPort"], { stdio: "ignore" });
-await new Promise((r) => setTimeout(r, 1800));
+const { server, base: BASE } = await startVitePreview();
 const b = await puppeteer.launch({ executablePath: CHROMIUM, headless: "new", args: ["--no-sandbox"] });
 const p = await b.newPage();
 await p.setViewport({ width: 1280, height: 860 });
@@ -116,7 +121,7 @@ const status = () => p.evaluate(() => document.querySelector("#fv-status").textC
 const openFile = (frag) => p.evaluate((f) =>
   [...document.querySelectorAll(".fnode")].find((n) => n.textContent.includes(f))?.click(), frag);
 
-await p.goto("http://localhost:4187/", { waitUntil: "networkidle0" });
+await p.goto(BASE + "/", { waitUntil: "networkidle0" });
 await p.waitForSelector("#btn-connect", { timeout: 15000 });
 await click("#btn-connect"); await sleep(300);
 await p.type("#c-host", "me@pi5.local"); await click("#c-go"); await sleep(900);
@@ -149,7 +154,10 @@ check("canvas re-rendu après zoom", await p.evaluate(() =>
   [...document.querySelectorAll(".fv-pdfpage canvas")].some((c) => c.width > 0)));
 
 // big.pdf → pas d'aperçu, bouton « ouvrir externe » proposé.
-await openFile("big.pdf"); await sleep(800);
+// Le client lit par tranches jusqu'au cap d'aperçu avant de conclure :
+// attente sur condition plutôt qu'un délai fixe.
+await openFile("big.pdf");
+await p.waitForSelector(".fv-pdfext", { timeout: 15000 }).catch(() => {});
 check("pas de .fv-pdf pour big.pdf", !(await vis(".fv-pdf")));
 check("bouton ouverture externe proposé", await vis(".fv-pdfext"));
 check("message « trop volumineux »", await p.evaluate(() =>

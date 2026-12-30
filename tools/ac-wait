@@ -145,7 +145,17 @@ do_spawn() {
     printf 'started=%q\n' "$(now)"
   } >"$META"
 
-  setsid nohup "$self" --worker "$id" </dev/null >>"$LOG" 2>&1 &
+  # Le worker détaché ne doit hériter d'AUCUN fd du process appelant :
+  # 0/1/2 sont redirigés ci-dessous, mais un fd ≥3 pointant sur le
+  # pipe de sortie du tool-call de l'agent (le runner peut en passer
+  # au-delà de stdout/stderr) le maintiendrait ouvert → le tool call
+  # n'a jamais d'EOF → le tour ne se termine pas, la session reste
+  # « working » indéfiniment (#425). Le wrapper bash -c ferme tout
+  # fd ≥3 avant d'exec le worker (~30 ms, une fois au spawn).
+  setsid nohup bash -c '
+    for fd in {3..1024}; do eval "exec $fd>&-" 2>/dev/null || :; done
+    exec "$@"
+  ' _ "$self" --worker "$id" </dev/null >>"$LOG" 2>&1 &
   printf '%s\n' "$id"
 }
 

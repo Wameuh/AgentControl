@@ -15,10 +15,17 @@
 }
 #logs-title { font-weight: 500; }
 #logs-tabs { display: flex; gap: 4px; margin-left: 8px; }
-#logs-head > select { font-size: 12px; padding: 3px 6px; max-width: 220px; }
+/* Selects thématiques (le natif anguleux tranchait — revue m-28) +
+   cibles ≥ 24 px. */
+#logs-head > select {
+  font-size: 12px; padding: 4px 8px; max-width: 220px; min-height: 28px;
+  background: rgba(var(--tint-rgb), .07); color: var(--ink);
+  border: 1px solid var(--line); border-radius: 8px;
+}
+#logs-head > select:focus { border-color: var(--accent); outline: none; }
 #logs-head > button {
   background: none; border: none; color: var(--dim); cursor: pointer;
-  padding: 4px; border-radius: 6px;
+  padding: 6px; border-radius: 6px; min-width: 32px; min-height: 32px;
 }
 #logs-head > button:hover { color: var(--ink); }
 #logs-head .ic { width: 15px; height: 15px; display: block; }
@@ -29,6 +36,9 @@
   flex: none; padding: 8px 16px; color: var(--warn, var(--gold));
   font-size: 12.5px; border-bottom: 1px solid var(--line);
 }
+/* Libellé de scope (instance/pid/conn/version) — informatif, pas un
+   avertissement : teinte atténuée comme le reste des meta. */
+.logs-scope-note { color: var(--dim); }
 /* Le <pre> occupe tout l'espace restant — .log-view de dialogs.css
    (max-height 320px, coins arrondis) est étendu ici. */
 #logs-out {

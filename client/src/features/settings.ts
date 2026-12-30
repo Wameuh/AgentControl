@@ -1,22 +1,24 @@
 // ---------------------------------------------------------------------------
 // Panneau des paramètres : rendu dans la zone de discussion (overlay plein
-// #chat, pas un dialogue modal) — préférences persistées en localStorage et
-// vérification manuelle des mises à jour.
+// #chat, pas un dialogue modal) — préférences persistées en localStorage.
+// Navigation (rail, recherche, contrôles visuels) : ./settings-nav.ts ;
+// mises à jour : fenêtre dédiée (./updates-panel.ts), ouverte d'ici.
 // ---------------------------------------------------------------------------
 
 import { invoke, getVersion, isWeb } from "../core/bridge";
-import { $, notify } from "../core/dom";
+import { $, esc, notify } from "../core/dom";
 import { bindLogView } from "../core/logview";
-import { applyTheme, themePref, applyAccent, stageAccent, accentPref, applyAccentStrong, accentStrongPref, applyBgAnim, bgAnimPrefOn, isAndroid, type Accent } from "../core/chrome";
+import { applyTheme, themePref, applyAccent, stageAccent, accentPref, applyAccentStrong, accentStrongPref, applyBgAnim, bgAnimPrefOn, isAndroid, isWindows, type Accent } from "../core/chrome";
 import { defaultEncoding } from "../core/encoding";
-import { inlineImages } from "../core/format";
-import { cmpVer, connKeyOf, connLabel } from "../core/conn";
-import { call } from "../core/rpc";
+import { imgMode, imgTrustedHosts, refreshImgPolicy } from "../core/format";
+import { connKeyOf, connLabel } from "../core/conn";
+import { askUnsaved } from "../core/unsaved";
 import { setLang, getLang, t, LANGS, type Lang } from "../i18n";
 import { nav } from "../ui/nav";
 import type { SavedConn } from "../core/types";
 import { renderAccesses, shareQr } from "./pairing";
-import { checkUpdate, performClientUpdate, performDaemonUpdate, rcChannel } from "./update";
+import { rcChannel } from "./update";
+import { SettingsNav, settingName, type ServerLink } from "./settings-nav";
 import {
   sounds,
   sndEnabled,
@@ -37,6 +39,9 @@ import { PRESETS } from "./sound-presets";
 import { SttModelsPanel } from "./stt-models";
 import { DlModelsPanel } from "./dl-models";
 import type { Tts } from "./tts";
+import { setTelemetryPref, telemetryPref } from "./telemetry";
+import { PREFETCH_KEY, prefetchIntervalMs } from "./session-prefetch";
+import { applyReadWidth, readWidthCss, isReadWidthCss, READ_W_PRESETS } from "../core/readwidth";
 
 /** Préférence d'envoi : "queue" (file FIFO, défaut) | "steer" (injection
  *  mid-turn quand l'agent tourne ; idle → envoi normal côté démon). */
@@ -73,6 +78,19 @@ export class SettingsPanel {
    *  empilés seraient inertes l'un sous l'autre (injecté par le
    *  bootstrap). */
   onOpening: () => void = () => {};
+  /** Connexion liée (en-tête du groupe « Serveur » du rail) — injecté. */
+  server: () => { label: string; up: boolean } | null = () => null;
+  /** Vues serveur du rail (Composants, Orchestrateur…) — injecté. */
+  serverLinks: () => ServerLink[] = () => [];
+  /** « Vérifier les mises à jour » : fenêtre Mises à jour (injecté). */
+  openUpdates: (anchor?: HTMLElement) => void = () => {};
+
+  private snav = new SettingsNav({
+    server: () => this.server(),
+    serverLinks: () => this.serverLinks(),
+    dirtyIds: () => this.dirtyIds,
+    leave: () => this.requestClose(),
+  });
 
   /** Options stagées par id de contrôle (#190) : `apply` relit la
    *  valeur du contrôle au clic « Enregistrer » (persistance incluse),
@@ -103,11 +121,21 @@ export class SettingsPanel {
     this.syncDirty();
   }
 
+  /** Barre d'enregistrement : visible seulement avec des modifications
+   *  en attente — leur nombre et leurs noms, plus la pastille du rail. */
   private syncDirty() {
     const d = this.dirtyIds.size > 0;
     ($("s-save") as HTMLButtonElement).disabled = !d;
     ($("s-cancel") as HTMLButtonElement).disabled = !d;
     $("s-dirty").hidden = !d;
+    $("s-savebar").hidden = !d;
+    if (d) {
+      const names = [...new Set([...this.dirtyIds].map(settingName))];
+      const n = names.length;
+      $("s-dirty-msg").innerHTML =
+        `<b>${esc(t(n === 1 ? "s_unsaved_1" : "s_unsaved_n", { n }))}</b> · ${esc(names.join(", "))}`;
+    }
+    this.snav.render();
   }
 
   /** « Enregistrer » : applique toutes les options modifiées d'un coup —
@@ -135,6 +163,7 @@ export class SettingsPanel {
     this.syncSndOpts();
     this.syncNotifOpts();
     this.syncSecStates();
+    this.snav.syncVisual();
   }
   /** Clé connKey de la connexion actuellement liée — pré-sélectionne le
    *  serveur dans le select « Appairer » (injecté par le bootstrap). */
@@ -161,6 +190,31 @@ export class SettingsPanel {
     return !$("settings-view").hidden;
   }
 
+  /** Select « largeur de colonne » : reflète la préférence « ac-read-w ».
+   *  Une valeur posée à la souris (px libre, #457) n'est pas un palier —
+   *  une option « Personnalisée » est injectée pour la représenter ;
+   *  choisir un palier la remplace. `preserveStaged` garde la sélection
+   *  en cours (palier ou custom stagé non enregistré) au lieu de relire
+   *  la préférence persistée — sinon un « Enregistrer » groupant langue
+   *  + largeur perdrait le choix de largeur (apply de s-lang rejoue ce
+   *  sync en cours de save). */
+  private syncColwSelect(preserveStaged = false) {
+    const sel = $("s-colw") as HTMLSelectElement;
+    const keep = preserveStaged ? sel.value : "";
+    for (const o of [...sel.options]) if (o.dataset.custom) o.remove();
+    const cur = keep !== "" && isReadWidthCss(keep) ? keep : readWidthCss();
+    if (!(READ_W_PRESETS as readonly string[]).includes(cur)) {
+      const o = document.createElement("option");
+      o.value = cur;
+      o.dataset.custom = "1";
+      o.textContent = t("colw_custom", {
+        px: Math.round(parseFloat(cur) || 0),
+      });
+      sel.append(o);
+    }
+    sel.value = cur;
+  }
+
   /** Rend les éléments recouverts de #chat inertes (clics + tabulation) —
    *  le <dialog> modal captait le focus, un <div> doit le faire à la main. */
   private setChatInert(v: boolean) {
@@ -180,14 +234,21 @@ export class SettingsPanel {
     ($("s-bganim") as HTMLInputElement).checked = bgAnimPrefOn();
     ($("s-lang") as HTMLSelectElement).value = getLang();
     ($("s-sendmode") as HTMLSelectElement).value = sendPref();
+    ($("s-prefetch") as HTMLSelectElement).value = String(
+      Math.round(prefetchIntervalMs() / 1000),
+    );
+    this.syncColwSelect();
     ($("s-autoconn") as HTMLInputElement).checked =
       localStorage.getItem("ac-autoconnect") !== "0";
     if (!isWeb) void this.refreshPairConns();
-    ($("s-images") as HTMLInputElement).checked = inlineImages();
+    ($("s-images") as HTMLSelectElement).value = imgMode();
+    ($("s-img-hosts") as HTMLInputElement).value =
+      imgTrustedHosts().join(", ");
     ($("s-rcchan") as HTMLInputElement).checked = rcChannel();
     ($("s-encoding") as HTMLSelectElement).value = defaultEncoding();
     ($("s-mdrender") as HTMLInputElement).checked =
       localStorage.getItem("ac-md-render") !== "0";
+    ($("s-telemetry") as HTMLInputElement).checked = telemetryPref();
     ($("s-snd") as HTMLInputElement).checked = sndEnabled();
     for (const k of ["done", "question", "error"] as SoundKind[]) {
       ($(`s-snd-${k}`) as HTMLInputElement).checked = sndTypeOn(k);
@@ -199,27 +260,25 @@ export class SettingsPanel {
     );
     $("s-snd-blocked").hidden = !sounds.blocked();
     this.syncSndOpts();
-    // Notifications OS : canal Tauri seulement — bloc masqué en web.
-    $("s-notif-block").hidden = isWeb;
+    // Notifications OS : canal Tauri seulement — colonne masquée en web.
+    $("s-alerts").classList.toggle("no-os", isWeb);
     ($("s-notif") as HTMLInputElement).checked = notifEnabled();
     for (const k of ["done", "question", "error"] as AlertKind[]) {
       ($(`s-notif-${k}`) as HTMLInputElement).checked = notifTypeOn(k);
     }
     ($("s-notif-unfocused") as HTMLInputElement).checked = notifOnlyUnfocused();
     this.syncNotifOpts();
-    void notifications
-      .permBlocked()
-      .then((blocked) => {
-        $("s-notif-denied").hidden = !blocked || !notifEnabled();
-      })
-      .catch(() => {});
-    $("s-update-status").textContent = "";
-    ($("s-doupdate") as HTMLButtonElement).hidden = true;
-    ($("s-dodaemon") as HTMLButtonElement).hidden = true;
+    void this.syncNotifPerm();
     // Web : pas de reconnexion optionnelle (la conn unique est vitale) ni
-    // d'update client (la SPA suit le binaire démon) → sections masquées.
+    // de canal client (la SPA suit le binaire démon) → lignes masquées ;
+    // « Vérifier » reste (fenêtre Mises à jour = update du démon).
     $("s-sec-conn").hidden = isWeb;
-    $("s-sec-update").hidden = isWeb;
+    $("s-autoconn-row").hidden = isWeb;
+    $("s-rcchan-row").hidden = isWeb;
+    // Icône épinglée taskbar : Windows desktop seulement — la commande
+    // pinfix_status n'existe pas ailleurs (et le pin n'y a pas de sens).
+    $("s-pinfix-row").hidden = !(isWindows() && !isWeb);
+    if (!$("s-pinfix-row").hidden) void this.refreshPinfix();
     // Voix on-device : Android natif uniquement (modèles dans filesDir
     // de l'app — ni desktop ni web SPA). STT + TTS partagent le gate.
     const voiceOk = isAndroid() && !isWeb;
@@ -240,6 +299,8 @@ export class SettingsPanel {
         this.syncSecStates();
       });
     this.syncSecStates();
+    this.snav.syncVisual();
+    this.snav.render();
     const view = $("settings-view");
     view.hidden = false;
     this.setChatInert(true);
@@ -250,10 +311,32 @@ export class SettingsPanel {
     nav.push("settings");
   }
 
+  /** Fermeture demandée par l'utilisateur (✕, Échap, icône, Ctrl+,,
+   *  back Android, lien du rail) : avec des modifications en attente,
+   *  demande Enregistrer / Ignorer / Rester. `false` = on reste. */
+  async requestClose(): Promise<boolean> {
+    if (!this.isOpen()) return true;
+    if (this.dirtyIds.size) {
+      const c = await askUnsaved(t("unsaved_settings_msg"));
+      if (c === "stay") return false;
+      if (c === "save") this.save();
+    }
+    this.close();
+    return true;
+  }
+
+  /** Ouvre le panneau sur une section (rail desktop, sous-écran Android). */
+  openSection(id: string) {
+    this.open();
+    this.snav.select(id);
+  }
+
   close() {
-    // Modifications stagées non enregistrées → annulation silencieuse
-    // (revert des aperçus live inclus) : jamais d'application partielle.
+    // Chemin programmatique (une autre vue s'ouvre) : modifications
+    // stagées annulées (aperçus live revertés) — jamais d'application
+    // partielle. Les fermetures utilisateur passent par requestClose.
     this.cancelStaged();
+    this.snav.resetSearch();
     // L'inert est retiré même si le panneau avait déjà été masqué par un
     // autre chemin (early-return historique : un résiduel gelait #chat
     // sans cause visible — le watchdog core/modal filet de sécurité).
@@ -274,7 +357,7 @@ export class SettingsPanel {
   }
 
   toggle() {
-    if (this.isOpen()) this.close();
+    if (this.isOpen()) void this.requestClose();
     else this.open();
   }
 
@@ -308,7 +391,63 @@ export class SettingsPanel {
     ($("s-pair-go") as HTMLButtonElement).disabled = none;
     $("s-pair-none").hidden = !none;
     $("s-pacc").hidden = none;
+    this.syncSecStates();
     void this.refreshPairAccess();
+  }
+
+  /** État du pinfix taskbar (Windows) — relu à chaque ouverture des
+   *  Réglages : la passe de démarrage écrit pinfix-state.json, la
+   *  réparation manuelle le réécrit aussi. `attention` (pin mort
+   *  tombstoné sans pin vivant, ou erreur) → étapes manuelles
+   *  affichées. */
+  private async refreshPinfix() {
+    const st = $("s-pinfix-state");
+    const steps = $("s-pinfix-steps");
+    const res = await invoke<{
+      available: boolean;
+      state: {
+        attention?: boolean;
+        taskbar?: number;
+        tombstones?: string[];
+        err?: number;
+        repair?: { result?: string } | null;
+      } | null;
+    }>("pinfix_status").catch(() => null);
+    const s = res?.available ? res.state : null;
+    if (!s) {
+      st.textContent = "";
+      steps.hidden = true;
+      return;
+    }
+    const repOk = s.repair?.result === "ok";
+    st.textContent = s.attention
+      ? t("pinfix_attention")
+      : repOk
+        ? t("pinfix_repaired")
+        : (s.taskbar ?? 0) > 0
+          ? t("pinfix_ok")
+          : t("pinfix_none");
+    steps.hidden = !s.attention;
+  }
+
+  /** « Réparer » : unpin/repin complet côté Windows (verbes shell
+   *  taskbarunpin/taskbarpin) — l'explorateur recrée le pin avec
+   *  l'icône courante. Peut échouer sur les builds qui retirent les
+   *  verbes → la marche à suivre manuelle reste affichée. */
+  private async repairPinfix() {
+    const btn = $("s-pinfix-go") as HTMLButtonElement;
+    btn.disabled = true;
+    $("s-pinfix-state").textContent = t("pinfix_repairing");
+    const res = await invoke<{
+      state?: { attention?: boolean } | null;
+      repair?: { result?: string } | null;
+    }>("pinfix_repair").catch(() => null);
+    btn.disabled = false;
+    const r = res?.repair?.result;
+    if (r === "ok") notify("success", t("pinfix_repaired"));
+    else if (r === "none") notify("info", t("pinfix_none"));
+    else notify("warn", t("pinfix_repair_failed"));
+    await this.refreshPinfix();
   }
 
   /** Liste « Accès appairés » du serveur choisi dans le select — relue à
@@ -323,97 +462,31 @@ export class SettingsPanel {
     });
   }
 
-  /** "Vérifier les mises à jour" : remote vs local → statut + bouton maj.
-   *  Couvre aussi le démon de la connexion active (versions affichées
-   *  côte à côte, update proposée via update_daemon/ensure_daemon). */
-  private async runUpdateCheck() {
-    const btn = $("s-checkupdate") as HTMLButtonElement;
-    const dbtn = $("s-dodaemon") as HTMLButtonElement;
-    const status = $("s-update-status");
-    const go = $("s-doupdate") as HTMLButtonElement;
-    go.hidden = true;
-    dbtn.hidden = true;
-    status.textContent = t("update_checking");
-    btn.disabled = true;
-    try {
-      const ck = this.activeConnKey();
-      const [{ local, remote }, dst] = await Promise.all([
-        checkUpdate(),
-        ck
-          ? call<Record<string, unknown>>("daemon_status", { conn: ck })
-              .catch(() => null)
-          : Promise.resolve(null),
-      ]);
-      const dv = typeof dst?.version === "string" ? dst.version : "";
-      const parts = [
-        t("update_versions", { lv: local, dv: dv || "—", rv: remote || "?" }),
-      ];
-      if (cmpVer(remote, local) > 0) {
-        go.hidden = false;
-        go.onclick = async () => {
-          go.disabled = true;
-          const prev = go.textContent;
-          go.textContent = t("update_installing", { v: remote });
-          try {
-            await performClientUpdate(remote);
-          } finally {
-            go.disabled = false;
-            go.textContent = prev;
-          }
-        };
-        parts.push(t("update_available", { v: remote }));
-      } else {
-        parts.push(t("update_uptodate", { v: local }));
-      }
-      // Cible d'update du démon = la version vers laquelle tout converge
-      // (client à jour → sa version locale ; client en retard → la
-      // dernière release — les assets démon sont tagués pareil).
-      const dTarget = cmpVer(remote, local) > 0 ? remote : local;
-      if (dv && ck && cmpVer(dv, dTarget) < 0) {
-        dbtn.hidden = false;
-        dbtn.onclick = async () => {
-          dbtn.disabled = true;
-          try {
-            await performDaemonUpdate({
-              conn: ck,
-              target: dTarget,
-              current: dv,
-              cfg: await this.daemonCfgFor(ck),
-            });
-          } finally {
-            dbtn.disabled = false;
-          }
-        };
-        parts.push(t("daemon_update_available", { v: dTarget }));
-      }
-      status.textContent = parts.join(" — ");
-    } catch {
-      status.textContent = t("update_failed");
-    } finally {
-      btn.disabled = false;
-    }
-  }
-
-  /** Config sauvegardée correspondant à la clé conn active — nécessaire
-   *  au repli ssh d'ensure_daemon (credentials, host_keys, port…). */
-  private async daemonCfgFor(ck: string): Promise<SavedConn | null> {
-    const list = await invoke<SavedConn[]>("saved_connections")
-      .catch(() => [] as SavedConn[]);
-    return list.find((c) => connKeyOf(c, isAndroid()) === ck) ?? null;
-  }
-
   init() {
     this.stt.init(this.stager);
     this.ttsModels.init();
     this.tts?.bindSettings(this.stager);
     $("tb-settings").onclick = () => this.toggle();
-    $("settings-close").onclick = () => this.close();
+    $("settings-close").onclick = () => void this.requestClose();
     // Échap ferme le panneau (les <dialog> l'avaient nativement, pas un div)
     // — sauf si un dialogue est ouvert par-dessus (About…) : Échap = lui.
+    // Ctrl/Cmd+, : raccourci desktop usuel des préférences.
     window.addEventListener("keydown", (e) => {
       if (e.key === "Escape" && this.isOpen() && !document.querySelector("dialog[open]"))
-        this.close();
+        void this.requestClose();
+      else if ((e.ctrlKey || e.metaKey) && !e.altKey && e.key === "," && !isAndroid()) {
+        e.preventDefault();
+        this.toggle();
+      }
     });
+    // Back Android avec des modifications en attente : même question que
+    // le ✕ — la fermeture n'a lieu qu'après la réponse.
+    nav.addBackGuard((id) => {
+      if (id !== "settings" || !this.dirtyIds.size) return true;
+      void this.requestClose();
+      return false;
+    });
+    this.snav.init();
 
     // Options stagées (#190) : `apply` (persistant) n'a lieu qu'au clic
     // « Enregistrer » — les cosmétiques gardent un aperçu live : le
@@ -444,6 +517,8 @@ export class SettingsPanel {
       // d'override résiduel après revert.
       stageAccent(v === accentPref() ? null : v);
       this.themeChanged();
+      // La gemme de la tuile de thème suit l'accent aperçu.
+      this.snav.syncVisual();
       this.syncSecStates();
     };
     this.stage("s-accent", {
@@ -451,6 +526,7 @@ export class SettingsPanel {
         applyAccent(($("s-accent") as HTMLSelectElement).value as Accent);
         stageAccent(null);
         this.themeChanged();
+        this.snav.syncVisual();
         this.syncSecStates();
       },
       reset: () => {
@@ -497,6 +573,12 @@ export class SettingsPanel {
       apply: () => {
         setLang(($("s-lang") as HTMLSelectElement).value as Lang);
         this.langChanged();
+        // L'option « Personnalisée » injectée porte un libellé t() —
+        // applyStatic ne la retraduit pas (pas de data-i18n) : reconstruite
+        // en préservant la sélection stagée (largeur modifiée + langue
+        // enregistrées dans le même « Enregistrer »).
+        this.syncColwSelect(true);
+        this.snav.render();
         // setLang → applyStatic a retraduit les options → lire leurs
         // libellés après coup pour les résumés de section.
         this.syncSecStates();
@@ -519,6 +601,32 @@ export class SettingsPanel {
       reset: () => {
         ($("s-sendmode") as HTMLSelectElement).value = sendPref();
       },
+    });
+    this.stage("s-prefetch", {
+      apply: () => {
+        const sec = Number(($("s-prefetch") as HTMLSelectElement).value);
+        localStorage.setItem(
+          PREFETCH_KEY,
+          String(Number.isFinite(sec) && sec >= 0 ? sec * 1000 : 0),
+        );
+        this.syncSecStates();
+      },
+      reset: () => {
+        ($("s-prefetch") as HTMLSelectElement).value = String(
+          Math.round(prefetchIntervalMs() / 1000),
+        );
+      },
+    });
+    this.stage("s-colw", {
+      apply: () => {
+        applyReadWidth(($("s-colw") as HTMLSelectElement).value, true);
+        this.syncSecStates();
+      },
+      reset: () => this.syncColwSelect(),
+      // Aperçu live : la colonne change de largeur sans persister —
+      // « Annuler »/fermeture rejoue reset + preview (retour au persisté).
+      preview: () =>
+        applyReadWidth(($("s-colw") as HTMLSelectElement).value, false),
     });
     this.stage("s-autoconn", {
       apply: () => {
@@ -560,13 +668,35 @@ export class SettingsPanel {
     ($("s-pacc-ref") as HTMLButtonElement).onclick = () =>
       void this.refreshPairAccess();
     this.stage("s-images", {
-      apply: () =>
+      apply: () => {
         localStorage.setItem(
           "ac-inline-images",
-          ($("s-images") as HTMLInputElement).checked ? "1" : "0",
-        ),
+          ($("s-images") as HTMLSelectElement).value,
+        );
+        this.syncSecStates();
+        // Le contenu déjà rendu n'est pas re-généré : la politique est
+        // ré-appliquée en place (never retire, always/whitelist ouvre).
+        refreshImgPolicy();
+      },
       reset: () => {
-        ($("s-images") as HTMLInputElement).checked = inlineImages();
+        ($("s-images") as HTMLSelectElement).value = imgMode();
+      },
+    });
+    // Whitelist normalisée au save : csv → minuscules, sans doublons —
+    // le stockage est la forme déjà propre, la saisie reste libre.
+    this.stage("s-img-hosts", {
+      apply: () => {
+        const hosts = ($("s-img-hosts") as HTMLInputElement).value
+          .split(",")
+          .map((h) => h.trim().toLowerCase())
+          .filter(Boolean);
+        localStorage.setItem("ac-img-hosts", [...new Set(hosts)].join(", "));
+        // Un hôte nouvellement fiable ouvre ses placeholders sans clic.
+        refreshImgPolicy();
+      },
+      reset: () => {
+        ($("s-img-hosts") as HTMLInputElement).value =
+          imgTrustedHosts().join(", ");
       },
     });
     this.stage("s-rcchan", {
@@ -602,6 +732,13 @@ export class SettingsPanel {
           localStorage.getItem("ac-md-render") !== "0";
       },
     });
+    this.stage("s-telemetry", {
+      apply: () =>
+        setTelemetryPref(($("s-telemetry") as HTMLInputElement).checked),
+      reset: () => {
+        ($("s-telemetry") as HTMLInputElement).checked = telemetryPref();
+      },
+    });
     this.stage("s-snd", {
       apply: () => {
         localStorage.setItem(
@@ -614,6 +751,9 @@ export class SettingsPanel {
       reset: () => {
         ($("s-snd") as HTMLInputElement).checked = sndEnabled();
       },
+      // Grisage des sous-options sans attendre Enregistrer — retour
+      // visuel immédiat du master (annulable comme tout le staging).
+      preview: () => this.syncSndOpts(),
     });
     for (const k of ["done", "question", "error"] as SoundKind[]) {
       this.stage(`s-snd-${k}`, {
@@ -684,18 +824,20 @@ export class SettingsPanel {
         const on = ($("s-notif") as HTMLInputElement).checked;
         localStorage.setItem("ac-notif", on ? "1" : "0");
         if (on) {
-          void notifications.ensurePermission(true).then((ok) => {
-            $("s-notif-denied").hidden = ok;
-          });
+          // Demande OS (geste utilisateur) PUIS resync complète :
+          // bandeau, classe perm-blocked et cases grises (revue #563).
+          void notifications.ensurePermission(true).then(() =>
+            this.syncNotifPerm(),
+          );
         } else {
-          $("s-notif-denied").hidden = true;
+          void this.syncNotifPerm();
         }
-        this.syncNotifOpts();
         this.syncSecStates();
       },
       reset: () => {
         ($("s-notif") as HTMLInputElement).checked = notifEnabled();
       },
+      preview: () => this.syncNotifOpts(),
     });
     for (const k of ["done", "question", "error"] as AlertKind[]) {
       this.stage(`s-notif-${k}`, {
@@ -722,6 +864,13 @@ export class SettingsPanel {
     });
     ($("s-notif-test") as HTMLButtonElement).onclick = () =>
       notifications.test();
+    // Permission OS refusée : « Réessayer » refait la demande (geste
+    // explicite → requestPermission retentée) puis re-sonde l'état.
+    ($("s-notif-retry") as HTMLButtonElement).onclick = () =>
+      void notifications
+        .ensurePermission(true)
+        .then(() => this.syncNotifPerm())
+        .catch(() => {});
     this.stage("s-snd-vol", {
       event: "oninput",
       apply: () => {
@@ -737,10 +886,16 @@ export class SettingsPanel {
         );
       },
     });
-    ($("s-checkupdate") as HTMLButtonElement).onclick = () => this.runUpdateCheck();
-    // « Voir les logs » : la visionneuse client.log partagée — la télémétrie
-    // update (check → install) y est lisible sans quitter les paramètres.
+    ($("s-checkupdate") as HTMLButtonElement).onclick = (e) =>
+      this.openUpdates(e.currentTarget as HTMLElement);
+    ($("s-pinfix-go") as HTMLButtonElement).onclick = () =>
+      void this.repairPinfix();
+    // Journal client (section Diagnostic) : la visionneuse client.log
+    // partagée — la télémétrie update (check → install) y est lisible.
     bindLogView($("s-logs") as HTMLDetailsElement);
+    // Valeur du volume affichée à côté du curseur (le staging garde
+    // `oninput` — un listener séparé ne l'écrase pas).
+    $("s-snd-vol").addEventListener("input", () => this.syncVolLabel());
     // Staging (#190) : « Enregistrer » applique tout, « Annuler »
     // restaure — inactifs tant que rien n'est modifié.
     ($("s-save") as HTMLButtonElement).onclick = () => this.save();
@@ -754,44 +909,79 @@ export class SettingsPanel {
     const opt = (id: string) =>
       ($(id) as HTMLSelectElement).selectedOptions[0]?.textContent?.trim() ??
       "";
+    $("s-st-general").textContent = [opt("s-lang"), $("s-version").textContent]
+      .filter(Boolean)
+      .join(" · ");
     $("s-st-appearance").textContent =
       `${opt("s-theme")} · ${opt("s-accent")} · ${opt("s-accent-int")}`;
-    $("s-st-chat").textContent = opt("s-sendmode");
+    $("s-st-chat").textContent =
+      `${opt("s-sendmode")} · ${opt("s-images")} · ${opt("s-prefetch")} · ${opt("s-colw")}`;
     const sndOn = ($("s-snd") as HTMLInputElement).checked;
     const notifOn = !isWeb && ($("s-notif") as HTMLInputElement).checked;
+    // Canaux nommés (« Son activé · 60 % · OS désactivé ») — les états
+    // nus « activé · 60% · OS activé » ne disaient pas de quel canal
+    // il s'agissait (revue galerie m-40).
     $("s-st-notif").textContent = [
-      sndOn ? `${t("st_on")} · ${($("s-snd-vol") as HTMLInputElement).value}%` : t("st_off"),
+      `${t("alerts_sound")} ${sndOn ? `${t("st_on")} · ${($("s-snd-vol") as HTMLInputElement).value} %` : t("st_off")}`,
       ...(isWeb ? [] : [`${t("notif_short")} ${notifOn ? t("st_on") : t("st_off")}`]),
     ].join(" · ");
-    $("s-st-conn").textContent = ($("s-autoconn") as HTMLInputElement).checked
+    $("s-st-conn").textContent = this.pairConns.length
+      ? String(this.pairConns.length)
+      : "";
+    $("s-st-files").textContent = opt("s-encoding");
+    $("s-st-diag").textContent = ($("s-telemetry") as HTMLInputElement)
+      .checked
       ? t("st_on")
       : t("st_off");
-    $("s-st-update").textContent = $("s-version").textContent;
-    $("s-st-files").textContent = opt("s-encoding");
   }
 
-  /** Master off → les sous-options sons sont grisées/inertes — sauf les
-   *  boutons « Tester », qui restent cliquables (preview au volume réglé
-   *  et déblocage de l'autoplay par le geste utilisateur). */
+  /** Master « Son » off → cases et presets de la colonne grisés/inertes
+   *  — sauf les boutons « Tester », qui restent cliquables (preview au
+   *  volume réglé et déblocage de l'autoplay par le geste utilisateur). */
   private syncSndOpts() {
     const off = !($("s-snd") as HTMLInputElement).checked;
-    $("s-snd-opts").classList.toggle("off", off);
-    for (const el of $("s-snd-opts").querySelectorAll<
-      HTMLInputElement | HTMLSelectElement
-    >("input, select")) {
-      el.disabled = off;
+    for (const cell of document.querySelectorAll<HTMLElement>("#s-alerts .mx-snd")) {
+      cell.classList.toggle("off", off);
+      for (const el of cell.querySelectorAll<HTMLInputElement | HTMLSelectElement>(
+        "input, select",
+      )) {
+        el.disabled = off;
+      }
     }
+    this.syncVolLabel();
   }
 
-  /** Même grisage pour le bloc notifications — sauf le bouton « Tester »,
-   *  cliquable même canal coupé (le test vérifie permission + rendu OS). */
+  private syncVolLabel() {
+    $("s-snd-volv").textContent = `${($("s-snd-vol") as HTMLInputElement).value} %`;
+  }
+
+  /** Permission OS des notifications refusée : la colonne « notifications
+   *  système » est grisée (interrupteurs inertes) et le bandeau au-dessus
+   *  du tableau propose « Réessayer » — avant, l'état bloqué tenait en une
+   *  ligne ambre de 12 px sous le tableau pendant que tout restait ON
+   *  (revue galerie M-18). */
+  private notifPermBlocked = false;
+
+  private async syncNotifPerm() {
+    const blocked =
+      notifEnabled() && (await notifications.permBlocked().catch(() => false));
+    this.notifPermBlocked = blocked;
+    $("s-notif-denied").hidden = !blocked;
+    $("s-alerts").classList.toggle("perm-blocked", blocked);
+    this.syncNotifOpts();
+  }
+
+  /** Même grisage pour la colonne notifications système — le bouton
+   *  « Envoyer un test » (en-tête) reste cliquable même canal coupé. */
   private syncNotifOpts() {
     const off = !($("s-notif") as HTMLInputElement).checked;
-    $("s-notif-opts").classList.toggle("off", off);
-    for (const el of $("s-notif-opts").querySelectorAll<
-      HTMLInputElement | HTMLButtonElement
-    >("input, button")) {
-      el.disabled = off && el.id !== "s-notif-test";
+    for (const cell of document.querySelectorAll<HTMLElement>("#s-alerts .mx-os")) {
+      // Canal coupé OU permission OS bloquée : cases grisées/inertes.
+      const dead = off || this.notifPermBlocked;
+      cell.classList.toggle("off", dead);
+      for (const el of cell.querySelectorAll<HTMLInputElement>("input")) {
+        el.disabled = dead;
+      }
     }
   }
 }

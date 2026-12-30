@@ -13,6 +13,8 @@
 
 import { invoke } from "./bridge";
 import { logUi, showErr } from "./dom";
+import { isLightRpc, noteRpcLatency } from "./linkq";
+import { perfProbes, wireBytes } from "./probe";
 import { t } from "../i18n";
 import type { ConnLive } from "./types";
 
@@ -30,12 +32,38 @@ export function initRpc(d: {
   connGone = d.connGone ?? (() => false);
 }
 
+/** Vrai si l'erreur signifie « le démon ne connaît pas cette méthode »
+ *  — parse: unknown variant `x` (vieux ReqKind, #421) ou unknown method
+ *  (formes voisines). À traiter comme une INCAPACITÉ du démon, jamais
+ *  comme une erreur à montrer brute (#459). Volontairement plus large
+ *  que le isUnknownVariant du transport web : ici toute couche
+ *  (bridge Tauri, WS, acctl) peut produire le libellé. */
+export function isUnknownMethod(e: unknown): boolean {
+  const m = String(e);
+  // « client dispatch: unknown method » est produit par le bridge
+  // Tauri LOCAL (req_from sans bras pour la méthode) — jamais émis
+  // par le démon : ce n'est pas une incapacité serveur, ne pas
+  // basculer en « trop ancien » (#478).
+  if (m.includes("client dispatch:")) return false;
+  return (
+    m.includes("unknown variant") ||
+    m.includes("unknown method") ||
+    m.includes("unrecognized")
+  );
+}
+
 /** Erreur « conn perdue » du fast-fail/gate : flaggée pour distinguer le
  *  transitoire d'un échec applicatif sans matcher le libellé i18n. */
 function connLostErr(): Error {
   const e = new Error(t("conn_offline"));
   (e as { connLost?: boolean }).connLost = true;
   return e;
+}
+
+/** État live d'une conn pour les décisions de fond (undefined = ok,
+ *  même convention que les appelants `?? "ok"`). */
+export function connLiveState(ck: string): ConnLive | undefined {
+  return connState(ck);
 }
 
 /** Échec de transport transitoire ? Flag fast-fail, libellés connus du
@@ -46,7 +74,7 @@ function connLostErr(): Error {
 export function isConnLost(e: unknown, ck = ""): boolean {
   if ((e as { connLost?: boolean } | null)?.connLost) return true;
   if (ck && (connState(ck) ?? "ok") !== "ok") return true;
-  return /connexion ferm[ée]e|connection lost|connexion perdue/i.test(String(e));
+  return /connexion ferm[ée]e|connection lost|connexion perdue|connection closed/i.test(String(e));
 }
 
 // Attente bornée du retour « conn prête » : le backoff du
@@ -121,7 +149,42 @@ export async function call<T = unknown>(
     // RPC — tracé comme les autres issues (un fast-fail muet était
     // indistinguable d'un clic sans effet dans client.log).
     if (ck && (connState(ck) ?? "ok") !== "ok") throw connLostErr();
-    const r = await invoke<T>("call", { method, params: p });
+    // Sonde télémétrie (#297) : latence transport par méthode — le
+    // fast-fail ci-dessus n'est pas un appel RPC, il n'est pas mesuré.
+    // #554 : octets estimés (taille JSON sérialisée) + jauge d'appels
+    // en vol — le stringify n'est payé que quand la télémétrie est ON.
+    const probe = perfProbes.rpc;
+    // Sonde capturée une fois par appel : un toggle télémétrie en vol
+    // ne doit pas désapparier le +1/-1 (le handler garde `enabled`).
+    const flight = perfProbes.rpcFlight;
+    // Horloge toujours armée : la latence des RPC légères alimente le
+    // signal de congestion du prefetch (core/linkq, #565) — indépendante
+    // de la télémétrie, un performance.now() par appel ne coûte rien.
+    // Seuls les appels réellement légers (isLightRpc — petites pages
+    // events incluses, historiques exclus) ET routés sur une conn
+    // explicite mesurent la santé du lien : une sonde fusionnée
+    // multi-conns (daemon_status du watchdog, sans conn) agrège les
+    // timeouts de toutes les conns — l'attribuer à une seule
+    // congestionnerait son budget à tort (#565 revue).
+    const rt0 = performance.now();
+    const linkKey = ck;
+    const light = ck !== "" && isLightRpc(method, p);
+    const t1 = probe ? rt0 : 0;
+    const txB = probe ? wireBytes(p) : 0;
+    flight?.(1);
+    let r: T;
+    try {
+      r = await invoke<T>("call", { method, params: p });
+    } catch (e) {
+      probe?.(method, performance.now() - t1, 0, txB);
+      if (light) noteRpcLatency(linkKey, performance.now() - rt0);
+      throw e;
+    } finally {
+      flight?.(-1);
+    }
+    const rxB = probe ? wireBytes(r) : 0;
+    probe?.(method, performance.now() - t1, rxB, txB);
+    if (light) noteRpcLatency(linkKey, performance.now() - rt0);
     if (traced) {
       const sid =
         r && typeof r === "object" && "session" in r
@@ -132,7 +195,7 @@ export async function call<T = unknown>(
     return r;
   } catch (e) {
     if (traced)
-      logUi("error", `rpc ${method} échec après ${Date.now() - t0} ms (conn ${connLabel}): ${e}`);
+      logUi("error", `rpc ${method} failed after ${Date.now() - t0} ms (conn ${connLabel}): ${e}`);
     throw e;
   }
 }
@@ -155,7 +218,7 @@ export function callBg<T = unknown>(
  *  échec applicatif → toast comme ailleurs. */
 export function bgErr(prefix: string, e: unknown, ck = "") {
   if (isConnLost(e, ck)) {
-    logUi("warn", `${prefix}: ${e} — transitoire conn`);
+    logUi("warn", `${prefix}: ${e} — transient conn`);
     return;
   }
   showErr(`${prefix}: ${e}`);

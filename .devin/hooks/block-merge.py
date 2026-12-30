@@ -1,8 +1,8 @@
 #!/usr/bin/env python3
 """PreToolUse hook: block merge commands — merges are the user's prerogative.
 
-Exception: `gh pr merge <N>` is allowed when the PR targets
-`next_release` AND the latest review-shaped comment (marker
+Exception: `gh pr merge <N>` is allowed when the PR targets the repo's
+integration branch AND the latest review-shaped comment (marker
 `^[*#]+ ?(Review|Verdict)`, from the review bot or an owner/member/
 collaborator) carries an approving verdict **in title position**
 (`Verdict: APPROVED` / `Verdict: mergeable`) posted after the
@@ -14,12 +14,46 @@ gh pr merge --admin / to main / without approval / with a divergent
 -R or pull URL. Read-only plumbing (merge-base, merge-file,
 --merges) and git pull are unaffected.
 
+CI GATE — once the verdict+freshness approval passes, the merge is
+still refused while checks are not clean: any failing check on the PR
+head, any check still pending, or a failing check on the TIP of the
+integration branch itself (a red base means the merge lands on a
+broken pipeline — advisory jobs like audit/js count even though they
+are not required-status-checks). A PR labelled `ci-override`
+(CI_OVERRIDE_LABEL, case-insensitive) bypasses the whole CI gate —
+documented break-glass for fix-forward merges and unfixable exogenous
+red; it does NOT bypass the approval requirement. Unreadable CI data
+fails open (a `gh` outage must not deadlock merges); pending checks
+on the BASE branch alone do not block (only explicit failures do).
+
 Tripwire, not a security boundary: lexical tricks (`gh 'pr' 'merge'`)
 are not matched, and a review-shaped comment self-posted under the
 local gh account is indistinguishable from a real review — the hook
 prevents policy-drift merges, not a determined bypass.
+
+CONFIGURATION — this hook is an EXAMPLE of repo-local policy; adapt or
+drop it per repo. Resolution (first non-empty wins):
+
+1. env `AGENTCONTROL_INTEGRATION_BRANCH` — the allowed PR base;
+   `none`/`off`/`disabled`/`false`/`0` disables the hook entirely.
+2. `git config agentcontrol.integration-branch` in the repo where the
+   command runs — the repo-local pin, recommended when copying this
+   file elsewhere.
+3. `[backlog_orchestrator] integration_branch` from the AgentControl
+   daemon's config.toml (#316) — found next to `$AGENTCONTROL_SOCK`
+   (injected into daemon-spawned sessions) or the default
+   `~/.agentcontrol/config.toml`.
+4. `DEFAULT_BASE` below ("next_release").
+
+A resolved base that doesn't exist in the repo leaves the hook inert
+(fail-open) — a blind copy into a repo without this merge policy does
+nothing instead of blocking every merge. Approving verdict labels come
+from `AGENTCONTROL_MERGE_VERDICTS` (CSV, default
+`approved,mergeable`); the review-comment marker is REVIEW_MARKER,
+the trusted bot logins REVIEW_BOTS — edit them to taste.
 """
 import json
+import os
 import re
 import shlex
 import subprocess
@@ -44,11 +78,25 @@ BOOL_FLAGS = {"--auto", "--disable-auto", "-d", "--delete-branch",
 VAL_FLAGS = {"-b", "--body", "--body-file", "--match-head-commit",
              "-t", "--subject", "-R", "--repo"}
 
-REASON = (
+DEFAULT_BASE = "next_release"
+
+REASON_T = (
     "Merge bloqué : réservé à l'utilisateur, sauf `gh pr merge <N>` vers "
-    "`next_release` quand la dernière review auto est `Verdict: APPROVED` "
+    "`{b}` quand la dernière review auto est `Verdict: APPROVED` "
     "postérieure au push du head courant."
 )
+REASON_CI = (
+    "Merge bloqué : checks CI pas verts — aucune check en échec ni en "
+    "cours sur le head de la PR, et la branche `{b}` ne doit pas être "
+    "rouge (sauf PR labellisée `ci-override`)."
+)
+
+# Check-run/status conclusions that mean "red" — same set as
+# forgesync's gh_ci_state (FAILURE family); NEUTRAL/SKIPPED are
+# neither success nor failure.
+CI_FAIL = {"FAILURE", "CANCELLED", "TIMED_OUT", "ACTION_REQUIRED",
+           "STARTUP_FAILURE", "STALE", "ERROR"}
+CI_OVERRIDE_LABEL = "ci-override"
 
 
 def run(cmd, timeout=4):
@@ -59,8 +107,103 @@ def run(cmd, timeout=4):
         return ""
 
 
-def repo_nwo():
-    url = run(["git", "remote", "get-url", "origin"])
+def _toml_integration_branch(path):
+    """`integration_branch` from `[backlog_orchestrator]` in a
+    config.toml — tiny section scan (tomllib is 3.11+ only, this hook
+    stays dependency-free)."""
+    try:
+        with open(path, encoding="utf-8") as f:
+            lines = f.read().splitlines()
+    except OSError:
+        return ""
+    in_sec = False
+    for l in lines:
+        s = l.strip()
+        if s.startswith("["):
+            in_sec = s == "[backlog_orchestrator]"
+            continue
+        if in_sec:
+            m = re.match(
+                r"integration_branch\s*=\s*[\"']([^\"']*)[\"']", s)
+            if m:
+                return m.group(1).strip()
+    return ""
+
+
+def _daemon_integration_branch():
+    """integration_branch exposed by the AgentControl daemon (#316):
+    config.toml next to `$AGENTCONTROL_SOCK` (env injected into
+    daemon-spawned sessions), else `~/.agentcontrol/config.toml`."""
+    cands = []
+    sock = os.environ.get("AGENTCONTROL_SOCK") or ""
+    if sock:
+        cands.append(os.path.join(os.path.dirname(sock), "config.toml"))
+    cands.append(os.path.expanduser("~/.agentcontrol/config.toml"))
+    for p in cands:
+        v = _toml_integration_branch(p)
+        if v:
+            return v
+    return ""
+
+
+def _disabled(v):
+    return v.strip().lower() in (
+        "none", "off", "disabled", "false", "0")
+
+
+def resolve_base(cwd):
+    """Allowed PR base for the repo at `cwd` — "" disables the hook.
+    Order: env → repo git config → daemon config.toml → DEFAULT_BASE."""
+    v = os.environ.get("AGENTCONTROL_INTEGRATION_BRANCH") or ""
+    if v.strip():
+        return "" if _disabled(v) else v.strip()
+    v = run(["git", "-C", cwd, "config", "--get",
+             "agentcontrol.integration-branch"])
+    if v.strip():
+        return "" if _disabled(v) else v.strip()
+    name = _daemon_integration_branch() or DEFAULT_BASE
+    return "" if _disabled(name) else name
+
+
+def merge_verdicts():
+    """Approving `Verdict:` tokens — env CSV, default kept."""
+    v = os.environ.get("AGENTCONTROL_MERGE_VERDICTS") or ""
+    toks = [t.strip().lower() for t in v.split(",") if t.strip()]
+    return toks or ["approved", "mergeable"]
+
+
+def local_ref_exists(cwd, name):
+    """`name` resolves to a local head or remote-tracking ref in the
+    repo at `cwd`."""
+    if run(["git", "-C", cwd, "rev-parse", "--verify", "--quiet",
+            "refs/heads/" + name]):
+        return True
+    out = run(["git", "-C", cwd, "for-each-ref",
+               "--format=%(refname)", "refs/remotes/"])
+    return any(l.rsplit("/", 1)[-1] == name for l in out.splitlines())
+
+
+def remote_ref_exists(cwd, name, has_remote):
+    """Like local_ref_exists, plus `git ls-remote --heads origin` when
+    nothing matches locally — the base may exist only server-side.
+    No `origin` remote at all → definitely absent; a reachable remote
+    answering "no match" → absent; an unreachable one → assume the base
+    exists (stay enforcing)."""
+    if local_ref_exists(cwd, name):
+        return True
+    if not has_remote:
+        return False
+    try:
+        p = subprocess.run(
+            ["git", "-C", cwd, "ls-remote", "--exit-code", "--heads",
+             "origin", name], capture_output=True, timeout=8)
+    except Exception:
+        return True  # can't decide → stay enforcing
+    return p.returncode != 2  # 2 = def. absent; other rc → assume exists
+
+
+def repo_nwo(cwd):
+    url = run(["git", "-C", cwd, "remote", "get-url", "origin"])
     m = re.search(r"[:/]([^/:]+/[^/]+?)(?:\.git)?$", url)
     return m.group(1) if m else ""
 
@@ -166,28 +309,111 @@ def pushed_at(nwo, head, ref):
                 ' | .[0].timestamp // ""'], timeout=8)
 
 
-def approved_next_release_merge(n, nwo):
-    pr = run(["gh", "pr", "view", n, "-R", nwo,
-              "--json", "baseRefName,headRefOid,headRefName"])
+def pr_view(n, nwo):
+    """PR fields needed by the gates — None if unreadable."""
+    out = run(["gh", "pr", "view", n, "-R", nwo,
+               "--json", "baseRefName,headRefOid,headRefName,"
+               "statusCheckRollup,labels"], timeout=8)
     try:
-        pr = json.loads(pr)
+        return json.loads(out)
     except Exception:
-        return False
-    if pr.get("baseRefName") != "next_release":
-        return False
+        return None
+
+
+def approved_base_merge(n, nwo, base):
+    """The PR dict when base+head+fresh-APPROVED all hold, else None."""
+    pr = pr_view(n, nwo)
+    if not pr:
+        return None
+    if pr.get("baseRefName") != base:
+        return None
     head = pr.get("headRefOid") or ""
     created_s, verdict = latest_verdict(n, nwo)
-    if not created_s or verdict not in ("approved", "mergeable"):
-        return False
+    if not created_s or verdict not in merge_verdicts():
+        return None
     name = pr.get("headRefName") or ""
     pushed = pushed_at(nwo, head, f"refs/heads/{name}" if name else "")
     if not pushed:
-        return False
+        return None
     try:
-        return datetime.fromisoformat(created_s.replace("Z", "+00:00")) \
+        ok = datetime.fromisoformat(created_s.replace("Z", "+00:00")) \
             >= datetime.fromisoformat(pushed.replace("Z", "+00:00")) - SKEW
     except ValueError:
+        return None
+    return pr if ok else None
+
+
+def ci_state(items, fail_first=False):
+    """pending|success|failure|'' over statusCheckRollup-style items
+    ({conclusion} or {state}) — mirrors forgesync gh_ci_state.
+    fail_first=True (sonde de base) : un échec explicite prime sur
+    pending — « failure + pending » reste rouge ; pending SEUL ne
+    bloque toujours pas."""
+    pending = failed = ok = False
+    for it in items or []:
+        val = (it.get("conclusion") or it.get("state") or "").upper()
+        if val == "SUCCESS":
+            ok = True
+        elif val in ("NEUTRAL", "SKIPPED"):
+            pass
+        elif val in CI_FAIL:
+            failed = True
+        else:
+            pending = True
+    if failed and fail_first:
+        return "failure"
+    if pending:
+        return "pending"
+    if failed:
+        return "failure"
+    return "success" if ok else ""
+
+
+def _gh_json(args, timeout=8):
+    out = run(["gh", "api"] + args, timeout=timeout)
+    try:
+        return json.loads(out)
+    except Exception:
+        return None
+
+
+def base_ci_state(nwo, base):
+    """CI state of the integration branch TIP — '' when unreadable
+    (fail-open: a gh outage must not deadlock merges)."""
+    ref = _gh_json([f"repos/{nwo}/git/ref/heads/{base}"])
+    sha = ((ref or {}).get("object") or {}).get("sha") or ""
+    if not sha:
+        return ""
+    vals = []
+    runs = _gh_json([f"repos/{nwo}/commits/{sha}/check-runs"
+                     "?per_page=100"])
+    for r in (runs or {}).get("check_runs") or []:
+        vals.append({"conclusion": r.get("conclusion")
+                     or r.get("status") or ""})
+    st = _gh_json([f"repos/{nwo}/commits/{sha}/status"])
+    for s in (st or {}).get("statuses") or []:
+        vals.append({"state": s.get("state") or ""})
+    # fail_first : un check rouge explicite (ex. audit tombé pendant
+    # que les builds tournent) doit déjà compter — pending seul ne
+    # bloque pas, mais failure + pending = rouge.
+    return ci_state(vals, fail_first=True)
+
+
+def ci_gate_ok(pr, nwo, base):
+    """True when the merge may proceed on CI grounds: `ci-override`
+    label bypasses everything; otherwise the PR head must have no
+    failing/pending check AND the base tip must not be red."""
+    labels = {str(l.get("name", "")).lower()
+              for l in pr.get("labels") or []}
+    if CI_OVERRIDE_LABEL in labels:
+        return True
+    head = ci_state(pr.get("statusCheckRollup"))
+    if head in ("failure", "pending"):
         return False
+    # Base : seuls les échecs explicites bloquent — un run encore en
+    # cours sur next_release ne doit pas geler les merges (la PR
+    # porte ses propres checks).
+    return base_ci_state(nwo, base) != "failure"
 
 
 def main():
@@ -198,18 +424,38 @@ def main():
     ti = data.get("tool_input") or {}
     cmd = " ".join(str(ti.get(k) or "")
                    for k in ("command", "text_input", "bytes_input"))
-    nwo = None
+    cwd = ti.get("workdir") or os.environ.get("DEVIN_PROJECT_DIR") \
+        or os.getcwd()
+    base, nwo = None, None
     for seg in re.split(r"&&|\|\||[;|]", cmd):
-        if any(re.search(p, seg) for p in HARD_BLOCK):
-            print(json.dumps({"decision": "block", "reason": REASON}))
-            return 0
-        if GH_PR_MERGE.search(seg):
-            if nwo is None:
-                nwo = repo_nwo()
-            n, ok = pr_target(seg, nwo) if nwo else ("", False)
-            if not (ok and approved_next_release_merge(n, nwo)):
-                print(json.dumps({"decision": "block", "reason": REASON}))
+        hit_hard = any(re.search(p, seg) for p in HARD_BLOCK)
+        hit_gh = bool(GH_PR_MERGE.search(seg))
+        if not (hit_hard or hit_gh):
+            continue
+        if base is None:
+            base = resolve_base(cwd)
+        if not base:
+            continue  # unconfigured/absent branch → hook inert
+        reason = REASON_T.format(b=base)
+        if hit_hard:
+            if local_ref_exists(cwd, base):
+                print(json.dumps(
+                    {"decision": "block", "reason": reason}))
                 return 0
+            continue
+        if nwo is None:
+            nwo = repo_nwo(cwd)
+        if not remote_ref_exists(cwd, base, bool(nwo)):
+            continue  # base absent from this repo → inert
+        n, ok = pr_target(seg, nwo) if nwo else ("", False)
+        pr = approved_base_merge(n, nwo, base) if ok and n else None
+        if pr is not None and not ci_gate_ok(pr, nwo, base):
+            print(json.dumps({"decision": "block",
+                              "reason": REASON_CI.format(b=base)}))
+            return 0
+        if not (ok and pr):
+            print(json.dumps({"decision": "block", "reason": reason}))
+            return 0
     return 0
 
 

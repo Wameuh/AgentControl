@@ -22,6 +22,8 @@ import { invoke } from "../core/bridge";
 import { $, esc } from "../core/dom";
 import { accentOf, isAndroid } from "../core/chrome";
 import { t } from "../i18n";
+import { fmtDur } from "../core/format";
+import { codeLabel, codedErrorMsg } from "../core/errcode";
 import { parsePair } from "./pair-payload";
 import type { SavedConn } from "../core/types";
 
@@ -78,7 +80,13 @@ async function drawQr(payload: string) {
  *  vérité reste pair_poll → "expired", l'affichage est indicatif). */
 function startCountdown(s: PairSession) {
   const tick = () => {
-    $("qr-ttl").textContent = s.left > 0 ? t("qr_ttl", { s: s.left }) : "";
+    // Expiration : arrondi plafond à la minute — 119 s restants doivent
+    // afficher « 2 min », pas « 1 min » (fmtDur arrondit à l'entier
+    // inférieur par unité).
+    const ceilMin =
+      s.left >= 60 ? s.left + ((60 - (s.left % 60)) % 60) : s.left;
+    $("qr-ttl").textContent =
+      s.left > 0 ? t("qr_ttl", { d: fmtDur(ceilMin) }) : "";
   };
   tick();
   clearInterval(qrTimer);
@@ -99,9 +107,14 @@ function startPolling(s: PairSession) {
       .then((st) => {
         if (st.startsWith("paired:")) {
           qrStatus(t("qr_paired", { label: st.slice(7) || "?" }));
+          $("qr-ttl").textContent = "";
           stopTimers();
         } else if (st === "expired" || st === "gone") {
           qrStatus(t(st === "expired" ? "qr_expired" : "qr_gone"), true);
+          // Le compte à rebours indicatif s'arrête avec le poll — sans
+          // ça « expire dans 288 s » restait affiché sous « annulé ou
+          // révoqué » (revue galerie m-26).
+          $("qr-ttl").textContent = "";
           stopTimers();
           ($("qr-canvas") as HTMLCanvasElement).hidden = true;
         }
@@ -245,7 +258,7 @@ export async function renderAccesses(
         .then(() => void renderAccesses(cfg, els, onErr))
         .catch((e) => {
           btn.disabled = false;
-          report(String(e));
+          report(codedErrorMsg(e, "pair"));
         });
     };
     ul.appendChild(li);
@@ -287,7 +300,8 @@ async function beginPair(s: PairSession) {
     // prochain appairage (hint — l'expiry-time sshd borne déjà la clé).
     const sweepHint = r.sweep === "inline-only" ? t("qr_sweep_hint") : "";
     if (r.warn || sweepHint) {
-      warnEl.textContent = [r.warn, sweepHint].filter(Boolean).join(" ");
+      warnEl.textContent =
+        [r.warn && codeLabel(r.warn, "qr_warn"), sweepHint].filter(Boolean).join(" ");
       warnEl.hidden = false;
     } else {
       warnEl.hidden = true;
@@ -296,7 +310,28 @@ async function beginPair(s: PairSession) {
     startCountdown(s);
     startPolling(s);
   } catch (e) {
-    qrStatus(String(e), true);
+    // Hôte encore inconnu du profil (première connexion native — hôte
+    // frais absent du known_hosts) : même TOFU que le flux de connexion —
+    // confirmation explicite, épinglage persisté, puis l'install repart
+    // épinglée. Sans ça l'appairage d'un serveur jamais joint échouerait.
+    const u = /hostkey-unknown:(\S+)/.exec(String(e));
+    if (u) {
+      const c = s.cfg;
+      const where =
+        `${c.user ? c.user + "@" : ""}${c.host ?? host}:${c.port ?? 22}`;
+      const ok = await confirmPair(
+        t("hk_new_h"),
+        t("hk_new_msg", { where, fp: u[1] }),
+        t("hk_new_go"),
+      );
+      if (ok) {
+        c.host_keys = [u[1]];
+        await invoke("save_connection", { cfg: c }).catch(() => {});
+        await beginPair(s);
+        return;
+      }
+    }
+    qrStatus(codedErrorMsg(e, "pair"), true);
   } finally {
     ($("qr-gen") as HTMLButtonElement).disabled = false;
   }
@@ -396,10 +431,10 @@ export function initPairing() {
     if (session) void beginPair(session);
   };
   ($("qr-alt-creds") as HTMLButtonElement).onclick = () => {
-    if (session) void credQr(session).catch((e) => qrStatus(String(e), true));
+    if (session) void credQr(session).catch((e) => qrStatus(codedErrorMsg(e, "pair"), true));
   };
   ($("qr-alt-ep") as HTMLButtonElement).onclick = () => {
-    if (session) void endpointQr(session).catch((e) => qrStatus(String(e), true));
+    if (session) void endpointQr(session).catch((e) => qrStatus(codedErrorMsg(e, "pair"), true));
   };
 }
 
@@ -500,6 +535,7 @@ export async function scanPair(): Promise<Record<string, unknown> | null> {
     if (!ok) return null;
     // K jetable + pinning hk : pair-ok:<fp> vérifié côté Rust —
     // l'empreinte rendue est celle de NOTRE clé app, preuve réelle.
+    // Erreur `pair-failed:*` → libellé i18n (scanAndGo l'affiche brut).
     await invoke<string>("pair_attempt", {
       host: p.host,
       port: p.port,
@@ -507,6 +543,8 @@ export async function scanPair(): Promise<Record<string, unknown> | null> {
       kPem: p.k,
       hk: p.hk,
       label: deviceLabel(),
+    }).catch((e) => {
+      throw new Error(codedErrorMsg(e, "pair"));
     });
     return {
       kind: "ssh",
@@ -559,6 +597,8 @@ export async function scanPair(): Promise<Record<string, unknown> | null> {
     cfg.key = await invoke<string>("pair_import_key", {
       pem: p.secret,
       name: `${p.host}_${p.port}`,
+    }).catch((e) => {
+      throw new Error(codedErrorMsg(e, "pair"));
     });
     if (p.pw != null) cfg.password = p.pw;
   } else {
