@@ -25,12 +25,15 @@
 //!   fois. Un job failed/cancelled AVEC runner (échec réel,
 //!   annulation manuelle) n'est JAMAIS rejoué automatiquement.
 //! - **alarme** : backlog item prioritaire dédupliqué (`--repo`
-//!   taggé, `--no-plan` sous plan_review) quand (a) récurrence —
-//!   signature plateforme mais `run_attempt >= 2`, ou (b) rouge
-//!   réel — un job failed/timed_out sur runner, ou (c) état
-//!   terminal non rejouable depuis plus de `RELEASE_ALARM_GRACE_S`.
-//!   À la création de l'item, les métadonnées de jobs et la queue
-//!   des logs de chaque job en échec sont copiées dans
+//!   taggé, `--bump`, `--no-plan` sous plan_review) dans deux
+//!   variantes terminales — `AlarmFix` (échec réel sur runner →
+//!   `done_when=pr_merged`, fix-forward) et `AlarmVerify`
+//!   (récurrence plateforme `attempt >= 2`, ou état non rejouable
+//!   > `RELEASE_ALARM_GRACE_S` → `done_when=deliverable` : le worker
+//!   documente puis `--done`, jamais `--release` — un worker suivant
+//!   prendrait la même décision et bouclerait la file). À la création
+//!   de l'item, les métadonnées de jobs et la queue des logs de
+//!   chaque job en échec sont copiées dans
 //!   `<state_dir>/release-logs/<repo>__run<id>/` — avant purge.
 //!
 //! GitHub.com uniquement (gh CLI, même sous-processus sanctionné
@@ -107,8 +110,14 @@ enum RunAction {
     Ignore,
     /// `gh run rerun --failed` une fois.
     Retry,
-    /// Item backlog d'alarme (+ capture de logs).
-    Alarm,
+    /// Item backlog fix-forward (`done_when=pr_merged`) — rouge réel
+    /// sur runner : un worker doit réparer.
+    AlarmFix,
+    /// Item backlog de VÉRIFICATION terminal (`done_when=deliverable`)
+    /// — récurrence plateforme ou état ambigu : aucun worker suivant
+    /// n'a d'action possible, `--release` bouclerait la file ; le
+    /// worker documente puis `--done`.
+    AlarmVerify,
 }
 
 /// Vrai si `conclusion` est un état terminal « mauvais » du point de
@@ -154,18 +163,28 @@ fn run_action(run: &TagRun, jobs: &[RunJob], retried: bool, now: f64) -> RunActi
             return RunAction::Retry;
         }
         // Récidive plateforme (deuxième annulation) = pattern à
-        // creuser → alarme immédiate, pas de grâce.
+        // creuser → alarme de vérification immédiate, pas de grâce.
+        // Vérification et non fix : aucune action auto n'est possible
+        // sur une signature plateforme — un item pr_merged ou un
+        // `--release` bouclerait les workers sans résultat.
         if run.attempt >= 2 {
-            return RunAction::Alarm;
+            return RunAction::AlarmVerify;
         }
         return if bad_age > RELEASE_ALARM_GRACE_S {
-            RunAction::Alarm
+            RunAction::AlarmVerify
         } else {
             RunAction::Ignore
         };
     }
-    if real_failure(jobs) || bad_age > RELEASE_ALARM_GRACE_S {
-        RunAction::Alarm
+    // Échec réel sur runner → fix-forward, jamais de retry.
+    if real_failure(jobs) {
+        return RunAction::AlarmFix;
+    }
+    // État terminal non rejouable et non réel (cancel avec runner =
+    // manuel ou éviction, trop vieux pour retry) → vérification
+    // après grâce.
+    if bad_age > RELEASE_ALARM_GRACE_S {
+        RunAction::AlarmVerify
     } else {
         RunAction::Ignore
     }
@@ -390,7 +409,8 @@ impl Daemon {
             }
             let key = format!("{repo}#{}", run.id);
             let retried = st.release_retried.contains_key(&key);
-            match run_action(&run, &jobs, retried, now) {
+            let action = run_action(&run, &jobs, retried, now);
+            match action {
                 RunAction::Ignore => {}
                 RunAction::Retry => {
                     // Tenter une fois, succès ou refus : un `gh run
@@ -429,7 +449,8 @@ impl Daemon {
                     }
                     st.release_retried.insert(key, now);
                 }
-                RunAction::Alarm => {
+                RunAction::AlarmFix | RunAction::AlarmVerify => {
+                    let verify = action == RunAction::AlarmVerify;
                     if st.release_alarms.contains_key(&key) {
                         continue;
                     }
@@ -457,7 +478,9 @@ impl Daemon {
                     // retente (un échec d'`agentbacklog` ne doit pas
                     // taire l'alarme à jamais).
                     if self
-                        .orch_release_add_item(bin, cfg, &label, &repo, &run, &jobs, &logdir)
+                        .orch_release_add_item(
+                            bin, cfg, &label, &repo, &run, &jobs, &logdir, verify,
+                        )
                         .await
                     {
                         st.release_alarms.insert(key, now);
@@ -572,6 +595,7 @@ impl Daemon {
         run: &TagRun,
         jobs: &[RunJob],
         logdir: &Option<PathBuf>,
+        verify: bool,
     ) -> bool {
         let target_ws = if label.is_empty() {
             cfg.workspace.clone()
@@ -613,6 +637,41 @@ impl Daemon {
         } else {
             label.to_string()
         };
+        // Deux missions distinctes — la sortie doit être TERMINALE :
+        // `--release` remet l'item pending pour un autre worker qui
+        // prendrait exactement la même décision (boucle de workers
+        // sur un constat inchangé). Fix-forward → done_when
+        // pr_merged ; vérification → deliverable + `--done` explicite.
+        let mission = if verify {
+            "MISSION (vérification — aucun fix n'est attendu de ta part) :\n\n\
+             1. Check whether the release already exists or a newer tag superseded this run \
+             (`gh release view {tag} --repo {repo}`, `gh run list --repo {repo} --branch {tag}`).\n\
+             2. If resolved or superseded: `agentbacklog --done <ID> --agent-id \"$AGENTCONTROL_SESSION\"` \
+             — terminal, do NOT `--release` (a following worker would reach the same conclusion).\n\
+             3. Otherwise this is the platform-flake recurrence the watcher exists to surface \
+             (runnerless cancellations ~15 min, macOS arm64 capacity — actions/runner#4833): \
+             the evidence is already snapshotted under the logs dir. You MAY try ONE manual \
+             `gh run rerun {run_id} --repo {repo} --failed` if it looks worth it; if it cancels \
+             again, do NOT retry further. Write your findings (timings, runner names, attempt count, \
+             log dir) as a note on the item (`agentbacklog --edit`/`--append-desc`), then \
+             `agentbacklog --done <ID> --agent-id \"$AGENTCONTROL_SESSION\"`.\n\
+             4. If the snapshot shows this is at least the THIRD occurrence of the ~15 min \
+             runnerless pattern, open a GitHub issue on `{repo}` summarizing the evidence \
+             (run ids, timings, log dir paths) BEFORE --done — that is the escalation channel \
+             for a systematic cause.\n\n\
+             Done = item closed via --done after verification (done_when=deliverable)."
+        } else {
+            "MISSION (fix-forward — un échec RÉEL sur runner, pas du flaky) :\n\n\
+             1. First check whether the release already exists or a newer run already fixed it \
+             (`gh release view {tag} --repo {repo}`, `gh run list --repo {repo} --branch {tag}`) — \
+             if the tag's release is published or superseded by a newer tag, `agentbacklog --done` \
+             the item (criteria met, nothing to merge).\n\
+             2. Otherwise fix forward per the repo's rules (dedicated worktree under the repo's \
+             worktree convention based on the integration branch → branch → push → draft PR → \
+             review → merge). The fix PR's own checks must be green.\n\n\
+             Done when the item's PR is merged (done_when=pr_merged) — or --done if step 1 \
+             showed nothing left to fix."
+        };
         let desc = format!(
             "[Item created automatically by backlog-orchestrator: release/tag build stuck or red.]\n\n\
              The orchestrator's release watch probed the LATEST `v*` tag run on `{repo}` \
@@ -620,18 +679,7 @@ impl Daemon {
              with failing jobs — the GitHub release is NOT published and nothing else will tell you.\n\n\
              Failing jobs:\n{bad}\n\n\
              {logs}\n\n\
-             MISSION:\n\n\
-             1. First check whether the release already exists or a newer run already fixed it \
-             (`gh release view {tag} --repo {repo}`, `gh run list --repo {repo} --branch {tag}`) — \
-             if the tag's release is published or superseded by a newer tag, release this item back.\n\
-             2. If the tag still needs its build: `gh run rerun {run_id} --repo {repo} --failed` \
-             once (runnerless cancellations are platform flake — macOS arm64 capacity, \
-             actions/runner#4833). If it cancels AGAIN at ~15 min with no runner, do NOT keep \
-             retrying: the job metadata is already snapshotted under the logs dir — release the \
-             item with a note; this recurrence is the pattern the watcher exists to surface.\n\
-             3. If the failure is real (compile error, test), fix forward per the repo's rules \
-             (dedicated worktree, PR to the integration branch).\n\n\
-             Done when the item's PR is merged or the release is confirmed published.",
+             {mission}",
             repo = repo,
             ws = ws_desc,
             run_id = run.id,
@@ -641,6 +689,7 @@ impl Daemon {
             attempt = run.attempt,
             bad = bad.join("\n"),
             logs = logs,
+            mission = mission,
         );
         let mut argv: Vec<&str> = vec![bin, "--add", &title, "--desc", &desc];
         let repo_arg;
@@ -652,8 +701,16 @@ impl Daemon {
         if cfg.plan_review {
             argv.push("--no-plan");
         }
-        argv.push("--json");
         let target = PathBuf::from(&target_ws);
+        // done_when=deliverable (agentbacklog ≥ 0.9, même sonde que
+        // l'item notes) : l'item de VÉRIFICATION n'attend pas de merge
+        // — le critère est « constats consignés + issue éventuelle ».
+        // CLI plus ancien → pas de flag, la description porte la règle.
+        if verify && orch_plan::cli_done_when_capable(bin, &target).await {
+            argv.push("--done-when");
+            argv.push("deliverable");
+        }
+        argv.push("--json");
         let Ok((rc, out, err)) = run_out(&argv, &target).await else {
             return false;
         };
@@ -729,18 +786,19 @@ mod tests {
     fn platform_recurrence_alarms() {
         let (r, now) = run(2, "cancelled", 1.0, 0.1);
         let jobs = vec![job("client-macos", "cancelled", "")];
-        assert_eq!(run_action(&r, &jobs, false, now), RunAction::Alarm);
+        assert_eq!(run_action(&r, &jobs, false, now), RunAction::AlarmVerify);
     }
 
     #[test]
     fn real_failure_never_retried() {
-        // Un job failed AVEC runner → signature cassée → alarme, pas retry.
+        // Un job failed AVEC runner → signature cassée → alarme fix,
+        // pas retry.
         let (r, now) = run(1, "failure", 1.0, 0.1);
         let jobs = vec![
             job("client-macos", "failure", "macos-15"),
             job("daemon-linux", "success", "ubuntu"),
         ];
-        assert_eq!(run_action(&r, &jobs, false, now), RunAction::Alarm);
+        assert_eq!(run_action(&r, &jobs, false, now), RunAction::AlarmFix);
     }
 
     #[test]
@@ -757,10 +815,11 @@ mod tests {
 
     #[test]
     fn stale_run_alarms_after_grace() {
-        // Trop vieux pour retry (> 24 h) mais grâce 6 h écoulée → alarme.
+        // Trop vieux pour retry (> 24 h) mais grâce 6 h écoulée →
+        // alarme de vérification (plateforme, non actionnable).
         let (r, now) = run(1, "cancelled", 30.0, 7.0);
         let jobs = vec![job("client-macos", "cancelled", "")];
-        assert_eq!(run_action(&r, &jobs, false, now), RunAction::Alarm);
+        assert_eq!(run_action(&r, &jobs, false, now), RunAction::AlarmVerify);
     }
 
     #[test]
