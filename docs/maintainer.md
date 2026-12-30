@@ -76,6 +76,24 @@ branch. GitHub (gh CLI + REST) and GitLab (REST + glab) implement
 `branch_ci`; Gerrit/git- bare have none → skipped. The item carries
 the fix-forward instructions (label `ci-override` when the gate
 requires it).
+
+The same `ci_watch` cadence also drives the **release watcher**
+(`server/orch_release.rs`, github.com only): the LATEST `v*` tag run
+per routed repo is inspected at job level — a green branch does NOT
+imply a published release (2026-12-29: `client-macos` cancelled at
+~15 min with no runner, release rc.39 missing ~20 h). All-bad-jobs
+runnerless (the `tools/tag_build_retry.sh` platform signature) on
+`run_attempt == 1` and < 24 h old → one automatic `gh run rerun
+--failed`; recurrence (`attempt >= 2`), real runner failures, or a
+stale non-retryable state → a bumped backlog item (`Release CI rouge
+sur …`) whose description embeds the mission (verify release/tag
+state first, retry once, never loop). On alarm the watcher snapshots
+`jobs.json` + the tail of each failing job's log into
+`<state_dir>/release-logs/<repo>__run<id>/` — GitHub purges log blobs
+fast (BlobNotFound by J+1), so the third-occurrence pattern keeps its
+evidence. The workflow-side filet (`tag-release-guard.yml` +
+`tools/tag_release_gap.py`) stays the last-resort net once merged to
+`main` (`workflow_run` only hears the default branch).
 CI builds all artifacts on PRs (APK suffixed `-<sha>`).
 
 **Worktrees**: work in a **dedicated git worktree per task**

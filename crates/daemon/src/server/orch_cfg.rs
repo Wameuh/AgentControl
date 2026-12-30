@@ -414,10 +414,11 @@ pub(crate) fn params_schema(dyn_: &DynChoices, agents: &[String]) -> Vec<ParamSp
         ps(
             "ci_watch",
             "CI watch",
-            "probe the integration branch head of every routed \
-             workspace (remote origin → forge) every ci_watch_secs; \
-             a red pipeline auto-creates a backlog fix item (dedup on \
-             open items) — requires watch_prs",
+            "probe the integration branch head AND the latest v* tag \
+             run of every routed workspace (remote origin → forge) \
+             every ci_watch_secs; a red pipeline auto-creates a \
+             backlog fix item, a platform-cancelled tag build is \
+             auto-rerun once (dedup on open items) — requires watch_prs",
             ParamKind::Bool,
             Some("true"),
         ),
