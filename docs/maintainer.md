@@ -79,13 +79,18 @@ requires it).
 
 The same `ci_watch` cadence also drives the **release watcher**
 (`server/orch_release.rs`, github.com only): the LATEST `v*` tag run
-per routed repo is inspected at job level — a green branch does NOT
+of the `release_workflow` (default `build.yml`, `*` = all workflows —
+a manual `workflow_dispatch` of another workflow on the tag must not
+mask the real build) per routed repo is inspected at job level — a
+green branch does NOT
 imply a published release (2026-12-29: `client-macos` cancelled at
 ~15 min with no runner, release rc.39 missing ~20 h). All-bad-jobs
 runnerless (the `tools/tag_build_retry.sh` platform signature) on
 `run_attempt == 1` and < 24 h old → one automatic `gh run rerun
---failed`; recurrence (`attempt >= 2`), real runner failures, or a
-stale non-retryable state → a bumped backlog item (`Release CI rouge
+--failed`; recurrence (`attempt >= 2`), real runner failures, a
+stale non-retryable state, or a terminal run conclusion with NO
+culprit job (`startup_failure`, `stale`, cancelled before runner
+provision) → a bumped backlog item (`Release CI rouge
 sur …`) whose description embeds the mission (verify release/tag
 state first, retry once, never loop). On alarm the watcher snapshots
 `jobs.json` + the tail of each failing job's log into

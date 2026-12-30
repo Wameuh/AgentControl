@@ -42,6 +42,7 @@ const KEYS: &[&str] = &[
     "watch_prs",
     "ci_watch",
     "ci_watch_secs",
+    "release_workflow",
     "auto_patchnotes",
     "spawn_managers",
     "integration_branch",
@@ -430,6 +431,16 @@ pub(crate) fn params_schema(dyn_: &DynChoices, agents: &[String]) -> Vec<ParamSp
              pushes/tags)",
             ParamKind::Int,
             Some("300"),
+        ),
+        ps(
+            "release_workflow",
+            "Release workflow",
+            "workflow file (.github/workflows/<name>) the tag-run \
+             probe watches — a manual workflow_dispatch of another \
+             workflow on a v* tag must not mask the real release \
+             build nor trigger retry/alarm; `*` = all workflows",
+            ParamKind::String,
+            Some("build.yml"),
         ),
         ps(
             "auto_patchnotes",
@@ -997,6 +1008,7 @@ pub(crate) fn params_values(cfg: &super::cfg::OrchCfg) -> HashMap<String, String
     m.insert("watch_prs".into(), cfg.watch_prs.to_string());
     m.insert("ci_watch".into(), cfg.ci_watch.to_string());
     m.insert("ci_watch_secs".into(), cfg.ci_watch_secs.to_string());
+    m.insert("release_workflow".into(), cfg.release_workflow.clone());
     m.insert("auto_patchnotes".into(), cfg.auto_patchnotes.to_string());
     m.insert("spawn_managers".into(), cfg.spawn_managers.to_string());
     m.insert("integration_branch".into(), cfg.integration_branch.clone());
@@ -1414,6 +1426,15 @@ pub(crate) fn apply_patch(
             "watch_prs" => cfg.watch_prs = val_bool(v)?,
             "ci_watch" => cfg.ci_watch = val_bool(v)?,
             "ci_watch_secs" => cfg.ci_watch_secs = val_u64(v)?,
+            // Vide → défaut : le filtre workflow est ce qui empêche
+            // un dispatch manuel de masquer le build de release.
+            "release_workflow" => {
+                cfg.release_workflow = if is_empty(v) {
+                    OrchCfg::default().release_workflow
+                } else {
+                    val_string(v)?.trim().to_string()
+                }
+            }
             "auto_patchnotes" => cfg.auto_patchnotes = val_bool(v)?,
             "spawn_managers" => cfg.spawn_managers = val_bool(v)?,
             "metrics" => cfg.metrics = val_bool(v)?,

@@ -13,10 +13,13 @@
 //! À chaque `ci_watch_secs`, pour chaque workspace routé github.com :
 //! `gh api …/actions/runs` paginé sur la fenêtre lookback (tous les
 //! runs — pas de top-N qui laisserait fuir un tag sur repo actif) →
-//! runs `push`/`workflow_dispatch` sur refs `v*`, on ne retient QUE le
-//! plus récent (un tag plus récent supplante le précédent — même
-//! règle que `tools/tag_release_gap.py` : seul le rc max du cycle
-//! compte). Sur ce run :
+//! runs `push`/`workflow_dispatch` sur refs `v*` **du workflow
+//! `release_workflow`** (défaut `build.yml` — un dispatch manuel de
+//! test.yml sur le tag ne doit ni masquer le build ni déclencher
+//! retry/alarme hors périmètre ; `*` = tous workflows), on ne
+//! retient QUE le plus récent (un tag plus récent supplante le
+//! précédent — même règle que `tools/tag_release_gap.py` : seul le
+//! rc max du cycle compte). Sur ce run :
 //!
 //! - **auto-retry** : toutes les jobs cancelled/failure sans
 //!   `runner_name` (signature « jamais pourvu de runner » — la même
@@ -28,8 +31,10 @@
 //!   taggé, `--bump`, `--no-plan` sous plan_review) dans deux
 //!   variantes terminales — `AlarmFix` (échec réel sur runner →
 //!   `done_when=pr_merged`, fix-forward) et `AlarmVerify`
-//!   (récurrence plateforme `attempt >= 2`, ou état non rejouable
-//!   > `RELEASE_ALARM_GRACE_S` → `done_when=deliverable` : le worker
+//!   (récurrence plateforme `attempt >= 2`, état non rejouable
+//!   > `RELEASE_ALARM_GRACE_S`, ou conclusion terminale mauvaise au
+//!   niveau run SANS job coupable — `startup_failure`, `stale`,
+//!   cancelled avant provision → `done_when=deliverable` : le worker
 //!   documente puis `--done`, jamais `--release` — un worker suivant
 //!   prendrait la même décision et bouclerait la file). À la création
 //!   de l'item, les métadonnées de jobs et la queue des logs de
@@ -100,6 +105,10 @@ struct TagRun {
     created_at: f64,
     updated_at: f64,
     url: String,
+    /// Path du workflow (`.github/workflows/build.yml`) — filtre
+    /// `release_workflow` : un dispatch d'un autre workflow sur le
+    /// tag ne doit pas masquer le build de release.
+    path: String,
 }
 
 /// Décision pure sur un run candidat — séparée des appels gh pour
@@ -124,6 +133,28 @@ enum RunAction {
 /// vue release (cancelled plateforme, failure, timed_out).
 fn bad_conclusion(c: &str) -> bool {
     matches!(c, "cancelled" | "failure" | "timed_out")
+}
+
+/// Vrai si la conclusion du RUN est terminale et mauvaise alors
+/// qu'aucun job n'est « bad » — `startup_failure`/`stale` peuvent ne
+/// produire aucun job exploitable ; `cancelled` avant provision des
+/// runners non plus. Jamais d'ignore silencieux : la release n'est
+/// pas publiée et rien d'autre ne le dira.
+fn bad_run_conclusion(c: &str) -> bool {
+    matches!(
+        c,
+        "failure" | "cancelled" | "timed_out" | "startup_failure" | "stale"
+    )
+}
+
+/// Le run appartient-il au workflow de release surveillé ?
+/// `release_workflow` = nom de fichier (`build.yml`) comparé au
+/// basename du `.path` API (`.github/workflows/build.yml`) ; `*` ou
+/// vide = tous workflows.
+fn workflow_match(run_path: &str, release_workflow: &str) -> bool {
+    release_workflow.is_empty()
+        || release_workflow == "*"
+        || run_path.rsplit('/').next() == Some(release_workflow)
 }
 
 /// Signature « annulation plateforme » : au moins un job en échec
@@ -152,6 +183,17 @@ fn real_failure(jobs: &[RunJob]) -> bool {
 /// plateforme (cas réel rc.37).
 fn run_action(run: &TagRun, jobs: &[RunJob], retried: bool, now: f64) -> RunAction {
     if !jobs.iter().any(|j| bad_conclusion(&j.conclusion)) {
+        // Aucun job coupable : une conclusion terminale mauvaise au
+        // niveau run (startup_failure, stale, cancelled avant tout
+        // runner…) ne doit pas rester invisible — pas de retry auto
+        // (signature inconnue, rien à rejouer proprement), mais une
+        // alarme de vérification après grâce.
+        if run.status == "completed"
+            && bad_run_conclusion(&run.conclusion)
+            && now - run.updated_at > RELEASE_ALARM_GRACE_S
+        {
+            return RunAction::AlarmVerify;
+        }
         return RunAction::Ignore;
     }
     let age = now - run.created_at;
@@ -192,7 +234,7 @@ fn run_action(run: &TagRun, jobs: &[RunJob], retried: bool, now: f64) -> RunActi
 
 /// Parse une ligne TSV du endpoint `actions/runs` (colonnes :
 /// id, head_branch, event, status, conclusion, run_attempt,
-/// created_at, updated_at, html_url) → TagRun. None si incomplet.
+/// created_at, updated_at, html_url, path) → TagRun. None si incomplet.
 fn parse_tag_run(l: &str) -> Option<TagRun> {
     let ts = |s: &str| {
         chrono::DateTime::parse_from_rfc3339(s)
@@ -212,6 +254,7 @@ fn parse_tag_run(l: &str) -> Option<TagRun> {
     let updated_raw = it.next().unwrap_or("");
     let updated_at = ts(updated_raw).unwrap_or(created_at);
     let url = it.next().unwrap_or("").to_string();
+    let path = it.next().unwrap_or("").to_string();
     Some(TagRun {
         id,
         tag,
@@ -222,6 +265,7 @@ fn parse_tag_run(l: &str) -> Option<TagRun> {
         created_at,
         updated_at,
         url,
+        path,
     })
 }
 
@@ -367,7 +411,7 @@ impl Daemon {
                     &format!("repos/{repo}/actions/runs?per_page=100&created=%3E%3D{since}"),
                     "--paginate",
                     "--jq",
-                    ".workflow_runs[] | [.id, .head_branch, .event, .status, (.conclusion // \"\"), .run_attempt, .created_at, .updated_at, .html_url] | @tsv",
+                    ".workflow_runs[] | [.id, .head_branch, .event, .status, (.conclusion // \"\"), .run_attempt, .created_at, .updated_at, .html_url, .path] | @tsv",
                 ],
                 &path,
             )
@@ -407,14 +451,18 @@ impl Daemon {
                 .filter_map(|r| r.strip_prefix("refs/tags/"))
                 .map(|t| t.trim_end_matches("^{}").to_string())
                 .collect();
-            // Run candidat = plus récent run de TAG v* — un tag plus
-            // récent supplante les précédents (release en vol unique).
+            // Run candidat = plus récent run de TAG v* DU WORKFLOW DE
+            // RELEASE — un tag plus récent supplante les précédents
+            // (release en vol unique), mais un `workflow_dispatch`
+            // d'un autre workflow sur le même tag ne doit ni masquer
+            // le build ni déclencher retry/alarme hors périmètre.
             let candidate = runs_out
                 .lines()
                 .filter_map(parse_tag_run)
                 .filter(|r| {
                     matches!(r.event.as_str(), "push" | "workflow_dispatch")
                         && tags.contains(&r.tag)
+                        && workflow_match(&r.path, &cfg.release_workflow)
                         && now - r.created_at <= RELEASE_LOOKBACK_S
                 })
                 .max_by(|a, b| a.created_at.total_cmp(&b.created_at));
@@ -451,9 +499,10 @@ impl Daemon {
                 continue;
             }
             let jobs = parse_run_jobs(&out);
-            if !jobs.iter().any(|j| bad_conclusion(&j.conclusion)) {
-                continue;
-            }
+            // Pas de pré-filtre « bad job » ici : run_action traite
+            // aussi les conclusions terminales mauvaises SANS job
+            // coupable (startup_failure, stale, cancelled avant
+            // provision) — elles doivent alarmer, pas être ignorées.
             let key = format!("{repo}#{}", run.id);
             let retried = st.release_retried.contains_key(&key);
             let action = run_action(&run, &jobs, retried, now);
@@ -562,14 +611,19 @@ impl Daemon {
             return None;
         }
         // Métadonnées du run — le diagnostic timing/runner passe par
-        // là même quand les logs sont déjà purgés. `--paginate --slurp`
-        // (sans --jq, incompatible) → tableau JSON des pages : un
-        // fichier jobs.json valide quelle que soit la pagination.
+        // là même quand les logs sont déjà purgés. `filter=all` :
+        // toutes les tentatives (preuve du pattern répété en
+        // récidive attempt >= 2) ; `--paginate --slurp` (sans --jq,
+        // incompatible) → tableau JSON des pages : un fichier
+        // jobs.json valide quelle que soit la pagination.
         if let Ok((rc, out, _)) = run_out(
             &[
                 "gh",
                 "api",
-                &format!("repos/{repo}/actions/runs/{}/jobs?per_page=100", run.id),
+                &format!(
+                    "repos/{repo}/actions/runs/{}/jobs?per_page=100&filter=all",
+                    run.id
+                ),
                 "--paginate",
                 "--slurp",
             ],
@@ -778,6 +832,7 @@ mod tests {
                 created_at: now - age_h * 3600.0,
                 updated_at: now - bad_age_h * 3600.0,
                 url: "u".into(),
+                path: ".github/workflows/build.yml".into(),
             },
             now,
         )
@@ -850,6 +905,37 @@ mod tests {
         let (r, now) = run(1, "success", 1.0, 0.1);
         let jobs = vec![job("client-macos", "success", "macos-15")];
         assert_eq!(run_action(&r, &jobs, false, now), RunAction::Ignore);
+    }
+
+    #[test]
+    fn terminal_run_failure_without_bad_job_alarms() {
+        // startup_failure/stale/cancelled-avant-runner : aucun job
+        // « bad » mais la release n'est pas publiée — alarme de
+        // vérification après grâce, jamais d'ignore silencieux.
+        for concl in ["startup_failure", "stale", "cancelled", "failure"] {
+            let (r, now) = run(1, concl, 1.0, 7.0);
+            assert_eq!(
+                run_action(&r, &[], false, now),
+                RunAction::AlarmVerify,
+                "conclusion {concl}"
+            );
+            // Dans la grâce → ignore (une relance manuelle peut
+            // suffire, on laisse la place).
+            let (r2, now2) = run(1, concl, 1.0, 1.0);
+            assert_eq!(run_action(&r2, &[], false, now2), RunAction::Ignore);
+        }
+        // Un run « neutral »/succès sans bad job reste ignoré.
+        let (r, now) = run(1, "neutral", 1.0, 7.0);
+        assert_eq!(run_action(&r, &[], false, now), RunAction::Ignore);
+    }
+
+    #[test]
+    fn workflow_match_filters_release_workflow() {
+        assert!(workflow_match(".github/workflows/build.yml", "build.yml"));
+        assert!(!workflow_match(".github/workflows/test.yml", "build.yml"));
+        // `*` et vide = tous workflows (échappatoire explicite).
+        assert!(workflow_match(".github/workflows/test.yml", "*"));
+        assert!(workflow_match(".github/workflows/test.yml", ""));
     }
 
     #[test]
