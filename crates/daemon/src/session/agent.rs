@@ -166,6 +166,7 @@ impl Session {
         // d'un ancien cycle — le watchdog ne doit pas lire une
         // attente fantôme.
         self.tool_inflight.lock().unwrap().clear();
+        self.tool_context.lock().unwrap().clear();
         // Idem pour les marques watchdog : un cancel/respawn d'un
         // cycle mort ne doit pas armer le suivant (#501).
         {
@@ -1866,9 +1867,10 @@ impl Session {
         }
         // Requête agent -> client : permission, elicitation, fs, terminal…
         let acp_id = v["id"].clone();
-        let params = v.get("params").cloned().unwrap_or(json!({}));
+        let mut params = v.get("params").cloned().unwrap_or(json!({}));
         match method {
             "session/request_permission" => {
+                self.tool_context.lock().unwrap().complete(&mut params);
                 let req = acp::parse_permission(&params);
                 let request_id = proto::new_id("pr");
                 self.pending_agent
@@ -1952,6 +1954,9 @@ impl Session {
                     return;
                 }
             }
+        }
+        if !self.loading_replay.load(Ordering::SeqCst) {
+            self.tool_context.lock().unwrap().observe(update);
         }
         match acp::map_update(update) {
             acp::Mapped::Chunk(kind, text) => {

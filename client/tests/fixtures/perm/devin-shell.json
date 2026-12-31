@@ -1,0 +1,77 @@
+{
+  "tool_call": {
+    "sessionUpdate": "tool_call",
+    "toolCallId": "call_72b3571ad4454ab0bb83bb49cb01c45c",
+    "title": "Ran touch",
+    "kind": "execute",
+    "content": [
+      {
+        "type": "content",
+        "content": {
+          "type": "resource",
+          "resource": {
+            "mimeType": "text/x-shellscript",
+            "text": "touch marker.txt",
+            "uri": "tool://preview"
+          },
+          "_meta": {
+            "cognition.ai/preview_is_shell_command": true
+          }
+        }
+      }
+    ],
+    "rawInput": {
+      "command": "touch marker.txt",
+      "workdir": "/tmp/demo"
+    },
+    "_meta": {
+      "cognition.ai/commandNames": [
+        "touch"
+      ],
+      "cognition.ai/inferenceToolName": "exec",
+      "cognition.ai/timestamp": "2026-12-31T10:31:05.868162654+00:00"
+    }
+  },
+  "request": {
+    "sessionId": "hill-chocolate",
+    "toolCall": {
+      "toolCallId": "call_72b3571ad4454ab0bb83bb49cb01c45c",
+      "_meta": {
+        "cognition.ai/editableCommand": "touch marker.txt",
+        "cognition.ai/permissionRule": "Exec(touch)"
+      }
+    },
+    "options": [
+      {
+        "optionId": "allow_once",
+        "name": "Allow",
+        "kind": "allow_once"
+      },
+      {
+        "optionId": "allow_session",
+        "name": "Yes, allow `touch` commands (this session)",
+        "kind": "allow_always"
+      },
+      {
+        "optionId": "allow_always",
+        "name": "Yes, always allow `touch` commands in `demo`",
+        "kind": "allow_always"
+      },
+      {
+        "optionId": "allow_always_global",
+        "name": "Yes, always allow `touch` commands in all projects",
+        "kind": "allow_always"
+      },
+      {
+        "optionId": "switch_bypass",
+        "name": "Yes, switch to bypass mode",
+        "kind": "allow_always"
+      },
+      {
+        "optionId": "reject_once",
+        "name": "Reject",
+        "kind": "reject_once"
+      }
+    ]
+  }
+}

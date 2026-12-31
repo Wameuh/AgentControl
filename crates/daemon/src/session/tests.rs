@@ -2665,3 +2665,62 @@ async fn native_compact_cancelled_and_late_success() {
     );
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+/// #587 : devin n'envoie que `toolCallId` dans request_permission —
+/// titre, kind et commande/plan viennent du `tool_call` qui précède
+/// (payloads capturés). La demande journalisée doit les porter.
+#[tokio::test]
+async fn permission_reprend_le_tool_call_annonce() {
+    for (tag, fixture, title, kind, needle) in [
+        (
+            "perm-shell",
+            include_str!("../../../../client/tests/fixtures/perm/devin-shell.json"),
+            "Ran touch",
+            "execute",
+            "touch marker.txt",
+        ),
+        (
+            "perm-plan",
+            include_str!("../../../../client/tests/fixtures/perm/devin-plan.json"),
+            "Exit plan mode",
+            "switch_mode",
+            "hello.txt",
+        ),
+    ] {
+        let v: serde_json::Value = serde_json::from_str(fixture).unwrap();
+        let (s, dir) = tmp_session(tag);
+        let gen = s.spawn_gen.load(std::sync::atomic::Ordering::SeqCst);
+        let update = serde_json::json!({"jsonrpc": "2.0", "method": "session/update",
+            "params": {"sessionId": "n", "update": v["tool_call"]}});
+        let request = serde_json::json!({"jsonrpc": "2.0", "id": "rq-1",
+            "method": "session/request_permission", "params": v["request"]});
+        s.handle_agent_line(&update.to_string(), gen).await;
+        s.handle_agent_line(&request.to_string(), gen).await;
+
+        let events = Journal::open(&dir)
+            .unwrap()
+            .read_page(&dir, None, 100)
+            .unwrap();
+        let (t, k, detail, options) = events
+            .iter()
+            .find_map(|e| match &e.kind {
+                EventKind::PermissionRequest {
+                    title,
+                    kind,
+                    detail,
+                    options,
+                    ..
+                } => Some((title, kind, detail, options)),
+                _ => None,
+            })
+            .expect("permission journalisée");
+        assert_eq!((t.as_str(), k.as_str()), (title, kind));
+        let detail = detail.clone().unwrap_or_default();
+        assert!(detail.contains(needle), "detail: {detail:?}");
+        assert_eq!(
+            options.len(),
+            v["request"]["options"].as_array().unwrap().len()
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}

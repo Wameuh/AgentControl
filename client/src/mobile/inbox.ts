@@ -244,7 +244,7 @@ async function fillPending(body: HTMLElement, s: SessionMeta, row: HTMLElement) 
     const sorted = sortPermOptions(req.options);
     const primaryIdx = permPrimaryIndex(sorted);
     sorted.forEach((o, i) => {
-      const label = permOptionLabel(o, exitPlan);
+      const label = permOptionLabel(o, exitPlan, sorted);
       const b = document.createElement("button");
       b.className = "btn " + (o.kind.startsWith("reject")
         ? "btn-reject"

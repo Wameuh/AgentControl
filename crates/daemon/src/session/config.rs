@@ -1655,6 +1655,7 @@ impl Session {
         // l'ancien contexte : ils n'ont plus de sens après le reset.
         self.cur_text.lock().unwrap().take();
         self.tool_calls.lock().unwrap().clear();
+        self.tool_context.lock().unwrap().clear();
         self.pending_agent.lock().unwrap().clear();
         self.reset_text_anchor();
         // Prévient les abonnés AVANT le reset : émis dans l'ancienne
