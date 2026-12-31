@@ -998,6 +998,7 @@ async fn finish_dead(shared: &Shared) {
 
 async fn handle_claude_msg(shared: &Arc<Shared>, v: &Value) {
     let ty = v.get("type").and_then(Value::as_str).unwrap_or("");
+    let is_replay = v.get("isReplay").and_then(Value::as_bool).unwrap_or(false);
     // Le CLI stampe la première frame de réponse du tour avec les
     // uuid des messages user consommés (`user_message_uuid(s)`,
     // assistant / stream_event) — on mémorise le tour courant pour
@@ -1005,9 +1006,7 @@ async fn handle_claude_msg(shared: &Arc<Shared>, v: &Value) {
     // permet à handle_result de consommer la fin du tour réellement
     // soldé (#515). isReplay et sidechain exclus, comme pour le
     // suivi de fin de tour.
-    if matches!(ty, "assistant" | "stream_event")
-        && !v.get("isReplay").and_then(Value::as_bool).unwrap_or(false)
-    {
+    if matches!(ty, "assistant" | "stream_event") && !is_replay {
         let sidechain = v
             .get("parent_tool_use_id")
             .is_some_and(|p| !p.is_null() && p.as_str() != Some(""));
@@ -1084,21 +1083,28 @@ async fn handle_claude_msg(shared: &Arc<Shared>, v: &Value) {
         }
         "system" => handle_system(shared, v).await,
         // assistant / stream_event / user : toute frame de contenu
-        // alors qu'aucun prompt n'est en vol = travail background
-        // (sidechain Task, tour autonome de task-notification) — le
-        // démon est déjà repassé « idle » sur le result du tour
-        // parent, on lui signale l'activité pour qu'il rebascule en
-        // « working » (#585).
+        // LIVE (hors isReplay — le replay n'est pas du travail en
+        // vol, #652 review) arrivant alors qu'aucun prompt n'est en
+        // vol = travail background (sidechain Task, tour autonome de
+        // task-notification) — le démon est déjà repassé « idle »
+        // sur le result du tour parent, on lui signale l'activité
+        // pour qu'il rebascule en « working » (#585).
         "stream_event" => {
-            turnwatch::note_bg_activity(shared);
+            if !is_replay {
+                turnwatch::note_bg_activity(shared);
+            }
             handle_stream_event(shared, v);
         }
         "assistant" => {
-            turnwatch::note_bg_activity(shared);
+            if !is_replay {
+                turnwatch::note_bg_activity(shared);
+            }
             handle_assistant(shared, v).await;
         }
         "user" => {
-            turnwatch::note_bg_activity(shared);
+            if !is_replay {
+                turnwatch::note_bg_activity(shared);
+            }
             handle_user(shared, v).await;
         }
         "result" => handle_result(shared, v).await,

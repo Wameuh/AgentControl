@@ -3110,6 +3110,41 @@ async fn background_frames_after_result_emit_agent_activity() {
 }
 
 #[tokio::test]
+async fn replay_frames_after_result_do_not_emit_agent_activity() {
+    // #652 review : une frame isReplay après le result n'est PAS du
+    // travail live — elle ne doit pas armer agent_activity (sinon
+    // la session resterait « working » sans fin de tour pour la
+    // solder).
+    let turn = json!([
+        asst_end("main done"),
+        ok_result(),
+        {"type":"assistant","isReplay":true,
+         "message":{"role":"assistant","content":[{"type":"text","text":"old"}]}},
+        {"type":"user","isReplay":true,
+         "message":{"role":"user","content":[{"type":"text","text":"old"}]}},
+    ]);
+    let mut scen = init_scenario(json!([turn]));
+    scen["default_turn"] = json!([]);
+    let (mut c, _d) = start(scen).await;
+    let r = handshake(&mut c).await;
+    let sid = r["sessionId"].as_str().unwrap().to_string();
+
+    let v = send_prompt(&mut c, &sid, "hi").await;
+    assert_eq!(v["result"]["stopReason"], "end_turn");
+    // Laisse le temps aux frames replay d'être traitées.
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    let acts: Vec<bool> = c
+        .notes
+        .lock()
+        .unwrap()
+        .iter()
+        .filter_map(|note| update_of(note, "agent_activity"))
+        .filter_map(|u| u["active"].as_bool())
+        .collect();
+    assert!(acts.is_empty(), "agent_activity sur isReplay: {acts:?}");
+}
+
+#[tokio::test]
 async fn autonomous_result_with_stale_late_credit_closes_bg_activity() {
     // #585 — un crédit de late-result FRAIS (tour 1 soldé par
     // fallback, son result jamais arrivé) ne doit PAS faire absorber
