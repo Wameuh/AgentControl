@@ -31,6 +31,11 @@ type Pending = {
 type Listener = (payload: unknown) => void;
 
 const CALL_TIMEOUT = 60_000;
+/** Borne de l'upgrade WS : un handshake jamais conclu (proxy/tunnel
+ *  qui avale la réponse) ne doit pas épingler connectPromise —
+ *  passé ce délai on avorte la socket et on laisse le retry/backoff
+ *  rejouer. Surchargeable en test via window.__acWsOpenMs. */
+const OPEN_TIMEOUT_MS = 15_000;
 const TOKEN_KEY = "ac-web-token";
 /** Clé de conn unique du mode web (connKeyOf({kind:"web"}) côté client). */
 export const WEB_CONN = "web";
@@ -142,6 +147,10 @@ class WsClient {
   /** Promesse de token partagée : une seule modale à la fois. */
   private authGate: Promise<string> | null = null;
   private authResolve: ((t: string) => void) | null = null;
+  /** Reject du open() en vol — close() l'invoque pour solder la
+   *  promesse : sans elle, neutraliser onclose la laisserait pendante
+   *  à jamais et connectPromise ne se libérerait plus (#586). */
+  private openReject: ((e: Error) => void) | null = null;
 
   // -- Token -----------------------------------------------------------------
 
@@ -267,6 +276,14 @@ class WsClient {
   close() {
     const ws = this.ws;
     this.ws = null;
+    // connect() en vol sur cette socket (CONNECTING) : ses handlers
+    // sont neutralisés juste en dessous → sa promesse open() ne se
+    // solderait jamais et connectPromise resterait épinglée à jamais —
+    // chaque connect() suivant dédupliquerait sur une promesse morte
+    // et la conn ne pourrait plus revenir (« connexion perdue »
+    // persistante, #586). La solder d'abord : doConnect rejette et
+    // connectPromise se libère dans son finally.
+    this.openReject?.(new Error(t("conn_offline")));
     if (ws) {
       ws.onclose = null;
       ws.onmessage = null;
@@ -294,9 +311,34 @@ class WsClient {
       );
       this.ws = ws;
       let opened = false;
+      // Toute issue passe par settle : onopen, onclose pré-open, timer
+      // d'upgrade ou close() externe via openReject — la promesse
+      // Promise ignore les seconds settle, mais timer/openReject
+      // doivent être relâchés à chaque sortie.
+      const settle = (fn: () => void) => {
+        clearTimeout(timer);
+        if (this.openReject === rejectOpen) this.openReject = null;
+        fn();
+      };
+      const rejectOpen = (e: Error) => settle(() => reject(e));
+      const openMs =
+        (typeof window !== "undefined"
+          ? (window as unknown as { __acWsOpenMs?: number }).__acWsOpenMs
+          : undefined) ?? OPEN_TIMEOUT_MS;
+      const timer = setTimeout(() => {
+        // Upgrade jamais conclue : avorter la socket (→ onclose →
+        // onDead/conn-dead) et solder la promesse — sinon open(),
+        // donc connectPromise, resterait pendante à jamais.
+        try {
+          ws.close();
+        } catch {
+          /* déjà morte */
+        }
+        rejectOpen(new Error(t("conn_offline")));
+      }, openMs);
       ws.onopen = () => {
         opened = true;
-        resolve();
+        settle(resolve);
       };
       ws.onmessage = (m) => this.onMessage(m);
       ws.onclose = () => {
@@ -304,12 +346,15 @@ class WsClient {
         if (!opened) {
           // Refus d'auth probable → re-vérifier le token pour la suite.
           void this.reverifyToken();
-          reject(new Error(t("conn_offline")));
+          rejectOpen(new Error(t("conn_offline")));
+        } else {
+          settle(() => {});
         }
       };
       ws.onerror = () => {
         // onclose suit systématiquement — là que reject/purge arrivent.
       };
+      this.openReject = rejectOpen;
     });
   }
 

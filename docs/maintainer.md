@@ -133,8 +133,36 @@ hooks **inert** (`none`/`off` disables explicitly); `block-merge.py`'s
 approving `Verdict:` labels come from `AGENTCONTROL_MERGE_VERDICTS`
 (CSV, default `approved,mergeable`) and its CI gate is bypassed by the
 `ci-override` PR label (`CI_OVERRIDE_LABEL` in the script). Copying
-`.devin/hooks` to another repo is safe — nothing triggers until a
-branch is configured (see each script's CONFIGURATION docstring).
+`.devin/hooks` to another repo is safe for the workflow hooks — they
+stay inert until a branch is configured (see each script's CONFIGURATION
+docstring). `daemon-spawn-guard.py` is different by design: when wired,
+it is a local shell-policy tripwire with no branch gate.
+
+`daemon-spawn-guard.py` is the incident-W1010 tripwire: it refuses
+foreground or non-isolated `agentcontrol-daemon` shell invocations
+(including explicit `cargo run` targets of the daemon package/bin),
+`--help`/`-h` probes, and broad `pkill`/`killall` patterns on
+daemon/devin/claude. It is wired for Devin sessions in
+`.devin/hooks.v1.json` and for Claude Code Bash calls in
+`.claude/settings.json`; the test contract lives in
+`tools/test_daemon_spawn_guard.py`. It is deliberately lexical — cargo
+integration tests keep owning real disposable daemon boots, and manual
+instances must stay detached, isolated by `AGENTCONTROL_HOME`, and be
+killed by exact pid. Detached means a real shell background job (`&`):
+plain `setsid`/`nohup` still wait for their child in the agent shell.
+Relative homes are rejected because the effective shell cwd is not
+reliably visible to a lexical hook; only exact `mktemp -d` /
+`mktemp --directory` substitutions are trusted (with a literal isolated
+`TMPDIR` when set), and bare `cargo run` stays outside static scope
+because its target depends on that cwd. Environment proof is straight-
+line and quote-aware: assignments/exports are frozen when they execute,
+external shells inherit only exported variables, and mutations under
+control flow or in subshells/pipelines are ignored rather than trusted.
+The quote/expansion-aware shell lexer lives in the small adjacent
+`daemon_spawn_shell.py` helper so the policy hook stays readable. ANSI-C
+`$'...'` quoting and shell payloads fed through heredocs remain explicit
+lexical limits, alongside dynamic indirections such as `xargs` or
+`python -c`.
 
 **Waiting = `ac-wait`, never in-turn**: any wait longer than ~1 min
 (CI checks, `/mr review` verdict, merge watch, long builds)

@@ -4683,3 +4683,709 @@ async fn shutdown_during_spawn_kills_deposited_tree() {
     );
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+/// #585 : faux agent qui, APRÈS avoir soldé le session/prompt
+/// (stopReason end_turn), continue d'émettre des updates — chunk +
+/// `agent_activity` true puis false — comme le fait acp-claude quand
+/// une sidechain Task / un tour autonome de task-notification
+/// survit au result du tour parent.
+fn fake_agent_bg_activity(dir: &Path) -> PathBuf {
+    let script = dir.join("fake-agent-bgact.py");
+    std::fs::write(
+        &script,
+        r#"import sys, json, time, os
+
+def ok(mid, result):
+    print(json.dumps({"jsonrpc": "2.0", "id": mid, "result": result}), flush=True)
+
+def update(sid, upd):
+    print(json.dumps({"jsonrpc": "2.0", "method": "session/update",
+        "params": {"sessionId": sid, "update": upd}}), flush=True)
+
+for line in sys.stdin:
+    line = line.strip()
+    if not line:
+        continue
+    msg = json.loads(line)
+    mid = msg.get("id")
+    method = msg.get("method")
+    params = msg.get("params") or {}
+    if mid is None:
+        continue
+    if method == "initialize":
+        ok(mid, {"protocolVersion": 1, "agentCapabilities": {}})
+    elif method == "session/new":
+        ok(mid, {"sessionId": "n-bg"})
+    elif method == "session/prompt":
+        sid = params.get("sessionId")
+        # La course exacte de la review #652 : la notification
+        # agent_activity part AVANT la réponse du prompt — le
+        # lecteur traite l'update (état encore « working » →
+        # no-op de transition) puis la réponse solde le prompt ;
+        # la transition idle de prompt_rpc doit respecter le
+        # drapeau persisté, sinon l'épisode resterait invisible.
+        # BG_AFTER=1 : le signal part APRÈS la réponse du prompt —
+        # la session est réellement retombée « idle » quand
+        # agent_activity:true arrive (chemin nominal idle→working).
+        after = os.environ.get("BG_AFTER") == "1"
+        if not after:
+            update(sid, {"sessionUpdate": "agent_message_chunk",
+                         "content": {"type": "text", "text": "bg"}})
+            update(sid, {"sessionUpdate": "agent_activity", "active": True})
+        ok(mid, {"stopReason": "end_turn"})
+        if after:
+            # BG_AFTER_DELAY_MS : 0 = notification collée à la
+            # réponse (fenêtre de course review #652 r4) ; >0 = la
+            # session est réellement retombée « idle » d'abord
+            # (chemin nominal idle→working).
+            time.sleep(float(os.environ.get("BG_AFTER_DELAY_MS", "0")) / 1000)
+            update(sid, {"sessionUpdate": "agent_message_chunk",
+                         "content": {"type": "text", "text": "bg"}})
+            update(sid, {"sessionUpdate": "agent_activity", "active": True})
+        # La clôture attend un fichier-témoin : le test vérifie
+        # l'état PENDANT la fenêtre background (prompt soldé, agent
+        # encore occupé) avant de la libérer — déterministe, pas de
+        # sleep censé suffire (review #652).
+        flag = os.environ.get("BG_FLAG") or "/nonexistent-bg-flag"
+        while not os.path.exists(flag):
+            time.sleep(0.02)
+        update(sid, {"sessionUpdate": "agent_activity", "active": False})
+"#,
+    )
+    .unwrap();
+    script
+}
+
+/// #585 régression : une session/prompt soldé ne doit PAS laisser la
+/// session « idle » pendant que l'agent produit encore des frames
+/// hors prompt (sidechain Task, tour autonome). `agent_activity`
+/// doit la faire rebasculer « working » jusqu'à la clôture du
+/// signal — sinon la gemme sidebar ment (bug observé : tour actif
+/// affiché idle ~25 min).
+///
+/// Couvre la course de la review #652 : `agent_activity:true` arrive
+/// AVANT la réponse du prompt (même fil, état encore « working » →
+/// no-op de transition) — sans drapeau `agent_bg_active` persisté,
+/// la transition idle de prompt_rpc recouvrait le signal et
+/// l'épisode restait invisible. Le fake bloque la clôture sur un
+/// fichier-témoin : le test assert l'état PENDANT la fenêtre
+/// background, déterministe.
+#[tokio::test]
+async fn agent_activity_out_of_prompt_restores_working() {
+    let Some(py) = python() else {
+        eprintln!("python missing — test skipped");
+        return;
+    };
+    let (s, dir) = tmp_session("bgact", "n-bg");
+    let flag = dir.join("bg-go");
+    let agent = fake_agent_bg_activity(&dir);
+    let cmd = vec![py, agent.display().to_string()];
+    let envs =
+        std::collections::HashMap::from([("BG_FLAG".to_string(), flag.display().to_string())]);
+    let ok = s
+        .spawn_agent(
+            &cmd,
+            &envs,
+            None,
+            true,
+            json!([]),
+            None,
+            SpawnHints::default(),
+        )
+        .await
+        .unwrap();
+    assert!(ok && s.is_alive());
+
+    // Séquence des transitions d'état, dans l'ordre — les events
+    // StatusChanged sont émis à chaque set_state (aucun polling,
+    // aucune fenêtre manquée). Abonnement APRÈS le spawn : son
+    // « idle » initial ne fait pas partie de l'épisode testé.
+    let mut rx = s.events_tx.subscribe();
+    s.send_prompt("hi", false, false).await.unwrap();
+
+    // Attend la résolution du prompt (active_prompts retombé à 0)
+    // puis laisse prompt_rpc finir sa transition — le fake n'a PAS
+    // encore émis agent_activity:false (flag absent), la fenêtre
+    // background est grande ouverte.
+    let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(15);
+    while s.active_prompts.load(Ordering::SeqCst) > 0 {
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "prompt never resolved"
+        );
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+    }
+    tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+
+    // ÉTAT CLÉ : prompt soldé, agent_activity:false pas encore émis
+    // — la session DOIT être « working » (sidechain en vol), pas
+    // « idle ». Sans le drapeau persisté elle serait déjà « idle ».
+    let mid = s.meta_snapshot().state;
+    assert_eq!(mid, "working", "état pendant la fenêtre background: {mid}");
+
+    // Libère la clôture : agent_activity:false → retour « idle ».
+    std::fs::write(&flag, b"go").unwrap();
+    let mut states: Vec<String> = Vec::new();
+    while tokio::time::Instant::now() < deadline {
+        if let Ok(Ok(ev)) =
+            tokio::time::timeout(std::time::Duration::from_millis(500), rx.recv()).await
+        {
+            if let EventKind::StatusChanged { state } = ev.kind {
+                states.push(state);
+                if states.last().map(String::as_str) == Some("idle") && states.len() >= 2 {
+                    break;
+                }
+            }
+        }
+    }
+    assert_eq!(
+        states.iter().map(String::as_str).collect::<Vec<_>>(),
+        vec!["working", "idle"],
+        "séquence d'états: {states:?}"
+    );
+    s.kill().await;
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// #585 / review #652 : chemin nominal — agent_activity:true arrive
+/// APRÈS que la session soit réellement retombée « idle » (pas la
+/// course « pendant le prompt » du test précédent) : idle → working
+/// → idle complet.
+#[tokio::test]
+async fn agent_activity_after_idle_restores_working() {
+    let Some(py) = python() else {
+        eprintln!("python missing — test skipped");
+        return;
+    };
+    let (s, dir) = tmp_session("bgact2", "n-bg2");
+    let flag = dir.join("bg-go");
+    let agent = fake_agent_bg_activity(&dir);
+    let cmd = vec![py, agent.display().to_string()];
+    let envs = std::collections::HashMap::from([
+        ("BG_FLAG".to_string(), flag.display().to_string()),
+        ("BG_AFTER".to_string(), "1".to_string()),
+        // 150 ms : le « idle » du prompt est réellement posé avant
+        // la notification — chemin nominal idle→working.
+        ("BG_AFTER_DELAY_MS".to_string(), "150".to_string()),
+    ]);
+    let ok = s
+        .spawn_agent(
+            &cmd,
+            &envs,
+            None,
+            true,
+            json!([]),
+            None,
+            SpawnHints::default(),
+        )
+        .await
+        .unwrap();
+    assert!(ok && s.is_alive());
+    let mut rx = s.events_tx.subscribe();
+    s.send_prompt("hi", false, false).await.unwrap();
+
+    let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(15);
+    let mut states: Vec<String> = Vec::new();
+    // Phase 1 : attendre working(prompt) → idle(prompt soldé) →
+    // working(agent_activity post-idle). Le fake est ensuite bloqué
+    // sur le fichier-témoin — la fenêtre background reste ouverte.
+    while tokio::time::Instant::now() < deadline {
+        let n = states.len();
+        if n >= 3
+            && states[n - 3..]
+                .iter()
+                .map(String::as_str)
+                .eq(["working", "idle", "working"])
+        {
+            break;
+        }
+        if let Ok(Ok(ev)) =
+            tokio::time::timeout(std::time::Duration::from_millis(500), rx.recv()).await
+        {
+            if let EventKind::StatusChanged { state } = ev.kind {
+                states.push(state);
+            }
+        }
+    }
+    let n = states.len();
+    assert!(
+        n >= 3
+            && states[n - 3..]
+                .iter()
+                .map(String::as_str)
+                .eq(["working", "idle", "working"]),
+        "chemin idle→working non observé: {states:?}"
+    );
+    // Libère la clôture → idle final, sans autre transition.
+    std::fs::write(&flag, b"go").unwrap();
+    let mut tail: Vec<String> = Vec::new();
+    while tokio::time::Instant::now() < deadline {
+        if let Ok(Ok(ev)) =
+            tokio::time::timeout(std::time::Duration::from_millis(500), rx.recv()).await
+        {
+            if let EventKind::StatusChanged { state } = ev.kind {
+                tail.push(state);
+                if tail.last().map(String::as_str) == Some("idle") {
+                    break;
+                }
+            }
+        }
+    }
+    assert_eq!(
+        tail.iter().map(String::as_str).collect::<Vec<_>>(),
+        vec!["idle"],
+        "clôture: {tail:?} (états: {states:?})"
+    );
+    s.kill().await;
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// #585 / review #652 r4 : la lecture du drapeau et la transition
+/// d'état doivent être atomiques — un `agent_activity:true` ne peut
+/// pas être écrasé par un « idle » de fin de prompt qui lit le
+/// drapeau avant sa mutation. Test de course réel : les deux
+/// chemins critiques sont alignés sur une barrière et répétés —
+/// l'invariant « drapeau posé ⇒ jamais idle » doit tenir à chaque
+/// itération (avant le correctif, l'entrelacement perdait le signal
+/// et laissait la session idle avec du travail en vol).
+#[test]
+fn bg_activity_flag_and_idle_transition_are_atomic() {
+    let Some(py) = python() else {
+        eprintln!("python missing — test skipped");
+        return;
+    };
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    rt.block_on(async {
+        let (s, dir) = tmp_session("bgrace", "n-bgr");
+        let flag = dir.join("bg-go");
+        let agent = fake_agent_bg_activity(&dir);
+        let cmd = vec![py, agent.display().to_string()];
+        let envs =
+            std::collections::HashMap::from([("BG_FLAG".to_string(), flag.display().to_string())]);
+        let ok = s
+            .spawn_agent(
+                &cmd,
+                &envs,
+                None,
+                true,
+                json!([]),
+                None,
+                SpawnHints::default(),
+            )
+            .await
+            .unwrap();
+        assert!(ok && s.is_alive());
+        // Laisse le spawn finir son propre « idle ».
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+
+        for i in 0..400 {
+            // État de départ contrôlé : working, drapeau levé.
+            s.set_state("working");
+            s.agent_bg_active
+                .store(false, std::sync::atomic::Ordering::SeqCst);
+            let barrier = std::sync::Arc::new(std::sync::Barrier::new(2));
+            std::thread::scope(|scope| {
+                let b1 = barrier.clone();
+                let s1 = &s;
+                let h1 = scope.spawn(move || {
+                    b1.wait();
+                    s1.settle_bg_end(None);
+                });
+                let b2 = barrier;
+                let s2 = &s;
+                let h2 = scope.spawn(move || {
+                    b2.wait();
+                    s2.note_agent_activity(true);
+                });
+                h1.join().unwrap();
+                h2.join().unwrap();
+            });
+            let flag_set = s.agent_bg_active.load(std::sync::atomic::Ordering::SeqCst);
+            let state = s.meta_snapshot().state;
+            assert!(
+                !(flag_set && state == "idle"),
+                "itération {i}: drapeau posé mais état « idle » — le signal \
+                 a été écrasé (course non atomique)"
+            );
+            // État final attendu : working (le signal a gagné ou le
+            // drapeau a bloqué l'idle) — jamais idle avec drapeau.
+            assert_eq!(state, "working", "itération {i}: état {state}");
+        }
+        s.kill().await;
+        let _ = std::fs::remove_dir_all(&dir);
+    });
+}
+
+/// #585 / review #652 r4 : la notification agent_activity:true est
+/// émise IMMÉDIATEMENT après la réponse du prompt (BG_AFTER_DELAY_MS
+/// absent = 0) — elle tombe dans la fenêtre exacte entre la lecture
+/// du drapeau et la transition idle de prompt_rpc. Avec la
+/// transition atomique (settle_bg_end sous meta), l'épisode
+/// background ne peut JAMAIS laisser la session « idle » : soit le
+/// signal pose le drapeau avant le solde (idle sauté), soit le idle
+/// est posé puis le signal rebascule en working. L'assertion porte
+/// sur l'invariant, pas sur l'entrelacement réel.
+#[tokio::test]
+async fn agent_activity_racing_prompt_settle_stays_working() {
+    let Some(py) = python() else {
+        eprintln!("python missing — test skipped");
+        return;
+    };
+    let (s, dir) = tmp_session("bgrace2", "n-bgr2");
+    let flag = dir.join("bg-go");
+    let agent = fake_agent_bg_activity(&dir);
+    let cmd = vec![py, agent.display().to_string()];
+    let envs = std::collections::HashMap::from([
+        ("BG_FLAG".to_string(), flag.display().to_string()),
+        ("BG_AFTER".to_string(), "1".to_string()),
+        // Pas de BG_AFTER_DELAY_MS → 0 : notification collée à la
+        // réponse, dans la fenêtre de la course.
+    ]);
+    let ok = s
+        .spawn_agent(
+            &cmd,
+            &envs,
+            None,
+            true,
+            json!([]),
+            None,
+            SpawnHints::default(),
+        )
+        .await
+        .unwrap();
+    assert!(ok && s.is_alive());
+    s.send_prompt("hi", false, false).await.unwrap();
+
+    // Attendre que l'épisode soit armé (drapeau posé) : à cet
+    // instant l'état DOIT être « working » — jamais « idle » avec
+    // du travail background en vol (invariant atomique).
+    let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(15);
+    loop {
+        let armed = s.agent_bg_active.load(std::sync::atomic::Ordering::SeqCst);
+        let state = s.meta_snapshot().state;
+        assert!(
+            !(armed && state == "idle"),
+            "drapeau posé mais état « idle » — signal écrasé par la course"
+        );
+        if armed && state == "working" {
+            break;
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "agent_activity jamais armé (état {state})"
+        );
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    }
+    // Libère la clôture → idle final.
+    std::fs::write(&flag, b"go").unwrap();
+    let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(15);
+    loop {
+        if s.meta_snapshot().state == "idle" {
+            break;
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "jamais retourné idle après agent_activity:false"
+        );
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    }
+    s.kill().await;
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Faux agent pour la fenêtre session/load (#652 review r6) :
+/// annonce loadSession ; pendant session/load émet des updates
+/// (replay poubelle + agent_activity:true LIVE) AVANT la réponse —
+/// le filtre de replay ne doit pas perdre le signal. Ensuite
+/// attend le fichier-témoin BG_FLAG pour émettre active:false,
+/// tout en répondant aux requêtes éventuelles du spawn.
+fn fake_agent_bg_load(dir: &Path) -> PathBuf {
+    let script = dir.join("fake-agent-bgload.py");
+    std::fs::write(
+        &script,
+        r#"import sys, json, time, os, select
+
+def ok(mid, result):
+    print(json.dumps({"jsonrpc": "2.0", "id": mid, "result": result}), flush=True)
+
+def update(sid, upd):
+    print(json.dumps({"jsonrpc": "2.0", "method": "session/update",
+        "params": {"sessionId": sid, "update": upd}}), flush=True)
+
+flag = os.environ.get("BG_FLAG", "/nonexistent-bg-flag")
+
+for line in sys.stdin:
+    line = line.strip()
+    if not line:
+        continue
+    msg = json.loads(line)
+    mid = msg.get("id")
+    method = msg.get("method")
+    params = msg.get("params") or {}
+    if mid is None:
+        continue
+    if method == "initialize":
+        ok(mid, {"protocolVersion": 1,
+                 "agentCapabilities": {"loadSession": True}})
+    elif method == "session/load":
+        sid = params.get("sessionId")
+        # Update de replay (filtré) puis le signal LIVE — les deux
+        # arrivent pendant loading_replay, avant la réponse.
+        update(sid, {"sessionUpdate": "agent_message_chunk",
+                     "content": {"type": "text", "text": "hist"}})
+        update(sid, {"sessionUpdate": "agent_activity", "active": True})
+        ok(mid, {"sessionId": sid})
+        # Fenêtre d'observation : attendre le témoin pour émettre la
+        # clôture — les requêtes spawn intermédiaires sont servies.
+        deadline = time.time() + 30
+        while not os.path.exists(flag) and time.time() < deadline:
+            r, _, _ = select.select([sys.stdin], [], [], 0.05)
+            if r:
+                try:
+                    m2 = json.loads(sys.stdin.readline())
+                except Exception:
+                    continue
+                mid2 = m2.get("id")
+                meth2 = m2.get("method")
+                if mid2 is not None and meth2:
+                    ok(mid2, {"sessionId": sid} if meth2 == "session/load" else {})
+        update(sid, {"sessionUpdate": "agent_activity", "active": False})
+    elif method == "session/new":
+        ok(mid, {"sessionId": "n-bgload"})
+    elif method == "session/prompt":
+        ok(mid, {"stopReason": "end_turn"})
+    elif method in ("session/set_config_option", "session/set_mode",
+                    "session/set_model"):
+        ok(mid, {})
+"#,
+    )
+    .unwrap();
+    script
+}
+
+/// #585 / review #652 r6 : une task/sidechain qui reprend PENDANT le
+/// session/load émet agent_activity:true une seule fois (bg_active
+/// déduplique la suite). Si le filtre de replay le perd, la session
+/// reste « idle » pendant toute la reprise autonome — et le
+/// agent_activity:false final ne répare rien. Le signal est un état
+/// LIVE, pas de l'historique : il doit passer le filtre, et le
+/// solde de spawn doit respecter le drapeau.
+#[tokio::test]
+async fn agent_activity_during_load_survives_replay_filter() {
+    let Some(py) = python() else {
+        eprintln!("python missing — test skipped");
+        return;
+    };
+    let (s, dir) = tmp_session("bgload", "native-bgload");
+    let flag = dir.join("bg-go");
+    let agent = fake_agent_bg_load(&dir);
+    let cmd = vec![py, agent.display().to_string()];
+    let envs =
+        std::collections::HashMap::from([("BG_FLAG".to_string(), flag.display().to_string())]);
+    let ok = s
+        .spawn_agent(
+            &cmd,
+            &envs,
+            Some("native-bgload".into()),
+            true, // skip_replay : le filtre loading_replay est actif
+            json!([]),
+            None,
+            SpawnHints::default(),
+        )
+        .await
+        .unwrap();
+    assert!(ok && s.is_alive());
+
+    // Le signal émis pendant le replay a armé le drapeau : le solde
+    // de spawn doit laisser « working », pas « idle ».
+    let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(10);
+    loop {
+        let state = s.meta_snapshot().state;
+        assert!(
+            !(s.agent_bg_active.load(std::sync::atomic::Ordering::SeqCst) && state == "idle"),
+            "drapeau posé mais état « idle » — signal perdu au load"
+        );
+        if s.agent_bg_active.load(std::sync::atomic::Ordering::SeqCst) && state == "working" {
+            break;
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "agent_activity du load jamais pris en compte (état {state})"
+        );
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    }
+    // Libère la clôture → idle.
+    std::fs::write(&flag, b"go").unwrap();
+    let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(10);
+    loop {
+        if s.meta_snapshot().state == "idle" {
+            break;
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "jamais retourné idle après agent_activity:false du load"
+        );
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    }
+    s.kill().await;
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// #585 / review #652 r8 : faux agent qui, pendant le session/prompt,
+/// émet DEUX tool_call — un sidechain (`"sidechain": true`, peut
+/// survivre au prompt principal) et un main-chain — puis
+/// agent_activity:true, puis résout le prompt et se tait (outil
+/// sidechain long et silencieux). La clôture (tool_call_update
+/// completed + agent_activity:false) attend le fichier-témoin.
+fn fake_agent_bg_tool(dir: &Path) -> PathBuf {
+    let script = dir.join("fake-agent-bgtool.py");
+    std::fs::write(
+        &script,
+        r#"import sys, json, time, os
+
+def ok(mid, result):
+    print(json.dumps({"jsonrpc": "2.0", "id": mid, "result": result}), flush=True)
+
+def update(sid, upd):
+    print(json.dumps({"jsonrpc": "2.0", "method": "session/update",
+        "params": {"sessionId": sid, "update": upd}}), flush=True)
+
+for line in sys.stdin:
+    line = line.strip()
+    if not line:
+        continue
+    msg = json.loads(line)
+    mid = msg.get("id")
+    method = msg.get("method")
+    params = msg.get("params") or {}
+    if mid is None:
+        continue
+    if method == "initialize":
+        ok(mid, {"protocolVersion": 1, "agentCapabilities": {}})
+    elif method == "session/new":
+        ok(mid, {"sessionId": "n-bgtool"})
+    elif method == "session/prompt":
+        sid = params.get("sessionId")
+        update(sid, {"sessionUpdate": "tool_call", "toolCallId": "sc-1",
+                     "title": "Task", "kind": "execute", "status": "pending",
+                     "sidechain": True})
+        update(sid, {"sessionUpdate": "tool_call", "toolCallId": "m-1",
+                     "title": "Bash", "kind": "execute", "status": "pending"})
+        update(sid, {"sessionUpdate": "agent_activity", "active": True})
+        ok(mid, {"stopReason": "end_turn"})
+        flag = os.environ.get("BG_FLAG") or "/nonexistent-bg-flag"
+        while not os.path.exists(flag):
+            time.sleep(0.02)
+        update(sid, {"sessionUpdate": "tool_call_update", "toolCallId": "sc-1",
+                     "status": "completed"})
+        update(sid, {"sessionUpdate": "agent_activity", "active": False})
+"#,
+    )
+    .unwrap();
+    script
+}
+
+/// #585 / review #652 r8 : la purge tool_inflight de fin de prompt ne
+/// doit PAS effacer un outil sidechain encore en vol — sinon pendant
+/// son silence légitime (long build de sous-agent) le watchdog voit
+/// « working » + 0 outil → nudge « continue your task » puis
+/// session/cancel/respawn, perturbant exactement le cas du bug.
+/// Le test vérifie : après résolution du prompt, seul le call id
+/// sidechain survit dans tool_inflight ; un watchdog_tick au-delà du
+/// seuil de silence ne produit NI nudge NI escalation ; la clôture
+/// (tool_call_update completed) nettoie les deux ensembles.
+#[tokio::test]
+async fn sidechain_tool_survives_prompt_resolution_for_watchdog() {
+    let Some(py) = python() else {
+        eprintln!("python missing — test skipped");
+        return;
+    };
+    let (s, dir) = tmp_session("bgtool", "n-bgtool");
+    let flag = dir.join("bg-go");
+    let agent = fake_agent_bg_tool(&dir);
+    let cmd = vec![py, agent.display().to_string()];
+    let envs =
+        std::collections::HashMap::from([("BG_FLAG".to_string(), flag.display().to_string())]);
+    let ok = s
+        .spawn_agent(
+            &cmd,
+            &envs,
+            None,
+            true,
+            json!([]),
+            None,
+            SpawnHints::default(),
+        )
+        .await
+        .unwrap();
+    assert!(ok && s.is_alive());
+
+    s.send_prompt("hi", false, false).await.unwrap();
+
+    // Attend la résolution du prompt + la transition de solde — le
+    // fake reste bloqué sur le fichier-témoin, la fenêtre bg est
+    // grande ouverte.
+    let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(15);
+    while s.active_prompts.load(Ordering::SeqCst) > 0 {
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "prompt never resolved"
+        );
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+    }
+    tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+
+    // La purge de fin de tour a conservé l'outil sidechain et
+    // évincé le main-chain ; l'épisode bg garde « working ».
+    {
+        let ti = s.tool_inflight.lock().unwrap();
+        assert!(ti.contains_key("sc-1"), "outil sidechain évincé: {ti:?}");
+        assert!(!ti.contains_key("m-1"), "outil main-chain conservé: {ti:?}");
+    }
+    assert!(s.tool_inflight_bg.lock().unwrap().contains("sc-1"));
+    assert_eq!(s.meta_snapshot().state, "working");
+
+    // Silence prolongé au-delà du seuil : le watchdog journalise
+    // l'épisode mais NE doit NI nudge NI escalader — l'outil
+    // sidechain en vol est une attente légitime.
+    let cfg = crate::server::WatchdogCfg {
+        enabled: true,
+        silence_secs: 60,
+        nudge: true,
+        escalate_secs: 0,
+        respawn_secs: 0,
+        check_secs: 20,
+    };
+    s.watch.lock().unwrap().last_event =
+        std::time::Instant::now() - std::time::Duration::from_secs(120);
+    assert!(!s.watchdog_tick(&cfg));
+    assert!(
+        s.prompt_queue.lock().unwrap().is_empty(),
+        "nudge watchdog parti pendant un outil sidechain en vol"
+    );
+
+    // Libère la clôture : tool_call_update completed +
+    // agent_activity:false → idle, et les deux ensembles sont
+    // purgés par la fin de l'outil.
+    std::fs::write(&flag, b"go").unwrap();
+    let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(15);
+    loop {
+        if s.meta_snapshot().state == "idle" {
+            break;
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "jamais retourné idle après clôture bg"
+        );
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    }
+    // Laisse la notification tool_call_update se traiter.
+    tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+    assert!(s.tool_inflight.lock().unwrap().is_empty());
+    assert!(s.tool_inflight_bg.lock().unwrap().is_empty());
+    s.kill().await;
+    let _ = std::fs::remove_dir_all(&dir);
+}

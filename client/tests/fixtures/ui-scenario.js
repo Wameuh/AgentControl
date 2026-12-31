@@ -256,9 +256,13 @@
           [opt("disabled"), opt("80%"), opt("90%")]),
       ],
       perm: [
-        { option_id: "always", name: "Always Allow", kind: "allow_always" },
-        { option_id: "once", name: "Allow", kind: "allow_once" },
-        { option_id: "no", name: "Reject", kind: "reject_once" },
+        // Capturées sur `devin acp` (#587) : quatre allow_always.
+        { option_id: "allow_once", name: "Allow", kind: "allow_once" },
+        { option_id: "allow_session", name: "Yes, allow `cargo` commands (this session)", kind: "allow_always" },
+        { option_id: "allow_always", name: "Yes, always allow `cargo` commands in `AgentControl`", kind: "allow_always" },
+        { option_id: "allow_always_global", name: "Yes, always allow `cargo` commands in all projects", kind: "allow_always" },
+        { option_id: "switch_bypass", name: "Yes, switch to bypass mode", kind: "allow_always" },
+        { option_id: "reject_once", name: "Reject", kind: "reject_once" },
       ],
     },
     claude: {

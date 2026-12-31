@@ -251,14 +251,17 @@ impl Session {
             // `busy` n'est PAS une preuve de tour en vol (drapeau de
             // runner/file) — active_prompts seul dit qu'un session/prompt
             // est réellement en cours.
-            let next = if !self.pending_agent.lock().unwrap().is_empty() {
-                "waiting_input"
+            // Attente/activity d'abord ; « idle » passe par
+            // settle_bg_end : la lecture du drapeau background et la
+            // transition sont atomiques sous meta (review #652 r4) —
+            // un agent_activity:true ne peut plus être écrasé.
+            if !self.pending_agent.lock().unwrap().is_empty() {
+                self.set_state("waiting_input");
             } else if self.active_prompts.load(Ordering::SeqCst) > 0 {
-                "working"
+                self.set_state("working");
             } else {
-                "idle"
-            };
-            self.set_state(next);
+                self.settle_bg_end(Some("working"));
+            }
         }
         // Relais file : un /compact retenu par l'épisode (ou une file
         // purgée qui peut s'être vidée pendant qu'un drain la gardait
@@ -476,7 +479,11 @@ impl Session {
             self.enqueue_prompt("continue your task", true, PromptSrc::Auto);
         }
         if self.is_alive() {
-            self.set_state("idle");
+            // Activité background signalée (#585) : le compact est
+            // soldé mais le sidechain / le tour autonome travaille
+            // encore — « working » ; sinon « idle » gardé par le
+            // drapeau, atomique sous meta (review #652 r4).
+            self.settle_bg_end(Some("working"));
             self.spawn_drain();
         }
     }

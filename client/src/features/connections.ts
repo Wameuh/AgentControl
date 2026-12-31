@@ -894,6 +894,12 @@ export class ConnectionManager {
     const bad = [...this.live].filter(([k, s]) => s !== "ok" && !this.gone.has(k));
     const chip = $("conn-chip") as HTMLButtonElement;
     chip.hidden = !bad.length;
+    if (!bad.length) {
+      // Masqué : purger le contenu — sinon le titre « connexion perdue
+      // — reconnecter » survivrait dans le DOM après le rétablissement.
+      chip.title = "";
+      chip.innerHTML = "";
+    }
     if (bad.length) {
       const allRe = bad.every(([, s]) => s === "reconnecting");
       chip.innerHTML =

@@ -75,6 +75,17 @@ def emit(evt):
         return
     if "_perm_wait" in evt:
         return
+    if "_wait_file" in evt:
+        # Bloque le script jusqu'à ce qu'un fichier témoin existe —
+        # le test pilote la suite du tour de façon déterministe
+        # (fenêtre d'observation sans sleep).
+        path = evt["_wait_file"]
+        deadline = time.time() + evt.get("_wait_timeout", 15)
+        while not os.path.exists(path):
+            if time.time() > deadline:
+                break
+            time.sleep(0.02)
+        return
     if "_exit" in evt:
         # Mort brutale du backend (crash / kill -9) : stdout se ferme
         # sans result — l'adaptateur doit la signaler (#518).

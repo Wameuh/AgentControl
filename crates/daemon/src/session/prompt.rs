@@ -1787,8 +1787,22 @@ impl Session {
                 // Plus aucun tour en vol : les tool calls « en vol »
                 // d'un agent mort en pleine requête ne doivent pas
                 // survivre — le watchdog ne lirait plus qu'une
-                // attente fantôme au tour suivant.
-                self.tool_inflight.lock().unwrap().clear();
+                // attente fantôme au tour suivant. Exception (#585) :
+                // avec agent_bg_active, un outil sidechain peut
+                // légitimement survivre au prompt principal — sa
+                // purge le rendrait invisible au watchdog (nudge /
+                // cancel / respawn pendant un long build, review
+                // #652 r8). Seuls les call ids marqués sidechain
+                // sont conservés ; les fantômes du tour soldé partent.
+                if self.agent_bg_active.load(Ordering::SeqCst) {
+                    let bg = self.tool_inflight_bg.lock().unwrap().clone();
+                    self.tool_inflight
+                        .lock()
+                        .unwrap()
+                        .retain(|id, _| bg.contains(id));
+                } else {
+                    self.tool_inflight.lock().unwrap().clear();
+                }
                 if self.compacting.lock().unwrap().is_some()
                     || self.agent_compacting.load(Ordering::SeqCst)
                 {
@@ -1808,7 +1822,14 @@ impl Session {
                     // (agent_dead, #518) : la notice a posé « error »
                     // — un « idle » laisserait la session affichée
                     // saine alors que plus rien ne peut être livré.
-                    self.set_state("idle");
+                    // Sauf activité background signalée (#585) : le
+                    // prompt est soldé mais le sidechain / le tour
+                    // autonome travaille encore — agent_bg_active
+                    // garde « working » jusqu'au agent_activity
+                    // false de l'adaptateur. La lecture du drapeau
+                    // et la transition sont atomiques sous meta
+                    // (settle_bg_end, review #652 r4).
+                    self.settle_bg_end(None);
                 }
                 // Dernier prompt en vol terminé — point sûr pour un
                 // rename différé (le drain pouvait être fini depuis

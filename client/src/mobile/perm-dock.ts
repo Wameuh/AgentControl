@@ -204,6 +204,7 @@ function renderPerm(card: HTMLElement, count: number): HTMLElement {
   const ordered = sortPermOptions(orig.map((o) => ({
     o,
     kind: o.dataset.kind ?? (o.classList.contains("btn-reject") ? "reject" : ""),
+    option_id: o.dataset.oid,
   })));
   // Même action principale que la carte du fil : allow_once en dernier
   // (trié), plein accent — permPrimaryIndex calcule le repli.
@@ -211,8 +212,7 @@ function renderPerm(card: HTMLElement, count: number): HTMLElement {
   ordered.forEach(({ o }, i) => {
     const b = document.createElement("button");
     b.type = "button";
-    // Libellé déjà localisé par kind côté carte (features/perm) —
-    // jamais le texte brut de l'agent.
+    // Libellé déjà choisi côté carte (permOptionLabel, features/perm).
     b.textContent = o.textContent;
     const tip = o.title;
     if (tip) b.title = tip;
