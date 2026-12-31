@@ -113,6 +113,7 @@ jobs:
           node tests/flink-path-test.mjs
           node tests/tree-path-test.mjs
           node tests/req-from-coverage-test.mjs
+          node tests/perm-options-test.mjs
           node tests/replay-gap-contract-test.mjs
           node tests/status-palette-test.mjs
           node tests/chart-math-test.mjs

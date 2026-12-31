@@ -1,0 +1,37 @@
+{
+  "tool_call": null,
+  "request": {
+    "sessionId": "s",
+    "toolCall": {
+      "toolCallId": "toolu_1",
+      "title": "Exit Plan Mode",
+      "kind": "switch_mode",
+      "status": "pending",
+      "rawInput": {
+        "plan": "1. Create hello.txt"
+      }
+    },
+    "options": [
+      {
+        "optionId": "acceptEdits",
+        "name": "Yes, and auto-accept edits",
+        "kind": "allow_always"
+      },
+      {
+        "optionId": "default",
+        "name": "Yes",
+        "kind": "allow_once"
+      },
+      {
+        "optionId": "plan",
+        "name": "No, keep planning",
+        "kind": "reject_once"
+      },
+      {
+        "optionId": "request_changes",
+        "name": "Request changes",
+        "kind": "reject_once"
+      }
+    ]
+  }
+}

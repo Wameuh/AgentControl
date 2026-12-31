@@ -204,6 +204,7 @@ function renderPerm(card: HTMLElement, count: number): HTMLElement {
   const ordered = sortPermOptions(orig.map((o) => ({
     o,
     kind: o.dataset.kind ?? (o.classList.contains("btn-reject") ? "reject" : ""),
+    option_id: o.dataset.oid,
   })));
   // Même action principale que la carte du fil : allow_once en dernier
   // (trié), plein accent — permPrimaryIndex calcule le repli.

@@ -1210,7 +1210,7 @@ export class EventRenderer {
     }
     const box = d.querySelector<HTMLElement>(".perm-opts")!;
     sorted.forEach((o, i) => {
-      const label = permOptionLabel(o, planMode);
+      const label = permOptionLabel(o, planMode, sorted);
       const b = document.createElement("button");
       b.textContent = label;
       const tip = permOptionTitle(o, label);

@@ -18,6 +18,7 @@ mod pins;
 mod prompt;
 mod ratelimit;
 mod steps;
+mod tool_context;
 mod watch;
 
 /// Défauts compilés des bornes session/load — budget d'attente de
@@ -151,6 +152,9 @@ pub struct Session {
     last_text: Mutex<Option<(bool, String)>>,
     /// Titre/kind vus pour chaque tool call (pour les updates ultérieurs).
     tool_calls: Mutex<HashMap<String, (String, String)>>,
+    /// Champs annoncés des tool calls en cours — complètent les
+    /// demandes de permission (#587).
+    tool_context: Mutex<tool_context::ToolContext>,
     /// Messages épinglés (persistés pinned.json — pins.rs).
     pinned: Mutex<Vec<proto::PinEntry>>,
     /// Étapes de tâche publiées par l'agent (persistées steps.json —
@@ -783,6 +787,7 @@ impl Session {
             cur_text: Mutex::new(None),
             last_text: Mutex::new(last_text),
             tool_calls: Mutex::new(HashMap::new()),
+            tool_context: Default::default(),
             pinned,
             steps,
             rate_limit: Mutex::new(None),

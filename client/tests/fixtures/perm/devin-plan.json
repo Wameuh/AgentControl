@@ -1,0 +1,39 @@
+{
+  "tool_call": {
+    "sessionUpdate": "tool_call",
+    "toolCallId": "call_188e330b36934596add7c4dd45c89e9f",
+    "title": "Exit plan mode",
+    "kind": "switch_mode",
+    "rawInput": {
+      "plan": "Créer `hello.txt` à la racine du dépôt, puis vérifier son existence et son contenu."
+    },
+    "_meta": {
+      "cognition.ai/isExitPlan": true,
+      "cognition.ai/inferenceToolName": "exit_plan_mode",
+      "cognition.ai/timestamp": "2026-12-31T10:31:16.581821558+00:00"
+    }
+  },
+  "request": {
+    "sessionId": "hypnotic-weaver",
+    "toolCall": {
+      "toolCallId": "call_188e330b36934596add7c4dd45c89e9f"
+    },
+    "options": [
+      {
+        "optionId": "plan_accept_edits",
+        "name": "Yes, implement plan and accept edits",
+        "kind": "allow_once"
+      },
+      {
+        "optionId": "plan_bypass",
+        "name": "Yes, implement plan and bypass permissions",
+        "kind": "allow_once"
+      },
+      {
+        "optionId": "reject_once",
+        "name": "No, plan needs changes",
+        "kind": "reject_once"
+      }
+    ]
+  }
+}

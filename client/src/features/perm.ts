@@ -38,14 +38,31 @@ const EXIT_PLAN_LABELS: Record<string, Key> = {
   request_changes: "perm_plan_changes",
 };
 
-/** Libellé affiché d'une option. Le texte brut de l'agent reste
+/** Option qui lève les permissions (devin : switch_bypass,
+ *  plan_bypass). */
+const isBypass = (optionId: string | undefined): boolean =>
+  /bypass/i.test(optionId ?? "");
+
+/** Libellé affiché d'une option parmi celles de la demande (`all`).
+ *  Le kind ne suffit que s'il désigne un choix unique : plusieurs
+ *  options de même kind (devin : « toujours » session / projet /
+ *  global / bypass) ou un bypass gardent le texte de l'agent, sinon
+ *  l'utilisateur répond à l'aveugle (#587). Le texte brut reste
  *  disponible en infobulle (permOptionTitle). */
-export function permOptionLabel(o: PermOption, exitPlan: boolean): string {
+export function permOptionLabel(
+  o: PermOption,
+  exitPlan: boolean,
+  all: PermOption[],
+): string {
   if (exitPlan) {
     const k = EXIT_PLAN_LABELS[o.option_id];
     if (k) return t(k);
   }
   const kind = o.kind ?? "";
+  if (isBypass(o.option_id) || all.filter((x) => x.kind === o.kind).length > 1) {
+    const name = cleanAgentName(o.name ?? "");
+    if (name) return name;
+  }
   if (kind.startsWith("reject_always")) return t("perm_opt_reject_always");
   if (kind.startsWith("reject")) return t("perm_opt_reject");
   if (kind.startsWith("allow_always")) return allowAlwaysLabel(o.name ?? "");
@@ -101,14 +118,20 @@ export function sortPermOptions<T extends { kind: string }>(opts: T[]): T[] {
 
 /** Index de l'option principale (allow_once) dans la liste TRIÉE :
  *  « autoriser une fois » est l'action plein accent ; à défaut la
- *  première allow_always devient principale ; -1 si aucune allow. */
-export function permPrimaryIndex(opts: { kind: string }[]): number {
-  for (let i = opts.length - 1; i >= 0; i--) {
-    const k = opts[i].kind ?? "";
-    if (k.startsWith("allow") && !k.startsWith("allow_always")) return i;
-  }
-  for (let i = opts.length - 1; i >= 0; i--) {
-    if ((opts[i].kind ?? "").startsWith("allow_always")) return i;
-  }
-  return -1;
+ *  première allow_always devient principale ; -1 si aucune allow.
+ *  À kind égal, la première annoncée par l'agent ; jamais un bypass. */
+export function permPrimaryIndex(
+  opts: { kind: string; option_id?: string }[],
+): number {
+  const find = (always: boolean) =>
+    opts.findIndex((o) => {
+      const k = o.kind ?? "";
+      return (
+        k.startsWith("allow") &&
+        k.startsWith("allow_always") === always &&
+        !isBypass(o.option_id)
+      );
+    });
+  const once = find(false);
+  return once >= 0 ? once : find(true);
 }
