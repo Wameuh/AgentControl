@@ -2297,9 +2297,23 @@ impl Session {
     /// avoir été poussé entre-temps.
     pub(super) fn note_agent_activity(&self, active: bool) {
         if active {
-            self.agent_bg_active.store(true, Ordering::SeqCst);
-            if self.meta.lock().unwrap().state == "idle" {
-                self.set_state("working");
+            // Drapeau ET état sous le MÊME verrou meta que les
+            // transitions de fin (`settle_bg_end`) : un agent_activity
+            // arrivant pendant qu'un prompt vient de se solder ne
+            // peut plus être écrasé par le « idle » qui suit — la
+            // lecture du drapeau et la mutation d'état sont atomiques
+            // dans les deux sens (review #652 r4).
+            let applied = {
+                let mut m = self.meta.lock().unwrap();
+                self.agent_bg_active.store(true, Ordering::SeqCst);
+                if m.state == "idle" {
+                    Self::set_state_locked(&mut m, "working").then_some("working")
+                } else {
+                    None
+                }
+            };
+            if let Some(s) = applied {
+                self.state_changed_fx(s);
             }
             return;
         }
@@ -2315,14 +2329,20 @@ impl Session {
         if busy {
             return;
         }
-        // Second contrôle juste avant la transition : un prompt
-        // poussé entre le test `busy` et set_state serait
-        // rétrogradé à tort (review #652, note non bloquante).
-        if self.active_prompts.load(Ordering::SeqCst) > 0 {
-            return;
-        }
-        if self.meta.lock().unwrap().state == "working" {
-            self.set_state("idle");
+        // État ET transition sous le verrou meta, avec re-contrôle
+        // d'active_prompts juste avant : un prompt poussé entre le
+        // test `busy` et la mutation serait rétrogradé à tort
+        // (review #652).
+        let applied = {
+            let mut m = self.meta.lock().unwrap();
+            if self.active_prompts.load(Ordering::SeqCst) > 0 || m.state != "working" {
+                None
+            } else {
+                Self::set_state_locked(&mut m, "idle").then_some("idle")
+            }
+        };
+        if let Some(s) = applied {
+            self.state_changed_fx(s);
         }
     }
 

@@ -1812,12 +1812,10 @@ impl Session {
                     // prompt est soldé mais le sidechain / le tour
                     // autonome travaille encore — agent_bg_active
                     // garde « working » jusqu'au agent_activity
-                    // false de l'adaptateur (le signal peut même être
-                    // arrivé pendant ce prompt : même fil, review
-                    // #652).
-                    if !self.agent_bg_active.load(Ordering::SeqCst) {
-                        self.set_state("idle");
-                    }
+                    // false de l'adaptateur. La lecture du drapeau
+                    // et la transition sont atomiques sous meta
+                    // (settle_bg_end, review #652 r4).
+                    self.settle_bg_end(None);
                 }
                 // Dernier prompt en vol terminé — point sûr pour un
                 // rename différé (le drain pouvait être fini depuis

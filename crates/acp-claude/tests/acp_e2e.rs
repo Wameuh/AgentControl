@@ -3234,6 +3234,95 @@ async fn absorbed_late_result_closes_bg_activity() {
 }
 
 #[tokio::test]
+async fn autonomous_result_keeps_bg_while_sidechain_tool_in_flight() {
+    // #652 review r4 : le result d'un tour AUTONOME arrive pendant
+    // qu'un tool_use sidechain d'une AUTRE chaîne tourne encore —
+    // aucune frame avant son tool_result. Clore le signal ici
+    // recréerait la fenêtre « idle » du bug #585 : la sidebar
+    // retomberait au repos pendant l'outil long.
+    let gate_dir = tempfile::tempdir().unwrap();
+    let gate = gate_dir.path().join("go");
+    let turn = json!([
+        // Sidechain A : long outil lancé pendant le tour principal.
+        {"type":"assistant","parent_tool_use_id":"toolu_taskA",
+         "message":{"role":"assistant","content":[
+            {"type":"tool_use","id":"toolu_subA","name":"Bash",
+             "input":{"command":"sleep 60"}}
+         ]}},
+        asst_end("main done"),
+        ok_result(),
+        // Sidechain B : tour autonome mené à son result PENDANT que
+        // l'outil de A tourne encore.
+        {"type":"assistant","parent_tool_use_id":"toolu_taskB",
+         "message":{"role":"assistant","content":[
+            {"type":"text","text":"B thinks"}
+         ]}},
+        ok_result(),
+        // Marqueur stream_event : sa trace côté client (chunk texte)
+        // prouve que le result autonome a bien été traité — la
+        // fenêtre de bug est alors ouverte, le fake attend le
+        // fichier-témoin.
+        {"type":"stream_event","event":{"type":"content_block_delta",
+         "delta":{"type":"text_delta","text":"autonomous-marker"}}},
+        {"_wait_file": gate.display().to_string(), "_wait_timeout": 15},
+        //tool_result de A, puis fin de B → clôture du signal.
+        {"type":"user","parent_tool_use_id":"toolu_taskA",
+         "message":{"role":"user","content":[
+            {"type":"tool_result","tool_use_id":"toolu_subA",
+             "content":[{"type":"text","text":"done"}]}
+         ]}},
+        {"type":"assistant","parent_tool_use_id":"toolu_taskB",
+         "message":{"role":"assistant","content":[
+            {"type":"text","text":"B done"}
+         ]}},
+        ok_result(),
+    ]);
+    let mut scen = init_scenario(json!([turn]));
+    scen["default_turn"] = json!([]);
+    let (mut c, _d) = start(scen).await;
+    let r = handshake(&mut c).await;
+    let sid = r["sessionId"].as_str().unwrap().to_string();
+
+    let v = send_prompt(&mut c, &sid, "hi").await;
+    assert_eq!(v["result"]["stopReason"], "end_turn");
+
+    // Attendre que le marqueur soit traité → le result autonome a
+    // été vu ; à cet instant SEUL active:true doit exister.
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(30);
+    loop {
+        let seen_marker = c
+            .notes
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|n| n.to_string().contains("autonomous-marker"));
+        if seen_marker {
+            break;
+        }
+        let _ = c.recv(deadline).await;
+        assert!(tokio::time::Instant::now() < deadline, "marqueur jamais vu");
+    }
+    let acts: Vec<bool> = c
+        .notes
+        .lock()
+        .unwrap()
+        .iter()
+        .filter_map(|n| update_of(n, "agent_activity"))
+        .filter_map(|u| u["active"].as_bool())
+        .collect();
+    assert_eq!(
+        acts,
+        vec![true],
+        "result autonome a clôturé à tort: {acts:?}"
+    );
+
+    // Libère la fin : tool_result + clôture → active:false.
+    std::fs::write(&gate, b"go").unwrap();
+    let acts = wait_activities(&mut c, 2).await;
+    assert_eq!(acts, vec![true, false], "agent_activity: {acts:?}");
+}
+
+#[tokio::test]
 async fn replay_frames_after_result_do_not_emit_agent_activity() {
     // #652 review : une frame isReplay après le result n'est PAS du
     // travail live — elle ne doit pas armer agent_activity (sinon

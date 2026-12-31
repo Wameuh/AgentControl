@@ -1188,25 +1188,75 @@ impl Session {
         let _ = self.events_tx.send(ev);
     }
 
-    fn set_state(&self, state: &str) {
-        {
-            let mut m = self.meta.lock().unwrap();
-            if m.state == state {
-                return;
-            }
-            m.state = state.into();
-            // Âge d'état pour le client (« asleep depuis … », #383) —
-            // persisté avec le reste du meta, survit au restart.
-            m.state_since = Some(proto::now_unix());
+    /// Mutation d'état sous `meta` DÉJÀ verrouillé — retourne vrai
+    /// si la transition a eu lieu. Extraite pour que les transitions
+    /// gardées par le drapeau d'activité background
+    /// (`settle_bg_end`, `note_agent_activity`) décident et mutent
+    /// sous le même verrou : un `agent_activity` ne peut plus se
+    /// glisser entre la lecture du drapeau et le changement d'état
+    /// (review #652 r4). Les effets de bord (watchdog, meta
+    /// persistée, événement) restent à la charge de l'appelant,
+    /// hors verrou.
+    fn set_state_locked(m: &mut SessionMeta, state: &str) -> bool {
+        if m.state == state {
+            return false;
         }
+        m.state = state.into();
+        // Âge d'état pour le client (« asleep depuis … », #383) —
+        // persisté avec le reste du meta, survit au restart.
+        m.state_since = Some(proto::now_unix());
+        true
+    }
+
+    /// Effets de bord d'une transition d'état — à appeler hors du
+    /// verrou `meta`, uniquement quand `set_state_locked` a muté.
+    fn state_changed_fx(&self, state: &str) {
         // Transition = nouvel épisode watchdog : l'horloge repart
-        // (un idle ancien ne doit pas faire tirer le premier tour) et
-        // les flags log/nudge de l'épisode clos sont levés.
+        // (un idle ancien ne doit pas faire tirer le premier tour)
+        // et les flags log/nudge de l'épisode clos sont levés.
         self.watch_state_change();
         self.save_meta();
         self.emit(EventKind::StatusChanged {
             state: state.into(),
         });
+    }
+
+    fn set_state(&self, state: &str) {
+        let changed = {
+            let mut m = self.meta.lock().unwrap();
+            Self::set_state_locked(&mut m, state)
+        };
+        if changed {
+            self.state_changed_fx(state);
+        }
+    }
+
+    /// Solde de fin d'épisode (prompt résolu, compact soldé, erreur
+    /// levée) gardé par l'activité background (#585) — ATOMIQUE avec
+    /// `note_agent_activity` : la lecture du drapeau et la mutation
+    /// d'état se font sous le même verrou `meta`, donc un
+    /// `agent_activity:true` ne peut plus passer entre le test du
+    /// drapeau et la transition `idle` (review #652 r4).
+    ///
+    /// `if_bg` = état forcé quand le drapeau est posé (`Some`, ex.
+    /// "working" pour les fins de compact/clear_error) ; `None` =
+    /// ne rien changer (prompt_rpc : « working » est déjà l'état,
+    /// le signal background le conserve).
+    pub(super) fn settle_bg_end(&self, if_bg: Option<&str>) {
+        let applied = {
+            let mut m = self.meta.lock().unwrap();
+            if self.agent_bg_active.load(Ordering::SeqCst) {
+                match if_bg {
+                    Some(s) => Self::set_state_locked(&mut m, s).then_some(s),
+                    None => None,
+                }
+            } else {
+                Self::set_state_locked(&mut m, "idle").then_some("idle")
+            }
+        };
+        if let Some(s) = applied {
+            self.state_changed_fx(s);
+        }
     }
 
     // -------------------------------------------------------------------
@@ -1490,15 +1540,9 @@ impl Session {
         self.clear_last_error();
         if self.meta_snapshot().state == "error" && self.is_alive() {
             // Activité background signalée (#585) : l'agent produit
-            // encore hors prompt — « working », pas « idle ».
-            if self
-                .agent_bg_active
-                .load(std::sync::atomic::Ordering::SeqCst)
-            {
-                self.set_state("working");
-            } else {
-                self.set_state("idle");
-            }
+            // encore hors prompt — « working » ; sinon « idle »
+            // gardé par le drapeau, atomique sous meta (review #652).
+            self.settle_bg_end(Some("working"));
         }
         held
     }

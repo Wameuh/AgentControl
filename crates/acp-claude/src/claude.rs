@@ -1893,9 +1893,12 @@ async fn handle_result(shared: &Arc<Shared>, v: &Value) {
     };
     if senders.is_empty() {
         // Result sans waiter ni crédit concordant = fin d'un tour
-        // autonome ou absorbé : s'il clôt l'épisode d'activité
-        // background signalée (#585), on le dit au démon.
-        turnwatch::note_bg_end(shared);
+        // autonome ou absorbé : il solde le signal d'activité
+        // background (#585) — SAUF si un tool_use sidechain d'une
+        // AUTRE chaîne tourne encore : aucune frame n'arrivera avant
+        // son tool_result, clôturer ici recréerait la fenêtre idle
+        // du bug (review #652 r4). Même garde que Pop::Late.
+        turnwatch::note_bg_end_unless_sidechain_tools(shared);
         return;
     }
     // Un prompt est résolu : l'idle qui suit est géré par le

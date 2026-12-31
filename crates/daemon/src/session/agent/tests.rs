@@ -4734,7 +4734,11 @@ for line in sys.stdin:
             update(sid, {"sessionUpdate": "agent_activity", "active": True})
         ok(mid, {"stopReason": "end_turn"})
         if after:
-            time.sleep(0.05)
+            # BG_AFTER_DELAY_MS : 0 = notification collée à la
+            # réponse (fenêtre de course review #652 r4) ; >0 = la
+            # session est réellement retombée « idle » d'abord
+            # (chemin nominal idle→working).
+            time.sleep(float(os.environ.get("BG_AFTER_DELAY_MS", "0")) / 1000)
             update(sid, {"sessionUpdate": "agent_message_chunk",
                          "content": {"type": "text", "text": "bg"}})
             update(sid, {"sessionUpdate": "agent_activity", "active": True})
@@ -4860,6 +4864,9 @@ async fn agent_activity_after_idle_restores_working() {
     let envs = std::collections::HashMap::from([
         ("BG_FLAG".to_string(), flag.display().to_string()),
         ("BG_AFTER".to_string(), "1".to_string()),
+        // 150 ms : le « idle » du prompt est réellement posé avant
+        // la notification — chemin nominal idle→working.
+        ("BG_AFTER_DELAY_MS".to_string(), "150".to_string()),
     ]);
     let ok = s
         .spawn_agent(
@@ -4931,6 +4938,162 @@ async fn agent_activity_after_idle_restores_working() {
         vec!["idle"],
         "clôture: {tail:?} (états: {states:?})"
     );
+    s.kill().await;
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// #585 / review #652 r4 : la lecture du drapeau et la transition
+/// d'état doivent être atomiques — un `agent_activity:true` ne peut
+/// pas être écrasé par un « idle » de fin de prompt qui lit le
+/// drapeau avant sa mutation. Test de course réel : les deux
+/// chemins critiques sont alignés sur une barrière et répétés —
+/// l'invariant « drapeau posé ⇒ jamais idle » doit tenir à chaque
+/// itération (avant le correctif, l'entrelacement perdait le signal
+/// et laissait la session idle avec du travail en vol).
+#[test]
+fn bg_activity_flag_and_idle_transition_are_atomic() {
+    let Some(py) = python() else {
+        eprintln!("python missing — test skipped");
+        return;
+    };
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    rt.block_on(async {
+        let (s, dir) = tmp_session("bgrace", "n-bgr");
+        let flag = dir.join("bg-go");
+        let agent = fake_agent_bg_activity(&dir);
+        let cmd = vec![py, agent.display().to_string()];
+        let envs =
+            std::collections::HashMap::from([("BG_FLAG".to_string(), flag.display().to_string())]);
+        let ok = s
+            .spawn_agent(
+                &cmd,
+                &envs,
+                None,
+                true,
+                json!([]),
+                None,
+                SpawnHints::default(),
+            )
+            .await
+            .unwrap();
+        assert!(ok && s.is_alive());
+        // Laisse le spawn finir son propre « idle ».
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+
+        for i in 0..400 {
+            // État de départ contrôlé : working, drapeau levé.
+            s.set_state("working");
+            s.agent_bg_active
+                .store(false, std::sync::atomic::Ordering::SeqCst);
+            let barrier = std::sync::Arc::new(std::sync::Barrier::new(2));
+            std::thread::scope(|scope| {
+                let b1 = barrier.clone();
+                let s1 = &s;
+                let h1 = scope.spawn(move || {
+                    b1.wait();
+                    s1.settle_bg_end(None);
+                });
+                let b2 = barrier;
+                let s2 = &s;
+                let h2 = scope.spawn(move || {
+                    b2.wait();
+                    s2.note_agent_activity(true);
+                });
+                h1.join().unwrap();
+                h2.join().unwrap();
+            });
+            let flag_set = s.agent_bg_active.load(std::sync::atomic::Ordering::SeqCst);
+            let state = s.meta_snapshot().state;
+            assert!(
+                !(flag_set && state == "idle"),
+                "itération {i}: drapeau posé mais état « idle » — le signal \
+                 a été écrasé (course non atomique)"
+            );
+            // État final attendu : working (le signal a gagné ou le
+            // drapeau a bloqué l'idle) — jamais idle avec drapeau.
+            assert_eq!(state, "working", "itération {i}: état {state}");
+        }
+        s.kill().await;
+        let _ = std::fs::remove_dir_all(&dir);
+    });
+}
+
+/// #585 / review #652 r4 : la notification agent_activity:true est
+/// émise IMMÉDIATEMENT après la réponse du prompt (BG_AFTER_DELAY_MS
+/// absent = 0) — elle tombe dans la fenêtre exacte entre la lecture
+/// du drapeau et la transition idle de prompt_rpc. Avec la
+/// transition atomique (settle_bg_end sous meta), l'épisode
+/// background ne peut JAMAIS laisser la session « idle » : soit le
+/// signal pose le drapeau avant le solde (idle sauté), soit le idle
+/// est posé puis le signal rebascule en working. L'assertion porte
+/// sur l'invariant, pas sur l'entrelacement réel.
+#[tokio::test]
+async fn agent_activity_racing_prompt_settle_stays_working() {
+    let Some(py) = python() else {
+        eprintln!("python missing — test skipped");
+        return;
+    };
+    let (s, dir) = tmp_session("bgrace2", "n-bgr2");
+    let flag = dir.join("bg-go");
+    let agent = fake_agent_bg_activity(&dir);
+    let cmd = vec![py, agent.display().to_string()];
+    let envs = std::collections::HashMap::from([
+        ("BG_FLAG".to_string(), flag.display().to_string()),
+        ("BG_AFTER".to_string(), "1".to_string()),
+        // Pas de BG_AFTER_DELAY_MS → 0 : notification collée à la
+        // réponse, dans la fenêtre de la course.
+    ]);
+    let ok = s
+        .spawn_agent(
+            &cmd,
+            &envs,
+            None,
+            true,
+            json!([]),
+            None,
+            SpawnHints::default(),
+        )
+        .await
+        .unwrap();
+    assert!(ok && s.is_alive());
+    s.send_prompt("hi", false, false).await.unwrap();
+
+    // Attendre que l'épisode soit armé (drapeau posé) : à cet
+    // instant l'état DOIT être « working » — jamais « idle » avec
+    // du travail background en vol (invariant atomique).
+    let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(15);
+    loop {
+        let armed = s.agent_bg_active.load(std::sync::atomic::Ordering::SeqCst);
+        let state = s.meta_snapshot().state;
+        assert!(
+            !(armed && state == "idle"),
+            "drapeau posé mais état « idle » — signal écrasé par la course"
+        );
+        if armed && state == "working" {
+            break;
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "agent_activity jamais armé (état {state})"
+        );
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    }
+    // Libère la clôture → idle final.
+    std::fs::write(&flag, b"go").unwrap();
+    let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(15);
+    loop {
+        if s.meta_snapshot().state == "idle" {
+            break;
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "jamais retourné idle après agent_activity:false"
+        );
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    }
     s.kill().await;
     let _ = std::fs::remove_dir_all(&dir);
 }
