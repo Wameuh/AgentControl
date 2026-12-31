@@ -12,10 +12,15 @@ use std::collections::HashMap;
 
 use serde_json::Value;
 
-const FIELDS: [&str; 5] = ["title", "kind", "rawInput", "locations", "content"];
+/// Arguments de l'appel seulement. Jamais `content` : ce sont les
+/// sorties de l'outil, des snapshots cumulatifs sans borne que le
+/// journal externalise en blob (MAX_INLINE) — les garder ici les
+/// retiendrait en mémoire toute la vie de l'outil.
+const FIELDS: [&str; 4] = ["title", "kind", "rawInput", "locations"];
 
 /// Champs connus des tool calls non terminés, par `toolCallId` — un
-/// call soldé est oublié (les contenus peuvent être volumineux).
+/// call soldé est oublié. Non alimenté pendant le rejeu de
+/// `session/load` : l'historique n'attend aucune réponse.
 #[derive(Default)]
 pub(super) struct ToolContext(HashMap<String, serde_json::Map<String, Value>>);
 
@@ -68,5 +73,27 @@ impl ToolContext {
 
     pub(super) fn clear(&mut self) {
         self.0.clear();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    /// `content` porte les sorties d'outil (snapshots cumulatifs, sans
+    /// borne) : jamais retenu, ni à l'annonce ni aux updates.
+    #[test]
+    fn les_sorties_ne_sont_pas_retenues() {
+        let mut ctx = ToolContext::default();
+        let out = json!([{"type": "content", "content": {"type": "text", "text": "sortie"}}]);
+        for su in ["tool_call", "tool_call_update"] {
+            ctx.observe(&json!({"sessionUpdate": su, "toolCallId": "c",
+                "rawInput": {"command": "npm run dev"}, "content": out}));
+        }
+        let mut params = json!({"toolCall": {"toolCallId": "c"}});
+        ctx.complete(&mut params);
+        assert_eq!(params["toolCall"]["rawInput"]["command"], "npm run dev");
+        assert!(params["toolCall"].get("content").is_none(), "{params}");
     }
 }
