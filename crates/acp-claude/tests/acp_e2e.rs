@@ -3516,6 +3516,120 @@ async fn autonomous_result_with_stale_late_credit_closes_bg_activity() {
 }
 
 #[tokio::test]
+async fn autonomous_turn_fallback_settles_bg_activity() {
+    // #652 review r10 : un tour AUTONOME (task-notification) qui
+    // finit par end_turn SANS result — le même trou upstream que
+    // pour les prompts — armait une pending_end sans waiter que
+    // drain_overdue_ends retirait sans rien faire : bg_active
+    // restait coincé à vrai, session « working » à jamais. La fin
+    // effective de ce tour doit solder l'épisode background.
+    let turn = json!([
+        asst_end("main done"),
+        ok_result(),
+        // Tour autonome : frames main-chain hors prompt (le signal
+        // agent_activity s'arme), puis end_turn — JAMAIS de result.
+        {"type":"assistant","message":{"role":"assistant","content":[
+            {"type":"text","text":"auto working"}]}},
+        asst_end("auto done"),
+        // > grâce (200 ms) : le drain orphelin doit solder.
+        {"_sleep":0.6},
+    ]);
+    let mut scen = init_scenario(json!([turn]));
+    scen["default_turn"] = json!([]);
+    scen["_env"] = fast_env();
+    let (mut c, _d) = start(scen).await;
+    let r = handshake(&mut c).await;
+    let sid = r["sessionId"].as_str().unwrap().to_string();
+
+    let v = send_prompt(&mut c, &sid, "hi").await;
+    assert_eq!(v["result"]["stopReason"], "end_turn");
+
+    let acts = wait_activities(&mut c, 2).await;
+    assert_eq!(acts, vec![true, false], "agent_activity: {acts:?}");
+    // La fin orpheline ne produit PAS de notice fallback (rien à
+    // résoudre) — seul le signal background est soldé.
+    assert!(
+        fallback_notices(&c).is_empty(),
+        "{:?}",
+        fallback_notices(&c)
+    );
+}
+
+#[tokio::test]
+async fn cli_started_results_never_steal_waiter() {
+    // #652 review r10 : le zero-turn d'une task-notification
+    // (`origin.kind: "task-notification"`, `num_turns: 0`) peut
+    // arriver PENDANT qu'un prompt utilisateur est en vol — il ne
+    // doit JAMAIS le solder, ni par repli FIFO ni en consommant un
+    // crédit de late-result. Deux formes canoniques : liste uuid
+    // explicitement vide, et aucun champ uuid.
+    let turn1 = json!([asst_end("one"), ok_result()]);
+    let turn2 = json!([
+        // Zero-turn n°1 : user_message_uuids présent mais VIDE.
+        {"type":"result","subtype":"success","is_error":false,
+         "stop_reason":"end_turn","origin":{"kind":"task-notification"},
+         "user_message_uuids":[],
+         "usage":{"input_tokens":1,"output_tokens":1},"total_cost_usd":0.0},
+        // Zero-turn n°2 : aucun champ uuid du tout.
+        {"type":"result","subtype":"success","is_error":false,
+         "stop_reason":"end_turn","origin":{"kind":"task-notification"},
+         "usage":{"input_tokens":1,"output_tokens":1},"total_cost_usd":0.0},
+        // Le vrai tour de P2 — son result doit le solder.
+        asst_end("two"),
+        ok_result_sr("max_tokens"),
+    ]);
+    let mut scen = init_scenario(json!([turn1, turn2]));
+    scen["default_turn"] = json!([]);
+    scen["_env"] = fast_env();
+    let (mut c, _d) = start(scen).await;
+    let r = handshake(&mut c).await;
+    let sid = r["sessionId"].as_str().unwrap().to_string();
+
+    let v1 = send_prompt(&mut c, &sid, "one").await;
+    assert_eq!(v1["result"]["stopReason"], "end_turn");
+    let v2 = send_prompt(&mut c, &sid, "two").await;
+    // Si un zero-turn avait volé le waiter, P2 serait soldé
+    // « end_turn » par le premier result — le sien porte
+    // « max_tokens » et doit être celui qui répond.
+    assert_eq!(v2["result"]["stopReason"], "max_tokens");
+}
+
+#[tokio::test]
+async fn cli_started_result_listing_waiter_uuid_still_resolves() {
+    // #652 review r10 (cas inverse) : un prompt envoyé PENDANT un
+    // tour task-notification peut être fusionné et nommé dans
+    // user_message_uuids — le result DOIT alors résoudre ce
+    // waiter (le garde origin ne bloque que les results qui ne
+    // listent aucun uuid de waiter). Le fake stampe
+    // user_message_uuids=[uuid de P2] sur le result : c'est le
+    // prompt fusionné, pas un zero-turn.
+    let turn1 = json!([asst_end("one"), ok_result()]);
+    let turn2 = json!([
+        // Task-notification ayant fusionné le prompt P2 : le fake
+        // y ajoute user_message_uuids=[uuid P2] (champs absents).
+        {"type":"result","subtype":"success","is_error":false,
+         "stop_reason":"end_turn","origin":{"kind":"task-notification"},
+         "usage":{"input_tokens":1,"output_tokens":1},"total_cost_usd":0.0},
+        // Le result « propre » de P2, jamais atteint si le premier
+        // a soldé le waiter — stop différent pour le distinguer.
+        ok_result_sr("max_tokens"),
+    ]);
+    let mut scen = init_scenario(json!([turn1, turn2]));
+    scen["default_turn"] = json!([]);
+    scen["_env"] = fast_env();
+    let (mut c, _d) = start(scen).await;
+    let r = handshake(&mut c).await;
+    let sid = r["sessionId"].as_str().unwrap().to_string();
+
+    let v1 = send_prompt(&mut c, &sid, "one").await;
+    assert_eq!(v1["result"]["stopReason"], "end_turn");
+    let v2 = send_prompt(&mut c, &sid, "two").await;
+    // Résolu par le result task-notification (uuid listé) — PAS par
+    // le max_tokens qui suit : end_turn prouve la corrélation.
+    assert_eq!(v2["result"]["stopReason"], "end_turn");
+}
+
+#[tokio::test]
 async fn next_turn_tool_use_does_not_disarm_pending_fallback() {
     // Régression review : P1 finit par end_turn sans result — son
     // fallback est armé. P2 démarre PENDANT la grâce avec un

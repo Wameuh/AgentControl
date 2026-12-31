@@ -158,8 +158,8 @@ pub struct PromptQueue {
     /// Les `uuids` du PendingEnd soldé étiquettent le crédit : un
     /// result absorbed peut alors distinguer « late-result d'un tour
     /// résolu » (les siens) d'un « tour autonome » (task-notification,
-    /// #585) — seule la première famille ne doit PAS clore le signal
-    /// d'activité background.
+    /// #585) — les deux familles soldent le signal d'activité
+    /// background (`note_bg_end_unless_sidechain_tools`).
     pub(crate) late_results: VecDeque<LateCredit>,
     /// Dernière notice « claude silent » émise (anti-spam watchdog).
     pub(crate) silence_notice_at: Option<Instant>,
@@ -389,6 +389,7 @@ fn drain_overdue_ends(shared: &Shared) {
     let grace = shared.timings.result_grace;
     let now = Instant::now();
     let mut resolved: Vec<(&'static str, oneshot::Sender<Result<Value, RpcError>>)> = Vec::new();
+    let mut orphan_end = false;
     {
         let mut q = shared.prompts.lock().unwrap();
         // Stop hook en vol et frais : le end_turn qui a armé ces fins
@@ -412,9 +413,16 @@ fn drain_overdue_ends(shared: &Shared) {
                 });
                 q.resolved += 1;
                 resolved.push((pe.stop, w.tx));
+            } else {
+                // Fin de tour sans waiter (result déjà passé, prompt
+                // jamais enregistré, ou tour autonome
+                // task-notification soldé par fallback) : rien à
+                // résoudre, pas de crédit — mais la fin effective de
+                // ce tour solde l'épisode background qu'il a pu
+                // armer, sinon bg_active restait coincé à vrai et la
+                // session « working » à jamais (#652 review).
+                orphan_end = true;
             }
-            // Fin de tour sans waiter (result déjà passé ou prompt
-            // jamais enregistré) : rien à résoudre, pas de crédit.
         }
     }
     if !resolved.is_empty() {
@@ -423,6 +431,11 @@ fn drain_overdue_ends(shared: &Shared) {
         // sidechain en vol n'est plus invisible, un épisode soldé
         // par le fallback est clôturé (reviews #652 r2/r3/r5).
         settle_bg_on_waiter_resolution(shared);
+    }
+    if orphan_end {
+        // Sous réserve d'un outil sidechain encore en vol : sa
+        // chaîne produira les frames qui solderont.
+        note_bg_end_unless_sidechain_tools(shared);
     }
     for (stop, tx) in resolved {
         // Trace explicite : ce n'est PAS le chemin nominal — le bug

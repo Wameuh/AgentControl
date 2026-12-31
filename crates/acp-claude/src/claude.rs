@@ -1771,6 +1771,14 @@ async fn handle_result(shared: &Arc<Shared>, v: &Value) {
         // Le result solde le tour qui streamait : le tour courant
         // est clos, son étiquette uuid n'a plus de sens.
         q.current_turn_uuids.clear();
+        // Tour démarré par le CLI (origin.kind non-humain —
+        // task-notification, channel, auto-continuation…) : ses
+        // results ne soldent un waiter QUE via les uuid qu'ils
+        // listent (prompt fusionné), jamais par repli FIFO ni en
+        // consommant un crédit de late-result — sinon le zero-turn
+        // d'une notification volerait la résolution d'un prompt en
+        // vol (#652 review).
+        let cli_started = result_is_cli_started(v);
         match result_uuids {
             ResultUuids::Full(list) if !list.is_empty() => {
                 // Soldes exacts par uuid — l'ordre de la file est
@@ -1799,14 +1807,18 @@ async fn handle_result(shared: &Arc<Shared>, v: &Value) {
                     // étiquetterait les crédits restants faux et un
                     // late-result légitime serait classé « tour
                     // autonome » (#652 review r3).
-                    let late_hit = q.late_results.iter().position(|c| {
-                        c.uuids.is_empty() || c.uuids.iter().any(|u| list.contains(u))
-                    });
-                    if let Some(i) = late_hit {
-                        q.late_results.remove(i);
-                        Pop::Late
-                    } else {
+                    if cli_started {
                         Pop::Waiter(None)
+                    } else {
+                        let late_hit = q.late_results.iter().position(|c| {
+                            c.uuids.is_empty() || c.uuids.iter().any(|u| list.contains(u))
+                        });
+                        if let Some(i) = late_hit {
+                            q.late_results.remove(i);
+                            Pop::Late
+                        } else {
+                            Pop::Waiter(None)
+                        }
                     }
                 } else {
                     // La fin de tour armée est consommée par
@@ -1844,21 +1856,32 @@ async fn handle_result(shared: &Arc<Shared>, v: &Value) {
                         consume_turn_end(&mut q, std::slice::from_ref(&u), false);
                         // Même discrimination que le chemin Full —
                         // retrait du crédit concordant par position,
-                        // pas de la tête (voir ci-dessus, #652 r3).
-                        let late_hit = q
-                            .late_results
-                            .iter()
-                            .position(|c| c.uuids.is_empty() || c.uuids.contains(&u));
-                        if let Some(i) = late_hit {
-                            q.late_results.remove(i);
-                            Pop::Late
-                        } else {
+                        // pas de la tête (voir ci-dessus, #652 r3) —
+                        // sauf tour CLI : aucun crédit consommable.
+                        if cli_started {
                             Pop::Waiter(None)
+                        } else {
+                            let late_hit = q
+                                .late_results
+                                .iter()
+                                .position(|c| c.uuids.is_empty() || c.uuids.contains(&u));
+                            if let Some(i) = late_hit {
+                                q.late_results.remove(i);
+                                Pop::Late
+                            } else {
+                                Pop::Waiter(None)
+                            }
                         }
                     }
                 }
             }
-            // Full vide ou aucun champ uuid → repli FIFO.
+            // user_message_uuids présent mais VIDE = zero-turn : la
+            // notification n'a consommé aucun prompt — ni waiter ni
+            // crédit. Tour CLI sans aucun champ uuid : idem, le
+            // repli FIFO volait la résolution d'un prompt en vol.
+            ResultUuids::Full(_) | ResultUuids::None if cli_started => Pop::Waiter(None),
+            // Full vide sans origin CLI (CLI ancien/incohérent) ou
+            // aucun champ uuid → repli FIFO.
             ResultUuids::Full(_) | ResultUuids::None => {
                 let had_pending = q.pending_ends.pop_front().is_some();
                 // Le crédit n'absorbe que les results cohérents avec
@@ -1953,19 +1976,18 @@ enum ResultUuids {
 }
 
 fn result_user_uuids(v: &Value) -> ResultUuids {
-    let full: Vec<String> = v
-        .get("user_message_uuids")
-        .and_then(Value::as_array)
-        .map(|a| {
-            a.iter()
-                .filter_map(Value::as_str)
-                .filter(|s| !s.is_empty())
-                .map(String::from)
-                .collect()
-        })
-        .unwrap_or_default();
-    if !full.is_empty() {
-        return ResultUuids::Full(full);
+    // `user_message_uuids` est une liste COMPLÈTE : sa PRÉSENCE fait
+    // foi, même vide — un tableau vide est un zero-turn (la
+    // notification n'a consommé aucun prompt, #652 review). Seule
+    // son absence laisse le singulier puis le repli FIFO.
+    if let Some(a) = v.get("user_message_uuids").and_then(Value::as_array) {
+        let list: Vec<String> = a
+            .iter()
+            .filter_map(Value::as_str)
+            .filter(|s| !s.is_empty())
+            .map(String::from)
+            .collect();
+        return ResultUuids::Full(list);
     }
     match v
         .get("user_message_uuid")
@@ -1975,6 +1997,23 @@ fn result_user_uuids(v: &Value) -> ResultUuids {
         Some(u) => ResultUuids::Last(u.to_string()),
         None => ResultUuids::None,
     }
+}
+
+/// `origin.kind` du result : le CLI stampe l'origine du tour qui
+/// l'a produit — absent/null/`"human"` = prompt envoyé via
+/// session/prompt ; toute autre kind (`task-notification`,
+/// `channel`, `auto-continuation`…) = tour démarré par le CLI
+/// lui-même (zero-turn de notification de background, comme
+/// `is_prompted_result` du SDK officiel). Un tel result ne doit
+/// JAMAIS solder un waiter par repli FIFO ni consommer un crédit
+/// de late-result quand aucun uuid de waiter n'est listé — sinon
+/// le zero-turn d'une notification volait la résolution d'un
+/// prompt utilisateur en vol (#652 review).
+fn result_is_cli_started(v: &Value) -> bool {
+    v.get("origin")
+        .and_then(|o| o.get("kind"))
+        .and_then(Value::as_str)
+        .is_some_and(|k| k != "human")
 }
 
 /// Consomme la `pending_end` armée par le tour que ce result solde.
