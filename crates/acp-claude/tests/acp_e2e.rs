@@ -3556,6 +3556,53 @@ async fn autonomous_turn_fallback_settles_bg_activity() {
 }
 
 #[tokio::test]
+async fn orphan_fallback_does_not_steal_late_arriving_prompt() {
+    // #652 review r11 : la PendingEnd d'un tour AUTONOME armée sans
+    // waiter expirait en dépilant le premier waiter FIFO — un prompt
+    // utilisateur envoyé PENDANT la grâce (avant sa première frame,
+    // latence API normale) se faisait voler sa résolution : end_turn
+    // synthétique + crédit de late-result pour le mauvais tour.
+    // La fin orpheline ne doit solder QUE l'activité background.
+    let turn1 = json!([
+        asst_end("one"),
+        ok_result(),
+        // Tour autonome : frames main-chain hors prompt puis
+        // end_turn SANS result — pending_end armée sans waiter.
+        {"type":"assistant","message":{"role":"assistant","content":[
+            {"type":"text","text":"auto working"}]}},
+        asst_end("auto done"),
+    ]);
+    let turn2 = json!([
+        // Première réponse de P2 retardée AU-DELÀ de la grâce :
+        // au moment du drain, son waiter est en file mais son tour
+        // n'a encore rien streamé.
+        {"_sleep":0.5},
+        asst_end("two"),
+        ok_result_sr("max_tokens"),
+    ]);
+    let mut scen = init_scenario(json!([turn1, turn2]));
+    scen["default_turn"] = json!([]);
+    scen["_env"] = fast_env();
+    let (mut c, _d) = start(scen).await;
+    let r = handshake(&mut c).await;
+    let sid = r["sessionId"].as_str().unwrap().to_string();
+
+    let v1 = send_prompt(&mut c, &sid, "one").await;
+    assert_eq!(v1["result"]["stopReason"], "end_turn");
+    // P2 part pendant la grâce de la fin autonome (~200 ms).
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    let v2 = send_prompt(&mut c, &sid, "two").await;
+    // Si le fallback orphelin avait volé le waiter, P2 serait
+    // « end_turn » — son vrai result porte « max_tokens ».
+    assert_eq!(v2["result"]["stopReason"], "max_tokens");
+
+    // L'épisode background (frames autonomes) est clos par la fin
+    // orpheline : active:true puis active:false.
+    let acts = wait_activities(&mut c, 2).await;
+    assert_eq!(acts, vec![true, false], "agent_activity: {acts:?}");
+}
+
+#[tokio::test]
 async fn cli_started_results_never_steal_waiter() {
     // #652 review r10 : le zero-turn d'une task-notification
     // (`origin.kind: "task-notification"`, `num_turns: 0`) peut

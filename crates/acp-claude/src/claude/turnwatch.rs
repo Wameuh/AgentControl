@@ -105,6 +105,13 @@ pub(crate) struct PendingEnd {
     /// (`user_message_uuid(s)`). Vide sur les versions sans stamp :
     /// la corrélation retombe sur les règles positionnelles.
     pub(crate) uuids: Vec<String>,
+    /// Armée alors qu'AUCUN waiter n'était en file — fin d'un tour
+    /// autonome (task-notification) ou continuation post-résolution.
+    /// Elle ne doit JAMAIS solder un prompt : un waiter apparu
+    /// pendant la grâce lui est étranger (son propre end_turn/son
+    /// propre result viendront) — la dépiler par FIFO volait sa
+    /// résolution (#652 review).
+    pub(crate) waiterless: bool,
 }
 
 /// Crédit de late-result : quand il a été posé (TTL) et les uuid des
@@ -362,11 +369,13 @@ pub(crate) fn track_turn_end(shared: &Arc<Shared>, msg: &Value) {
     };
     let mut q = shared.prompts.lock().unwrap();
     let uuids = q.current_turn_uuids.clone();
+    let waiterless = q.waiters.is_empty();
     q.pending_ends.push_back(PendingEnd {
         stop: acp_stop,
         armed_at: Instant::now(),
         hooked: false,
         uuids,
+        waiterless,
     });
     drop(q);
     // Timer de grâce : à l'échéance on draine les fins de tour
@@ -406,7 +415,28 @@ fn drain_overdue_ends(shared: &Shared) {
                 break;
             }
             let pe = q.pending_ends.pop_front().unwrap();
-            if let Some(w) = q.waiters.pop_front() {
+            // La fin ne peut solder que LE waiter de son tour :
+            // - armée sans waiter (tour autonome / continuation) →
+            //   jamais de prompt à résoudre, même si un waiter est
+            //   apparu pendant la grâce (étranger à ce tour) ;
+            // - stampée (pe.uuids non vide) → le waiter dont l'uuid
+            //   figure dans SON tour, pas le premier en file ;
+            // - non stampée → repli FIFO historique.
+            let owner = if pe.waiterless {
+                None
+            } else if pe.uuids.is_empty() {
+                if q.waiters.is_empty() {
+                    None
+                } else {
+                    Some(0)
+                }
+            } else {
+                q.waiters
+                    .iter()
+                    .position(|w| pe.uuids.iter().any(|u| u == &w.uuid))
+            };
+            if let Some(i) = owner {
+                let w = q.waiters.remove(i).unwrap();
                 q.late_results.push_back(LateCredit {
                     at: now,
                     uuids: pe.uuids.clone(),
@@ -414,8 +444,8 @@ fn drain_overdue_ends(shared: &Shared) {
                 q.resolved += 1;
                 resolved.push((pe.stop, w.tx));
             } else {
-                // Fin de tour sans waiter (result déjà passé, prompt
-                // jamais enregistré, ou tour autonome
+                // Fin de tour sans waiter à elle (result déjà passé,
+                // prompt jamais enregistré, ou tour autonome
                 // task-notification soldé par fallback) : rien à
                 // résoudre, pas de crédit — mais la fin effective de
                 // ce tour solde l'épisode background qu'il a pu
