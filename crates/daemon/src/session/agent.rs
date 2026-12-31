@@ -1017,7 +1017,10 @@ impl Session {
             return Ok(true);
         }
         self.clear_last_error();
-        self.set_state("idle");
+        // Solde de spawn conscient du signal background (#585) : une
+        // task/sidechain reprise PENDANT le session/load a pu armer
+        // agent_bg_active — « working », pas « idle » (review #652).
+        self.settle_bg_end(Some("working"));
         Ok(true)
     }
 
@@ -1954,6 +1957,14 @@ impl Session {
                         | "config_option_update"
                         | "usage_update"
                         | "available_commands_update"
+                        // agent_activity est un état LIVE synthétisé
+                        // par l'adaptateur (jamais dans le transcript
+                        // rejoué — les frames isReplay n'arment pas le
+                        // signal) : une task/sidechain qui reprend en
+                        // plein load doit passer, sinon l'unique
+                        // active:true est perdu et bg_active déduplique
+                        // les suivantes (review #652 r6).
+                        | "agent_activity"
                 ) {
                     return;
                 }
@@ -2257,11 +2268,12 @@ impl Session {
                 // task-notification) : le session/prompt parent est
                 // déjà soldé et la session « idle » alors que l'agent
                 // produit encore (#585). Comme CompactionProgress,
-                // rien n'est journalisé — l'état suffit. Le replay de
-                // load est ignoré comme les autres updates.
-                if !self.loading_replay.load(Ordering::SeqCst) {
-                    self.note_agent_activity(active);
-                }
+                // rien n'est journalisé — l'état suffit. L'update est
+                // TOUJOURS live (synthèse adaptateur, jamais du
+                // replay — isReplay n'arme pas le signal) : traité
+                // même pendant loading_replay, sinon le drapeau se
+                // perdrait dans la fenêtre session/load (review #652).
+                self.note_agent_activity(active);
             }
             acp::Mapped::RateLimit(info) => {
                 // État provider, pas un message : stocké pour

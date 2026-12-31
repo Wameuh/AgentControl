@@ -211,9 +211,11 @@ pub struct PromptQueue {
     /// frames APRÈS le result qui a soldé le session/prompt —
     /// sidechain d'un sous-agent Task ou tour autonome relancé par une
     /// task-notification (#585). Sans ce signal la session affiche
-    /// « idle » pendant que l'agent travaille. Remis à zéro à chaque
-    /// result (résolu ou absorbé) pour que la reprise soit
-    /// re-signalée.
+    /// « idle » pendant que l'agent travaille. Soldé par
+    /// `active:false` quand le travail hors prompt se termine —
+    /// résultat autonome, late-result absorbé, ou résolution d'un
+    /// waiter quand plus aucun outil sidechain ne tourne
+    /// (`settle_bg_on_waiter_resolution`).
     pub(crate) bg_active: bool,
 }
 

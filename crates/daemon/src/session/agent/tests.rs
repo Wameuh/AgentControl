@@ -5097,3 +5097,141 @@ async fn agent_activity_racing_prompt_settle_stays_working() {
     s.kill().await;
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+/// Faux agent pour la fenêtre session/load (#652 review r6) :
+/// annonce loadSession ; pendant session/load émet des updates
+/// (replay poubelle + agent_activity:true LIVE) AVANT la réponse —
+/// le filtre de replay ne doit pas perdre le signal. Ensuite
+/// attend le fichier-témoin BG_FLAG pour émettre active:false,
+/// tout en répondant aux requêtes éventuelles du spawn.
+fn fake_agent_bg_load(dir: &Path) -> PathBuf {
+    let script = dir.join("fake-agent-bgload.py");
+    std::fs::write(
+        &script,
+        r#"import sys, json, time, os, select
+
+def ok(mid, result):
+    print(json.dumps({"jsonrpc": "2.0", "id": mid, "result": result}), flush=True)
+
+def update(sid, upd):
+    print(json.dumps({"jsonrpc": "2.0", "method": "session/update",
+        "params": {"sessionId": sid, "update": upd}}), flush=True)
+
+flag = os.environ.get("BG_FLAG", "/nonexistent-bg-flag")
+
+for line in sys.stdin:
+    line = line.strip()
+    if not line:
+        continue
+    msg = json.loads(line)
+    mid = msg.get("id")
+    method = msg.get("method")
+    params = msg.get("params") or {}
+    if mid is None:
+        continue
+    if method == "initialize":
+        ok(mid, {"protocolVersion": 1,
+                 "agentCapabilities": {"loadSession": True}})
+    elif method == "session/load":
+        sid = params.get("sessionId")
+        # Update de replay (filtré) puis le signal LIVE — les deux
+        # arrivent pendant loading_replay, avant la réponse.
+        update(sid, {"sessionUpdate": "agent_message_chunk",
+                     "content": {"type": "text", "text": "hist"}})
+        update(sid, {"sessionUpdate": "agent_activity", "active": True})
+        ok(mid, {"sessionId": sid})
+        # Fenêtre d'observation : attendre le témoin pour émettre la
+        # clôture — les requêtes spawn intermédiaires sont servies.
+        deadline = time.time() + 30
+        while not os.path.exists(flag) and time.time() < deadline:
+            r, _, _ = select.select([sys.stdin], [], [], 0.05)
+            if r:
+                try:
+                    m2 = json.loads(sys.stdin.readline())
+                except Exception:
+                    continue
+                mid2 = m2.get("id")
+                meth2 = m2.get("method")
+                if mid2 is not None and meth2:
+                    ok(mid2, {"sessionId": sid} if meth2 == "session/load" else {})
+        update(sid, {"sessionUpdate": "agent_activity", "active": False})
+    elif method == "session/new":
+        ok(mid, {"sessionId": "n-bgload"})
+    elif method == "session/prompt":
+        ok(mid, {"stopReason": "end_turn"})
+    elif method in ("session/set_config_option", "session/set_mode",
+                    "session/set_model"):
+        ok(mid, {})
+"#,
+    )
+    .unwrap();
+    script
+}
+
+/// #585 / review #652 r6 : une task/sidechain qui reprend PENDANT le
+/// session/load émet agent_activity:true une seule fois (bg_active
+/// déduplique la suite). Si le filtre de replay le perd, la session
+/// reste « idle » pendant toute la reprise autonome — et le
+/// agent_activity:false final ne répare rien. Le signal est un état
+/// LIVE, pas de l'historique : il doit passer le filtre, et le
+/// solde de spawn doit respecter le drapeau.
+#[tokio::test]
+async fn agent_activity_during_load_survives_replay_filter() {
+    let Some(py) = python() else {
+        eprintln!("python missing — test skipped");
+        return;
+    };
+    let (s, dir) = tmp_session("bgload", "native-bgload");
+    let flag = dir.join("bg-go");
+    let agent = fake_agent_bg_load(&dir);
+    let cmd = vec![py, agent.display().to_string()];
+    let envs =
+        std::collections::HashMap::from([("BG_FLAG".to_string(), flag.display().to_string())]);
+    let ok = s
+        .spawn_agent(
+            &cmd,
+            &envs,
+            Some("native-bgload".into()),
+            true, // skip_replay : le filtre loading_replay est actif
+            json!([]),
+            None,
+            SpawnHints::default(),
+        )
+        .await
+        .unwrap();
+    assert!(ok && s.is_alive());
+
+    // Le signal émis pendant le replay a armé le drapeau : le solde
+    // de spawn doit laisser « working », pas « idle ».
+    let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(10);
+    loop {
+        let state = s.meta_snapshot().state;
+        assert!(
+            !(s.agent_bg_active.load(std::sync::atomic::Ordering::SeqCst) && state == "idle"),
+            "drapeau posé mais état « idle » — signal perdu au load"
+        );
+        if s.agent_bg_active.load(std::sync::atomic::Ordering::SeqCst) && state == "working" {
+            break;
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "agent_activity du load jamais pris en compte (état {state})"
+        );
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    }
+    // Libère la clôture → idle.
+    std::fs::write(&flag, b"go").unwrap();
+    let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(10);
+    loop {
+        if s.meta_snapshot().state == "idle" {
+            break;
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "jamais retourné idle après agent_activity:false du load"
+        );
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    }
+    s.kill().await;
+    let _ = std::fs::remove_dir_all(&dir);
+}

@@ -1782,10 +1782,11 @@ async fn handle_result(shared: &Arc<Shared>, v: &Value) {
                     consume_turn_end(&mut q, &list, false);
                     // Tour sans waiter : late-result d'un tour soldé
                     // par le fallback (crédit uuid concordant) ou
-                    // tour autonome (task-notification, #585). Le
-                    // second solde le signal d'activité background ;
-                    // le premier n'y touche pas — le sidechain peut
-                    // continuer.
+                    // tour autonome (task-notification, #585). Les
+                    // deux soldent le signal d'activité background
+                    // via note_bg_end_unless_sidechain_tools — sous
+                    // réserve qu'aucun outil sidechain ne tourne
+                    // encore (reviews #652 r3/r4).
                     // Retirer le crédit EFFECTIVEMENT concordant —
                     // pas la tête : avec plusieurs crédits (deux
                     // prompts soldés par fallback), un late-result
