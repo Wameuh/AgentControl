@@ -1,7 +1,8 @@
 // ---------------------------------------------------------------------------
-// Options de permission : libellés dérivés du `kind` ACP (jamais du texte
-// de l'agent, qui peut être anglais ou porter des raccourcis CLI sans
-// sens hors contexte — « (option+tab) »), ordre et bouton principal
+// Options de permission : libellés dérivés du `kind` ACP plutôt que du
+// texte de l'agent (qui peut être anglais ou porter des raccourcis CLI
+// sans sens hors contexte — « (option+tab) »), sauf quand le kind ne
+// distingue pas les choix (permOptionLabel). Ordre et bouton principal
 // uniques partagés par la carte du fil, le dock mobile et l'accueil.
 // ---------------------------------------------------------------------------
 

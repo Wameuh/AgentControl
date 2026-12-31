@@ -212,8 +212,7 @@ function renderPerm(card: HTMLElement, count: number): HTMLElement {
   ordered.forEach(({ o }, i) => {
     const b = document.createElement("button");
     b.type = "button";
-    // Libellé déjà localisé par kind côté carte (features/perm) —
-    // jamais le texte brut de l'agent.
+    // Libellé déjà choisi côté carte (permOptionLabel, features/perm).
     b.textContent = o.textContent;
     const tip = o.title;
     if (tip) b.title = tip;

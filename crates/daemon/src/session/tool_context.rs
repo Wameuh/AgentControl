@@ -19,8 +19,8 @@ use serde_json::Value;
 const FIELDS: [&str; 4] = ["title", "kind", "rawInput", "locations"];
 
 /// Champs connus des tool calls non terminés, par `toolCallId` — un
-/// call soldé est oublié. Non alimenté pendant le rejeu de
-/// `session/load` : l'historique n'attend aucune réponse.
+/// call soldé est oublié. Non alimenté pendant un rejeu ignoré
+/// (`loading_replay`) ; un load « refill » l'alimente comme le reste.
 #[derive(Default)]
 pub(super) struct ToolContext(HashMap<String, serde_json::Map<String, Value>>);
 
