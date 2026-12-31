@@ -170,6 +170,7 @@ impl Session {
         // d'un ancien cycle — le watchdog ne doit pas lire une
         // attente fantôme.
         self.tool_inflight.lock().unwrap().clear();
+        self.tool_inflight_bg.lock().unwrap().clear();
         self.tool_context.lock().unwrap().clear();
         // Idem pour les marques watchdog : un cancel/respawn d'un
         // cycle mort ne doit pas armer le suivant (#501).
@@ -2203,11 +2204,12 @@ impl Session {
                 kind,
                 locations,
                 input,
+                sidechain,
             } => {
                 if !self.loading_replay.load(Ordering::SeqCst) {
                     self.flush_text();
                     self.apply_tool_update(
-                        call_id, status, text, diff, title, kind, locations, input,
+                        call_id, status, text, diff, title, kind, locations, input, sidechain,
                     );
                 }
             }
@@ -2362,6 +2364,9 @@ impl Session {
     /// Met aussi à jour `tool_inflight` (statuts Pending/Running = en
     /// vol, Done/Failed = terminé) — le watchdog s'en sert pour
     /// distinguer un long outil de la normale d'un stall d'inférence.
+    /// `sidechain` marque les outils de sous-agent (#585) : suivis à
+    /// part dans `tool_inflight_bg` pour survivre à la purge de fin de
+    /// tour (review #652 r8).
     #[allow(clippy::too_many_arguments)]
     pub(super) fn apply_tool_update(
         &self,
@@ -2373,15 +2378,26 @@ impl Session {
         kind: Option<String>,
         locations: Option<Vec<String>>,
         input: Option<String>,
+        sidechain: bool,
     ) {
         if !call_id.is_empty() {
             let mut ti = self.tool_inflight.lock().unwrap();
             match status {
                 ToolStatus::Done | ToolStatus::Failed => {
                     ti.remove(call_id.as_str());
+                    self.tool_inflight_bg
+                        .lock()
+                        .unwrap()
+                        .remove(call_id.as_str());
                 }
                 _ => {
                     ti.insert(call_id.clone(), std::time::Instant::now());
+                    if sidechain {
+                        self.tool_inflight_bg
+                            .lock()
+                            .unwrap()
+                            .insert(call_id.clone());
+                    }
                 }
             }
         }

@@ -817,6 +817,7 @@ mod tests {
             Some("execute".into()),
             None,
             None,
+            false,
         );
         assert_eq!(s.tool_inflight.lock().unwrap().len(), 1);
         s.apply_tool_update(
@@ -828,6 +829,7 @@ mod tests {
             None,
             None,
             None,
+            false,
         );
         assert!(s.tool_inflight.lock().unwrap().is_empty());
         let _ = std::fs::remove_dir_all(&dir);

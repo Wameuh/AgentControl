@@ -280,6 +280,12 @@ pub struct Session {
     /// plafond est évincé pour ne pas masquer un wedge né entre le
     /// tool_use et son exécution (#501).
     tool_inflight: Mutex<HashMap<String, std::time::Instant>>,
+    /// Call ids des tool_inflight marqués « sidechain » par
+    /// l'adaptateur (tool_call.sidechain, #585) : un sous-agent peut
+    /// poursuivre son outil APRÈS la résolution du prompt principal —
+    /// la purge de fin de tour les conserve pour que le watchdog
+    /// continue de voir l'attente légitime (review #652 r8).
+    tool_inflight_bg: Mutex<HashSet<String>>,
     /// Messages en attente d'un tour libre (FIFO) : la provenance
     /// décide si le drain journalise un `user_message` (user) ou un
     /// `peer_message` à la remise effective (pair). Un prompt pair
@@ -823,6 +829,7 @@ impl Session {
             turn_outputs: AtomicU64::new(0),
             watch: Mutex::new(watch::TurnWatch::new()),
             tool_inflight: Mutex::new(HashMap::new()),
+            tool_inflight_bg: Mutex::new(HashSet::new()),
             prompt_queue: Mutex::new(std::collections::VecDeque::new()),
             // Dernière livraison ayant échoué un tour : conservée pour
             // qu'une conversion quota → rate_limit tardive (snapshot

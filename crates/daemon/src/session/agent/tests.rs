@@ -5233,3 +5233,159 @@ async fn agent_activity_during_load_survives_replay_filter() {
     s.kill().await;
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+/// #585 / review #652 r8 : faux agent qui, pendant le session/prompt,
+/// émet DEUX tool_call — un sidechain (`"sidechain": true`, peut
+/// survivre au prompt principal) et un main-chain — puis
+/// agent_activity:true, puis résout le prompt et se tait (outil
+/// sidechain long et silencieux). La clôture (tool_call_update
+/// completed + agent_activity:false) attend le fichier-témoin.
+fn fake_agent_bg_tool(dir: &Path) -> PathBuf {
+    let script = dir.join("fake-agent-bgtool.py");
+    std::fs::write(
+        &script,
+        r#"import sys, json, time, os
+
+def ok(mid, result):
+    print(json.dumps({"jsonrpc": "2.0", "id": mid, "result": result}), flush=True)
+
+def update(sid, upd):
+    print(json.dumps({"jsonrpc": "2.0", "method": "session/update",
+        "params": {"sessionId": sid, "update": upd}}), flush=True)
+
+for line in sys.stdin:
+    line = line.strip()
+    if not line:
+        continue
+    msg = json.loads(line)
+    mid = msg.get("id")
+    method = msg.get("method")
+    params = msg.get("params") or {}
+    if mid is None:
+        continue
+    if method == "initialize":
+        ok(mid, {"protocolVersion": 1, "agentCapabilities": {}})
+    elif method == "session/new":
+        ok(mid, {"sessionId": "n-bgtool"})
+    elif method == "session/prompt":
+        sid = params.get("sessionId")
+        update(sid, {"sessionUpdate": "tool_call", "toolCallId": "sc-1",
+                     "title": "Task", "kind": "execute", "status": "pending",
+                     "sidechain": True})
+        update(sid, {"sessionUpdate": "tool_call", "toolCallId": "m-1",
+                     "title": "Bash", "kind": "execute", "status": "pending"})
+        update(sid, {"sessionUpdate": "agent_activity", "active": True})
+        ok(mid, {"stopReason": "end_turn"})
+        flag = os.environ.get("BG_FLAG") or "/nonexistent-bg-flag"
+        while not os.path.exists(flag):
+            time.sleep(0.02)
+        update(sid, {"sessionUpdate": "tool_call_update", "toolCallId": "sc-1",
+                     "status": "completed"})
+        update(sid, {"sessionUpdate": "agent_activity", "active": False})
+"#,
+    )
+    .unwrap();
+    script
+}
+
+/// #585 / review #652 r8 : la purge tool_inflight de fin de prompt ne
+/// doit PAS effacer un outil sidechain encore en vol — sinon pendant
+/// son silence légitime (long build de sous-agent) le watchdog voit
+/// « working » + 0 outil → nudge « continue your task » puis
+/// session/cancel/respawn, perturbant exactement le cas du bug.
+/// Le test vérifie : après résolution du prompt, seul le call id
+/// sidechain survit dans tool_inflight ; un watchdog_tick au-delà du
+/// seuil de silence ne produit NI nudge NI escalation ; la clôture
+/// (tool_call_update completed) nettoie les deux ensembles.
+#[tokio::test]
+async fn sidechain_tool_survives_prompt_resolution_for_watchdog() {
+    let Some(py) = python() else {
+        eprintln!("python missing — test skipped");
+        return;
+    };
+    let (s, dir) = tmp_session("bgtool", "n-bgtool");
+    let flag = dir.join("bg-go");
+    let agent = fake_agent_bg_tool(&dir);
+    let cmd = vec![py, agent.display().to_string()];
+    let envs =
+        std::collections::HashMap::from([("BG_FLAG".to_string(), flag.display().to_string())]);
+    let ok = s
+        .spawn_agent(
+            &cmd,
+            &envs,
+            None,
+            true,
+            json!([]),
+            None,
+            SpawnHints::default(),
+        )
+        .await
+        .unwrap();
+    assert!(ok && s.is_alive());
+
+    s.send_prompt("hi", false, false).await.unwrap();
+
+    // Attend la résolution du prompt + la transition de solde — le
+    // fake reste bloqué sur le fichier-témoin, la fenêtre bg est
+    // grande ouverte.
+    let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(15);
+    while s.active_prompts.load(Ordering::SeqCst) > 0 {
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "prompt never resolved"
+        );
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+    }
+    tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+
+    // La purge de fin de tour a conservé l'outil sidechain et
+    // évincé le main-chain ; l'épisode bg garde « working ».
+    {
+        let ti = s.tool_inflight.lock().unwrap();
+        assert!(ti.contains_key("sc-1"), "outil sidechain évincé: {ti:?}");
+        assert!(!ti.contains_key("m-1"), "outil main-chain conservé: {ti:?}");
+    }
+    assert!(s.tool_inflight_bg.lock().unwrap().contains("sc-1"));
+    assert_eq!(s.meta_snapshot().state, "working");
+
+    // Silence prolongé au-delà du seuil : le watchdog journalise
+    // l'épisode mais NE doit NI nudge NI escalader — l'outil
+    // sidechain en vol est une attente légitime.
+    let cfg = crate::server::WatchdogCfg {
+        enabled: true,
+        silence_secs: 60,
+        nudge: true,
+        escalate_secs: 0,
+        respawn_secs: 0,
+        check_secs: 20,
+    };
+    s.watch.lock().unwrap().last_event =
+        std::time::Instant::now() - std::time::Duration::from_secs(120);
+    assert!(!s.watchdog_tick(&cfg));
+    assert!(
+        s.prompt_queue.lock().unwrap().is_empty(),
+        "nudge watchdog parti pendant un outil sidechain en vol"
+    );
+
+    // Libère la clôture : tool_call_update completed +
+    // agent_activity:false → idle, et les deux ensembles sont
+    // purgés par la fin de l'outil.
+    std::fs::write(&flag, b"go").unwrap();
+    let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(15);
+    loop {
+        if s.meta_snapshot().state == "idle" {
+            break;
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "jamais retourné idle après clôture bg"
+        );
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    }
+    // Laisse la notification tool_call_update se traiter.
+    tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+    assert!(s.tool_inflight.lock().unwrap().is_empty());
+    assert!(s.tool_inflight_bg.lock().unwrap().is_empty());
+    s.kill().await;
+    let _ = std::fs::remove_dir_all(&dir);
+}

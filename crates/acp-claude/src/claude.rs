@@ -1491,6 +1491,11 @@ async fn handle_assistant(shared: &Arc<Shared>, v: &Value) {
             "rawInput": input,
             "locations": locations,
             "content": blocks_content,
+            // Sidechain : l'outil peut survivre à la résolution du
+            // prompt principal — le démon le conserve dans
+            // tool_inflight pour que le watchdog voie l'attente
+            // légitime (review #652 r8).
+            "sidechain": sidechain,
         }));
         // TodoWrite → plan (todo list vit dans le tool, pas en texte).
         if name == "TodoWrite" {
