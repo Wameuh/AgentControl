@@ -11,6 +11,16 @@
       ]
     },
     {
+      "matcher": "^(exec|write_to_process)$",
+      "hooks": [
+        {
+          "type": "command",
+          "command": "test ! -f \"${DEVIN_PROJECT_DIR:-.}/.devin/hooks/daemon-spawn-guard.py\" || python3 \"${DEVIN_PROJECT_DIR:-.}/.devin/hooks/daemon-spawn-guard.py\"",
+          "timeout": 10
+        }
+      ]
+    },
+    {
       "matcher": "^(exec|write_to_process|write|edit|apply_patch|notebook_edit|mcp__.*)$",
       "hooks": [
         {

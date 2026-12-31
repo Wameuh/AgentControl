@@ -136,6 +136,18 @@ approving `Verdict:` labels come from `AGENTCONTROL_MERGE_VERDICTS`
 `.devin/hooks` to another repo is safe — nothing triggers until a
 branch is configured (see each script's CONFIGURATION docstring).
 
+`daemon-spawn-guard.py` is the incident-W1010 tripwire: it refuses
+foreground or non-isolated `agentcontrol-daemon` shell invocations,
+`--help`/`-h` probes, and broad `pkill`/`killall` patterns on
+daemon/devin/claude. It is wired for Devin sessions in
+`.devin/hooks.v1.json` and for Claude Code Bash calls in
+`.claude/settings.json`; the test contract lives in
+`tools/test_daemon_spawn_guard.py`. It is deliberately lexical — cargo
+integration tests keep owning real disposable daemon boots, and manual
+instances must stay detached, isolated by `AGENTCONTROL_HOME`, and be
+killed by exact pid. Detached means a real shell background job (`&`):
+plain `setsid`/`nohup` still wait for their child in the agent shell.
+
 **Waiting = `ac-wait`, never in-turn**: any wait longer than ~1 min
 (CI checks, `/mr review` verdict, merge watch, long builds)
 is delegated to a background waiter, never
