@@ -4899,13 +4899,12 @@ async fn agent_activity_after_idle_restores_working() {
         {
             break;
         }
-        match tokio::time::timeout(std::time::Duration::from_millis(500), rx.recv()).await {
-            Ok(Ok(ev)) => {
-                if let EventKind::StatusChanged { state } = ev.kind {
-                    states.push(state);
-                }
+        if let Ok(Ok(ev)) =
+            tokio::time::timeout(std::time::Duration::from_millis(500), rx.recv()).await
+        {
+            if let EventKind::StatusChanged { state } = ev.kind {
+                states.push(state);
             }
-            _ => {}
         }
     }
     let n = states.len();
@@ -4921,16 +4920,15 @@ async fn agent_activity_after_idle_restores_working() {
     std::fs::write(&flag, b"go").unwrap();
     let mut tail: Vec<String> = Vec::new();
     while tokio::time::Instant::now() < deadline {
-        match tokio::time::timeout(std::time::Duration::from_millis(500), rx.recv()).await {
-            Ok(Ok(ev)) => {
-                if let EventKind::StatusChanged { state } = ev.kind {
-                    tail.push(state);
-                    if tail.last().map(String::as_str) == Some("idle") {
-                        break;
-                    }
+        if let Ok(Ok(ev)) =
+            tokio::time::timeout(std::time::Duration::from_millis(500), rx.recv()).await
+        {
+            if let EventKind::StatusChanged { state } = ev.kind {
+                tail.push(state);
+                if tail.last().map(String::as_str) == Some("idle") {
+                    break;
                 }
             }
-            _ => {}
         }
     }
     assert_eq!(
