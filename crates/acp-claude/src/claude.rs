@@ -1083,9 +1083,24 @@ async fn handle_claude_msg(shared: &Arc<Shared>, v: &Value) {
             }
         }
         "system" => handle_system(shared, v).await,
-        "stream_event" => handle_stream_event(shared, v),
-        "assistant" => handle_assistant(shared, v).await,
-        "user" => handle_user(shared, v).await,
+        // assistant / stream_event / user : toute frame de contenu
+        // alors qu'aucun prompt n'est en vol = travail background
+        // (sidechain Task, tour autonome de task-notification) — le
+        // démon est déjà repassé « idle » sur le result du tour
+        // parent, on lui signale l'activité pour qu'il rebascule en
+        // « working » (#585).
+        "stream_event" => {
+            turnwatch::note_bg_activity(shared);
+            handle_stream_event(shared, v);
+        }
+        "assistant" => {
+            turnwatch::note_bg_activity(shared);
+            handle_assistant(shared, v).await;
+        }
+        "user" => {
+            turnwatch::note_bg_activity(shared);
+            handle_user(shared, v).await;
+        }
         "result" => handle_result(shared, v).await,
         "rate_limit_event" => {
             // Quota provider : les champs sont extraits en update
@@ -1730,7 +1745,7 @@ async fn handle_result(shared: &Arc<Shared>, v: &Value) {
     let pop = {
         let mut q = shared.prompts.lock().unwrap();
         let ttl = shared.timings.late_result_ttl;
-        while q.late_results.front().is_some_and(|t| t.elapsed() > ttl) {
+        while q.late_results.front().is_some_and(|c| c.at.elapsed() > ttl) {
             q.late_results.pop_front();
         }
         let abnormal = aborted || is_error || subtype.starts_with("error");
@@ -1750,14 +1765,23 @@ async fn handle_result(shared: &Arc<Shared>, v: &Value) {
                 let settled: Vec<String> = hit.iter().map(|w| w.uuid.clone()).collect();
                 let senders: Vec<_> = hit.into_iter().map(|w| w.tx).collect();
                 if senders.is_empty() {
-                    // Tour déjà résolu (fallback/kill) : le result
-                    // tardif est absorbé, et consomme le crédit de
-                    // late-result qu'il solde. Sa fin armée — si le
-                    // tour en a posé une — est aussi refermée par
-                    // étiquette : le result clôt bien ce tour.
                     consume_turn_end(&mut q, &list, false);
-                    q.late_results.pop_front();
-                    Pop::Late
+                    // Tour sans waiter : late-result d'un tour soldé
+                    // par le fallback (crédit uuid concordant) ou
+                    // tour autonome (task-notification, #585). Le
+                    // second solde le signal d'activité background ;
+                    // le premier n'y touche pas — le sidechain peut
+                    // continuer.
+                    let late_hit = q
+                        .late_results
+                        .iter()
+                        .any(|c| c.uuids.is_empty() || c.uuids.iter().any(|u| list.contains(u)));
+                    if late_hit {
+                        q.late_results.pop_front();
+                        Pop::Late
+                    } else {
+                        Pop::Waiter(None)
+                    }
                 } else {
                     // La fin de tour armée est consommée par
                     // corrélation uuid (étiquette du tour soldé) ;
@@ -1792,8 +1816,20 @@ async fn handle_result(shared: &Arc<Shared>, v: &Value) {
                     None => {
                         q.waiters = drained.into_iter().collect();
                         consume_turn_end(&mut q, std::slice::from_ref(&u), false);
-                        q.late_results.pop_front();
-                        Pop::Late
+                        // Même discrimination que le chemin Full :
+                        // crédit concordant = late-result absorbé,
+                        // sinon tour autonome → clôt le signal
+                        // d'activité background (#585).
+                        let late_hit = q
+                            .late_results
+                            .iter()
+                            .any(|c| c.uuids.is_empty() || c.uuids.contains(&u));
+                        if late_hit {
+                            q.late_results.pop_front();
+                            Pop::Late
+                        } else {
+                            Pop::Waiter(None)
+                        }
                     }
                 }
             }
@@ -1832,8 +1868,17 @@ async fn handle_result(shared: &Arc<Shared>, v: &Value) {
         Pop::Waiter(tx) => tx.into_iter().collect(),
     };
     if senders.is_empty() {
+        // Result sans waiter ni crédit concordant = fin d'un tour
+        // autonome ou absorbé : s'il clôt l'épisode d'activité
+        // background signalée (#585), on le dit au démon.
+        turnwatch::note_bg_end(shared);
         return;
     }
+    // Un prompt est résolu : l'idle qui suit est géré par le
+    // prompt_rpc — on solde silencieusement le signal background ;
+    // si le sidechain continue, le prochain événement hors prompt
+    // le re-signalera.
+    turnwatch::clear_bg_activity(shared);
 
     if aborted {
         for tx in senders {

@@ -4683,3 +4683,118 @@ async fn shutdown_during_spawn_kills_deposited_tree() {
     );
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+/// #585 : faux agent qui, APRÈS avoir soldé le session/prompt
+/// (stopReason end_turn), continue d'émettre des updates — chunk +
+/// `agent_activity` true puis false — comme le fait acp-claude quand
+/// une sidechain Task / un tour autonome de task-notification
+/// survit au result du tour parent.
+fn fake_agent_bg_activity(dir: &Path) -> PathBuf {
+    let script = dir.join("fake-agent-bgact.py");
+    std::fs::write(
+        &script,
+        r#"import sys, json, time
+
+def ok(mid, result):
+    print(json.dumps({"jsonrpc": "2.0", "id": mid, "result": result}), flush=True)
+
+def update(sid, upd):
+    print(json.dumps({"jsonrpc": "2.0", "method": "session/update",
+        "params": {"sessionId": sid, "update": upd}}), flush=True)
+
+for line in sys.stdin:
+    line = line.strip()
+    if not line:
+        continue
+    msg = json.loads(line)
+    mid = msg.get("id")
+    method = msg.get("method")
+    params = msg.get("params") or {}
+    if mid is None:
+        continue
+    if method == "initialize":
+        ok(mid, {"protocolVersion": 1, "agentCapabilities": {}})
+    elif method == "session/new":
+        ok(mid, {"sessionId": "n-bg"})
+    elif method == "session/prompt":
+        sid = params.get("sessionId")
+        ok(mid, {"stopReason": "end_turn"})
+        # Activité hors prompt : le tour est soldé (idle côté
+        # démon) mais l'agent produit encore — l'adaptateur signale
+        # agent_activity pour que la session rebascule « working ».
+        time.sleep(0.05)
+        update(sid, {"sessionUpdate": "agent_message_chunk",
+                     "content": {"type": "text", "text": "bg"}})
+        update(sid, {"sessionUpdate": "agent_activity", "active": True})
+        time.sleep(0.15)
+        update(sid, {"sessionUpdate": "agent_activity", "active": False})
+"#,
+    )
+    .unwrap();
+    script
+}
+
+/// #585 régression : une session/prompt soldé ne doit PAS laisser la
+/// session « idle » pendant que l'agent produit encore des frames
+/// hors prompt (sidechain Task, tour autonome). `agent_activity`
+/// doit la faire rebasculer « working » jusqu'à la clôture du
+/// signal — sinon la gemme sidebar ment (bug observé : tour actif
+/// affiché idle ~25 min).
+#[tokio::test]
+async fn agent_activity_out_of_prompt_restores_working() {
+    let Some(py) = python() else {
+        eprintln!("python missing — test skipped");
+        return;
+    };
+    let (s, dir) = tmp_session("bgact", "n-bg");
+    // Séquence des transitions d'état, dans l'ordre — les events
+    // StatusChanged sont émis à chaque set_state (aucun polling,
+    // aucune fenêtre manquée).
+    let mut rx = s.events_tx.subscribe();
+    let agent = fake_agent_bg_activity(&dir);
+    let cmd = vec![py, agent.display().to_string()];
+    let ok = s
+        .spawn_agent(
+            &cmd,
+            &Default::default(),
+            None,
+            true,
+            json!([]),
+            None,
+            SpawnHints::default(),
+        )
+        .await
+        .unwrap();
+    assert!(ok && s.is_alive());
+
+    s.send_prompt("hi", false, false).await.unwrap();
+
+    // Attend la fin de l'épisode : le fake émet agent_activity
+    // false ~200 ms après le prompt — les 4 dernières transitions
+    // doivent être working(prompt) → idle(prompt soldé) →
+    // working(activité background) → idle(clôture du signal).
+    let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(15);
+    let mut states: Vec<String> = Vec::new();
+    let want = ["working", "idle", "working", "idle"];
+    while tokio::time::Instant::now() < deadline {
+        let n = states.len();
+        if n >= 4 && states[n - 4..].iter().map(String::as_str).eq(want) {
+            break;
+        }
+        match tokio::time::timeout(std::time::Duration::from_millis(500), rx.recv()).await {
+            Ok(Ok(ev)) => {
+                if let EventKind::StatusChanged { state } = ev.kind {
+                    states.push(state);
+                }
+            }
+            _ => {}
+        }
+    }
+    let n = states.len();
+    assert!(
+        n >= 4 && states[n - 4..].iter().map(String::as_str).eq(want),
+        "séquence d'états incomplète: {states:?}"
+    );
+    s.kill().await;
+    let _ = std::fs::remove_dir_all(&dir);
+}

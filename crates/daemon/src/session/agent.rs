@@ -2248,6 +2248,17 @@ impl Session {
                     self.note_agent_compact_start();
                 }
             }
+            acp::Mapped::AgentActivity(active) => {
+                // Travail hors prompt (sidechain Task, tour autonome de
+                // task-notification) : le session/prompt parent est
+                // déjà soldé et la session « idle » alors que l'agent
+                // produit encore (#585). Comme CompactionProgress,
+                // rien n'est journalisé — l'état suffit. Le replay de
+                // load est ignoré comme les autres updates.
+                if !self.loading_replay.load(Ordering::SeqCst) {
+                    self.note_agent_activity(active);
+                }
+            }
             acp::Mapped::RateLimit(info) => {
                 // État provider, pas un message : stocké pour
                 // session_info + event dédupliqué aux changements
@@ -2255,6 +2266,38 @@ impl Session {
                 self.note_rate_limit(info);
             }
             acp::Mapped::Ignore => {}
+        }
+    }
+
+    /// Signal `agent_activity` de l'agent (#585) : des frames de
+    /// contenu arrivent alors qu'aucun session/prompt n'est en vol —
+    /// sidechain d'un sous-agent Task ou tour autonome relancé par
+    /// une task-notification. Le prompt parent est déjà soldé et la
+    /// session est « idle » : sans ce signal la gemme reste au repos
+    /// pendant que l'agent travaille.
+    ///
+    /// `active` ne fait que re-armer « working » depuis « idle » —
+    /// un prompt en vol, une permission, une compaction ou un état
+    /// terminal priment et ne sont jamais rétrogradés. La clôture
+    /// (`false`) ne repasse à « idle » que si rien de tel n'est en
+    /// cours : le signal est émis hors prompt, mais un prompt peut
+    /// avoir été poussé entre-temps.
+    pub(super) fn note_agent_activity(&self, active: bool) {
+        if active {
+            if self.meta.lock().unwrap().state == "idle" {
+                self.set_state("working");
+            }
+            return;
+        }
+        let busy = self.active_prompts.load(Ordering::SeqCst) > 0
+            || !self.pending_agent.lock().unwrap().is_empty()
+            || self.agent_compacting.load(Ordering::SeqCst)
+            || self.compacting.lock().unwrap().is_some();
+        if busy {
+            return;
+        }
+        if self.meta.lock().unwrap().state == "working" {
+            self.set_state("idle");
         }
     }
 

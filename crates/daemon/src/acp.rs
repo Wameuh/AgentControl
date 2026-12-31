@@ -175,6 +175,12 @@ pub enum Mapped {
     /// pose l'état « compacting » sans rien journaliser (le
     /// status_changed suffit, comme pour le hold daemon).
     CompactionProgress,
+    /// agent_activity : l'agent produit des frames HORS prompt
+    /// résolu — sidechain de sous-agent ou tour autonome
+    /// (task-notification) alors que le session/prompt précédent est
+    /// déjà soldé (#585). `true` = du travail est en vol (la session
+    /// doit afficher « working »), `false` = l'épisode est clos.
+    AgentActivity(bool),
     /// Rien à journaliser
     Ignore,
     /// Instantané rate limit provider (rate_limit_update) — traité par
@@ -408,6 +414,12 @@ pub fn map_update(update: &Value) -> Mapped {
             }
         }
         "session_info_update" => Mapped::Ignore,
+        "agent_activity" => Mapped::AgentActivity(
+            update
+                .get("active")
+                .and_then(Value::as_bool)
+                .unwrap_or(true),
+        ),
         "rate_limit_update" => Mapped::RateLimit(parse_rate_limit(update)),
         _ => Mapped::Ignore,
     }

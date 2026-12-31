@@ -107,6 +107,17 @@ pub(crate) struct PendingEnd {
     pub(crate) uuids: Vec<String>,
 }
 
+/// Crédit de late-result : quand il a été posé (TTL) et les uuid des
+/// messages user du tour que le fallback a résolu — la signature qui
+/// permet à `handle_result` de reconnaître « ce result solde le tour
+/// déjà résolu » plutôt qu'un tour sans waiter (activité autonome,
+/// #585).
+#[derive(Debug)]
+pub(crate) struct LateCredit {
+    pub(crate) at: Instant,
+    pub(crate) uuids: Vec<String>,
+}
+
 /// Prompt en attente de son `result`. `uuid` est le champ posé sur la
 /// ligne user envoyée à claude : le `result` liste les uuid des
 /// messages qu'il solde (`user_message_uuids`, tous les prompts
@@ -144,7 +155,12 @@ pub struct PromptQueue {
     /// solde le tour déjà résolu — il ne doit pas être attribué au
     /// prompt suivant. Horodaté (TTL) : si le result n'arrive jamais,
     /// le crédit expire au lieu d'absorber les résultats suivants.
-    pub(crate) late_results: VecDeque<Instant>,
+    /// Les `uuids` du PendingEnd soldé étiquettent le crédit : un
+    /// result absorbed peut alors distinguer « late-result d'un tour
+    /// résolu » (les siens) d'un « tour autonome » (task-notification,
+    /// #585) — seule la première famille ne doit PAS clore le signal
+    /// d'activité background.
+    pub(crate) late_results: VecDeque<LateCredit>,
     /// Dernière notice « claude silent » émise (anti-spam watchdog).
     pub(crate) silence_notice_at: Option<Instant>,
     /// Notices « claude silent » déjà émises pour l'épisode courant —
@@ -181,6 +197,15 @@ pub struct PromptQueue {
     /// consommer la `pending_end` du tour réellement soldé (#515).
     /// Remis à zéro à chaque result.
     pub(crate) current_turn_uuids: Vec<String>,
+    /// Activité « hors prompt » déjà signalée au démon
+    /// (`agent_activity active:true`) : claude continue d'émettre des
+    /// frames APRÈS le result qui a soldé le session/prompt —
+    /// sidechain d'un sous-agent Task ou tour autonome relancé par une
+    /// task-notification (#585). Sans ce signal la session affiche
+    /// « idle » pendant que l'agent travaille. Remis à zéro à chaque
+    /// result (résolu ou absorbé) pour que la reprise soit
+    /// re-signalée.
+    pub(crate) bg_active: bool,
 }
 
 // ---------------------------------------------------------------------------
@@ -370,7 +395,10 @@ fn drain_overdue_ends(shared: &Shared) {
             }
             let pe = q.pending_ends.pop_front().unwrap();
             if let Some(w) = q.waiters.pop_front() {
-                q.late_results.push_back(now);
+                q.late_results.push_back(LateCredit {
+                    at: now,
+                    uuids: pe.uuids.clone(),
+                });
                 q.resolved += 1;
                 resolved.push((pe.stop, w.tx));
             }
@@ -390,6 +418,60 @@ fn drain_overdue_ends(shared: &Shared) {
         }));
         let _ = tx.send(Ok(json!({"stopReason": stop})));
     }
+}
+
+/// Activité « hors prompt » : claude peut continuer à produire des
+/// frames APRÈS le result qui a soldé le session/prompt — sidechain
+/// d'un sous-agent Task ou tour autonome relancé par une
+/// task-notification (#585). Sans waiter, rien ne résoudra un
+/// hypothétique prompt et l'état « idle » du tour précédent est déjà
+/// rendu : on signale au démon qu'il y a du travail en vol
+/// (`agent_activity`) pour que la session n'affiche pas « idle »
+/// pendant ce temps. Dédupliqué par `bg_active` — un seul signal par
+/// épisode, remis à zéro à chaque result.
+pub(crate) fn note_bg_activity(shared: &Shared) {
+    let emit = {
+        let mut q = shared.prompts.lock().unwrap();
+        if !q.waiters.is_empty() || q.bg_active {
+            false
+        } else {
+            q.bg_active = true;
+            true
+        }
+    };
+    if emit {
+        shared.update(json!({
+            "sessionUpdate": "agent_activity",
+            "active": true,
+        }));
+    }
+}
+
+/// Fin d'un tour soldé SANS waiter (résultat absorbé — late-result ou
+/// tour autonome) : si de l'activité background avait été signalée,
+/// ce résultat la solde → retour au repos. Un résultat qui résout des
+/// waiters ne passe pas ici : l'idle qui suit appartient au
+/// prompt_rpc, et l'activité background éventuelle est re-signalée au
+/// prochain événement (`bg_active` y est remis à zéro).
+pub(crate) fn note_bg_end(shared: &Shared) {
+    let emit = {
+        let mut q = shared.prompts.lock().unwrap();
+        std::mem::take(&mut q.bg_active)
+    };
+    if emit {
+        shared.update(json!({
+            "sessionUpdate": "agent_activity",
+            "active": false,
+        }));
+    }
+}
+
+/// Remise à zéro SILENCIEUSE du signal background : un result a
+/// résolu des waiters — la transition idle est gérée par le
+/// prompt_rpc côté démon ; la prochaine activité hors prompt
+/// (waiters à nouveau vides) re-signalera `active:true`.
+pub(crate) fn clear_bg_activity(shared: &Shared) {
+    shared.prompts.lock().unwrap().bg_active = false;
 }
 
 /// Watchdog périodique — couvre les hangs SANS stop_reason terminal

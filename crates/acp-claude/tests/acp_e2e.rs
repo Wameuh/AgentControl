@@ -3037,6 +3037,117 @@ async fn concurrent_prompts_keep_fifo_with_fallback() {
     assert_eq!(fallback_notices(&c).len(), 1, "{:?}", fallback_notices(&c));
 }
 
+/// Collecte les updates `agent_activity` (valeur de `active`) jusqu'à
+/// en avoir `n` — elles arrivent APRÈS la résolution du prompt
+/// (activité hors prompt), d'où l'attente dédiée.
+async fn wait_activities(c: &mut Client, n: usize) -> Vec<bool> {
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(30);
+    loop {
+        let found: Vec<bool> = c
+            .notes
+            .lock()
+            .unwrap()
+            .iter()
+            .filter_map(|note| update_of(note, "agent_activity"))
+            .filter_map(|u| u["active"].as_bool())
+            .collect();
+        if found.len() >= n {
+            return found;
+        }
+        let _ = c.recv(deadline).await;
+    }
+}
+
+fn bg_asst(text: &str) -> Value {
+    json!({"type":"assistant","parent_tool_use_id":"toolu_task",
+           "message":{"role":"assistant","content":[{"type":"text","text":text}]}})
+}
+
+#[tokio::test]
+async fn background_frames_after_result_emit_agent_activity() {
+    // #585 — reproduit s-b8776125 : le `result` solde le
+    // session/prompt (waiter résolu → idle côté démon) puis claude
+    // continue à produire des frames SANS prompt en vol — sidechain
+    // d'un sous-agent Task, tool_result, puis un tour autonome
+    // (task-notification). L'adaptateur doit émettre
+    // `agent_activity` active:true puis active:false pour que le
+    // démon affiche « working » pendant ce travail.
+    let turn = json!([
+        asst_end("main done"),
+        ok_result(),
+        // Sidechain du sous-agent : toujours actif après le result.
+        bg_asst("sub thinking"),
+        {"type":"user","message":{"role":"user","content":[
+            {"type":"tool_result","tool_use_id":"toolu_sub",
+             "content":[{"type":"text","text":"ok"}]}
+        ]}},
+        // Fin du tour autonome — aucun waiter en file.
+        ok_result(),
+    ]);
+    let mut scen = init_scenario(json!([turn]));
+    scen["default_turn"] = json!([]);
+    let (mut c, _d) = start(scen).await;
+    let r = handshake(&mut c).await;
+    let sid = r["sessionId"].as_str().unwrap().to_string();
+
+    let v = send_prompt(&mut c, &sid, "hi").await;
+    assert_eq!(v["result"]["stopReason"], "end_turn");
+
+    let acts = wait_activities(&mut c, 2).await;
+    assert_eq!(acts, vec![true, false], "agent_activity: {acts:?}");
+    // Dédup : un seul épisode signalé — pas de 3e update en plus.
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    let all: Vec<bool> = c
+        .notes
+        .lock()
+        .unwrap()
+        .iter()
+        .filter_map(|note| update_of(note, "agent_activity"))
+        .filter_map(|u| u["active"].as_bool())
+        .collect();
+    assert_eq!(all, vec![true, false], "agent_activity en double: {all:?}");
+    assert!(fallback_notices(&c).is_empty());
+}
+
+#[tokio::test]
+async fn autonomous_result_with_stale_late_credit_closes_bg_activity() {
+    // #585 — un crédit de late-result FRAIS (tour 1 soldé par
+    // fallback, son result jamais arrivé) ne doit PAS faire absorber
+    // le result d'un tour autonome : ses uuid ne matchent pas le
+    // crédit → agent_activity se solde quand même (active:false).
+    // Sinon la session resterait « working » à jamais.
+    let turn1 = json!([asst_end("one"), {"_sleep":0.6}]); // pas de result → fallback + crédit
+    let turn2 = json!([
+        asst_end("two"),
+        ok_result(),
+        bg_asst("sub work"),
+        // Result du tour autonome, stampé d'un uuid ÉTRANGER au
+        // crédit de late-result (la task-notification a son propre
+        // uuid — chemin user_message_uuids, CLI ≥ 2.1.259).
+        {"type":"result","subtype":"success","is_error":false,
+         "stop_reason":"end_turn","user_message_uuids":["uuid-bg"],
+         "usage":{"input_tokens":1,"output_tokens":1},"total_cost_usd":0.0},
+    ]);
+    let mut scen = init_scenario(json!([turn1, turn2]));
+    scen["default_turn"] = json!([]);
+    scen["_env"] = fast_env();
+    let (mut c, _d) = start(scen).await;
+    let r = handshake(&mut c).await;
+    let sid = r["sessionId"].as_str().unwrap().to_string();
+
+    // P1 résolu par le fallback (end_turn sans result dans la grâce).
+    let v1 = send_prompt(&mut c, &sid, "one").await;
+    assert_eq!(v1["result"]["stopReason"], "end_turn");
+
+    // P2 : tour normal puis activité background + result autonome.
+    let v2 = send_prompt(&mut c, &sid, "two").await;
+    assert_eq!(v2["result"]["stopReason"], "end_turn");
+
+    let acts = wait_activities(&mut c, 2).await;
+    assert_eq!(acts, vec![true, false], "agent_activity: {acts:?}");
+    assert_eq!(fallback_notices(&c).len(), 1, "{:?}", fallback_notices(&c));
+}
+
 #[tokio::test]
 async fn next_turn_tool_use_does_not_disarm_pending_fallback() {
     // Régression review : P1 finit par end_turn sans result — son
