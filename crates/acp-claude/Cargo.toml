@@ -1,6 +1,6 @@
 [package]
 name = "acp-claude"
-version = "0.1.0"
+version = "0.11.1"
 edition = "2021"
 description = "Adaptateur ACP maison : backend Claude CLI (claude -p --input-format stream-json)"
 
