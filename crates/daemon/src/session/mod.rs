@@ -312,6 +312,15 @@ pub struct Session {
     /// in_progress sans hold daemon, #525) : l'état « compacting » est
     /// posé pour la rendre visible — soldée par note_agent_compact_end.
     agent_compacting: std::sync::atomic::AtomicBool,
+    /// Activité de l'agent HORS prompt résolu (agent_activity de
+    /// l'adaptateur, #585) : sidechain Task / tour autonome. Persisté
+    /// — pas une simple transition — car le signal peut arriver
+    /// pendant que la session est encore « working » (la réponse
+    /// session/prompt et la notification courent sur le même fil) :
+    /// sans drapeau, la transition idle du prompt_rpc recouvrirait
+    /// un « working » que le no-op n'a pas posé et l'épisode
+    /// resterait invisible (review #652).
+    agent_bg_active: std::sync::atomic::AtomicBool,
     /// Garde-fou anti-boucle de l'auto-compact (#412) — voir compact.rs.
     compact_guard: Mutex<CompactGuard>,
     /// Dernier tour en échec : livraison suspendue — le runner a breaké
@@ -824,6 +833,7 @@ impl Session {
             peer_steer_flight: Mutex::new(Vec::new()),
             compacting: Mutex::new(None),
             agent_compacting: std::sync::atomic::AtomicBool::new(false),
+            agent_bg_active: std::sync::atomic::AtomicBool::new(false),
             compact_guard: Mutex::new(CompactGuard::default()),
             error_hold: Mutex::new(None),
             caps,
@@ -1479,7 +1489,16 @@ impl Session {
         let held = self.take_error_hold();
         self.clear_last_error();
         if self.meta_snapshot().state == "error" && self.is_alive() {
-            self.set_state("idle");
+            // Activité background signalée (#585) : l'agent produit
+            // encore hors prompt — « working », pas « idle ».
+            if self
+                .agent_bg_active
+                .load(std::sync::atomic::Ordering::SeqCst)
+            {
+                self.set_state("working");
+            } else {
+                self.set_state("idle");
+            }
         }
         held
     }

@@ -4693,7 +4693,7 @@ fn fake_agent_bg_activity(dir: &Path) -> PathBuf {
     let script = dir.join("fake-agent-bgact.py");
     std::fs::write(
         &script,
-        r#"import sys, json, time
+        r#"import sys, json, time, os
 
 def ok(mid, result):
     print(json.dumps({"jsonrpc": "2.0", "id": mid, "result": result}), flush=True)
@@ -4718,15 +4718,23 @@ for line in sys.stdin:
         ok(mid, {"sessionId": "n-bg"})
     elif method == "session/prompt":
         sid = params.get("sessionId")
-        ok(mid, {"stopReason": "end_turn"})
-        # Activité hors prompt : le tour est soldé (idle côté
-        # démon) mais l'agent produit encore — l'adaptateur signale
-        # agent_activity pour que la session rebascule « working ».
-        time.sleep(0.05)
+        # La course exacte de la review #652 : la notification
+        # agent_activity part AVANT la réponse du prompt — le
+        # lecteur traite l'update (état encore « working » →
+        # no-op de transition) puis la réponse solde le prompt ;
+        # la transition idle de prompt_rpc doit respecter le
+        # drapeau persisté, sinon l'épisode resterait invisible.
         update(sid, {"sessionUpdate": "agent_message_chunk",
                      "content": {"type": "text", "text": "bg"}})
         update(sid, {"sessionUpdate": "agent_activity", "active": True})
-        time.sleep(0.15)
+        ok(mid, {"stopReason": "end_turn"})
+        # La clôture attend un fichier-témoin : le test vérifie
+        # l'état PENDANT la fenêtre background (prompt soldé, agent
+        # encore occupé) avant de la libérer — déterministe, pas de
+        # sleep censé suffire (review #652).
+        flag = os.environ.get("BG_FLAG") or "/nonexistent-bg-flag"
+        while not os.path.exists(flag):
+            time.sleep(0.02)
         update(sid, {"sessionUpdate": "agent_activity", "active": False})
 "#,
     )
@@ -4740,6 +4748,14 @@ for line in sys.stdin:
 /// doit la faire rebasculer « working » jusqu'à la clôture du
 /// signal — sinon la gemme sidebar ment (bug observé : tour actif
 /// affiché idle ~25 min).
+///
+/// Couvre la course de la review #652 : `agent_activity:true` arrive
+/// AVANT la réponse du prompt (même fil, état encore « working » →
+/// no-op de transition) — sans drapeau `agent_bg_active` persisté,
+/// la transition idle de prompt_rpc recouvrait le signal et
+/// l'épisode restait invisible. Le fake bloque la clôture sur un
+/// fichier-témoin : le test assert l'état PENDANT la fenêtre
+/// background, déterministe.
 #[tokio::test]
 async fn agent_activity_out_of_prompt_restores_working() {
     let Some(py) = python() else {
@@ -4747,16 +4763,15 @@ async fn agent_activity_out_of_prompt_restores_working() {
         return;
     };
     let (s, dir) = tmp_session("bgact", "n-bg");
-    // Séquence des transitions d'état, dans l'ordre — les events
-    // StatusChanged sont émis à chaque set_state (aucun polling,
-    // aucune fenêtre manquée).
-    let mut rx = s.events_tx.subscribe();
+    let flag = dir.join("bg-go");
     let agent = fake_agent_bg_activity(&dir);
     let cmd = vec![py, agent.display().to_string()];
+    let envs =
+        std::collections::HashMap::from([("BG_FLAG".to_string(), flag.display().to_string())]);
     let ok = s
         .spawn_agent(
             &cmd,
-            &Default::default(),
+            &envs,
             None,
             true,
             json!([]),
@@ -4767,33 +4782,52 @@ async fn agent_activity_out_of_prompt_restores_working() {
         .unwrap();
     assert!(ok && s.is_alive());
 
+    // Séquence des transitions d'état, dans l'ordre — les events
+    // StatusChanged sont émis à chaque set_state (aucun polling,
+    // aucune fenêtre manquée). Abonnement APRÈS le spawn : son
+    // « idle » initial ne fait pas partie de l'épisode testé.
+    let mut rx = s.events_tx.subscribe();
     s.send_prompt("hi", false, false).await.unwrap();
 
-    // Attend la fin de l'épisode : le fake émet agent_activity
-    // false ~200 ms après le prompt — les 4 dernières transitions
-    // doivent être working(prompt) → idle(prompt soldé) →
-    // working(activité background) → idle(clôture du signal).
+    // Attend la résolution du prompt (active_prompts retombé à 0)
+    // puis laisse prompt_rpc finir sa transition — le fake n'a PAS
+    // encore émis agent_activity:false (flag absent), la fenêtre
+    // background est grande ouverte.
     let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(15);
+    while s.active_prompts.load(Ordering::SeqCst) > 0 {
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "prompt never resolved"
+        );
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+    }
+    tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+
+    // ÉTAT CLÉ : prompt soldé, agent_activity:false pas encore émis
+    // — la session DOIT être « working » (sidechain en vol), pas
+    // « idle ». Sans le drapeau persisté elle serait déjà « idle ».
+    let mid = s.meta_snapshot().state;
+    assert_eq!(mid, "working", "état pendant la fenêtre background: {mid}");
+
+    // Libère la clôture : agent_activity:false → retour « idle ».
+    std::fs::write(&flag, b"go").unwrap();
     let mut states: Vec<String> = Vec::new();
-    let want = ["working", "idle", "working", "idle"];
     while tokio::time::Instant::now() < deadline {
-        let n = states.len();
-        if n >= 4 && states[n - 4..].iter().map(String::as_str).eq(want) {
-            break;
-        }
-        match tokio::time::timeout(std::time::Duration::from_millis(500), rx.recv()).await {
-            Ok(Ok(ev)) => {
-                if let EventKind::StatusChanged { state } = ev.kind {
-                    states.push(state);
+        if let Ok(Ok(ev)) =
+            tokio::time::timeout(std::time::Duration::from_millis(500), rx.recv()).await
+        {
+            if let EventKind::StatusChanged { state } = ev.kind {
+                states.push(state);
+                if states.last().map(String::as_str) == Some("idle") && states.len() >= 2 {
+                    break;
                 }
             }
-            _ => {}
         }
     }
-    let n = states.len();
-    assert!(
-        n >= 4 && states[n - 4..].iter().map(String::as_str).eq(want),
-        "séquence d'états incomplète: {states:?}"
+    assert_eq!(
+        states.iter().map(String::as_str).collect::<Vec<_>>(),
+        vec!["working", "idle"],
+        "séquence d'états: {states:?}"
     );
     s.kill().await;
     let _ = std::fs::remove_dir_all(&dir);

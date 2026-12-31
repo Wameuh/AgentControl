@@ -253,7 +253,9 @@ impl Session {
             // est réellement en cours.
             let next = if !self.pending_agent.lock().unwrap().is_empty() {
                 "waiting_input"
-            } else if self.active_prompts.load(Ordering::SeqCst) > 0 {
+            } else if self.active_prompts.load(Ordering::SeqCst) > 0
+                || self.agent_bg_active.load(Ordering::SeqCst)
+            {
                 "working"
             } else {
                 "idle"
@@ -476,7 +478,15 @@ impl Session {
             self.enqueue_prompt("continue your task", true, PromptSrc::Auto);
         }
         if self.is_alive() {
-            self.set_state("idle");
+            // Activité background signalée (#585) : le compact est
+            // soldé mais le sidechain / le tour autonome travaille
+            // encore — même garde que la transition idle de
+            // prompt_rpc.
+            if self.agent_bg_active.load(Ordering::SeqCst) {
+                self.set_state("working");
+            } else {
+                self.set_state("idle");
+            }
             self.spawn_drain();
         }
     }

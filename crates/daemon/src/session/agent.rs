@@ -162,6 +162,10 @@ impl Session {
         // Nouveau process : aucune compaction native ne peut être « en
         // vol » d'un ancien cycle — le flag repart à zéro comme busy.
         self.agent_compacting.store(false, Ordering::SeqCst);
+        // Idem pour l'activité background (#585) : elle appartient au
+        // process tué — un drapeau survivant bloquerait le prochain
+        // « idle » sans agent pour le solder.
+        self.agent_bg_active.store(false, Ordering::SeqCst);
         // Nouveau process : aucun tool call ne peut être « en vol »
         // d'un ancien cycle — le watchdog ne doit pas lire une
         // attente fantôme.
@@ -2276,6 +2280,15 @@ impl Session {
     /// session est « idle » : sans ce signal la gemme reste au repos
     /// pendant que l'agent travaille.
     ///
+    /// L'activité est MÉMORISÉE (`agent_bg_active`) : le signal peut
+    /// arriver pendant que la session est encore « working » — la
+    /// réponse session/prompt et les notifications courent sur le
+    /// même fil, et la transition idle de prompt_rpc peut tomber
+    /// APRÈS le signal. Sans drapeau persistant, ce no-op de
+    /// transition laissait l'épisode invisible à jamais (review
+    /// #652). Les transitions « idle » des chemins de résolution
+    /// (prompt, compact, clear_error) consultent donc le drapeau.
+    ///
     /// `active` ne fait que re-armer « working » depuis « idle » —
     /// un prompt en vol, une permission, une compaction ou un état
     /// terminal priment et ne sont jamais rétrogradés. La clôture
@@ -2284,9 +2297,15 @@ impl Session {
     /// avoir été poussé entre-temps.
     pub(super) fn note_agent_activity(&self, active: bool) {
         if active {
+            self.agent_bg_active.store(true, Ordering::SeqCst);
             if self.meta.lock().unwrap().state == "idle" {
                 self.set_state("working");
             }
+            return;
+        }
+        if !self.agent_bg_active.swap(false, Ordering::SeqCst) {
+            // Clôture sans épisode ouvert (doublon, rejeu) : rien à
+            // solder — ne pas toucher l'état.
             return;
         }
         let busy = self.active_prompts.load(Ordering::SeqCst) > 0

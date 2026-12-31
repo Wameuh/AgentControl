@@ -1808,7 +1808,16 @@ impl Session {
                     // (agent_dead, #518) : la notice a posé « error »
                     // — un « idle » laisserait la session affichée
                     // saine alors que plus rien ne peut être livré.
-                    self.set_state("idle");
+                    // Sauf activité background signalée (#585) : le
+                    // prompt est soldé mais le sidechain / le tour
+                    // autonome travaille encore — agent_bg_active
+                    // garde « working » jusqu'au agent_activity
+                    // false de l'adaptateur (le signal peut même être
+                    // arrivé pendant ce prompt : même fil, review
+                    // #652).
+                    if !self.agent_bg_active.load(Ordering::SeqCst) {
+                        self.set_state("idle");
+                    }
                 }
                 // Dernier prompt en vol terminé — point sûr pour un
                 // rename différé (le drain pouvait être fini depuis
