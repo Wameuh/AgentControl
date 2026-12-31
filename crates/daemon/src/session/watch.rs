@@ -134,6 +134,16 @@ impl Session {
         if state != "working" && state != "compacting" {
             return false;
         }
+        // Un épisode « working » SANS prompt en vol est possible :
+        // activité background signalée par l'adaptateur
+        // (agent_activity, #585 — sidechain Task / tour autonome).
+        // Il est traité comme un tour ouvert, volontairement : un
+        // sidechain silencieusement wedged mérite le même nudge
+        // « continue your task » qu'un tour principal — le prompt
+        // n'est de toute façon livré qu'en file, et un long tool
+        // sidechain reste couvert par tool_inflight comme un tool
+        // principal. Pas de politique dédiée pour l'instant
+        // (review #652).
         // Seuil d'entrée = le plus petit des deux watchdogs : une
         // escalate_secs < silence_secs reste effective.
         let watch_secs = if cfg.escalate_secs > 0 {
@@ -807,6 +817,7 @@ mod tests {
             Some("execute".into()),
             None,
             None,
+            false,
         );
         assert_eq!(s.tool_inflight.lock().unwrap().len(), 1);
         s.apply_tool_update(
@@ -818,6 +829,7 @@ mod tests {
             None,
             None,
             None,
+            false,
         );
         assert!(s.tool_inflight.lock().unwrap().is_empty());
         let _ = std::fs::remove_dir_all(&dir);

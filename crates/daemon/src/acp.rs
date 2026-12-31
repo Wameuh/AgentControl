@@ -159,6 +159,10 @@ pub enum Mapped {
         /// rawInput formaté (commande, paramètres) — journalisé sur
         /// l'event tool_call pour l'affichage du bloc déplié.
         input: Option<String>,
+        /// Outil d'un sidechain (sous-agent Task, #585) : il peut
+        /// survivre à la résolution du prompt principal — la purge
+        /// tool_inflight de fin de tour le conserve (review #652).
+        sidechain: bool,
     },
     /// compaction_update à état terminal : `text` est journalisé en
     /// System (comme avant) et la session solde sa retenue compact —
@@ -175,6 +179,12 @@ pub enum Mapped {
     /// pose l'état « compacting » sans rien journaliser (le
     /// status_changed suffit, comme pour le hold daemon).
     CompactionProgress,
+    /// agent_activity : l'agent produit des frames HORS prompt
+    /// résolu — sidechain de sous-agent ou tour autonome
+    /// (task-notification) alors que le session/prompt précédent est
+    /// déjà soldé (#585). `true` = du travail est en vol (la session
+    /// doit afficher « working »), `false` = l'épisode est clos.
+    AgentActivity(bool),
     /// Rien à journaliser
     Ignore,
     /// Instantané rate limit provider (rate_limit_update) — traité par
@@ -231,6 +241,10 @@ pub fn map_update(update: &Value) -> Mapped {
                     .unwrap_or_default()
             });
             let input = update.get("rawInput").and_then(fmt_input);
+            let sidechain = update
+                .get("sidechain")
+                .and_then(Value::as_bool)
+                .unwrap_or(false);
             Mapped::ToolUpdate {
                 call_id,
                 status,
@@ -240,6 +254,7 @@ pub fn map_update(update: &Value) -> Mapped {
                 kind: Some(kind),
                 locations,
                 input,
+                sidechain,
             }
         }
         "tool_call_update" => {
@@ -262,6 +277,7 @@ pub fn map_update(update: &Value) -> Mapped {
                 kind: update.get("kind").and_then(Value::as_str).map(String::from),
                 locations: None,
                 input: update.get("rawInput").and_then(fmt_input),
+                sidechain: false,
             }
         }
         "plan" => {
@@ -408,6 +424,12 @@ pub fn map_update(update: &Value) -> Mapped {
             }
         }
         "session_info_update" => Mapped::Ignore,
+        "agent_activity" => Mapped::AgentActivity(
+            update
+                .get("active")
+                .and_then(Value::as_bool)
+                .unwrap_or(true),
+        ),
         "rate_limit_update" => Mapped::RateLimit(parse_rate_limit(update)),
         _ => Mapped::Ignore,
     }

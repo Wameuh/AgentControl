@@ -3037,6 +3037,645 @@ async fn concurrent_prompts_keep_fifo_with_fallback() {
     assert_eq!(fallback_notices(&c).len(), 1, "{:?}", fallback_notices(&c));
 }
 
+/// Collecte les updates `agent_activity` (valeur de `active`) jusqu'à
+/// en avoir `n` — elles arrivent APRÈS la résolution du prompt
+/// (activité hors prompt), d'où l'attente dédiée.
+async fn wait_activities(c: &mut Client, n: usize) -> Vec<bool> {
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(30);
+    loop {
+        let found: Vec<bool> = c
+            .notes
+            .lock()
+            .unwrap()
+            .iter()
+            .filter_map(|note| update_of(note, "agent_activity"))
+            .filter_map(|u| u["active"].as_bool())
+            .collect();
+        if found.len() >= n {
+            return found;
+        }
+        let _ = c.recv(deadline).await;
+    }
+}
+
+fn bg_asst(text: &str) -> Value {
+    json!({"type":"assistant","parent_tool_use_id":"toolu_task",
+           "message":{"role":"assistant","content":[{"type":"text","text":text}]}})
+}
+
+#[tokio::test]
+async fn background_frames_after_result_emit_agent_activity() {
+    // #585 — reproduit s-b8776125 : le `result` solde le
+    // session/prompt (waiter résolu → idle côté démon) puis claude
+    // continue à produire des frames SANS prompt en vol — sidechain
+    // d'un sous-agent Task, tool_result, puis un tour autonome
+    // (task-notification). L'adaptateur doit émettre
+    // `agent_activity` active:true puis active:false pour que le
+    // démon affiche « working » pendant ce travail.
+    let turn = json!([
+        asst_end("main done"),
+        ok_result(),
+        // Sidechain du sous-agent : toujours actif après le result.
+        bg_asst("sub thinking"),
+        {"type":"user","message":{"role":"user","content":[
+            {"type":"tool_result","tool_use_id":"toolu_sub",
+             "content":[{"type":"text","text":"ok"}]}
+        ]}},
+        // Fin du tour autonome — aucun waiter en file.
+        ok_result(),
+    ]);
+    let mut scen = init_scenario(json!([turn]));
+    scen["default_turn"] = json!([]);
+    let (mut c, _d) = start(scen).await;
+    let r = handshake(&mut c).await;
+    let sid = r["sessionId"].as_str().unwrap().to_string();
+
+    let v = send_prompt(&mut c, &sid, "hi").await;
+    assert_eq!(v["result"]["stopReason"], "end_turn");
+
+    let acts = wait_activities(&mut c, 2).await;
+    assert_eq!(acts, vec![true, false], "agent_activity: {acts:?}");
+    // Dédup : un seul épisode signalé — pas de 3e update en plus.
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    let all: Vec<bool> = c
+        .notes
+        .lock()
+        .unwrap()
+        .iter()
+        .filter_map(|note| update_of(note, "agent_activity"))
+        .filter_map(|u| u["active"].as_bool())
+        .collect();
+    assert_eq!(all, vec![true, false], "agent_activity en double: {all:?}");
+    assert!(fallback_notices(&c).is_empty());
+}
+
+#[tokio::test]
+async fn sidechain_tool_in_flight_at_result_arms_agent_activity() {
+    // #652 review r2 : le tool_use de la sidechain est émis PENDANT
+    // le tour principal — ses frames ont été ignorées par
+    // note_bg_activity (waiter encore présent) et le long outil ne
+    // produit RIEN avant son tool_result. Sans suivi dédié, la
+    // session restait « idle » pendant toute l'exécution — le cœur
+    // du bug #585. La résolution du dernier waiter doit armer
+    // agent_activity immédiatement.
+    let turn = json!([
+        // Sidechain : lance un long outil avant la fin du tour.
+        {"type":"assistant","parent_tool_use_id":"toolu_task",
+         "message":{"role":"assistant","content":[
+            {"type":"tool_use","id":"toolu_sub","name":"Bash",
+             "input":{"command":"sleep 60"}}
+         ]}},
+        asst_end("main done"),
+        ok_result(),
+        // Silence pendant l'outil — aucune frame n'arrive.
+        {"_sleep":0.3},
+        // tool_result de la sidechain.
+        {"type":"user","parent_tool_use_id":"toolu_task",
+         "message":{"role":"user","content":[
+            {"type":"tool_result","tool_use_id":"toolu_sub",
+             "content":[{"type":"text","text":"done"}]}
+         ]}},
+        bg_asst("sub continues"),
+        // Fin du tour autonome.
+        ok_result(),
+    ]);
+    let mut scen = init_scenario(json!([turn]));
+    scen["default_turn"] = json!([]);
+    let (mut c, _d) = start(scen).await;
+    let r = handshake(&mut c).await;
+    let sid = r["sessionId"].as_str().unwrap().to_string();
+
+    let v = send_prompt(&mut c, &sid, "hi").await;
+    assert_eq!(v["result"]["stopReason"], "end_turn");
+
+    // active:true armé À la résolution (outil sidechain en vol),
+    // active:false à la fin du tour autonome.
+    let acts = wait_activities(&mut c, 2).await;
+    assert_eq!(acts, vec![true, false], "agent_activity: {acts:?}");
+}
+
+#[tokio::test]
+async fn fallback_resolution_arms_agent_activity_for_sidechain_tool() {
+    // #652 review r3 : le result du tour principal est PERDU — le
+    // prompt est soldé par le fallback end_turn. Un tool_use de
+    // sidechain émis pendant le tour tourne encore : sans armement
+    // sur le chemin fallback, la session restait « idle » pendant
+    // tout le silence de l'outil.
+    let turn = json!([
+        {"type":"assistant","parent_tool_use_id":"toolu_task",
+         "message":{"role":"assistant","content":[
+            {"type":"tool_use","id":"toolu_sub","name":"Bash",
+             "input":{"command":"sleep 60"}}
+         ]}},
+        asst_end("main done"),
+        // PAS de result — le fallback (~200 ms, fast_env) soldera.
+        // Silence pendant l'outil : aucune frame n'arrive.
+        {"_sleep":0.6},
+        {"type":"user","parent_tool_use_id":"toolu_task",
+         "message":{"role":"user","content":[
+            {"type":"tool_result","tool_use_id":"toolu_sub",
+             "content":[{"type":"text","text":"done"}]}
+         ]}},
+        bg_asst("sub continues"),
+        ok_result(),
+    ]);
+    let mut scen = init_scenario(json!([turn]));
+    scen["default_turn"] = json!([]);
+    scen["_env"] = fast_env();
+    let (mut c, _d) = start(scen).await;
+    let r = handshake(&mut c).await;
+    let sid = r["sessionId"].as_str().unwrap().to_string();
+
+    let v = send_prompt(&mut c, &sid, "hi").await;
+    assert_eq!(v["result"]["stopReason"], "end_turn");
+    assert_eq!(fallback_notices(&c).len(), 1);
+
+    // active:true armé À la résolution fallback (outil sidechain en
+    // vol), active:false à la clôture du tour absorbé.
+    let acts = wait_activities(&mut c, 2).await;
+    assert_eq!(acts, vec![true, false], "agent_activity: {acts:?}");
+}
+
+#[tokio::test]
+async fn absorbed_late_result_closes_bg_activity() {
+    // #652 review r3 : fallback solde le tour, la continuation
+    // (stop hook decision=block, reprise) émet des frames hors
+    // prompt → agent_activity:true. Le result final du tour arrive
+    // ensuite et est ABSORBÉ par le crédit de late-result — sans
+    // clôture, bg_active restait vrai à jamais et la session ne
+    // repassait plus « idle ».
+    let turn = json!([
+        asst_end("done"),
+        // Pas de result → fallback à ~200 ms.
+        {"_sleep":0.5},
+        // Continuation hors prompt : arme agent_activity.
+        {"type":"assistant","message":{"role":"assistant","content":[
+            {"type":"text","text":"retrying after hook"}
+        ]}},
+        // Result tardif du tour soldé → absorbé par le crédit.
+        ok_result(),
+        // Aucune frame ensuite : le signal DOIT être soldé ici.
+        {"_sleep":0.3},
+    ]);
+    let mut scen = init_scenario(json!([turn]));
+    scen["default_turn"] = json!([]);
+    scen["_env"] = fast_env();
+    let (mut c, _d) = start(scen).await;
+    let r = handshake(&mut c).await;
+    let sid = r["sessionId"].as_str().unwrap().to_string();
+
+    let v = send_prompt(&mut c, &sid, "hi").await;
+    assert_eq!(v["result"]["stopReason"], "end_turn");
+
+    // La continuation arme true, le result absorbé solde false —
+    // et rien d'autre : pas de working fantôme résiduel.
+    let acts = wait_activities(&mut c, 2).await;
+    assert_eq!(acts, vec![true, false], "agent_activity: {acts:?}");
+}
+
+#[tokio::test]
+async fn autonomous_result_keeps_bg_while_sidechain_tool_in_flight() {
+    // #652 review r4 : le result d'un tour AUTONOME arrive pendant
+    // qu'un tool_use sidechain d'une AUTRE chaîne tourne encore —
+    // aucune frame avant son tool_result. Clore le signal ici
+    // recréerait la fenêtre « idle » du bug #585 : la sidebar
+    // retomberait au repos pendant l'outil long.
+    let gate_dir = tempfile::tempdir().unwrap();
+    let gate = gate_dir.path().join("go");
+    let turn = json!([
+        // Sidechain A : long outil lancé pendant le tour principal.
+        {"type":"assistant","parent_tool_use_id":"toolu_taskA",
+         "message":{"role":"assistant","content":[
+            {"type":"tool_use","id":"toolu_subA","name":"Bash",
+             "input":{"command":"sleep 60"}}
+         ]}},
+        asst_end("main done"),
+        ok_result(),
+        // Sidechain B : tour autonome mené à son result PENDANT que
+        // l'outil de A tourne encore.
+        {"type":"assistant","parent_tool_use_id":"toolu_taskB",
+         "message":{"role":"assistant","content":[
+            {"type":"text","text":"B thinks"}
+         ]}},
+        ok_result(),
+        // Marqueur stream_event : sa trace côté client (chunk texte)
+        // prouve que le result autonome a bien été traité — la
+        // fenêtre de bug est alors ouverte, le fake attend le
+        // fichier-témoin.
+        {"type":"stream_event","event":{"type":"content_block_delta",
+         "delta":{"type":"text_delta","text":"autonomous-marker"}}},
+        {"_wait_file": gate.display().to_string(), "_wait_timeout": 15},
+        //tool_result de A, puis fin de B → clôture du signal.
+        {"type":"user","parent_tool_use_id":"toolu_taskA",
+         "message":{"role":"user","content":[
+            {"type":"tool_result","tool_use_id":"toolu_subA",
+             "content":[{"type":"text","text":"done"}]}
+         ]}},
+        {"type":"assistant","parent_tool_use_id":"toolu_taskB",
+         "message":{"role":"assistant","content":[
+            {"type":"text","text":"B done"}
+         ]}},
+        ok_result(),
+    ]);
+    let mut scen = init_scenario(json!([turn]));
+    scen["default_turn"] = json!([]);
+    let (mut c, _d) = start(scen).await;
+    let r = handshake(&mut c).await;
+    let sid = r["sessionId"].as_str().unwrap().to_string();
+
+    let v = send_prompt(&mut c, &sid, "hi").await;
+    assert_eq!(v["result"]["stopReason"], "end_turn");
+
+    // Attendre que le marqueur soit traité → le result autonome a
+    // été vu ; à cet instant SEUL active:true doit exister.
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(30);
+    loop {
+        let seen_marker = c
+            .notes
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|n| n.to_string().contains("autonomous-marker"));
+        if seen_marker {
+            break;
+        }
+        let _ = c.recv(deadline).await;
+        assert!(tokio::time::Instant::now() < deadline, "marqueur jamais vu");
+    }
+    let acts: Vec<bool> = c
+        .notes
+        .lock()
+        .unwrap()
+        .iter()
+        .filter_map(|n| update_of(n, "agent_activity"))
+        .filter_map(|u| u["active"].as_bool())
+        .collect();
+    assert_eq!(
+        acts,
+        vec![true],
+        "result autonome a clôturé à tort: {acts:?}"
+    );
+
+    // Libère la fin : tool_result + clôture → active:false.
+    std::fs::write(&gate, b"go").unwrap();
+    let acts = wait_activities(&mut c, 2).await;
+    assert_eq!(acts, vec![true, false], "agent_activity: {acts:?}");
+}
+
+#[tokio::test]
+async fn waiter_resolution_closes_bg_episode_absorbed_by_next_turn() {
+    // #652 review r5 : P1 soldé + sidechain en vol → active:true.
+    // P2 envoyé ; la completion de la task est ABSORBÉE par le tour
+    // de P2 (message fusionné pendant un tour) — son result résout
+    // le waiter de P2 et aucune frame ne suit. L'épisode background
+    // doit être CLÔTURÉ (active:false) : sans ça le drapeau démon
+    // restait vrai à jamais → session « working » infinie, la
+    // régression inverse de #585.
+    let turn1 = json!([
+        // Sidechain lance un outil pendant P1 — armé à la résolution.
+        {"type":"assistant","parent_tool_use_id":"toolu_task",
+         "message":{"role":"assistant","content":[
+            {"type":"tool_use","id":"toolu_sub","name":"Bash",
+             "input":{"command":"sleep 60"}}
+         ]}},
+        asst_end("p1 done"),
+        ok_result(),
+    ]);
+    let turn2 = json!([
+        // Pendant P2 : la task termine — tool_result puis frames,
+        // absorbées par le tour de P2 (waiter présent → pas de
+        // nouvel agent_activity).
+        {"type":"user","parent_tool_use_id":"toolu_task",
+         "message":{"role":"user","content":[
+            {"type":"tool_result","tool_use_id":"toolu_sub",
+             "content":[{"type":"text","text":"done"}]}
+         ]}},
+        bg_asst("task finished"),
+        asst_end("p2 done"),
+        ok_result(),
+        // Aucune frame ensuite : le signal DOIT être soldé là.
+        {"_sleep":0.3},
+    ]);
+    let mut scen = init_scenario(json!([turn1, turn2]));
+    scen["default_turn"] = json!([]);
+    let (mut c, _d) = start(scen).await;
+    let r = handshake(&mut c).await;
+    let sid = r["sessionId"].as_str().unwrap().to_string();
+
+    let v = send_prompt(&mut c, &sid, "one").await;
+    assert_eq!(v["result"]["stopReason"], "end_turn");
+    // Armé à la résolution de P1 (outil sidechain en vol).
+    assert_eq!(wait_activities(&mut c, 1).await, vec![true]);
+
+    let v = send_prompt(&mut c, &sid, "two").await;
+    assert_eq!(v["result"]["stopReason"], "end_turn");
+
+    // La completion absorbée par P2 clôt l'épisode → active:false.
+    let acts = wait_activities(&mut c, 2).await;
+    assert_eq!(acts, vec![true, false], "agent_activity: {acts:?}");
+}
+
+#[tokio::test]
+async fn waiter_resolution_keeps_bg_while_sidechain_tool_flies() {
+    // #652 review r5 (cas complémentaire) : P2 se termine pendant
+    // qu'un AUTRE outil sidechain reste en vol — la résolution du
+    // waiter ne doit RIEN émettre (l'épisode continue) ; la clôture
+    // vient du résultat autonome une fois l'outil rendu.
+    let gate_dir = tempfile::tempdir().unwrap();
+    let gate = gate_dir.path().join("go");
+    let turn1 = json!([
+        {"type":"assistant","parent_tool_use_id":"toolu_task",
+         "message":{"role":"assistant","content":[
+            {"type":"tool_use","id":"toolu_sub","name":"Bash",
+             "input":{"command":"sleep 60"}}
+         ]}},
+        asst_end("p1 done"),
+        ok_result(),
+    ]);
+    let turn2 = json!([
+        bg_asst("still working"),
+        asst_end("p2 done"),
+        ok_result(),
+        // Fenêtre d'observation : le fake attend le témoin — à cet
+        // instant le résultat de P2 a été traité et AUCUN
+        // active:false ne doit exister (outil sidechain en vol).
+        {"_wait_file": gate.display().to_string(), "_wait_timeout": 15},
+        // L'outil rend son résultat puis la chaîne termine.
+        {"type":"user","parent_tool_use_id":"toolu_task",
+         "message":{"role":"user","content":[
+            {"type":"tool_result","tool_use_id":"toolu_sub",
+             "content":[{"type":"text","text":"done"}]}
+         ]}},
+        bg_asst("task done"),
+        ok_result(),
+    ]);
+    let mut scen = init_scenario(json!([turn1, turn2]));
+    scen["default_turn"] = json!([]);
+    let (mut c, _d) = start(scen).await;
+    let r = handshake(&mut c).await;
+    let sid = r["sessionId"].as_str().unwrap().to_string();
+
+    let v = send_prompt(&mut c, &sid, "one").await;
+    assert_eq!(v["result"]["stopReason"], "end_turn");
+    assert_eq!(wait_activities(&mut c, 1).await, vec![true]);
+
+    let v = send_prompt(&mut c, &sid, "two").await;
+    assert_eq!(v["result"]["stopReason"], "end_turn");
+
+    // P2 résolu, outil sidechain encore en vol : SEUL active:true
+    // doit avoir été émis — pas de clôture prématurée.
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    let acts: Vec<bool> = c
+        .notes
+        .lock()
+        .unwrap()
+        .iter()
+        .filter_map(|n| update_of(n, "agent_activity"))
+        .filter_map(|u| u["active"].as_bool())
+        .collect();
+    assert_eq!(acts, vec![true], "clôture prématurée: {acts:?}");
+
+    // Libère : tool_result + fin de chaîne → active:false.
+    std::fs::write(&gate, b"go").unwrap();
+    let acts = wait_activities(&mut c, 2).await;
+    assert_eq!(acts, vec![true, false], "agent_activity: {acts:?}");
+}
+
+#[tokio::test]
+async fn replay_frames_after_result_do_not_emit_agent_activity() {
+    // #652 review : une frame isReplay après le result n'est PAS du
+    // travail live — elle ne doit pas armer agent_activity (sinon
+    // la session resterait « working » sans fin de tour pour la
+    // solder).
+    let turn = json!([
+        asst_end("main done"),
+        ok_result(),
+        {"type":"assistant","isReplay":true,
+         "message":{"role":"assistant","content":[{"type":"text","text":"old"}]}},
+        {"type":"user","isReplay":true,
+         "message":{"role":"user","content":[{"type":"text","text":"old"}]}},
+    ]);
+    let mut scen = init_scenario(json!([turn]));
+    scen["default_turn"] = json!([]);
+    let (mut c, _d) = start(scen).await;
+    let r = handshake(&mut c).await;
+    let sid = r["sessionId"].as_str().unwrap().to_string();
+
+    let v = send_prompt(&mut c, &sid, "hi").await;
+    assert_eq!(v["result"]["stopReason"], "end_turn");
+    // Laisse le temps aux frames replay d'être traitées.
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    let acts: Vec<bool> = c
+        .notes
+        .lock()
+        .unwrap()
+        .iter()
+        .filter_map(|note| update_of(note, "agent_activity"))
+        .filter_map(|u| u["active"].as_bool())
+        .collect();
+    assert!(acts.is_empty(), "agent_activity sur isReplay: {acts:?}");
+}
+
+#[tokio::test]
+async fn autonomous_result_with_stale_late_credit_closes_bg_activity() {
+    // #585 — un crédit de late-result FRAIS (tour 1 soldé par
+    // fallback, son result jamais arrivé) ne doit PAS faire absorber
+    // le result d'un tour autonome : ses uuid ne matchent pas le
+    // crédit → agent_activity se solde quand même (active:false).
+    // Sinon la session resterait « working » à jamais.
+    let turn1 = json!([asst_end("one"), {"_sleep":0.6}]); // pas de result → fallback + crédit
+    let turn2 = json!([
+        asst_end("two"),
+        ok_result(),
+        bg_asst("sub work"),
+        // Result du tour autonome, stampé d'un uuid ÉTRANGER au
+        // crédit de late-result (la task-notification a son propre
+        // uuid — chemin user_message_uuids, CLI ≥ 2.1.259).
+        {"type":"result","subtype":"success","is_error":false,
+         "stop_reason":"end_turn","user_message_uuids":["uuid-bg"],
+         "usage":{"input_tokens":1,"output_tokens":1},"total_cost_usd":0.0},
+    ]);
+    let mut scen = init_scenario(json!([turn1, turn2]));
+    scen["default_turn"] = json!([]);
+    scen["_env"] = fast_env();
+    let (mut c, _d) = start(scen).await;
+    let r = handshake(&mut c).await;
+    let sid = r["sessionId"].as_str().unwrap().to_string();
+
+    // P1 résolu par le fallback (end_turn sans result dans la grâce).
+    let v1 = send_prompt(&mut c, &sid, "one").await;
+    assert_eq!(v1["result"]["stopReason"], "end_turn");
+
+    // P2 : tour normal puis activité background + result autonome.
+    let v2 = send_prompt(&mut c, &sid, "two").await;
+    assert_eq!(v2["result"]["stopReason"], "end_turn");
+
+    let acts = wait_activities(&mut c, 2).await;
+    assert_eq!(acts, vec![true, false], "agent_activity: {acts:?}");
+    assert_eq!(fallback_notices(&c).len(), 1, "{:?}", fallback_notices(&c));
+}
+
+#[tokio::test]
+async fn autonomous_turn_fallback_settles_bg_activity() {
+    // #652 review r10 : un tour AUTONOME (task-notification) qui
+    // finit par end_turn SANS result — le même trou upstream que
+    // pour les prompts — armait une pending_end sans waiter que
+    // drain_overdue_ends retirait sans rien faire : bg_active
+    // restait coincé à vrai, session « working » à jamais. La fin
+    // effective de ce tour doit solder l'épisode background.
+    let turn = json!([
+        asst_end("main done"),
+        ok_result(),
+        // Tour autonome : frames main-chain hors prompt (le signal
+        // agent_activity s'arme), puis end_turn — JAMAIS de result.
+        {"type":"assistant","message":{"role":"assistant","content":[
+            {"type":"text","text":"auto working"}]}},
+        asst_end("auto done"),
+        // > grâce (200 ms) : le drain orphelin doit solder.
+        {"_sleep":0.6},
+    ]);
+    let mut scen = init_scenario(json!([turn]));
+    scen["default_turn"] = json!([]);
+    scen["_env"] = fast_env();
+    let (mut c, _d) = start(scen).await;
+    let r = handshake(&mut c).await;
+    let sid = r["sessionId"].as_str().unwrap().to_string();
+
+    let v = send_prompt(&mut c, &sid, "hi").await;
+    assert_eq!(v["result"]["stopReason"], "end_turn");
+
+    let acts = wait_activities(&mut c, 2).await;
+    assert_eq!(acts, vec![true, false], "agent_activity: {acts:?}");
+    // La fin orpheline ne produit PAS de notice fallback (rien à
+    // résoudre) — seul le signal background est soldé.
+    assert!(
+        fallback_notices(&c).is_empty(),
+        "{:?}",
+        fallback_notices(&c)
+    );
+}
+
+#[tokio::test]
+async fn orphan_fallback_does_not_steal_late_arriving_prompt() {
+    // #652 review r11 : la PendingEnd d'un tour AUTONOME armée sans
+    // waiter expirait en dépilant le premier waiter FIFO — un prompt
+    // utilisateur envoyé PENDANT la grâce (avant sa première frame,
+    // latence API normale) se faisait voler sa résolution : end_turn
+    // synthétique + crédit de late-result pour le mauvais tour.
+    // La fin orpheline ne doit solder QUE l'activité background.
+    let turn1 = json!([
+        asst_end("one"),
+        ok_result(),
+        // Tour autonome : frames main-chain hors prompt puis
+        // end_turn SANS result — pending_end armée sans waiter.
+        {"type":"assistant","message":{"role":"assistant","content":[
+            {"type":"text","text":"auto working"}]}},
+        asst_end("auto done"),
+    ]);
+    let turn2 = json!([
+        // Première réponse de P2 retardée AU-DELÀ de la grâce :
+        // au moment du drain, son waiter est en file mais son tour
+        // n'a encore rien streamé.
+        {"_sleep":0.5},
+        asst_end("two"),
+        ok_result_sr("max_tokens"),
+    ]);
+    let mut scen = init_scenario(json!([turn1, turn2]));
+    scen["default_turn"] = json!([]);
+    scen["_env"] = fast_env();
+    let (mut c, _d) = start(scen).await;
+    let r = handshake(&mut c).await;
+    let sid = r["sessionId"].as_str().unwrap().to_string();
+
+    let v1 = send_prompt(&mut c, &sid, "one").await;
+    assert_eq!(v1["result"]["stopReason"], "end_turn");
+    // P2 part pendant la grâce de la fin autonome (~200 ms).
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    let v2 = send_prompt(&mut c, &sid, "two").await;
+    // Si le fallback orphelin avait volé le waiter, P2 serait
+    // « end_turn » — son vrai result porte « max_tokens ».
+    assert_eq!(v2["result"]["stopReason"], "max_tokens");
+
+    // L'épisode background (frames autonomes) est clos par la fin
+    // orpheline : active:true puis active:false.
+    let acts = wait_activities(&mut c, 2).await;
+    assert_eq!(acts, vec![true, false], "agent_activity: {acts:?}");
+}
+
+#[tokio::test]
+async fn cli_started_results_never_steal_waiter() {
+    // #652 review r10 : le zero-turn d'une task-notification
+    // (`origin.kind: "task-notification"`, `num_turns: 0`) peut
+    // arriver PENDANT qu'un prompt utilisateur est en vol — il ne
+    // doit JAMAIS le solder, ni par repli FIFO ni en consommant un
+    // crédit de late-result. Deux formes canoniques : liste uuid
+    // explicitement vide, et aucun champ uuid.
+    let turn1 = json!([asst_end("one"), ok_result()]);
+    let turn2 = json!([
+        // Zero-turn n°1 : user_message_uuids présent mais VIDE.
+        {"type":"result","subtype":"success","is_error":false,
+         "stop_reason":"end_turn","origin":{"kind":"task-notification"},
+         "user_message_uuids":[],
+         "usage":{"input_tokens":1,"output_tokens":1},"total_cost_usd":0.0},
+        // Zero-turn n°2 : aucun champ uuid du tout.
+        {"type":"result","subtype":"success","is_error":false,
+         "stop_reason":"end_turn","origin":{"kind":"task-notification"},
+         "usage":{"input_tokens":1,"output_tokens":1},"total_cost_usd":0.0},
+        // Le vrai tour de P2 — son result doit le solder.
+        asst_end("two"),
+        ok_result_sr("max_tokens"),
+    ]);
+    let mut scen = init_scenario(json!([turn1, turn2]));
+    scen["default_turn"] = json!([]);
+    scen["_env"] = fast_env();
+    let (mut c, _d) = start(scen).await;
+    let r = handshake(&mut c).await;
+    let sid = r["sessionId"].as_str().unwrap().to_string();
+
+    let v1 = send_prompt(&mut c, &sid, "one").await;
+    assert_eq!(v1["result"]["stopReason"], "end_turn");
+    let v2 = send_prompt(&mut c, &sid, "two").await;
+    // Si un zero-turn avait volé le waiter, P2 serait soldé
+    // « end_turn » par le premier result — le sien porte
+    // « max_tokens » et doit être celui qui répond.
+    assert_eq!(v2["result"]["stopReason"], "max_tokens");
+}
+
+#[tokio::test]
+async fn cli_started_result_listing_waiter_uuid_still_resolves() {
+    // #652 review r10 (cas inverse) : un prompt envoyé PENDANT un
+    // tour task-notification peut être fusionné et nommé dans
+    // user_message_uuids — le result DOIT alors résoudre ce
+    // waiter (le garde origin ne bloque que les results qui ne
+    // listent aucun uuid de waiter). Le fake stampe
+    // user_message_uuids=[uuid de P2] sur le result : c'est le
+    // prompt fusionné, pas un zero-turn.
+    let turn1 = json!([asst_end("one"), ok_result()]);
+    let turn2 = json!([
+        // Task-notification ayant fusionné le prompt P2 : le fake
+        // y ajoute user_message_uuids=[uuid P2] (champs absents).
+        {"type":"result","subtype":"success","is_error":false,
+         "stop_reason":"end_turn","origin":{"kind":"task-notification"},
+         "usage":{"input_tokens":1,"output_tokens":1},"total_cost_usd":0.0},
+        // Le result « propre » de P2, jamais atteint si le premier
+        // a soldé le waiter — stop différent pour le distinguer.
+        ok_result_sr("max_tokens"),
+    ]);
+    let mut scen = init_scenario(json!([turn1, turn2]));
+    scen["default_turn"] = json!([]);
+    scen["_env"] = fast_env();
+    let (mut c, _d) = start(scen).await;
+    let r = handshake(&mut c).await;
+    let sid = r["sessionId"].as_str().unwrap().to_string();
+
+    let v1 = send_prompt(&mut c, &sid, "one").await;
+    assert_eq!(v1["result"]["stopReason"], "end_turn");
+    let v2 = send_prompt(&mut c, &sid, "two").await;
+    // Résolu par le result task-notification (uuid listé) — PAS par
+    // le max_tokens qui suit : end_turn prouve la corrélation.
+    assert_eq!(v2["result"]["stopReason"], "end_turn");
+}
+
 #[tokio::test]
 async fn next_turn_tool_use_does_not_disarm_pending_fallback() {
     // Régression review : P1 finit par end_turn sans result — son

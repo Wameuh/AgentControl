@@ -105,6 +105,24 @@ pub(crate) struct PendingEnd {
     /// (`user_message_uuid(s)`). Vide sur les versions sans stamp :
     /// la corrélation retombe sur les règles positionnelles.
     pub(crate) uuids: Vec<String>,
+    /// Armée alors qu'AUCUN waiter n'était en file — fin d'un tour
+    /// autonome (task-notification) ou continuation post-résolution.
+    /// Elle ne doit JAMAIS solder un prompt : un waiter apparu
+    /// pendant la grâce lui est étranger (son propre end_turn/son
+    /// propre result viendront) — la dépiler par FIFO volait sa
+    /// résolution (#652 review).
+    pub(crate) waiterless: bool,
+}
+
+/// Crédit de late-result : quand il a été posé (TTL) et les uuid des
+/// messages user du tour que le fallback a résolu — la signature qui
+/// permet à `handle_result` de reconnaître « ce result solde le tour
+/// déjà résolu » plutôt qu'un tour sans waiter (activité autonome,
+/// #585).
+#[derive(Debug)]
+pub(crate) struct LateCredit {
+    pub(crate) at: Instant,
+    pub(crate) uuids: Vec<String>,
 }
 
 /// Prompt en attente de son `result`. `uuid` est le champ posé sur la
@@ -144,7 +162,12 @@ pub struct PromptQueue {
     /// solde le tour déjà résolu — il ne doit pas être attribué au
     /// prompt suivant. Horodaté (TTL) : si le result n'arrive jamais,
     /// le crédit expire au lieu d'absorber les résultats suivants.
-    pub(crate) late_results: VecDeque<Instant>,
+    /// Les `uuids` du PendingEnd soldé étiquettent le crédit : un
+    /// result absorbed peut alors distinguer « late-result d'un tour
+    /// résolu » (les siens) d'un « tour autonome » (task-notification,
+    /// #585) — les deux familles soldent le signal d'activité
+    /// background (`note_bg_end_unless_sidechain_tools`).
+    pub(crate) late_results: VecDeque<LateCredit>,
     /// Dernière notice « claude silent » émise (anti-spam watchdog).
     pub(crate) silence_notice_at: Option<Instant>,
     /// Notices « claude silent » déjà émises pour l'épisode courant —
@@ -174,6 +197,15 @@ pub struct PromptQueue {
     /// `Timings::tool_inflight_max` l'entrée est évincée (tool_use
     /// orphelin = wedge entre émission et exécution).
     pub(crate) tools_in_flight: HashMap<String, Instant>,
+    /// Sous-ensemble SIDECHAIN de tools_in_flight (tool_use avec
+    /// parent_tool_use_id) : un long outil de sous-agent peut
+    /// chevaucher la résolution du prompt principal — ses frames
+    /// ont toutes été émises PENDANT que des waiters existaient,
+    /// donc note_bg_activity les a ignorées, et l'outil ne produit
+    /// rien pendant son exécution (#652 review r2). À la résolution
+    /// du dernier waiter, un reste non vide arme agent_activity —
+    /// la session ne repasse pas « idle » pendant l'outil.
+    pub(crate) sidechain_tools: HashMap<String, Instant>,
     /// Uuids des messages user du tour en cours de stream — stampés
     /// par le CLI sur la première frame de réponse (assistant /
     /// stream_event). Instantané au moment où une fin de tour est
@@ -181,6 +213,17 @@ pub struct PromptQueue {
     /// consommer la `pending_end` du tour réellement soldé (#515).
     /// Remis à zéro à chaque result.
     pub(crate) current_turn_uuids: Vec<String>,
+    /// Activité « hors prompt » déjà signalée au démon
+    /// (`agent_activity active:true`) : claude continue d'émettre des
+    /// frames APRÈS le result qui a soldé le session/prompt —
+    /// sidechain d'un sous-agent Task ou tour autonome relancé par une
+    /// task-notification (#585). Sans ce signal la session affiche
+    /// « idle » pendant que l'agent travaille. Soldé par
+    /// `active:false` quand le travail hors prompt se termine —
+    /// résultat autonome, late-result absorbé, ou résolution d'un
+    /// waiter quand plus aucun outil sidechain ne tourne
+    /// (`settle_bg_on_waiter_resolution`).
+    pub(crate) bg_active: bool,
 }
 
 // ---------------------------------------------------------------------------
@@ -326,11 +369,13 @@ pub(crate) fn track_turn_end(shared: &Arc<Shared>, msg: &Value) {
     };
     let mut q = shared.prompts.lock().unwrap();
     let uuids = q.current_turn_uuids.clone();
+    let waiterless = q.waiters.is_empty();
     q.pending_ends.push_back(PendingEnd {
         stop: acp_stop,
         armed_at: Instant::now(),
         hooked: false,
         uuids,
+        waiterless,
     });
     drop(q);
     // Timer de grâce : à l'échéance on draine les fins de tour
@@ -353,6 +398,7 @@ fn drain_overdue_ends(shared: &Shared) {
     let grace = shared.timings.result_grace;
     let now = Instant::now();
     let mut resolved: Vec<(&'static str, oneshot::Sender<Result<Value, RpcError>>)> = Vec::new();
+    let mut orphan_end = false;
     {
         let mut q = shared.prompts.lock().unwrap();
         // Stop hook en vol et frais : le end_turn qui a armé ces fins
@@ -369,14 +415,57 @@ fn drain_overdue_ends(shared: &Shared) {
                 break;
             }
             let pe = q.pending_ends.pop_front().unwrap();
-            if let Some(w) = q.waiters.pop_front() {
-                q.late_results.push_back(now);
+            // La fin ne peut solder que LE waiter de son tour :
+            // - armée sans waiter (tour autonome / continuation) →
+            //   jamais de prompt à résoudre, même si un waiter est
+            //   apparu pendant la grâce (étranger à ce tour) ;
+            // - stampée (pe.uuids non vide) → le waiter dont l'uuid
+            //   figure dans SON tour, pas le premier en file ;
+            // - non stampée → repli FIFO historique.
+            let owner = if pe.waiterless {
+                None
+            } else if pe.uuids.is_empty() {
+                if q.waiters.is_empty() {
+                    None
+                } else {
+                    Some(0)
+                }
+            } else {
+                q.waiters
+                    .iter()
+                    .position(|w| pe.uuids.iter().any(|u| u == &w.uuid))
+            };
+            if let Some(i) = owner {
+                let w = q.waiters.remove(i).unwrap();
+                q.late_results.push_back(LateCredit {
+                    at: now,
+                    uuids: pe.uuids.clone(),
+                });
                 q.resolved += 1;
                 resolved.push((pe.stop, w.tx));
+            } else {
+                // Fin de tour sans waiter à elle (result déjà passé,
+                // prompt jamais enregistré, ou tour autonome
+                // task-notification soldé par fallback) : rien à
+                // résoudre, pas de crédit — mais la fin effective de
+                // ce tour solde l'épisode background qu'il a pu
+                // armer, sinon bg_active restait coincé à vrai et la
+                // session « working » à jamais (#652 review).
+                orphan_end = true;
             }
-            // Fin de tour sans waiter (result déjà passé ou prompt
-            // jamais enregistré) : rien à résoudre, pas de crédit.
         }
+    }
+    if !resolved.is_empty() {
+        // Même solde que handle_result : clôture/armement du signal
+        // background à la résolution du dernier waiter — un tool
+        // sidechain en vol n'est plus invisible, un épisode soldé
+        // par le fallback est clôturé (reviews #652 r2/r3/r5).
+        settle_bg_on_waiter_resolution(shared);
+    }
+    if orphan_end {
+        // Sous réserve d'un outil sidechain encore en vol : sa
+        // chaîne produira les frames qui solderont.
+        note_bg_end_unless_sidechain_tools(shared);
     }
     for (stop, tx) in resolved {
         // Trace explicite : ce n'est PAS le chemin nominal — le bug
@@ -389,6 +478,130 @@ fn drain_overdue_ends(shared: &Shared) {
             ),
         }));
         let _ = tx.send(Ok(json!({"stopReason": stop})));
+    }
+}
+
+/// Activité « hors prompt » : claude peut continuer à produire des
+/// frames APRÈS le result qui a soldé le session/prompt — sidechain
+/// d'un sous-agent Task ou tour autonome relancé par une
+/// task-notification (#585). Sans waiter, rien ne résoudra un
+/// hypothétique prompt et l'état « idle » du tour précédent est déjà
+/// rendu : on signale au démon qu'il y a du travail en vol
+/// (`agent_activity`) pour que la session n'affiche pas « idle »
+/// pendant ce temps. Dédupliqué par `bg_active` — un seul signal par
+/// épisode, remis à zéro à chaque result.
+pub(crate) fn note_bg_activity(shared: &Shared) {
+    let emit = {
+        let mut q = shared.prompts.lock().unwrap();
+        if !q.waiters.is_empty() || q.bg_active {
+            false
+        } else {
+            q.bg_active = true;
+            true
+        }
+    };
+    if emit {
+        shared.update(json!({
+            "sessionUpdate": "agent_activity",
+            "active": true,
+        }));
+    }
+}
+
+/// Fin d'un tour soldé SANS waiter (résultat absorbé — late-result ou
+/// tour autonome) : si de l'activité background avait été signalée,
+/// ce résultat la solde → retour au repos. Un résultat qui résout des
+/// waiters ne passe pas ici : l'idle qui suit appartient au
+/// prompt_rpc, et l'activité background éventuelle est re-signalée au
+/// prochain événement (`bg_active` y est remis à zéro).
+pub(crate) fn note_bg_end(shared: &Shared) {
+    let emit = {
+        let mut q = shared.prompts.lock().unwrap();
+        std::mem::take(&mut q.bg_active)
+    };
+    if emit {
+        shared.update(json!({
+            "sessionUpdate": "agent_activity",
+            "active": false,
+        }));
+    }
+}
+
+/// Clôture du signal background à la fin d'un tour ABSORBÉ
+/// (late-result d'un tour soldé par fallback, #652 review r3) : le
+/// résultat solde la continuation du tour, mais un tool_use
+/// sidechain encore en vol continue de travailler — son tool_result
+/// et la suite de sa chaîne solderont le signal. Sans outil
+/// sidechain suivi, aucune frame ne viendra : on clôt ici, sinon
+/// `bg_active` restait vrai à jamais et la session ne repassait
+/// plus jamais « idle ».
+pub(crate) fn note_bg_end_unless_sidechain_tools(shared: &Shared) {
+    let close = {
+        let mut q = shared.prompts.lock().unwrap();
+        let max = shared.timings.tool_inflight_max;
+        q.sidechain_tools.retain(|_, since| since.elapsed() < max);
+        q.sidechain_tools.is_empty()
+    };
+    if close {
+        note_bg_end(shared);
+    }
+}
+
+/// Solde du signal background à la résolution d'un waiter — result
+/// normal ou fallback end_turn (#652 review r5). Trois cas :
+///
+/// - épisode OUVERT sans outil sidechain suivi : ce result a soldé
+///   le travail — émettre `active:false`. L'effacement silencieux
+///   laissait le drapeau démon vrai à jamais quand la completion
+///   d'une task était absorbée par le tour suivant (message fusionné
+///   pendant un tour, #515) : plus aucune frame ne venait solder.
+/// - pas d'épisode mais tool_use sidechain en vol : armer
+///   `active:true` — son silence d'exécution est la fenêtre idle
+///   du bug (review r2).
+/// - épisode ouvert AVEC outil sidechain : rien — la chaîne
+///   continue, elle soldera elle-même.
+///
+/// `waiters` est relu sous verrou : appelé seulement quand le
+/// DERNIER waiter vient d'être résolu côté appelant, mais un
+/// prompt suivant a pu s'enregistrer entre-temps.
+pub(crate) fn settle_bg_on_waiter_resolution(shared: &Shared) {
+    enum Act {
+        None,
+        Close,
+        Arm,
+    }
+    let act = {
+        let mut q = shared.prompts.lock().unwrap();
+        let max = shared.timings.tool_inflight_max;
+        q.sidechain_tools.retain(|_, since| since.elapsed() < max);
+        if q.bg_active {
+            if q.sidechain_tools.is_empty() {
+                q.bg_active = false;
+                Act::Close
+            } else {
+                Act::None
+            }
+        } else if q.waiters.is_empty() && !q.sidechain_tools.is_empty() {
+            q.bg_active = true;
+            Act::Arm
+        } else {
+            Act::None
+        }
+    };
+    match act {
+        Act::Close => {
+            shared.update(json!({
+                "sessionUpdate": "agent_activity",
+                "active": false,
+            }));
+        }
+        Act::Arm => {
+            shared.update(json!({
+                "sessionUpdate": "agent_activity",
+                "active": true,
+            }));
+        }
+        Act::None => {}
     }
 }
 
@@ -468,6 +681,11 @@ async fn watchdog_tick(shared: &Shared) {
             let max = shared.timings.tool_inflight_max;
             q.tools_in_flight.retain(|_, since| since.elapsed() < max);
         }
+        // Sidechain : toujours évincé par TTL (jamais de clear
+        // global — un outil de sous-agent peut légitimement survivre
+        // à la résolution du prompt, #652 review r2).
+        let max = shared.timings.tool_inflight_max;
+        q.sidechain_tools.retain(|_, since| since.elapsed() < max);
         let blocked = !shared.perm_cancel.lock().unwrap().is_empty()
             || !shared.ctrl_pending.lock().unwrap().is_empty();
         let last = *shared.last_activity.lock().unwrap();

@@ -280,6 +280,12 @@ pub struct Session {
     /// plafond est évincé pour ne pas masquer un wedge né entre le
     /// tool_use et son exécution (#501).
     tool_inflight: Mutex<HashMap<String, std::time::Instant>>,
+    /// Call ids des tool_inflight marqués « sidechain » par
+    /// l'adaptateur (tool_call.sidechain, #585) : un sous-agent peut
+    /// poursuivre son outil APRÈS la résolution du prompt principal —
+    /// la purge de fin de tour les conserve pour que le watchdog
+    /// continue de voir l'attente légitime (review #652 r8).
+    tool_inflight_bg: Mutex<HashSet<String>>,
     /// Messages en attente d'un tour libre (FIFO) : la provenance
     /// décide si le drain journalise un `user_message` (user) ou un
     /// `peer_message` à la remise effective (pair). Un prompt pair
@@ -312,6 +318,15 @@ pub struct Session {
     /// in_progress sans hold daemon, #525) : l'état « compacting » est
     /// posé pour la rendre visible — soldée par note_agent_compact_end.
     agent_compacting: std::sync::atomic::AtomicBool,
+    /// Activité de l'agent HORS prompt résolu (agent_activity de
+    /// l'adaptateur, #585) : sidechain Task / tour autonome. Persisté
+    /// — pas une simple transition — car le signal peut arriver
+    /// pendant que la session est encore « working » (la réponse
+    /// session/prompt et la notification courent sur le même fil) :
+    /// sans drapeau, la transition idle du prompt_rpc recouvrirait
+    /// un « working » que le no-op n'a pas posé et l'épisode
+    /// resterait invisible (review #652).
+    agent_bg_active: std::sync::atomic::AtomicBool,
     /// Garde-fou anti-boucle de l'auto-compact (#412) — voir compact.rs.
     compact_guard: Mutex<CompactGuard>,
     /// Dernier tour en échec : livraison suspendue — le runner a breaké
@@ -814,6 +829,7 @@ impl Session {
             turn_outputs: AtomicU64::new(0),
             watch: Mutex::new(watch::TurnWatch::new()),
             tool_inflight: Mutex::new(HashMap::new()),
+            tool_inflight_bg: Mutex::new(HashSet::new()),
             prompt_queue: Mutex::new(std::collections::VecDeque::new()),
             // Dernière livraison ayant échoué un tour : conservée pour
             // qu'une conversion quota → rate_limit tardive (snapshot
@@ -824,6 +840,7 @@ impl Session {
             peer_steer_flight: Mutex::new(Vec::new()),
             compacting: Mutex::new(None),
             agent_compacting: std::sync::atomic::AtomicBool::new(false),
+            agent_bg_active: std::sync::atomic::AtomicBool::new(false),
             compact_guard: Mutex::new(CompactGuard::default()),
             error_hold: Mutex::new(None),
             caps,
@@ -1178,25 +1195,75 @@ impl Session {
         let _ = self.events_tx.send(ev);
     }
 
-    fn set_state(&self, state: &str) {
-        {
-            let mut m = self.meta.lock().unwrap();
-            if m.state == state {
-                return;
-            }
-            m.state = state.into();
-            // Âge d'état pour le client (« asleep depuis … », #383) —
-            // persisté avec le reste du meta, survit au restart.
-            m.state_since = Some(proto::now_unix());
+    /// Mutation d'état sous `meta` DÉJÀ verrouillé — retourne vrai
+    /// si la transition a eu lieu. Extraite pour que les transitions
+    /// gardées par le drapeau d'activité background
+    /// (`settle_bg_end`, `note_agent_activity`) décident et mutent
+    /// sous le même verrou : un `agent_activity` ne peut plus se
+    /// glisser entre la lecture du drapeau et le changement d'état
+    /// (review #652 r4). Les effets de bord (watchdog, meta
+    /// persistée, événement) restent à la charge de l'appelant,
+    /// hors verrou.
+    fn set_state_locked(m: &mut SessionMeta, state: &str) -> bool {
+        if m.state == state {
+            return false;
         }
+        m.state = state.into();
+        // Âge d'état pour le client (« asleep depuis … », #383) —
+        // persisté avec le reste du meta, survit au restart.
+        m.state_since = Some(proto::now_unix());
+        true
+    }
+
+    /// Effets de bord d'une transition d'état — à appeler hors du
+    /// verrou `meta`, uniquement quand `set_state_locked` a muté.
+    fn state_changed_fx(&self, state: &str) {
         // Transition = nouvel épisode watchdog : l'horloge repart
-        // (un idle ancien ne doit pas faire tirer le premier tour) et
-        // les flags log/nudge de l'épisode clos sont levés.
+        // (un idle ancien ne doit pas faire tirer le premier tour)
+        // et les flags log/nudge de l'épisode clos sont levés.
         self.watch_state_change();
         self.save_meta();
         self.emit(EventKind::StatusChanged {
             state: state.into(),
         });
+    }
+
+    fn set_state(&self, state: &str) {
+        let changed = {
+            let mut m = self.meta.lock().unwrap();
+            Self::set_state_locked(&mut m, state)
+        };
+        if changed {
+            self.state_changed_fx(state);
+        }
+    }
+
+    /// Solde de fin d'épisode (prompt résolu, compact soldé, erreur
+    /// levée) gardé par l'activité background (#585) — ATOMIQUE avec
+    /// `note_agent_activity` : la lecture du drapeau et la mutation
+    /// d'état se font sous le même verrou `meta`, donc un
+    /// `agent_activity:true` ne peut plus passer entre le test du
+    /// drapeau et la transition `idle` (review #652 r4).
+    ///
+    /// `if_bg` = état forcé quand le drapeau est posé (`Some`, ex.
+    /// "working" pour les fins de compact/clear_error) ; `None` =
+    /// ne rien changer (prompt_rpc : « working » est déjà l'état,
+    /// le signal background le conserve).
+    pub(super) fn settle_bg_end(&self, if_bg: Option<&str>) {
+        let applied = {
+            let mut m = self.meta.lock().unwrap();
+            if self.agent_bg_active.load(Ordering::SeqCst) {
+                match if_bg {
+                    Some(s) => Self::set_state_locked(&mut m, s).then_some(s),
+                    None => None,
+                }
+            } else {
+                Self::set_state_locked(&mut m, "idle").then_some("idle")
+            }
+        };
+        if let Some(s) = applied {
+            self.state_changed_fx(s);
+        }
     }
 
     // -------------------------------------------------------------------
@@ -1479,7 +1546,10 @@ impl Session {
         let held = self.take_error_hold();
         self.clear_last_error();
         if self.meta_snapshot().state == "error" && self.is_alive() {
-            self.set_state("idle");
+            // Activité background signalée (#585) : l'agent produit
+            // encore hors prompt — « working » ; sinon « idle »
+            // gardé par le drapeau, atomique sous meta (review #652).
+            self.settle_bg_end(Some("working"));
         }
         held
     }

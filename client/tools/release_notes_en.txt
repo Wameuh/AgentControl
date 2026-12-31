@@ -439,3 +439,4 @@ sha:71fcbdf871390152ae3de8661e3fc1da87e2e3f7: ACP-only session modes (plan/smart
 653: Fixed a web-mode bug where the "connection lost — reconnect" notification could stay forever after the link recovered: disconnecting during an in-flight connect left the socket handshake promise unsettled, so every later reconnect deduplicated onto a dead promise and the connection could never come back.
 655: Devin permission requests now show their real choices and what is being authorized, and bypass mode is never the highlighted button
 656: [skip] internal agent-safety hardening — repo hooks block unsafe manual daemon spawns; no user-visible change.
+652: Claude sessions no longer show idle in the sidebar while still working — background sidechains (Task subagents) and autonomous task-notification turns that outlive the resolved prompt now signal activity, so the gem stays on working until the work actually ends.

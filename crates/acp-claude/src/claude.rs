@@ -998,6 +998,7 @@ async fn finish_dead(shared: &Shared) {
 
 async fn handle_claude_msg(shared: &Arc<Shared>, v: &Value) {
     let ty = v.get("type").and_then(Value::as_str).unwrap_or("");
+    let is_replay = v.get("isReplay").and_then(Value::as_bool).unwrap_or(false);
     // Le CLI stampe la première frame de réponse du tour avec les
     // uuid des messages user consommés (`user_message_uuid(s)`,
     // assistant / stream_event) — on mémorise le tour courant pour
@@ -1005,9 +1006,7 @@ async fn handle_claude_msg(shared: &Arc<Shared>, v: &Value) {
     // permet à handle_result de consommer la fin du tour réellement
     // soldé (#515). isReplay et sidechain exclus, comme pour le
     // suivi de fin de tour.
-    if matches!(ty, "assistant" | "stream_event")
-        && !v.get("isReplay").and_then(Value::as_bool).unwrap_or(false)
-    {
+    if matches!(ty, "assistant" | "stream_event") && !is_replay {
         let sidechain = v
             .get("parent_tool_use_id")
             .is_some_and(|p| !p.is_null() && p.as_str() != Some(""));
@@ -1083,9 +1082,31 @@ async fn handle_claude_msg(shared: &Arc<Shared>, v: &Value) {
             }
         }
         "system" => handle_system(shared, v).await,
-        "stream_event" => handle_stream_event(shared, v),
-        "assistant" => handle_assistant(shared, v).await,
-        "user" => handle_user(shared, v).await,
+        // assistant / stream_event / user : toute frame de contenu
+        // LIVE (hors isReplay — le replay n'est pas du travail en
+        // vol, #652 review) arrivant alors qu'aucun prompt n'est en
+        // vol = travail background (sidechain Task, tour autonome de
+        // task-notification) — le démon est déjà repassé « idle »
+        // sur le result du tour parent, on lui signale l'activité
+        // pour qu'il rebascule en « working » (#585).
+        "stream_event" => {
+            if !is_replay {
+                turnwatch::note_bg_activity(shared);
+            }
+            handle_stream_event(shared, v);
+        }
+        "assistant" => {
+            if !is_replay {
+                turnwatch::note_bg_activity(shared);
+            }
+            handle_assistant(shared, v).await;
+        }
+        "user" => {
+            if !is_replay {
+                turnwatch::note_bg_activity(shared);
+            }
+            handle_user(shared, v).await;
+        }
         "result" => handle_result(shared, v).await,
         "rate_limit_event" => {
             // Quota provider : les champs sont extraits en update
@@ -1447,12 +1468,16 @@ async fn handle_assistant(shared: &Arc<Shared>, v: &Value) {
         // (long build, bash lent) — le watchdog n'avertit que quand
         // plus rien ne tourne (#501).
         if !id.is_empty() {
-            shared
-                .prompts
-                .lock()
-                .unwrap()
-                .tools_in_flight
+            let mut q = shared.prompts.lock().unwrap();
+            q.tools_in_flight
                 .insert(id.clone(), std::time::Instant::now());
+            // Tool de sidechain : peut survivre à la résolution du
+            // prompt principal — settle_bg_on_waiter_resolution s'en
+            // sert pour armer/clore le signal (#652 reviews).
+            if sidechain {
+                q.sidechain_tools
+                    .insert(id.clone(), std::time::Instant::now());
+            }
         }
         let name = block.get("name").and_then(Value::as_str).unwrap_or("");
         let input = block.get("input").cloned().unwrap_or(json!({}));
@@ -1466,6 +1491,11 @@ async fn handle_assistant(shared: &Arc<Shared>, v: &Value) {
             "rawInput": input,
             "locations": locations,
             "content": blocks_content,
+            // Sidechain : l'outil peut survivre à la résolution du
+            // prompt principal — le démon le conserve dans
+            // tool_inflight pour que le watchdog voie l'attente
+            // légitime (review #652 r8).
+            "sidechain": sidechain,
         }));
         // TodoWrite → plan (todo list vit dans le tool, pas en texte).
         if name == "TodoWrite" {
@@ -1551,7 +1581,11 @@ async fn handle_user(shared: &Arc<Shared>, v: &Value) {
         }
         // L'outil a rendu son résultat — plus d'attente légitime à
         // suivre pour lui (watchdog « silence »).
-        shared.prompts.lock().unwrap().tools_in_flight.remove(&id);
+        {
+            let mut q = shared.prompts.lock().unwrap();
+            q.tools_in_flight.remove(&id);
+            q.sidechain_tools.remove(&id);
+        }
         let is_error = block
             .get("is_error")
             .and_then(Value::as_bool)
@@ -1730,13 +1764,21 @@ async fn handle_result(shared: &Arc<Shared>, v: &Value) {
     let pop = {
         let mut q = shared.prompts.lock().unwrap();
         let ttl = shared.timings.late_result_ttl;
-        while q.late_results.front().is_some_and(|t| t.elapsed() > ttl) {
+        while q.late_results.front().is_some_and(|c| c.at.elapsed() > ttl) {
             q.late_results.pop_front();
         }
         let abnormal = aborted || is_error || subtype.starts_with("error");
         // Le result solde le tour qui streamait : le tour courant
         // est clos, son étiquette uuid n'a plus de sens.
         q.current_turn_uuids.clear();
+        // Tour démarré par le CLI (origin.kind non-humain —
+        // task-notification, channel, auto-continuation…) : ses
+        // results ne soldent un waiter QUE via les uuid qu'ils
+        // listent (prompt fusionné), jamais par repli FIFO ni en
+        // consommant un crédit de late-result — sinon le zero-turn
+        // d'une notification volerait la résolution d'un prompt en
+        // vol (#652 review).
+        let cli_started = result_is_cli_started(v);
         match result_uuids {
             ResultUuids::Full(list) if !list.is_empty() => {
                 // Soldes exacts par uuid — l'ordre de la file est
@@ -1750,14 +1792,34 @@ async fn handle_result(shared: &Arc<Shared>, v: &Value) {
                 let settled: Vec<String> = hit.iter().map(|w| w.uuid.clone()).collect();
                 let senders: Vec<_> = hit.into_iter().map(|w| w.tx).collect();
                 if senders.is_empty() {
-                    // Tour déjà résolu (fallback/kill) : le result
-                    // tardif est absorbé, et consomme le crédit de
-                    // late-result qu'il solde. Sa fin armée — si le
-                    // tour en a posé une — est aussi refermée par
-                    // étiquette : le result clôt bien ce tour.
                     consume_turn_end(&mut q, &list, false);
-                    q.late_results.pop_front();
-                    Pop::Late
+                    // Tour sans waiter : late-result d'un tour soldé
+                    // par le fallback (crédit uuid concordant) ou
+                    // tour autonome (task-notification, #585). Les
+                    // deux soldent le signal d'activité background
+                    // via note_bg_end_unless_sidechain_tools — sous
+                    // réserve qu'aucun outil sidechain ne tourne
+                    // encore (reviews #652 r3/r4).
+                    // Retirer le crédit EFFECTIVEMENT concordant —
+                    // pas la tête : avec plusieurs crédits (deux
+                    // prompts soldés par fallback), un late-result
+                    // du second arrivant avant celui du premier
+                    // étiquetterait les crédits restants faux et un
+                    // late-result légitime serait classé « tour
+                    // autonome » (#652 review r3).
+                    if cli_started {
+                        Pop::Waiter(None)
+                    } else {
+                        let late_hit = q.late_results.iter().position(|c| {
+                            c.uuids.is_empty() || c.uuids.iter().any(|u| list.contains(u))
+                        });
+                        if let Some(i) = late_hit {
+                            q.late_results.remove(i);
+                            Pop::Late
+                        } else {
+                            Pop::Waiter(None)
+                        }
+                    }
                 } else {
                     // La fin de tour armée est consommée par
                     // corrélation uuid (étiquette du tour soldé) ;
@@ -1792,12 +1854,34 @@ async fn handle_result(shared: &Arc<Shared>, v: &Value) {
                     None => {
                         q.waiters = drained.into_iter().collect();
                         consume_turn_end(&mut q, std::slice::from_ref(&u), false);
-                        q.late_results.pop_front();
-                        Pop::Late
+                        // Même discrimination que le chemin Full —
+                        // retrait du crédit concordant par position,
+                        // pas de la tête (voir ci-dessus, #652 r3) —
+                        // sauf tour CLI : aucun crédit consommable.
+                        if cli_started {
+                            Pop::Waiter(None)
+                        } else {
+                            let late_hit = q
+                                .late_results
+                                .iter()
+                                .position(|c| c.uuids.is_empty() || c.uuids.contains(&u));
+                            if let Some(i) = late_hit {
+                                q.late_results.remove(i);
+                                Pop::Late
+                            } else {
+                                Pop::Waiter(None)
+                            }
+                        }
                     }
                 }
             }
-            // Full vide ou aucun champ uuid → repli FIFO.
+            // user_message_uuids présent mais VIDE = zero-turn : la
+            // notification n'a consommé aucun prompt — ni waiter ni
+            // crédit. Tour CLI sans aucun champ uuid : idem, le
+            // repli FIFO volait la résolution d'un prompt en vol.
+            ResultUuids::Full(_) | ResultUuids::None if cli_started => Pop::Waiter(None),
+            // Full vide sans origin CLI (CLI ancien/incohérent) ou
+            // aucun champ uuid → repli FIFO.
             ResultUuids::Full(_) | ResultUuids::None => {
                 let had_pending = q.pending_ends.pop_front().is_some();
                 // Le crédit n'absorbe que les results cohérents avec
@@ -1826,14 +1910,35 @@ async fn handle_result(shared: &Arc<Shared>, v: &Value) {
     let senders: Vec<oneshot::Sender<Result<Value, RpcError>>> = match pop {
         Pop::Late => {
             tracing::info!("claude result absorbed by post-fallback late-result credit");
+            // Le result absorbé solde la continuation du tour :
+            // clôturer le signal background — SAUF si un tool_use
+            // sidechain est encore en vol (sa chaîne produira les
+            // frames qui solderont, #652 review r3).
+            turnwatch::note_bg_end_unless_sidechain_tools(shared);
             return;
         }
         Pop::Uuid(v) => v,
         Pop::Waiter(tx) => tx.into_iter().collect(),
     };
     if senders.is_empty() {
+        // Result sans waiter ni crédit concordant = fin d'un tour
+        // autonome ou absorbé : il solde le signal d'activité
+        // background (#585) — SAUF si un tool_use sidechain d'une
+        // AUTRE chaîne tourne encore : aucune frame n'arrivera avant
+        // son tool_result, clôturer ici recréerait la fenêtre idle
+        // du bug (review #652 r4). Même garde que Pop::Late.
+        turnwatch::note_bg_end_unless_sidechain_tools(shared);
         return;
     }
+    // Un prompt est résolu : solde du signal background — clôture
+    // active:false si l'épisode est mort avec ce tour (sinon le
+    // drapeau démon restait vrai à jamais, review #652 r5), armement
+    // active:true si un tool_use sidechain émis pendant le tour
+    // tourne encore (silence de l'outil = fenêtre idle, r2), rien
+    // si la chaîne sidechain continue. Les updates partent AVANT
+    // la réponse : le démon les voit pendant que le prompt est
+    // encore en vol.
+    turnwatch::settle_bg_on_waiter_resolution(shared);
 
     if aborted {
         for tx in senders {
@@ -1871,19 +1976,18 @@ enum ResultUuids {
 }
 
 fn result_user_uuids(v: &Value) -> ResultUuids {
-    let full: Vec<String> = v
-        .get("user_message_uuids")
-        .and_then(Value::as_array)
-        .map(|a| {
-            a.iter()
-                .filter_map(Value::as_str)
-                .filter(|s| !s.is_empty())
-                .map(String::from)
-                .collect()
-        })
-        .unwrap_or_default();
-    if !full.is_empty() {
-        return ResultUuids::Full(full);
+    // `user_message_uuids` est une liste COMPLÈTE : sa PRÉSENCE fait
+    // foi, même vide — un tableau vide est un zero-turn (la
+    // notification n'a consommé aucun prompt, #652 review). Seule
+    // son absence laisse le singulier puis le repli FIFO.
+    if let Some(a) = v.get("user_message_uuids").and_then(Value::as_array) {
+        let list: Vec<String> = a
+            .iter()
+            .filter_map(Value::as_str)
+            .filter(|s| !s.is_empty())
+            .map(String::from)
+            .collect();
+        return ResultUuids::Full(list);
     }
     match v
         .get("user_message_uuid")
@@ -1893,6 +1997,23 @@ fn result_user_uuids(v: &Value) -> ResultUuids {
         Some(u) => ResultUuids::Last(u.to_string()),
         None => ResultUuids::None,
     }
+}
+
+/// `origin.kind` du result : le CLI stampe l'origine du tour qui
+/// l'a produit — absent/null/`"human"` = prompt envoyé via
+/// session/prompt ; toute autre kind (`task-notification`,
+/// `channel`, `auto-continuation`…) = tour démarré par le CLI
+/// lui-même (zero-turn de notification de background, comme
+/// `is_prompted_result` du SDK officiel). Un tel result ne doit
+/// JAMAIS solder un waiter par repli FIFO ni consommer un crédit
+/// de late-result quand aucun uuid de waiter n'est listé — sinon
+/// le zero-turn d'une notification volait la résolution d'un
+/// prompt utilisateur en vol (#652 review).
+fn result_is_cli_started(v: &Value) -> bool {
+    v.get("origin")
+        .and_then(|o| o.get("kind"))
+        .and_then(Value::as_str)
+        .is_some_and(|k| k != "human")
 }
 
 /// Consomme la `pending_end` armée par le tour que ce result solde.

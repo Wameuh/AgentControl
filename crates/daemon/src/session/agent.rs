@@ -162,10 +162,15 @@ impl Session {
         // Nouveau process : aucune compaction native ne peut être « en
         // vol » d'un ancien cycle — le flag repart à zéro comme busy.
         self.agent_compacting.store(false, Ordering::SeqCst);
+        // Idem pour l'activité background (#585) : elle appartient au
+        // process tué — un drapeau survivant bloquerait le prochain
+        // « idle » sans agent pour le solder.
+        self.agent_bg_active.store(false, Ordering::SeqCst);
         // Nouveau process : aucun tool call ne peut être « en vol »
         // d'un ancien cycle — le watchdog ne doit pas lire une
         // attente fantôme.
         self.tool_inflight.lock().unwrap().clear();
+        self.tool_inflight_bg.lock().unwrap().clear();
         self.tool_context.lock().unwrap().clear();
         // Idem pour les marques watchdog : un cancel/respawn d'un
         // cycle mort ne doit pas armer le suivant (#501).
@@ -1013,7 +1018,10 @@ impl Session {
             return Ok(true);
         }
         self.clear_last_error();
-        self.set_state("idle");
+        // Solde de spawn conscient du signal background (#585) : une
+        // task/sidechain reprise PENDANT le session/load a pu armer
+        // agent_bg_active — « working », pas « idle » (review #652).
+        self.settle_bg_end(Some("working"));
         Ok(true)
     }
 
@@ -1950,6 +1958,14 @@ impl Session {
                         | "config_option_update"
                         | "usage_update"
                         | "available_commands_update"
+                        // agent_activity est un état LIVE synthétisé
+                        // par l'adaptateur (jamais dans le transcript
+                        // rejoué — les frames isReplay n'arment pas le
+                        // signal) : une task/sidechain qui reprend en
+                        // plein load doit passer, sinon l'unique
+                        // active:true est perdu et bg_active déduplique
+                        // les suivantes (review #652 r6).
+                        | "agent_activity"
                 ) {
                     return;
                 }
@@ -2188,11 +2204,12 @@ impl Session {
                 kind,
                 locations,
                 input,
+                sidechain,
             } => {
                 if !self.loading_replay.load(Ordering::SeqCst) {
                     self.flush_text();
                     self.apply_tool_update(
-                        call_id, status, text, diff, title, kind, locations, input,
+                        call_id, status, text, diff, title, kind, locations, input, sidechain,
                     );
                 }
             }
@@ -2248,6 +2265,18 @@ impl Session {
                     self.note_agent_compact_start();
                 }
             }
+            acp::Mapped::AgentActivity(active) => {
+                // Travail hors prompt (sidechain Task, tour autonome de
+                // task-notification) : le session/prompt parent est
+                // déjà soldé et la session « idle » alors que l'agent
+                // produit encore (#585). Comme CompactionProgress,
+                // rien n'est journalisé — l'état suffit. L'update est
+                // TOUJOURS live (synthèse adaptateur, jamais du
+                // replay — isReplay n'arme pas le signal) : traité
+                // même pendant loading_replay, sinon le drapeau se
+                // perdrait dans la fenêtre session/load (review #652).
+                self.note_agent_activity(active);
+            }
             acp::Mapped::RateLimit(info) => {
                 // État provider, pas un message : stocké pour
                 // session_info + event dédupliqué aux changements
@@ -2258,10 +2287,86 @@ impl Session {
         }
     }
 
+    /// Signal `agent_activity` de l'agent (#585) : des frames de
+    /// contenu arrivent alors qu'aucun session/prompt n'est en vol —
+    /// sidechain d'un sous-agent Task ou tour autonome relancé par
+    /// une task-notification. Le prompt parent est déjà soldé et la
+    /// session est « idle » : sans ce signal la gemme reste au repos
+    /// pendant que l'agent travaille.
+    ///
+    /// L'activité est MÉMORISÉE (`agent_bg_active`) : le signal peut
+    /// arriver pendant que la session est encore « working » — la
+    /// réponse session/prompt et les notifications courent sur le
+    /// même fil, et la transition idle de prompt_rpc peut tomber
+    /// APRÈS le signal. Sans drapeau persistant, ce no-op de
+    /// transition laissait l'épisode invisible à jamais (review
+    /// #652). Les transitions « idle » des chemins de résolution
+    /// (prompt, compact, clear_error) consultent donc le drapeau.
+    ///
+    /// `active` ne fait que re-armer « working » depuis « idle » —
+    /// un prompt en vol, une permission, une compaction ou un état
+    /// terminal priment et ne sont jamais rétrogradés. La clôture
+    /// (`false`) ne repasse à « idle » que si rien de tel n'est en
+    /// cours : le signal est émis hors prompt, mais un prompt peut
+    /// avoir été poussé entre-temps.
+    pub(super) fn note_agent_activity(&self, active: bool) {
+        if active {
+            // Drapeau ET état sous le MÊME verrou meta que les
+            // transitions de fin (`settle_bg_end`) : un agent_activity
+            // arrivant pendant qu'un prompt vient de se solder ne
+            // peut plus être écrasé par le « idle » qui suit — la
+            // lecture du drapeau et la mutation d'état sont atomiques
+            // dans les deux sens (review #652 r4).
+            let applied = {
+                let mut m = self.meta.lock().unwrap();
+                self.agent_bg_active.store(true, Ordering::SeqCst);
+                if m.state == "idle" {
+                    Self::set_state_locked(&mut m, "working").then_some("working")
+                } else {
+                    None
+                }
+            };
+            if let Some(s) = applied {
+                self.state_changed_fx(s);
+            }
+            return;
+        }
+        if !self.agent_bg_active.swap(false, Ordering::SeqCst) {
+            // Clôture sans épisode ouvert (doublon, rejeu) : rien à
+            // solder — ne pas toucher l'état.
+            return;
+        }
+        let busy = self.active_prompts.load(Ordering::SeqCst) > 0
+            || !self.pending_agent.lock().unwrap().is_empty()
+            || self.agent_compacting.load(Ordering::SeqCst)
+            || self.compacting.lock().unwrap().is_some();
+        if busy {
+            return;
+        }
+        // État ET transition sous le verrou meta, avec re-contrôle
+        // d'active_prompts juste avant : un prompt poussé entre le
+        // test `busy` et la mutation serait rétrogradé à tort
+        // (review #652).
+        let applied = {
+            let mut m = self.meta.lock().unwrap();
+            if self.active_prompts.load(Ordering::SeqCst) > 0 || m.state != "working" {
+                None
+            } else {
+                Self::set_state_locked(&mut m, "idle").then_some("idle")
+            }
+        };
+        if let Some(s) = applied {
+            self.state_changed_fx(s);
+        }
+    }
+
     /// Journalise un tool_call / tool_call_update, avec externalisation blob.
     /// Met aussi à jour `tool_inflight` (statuts Pending/Running = en
     /// vol, Done/Failed = terminé) — le watchdog s'en sert pour
     /// distinguer un long outil de la normale d'un stall d'inférence.
+    /// `sidechain` marque les outils de sous-agent (#585) : suivis à
+    /// part dans `tool_inflight_bg` pour survivre à la purge de fin de
+    /// tour (review #652 r8).
     #[allow(clippy::too_many_arguments)]
     pub(super) fn apply_tool_update(
         &self,
@@ -2273,15 +2378,26 @@ impl Session {
         kind: Option<String>,
         locations: Option<Vec<String>>,
         input: Option<String>,
+        sidechain: bool,
     ) {
         if !call_id.is_empty() {
             let mut ti = self.tool_inflight.lock().unwrap();
             match status {
                 ToolStatus::Done | ToolStatus::Failed => {
                     ti.remove(call_id.as_str());
+                    self.tool_inflight_bg
+                        .lock()
+                        .unwrap()
+                        .remove(call_id.as_str());
                 }
                 _ => {
                     ti.insert(call_id.clone(), std::time::Instant::now());
+                    if sidechain {
+                        self.tool_inflight_bg
+                            .lock()
+                            .unwrap()
+                            .insert(call_id.clone());
+                    }
                 }
             }
         }
