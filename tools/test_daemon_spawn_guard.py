@@ -94,6 +94,54 @@ class DetectionTests(unittest.TestCase):
             "non vérifiable",
         )
 
+    def test_relative_home_is_not_statically_verifiable(self):
+        self.assert_blocked(
+            "AGENTCONTROL_HOME=ac-test setsid agentcontrol-daemon >log 2>&1 &",
+            "non vérifiable",
+        )
+        self.assert_blocked(
+            "cd \"$HOME/.agentcontrol\"; AGENTCONTROL_HOME=ac-test "
+            "setsid agentcontrol-daemon >log 2>&1 &",
+            "non vérifiable",
+        )
+
+    def test_mktemp_recognition_only_accepts_simple_safe_forms(self):
+        self.assert_allowed(
+            "AGENTCONTROL_HOME=$(mktemp --directory) "
+            "setsid agentcontrol-daemon >log 2>&1 &"
+        )
+        self.assert_blocked(
+            "AGENTCONTROL_HOME=$(mktemp -d /tmp/ac-daemon.XXXXXX) "
+            "setsid agentcontrol-daemon >log 2>&1 &",
+            "non vérifiable",
+        )
+        self.assert_blocked(
+            "AGENTCONTROL_HOME=$(mktemp -d foo.XXXXXX) "
+            "setsid agentcontrol-daemon >log 2>&1 &",
+            "non vérifiable",
+        )
+        self.assert_blocked(
+            "AGENTCONTROL_HOME=$(mktemp -d >/dev/null; printf '%s/.%s' \"$HOME\" agentcontrol) "
+            "setsid agentcontrol-daemon >log 2>&1 &",
+            "non vérifiable",
+        )
+        self.assert_blocked(
+            "export TMPDIR=\"$HOME/.agentcontrol\"; "
+            "AGENTCONTROL_HOME=$(mktemp -d) "
+            "setsid agentcontrol-daemon >log 2>&1 &",
+            "non vérifiable",
+        )
+        self.assert_blocked(
+            f"export TMPDIR={self.home}/.agentcontrol; "
+            "AGENTCONTROL_HOME=$(mktemp -d) "
+            "setsid agentcontrol-daemon >log 2>&1 &",
+            "non vérifiable",
+        )
+        self.assert_allowed(
+            "export TMPDIR=/var/tmp; AGENTCONTROL_HOME=$(mktemp -d) "
+            "setsid agentcontrol-daemon >log 2>&1 &"
+        )
+
     def test_setsid_or_nohup_without_background_still_blocks_foreground(self):
         self.assert_blocked(
             "AGENTCONTROL_HOME=/tmp/ac-test setsid agentcontrol-daemon",
@@ -151,6 +199,25 @@ class DetectionTests(unittest.TestCase):
     def test_mcp_stdio_subcommand_is_not_a_daemon_spawn(self):
         self.assert_allowed("agentcontrol-daemon mcp-serve")
         self.assert_allowed("/opt/agentcontrol/bin/agentcontrol-daemon mcp-serve")
+
+    def test_cargo_run_of_daemon_is_policy_checked(self):
+        self.assert_blocked("cargo run -p agentcontrol-daemon", "foreground")
+        self.assert_blocked("cargo run --package agentcontrol-daemon", "foreground")
+        self.assert_blocked("cargo +stable run --package=agentcontrol-daemon", "foreground")
+        self.assert_blocked("cargo --locked run --package=agentcontrol-daemon", "foreground")
+        self.assert_blocked("cargo --color never run --package=agentcontrol-daemon", "foreground")
+        self.assert_blocked("cargo -Zunstable-options run --package=agentcontrol-daemon", "foreground")
+        self.assert_blocked(
+            "cargo run --bin agentcontrol-daemon -- --help",
+            "--help",
+        )
+        self.assert_allowed("cargo run -p agentcontrol-daemon --help")
+        self.assert_allowed("cargo run -p acctl")
+        self.assert_allowed("cargo test --workspace")
+        self.assert_allowed(
+            "AGENTCONTROL_HOME=/tmp/ac-test "
+            "cargo run -p agentcontrol-daemon >log 2>&1 &"
+        )
 
     def test_legitimate_readonly_and_test_commands_are_allowed(self):
         self.assert_allowed("cargo test --workspace")

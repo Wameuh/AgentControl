@@ -15,7 +15,10 @@ Bloqué :
 - invocation avec `--help`/`-h` (le binaire n'a pas d'aide CLI — lire
   AGENTS.md ou la documentation du repo, ne pas « essayer » le binaire) ;
 - invocation sans `AGENTCONTROL_HOME` vérifiablement hors de
-  `~/.agentcontrol` (et hors du home effectif du démon live) ;
+  `~/.agentcontrol` (et hors du home effectif du démon live) ; les
+  chemins relatifs sont rejetés — le cwd effectif du shell n'est pas
+  statiquement fiable. Seul `mktemp -d`/`--directory` exact est reconnu
+  comme substitution sûre, avec un `TMPDIR` littéral isolé le cas échéant ;
 - `pkill`/`killall` à motif large visant daemon/devin/claude.
 
 Autorisé notamment : `cargo test` (ses instances sont internes), les
@@ -23,6 +26,10 @@ lectures/grep du binaire, `agentcontrol-daemon mcp-serve` (subcommand
 stdio, pas un démarrage de démon), les kills par pid exact, et les spawns
 isolés détachés (`AGENTCONTROL_HOME=/tmp/x setsid agentcontrol-daemon
 >log 2>&1 &`).
+
+`cargo run` est traité comme un spawn quand sa cible est explicitement
+le package/bin daemon ou `crates/daemon/Cargo.toml` ; la forme bare dont
+la cible dépend du cwd reste hors de portée statique.
 
 Tripwire : comme les autres hooks du repo, il analyse le texte shell de
 façon conservative. Les indirections dynamiques (`xargs`, scripts déjà
@@ -45,7 +52,6 @@ TRANSPARENT = {
 SHELLS = {"bash", "sh", "dash", "zsh", "ksh"}
 KILL_TOOLS = {"pkill", "killall", "killall5"}
 BROAD_KILL = re.compile(r"agentcontrol|daemon|devin|claude", re.I)
-MKTEMP_DIR = re.compile(r"(?:^|\s)--directory(?:\s|$)|(?:^|\s)-\w*d\w*(?:\s|$)")
 
 HELP_REASON = (
     "Spawn agentcontrol-daemon bloqué : --help/-h n'est pas une aide CLI "
@@ -66,9 +72,10 @@ HOME_REASON = (
     "racine isolée à la commande du démon elle-même."
 )
 DYNAMIC_HOME_REASON = (
-    "Spawn agentcontrol-daemon bloqué : AGENTCONTROL_HOME dynamique non "
-    "vérifiable par le hook. Utiliser `mktemp -d`, une valeur littérale "
-    "isolée, ou une variable assignée/exportée dans la même commande."
+    "Spawn agentcontrol-daemon bloqué : AGENTCONTROL_HOME relatif ou "
+    "dynamique non vérifiable par le hook. Utiliser `mktemp -d`, une "
+    "valeur littérale absolue isolée, ou une variable assignée/exportée "
+    "dans la même commande."
 )
 KILL_REASON_T = (
     "{tool} à motif large bloqué (daemon/devin/claude) : kill par pid "
@@ -414,23 +421,52 @@ def expand_user_home(value, env):
     return os.path.expanduser(value)
 
 
-def subst_replacement(body):
-    """Statically safe replacement for a command substitution, or None
-    when the hook cannot prove that it denotes an isolated temporary dir."""
-    compact = " ".join(body.strip().split())
-    if not compact:
+def static_literal_path(value, env):
+    """Absolute literal path usable in a proof, else None."""
+    if not value or "$" in value or "`" in value or "__AC_SUBST_" in value:
         return None
-    first = os.path.basename(compact.split(" ", 1)[0])
-    if first == "mktemp" and MKTEMP_DIR.search(compact) \
-            and ".agentcontrol" not in compact:
-        return "/tmp/ac-mktemp-isolated"
-    return None
+    value = expand_user_home(value, env)
+    if not os.path.isabs(value):
+        return None
+    return value
+
+
+def subst_replacement(body, shell_vars, env, base_env):
+    """Statically safe replacement for a command substitution, or None
+    when the hook cannot prove that it denotes an isolated temporary dir.
+
+    Only the exact forms `mktemp -d` / `mktemp --directory` are trusted.
+    Templates, additional options, redirections and sequences are all
+    unverifiable: the small convenience of recognizing them is not worth
+    reimplementing GNU mktemp semantics in this hook. Because even the
+    bare form honors TMPDIR, a non-default TMPDIR must itself be an
+    absolute literal outside the forbidden daemon homes.
+    """
+    try:
+        toks = shlex.split(body.strip(), posix=True)
+    except ValueError:
+        return None
+    if len(toks) != 2 or os.path.basename(toks[0]) != "mktemp" \
+            or toks[1] not in ("-d", "--directory"):
+        return None
+
+    raw_tmpdir = shell_vars.get("TMPDIR", env.get("TMPDIR"))
+    if raw_tmpdir is None or raw_tmpdir == "":
+        outdir = "/tmp"
+    else:
+        outdir = static_literal_path(raw_tmpdir, env)
+        if outdir is None:
+            return None
+    if forbidden_home(outdir, base_env):
+        return None
+    return os.path.join(norm_path(outdir), "ac-mktemp-isolated")
 
 
 VARIABLE = re.compile(r"\$(?:([A-Za-z_]\w*)|\{([A-Za-z_]\w*)(?::-([^}]*))?\})")
 
 
-def resolve_value(value, shell_vars, env, substs, depth=0, seen=None):
+def resolve_value(value, shell_vars, env, substs, depth=0, seen=None,
+                 base_env=None):
     """Resolve placeholders, shell variables, ~ and static substitutions.
     Returns None when a dynamic part remains unverifiable."""
     if depth > 8:
@@ -438,7 +474,7 @@ def resolve_value(value, shell_vars, env, substs, depth=0, seen=None):
     seen = set(seen or ())
     for key, body in substs.items():
         if key in value:
-            repl = subst_replacement(body)
+            repl = subst_replacement(body, shell_vars, env, base_env or env)
             if repl is None:
                 return None
             value = value.replace(key, repl)
@@ -452,7 +488,7 @@ def resolve_value(value, shell_vars, env, substs, depth=0, seen=None):
                 return default
             return None
         return resolve_value(raw, shell_vars, env, substs, depth + 1,
-                             seen | {name}) or original
+                             seen | {name}, base_env=base_env) or original
 
     changed = True
     while changed:
@@ -508,9 +544,8 @@ def effective_env(base_env, inv):
     return env
 
 
-def daemon_violation(toks, index, terminator, detached, env, shell_vars,
-                     substs, base_env):
-    args = toks[index + 1:]
+def daemon_args_violation(args, terminator, detached, env, shell_vars,
+                          substs, base_env):
     if args and args[0] == "mcp-serve":
         return None  # stdio subcommand: no daemon boot, no orphan reconcile
     if "--help" in args or "-h" in args:
@@ -521,12 +556,102 @@ def daemon_violation(toks, index, terminator, detached, env, shell_vars,
     raw_home = env.get("AGENTCONTROL_HOME")
     if raw_home is None or raw_home.strip() == "":
         return HOME_REASON
-    resolved = resolve_value(raw_home, shell_vars, env, substs)
-    if resolved is None:
+    resolved = resolve_value(raw_home, shell_vars, env, substs,
+                             base_env=base_env)
+    if resolved is None or not os.path.isabs(resolved):
         return DYNAMIC_HOME_REASON
     if forbidden_home(resolved, base_env):
         return HOME_REASON
     return None
+
+
+def daemon_violation(toks, index, terminator, detached, env, shell_vars,
+                     substs, base_env):
+    return daemon_args_violation(
+        toks[index + 1:], terminator, detached, env, shell_vars, substs,
+        base_env)
+
+
+def cargo_daemon_args(toks, index):
+    """Daemon argv passed by an explicit `cargo run` of this package/bin,
+    or None when the cargo invocation is not an obvious daemon boot.
+
+    Only explicit targets are recognized (`-p/--package`, `--bin`, or a
+    manifest path ending in crates/daemon/Cargo.toml). A bare `cargo run`
+    remains out of reach because its meaning depends on the shell cwd.
+    `--help` before `--` is cargo's own help and never boots the daemon.
+    """
+    j = index + 1
+    n = len(toks)
+    # Cargo global flags/toolchain prefix, enough for common invocations.
+    while j < n:
+        t = toks[j]
+        if t.startswith("+"):
+            j += 1
+            continue
+        if t in ("-q", "--quiet", "-v", "--verbose", "--locked",
+                 "--frozen", "--offline"):
+            j += 1
+            continue
+        if t in ("--config", "-Z", "--color"):
+            j += 2
+            continue
+        if t.startswith("-Z") and len(t) > 2:
+            j += 1
+            continue
+        if t.startswith("--config=") or t.startswith("--color="):
+            j += 1
+            continue
+        break
+    if j >= n or toks[j] not in ("run", "r"):
+        return None
+
+    target = False
+    cargo_help = False
+    passthrough = []
+    args = toks[j + 1:]
+    k = 0
+
+    def daemon_manifest(path):
+        norm = os.path.normpath(path)
+        return norm.endswith(os.path.join("crates", "daemon", "Cargo.toml"))
+
+    while k < len(args):
+        arg = args[k]
+        if arg == "--":
+            passthrough = args[k + 1:]
+            break
+        if arg in ("--help", "-h"):
+            cargo_help = True
+        if arg in ("-p", "--package", "--bin"):
+            if k + 1 < len(args) and args[k + 1] == DAEMON:
+                target = True
+            k += 2
+            continue
+        if arg.startswith("-p") and not arg.startswith("--") and len(arg) > 2:
+            if arg[2:] == DAEMON:
+                target = True
+            k += 1
+            continue
+        if arg.startswith("--package=") or arg.startswith("--bin="):
+            if arg.split("=", 1)[1] == DAEMON:
+                target = True
+            k += 1
+            continue
+        if arg == "--manifest-path":
+            if k + 1 < len(args) and daemon_manifest(args[k + 1]):
+                target = True
+            k += 2
+            continue
+        if arg.startswith("--manifest-path="):
+            if daemon_manifest(arg.split("=", 1)[1]):
+                target = True
+            k += 1
+            continue
+        k += 1
+    if not target or cargo_help:
+        return None
+    return passthrough
 
 
 def kill_violation(toks, index):
@@ -633,6 +758,14 @@ def scan_command(cmd, env, shell_vars=None, substs=None, inherited_detach=False,
                 substs, live_env)
             if hit:
                 return hit
+        elif exe == "cargo":
+            cargo_args = cargo_daemon_args(toks, index)
+            if cargo_args is not None:
+                hit = daemon_args_violation(
+                    cargo_args, terminator, detached, env_for_cmd,
+                    shell_vars, substs, live_env)
+                if hit:
+                    return hit
         elif exe in KILL_TOOLS:
             hit = kill_violation(toks, index)
             if hit:
