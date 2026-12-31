@@ -115,6 +115,15 @@
   `use tauri::Manager`.
 - Never stop/restart/replace a running `agentcontrol-daemon` — it
   hosts live agent sessions; redeployment is the maintainer's job.
+- Never invoke the `agentcontrol-daemon` binary casually from an agent
+  shell either: no long-lived foreground process, and no
+  `agentcontrol-daemon --help`/`-h` "just to see" — the binary has no
+  safe help probe. Disposable test instances belong to the cargo
+  integration-test harness; when a manual instance is truly required,
+  apply `AGENTCONTROL_HOME` outside `~/.agentcontrol` to the daemon
+  command itself, start it detached (`setsid … >log 2>&1 &`), note the
+  exact pid, and kill that pid only — never a broad `pkill`/`killall`
+  on daemon/devin/claude patterns.
 
 Deeper internals (orchestrator pipeline, agent profiles, review
 service, release runbook): [docs/maintainer.md](docs/maintainer.md).
