@@ -2315,6 +2315,12 @@ impl Session {
         if busy {
             return;
         }
+        // Second contrôle juste avant la transition : un prompt
+        // poussé entre le test `busy` et set_state serait
+        // rétrogradé à tort (review #652, note non bloquante).
+        if self.active_prompts.load(Ordering::SeqCst) > 0 {
+            return;
+        }
         if self.meta.lock().unwrap().state == "working" {
             self.set_state("idle");
         }

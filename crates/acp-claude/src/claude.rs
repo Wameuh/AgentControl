@@ -1786,12 +1786,18 @@ async fn handle_result(shared: &Arc<Shared>, v: &Value) {
                     // second solde le signal d'activité background ;
                     // le premier n'y touche pas — le sidechain peut
                     // continuer.
-                    let late_hit = q
-                        .late_results
-                        .iter()
-                        .any(|c| c.uuids.is_empty() || c.uuids.iter().any(|u| list.contains(u)));
-                    if late_hit {
-                        q.late_results.pop_front();
+                    // Retirer le crédit EFFECTIVEMENT concordant —
+                    // pas la tête : avec plusieurs crédits (deux
+                    // prompts soldés par fallback), un late-result
+                    // du second arrivant avant celui du premier
+                    // étiquetterait les crédits restants faux et un
+                    // late-result légitime serait classé « tour
+                    // autonome » (#652 review r3).
+                    let late_hit = q.late_results.iter().position(|c| {
+                        c.uuids.is_empty() || c.uuids.iter().any(|u| list.contains(u))
+                    });
+                    if let Some(i) = late_hit {
+                        q.late_results.remove(i);
                         Pop::Late
                     } else {
                         Pop::Waiter(None)
@@ -1830,16 +1836,15 @@ async fn handle_result(shared: &Arc<Shared>, v: &Value) {
                     None => {
                         q.waiters = drained.into_iter().collect();
                         consume_turn_end(&mut q, std::slice::from_ref(&u), false);
-                        // Même discrimination que le chemin Full :
-                        // crédit concordant = late-result absorbé,
-                        // sinon tour autonome → clôt le signal
-                        // d'activité background (#585).
+                        // Même discrimination que le chemin Full —
+                        // retrait du crédit concordant par position,
+                        // pas de la tête (voir ci-dessus, #652 r3).
                         let late_hit = q
                             .late_results
                             .iter()
-                            .any(|c| c.uuids.is_empty() || c.uuids.contains(&u));
-                        if late_hit {
-                            q.late_results.pop_front();
+                            .position(|c| c.uuids.is_empty() || c.uuids.contains(&u));
+                        if let Some(i) = late_hit {
+                            q.late_results.remove(i);
                             Pop::Late
                         } else {
                             Pop::Waiter(None)
@@ -1876,6 +1881,11 @@ async fn handle_result(shared: &Arc<Shared>, v: &Value) {
     let senders: Vec<oneshot::Sender<Result<Value, RpcError>>> = match pop {
         Pop::Late => {
             tracing::info!("claude result absorbed by post-fallback late-result credit");
+            // Le result absorbé solde la continuation du tour :
+            // clôturer le signal background — SAUF si un tool_use
+            // sidechain est encore en vol (sa chaîne produira les
+            // frames qui solderont, #652 review r3).
+            turnwatch::note_bg_end_unless_sidechain_tools(shared);
             return;
         }
         Pop::Uuid(v) => v,

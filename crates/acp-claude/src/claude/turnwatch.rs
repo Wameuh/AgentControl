@@ -415,6 +415,17 @@ fn drain_overdue_ends(shared: &Shared) {
             // jamais enregistré) : rien à résoudre, pas de crédit.
         }
     }
+    if !resolved.is_empty() {
+        // Même solde que handle_result : la transition idle est
+        // gérée par prompt_rpc — on efface le signal background,
+        // puis on le ré-arme si un tool_use sidechain émis pendant
+        // le tour tourne encore. Sans ça, un end_turn suivi d'un
+        // result PERDU laissait la session « idle » pendant tout le
+        // silence de l'outil — le même trou que le chemin result,
+        // par le fallback (#652 review r3).
+        clear_bg_activity(shared);
+        arm_bg_for_sidechain_tools(shared);
+    }
     for (stop, tx) in resolved {
         // Trace explicite : ce n'est PAS le chemin nominal — le bug
         // upstream (result absent) reste visible dans les logs et le fil.
@@ -472,6 +483,26 @@ pub(crate) fn note_bg_end(shared: &Shared) {
             "sessionUpdate": "agent_activity",
             "active": false,
         }));
+    }
+}
+
+/// Clôture du signal background à la fin d'un tour ABSORBÉ
+/// (late-result d'un tour soldé par fallback, #652 review r3) : le
+/// résultat solde la continuation du tour, mais un tool_use
+/// sidechain encore en vol continue de travailler — son tool_result
+/// et la suite de sa chaîne solderont le signal. Sans outil
+/// sidechain suivi, aucune frame ne viendra : on clôt ici, sinon
+/// `bg_active` restait vrai à jamais et la session ne repassait
+/// plus jamais « idle ».
+pub(crate) fn note_bg_end_unless_sidechain_tools(shared: &Shared) {
+    let close = {
+        let mut q = shared.prompts.lock().unwrap();
+        let max = shared.timings.tool_inflight_max;
+        q.sidechain_tools.retain(|_, since| since.elapsed() < max);
+        q.sidechain_tools.is_empty()
+    };
+    if close {
+        note_bg_end(shared);
     }
 }
 

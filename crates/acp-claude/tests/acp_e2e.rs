@@ -3155,6 +3155,85 @@ async fn sidechain_tool_in_flight_at_result_arms_agent_activity() {
 }
 
 #[tokio::test]
+async fn fallback_resolution_arms_agent_activity_for_sidechain_tool() {
+    // #652 review r3 : le result du tour principal est PERDU — le
+    // prompt est soldé par le fallback end_turn. Un tool_use de
+    // sidechain émis pendant le tour tourne encore : sans armement
+    // sur le chemin fallback, la session restait « idle » pendant
+    // tout le silence de l'outil.
+    let turn = json!([
+        {"type":"assistant","parent_tool_use_id":"toolu_task",
+         "message":{"role":"assistant","content":[
+            {"type":"tool_use","id":"toolu_sub","name":"Bash",
+             "input":{"command":"sleep 60"}}
+         ]}},
+        asst_end("main done"),
+        // PAS de result — le fallback (~200 ms, fast_env) soldera.
+        // Silence pendant l'outil : aucune frame n'arrive.
+        {"_sleep":0.6},
+        {"type":"user","parent_tool_use_id":"toolu_task",
+         "message":{"role":"user","content":[
+            {"type":"tool_result","tool_use_id":"toolu_sub",
+             "content":[{"type":"text","text":"done"}]}
+         ]}},
+        bg_asst("sub continues"),
+        ok_result(),
+    ]);
+    let mut scen = init_scenario(json!([turn]));
+    scen["default_turn"] = json!([]);
+    scen["_env"] = fast_env();
+    let (mut c, _d) = start(scen).await;
+    let r = handshake(&mut c).await;
+    let sid = r["sessionId"].as_str().unwrap().to_string();
+
+    let v = send_prompt(&mut c, &sid, "hi").await;
+    assert_eq!(v["result"]["stopReason"], "end_turn");
+    assert_eq!(fallback_notices(&c).len(), 1);
+
+    // active:true armé À la résolution fallback (outil sidechain en
+    // vol), active:false à la clôture du tour absorbé.
+    let acts = wait_activities(&mut c, 2).await;
+    assert_eq!(acts, vec![true, false], "agent_activity: {acts:?}");
+}
+
+#[tokio::test]
+async fn absorbed_late_result_closes_bg_activity() {
+    // #652 review r3 : fallback solde le tour, la continuation
+    // (stop hook decision=block, reprise) émet des frames hors
+    // prompt → agent_activity:true. Le result final du tour arrive
+    // ensuite et est ABSORBÉ par le crédit de late-result — sans
+    // clôture, bg_active restait vrai à jamais et la session ne
+    // repassait plus « idle ».
+    let turn = json!([
+        asst_end("done"),
+        // Pas de result → fallback à ~200 ms.
+        {"_sleep":0.5},
+        // Continuation hors prompt : arme agent_activity.
+        {"type":"assistant","message":{"role":"assistant","content":[
+            {"type":"text","text":"retrying after hook"}
+        ]}},
+        // Result tardif du tour soldé → absorbé par le crédit.
+        ok_result(),
+        // Aucune frame ensuite : le signal DOIT être soldé ici.
+        {"_sleep":0.3},
+    ]);
+    let mut scen = init_scenario(json!([turn]));
+    scen["default_turn"] = json!([]);
+    scen["_env"] = fast_env();
+    let (mut c, _d) = start(scen).await;
+    let r = handshake(&mut c).await;
+    let sid = r["sessionId"].as_str().unwrap().to_string();
+
+    let v = send_prompt(&mut c, &sid, "hi").await;
+    assert_eq!(v["result"]["stopReason"], "end_turn");
+
+    // La continuation arme true, le result absorbé solde false —
+    // et rien d'autre : pas de working fantôme résiduel.
+    let acts = wait_activities(&mut c, 2).await;
+    assert_eq!(acts, vec![true, false], "agent_activity: {acts:?}");
+}
+
+#[tokio::test]
 async fn replay_frames_after_result_do_not_emit_agent_activity() {
     // #652 review : une frame isReplay après le result n'est PAS du
     // travail live — elle ne doit pas armer agent_activity (sinon
