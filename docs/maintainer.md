@@ -152,7 +152,10 @@ Relative homes are rejected because the effective shell cwd is not
 reliably visible to a lexical hook; only exact `mktemp -d` /
 `mktemp --directory` substitutions are trusted (with a literal isolated
 `TMPDIR` when set), and bare `cargo run` stays outside static scope
-because its target depends on that cwd.
+because its target depends on that cwd. Environment proof is straight-
+line and quote-aware: assignments/exports are frozen when they execute,
+external shells inherit only exported variables, and mutations under
+control flow or in subshells/pipelines are ignored rather than trusted.
 
 **Waiting = `ac-wait`, never in-turn**: any wait longer than ~1 min
 (CI checks, `/mr review` verdict, merge watch, long builds)

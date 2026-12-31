@@ -31,6 +31,14 @@ isolés détachés (`AGENTCONTROL_HOME=/tmp/x setsid agentcontrol-daemon
 le package/bin daemon ou `crates/daemon/Cargo.toml` ; la forme bare dont
 la cible dépend du cwd reste hors de portée statique.
 
+La preuve d'environnement est volontairement straight-line : les valeurs
+sont figées au moment de chaque assignment/export, les shells externes
+ne voient que les variables exportées (`eval` garde le shell courant),
+les quotes simples/échappements ne sont jamais résolus comme des
+expansions, et les mutations sous contrôle de flux (`if`, `&&`, pipeline,
+subshell) ne comptent pas comme preuve — seul l'inline direct de la
+commande daemon reste alors utilisable.
+
 Tripwire : comme les autres hooks du repo, il analyse le texte shell de
 façon conservative. Les indirections dynamiques (`xargs`, scripts déjà
 écrits sur disque, `python -c`…) restent hors de portée — la règle
@@ -43,6 +51,7 @@ import shlex
 import sys
 
 DAEMON = "agentcontrol-daemon"
+DAEMON_HOME = "AGENTCONTROL_HOME"
 ASSIGN = re.compile(r"^([A-Za-z_]\w*)=(.*)$")
 TRANSPARENT = {
     "then", "do", "else", "elif", "if", "while", "until", "for", "fi",
@@ -52,6 +61,9 @@ TRANSPARENT = {
 SHELLS = {"bash", "sh", "dash", "zsh", "ksh"}
 KILL_TOOLS = {"pkill", "killall", "killall5"}
 BROAD_KILL = re.compile(r"agentcontrol|daemon|devin|claude", re.I)
+# Valeur impossible à prouver : conserve un `$` pour que resolve_value()
+# rejette toujours la variable si elle finit dans AGENTCONTROL_HOME.
+UNRESOLVABLE = "$<ac-unresolvable>"
 
 HELP_REASON = (
     "Spawn agentcontrol-daemon bloqué : --help/-h n'est pas une aide CLI "
@@ -287,16 +299,117 @@ def clean_redirections(toks):
     return out
 
 
+class ShellToken(str):
+    """Token text plus an expansion-aware view of the same length.
+
+    `expansion` replaces `$`/`~` by NUL when shell quoting or escaping makes
+    them literal at this lexical level. NUL cannot occur in shell text, so
+    downstream resolution only expands dollars that are truly active while
+    nested shells can still receive the plain `str` text unchanged.
+    """
+
+    def __new__(cls, text, expansion):
+        obj = str.__new__(cls, text)
+        obj.expansion = expansion
+        return obj
+
+
 def shell_tokenize(segment):
-    try:
-        return clean_redirections(shlex.split(segment, posix=True))
-    except ValueError:
+    """Small quote-aware lexer for the shell subset scanned by this hook.
+
+    shlex strips quoting without preserving whether a `$`/`~` was active.
+    That loss is unsound here: a single-quoted variable must stay a literal,
+    cwd-dependent path instead of being resolved as a proof of isolation.
+    """
+    tokens = []
+    buf = []
+    exp = []
+    quote = None
+    started = False
+    i = 0
+    n = len(segment)
+
+    def append(c, expansion_active=True):
+        buf.append(c)
+        if c in "$~" and not expansion_active:
+            exp.append("\0")
+        else:
+            exp.append(c)
+
+    def finish():
+        nonlocal buf, exp, started
+        if started or buf:
+            tokens.append(ShellToken("".join(buf), "".join(exp)))
+        buf = []
+        exp = []
+        started = False
+
+    while i < n:
+        c = segment[i]
+        if quote == "'":
+            if c == "'":
+                quote = None
+            else:
+                append(c, expansion_active=False)
+            i += 1
+            continue
+        if c == "\\":
+            started = True
+            if i + 1 >= n:
+                append(c, expansion_active=False)
+                i += 1
+                continue
+            nxt = segment[i + 1]
+            if quote == '"' and nxt not in '$`"\\\n':
+                append(c)
+                i += 1
+                continue
+            if nxt == "\n":
+                i += 2
+                continue
+            append(nxt, expansion_active=False)
+            i += 2
+            continue
+        if quote == '"':
+            if c == '"':
+                quote = None
+            else:
+                append(c, expansion_active=(c == "$"))
+            i += 1
+            continue
+
+        # Unquoted text.
+        if c in " \t":
+            finish()
+            i += 1
+            continue
+        if c in "'\"":
+            started = True
+            quote = c
+            i += 1
+            continue
+        started = True
+        if c == "~":
+            active = len(buf) == 0 or (buf and buf[-1] in "=:")
+            append(c, expansion_active=active)
+        else:
+            append(c, expansion_active=True)
+        i += 1
+
+    if quote is not None:
         return []
+    finish()
+    return clean_redirections(tokens)
 
 
 def assignment(token):
-    m = ASSIGN.fullmatch(token)
-    return (m.group(1), m.group(2)) if m else None
+    text = str(token)
+    m = ASSIGN.fullmatch(text)
+    if not m:
+        return None
+    expansion = getattr(token, "expansion", text)
+    prefix = len(m.group(1)) + 1
+    return m.group(1), expansion[prefix:]
 
 
 def parse_invocation(toks):
@@ -397,18 +510,19 @@ def parse_invocation(toks):
 
 
 def nested_script(toks, index):
+    """(script, same_shell) for eval/nested shells, else None."""
     if index >= len(toks):
         return None
     base = os.path.basename(toks[index])
     if base == "eval":
         script = " ".join(toks[index + 1:])
-        return script or None
+        return (script, True) if script else None
     if base not in SHELLS:
         return None
     for j in range(index + 1, len(toks) - 1):
         t = toks[j]
         if t == "-c" or (t.startswith("-") and not t.startswith("--") and "c" in t[1:]):
-            return toks[j + 1]
+            return toks[j + 1], False
         if not t.startswith("-"):
             break
     return None
@@ -513,7 +627,59 @@ def resolve_value(value, shell_vars, env, substs, depth=0, seen=None,
             break
     if "$" in value or "`" in value or "__AC_SUBST_" in value:
         return None
-    return expand_user_home(value, env)
+    home_env = dict(env)
+    if "HOME" in shell_vars:
+        home_env["HOME"] = shell_vars["HOME"]
+    value = expand_user_home(value, home_env)
+    if "$" in value or "`" in value or "__AC_SUBST_" in value:
+        return None
+    return value
+
+
+def freeze_value(raw, shell_vars, env, substs, base_env):
+    """Value as expanded by the shell at assignment/invocation time.
+
+    Shell assignments copy the expansion produced when they execute; resolving
+    their RHS lazily at daemon invocation would incorrectly use later variable
+    mutations. Unproven values stay poisonous instead of falling back to an
+    inherited or final value.
+    """
+    resolved = resolve_value(raw, shell_vars, env, substs, base_env=base_env)
+    return resolved if resolved is not None else UNRESOLVABLE
+
+
+def assign_shell_value(name, raw, shell_vars, exported, substs, live_env):
+    frozen = freeze_value(raw, shell_vars, exported, substs, live_env)
+    shell_vars[name] = frozen
+    # An exported shell variable is a single binding: a later assignment
+    # updates the environment seen by children too. `exported` also doubles
+    # as the set of export marks; valueless `export x` is represented by "".
+    if name in exported:
+        exported[name] = frozen
+
+
+VARREF = re.compile(r"\$([A-Za-z_]\w*)|\$\{([A-Za-z_]\w*)")
+
+
+def freeze_invocation(inv, shell_vars, exported, substs, live_env):
+    """Freeze env overlays when the analyzed simple command starts.
+
+    References to names also assigned in the same overlay are deliberately
+    rejected: prefix assignments and `env` operands have different expansion
+    semantics, and a lexical tripwire should not guess which one applies.
+    """
+    frozen = dict(inv)
+    overlay = {}
+    names = set(inv["overlay"])
+    for name, raw in inv["overlay"].items():
+        refs = {m.group(1) or m.group(2) for m in VARREF.finditer(raw)}
+        if refs & names:
+            overlay[name] = UNRESOLVABLE
+        else:
+            overlay[name] = freeze_value(
+                raw, shell_vars, exported, substs, live_env)
+    frozen["overlay"] = overlay
+    return frozen
 
 
 def norm_path(path):
@@ -686,6 +852,31 @@ def kill_violation(toks, index):
     return None
 
 
+CONTROL_KEYWORDS = {
+    "if", "then", "elif", "else", "fi", "while", "until", "for",
+    "do", "done", "case", "esac", "select", "coproc",
+}
+CONTROL_TERMINATORS = {"&&", "||", "|", "|&", "(", ")"}
+
+
+def env_mutations_provable(segments):
+    """Whether straight-line shell env mutations can be trusted as proof.
+
+    This scanner flattens shell control flow. When any branch, pipeline or
+    subshell is present, mutations may be conditional or may happen in a
+    child process; ignoring all shell-level mutations is conservative and
+    avoids turning a merely possible assignment into a proof of isolation.
+    Inline assignments on the daemon invocation itself remain usable.
+    """
+    for segment, terminator in segments:
+        if terminator in CONTROL_TERMINATORS:
+            return False
+        toks = shell_tokenize(segment)
+        if toks and toks[0] in CONTROL_KEYWORDS:
+            return False
+    return True
+
+
 def scan_command(cmd, env, shell_vars=None, substs=None, inherited_detach=False,
                  depth=0, live_env=None):
     """First violation in a shell command string, or None."""
@@ -702,37 +893,62 @@ def scan_command(cmd, env, shell_vars=None, substs=None, inherited_detach=False,
     live_env = dict(env if live_env is None else live_env)
     exported = dict(env)
 
-    for segment, terminator in shell_segments(protected):
+    segments = shell_segments(protected)
+    mutation_proof = env_mutations_provable(segments)
+
+    for segment, terminator in segments:
         toks = shell_tokenize(segment)
         if not toks:
             continue
 
         first = os.path.basename(toks[0])
+        mutations_persist = mutation_proof and terminator != "&"
         if first in ("export", "readonly", "declare", "local", "typeset"):
+            if not mutations_persist:
+                continue
             unexport = first == "export" and "-n" in toks[1:]
+            positive_export = (first == "export" and not unexport) or "-x" in toks[1:]
             for token in toks[1:]:
                 got = assignment(token)
                 if got:
-                    shell_vars[got[0]] = got[1]
-                    if (first == "export" and not unexport) or "-x" in toks[1:]:
-                        exported[got[0]] = got[1]
+                    assign_shell_value(
+                        got[0], got[1], shell_vars, exported, substs, live_env)
+                    if positive_export:
+                        exported[got[0]] = shell_vars[got[0]]
+                    elif got[0] == DAEMON_HOME:
+                        # Policy is stricter than shell truth here: because
+                        # AGENTCONTROL_HOME is normally already exported in an
+                        # agent session, a plain reassignment would technically
+                        # propagate. The repo rule nevertheless requires an
+                        # explicit inline/exported proof; keep the shell value
+                        # for a later `export AGENTCONTROL_HOME`, but poison
+                        # implicit propagation to children.
+                        exported[got[0]] = UNRESOLVABLE
                     continue
                 if first == "export" and re.fullmatch(r"[A-Za-z_]\w*", token):
                     if unexport:
                         exported.pop(token, None)
-                    elif token in shell_vars:
-                        exported[token] = shell_vars[token]
+                    else:
+                        exported[token] = shell_vars.get(
+                            token, exported.get(token, ""))
             continue
         if first == "unset":
+            if not mutations_persist:
+                continue
             for name in toks[1:]:
                 if re.fullmatch(r"[A-Za-z_]\w*", name):
                     shell_vars.pop(name, None)
                     exported.pop(name, None)
             continue
         if all(assignment(t) for t in toks):
+            if not mutations_persist:
+                continue
             for token in toks:
                 got = assignment(token)
-                shell_vars[got[0]] = got[1]
+                assign_shell_value(
+                    got[0], got[1], shell_vars, exported, substs, live_env)
+                if got[0] == DAEMON_HOME:
+                    exported[got[0]] = UNRESOLVABLE
             continue
 
         inv = parse_invocation(toks)
@@ -740,11 +956,17 @@ def scan_command(cmd, env, shell_vars=None, substs=None, inherited_detach=False,
         if index >= len(toks):
             continue
         detached = inherited_detach or terminator == "&"
+        inv = freeze_invocation(inv, shell_vars, exported, substs, live_env)
         env_for_cmd = effective_env(exported, inv)
 
-        inner = nested_script(toks, index)
-        if inner is not None:
-            hit = scan_command(inner, env_for_cmd, shell_vars, substs,
+        nested = nested_script(toks, index)
+        if nested is not None:
+            inner, same_shell = nested
+            # eval runs in this shell and sees unexported variables; an
+            # external shell only receives the exported environment (already
+            # present in env_for_cmd), never the parent's shell-local bindings.
+            child_vars = shell_vars if same_shell else {}
+            hit = scan_command(inner, env_for_cmd, child_vars, substs,
                                inherited_detach=detached, depth=depth + 1,
                                live_env=live_env)
             if hit:

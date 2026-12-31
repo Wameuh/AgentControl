@@ -175,6 +175,91 @@ class DetectionTests(unittest.TestCase):
             "setsid agentcontrol-daemon >log 2>&1 &"
         )
 
+    def test_assignment_and_export_values_are_frozen_at_assignment_time(self):
+        self.assert_blocked(
+            "tmp=\"$HOME/.agentcontrol\"; export AGENTCONTROL_HOME=\"$tmp\"; "
+            "tmp=/tmp/ac-test; setsid agentcontrol-daemon >log 2>&1 &",
+            "AGENTCONTROL_HOME",
+        )
+        self.assert_allowed(
+            "tmp=\"$HOME/.agentcontrol\"; export tmp; tmp=/tmp/ac-test; "
+            "sh -c 'AGENTCONTROL_HOME=\"$tmp\" setsid agentcontrol-daemon >log 2>&1 &'"
+        )
+        self.assert_blocked(
+            "tmp=/tmp/ac-test; export tmp; tmp=\"$HOME/.agentcontrol\"; "
+            "sh -c 'AGENTCONTROL_HOME=\"$tmp\" setsid agentcontrol-daemon >log 2>&1 &'",
+            "AGENTCONTROL_HOME",
+        )
+
+    def test_single_quoted_variables_and_tilde_stay_literal(self):
+        self.assert_blocked(
+            "tmp=/tmp/ac-test; AGENTCONTROL_HOME='$tmp' "
+            "setsid agentcontrol-daemon >log 2>&1 &",
+            "non vérifiable",
+        )
+        self.assert_blocked(
+            "AGENTCONTROL_HOME='~/ac-test' "
+            "setsid agentcontrol-daemon >log 2>&1 &",
+            "non vérifiable",
+        )
+        self.assert_allowed(
+            "tmp=/tmp/ac-test; AGENTCONTROL_HOME=\"$tmp\" "
+            "setsid agentcontrol-daemon >log 2>&1 &"
+        )
+
+    def test_nested_shell_does_not_inherit_unexported_shell_variables(self):
+        self.assert_blocked(
+            "tmp=/tmp/ac-test; "
+            "sh -c 'AGENTCONTROL_HOME=\"$tmp\" setsid agentcontrol-daemon >log 2>&1 &'",
+            "non vérifiable",
+        )
+        self.assert_allowed(
+            "tmp=/tmp/ac-test; export tmp; "
+            "sh -c 'AGENTCONTROL_HOME=\"$tmp\" setsid agentcontrol-daemon >log 2>&1 &'"
+        )
+        self.assert_allowed(
+            "tmp=/tmp/ac-test; "
+            "eval 'AGENTCONTROL_HOME=\"$tmp\" setsid agentcontrol-daemon >log 2>&1 &'"
+        )
+
+    def test_mktemp_tmpdir_is_frozen_at_substitution_time(self):
+        self.assert_blocked(
+            "export TMPDIR=\"$HOME/.agentcontrol\"; home=$(mktemp -d); "
+            "export TMPDIR=/tmp; AGENTCONTROL_HOME=\"$home\" "
+            "setsid agentcontrol-daemon >log 2>&1 &",
+            "non vérifiable",
+        )
+        self.assert_allowed(
+            "export TMPDIR=/tmp; home=$(mktemp -d); "
+            "export TMPDIR=\"$HOME/.agentcontrol\"; AGENTCONTROL_HOME=\"$home\" "
+            "setsid agentcontrol-daemon >log 2>&1 &"
+        )
+
+    def test_control_flow_env_mutations_are_not_proof(self):
+        forbidden = f"{self.home}/.agentcontrol"
+        self.assert_blocked(
+            f"export AGENTCONTROL_HOME={forbidden}; "
+            "if false; then export AGENTCONTROL_HOME=/tmp/ac-test; fi; "
+            "setsid agentcontrol-daemon >log 2>&1 &",
+            "AGENTCONTROL_HOME",
+        )
+        self.assert_blocked(
+            f"export AGENTCONTROL_HOME={forbidden}; "
+            "false && export AGENTCONTROL_HOME=/tmp/ac-test; "
+            "setsid agentcontrol-daemon >log 2>&1 &",
+            "AGENTCONTROL_HOME",
+        )
+        self.assert_blocked(
+            f"export AGENTCONTROL_HOME={forbidden}; "
+            "(export AGENTCONTROL_HOME=/tmp/ac-test); "
+            "setsid agentcontrol-daemon >log 2>&1 &",
+            "AGENTCONTROL_HOME",
+        )
+        self.assert_allowed(
+            "if true; then echo ok; fi; "
+            "AGENTCONTROL_HOME=/tmp/ac-test setsid agentcontrol-daemon >log 2>&1 &"
+        )
+
     def test_assignment_scoped_to_another_command_does_not_isolate_daemon(self):
         self.assert_blocked(
             "AGENTCONTROL_HOME=/tmp/ac-test cd /tmp; "
