@@ -416,15 +416,11 @@ fn drain_overdue_ends(shared: &Shared) {
         }
     }
     if !resolved.is_empty() {
-        // Même solde que handle_result : la transition idle est
-        // gérée par prompt_rpc — on efface le signal background,
-        // puis on le ré-arme si un tool_use sidechain émis pendant
-        // le tour tourne encore. Sans ça, un end_turn suivi d'un
-        // result PERDU laissait la session « idle » pendant tout le
-        // silence de l'outil — le même trou que le chemin result,
-        // par le fallback (#652 review r3).
-        clear_bg_activity(shared);
-        arm_bg_for_sidechain_tools(shared);
+        // Même solde que handle_result : clôture/armement du signal
+        // background à la résolution du dernier waiter — un tool
+        // sidechain en vol n'est plus invisible, un épisode soldé
+        // par le fallback est clôturé (reviews #652 r2/r3/r5).
+        settle_bg_on_waiter_resolution(shared);
     }
     for (stop, tx) in resolved {
         // Trace explicite : ce n'est PAS le chemin nominal — le bug
@@ -506,39 +502,61 @@ pub(crate) fn note_bg_end_unless_sidechain_tools(shared: &Shared) {
     }
 }
 
-/// Remise à zéro SILENCIEUSE du signal background : un result a
-/// résolu des waiters — la transition idle est gérée par le
-/// prompt_rpc côté démon ; la prochaine activité hors prompt
-/// (waiters à nouveau vides) re-signalera `active:true`.
-pub(crate) fn clear_bg_activity(shared: &Shared) {
-    shared.prompts.lock().unwrap().bg_active = false;
-}
-
-/// Au moment où le DERNIER waiter est résolu : un tool_use de
-/// sidechain émis pendant le tour peut encore tourner — long outil
-/// sans aucune frame avant son tool_result (#652 review r2). Les
-/// frames de sa chaîne ont été ignorées par note_bg_activity
-/// (waiters non vides à l'époque) : on arme le signal MAINTENANT,
-/// sans attendre la prochaine frame. Re-vérifié sous verrou :
-/// waiters encore présents (prompt suivant en vol), épisode déjà
-/// armé ou sidechain orphelin évincé → no-op.
-pub(crate) fn arm_bg_for_sidechain_tools(shared: &Shared) {
-    let emit = {
+/// Solde du signal background à la résolution d'un waiter — result
+/// normal ou fallback end_turn (#652 review r5). Trois cas :
+///
+/// - épisode OUVERT sans outil sidechain suivi : ce result a soldé
+///   le travail — émettre `active:false`. L'effacement silencieux
+///   laissait le drapeau démon vrai à jamais quand la completion
+///   d'une task était absorbée par le tour suivant (message fusionné
+///   pendant un tour, #515) : plus aucune frame ne venait solder.
+/// - pas d'épisode mais tool_use sidechain en vol : armer
+///   `active:true` — son silence d'exécution est la fenêtre idle
+///   du bug (review r2).
+/// - épisode ouvert AVEC outil sidechain : rien — la chaîne
+///   continue, elle soldera elle-même.
+///
+/// `waiters` est relu sous verrou : appelé seulement quand le
+/// DERNIER waiter vient d'être résolu côté appelant, mais un
+/// prompt suivant a pu s'enregistrer entre-temps.
+pub(crate) fn settle_bg_on_waiter_resolution(shared: &Shared) {
+    enum Act {
+        None,
+        Close,
+        Arm,
+    }
+    let act = {
         let mut q = shared.prompts.lock().unwrap();
         let max = shared.timings.tool_inflight_max;
         q.sidechain_tools.retain(|_, since| since.elapsed() < max);
-        if !q.waiters.is_empty() || q.bg_active || q.sidechain_tools.is_empty() {
-            false
-        } else {
+        if q.bg_active {
+            if q.sidechain_tools.is_empty() {
+                q.bg_active = false;
+                Act::Close
+            } else {
+                Act::None
+            }
+        } else if q.waiters.is_empty() && !q.sidechain_tools.is_empty() {
             q.bg_active = true;
-            true
+            Act::Arm
+        } else {
+            Act::None
         }
     };
-    if emit {
-        shared.update(json!({
-            "sessionUpdate": "agent_activity",
-            "active": true,
-        }));
+    match act {
+        Act::Close => {
+            shared.update(json!({
+                "sessionUpdate": "agent_activity",
+                "active": false,
+            }));
+        }
+        Act::Arm => {
+            shared.update(json!({
+                "sessionUpdate": "agent_activity",
+                "active": true,
+            }));
+        }
+        Act::None => {}
     }
 }
 

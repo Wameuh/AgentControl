@@ -1472,8 +1472,8 @@ async fn handle_assistant(shared: &Arc<Shared>, v: &Value) {
             q.tools_in_flight
                 .insert(id.clone(), std::time::Instant::now());
             // Tool de sidechain : peut survivre à la résolution du
-            // prompt principal — arm_bg_for_sidechain_tools s'en
-            // sert à la clôture du dernier waiter (#652 review r2).
+            // prompt principal — settle_bg_on_waiter_resolution s'en
+            // sert pour armer/clore le signal (#652 reviews).
             if sidechain {
                 q.sidechain_tools
                     .insert(id.clone(), std::time::Instant::now());
@@ -1901,17 +1901,15 @@ async fn handle_result(shared: &Arc<Shared>, v: &Value) {
         turnwatch::note_bg_end_unless_sidechain_tools(shared);
         return;
     }
-    // Un prompt est résolu : l'idle qui suit est géré par le
-    // prompt_rpc — on solde silencieusement le signal background ;
-    // si le sidechain continue, le prochain événement hors prompt
-    // le re-signalera.
-    turnwatch::clear_bg_activity(shared);
-    // …sauf si un tool_use de sidechain émis PENDANT ce tour tourne
-    // encore : aucune frame ne viendra avant son tool_result — le
-    // silence de l'outil serait exactement la fenêtre idle du bug
-    // (#652 review r2). Le dernier waiter résolu → arme tout de
-    // suite (no-op si d'autres waiters restent ou déjà armé).
-    turnwatch::arm_bg_for_sidechain_tools(shared);
+    // Un prompt est résolu : solde du signal background — clôture
+    // active:false si l'épisode est mort avec ce tour (sinon le
+    // drapeau démon restait vrai à jamais, review #652 r5), armement
+    // active:true si un tool_use sidechain émis pendant le tour
+    // tourne encore (silence de l'outil = fenêtre idle, r2), rien
+    // si la chaîne sidechain continue. Les updates partent AVANT
+    // la réponse : le démon les voit pendant que le prompt est
+    // encore en vol.
+    turnwatch::settle_bg_on_waiter_resolution(shared);
 
     if aborted {
         for tx in senders {

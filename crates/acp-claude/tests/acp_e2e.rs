@@ -3323,6 +3323,125 @@ async fn autonomous_result_keeps_bg_while_sidechain_tool_in_flight() {
 }
 
 #[tokio::test]
+async fn waiter_resolution_closes_bg_episode_absorbed_by_next_turn() {
+    // #652 review r5 : P1 soldé + sidechain en vol → active:true.
+    // P2 envoyé ; la completion de la task est ABSORBÉE par le tour
+    // de P2 (message fusionné pendant un tour) — son result résout
+    // le waiter de P2 et aucune frame ne suit. L'épisode background
+    // doit être CLÔTURÉ (active:false) : sans ça le drapeau démon
+    // restait vrai à jamais → session « working » infinie, la
+    // régression inverse de #585.
+    let turn1 = json!([
+        // Sidechain lance un outil pendant P1 — armé à la résolution.
+        {"type":"assistant","parent_tool_use_id":"toolu_task",
+         "message":{"role":"assistant","content":[
+            {"type":"tool_use","id":"toolu_sub","name":"Bash",
+             "input":{"command":"sleep 60"}}
+         ]}},
+        asst_end("p1 done"),
+        ok_result(),
+    ]);
+    let turn2 = json!([
+        // Pendant P2 : la task termine — tool_result puis frames,
+        // absorbées par le tour de P2 (waiter présent → pas de
+        // nouvel agent_activity).
+        {"type":"user","parent_tool_use_id":"toolu_task",
+         "message":{"role":"user","content":[
+            {"type":"tool_result","tool_use_id":"toolu_sub",
+             "content":[{"type":"text","text":"done"}]}
+         ]}},
+        bg_asst("task finished"),
+        asst_end("p2 done"),
+        ok_result(),
+        // Aucune frame ensuite : le signal DOIT être soldé là.
+        {"_sleep":0.3},
+    ]);
+    let mut scen = init_scenario(json!([turn1, turn2]));
+    scen["default_turn"] = json!([]);
+    let (mut c, _d) = start(scen).await;
+    let r = handshake(&mut c).await;
+    let sid = r["sessionId"].as_str().unwrap().to_string();
+
+    let v = send_prompt(&mut c, &sid, "one").await;
+    assert_eq!(v["result"]["stopReason"], "end_turn");
+    // Armé à la résolution de P1 (outil sidechain en vol).
+    assert_eq!(wait_activities(&mut c, 1).await, vec![true]);
+
+    let v = send_prompt(&mut c, &sid, "two").await;
+    assert_eq!(v["result"]["stopReason"], "end_turn");
+
+    // La completion absorbée par P2 clôt l'épisode → active:false.
+    let acts = wait_activities(&mut c, 2).await;
+    assert_eq!(acts, vec![true, false], "agent_activity: {acts:?}");
+}
+
+#[tokio::test]
+async fn waiter_resolution_keeps_bg_while_sidechain_tool_flies() {
+    // #652 review r5 (cas complémentaire) : P2 se termine pendant
+    // qu'un AUTRE outil sidechain reste en vol — la résolution du
+    // waiter ne doit RIEN émettre (l'épisode continue) ; la clôture
+    // vient du résultat autonome une fois l'outil rendu.
+    let gate_dir = tempfile::tempdir().unwrap();
+    let gate = gate_dir.path().join("go");
+    let turn1 = json!([
+        {"type":"assistant","parent_tool_use_id":"toolu_task",
+         "message":{"role":"assistant","content":[
+            {"type":"tool_use","id":"toolu_sub","name":"Bash",
+             "input":{"command":"sleep 60"}}
+         ]}},
+        asst_end("p1 done"),
+        ok_result(),
+    ]);
+    let turn2 = json!([
+        bg_asst("still working"),
+        asst_end("p2 done"),
+        ok_result(),
+        // Fenêtre d'observation : le fake attend le témoin — à cet
+        // instant le résultat de P2 a été traité et AUCUN
+        // active:false ne doit exister (outil sidechain en vol).
+        {"_wait_file": gate.display().to_string(), "_wait_timeout": 15},
+        // L'outil rend son résultat puis la chaîne termine.
+        {"type":"user","parent_tool_use_id":"toolu_task",
+         "message":{"role":"user","content":[
+            {"type":"tool_result","tool_use_id":"toolu_sub",
+             "content":[{"type":"text","text":"done"}]}
+         ]}},
+        bg_asst("task done"),
+        ok_result(),
+    ]);
+    let mut scen = init_scenario(json!([turn1, turn2]));
+    scen["default_turn"] = json!([]);
+    let (mut c, _d) = start(scen).await;
+    let r = handshake(&mut c).await;
+    let sid = r["sessionId"].as_str().unwrap().to_string();
+
+    let v = send_prompt(&mut c, &sid, "one").await;
+    assert_eq!(v["result"]["stopReason"], "end_turn");
+    assert_eq!(wait_activities(&mut c, 1).await, vec![true]);
+
+    let v = send_prompt(&mut c, &sid, "two").await;
+    assert_eq!(v["result"]["stopReason"], "end_turn");
+
+    // P2 résolu, outil sidechain encore en vol : SEUL active:true
+    // doit avoir été émis — pas de clôture prématurée.
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    let acts: Vec<bool> = c
+        .notes
+        .lock()
+        .unwrap()
+        .iter()
+        .filter_map(|n| update_of(n, "agent_activity"))
+        .filter_map(|u| u["active"].as_bool())
+        .collect();
+    assert_eq!(acts, vec![true], "clôture prématurée: {acts:?}");
+
+    // Libère : tool_result + fin de chaîne → active:false.
+    std::fs::write(&gate, b"go").unwrap();
+    let acts = wait_activities(&mut c, 2).await;
+    assert_eq!(acts, vec![true, false], "agent_activity: {acts:?}");
+}
+
+#[tokio::test]
 async fn replay_frames_after_result_do_not_emit_agent_activity() {
     // #652 review : une frame isReplay après le result n'est PAS du
     // travail live — elle ne doit pas armer agent_activity (sinon
