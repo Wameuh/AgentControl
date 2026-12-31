@@ -50,9 +50,13 @@ import re
 import shlex
 import sys
 
+_HOOK_DIR = os.path.dirname(os.path.abspath(__file__))
+if _HOOK_DIR not in sys.path:
+    sys.path.insert(0, _HOOK_DIR)
+import daemon_spawn_shell as shelllex
+
 DAEMON = "agentcontrol-daemon"
 DAEMON_HOME = "AGENTCONTROL_HOME"
-ASSIGN = re.compile(r"^([A-Za-z_]\w*)=(.*)$")
 TRANSPARENT = {
     "then", "do", "else", "elif", "if", "while", "until", "for", "fi",
     "done", "esac", "case", "in", "select", "coproc", "{", "}", "!",
@@ -280,138 +284,6 @@ def shell_segments(cmd):
     return segs
 
 
-def clean_redirections(toks):
-    """Remove shell redirection tokens and their targets."""
-    out = []
-    skip = False
-    exact_with_target = {">", ">>", "<", "&>", "&>>"}
-    for t in toks:
-        if skip:
-            skip = False
-            continue
-        m = re.fullmatch(r"(\d*)(>>?|<|>&\d*|<&\d*|&>>?)(.*)", t)
-        if m:
-            op, attached = m.group(2), m.group(3)
-            if not attached and (op in exact_with_target or re.fullmatch(r"\d*", t)):
-                skip = True
-            continue
-        out.append(t)
-    return out
-
-
-class ShellToken(str):
-    """Token text plus an expansion-aware view of the same length.
-
-    `expansion` replaces `$`/`~` by NUL when shell quoting or escaping makes
-    them literal at this lexical level. NUL cannot occur in shell text, so
-    downstream resolution only expands dollars that are truly active while
-    nested shells can still receive the plain `str` text unchanged.
-    """
-
-    def __new__(cls, text, expansion):
-        obj = str.__new__(cls, text)
-        obj.expansion = expansion
-        return obj
-
-
-def shell_tokenize(segment):
-    """Small quote-aware lexer for the shell subset scanned by this hook.
-
-    shlex strips quoting without preserving whether a `$`/`~` was active.
-    That loss is unsound here: a single-quoted variable must stay a literal,
-    cwd-dependent path instead of being resolved as a proof of isolation.
-    """
-    tokens = []
-    buf = []
-    exp = []
-    quote = None
-    started = False
-    i = 0
-    n = len(segment)
-
-    def append(c, expansion_active=True):
-        buf.append(c)
-        if c in "$~" and not expansion_active:
-            exp.append("\0")
-        else:
-            exp.append(c)
-
-    def finish():
-        nonlocal buf, exp, started
-        if started or buf:
-            tokens.append(ShellToken("".join(buf), "".join(exp)))
-        buf = []
-        exp = []
-        started = False
-
-    while i < n:
-        c = segment[i]
-        if quote == "'":
-            if c == "'":
-                quote = None
-            else:
-                append(c, expansion_active=False)
-            i += 1
-            continue
-        if c == "\\":
-            started = True
-            if i + 1 >= n:
-                append(c, expansion_active=False)
-                i += 1
-                continue
-            nxt = segment[i + 1]
-            if quote == '"' and nxt not in '$`"\\\n':
-                append(c)
-                i += 1
-                continue
-            if nxt == "\n":
-                i += 2
-                continue
-            append(nxt, expansion_active=False)
-            i += 2
-            continue
-        if quote == '"':
-            if c == '"':
-                quote = None
-            else:
-                append(c, expansion_active=(c == "$"))
-            i += 1
-            continue
-
-        # Unquoted text.
-        if c in " \t":
-            finish()
-            i += 1
-            continue
-        if c in "'\"":
-            started = True
-            quote = c
-            i += 1
-            continue
-        started = True
-        if c == "~":
-            active = len(buf) == 0 or (buf and buf[-1] in "=:")
-            append(c, expansion_active=active)
-        else:
-            append(c, expansion_active=True)
-        i += 1
-
-    if quote is not None:
-        return []
-    finish()
-    return clean_redirections(tokens)
-
-
-def assignment(token):
-    text = str(token)
-    m = ASSIGN.fullmatch(text)
-    if not m:
-        return None
-    expansion = getattr(token, "expansion", text)
-    prefix = len(m.group(1)) + 1
-    return m.group(1), expansion[prefix:]
-
-
 def parse_invocation(toks):
     """Skip assignments and benign wrappers → dict describing the real
     command index and env overlay. Detachment itself comes only from the
@@ -434,7 +306,7 @@ def parse_invocation(toks):
         if token in TRANSPARENT:
             i += 1
             continue
-        got = assignment(token)
+        got = shelllex.assignment(token)
         if got:
             overlay[got[0]] = got[1]
             i += 1
@@ -443,7 +315,7 @@ def parse_invocation(toks):
             i += 1
             while i < n:
                 t = toks[i]
-                got = assignment(t)
+                got = shelllex.assignment(t)
                 if got:
                     overlay[got[0]] = got[1]
                     i += 1
@@ -871,7 +743,7 @@ def env_mutations_provable(segments):
     for segment, terminator in segments:
         if terminator in CONTROL_TERMINATORS:
             return False
-        toks = shell_tokenize(segment)
+        toks = shelllex.shell_tokenize(segment)
         if toks and toks[0] in CONTROL_KEYWORDS:
             return False
     return True
@@ -897,7 +769,7 @@ def scan_command(cmd, env, shell_vars=None, substs=None, inherited_detach=False,
     mutation_proof = env_mutations_provable(segments)
 
     for segment, terminator in segments:
-        toks = shell_tokenize(segment)
+        toks = shelllex.shell_tokenize(segment)
         if not toks:
             continue
 
@@ -909,7 +781,7 @@ def scan_command(cmd, env, shell_vars=None, substs=None, inherited_detach=False,
             unexport = first == "export" and "-n" in toks[1:]
             positive_export = (first == "export" and not unexport) or "-x" in toks[1:]
             for token in toks[1:]:
-                got = assignment(token)
+                got = shelllex.assignment(token)
                 if got:
                     assign_shell_value(
                         got[0], got[1], shell_vars, exported, substs, live_env)
@@ -940,11 +812,11 @@ def scan_command(cmd, env, shell_vars=None, substs=None, inherited_detach=False,
                     shell_vars.pop(name, None)
                     exported.pop(name, None)
             continue
-        if all(assignment(t) for t in toks):
+        if all(shelllex.assignment(t) for t in toks):
             if not mutations_persist:
                 continue
             for token in toks:
-                got = assignment(token)
+                got = shelllex.assignment(token)
                 assign_shell_value(
                     got[0], got[1], shell_vars, exported, substs, live_env)
                 if got[0] == DAEMON_HOME:

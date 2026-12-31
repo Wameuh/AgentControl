@@ -156,6 +156,8 @@ because its target depends on that cwd. Environment proof is straight-
 line and quote-aware: assignments/exports are frozen when they execute,
 external shells inherit only exported variables, and mutations under
 control flow or in subshells/pipelines are ignored rather than trusted.
+The quote/expansion-aware shell lexer lives in the small adjacent
+`daemon_spawn_shell.py` helper so the policy hook stays readable.
 
 **Waiting = `ac-wait`, never in-turn**: any wait longer than ~1 min
 (CI checks, `/mr review` verdict, merge watch, long builds)
