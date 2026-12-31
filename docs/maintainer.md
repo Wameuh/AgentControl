@@ -133,8 +133,10 @@ hooks **inert** (`none`/`off` disables explicitly); `block-merge.py`'s
 approving `Verdict:` labels come from `AGENTCONTROL_MERGE_VERDICTS`
 (CSV, default `approved,mergeable`) and its CI gate is bypassed by the
 `ci-override` PR label (`CI_OVERRIDE_LABEL` in the script). Copying
-`.devin/hooks` to another repo is safe — nothing triggers until a
-branch is configured (see each script's CONFIGURATION docstring).
+`.devin/hooks` to another repo is safe for the workflow hooks — they
+stay inert until a branch is configured (see each script's CONFIGURATION
+docstring). `daemon-spawn-guard.py` is different by design: when wired,
+it is a local shell-policy tripwire with no branch gate.
 
 `daemon-spawn-guard.py` is the incident-W1010 tripwire: it refuses
 foreground or non-isolated `agentcontrol-daemon` shell invocations
@@ -157,7 +159,10 @@ line and quote-aware: assignments/exports are frozen when they execute,
 external shells inherit only exported variables, and mutations under
 control flow or in subshells/pipelines are ignored rather than trusted.
 The quote/expansion-aware shell lexer lives in the small adjacent
-`daemon_spawn_shell.py` helper so the policy hook stays readable.
+`daemon_spawn_shell.py` helper so the policy hook stays readable. ANSI-C
+`$'...'` quoting and shell payloads fed through heredocs remain explicit
+lexical limits, alongside dynamic indirections such as `xargs` or
+`python -c`.
 
 **Waiting = `ac-wait`, never in-turn**: any wait longer than ~1 min
 (CI checks, `/mr review` verdict, merge watch, long builds)

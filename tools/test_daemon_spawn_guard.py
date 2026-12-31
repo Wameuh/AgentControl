@@ -62,6 +62,19 @@ class DetectionTests(unittest.TestCase):
             "AGENTCONTROL_HOME",
         )
 
+    def test_comment_ampersand_is_not_detachment(self):
+        self.assert_blocked(
+            "AGENTCONTROL_HOME=/tmp/ac-test setsid agentcontrol-daemon "
+            ">log 2>&1 # & arrière-plan",
+            "foreground",
+        )
+        self.assert_allowed("echo agentcontrol-daemon # simple commentaire")
+
+    def test_env_double_dash_and_shell_option_values_do_not_hide_payload(self):
+        self.assert_blocked("env -- agentcontrol-daemon", "foreground")
+        self.assert_blocked("bash -o pipefail -c 'agentcontrol-daemon'", "foreground")
+        self.assert_blocked("bash -O nullglob -c 'agentcontrol-daemon'", "foreground")
+
     def test_help_is_blocked_even_detached_and_isolated(self):
         self.assert_blocked(
             "AGENTCONTROL_HOME=/tmp/ac-test agentcontrol-daemon --help",

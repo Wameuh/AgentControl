@@ -41,7 +41,8 @@ commande daemon reste alors utilisable.
 
 Tripwire : comme les autres hooks du repo, il analyse le texte shell de
 façon conservative. Les indirections dynamiques (`xargs`, scripts déjà
-écrits sur disque, `python -c`…) restent hors de portée — la règle
+écrits sur disque, `python -c`…), les quotes ANSI-C `$'...'` et les
+payloads shell passés par heredoc restent hors de portée — la règle
 AGENTS.md est la norme, ce hook est le filet immédiat.
 """
 import json
@@ -237,29 +238,36 @@ def shell_segments(cmd):
     buf = []
     quote = None
     esc = False
+    word_start = True
     i = 0
 
     def flush(term):
+        nonlocal word_start
         text = "".join(buf).strip()
         buf.clear()
         if text:
             segs.append((text, term))
+        word_start = True
 
     while i < len(cmd):
         c = cmd[i]
         if esc:
             buf.append(c)
             esc = False
+            word_start = False
         elif c == "\\":
             buf.append(c)
             esc = True
+            word_start = False
         elif quote:
             buf.append(c)
+            word_start = False
             if c == quote:
                 quote = None
         elif c in "'\"":
             buf.append(c)
             quote = c
+            word_start = False
         elif cmd.startswith("&&", i) or cmd.startswith("||", i):
             flush(cmd[i:i + 2])
             i += 1
@@ -268,17 +276,25 @@ def shell_segments(cmd):
             nxt = cmd[i + 1] if i + 1 < len(cmd) else ""
             if prev in (">", "<") or nxt == ">":
                 buf.append(c)
+                word_start = True
             else:
                 flush("&")
         elif c in ";|()\n":
             flush(c)
-        elif c == "#" and not buf:
+        elif c in " \t\r":
+            buf.append(c)
+            word_start = True
+        elif c in "<>":
+            buf.append(c)
+            word_start = True
+        elif c == "#" and word_start:
             end = cmd.find("\n", i)
             if end < 0:
                 break
             i = end - 1
         else:
             buf.append(c)
+            word_start = False
         i += 1
     flush("")
     return segs
@@ -320,6 +336,9 @@ def parse_invocation(toks):
                     overlay[got[0]] = got[1]
                     i += 1
                     continue
+                if t == "--":
+                    i += 1
+                    break
                 if t in ("-i", "--ignore-environment"):
                     clear_env = True
                     i += 1
@@ -391,12 +410,18 @@ def nested_script(toks, index):
         return (script, True) if script else None
     if base not in SHELLS:
         return None
-    for j in range(index + 1, len(toks) - 1):
+    shell_value_opts = {"-o", "+o", "-O", "+O"}
+    j = index + 1
+    while j < len(toks) - 1:
         t = toks[j]
+        if t in shell_value_opts:
+            j += 2
+            continue
         if t == "-c" or (t.startswith("-") and not t.startswith("--") and "c" in t[1:]):
             return toks[j + 1], False
         if not t.startswith("-"):
             break
+        j += 1
     return None
 
 
