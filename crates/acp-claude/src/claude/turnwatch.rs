@@ -190,6 +190,15 @@ pub struct PromptQueue {
     /// `Timings::tool_inflight_max` l'entrée est évincée (tool_use
     /// orphelin = wedge entre émission et exécution).
     pub(crate) tools_in_flight: HashMap<String, Instant>,
+    /// Sous-ensemble SIDECHAIN de tools_in_flight (tool_use avec
+    /// parent_tool_use_id) : un long outil de sous-agent peut
+    /// chevaucher la résolution du prompt principal — ses frames
+    /// ont toutes été émises PENDANT que des waiters existaient,
+    /// donc note_bg_activity les a ignorées, et l'outil ne produit
+    /// rien pendant son exécution (#652 review r2). À la résolution
+    /// du dernier waiter, un reste non vide arme agent_activity —
+    /// la session ne repasse pas « idle » pendant l'outil.
+    pub(crate) sidechain_tools: HashMap<String, Instant>,
     /// Uuids des messages user du tour en cours de stream — stampés
     /// par le CLI sur la première frame de réponse (assistant /
     /// stream_event). Instantané au moment où une fin de tour est
@@ -474,6 +483,34 @@ pub(crate) fn clear_bg_activity(shared: &Shared) {
     shared.prompts.lock().unwrap().bg_active = false;
 }
 
+/// Au moment où le DERNIER waiter est résolu : un tool_use de
+/// sidechain émis pendant le tour peut encore tourner — long outil
+/// sans aucune frame avant son tool_result (#652 review r2). Les
+/// frames de sa chaîne ont été ignorées par note_bg_activity
+/// (waiters non vides à l'époque) : on arme le signal MAINTENANT,
+/// sans attendre la prochaine frame. Re-vérifié sous verrou :
+/// waiters encore présents (prompt suivant en vol), épisode déjà
+/// armé ou sidechain orphelin évincé → no-op.
+pub(crate) fn arm_bg_for_sidechain_tools(shared: &Shared) {
+    let emit = {
+        let mut q = shared.prompts.lock().unwrap();
+        let max = shared.timings.tool_inflight_max;
+        q.sidechain_tools.retain(|_, since| since.elapsed() < max);
+        if !q.waiters.is_empty() || q.bg_active || q.sidechain_tools.is_empty() {
+            false
+        } else {
+            q.bg_active = true;
+            true
+        }
+    };
+    if emit {
+        shared.update(json!({
+            "sessionUpdate": "agent_activity",
+            "active": true,
+        }));
+    }
+}
+
 /// Watchdog périodique — couvre les hangs SANS stop_reason terminal
 /// (milieu de tour figé, anthropics/claude-code#39700) que le fallback
 /// ne peut pas deviner :
@@ -550,6 +587,11 @@ async fn watchdog_tick(shared: &Shared) {
             let max = shared.timings.tool_inflight_max;
             q.tools_in_flight.retain(|_, since| since.elapsed() < max);
         }
+        // Sidechain : toujours évincé par TTL (jamais de clear
+        // global — un outil de sous-agent peut légitimement survivre
+        // à la résolution du prompt, #652 review r2).
+        let max = shared.timings.tool_inflight_max;
+        q.sidechain_tools.retain(|_, since| since.elapsed() < max);
         let blocked = !shared.perm_cancel.lock().unwrap().is_empty()
             || !shared.ctrl_pending.lock().unwrap().is_empty();
         let last = *shared.last_activity.lock().unwrap();

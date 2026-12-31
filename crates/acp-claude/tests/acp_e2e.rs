@@ -3110,6 +3110,51 @@ async fn background_frames_after_result_emit_agent_activity() {
 }
 
 #[tokio::test]
+async fn sidechain_tool_in_flight_at_result_arms_agent_activity() {
+    // #652 review r2 : le tool_use de la sidechain est émis PENDANT
+    // le tour principal — ses frames ont été ignorées par
+    // note_bg_activity (waiter encore présent) et le long outil ne
+    // produit RIEN avant son tool_result. Sans suivi dédié, la
+    // session restait « idle » pendant toute l'exécution — le cœur
+    // du bug #585. La résolution du dernier waiter doit armer
+    // agent_activity immédiatement.
+    let turn = json!([
+        // Sidechain : lance un long outil avant la fin du tour.
+        {"type":"assistant","parent_tool_use_id":"toolu_task",
+         "message":{"role":"assistant","content":[
+            {"type":"tool_use","id":"toolu_sub","name":"Bash",
+             "input":{"command":"sleep 60"}}
+         ]}},
+        asst_end("main done"),
+        ok_result(),
+        // Silence pendant l'outil — aucune frame n'arrive.
+        {"_sleep":0.3},
+        // tool_result de la sidechain.
+        {"type":"user","parent_tool_use_id":"toolu_task",
+         "message":{"role":"user","content":[
+            {"type":"tool_result","tool_use_id":"toolu_sub",
+             "content":[{"type":"text","text":"done"}]}
+         ]}},
+        bg_asst("sub continues"),
+        // Fin du tour autonome.
+        ok_result(),
+    ]);
+    let mut scen = init_scenario(json!([turn]));
+    scen["default_turn"] = json!([]);
+    let (mut c, _d) = start(scen).await;
+    let r = handshake(&mut c).await;
+    let sid = r["sessionId"].as_str().unwrap().to_string();
+
+    let v = send_prompt(&mut c, &sid, "hi").await;
+    assert_eq!(v["result"]["stopReason"], "end_turn");
+
+    // active:true armé À la résolution (outil sidechain en vol),
+    // active:false à la fin du tour autonome.
+    let acts = wait_activities(&mut c, 2).await;
+    assert_eq!(acts, vec![true, false], "agent_activity: {acts:?}");
+}
+
+#[tokio::test]
 async fn replay_frames_after_result_do_not_emit_agent_activity() {
     // #652 review : une frame isReplay après le result n'est PAS du
     // travail live — elle ne doit pas armer agent_activity (sinon

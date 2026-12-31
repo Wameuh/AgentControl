@@ -4724,10 +4724,20 @@ for line in sys.stdin:
         # no-op de transition) puis la réponse solde le prompt ;
         # la transition idle de prompt_rpc doit respecter le
         # drapeau persisté, sinon l'épisode resterait invisible.
-        update(sid, {"sessionUpdate": "agent_message_chunk",
-                     "content": {"type": "text", "text": "bg"}})
-        update(sid, {"sessionUpdate": "agent_activity", "active": True})
+        # BG_AFTER=1 : le signal part APRÈS la réponse du prompt —
+        # la session est réellement retombée « idle » quand
+        # agent_activity:true arrive (chemin nominal idle→working).
+        after = os.environ.get("BG_AFTER") == "1"
+        if not after:
+            update(sid, {"sessionUpdate": "agent_message_chunk",
+                         "content": {"type": "text", "text": "bg"}})
+            update(sid, {"sessionUpdate": "agent_activity", "active": True})
         ok(mid, {"stopReason": "end_turn"})
+        if after:
+            time.sleep(0.05)
+            update(sid, {"sessionUpdate": "agent_message_chunk",
+                         "content": {"type": "text", "text": "bg"}})
+            update(sid, {"sessionUpdate": "agent_activity", "active": True})
         # La clôture attend un fichier-témoin : le test vérifie
         # l'état PENDANT la fenêtre background (prompt soldé, agent
         # encore occupé) avant de la libérer — déterministe, pas de
@@ -4828,6 +4838,98 @@ async fn agent_activity_out_of_prompt_restores_working() {
         states.iter().map(String::as_str).collect::<Vec<_>>(),
         vec!["working", "idle"],
         "séquence d'états: {states:?}"
+    );
+    s.kill().await;
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// #585 / review #652 : chemin nominal — agent_activity:true arrive
+/// APRÈS que la session soit réellement retombée « idle » (pas la
+/// course « pendant le prompt » du test précédent) : idle → working
+/// → idle complet.
+#[tokio::test]
+async fn agent_activity_after_idle_restores_working() {
+    let Some(py) = python() else {
+        eprintln!("python missing — test skipped");
+        return;
+    };
+    let (s, dir) = tmp_session("bgact2", "n-bg2");
+    let flag = dir.join("bg-go");
+    let agent = fake_agent_bg_activity(&dir);
+    let cmd = vec![py, agent.display().to_string()];
+    let envs = std::collections::HashMap::from([
+        ("BG_FLAG".to_string(), flag.display().to_string()),
+        ("BG_AFTER".to_string(), "1".to_string()),
+    ]);
+    let ok = s
+        .spawn_agent(
+            &cmd,
+            &envs,
+            None,
+            true,
+            json!([]),
+            None,
+            SpawnHints::default(),
+        )
+        .await
+        .unwrap();
+    assert!(ok && s.is_alive());
+    let mut rx = s.events_tx.subscribe();
+    s.send_prompt("hi", false, false).await.unwrap();
+
+    let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(15);
+    let mut states: Vec<String> = Vec::new();
+    // Phase 1 : attendre working(prompt) → idle(prompt soldé) →
+    // working(agent_activity post-idle). Le fake est ensuite bloqué
+    // sur le fichier-témoin — la fenêtre background reste ouverte.
+    while tokio::time::Instant::now() < deadline {
+        let n = states.len();
+        if n >= 3
+            && states[n - 3..]
+                .iter()
+                .map(String::as_str)
+                .eq(["working", "idle", "working"])
+        {
+            break;
+        }
+        match tokio::time::timeout(std::time::Duration::from_millis(500), rx.recv()).await {
+            Ok(Ok(ev)) => {
+                if let EventKind::StatusChanged { state } = ev.kind {
+                    states.push(state);
+                }
+            }
+            _ => {}
+        }
+    }
+    let n = states.len();
+    assert!(
+        n >= 3
+            && states[n - 3..]
+                .iter()
+                .map(String::as_str)
+                .eq(["working", "idle", "working"]),
+        "chemin idle→working non observé: {states:?}"
+    );
+    // Libère la clôture → idle final, sans autre transition.
+    std::fs::write(&flag, b"go").unwrap();
+    let mut tail: Vec<String> = Vec::new();
+    while tokio::time::Instant::now() < deadline {
+        match tokio::time::timeout(std::time::Duration::from_millis(500), rx.recv()).await {
+            Ok(Ok(ev)) => {
+                if let EventKind::StatusChanged { state } = ev.kind {
+                    tail.push(state);
+                    if tail.last().map(String::as_str) == Some("idle") {
+                        break;
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    assert_eq!(
+        tail.iter().map(String::as_str).collect::<Vec<_>>(),
+        vec!["idle"],
+        "clôture: {tail:?} (états: {states:?})"
     );
     s.kill().await;
     let _ = std::fs::remove_dir_all(&dir);

@@ -1468,12 +1468,16 @@ async fn handle_assistant(shared: &Arc<Shared>, v: &Value) {
         // (long build, bash lent) — le watchdog n'avertit que quand
         // plus rien ne tourne (#501).
         if !id.is_empty() {
-            shared
-                .prompts
-                .lock()
-                .unwrap()
-                .tools_in_flight
+            let mut q = shared.prompts.lock().unwrap();
+            q.tools_in_flight
                 .insert(id.clone(), std::time::Instant::now());
+            // Tool de sidechain : peut survivre à la résolution du
+            // prompt principal — arm_bg_for_sidechain_tools s'en
+            // sert à la clôture du dernier waiter (#652 review r2).
+            if sidechain {
+                q.sidechain_tools
+                    .insert(id.clone(), std::time::Instant::now());
+            }
         }
         let name = block.get("name").and_then(Value::as_str).unwrap_or("");
         let input = block.get("input").cloned().unwrap_or(json!({}));
@@ -1572,7 +1576,11 @@ async fn handle_user(shared: &Arc<Shared>, v: &Value) {
         }
         // L'outil a rendu son résultat — plus d'attente légitime à
         // suivre pour lui (watchdog « silence »).
-        shared.prompts.lock().unwrap().tools_in_flight.remove(&id);
+        {
+            let mut q = shared.prompts.lock().unwrap();
+            q.tools_in_flight.remove(&id);
+            q.sidechain_tools.remove(&id);
+        }
         let is_error = block
             .get("is_error")
             .and_then(Value::as_bool)
@@ -1885,6 +1893,12 @@ async fn handle_result(shared: &Arc<Shared>, v: &Value) {
     // si le sidechain continue, le prochain événement hors prompt
     // le re-signalera.
     turnwatch::clear_bg_activity(shared);
+    // …sauf si un tool_use de sidechain émis PENDANT ce tour tourne
+    // encore : aucune frame ne viendra avant son tool_result — le
+    // silence de l'outil serait exactement la fenêtre idle du bug
+    // (#652 review r2). Le dernier waiter résolu → arme tout de
+    // suite (no-op si d'autres waiters restent ou déjà armé).
+    turnwatch::arm_bg_for_sidechain_tools(shared);
 
     if aborted {
         for tx in senders {
