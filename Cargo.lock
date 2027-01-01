@@ -4,7 +4,7 @@ version = 4
 
 [[package]]
 name = "acctl"
-version = "0.11.0"
+version = "0.11.1"
 dependencies = [
  "anyhow",
  "base64",
@@ -17,7 +17,7 @@ dependencies = [
 
 [[package]]
 name = "acp-claude"
-version = "0.1.0"
+version = "0.11.1"
 dependencies = [
  "acp-core",
  "anyhow",
@@ -31,7 +31,7 @@ dependencies = [
 
 [[package]]
 name = "acp-core"
-version = "0.1.0"
+version = "0.11.1"
 dependencies = [
  "serde_json",
  "tokio",
@@ -82,7 +82,7 @@ dependencies = [
 
 [[package]]
 name = "agentcontrol-daemon"
-version = "0.11.0"
+version = "0.11.1"
 dependencies = [
  "anyhow",
  "base64",
@@ -326,7 +326,7 @@ dependencies = [
 
 [[package]]
 name = "client-core"
-version = "0.11.0"
+version = "0.11.1"
 dependencies = [
  "anyhow",
  "getrandom 0.4.3",
@@ -734,7 +734,7 @@ checksum = "77ce24cb58228fbb8aa041425bb1050850ac19177686ea6e0f41a70416f56fdb"
 
 [[package]]
 name = "forgesync"
-version = "0.11.0"
+version = "0.11.1"
 dependencies = [
  "proto",
  "serde_json",
@@ -846,16 +846,6 @@ dependencies = [
  "memchr",
  "pin-project-lite",
  "slab",
-]
-
-[[package]]
-name = "generic-array"
-version = "1.4.5"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "337d46834ee672ab3e48caca2cb0c78cc174fb12b3a68d0d88f99a0519a5e36e"
-dependencies = [
- "rustversion",
- "typenum",
 ]
 
 [[package]]
@@ -1713,7 +1703,7 @@ dependencies = [
 
 [[package]]
 name = "proto"
-version = "0.11.0"
+version = "0.11.1"
 dependencies = [
  "base64",
  "blake2",
@@ -1866,9 +1856,9 @@ dependencies = [
 
 [[package]]
 name = "russh"
-version = "0.65.2"
+version = "0.65.4"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "78229f06e4d96d83bea5f5133ad3b6e4b5f0ce22d8e31c1ff7243ec8e18d5ba1"
+checksum = "569d8c45e20c123af2fc5ecb4803fde0a98572449ba4c24ed97741d7b02fedf7"
 dependencies = [
  "aes",
  "bitflags 2.13.2",
@@ -1890,7 +1880,6 @@ dependencies = [
  "enum_dispatch",
  "flate2",
  "futures",
- "generic-array",
  "getrandom 0.4.3",
  "ghash",
  "hex-literal",
