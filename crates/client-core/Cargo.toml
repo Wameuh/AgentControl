@@ -14,7 +14,7 @@ anyhow = { workspace = true }
 # ssh-key 0.7.0-rc.12 (RUSTSEC-2026-0495 + RUSTSEC-2023-0071) ; les
 # patchs suivants (0.65.3+) avaient < 7 jours au moment du bump
 # (garde supply-chain du repo).
-russh = { version = "=0.65.2", default-features = false, features = ["ring", "flate2", "rsa"] }
+russh = { version = "=0.65.4", default-features = false, features = ["ring", "flate2", "rsa"] }
 # Doit rester alignée sur la req exacte de russh (même ssh-key dans le
 # graph, sinon deux copies et types incompatibles).
 ssh-key = "=0.7.0-rc.12"
