@@ -578,7 +578,7 @@ jobs:
         uses: actions/attest-build-provenance@v2
         with:
           subject-path: "release-files/*"
-      - uses: softprops/action-gh-release@v2
+      - uses: softprops/action-gh-release@v3
         with:
           files: "release-files/*"
           # Tags vX.Y.Z-rc.K → prerelease GitHub JAMAIS marquée "latest"
