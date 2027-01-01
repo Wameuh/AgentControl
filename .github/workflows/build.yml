@@ -43,7 +43,7 @@ jobs:
     name: daemon-linux (${{ matrix.os }}, ${{ matrix.arch }})
     runs-on: ${{ matrix.os }}
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       # Tags vX.Y.Z-rc.K : la version buildée porte le suffixe rc (non
       # commité — le tag pointe un commit propre X.Y.Z) → les binaires
       # s'identifient "X.Y.Z-rc.K" : la finale X.Y.Z restera proposée en
@@ -130,7 +130,7 @@ jobs:
         os: [ubuntu-latest, windows-latest]
     runs-on: ${{ matrix.os }}
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
 
       # Idem daemon : suffixe rc dans la version buildée. Windows exclu
       # de l'injection — MSI/NSIS exigent une version numérique : son
@@ -218,7 +218,7 @@ jobs:
     timeout-minutes: 45
     runs-on: macos-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       # Pas d'injection de version rc (idem Windows) : CFBundleVersion
       # exige du numérique — l'identité rc est compilée dans le binaire
       # via AGENTCONTROL_RC (cf. job client).
@@ -267,7 +267,7 @@ jobs:
     timeout-minutes: 45
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - name: Version RC
         if: contains(github.ref_name, '-rc.')
         run: python3 client/tools/bump_version.py "${GITHUB_REF_NAME#v}"
@@ -522,7 +522,7 @@ jobs:
     steps:
       # Checkout requis avant le staging : packaging/agentcontrol.pub
       # sert à la contre-vérification de la signature produite.
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - uses: actions/download-artifact@v4
       - name: Signer SHA256SUMS (minisign)
         env:
