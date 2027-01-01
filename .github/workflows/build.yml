@@ -271,7 +271,7 @@ jobs:
       - name: Version RC
         if: contains(github.ref_name, '-rc.')
         run: python3 client/tools/bump_version.py "${GITHUB_REF_NAME#v}"
-      - uses: actions/setup-java@v4
+      - uses: actions/setup-java@v6
         with:
           distribution: temurin
           java-version: "17"
