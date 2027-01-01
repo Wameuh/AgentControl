@@ -113,7 +113,7 @@ jobs:
           echo "$help_out"
           [ "$code" -eq 2 ]
           echo "$help_out" | grep -q "usage: acctl"
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v7
         with:
           name: agentcontrol-server-${{ matrix.arch }}-linux
           path: agentcontrol-server-${{ matrix.arch }}-linux.tar.gz
@@ -177,7 +177,7 @@ jobs:
 
       - name: Artifacts (Linux)
         if: runner.os == 'Linux'
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: agentcontrol-client-linux
           path: |
@@ -199,7 +199,7 @@ jobs:
 
       - name: Artifacts (Windows)
         if: runner.os == 'Windows'
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: agentcontrol-client-windows
           path: |
@@ -251,7 +251,7 @@ jobs:
           find src-tauri/target/release/bundle/dmg -name "*.dmg" \
             -exec sh -c 'mv "$1" "dist-mac/AgentControl_'"$VER$SUFFIX"'_aarch64.dmg"' _ {} \;
           find dist-mac -name "*.dmg"
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v7
         with:
           name: agentcontrol-client-macos
           path: client/dist-mac/*.dmg
@@ -497,7 +497,7 @@ jobs:
           find src-tauri/gen/android/app/build/outputs/apk -name "*.apk" \
             -exec sh -c 'mv "$1" "$(dirname "$1")/AgentControl_'"$VER$SUFFIX"'_aarch64-'"$KIND"'.apk"' _ {} \;
           find src-tauri/gen/android/app/build/outputs/apk -name "*.apk"
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v7
         with:
           name: agentcontrol-client-android
           path: client/src-tauri/gen/android/app/build/outputs/apk/**/*.apk
