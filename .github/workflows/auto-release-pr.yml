@@ -68,7 +68,7 @@ jobs:
           [ "$AHEAD" = "0" ] && echo "needed=false" >> "$GITHUB_OUTPUT" \
                             || echo "needed=true"  >> "$GITHUB_OUTPUT"
 
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
         if: steps.gate.outputs.needed == 'true'
         with:
           ref: next_release
