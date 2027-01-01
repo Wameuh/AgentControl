@@ -4,7 +4,7 @@ version = 4
 
 [[package]]
 name = "acctl"
-version = "0.11.0"
+version = "0.11.1"
 dependencies = [
  "anyhow",
  "base64",
@@ -17,7 +17,7 @@ dependencies = [
 
 [[package]]
 name = "acp-claude"
-version = "0.1.0"
+version = "0.11.1"
 dependencies = [
  "acp-core",
  "anyhow",
@@ -31,7 +31,7 @@ dependencies = [
 
 [[package]]
 name = "acp-core"
-version = "0.1.0"
+version = "0.11.1"
 dependencies = [
  "serde_json",
  "tokio",
@@ -82,7 +82,7 @@ dependencies = [
 
 [[package]]
 name = "agentcontrol-daemon"
-version = "0.11.0"
+version = "0.11.1"
 dependencies = [
  "anyhow",
  "base64",
@@ -326,7 +326,7 @@ dependencies = [
 
 [[package]]
 name = "client-core"
-version = "0.11.0"
+version = "0.11.1"
 dependencies = [
  "anyhow",
  "getrandom 0.4.3",
@@ -651,7 +651,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "39cab71617ae0d63f51a36d69f866391735b51691dbda63cf6f96d042b63efeb"
 dependencies = [
  "libc",
- "windows-sys 0.61.2",
+ "windows-sys 0.52.0",
 ]
 
 [[package]]
@@ -734,7 +734,7 @@ checksum = "77ce24cb58228fbb8aa041425bb1050850ac19177686ea6e0f41a70416f56fdb"
 
 [[package]]
 name = "forgesync"
-version = "0.11.0"
+version = "0.11.1"
 dependencies = [
  "proto",
  "serde_json",
@@ -1392,7 +1392,7 @@ version = "0.50.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "7957b9740744892f114936ab4a57b3f487491bbeafaf8083688b16841a4240e5"
 dependencies = [
- "windows-sys 0.61.2",
+ "windows-sys 0.60.2",
 ]
 
 [[package]]
@@ -1713,7 +1713,7 @@ dependencies = [
 
 [[package]]
 name = "proto"
-version = "0.11.0"
+version = "0.11.1"
 dependencies = [
  "base64",
  "blake2",
@@ -1978,7 +1978,7 @@ dependencies = [
  "errno",
  "libc",
  "linux-raw-sys",
- "windows-sys 0.61.2",
+ "windows-sys 0.52.0",
 ]
 
 [[package]]
@@ -2272,7 +2272,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "c3d1e2c7f27f8d4cb10542a02c49005dbd6e93095799d6f3be745fae9f8fedd4"
 dependencies = [
  "libc",
- "windows-sys 0.61.2",
+ "windows-sys 0.60.2",
 ]
 
 [[package]]
@@ -2445,7 +2445,7 @@ dependencies = [
  "getrandom 0.4.3",
  "once_cell",
  "rustix",
- "windows-sys 0.61.2",
+ "windows-sys 0.52.0",
 ]
 
 [[package]]
@@ -2664,9 +2664,9 @@ dependencies = [
 
 [[package]]
 name = "tracing-subscriber"
-version = "0.3.23"
+version = "0.3.24"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "cb7f578e5945fb242538965c2d0b04418d38ec25c79d160cd279bf0731c8d319"
+checksum = "9e98ad6ef3fc67ef03a0d0907ced80cb96de58862a9bcca4cb7b97405178c213"
 dependencies = [
  "matchers",
  "nu-ansi-term",
@@ -2871,7 +2871,7 @@ version = "0.1.11"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "c2a7b1c03c876122aa43f3020e6c3c3ee5c05081c9a00739faf7503aeba10d22"
 dependencies = [
- "windows-sys 0.61.2",
+ "windows-sys 0.52.0",
 ]
 
 [[package]]
