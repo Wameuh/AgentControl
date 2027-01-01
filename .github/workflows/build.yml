@@ -575,7 +575,7 @@ jobs:
           minisign -V -m release-files/SHA256SUMS \
             -x release-files/SHA256SUMS.minisig -p packaging/agentcontrol.pub
       - name: Attestations de provenance
-        uses: actions/attest-build-provenance@v2
+        uses: actions/attest-build-provenance@v4
         with:
           subject-path: "release-files/*"
       - uses: softprops/action-gh-release@v2
